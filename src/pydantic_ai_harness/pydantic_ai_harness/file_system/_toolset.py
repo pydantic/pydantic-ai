@@ -1458,14 +1458,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
     ) -> str:
         resolved, real = await self._safe_resolve_real(scope, path, write=True)
         async with self._changing(scope, real):
-            entry = await self._stat(scope, resolved)
-            if entry is None or entry.is_dir:
-                raise FileNotFoundError(f'File not found: {path}')
-            if entry.size is not None and entry.size > _MAX_READ_FILE_BYTES:
-                raise ValueError(f'{path} is over {_MAX_READ_FILE_BYTES} bytes, too large for edit_file to edit.')
-            raw = await scope.workspace.read_bytes(resolved)
-            if is_binary(raw):
-                raise ValueError(f'{path} is a binary file; edit_file only edits text files.')
+            raw = await self._read_to_edit(scope, resolved, path)
             current_hash = bytes_hash(raw)
 
             if expected_hash is not None:
@@ -1513,6 +1506,18 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if ctx is not None:
             await ctx.emit(change.edited(content_hash=new_hash))
         return f'Edited {path}.{self._hash_suffix(new_hash)}'
+
+    async def _read_to_edit(self, scope: _Scope, resolved: str, path: str) -> bytes:
+        """The content of the text file `edit_file` edits, refused unread past `_MAX_READ_FILE_BYTES`."""
+        entry = await self._stat(scope, resolved)
+        if entry is None or entry.is_dir:
+            raise FileNotFoundError(f'File not found: {path}')
+        if entry.size is not None and entry.size > _MAX_READ_FILE_BYTES:
+            raise ValueError(f'{path} is over {_MAX_READ_FILE_BYTES} bytes, too large for edit_file to edit.')
+        raw = await scope.workspace.read_bytes(resolved)
+        if is_binary(raw):
+            raise ValueError(f'{path} is a binary file; edit_file only edits text files.')
+        return raw
 
     async def list_directory(self, path: str = '.', *, workspace: WorkspaceBackend) -> str:
         """List a directory in `workspace` directly, outside an agent run."""
