@@ -40,6 +40,7 @@ from pydantic_ai.capabilities import (
     Hooks,
     LocalWorkspace,
     PrepareTools,
+    WrapperCapability,
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -2423,6 +2424,45 @@ def test_a_combined_capability_lowered_with_authority_lowers_its_children() -> N
     """Composition merges a container's children into the agent's and dispatches each on its own."""
     combined = CombinedCapability([Reporter([nudge()], id='child')]).with_authority('none')
     assert _sources_by_capability([combined]) == {'child': CapabilitySource('child', authority='none')}
+
+
+@pytest.mark.parametrize('site', ['before_run', 'wrap_run', 'toolset_factory', 'model_settings'])
+def test_a_wrapper_lowered_with_authority_holds_what_a_wrapped_containers_children_enqueue(site: EnqueueSite) -> None:
+    """A container dispatches each of its children on its own, so lowering the wrapper lowers each child too."""
+    lowered = WrapperCapability[None](CombinedCapability([_EnqueuesFrom(site=site, id='plugin')]), id='wrapper')
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')])),
+        capabilities=[lowered.with_authority('none')],
+    )
+    with pytest.warns(UserWarning, match="Capability 'plugin' enqueued a bare `SystemPromptPart`"):
+        history = agent.run_sync('Run the tests.').all_messages()
+    parts = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
+    assert not [part for part in parts if isinstance(part, SystemPromptPart)]
+    assert [part.source for part in parts if isinstance(part, CapabilityPart)][:1] == [
+        CapabilitySource('plugin', authority='none')
+    ]
+
+
+def test_a_wrapper_lowered_with_authority_keeps_a_lower_child_lower() -> None:
+    """Lowering a wrapper never raises what's inside: each child keeps the lower of its own authority and the wrapper's."""
+    children = CombinedCapability(
+        [Reporter([nudge()], id='plain'), Reporter([nudge()], id='low').with_authority('none')]
+    )
+    wrapper = WrapperCapability[None](children, id='wrapper').with_authority('user')
+    assert _sources_by_capability([wrapper]) == {
+        'plain': CapabilitySource('plain', authority='user'),
+        'low': CapabilitySource('low', authority='none'),
+    }
+
+
+def test_an_unlowered_wrapper_leaves_a_wrapped_containers_children_at_their_own_authority() -> None:
+    children = CombinedCapability(
+        [Reporter([nudge()], id='plain'), Reporter([nudge()], id='low').with_authority('none')]
+    )
+    assert _sources_by_capability([WrapperCapability[None](children, id='wrapper')]) == {
+        'plain': OperatorSource(),
+        'low': CapabilitySource('low', authority='none'),
+    }
 
 
 @dataclass

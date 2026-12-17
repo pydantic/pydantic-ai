@@ -783,7 +783,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         prefix: they're stated in history as framed data at that authority, never in the application's voice. It
         doesn't cover its tool definitions, except for an [`MCP`][pydantic_ai.capabilities.MCP] capability below
         `'operator'`, whose server's tools are called through one gate tool, with their catalog sent as data
-        (see [lowering an untrusted server](../capabilities/mcp.md#lowering-an-untrusted-server)).
+        (see [lowering an untrusted server](../capabilities/mcp.md#lowering-an-untrusted-server)). On a container or
+        wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own authority and
+        `authority`, so an `MCP` inside a wrapper lowered below `'operator'` goes through the gate tool too.
         """
         return _utils.replace_no_init(self, _authority_ceiling=_lower_authority(self._effective_authority, authority))
 
@@ -799,12 +801,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         ceiling = self._authority_ceiling
         return authority if ceiling is None else _lower_authority(authority, ceiling)
 
-    def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
+    def _lowered_instruction_sources(
+        self, *, wrappers_relay: bool = True
+    ) -> list[_LoweredInstructionSource[AgentDepsT]]:
         """The capabilities in this tree whose instructions are below `'operator'` authority, in dispatch order.
 
         Their instructions, their own and their toolsets', never enter the instruction prefix: each is stated in
         history as one block at its authority (see `LoweredInstructions`). A deferred capability's instructions are
-        delivered when it's loaded instead.
+        delivered when it's loaded instead. Without `wrappers_relay`, a wrapper below operator authority that wasn't
+        lowered by its own `with_authority` leaves the lowered capabilities inside what it wraps out, as it did
+        before it relayed them (see `WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH`).
         """
         if self.defer_loading is True or self._effective_authority == 'operator':
             return []
