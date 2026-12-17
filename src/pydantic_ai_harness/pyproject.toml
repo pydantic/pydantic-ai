@@ -79,6 +79,12 @@ sprites = ["sprites-py>=0.7.0,<0.8"]
 boxd = ["boxd>=0.3.3,<0.4"]
 # AgentCore Code Interpreter is plain boto3; this range matches `pydantic-ai-slim[bedrock]`.
 bedrock-agentcore = ["boto3>=1.42.63,<2"]
+# The Azure Container Apps Sandbox SDK requires Python 3.13 and is a community preview; 1.0.0b2 is the release the
+# backend is written against. `azure-identity` builds the default credential when no client is passed.
+azure-container-apps-sandbox = [
+    "azure-containerapps-sandbox>=1.0.0b2,<2 ; python_version >= '3.13'",
+    "azure-identity>=1.15 ; python_version >= '3.13'",
+]
 # 1.1.1 is the oldest SDK the backend is verified against; 2.x may change the API.
 opensandbox = ["opensandbox>=1.1.1,<2"]
 # Daytona's current SDK line is 0.x; the older 1.0.1 and the 2.0 pre-release are other APIs.
