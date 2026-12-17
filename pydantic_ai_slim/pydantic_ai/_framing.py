@@ -417,6 +417,9 @@ def escape_sealed_copies(text: str) -> str:
     Tags are recognised as `lookalike_tags` recognises them, on the text as a model reads it (`_comparable`), so a
     zero-width character, a look-alike letter or a full-width `<` doesn't hide one. Only the tag's two brackets are
     replaced; the rest stays as typed. Each tag is folded on its own, so the scan is linear in the length of the text.
+    The scan splits tags only on real brackets, though: a tag closed with an entity (`&gt;`), or with a `>` inside a
+    quoted value, isn't found and goes out as typed, while `lookalike_tags`, which reads those, still gives the copy
+    its note (#16563).
 
     Only for the request on its way to a model with `needs_sealed_system_blocks` (`SEALED_SYSTEM_OPEN`), and only for
     the user's own text: the stored text is never changed.
