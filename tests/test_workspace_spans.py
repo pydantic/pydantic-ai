@@ -21,6 +21,7 @@ from pydantic_ai.workspaces import (
     ReadOnlyWorkspace,
     UnavailableWorkspace,
     Workspace,
+    WorkspaceReadOnlyError,
     WorkspaceUnavailableError,
 )
 
@@ -100,8 +101,13 @@ async def test_operations_are_traced(tmp_path: Path, instrumented: Instrumented)
             {'name': 'workspace realpath', 'status': 'UNSET', 'file.path': '<root>/docs'},
             {'name': 'workspace exists', 'status': 'UNSET', 'file.path': '<root>/missing.txt'},
             {'name': 'workspace remove', 'status': 'UNSET', 'file.path': '<root>/docs'},
-            {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 3},
-            {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 4},
+            {
+                'name': 'workspace run',
+                'status': 'UNSET',
+                'process.command_args': ('sh', '-c', 'exit 3'),
+                'process.exit.code': 3,
+            },
+            {'name': 'workspace run', 'status': 'UNSET', 'process.command_line': 'exit 4', 'process.exit.code': 4},
         ]
     )
     # Every operation names the workspace's provider and id.
@@ -201,6 +207,43 @@ async def test_a_failed_call_is_an_error_without_its_message(tmp_path: Path, ins
         assert span.status.description is None
         for event in span.events:
             assert 'exception.message' not in (event.attributes or {})
+
+
+class _UnreachableWorkingDir(LocalWorkspaceBackend):
+    """A backend that can't find its working directory, as a sandbox that fails to start."""
+
+    async def working_dir(self) -> str:
+        raise ConnectionError('sandbox did not start')
+
+
+async def test_a_call_that_fails_before_the_backend_is_one_span(tmp_path: Path, instrumented: Instrumented) -> None:
+    """A call a wrapper refuses, and one whose path can't be resolved, are each one span with the error."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['fail']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def fail(ctx: RunContext[object]) -> str:
+        with pytest.raises(WorkspaceReadOnlyError):
+            await ctx.workspace.write_text(str(tmp_path / 'notes.txt'), 'data')
+        with pytest.raises(ConnectionError):
+            await ctx.workspace.read_bytes('notes.txt')
+        return 'failed'
+
+    await agent.run('go', workspace=ReadOnlyWorkspace(Workspace(_UnreachableWorkingDir(tmp_path))))
+
+    # The path is left out when it can't be resolved: the call itself fails the same way.
+    assert workspace_spans(exporter, tmp_path) == snapshot(
+        [
+            {
+                'name': 'workspace write_bytes',
+                'status': 'ERROR',
+                'file.path': '<root>/notes.txt',
+                'file.size': 4,
+                'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceReadOnlyError',
+            },
+            {'name': 'workspace read_bytes', 'status': 'ERROR', 'error.type': 'ConnectionError'},
+        ]
+    )
 
 
 async def test_nothing_is_traced_without_instrumentation_or_outside_the_run(
