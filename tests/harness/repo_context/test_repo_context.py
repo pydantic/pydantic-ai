@@ -2914,7 +2914,7 @@ async def test_autoload_works_with_an_authority_of_override_without_configured_r
     class OldStyle(WrapperWorkspace):
         # An override written before `configured_roots` existed.
         async def authority_of(self, path: str) -> Authority:  # pyright: ignore[reportIncompatibleMethodOverride]
-            return 'operator'
+            return 'user'
 
     (tmp_path / 'AGENTS.md').write_text('rules')
     captured: list[str | None] = []
@@ -2928,4 +2928,5 @@ async def test_autoload_works_with_an_authority_of_override_without_configured_r
     await Agent(FunctionModel(stream_function=stream), capabilities=[RepoContext(nested_traversal=False)]).run(
         'go', workspace=OldStyle(Workspace(LocalWorkspaceBackend(tmp_path)))
     )
-    assert captured[0] is not None and 'rules' in captured[0]
+    # The override's `'user'` keeps the working directory's file out of the instructions; a plain workspace has it in.
+    assert 'rules' not in (captured[0] or '')
