@@ -33,7 +33,7 @@ from pydantic_ai._framing import lookalike_frame_note
 from pydantic_ai.capabilities import FileUnderstanding, Instrumentation, ModelFallback
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
 from pydantic_ai.messages import sanitize_messages
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, download_item
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -44,7 +44,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from .conftest import IsStr, try_import
-from .models.conftest import scale_download_limits, serve_text_files
+from .models.conftest import scale_download_limits, serve_images, serve_text_files
 
 with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -725,6 +725,39 @@ async def test_text_documents_by_url_are_refused_past_the_download_limits(
         await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
 
     assert str(exc_info.value) == error
+
+
+async def test_files_a_fallback_model_downloads_share_the_request_total(monkeypatch: pytest.MonkeyPatch):
+    """The fallback model's own downloads charge the total `FileUnderstanding` opened, not a total per describing run.
+
+    A fallback such as `GoogleModel` on the Gemini API downloads a URL itself. Three 1 KiB images each fit in a total
+    of 2560 bytes, but not together.
+
+    Not a VCR test: the files are served locally, and the fallback model downloads them as such a model would.
+    """
+    if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
+        pytest.skip('Agent.run() requires asyncio')
+    images = serve_images(monkeypatch)
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
+
+    async def download_and_describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        part = messages[-1].parts[-1]
+        assert isinstance(part, UserPromptPart)
+        [item] = part.content
+        assert isinstance(item, ImageUrl)
+        await download_item(item, data_format='bytes')
+        return ModelResponse(parts=[TextPart('A description.')])  # pragma: no cover
+
+    text_only = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),  # pragma: no cover
+        profile=ModelProfile(supports_image_input=False),
+    )
+    agent = Agent(
+        text_only, capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(download_and_describe))]
+    )
+
+    with pytest.raises(ValueError, match='exceed the total of 2560 bytes'):
+        await agent.run(images)
 
 
 @pytest.mark.skipif(not imports_successful(), reason='anthropic or google not installed')
