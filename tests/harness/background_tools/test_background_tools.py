@@ -101,7 +101,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
 )
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness import BackgroundTools, CodeMode, RunningCalls, SubAgents
+from pydantic_ai_harness import BackgroundTools, CodeMode, RunningCall, RunningCalls, SubAgents
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -3110,8 +3110,8 @@ class TestRunningCalls:
         assert not _ack_seen(result.all_messages())
         assert _results(result.all_messages()) == []
         assert calls.live() == ()
-        assert calls.background('call_fast') is False
-        assert calls.background('unknown') is False
+        assert calls.background(RunningCall('call_fast', 'fast', False)) is False
+        assert calls.background(RunningCall('unknown', 'fast', False)) is False
 
     async def test_foreground_error_and_retry_unchanged_when_completion_wins(self) -> None:
         calls = RunningCalls()
@@ -3167,15 +3167,17 @@ class TestRunningCalls:
             run_task = asyncio.create_task(agent.run('go'))
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
-            assert calls.live() == (('call_1', 'slow', False),)
-            assert calls.background('call_1') is True
-            assert calls.live() == (('call_1', 'slow', True),)
+            live = calls.live()
+            assert live == (RunningCall('call_1', 'slow', False),)
+            [call_snapshot] = live
+            assert calls.background(call_snapshot) is True
+            assert calls.live() == (RunningCall('call_1', 'slow', True),)
             # Repeated calls are idempotent and return False.
-            assert calls.background('call_1') is False
+            assert calls.background(call_snapshot) is False
 
             await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert invocations == 1
-            assert calls.live() == (('call_1', 'slow', True),)
+            assert calls.live() == (RunningCall('call_1', 'slow', True),)
 
             release.set()
             result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
@@ -3190,7 +3192,7 @@ class TestRunningCalls:
         assert delivered[0].content == 'slow-value'
         assert result.usage.tool_calls == 1
         assert calls.live() == ()
-        assert calls.background('call_1') is False
+        assert calls.background(call_snapshot) is False
 
     async def test_backgrounded_call_failure_follows_background_path(self) -> None:
         calls = RunningCalls()
@@ -3211,7 +3213,8 @@ class TestRunningCalls:
 
         run_task = asyncio.create_task(agent.run('go'))
         await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        assert calls.background('call_f') is True
+        [call_f] = calls.live()
+        assert calls.background(call_f) is True
         await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
         release.set()
         result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
@@ -3259,7 +3262,8 @@ class TestRunningCalls:
 
         run_task = asyncio.create_task(agent.run('go'))
         await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        assert calls.background('call_r1') is True
+        [call_r1] = calls.live()
+        assert calls.background(call_r1) is True
         await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
         release_first.set()
         result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
@@ -3295,7 +3299,7 @@ class TestRunningCalls:
         with no_leaked_tasks():
             run_task = asyncio.create_task(agent.run('go', cancellation_token=token))
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            assert calls.live() == (('call_c1', 'slow', False),)
+            assert calls.live() == (RunningCall('call_c1', 'slow', False),)
             token.cancel()
             with pytest.raises(RunCancelled):
                 await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
@@ -3403,7 +3407,8 @@ class TestRunningCalls:
         with no_leaked_tasks():
             run_task = asyncio.create_task(agent.run('go', cancellation_token=token))
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            assert calls.background('call_bg_cancel') is True
+            [bg_call] = calls.live()
+            assert calls.background(bg_call) is True
             await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
             token.cancel()
             with pytest.raises(RunCancelled):
@@ -3462,8 +3467,10 @@ class TestRunningCalls:
         await asyncio.wait_for(fast_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
         await asyncio.wait_for(slow_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
-        assert set(calls.live()) == {('c_fast', 'fast', False), ('c_slow', 'slow', False)}
-        assert calls.background('c_slow') is True
+        live = calls.live()
+        assert set(live) == {RunningCall('c_fast', 'fast', False), RunningCall('c_slow', 'slow', False)}
+        slow_call = next(call for call in live if call.call_id == 'c_slow')
+        assert calls.background(slow_call) is True
         release_fast.set()
 
         result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
@@ -3515,7 +3522,8 @@ class TestRunningCalls:
 
                 async def trigger() -> None:
                     await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-                    assert calls.background('call_steer') is True
+                    [steer_call] = calls.live()
+                    assert calls.background(steer_call) is True
                     run.enqueue('urgent steering')
 
                 async with anyio.create_task_group() as group:
@@ -3538,13 +3546,13 @@ class TestRunningCalls:
         calls = RunningCalls()
 
         # 1. Output tool: never appears in RunningCalls.
-        output_saw_live: list[tuple[tuple[str, str, bool], ...]] = []
+        output_saw_live: list[tuple[RunningCall, ...]] = []
         output_bg_result: list[bool] = []
 
         def finish_output(ctx: RunContext[None], value: str) -> str:
             output_saw_live.append(calls.live())
             assert ctx.tool_call_id is not None
-            output_bg_result.append(calls.background(ctx.tool_call_id))
+            output_bg_result.append(calls.background(RunningCall(ctx.tool_call_id, 'finish_output', False)))
             return value
 
         def output_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -3563,7 +3571,7 @@ class TestRunningCalls:
         assert output_bg_result == [False]
 
         # 2. Sequential tool: ineligible.
-        seq_saw_live: list[tuple[tuple[str, str, bool], ...]] = []
+        seq_saw_live: list[tuple[RunningCall, ...]] = []
         seq_bg_result: list[bool] = []
 
         def seq_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -3576,7 +3584,7 @@ class TestRunningCalls:
         @seq_agent.tool_plain(sequential=True)
         async def seq_tool() -> str:
             seq_saw_live.append(calls.live())
-            seq_bg_result.append(calls.background('call_seq'))
+            seq_bg_result.append(calls.background(RunningCall('call_seq', 'seq_tool', False)))
             return 'seq-ok'
 
         await seq_agent.run('go')
@@ -3595,7 +3603,7 @@ class TestRunningCalls:
 
         @plain_agent.tool_plain
         async def plain() -> str:
-            run_seq_saw.append(calls.background('call_p'))
+            run_seq_saw.append(calls.background(RunningCall('call_p', 'plain', False)))
             return 'ok'
 
         with ToolManager.parallel_execution_mode('sequential'):
@@ -3603,7 +3611,7 @@ class TestRunningCalls:
         assert run_seq_saw == [False]
 
         # 4. Realtime session: ineligible.
-        rt_saw_live: list[tuple[tuple[str, str, bool], ...]] = []
+        rt_saw_live: list[tuple[RunningCall, ...]] = []
         rt_bg_result: list[bool] = []
         connection = _BackgroundRealtimeConnection()
         model = _BackgroundRealtimeModel(connection)
@@ -3612,7 +3620,7 @@ class TestRunningCalls:
         @rt_agent.tool_plain
         async def structured() -> str:
             rt_saw_live.append(calls.live())
-            rt_bg_result.append(calls.background('tc1'))
+            rt_bg_result.append(calls.background(RunningCall('tc1', 'structured', False)))
             return 'rt-ok'
 
         async with rt_agent.realtime(model).session() as session:
@@ -3647,7 +3655,7 @@ class TestRunningCalls:
 
     async def test_delegated_sub_agent_calls_excluded_from_main_running_calls(self) -> None:
         calls = RunningCalls()
-        child_saw_live: list[tuple[tuple[str, str, bool], ...]] = []
+        child_saw_live: list[tuple[RunningCall, ...]] = []
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             has_return = any(
@@ -3681,7 +3689,7 @@ class TestRunningCalls:
         result = await agent.run('top')
         assert result.output == 'done'
         # Inside the child run, `leaf` is not registered on the main run's `RunningCalls`.
-        assert all(call_id != 'child_call' for snapshot_live in child_saw_live for call_id, _, _ in snapshot_live)
+        assert all(call.call_id != 'child_call' for snapshot_live in child_saw_live for call in snapshot_live)
         assert calls.live() == ()
 
     async def test_duplicate_call_id_across_steps_and_combine_preserve_calls(self) -> None:
@@ -3725,7 +3733,8 @@ class TestRunningCalls:
 
         run_task = asyncio.create_task(agent.run('go'))
         await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        assert calls.background('dup') is True
+        [dup_call] = calls.live()
+        assert calls.background(dup_call) is True
         result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
         assert result.output == 'done'
         assert calls.live() == ()
@@ -3787,16 +3796,16 @@ class TestRunningCalls:
 
         run_task = asyncio.create_task(agent.run('go'))
         await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        assert calls.background('call_adopt_cancel') is True
+        [adopt_call] = calls.live()
+        assert calls.background(adopt_call) is True
         result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
         assert result.output == 'done'
         await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
         assert completed is False
         assert calls.live() == ()
 
-    async def test_token_rejects_stale_call_id_reuse(self) -> None:
+    async def test_snapshot_rejects_stale_call_id_reuse(self) -> None:
         calls = RunningCalls()
-        assert calls.token('missing') is None
         first_started = asyncio.Event()
         first_release = asyncio.Event()
         second_started = asyncio.Event()
@@ -3833,17 +3842,17 @@ class TestRunningCalls:
 
         run_task = asyncio.create_task(agent.run('go'))
         await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        first_token = calls.token('same_id')
-        assert first_token is not None
+        [first_call] = calls.live()
+        assert first_call == RunningCall('same_id', 'step', False)
         first_release.set()
         await asyncio.wait_for(second_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        second_token = calls.token('same_id')
-        assert second_token is not None and second_token != first_token
-        # Stale token from the first invocation must not promote the replacement call reusing `same_id`.
-        assert calls.background('same_id', token=first_token) is False
-        assert calls.live() == (('same_id', 'step', False),)
-        assert calls.background('same_id', token=second_token) is True
+        [second_call] = calls.live()
+        # A stale snapshot from the first invocation or a hand-built copy must not promote the replacement call.
+        assert calls.background(first_call) is False
+        assert calls.background(RunningCall('same_id', 'step', False)) is False
+        assert calls.live() == (RunningCall('same_id', 'step', False),)
+        assert calls.background(second_call) is True
         second_release.set()
         result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
         assert result.output == 'done'
-        assert calls.token('same_id') is None
+        assert calls.live() == ()

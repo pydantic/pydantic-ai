@@ -157,16 +157,16 @@ calls = RunningCalls()
 agent = Agent('openai:gpt-5.6-sol', capabilities=[BackgroundTools(calls=calls)])
 
 # While a foreground tool runs:
-for call_id, tool_name, backgrounded in calls.live():
-    if not backgrounded:
-        calls.background(call_id)
+for call in calls.live():
+    if not call.backgrounded:
+        calls.background(call)
 ```
 
-`calls.live()` lists each running eligible foreground call and each call moved to the background that has not
-finished yet. `calls.token(call_id)` returns a per-invocation token you can pass to
-`calls.background(call_id, token=...)` when a UI awaits user input so a later call reusing the same ID is not
-promoted by mistake. `calls.background(call_id)` returns `True` only on the first accepted request; unknown, completed,
-already-backgrounded, or ineligible calls (output tools, sequential tools or sequential runs, realtime sessions,
+`calls.live()` returns a `RunningCall` snapshot (`call_id`, `tool_name`, `backgrounded`) for each running eligible
+foreground call and each call moved to the background that has not finished yet. Each snapshot carries its invocation
+identity, so passing a snapshot to `calls.background(call)` after a UI prompt automatically rejects a later call that
+reused the same ID. `calls.background(call)` returns `True` only on the first accepted request; unknown, completed,
+already-backgrounded, superseded, or ineligible calls (output tools, sequential tools or sequential runs, realtime sessions,
 durable runs, nested tool dispatches, and delegated sub-agent runs) return `False`. When the request wins, the
 same task is transferred to `ctx.in_flight`, the model receives the started receipt immediately, and the final
 result arrives once as a `BackgroundToolResultPart`.
@@ -355,7 +355,7 @@ agent = Agent.from_file('agent.yaml', custom_capability_types=[BackgroundTools])
 
 ## API
 
-`BackgroundTools`, `BackgroundToolResultPart`, and `RunningCalls` are exported from
+`BackgroundTools`, `BackgroundToolResultPart`, `RunningCall`, and `RunningCalls` are exported from
 `pydantic_ai_harness.background_tools`. See the
 [docs page](https://pydantic.dev/docs/ai/harness/background-tools/#api-reference) for signatures
 and defaults.

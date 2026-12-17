@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from .ask_user import AskUser
     from .aws_lambda import AWSLambdaDurability
     from .azure_durable_task import AzureDurableTaskDurability
-    from .background_tools import BackgroundTools, RunningCalls
+    from .background_tools import BackgroundTools, RunningCall, RunningCalls
     from .bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
     from .boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
     from .boxlite_sandbox import BoxLiteSandbox, BoxLiteSandboxBackend
@@ -317,6 +317,7 @@ __all__ = [
     'Researcher',
     'ResetCompaction',
     'RestateChangedInstructions',
+    'RunningCall',
     'RunningCalls',
     'Slack',
     'Timers',
@@ -500,6 +501,7 @@ _LAZY_EXPORTS = {
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
     'RestateChangedInstructions': 'system_reminders',
+    'RunningCall': 'background_tools',
     'RunningCalls': 'background_tools',
     'Slack': 'slack',
     'Timers': 'timers',

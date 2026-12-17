@@ -41,7 +41,7 @@ from pydantic_ai.workspaces import (
     WorkspaceError,
 )
 from pydantic_ai.workspaces.workspace import workspace_layers
-from pydantic_ai_harness.background_tools import RunningCalls
+from pydantic_ai_harness.background_tools import RunningCall, RunningCalls
 from pydantic_ai_harness.coder import MAX_IMAGE_SIDE
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.step_persistence import StepStore
@@ -333,7 +333,8 @@ class BackgroundCandidate:
     name: str
     label: str
     detail: str
-    token: int | None = None
+    generation: int | None = None
+    call: RunningCall | None = None
 
 
 class Tasks:
@@ -562,20 +563,16 @@ class Tasks:
             if r.status == 'running' and not r.background and r.parent_id is None and r.id not in self._prompts
         ]
 
-    def _live_tools(self) -> list[tuple[str, str, bool]]:
+    def _live_tools(self) -> list[RunningCall]:
         """Running tool calls tracked by `self.calls`, excluding the delegation tool `self.owner` owns."""
         if self.calls is None:
             return []
         delegate_name = self.delegate_tool()
-        return [
-            (call_id, tool_name, backgrounded)
-            for call_id, tool_name, backgrounded in self.calls.live()
-            if tool_name != delegate_name
-        ]
+        return [call for call in self.calls.live() if call.tool_name != delegate_name]
 
-    def _foreground_tools(self) -> list[tuple[str, str]]:
+    def _foreground_tools(self) -> list[RunningCall]:
         """Eligible foreground tool calls that Ctrl+B can move to the background."""
-        return [(call_id, tool_name) for call_id, tool_name, backgrounded in self._live_tools() if not backgrounded]
+        return [call for call in self._live_tools() if not call.backgrounded]
 
     def background_candidates(self) -> tuple[BackgroundCandidate, ...]:
         """Eligible foreground tasks and tool calls that Ctrl+B can move to the background."""
@@ -596,16 +593,16 @@ class Tasks:
                     name=name,
                     label=f'Task: {name} [{record.id[:8]}]',
                     detail='\n'.join(detail_lines),
-                    token=record.generation,
+                    generation=record.generation,
                 )
             )
-        for call_id, tool_name in self._foreground_tools():
-            clean_name = terminal_text(tool_name, keep='')
-            clean_id = terminal_text(call_id[:8], keep='')
+        for call in self._foreground_tools():
+            clean_name = terminal_text(call.tool_name, keep='')
+            clean_id = terminal_text(call.call_id[:8], keep='')
             candidates.append(
                 BackgroundCandidate(
                     kind='tool',
-                    id=call_id,
+                    id=call.call_id,
                     name=clean_name,
                     label=f'Tool: {clean_name} [{clean_id}]',
                     detail=(
@@ -613,7 +610,7 @@ class Tasks:
                         'Moves the running call to the background without restarting it; '
                         'its result arrives automatically.'
                     ),
-                    token=self.calls.token(call_id) if self.calls is not None else None,
+                    call=call,
                 )
             )
         return tuple(candidates)
@@ -624,7 +621,7 @@ class Tasks:
             record is None
             or record.status != 'running'
             or record.background
-            or (candidate.token is not None and record.generation != candidate.token)
+            or (candidate.generation is not None and record.generation != candidate.generation)
         ):
             return False, 'No foreground tasks. /tasks opens the task inspector.'
         try:
@@ -638,7 +635,7 @@ class Tasks:
         if candidate.kind == 'task':
             _, message = self._background_task(candidate)
             return message
-        if self.calls is not None and self.calls.background(candidate.id, token=candidate.token):
+        if self.calls is not None and candidate.call is not None and self.calls.background(candidate.call):
             return f'Moved `{candidate.name}` to background.'
         return 'No foreground tasks. /tasks opens the task inspector.'
 
@@ -651,7 +648,7 @@ class Tasks:
                 moved, _ = self._background_task(candidate)
                 if moved:
                     moved_tasks += 1
-            elif self.calls is not None and self.calls.background(candidate.id, token=candidate.token):
+            elif self.calls is not None and candidate.call is not None and self.calls.background(candidate.call):
                 moved_tools.append(candidate.name)
         if moved_tasks and moved_tools:
             return f'Moved {moved_tasks} task(s) and {len(moved_tools)} tool(s) to background. /tasks to inspect.'
@@ -679,9 +676,9 @@ class Tasks:
         if not tools:
             return self._promote_tasks(running)
         if not any(record.backgroundable for record in running) and len(tools) == 1:
-            call_id, tool_name = tools[0]
-            if self.calls is not None and self.calls.background(call_id):
-                return f'Moved `{terminal_text(tool_name, keep="")}` to background.'
+            call = tools[0]
+            if self.calls is not None and self.calls.background(call):
+                return f'Moved `{terminal_text(call.tool_name, keep="")}` to background.'
             return 'No foreground tasks. /tasks opens the task inspector.'
         if self.request_picker is not None:
             status = self.request_picker()
@@ -709,8 +706,8 @@ class Tasks:
     def rows(self, glyph: str) -> tuple[str, ...]:
         rows, has_tasks = self._task_rows(glyph)
         live_tools = self._live_tools()
-        rows.extend(self._tool_panel_row(call_id, name, glyph=glyph) for call_id, name, bg in live_tools if bg)
-        if has_tasks or any(not bg for _, _, bg in live_tools):
+        rows.extend(self._tool_panel_row(call, glyph=glyph) for call in live_tools if call.backgrounded)
+        if has_tasks or any(not call.backgrounded for call in live_tools):
             rows.append(self._panel_hint(has_tasks=has_tasks))
         return tuple(rows)
 
@@ -738,11 +735,11 @@ class Tasks:
             f'{theme.sgr(state_color)}{terminal_text(state or "")}{muted}{suffix}\x1b[0m'
         )
 
-    def _tool_panel_row(self, call_id: str, tool_name: str, *, glyph: str) -> str:
+    def _tool_panel_row(self, call: RunningCall, *, glyph: str) -> str:
         """One backgrounded tool call's status row in the live panel."""
         accent, info, muted = theme.sgr(theme.ACCENT), theme.sgr(theme.INFO), theme.sgr(theme.MUTED)
-        clean_name = terminal_text(tool_name, keep='')
-        clean_id = terminal_text(call_id[:8], keep='')
+        clean_name = terminal_text(call.tool_name, keep='')
+        clean_id = terminal_text(call.call_id[:8], keep='')
         return f'{accent}{glyph} {info}{clean_name} {muted}[{clean_id}] · background\x1b[0m'
 
     def _panel_hint(self, *, has_tasks: bool = True) -> str:
@@ -751,7 +748,7 @@ class Tasks:
         tools = self._foreground_tools()
         can_background = bool(tools) or any(record.backgroundable for record in self._foreground_tasks())
         if not has_tasks:
-            target = f' {terminal_text(tools[0][1], keep="")}' if len(tools) == 1 else ''
+            target = f' {terminal_text(tools[0].tool_name, keep="")}' if len(tools) == 1 else ''
             return f'{accent}Ctrl+B{muted} background{target}\x1b[0m'
         hint = f'{accent}/tasks{muted} inspect'
         if can_background:

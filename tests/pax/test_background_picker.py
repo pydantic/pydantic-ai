@@ -17,7 +17,7 @@ from termflow.tui.menu import MenuResult
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_harness.background_tools import BackgroundTools, RunningCalls
+from pydantic_ai_harness.background_tools import BackgroundTools, RunningCall, RunningCalls
 from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax.app import open_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
@@ -57,15 +57,15 @@ class _StubCalls(RunningCalls):
         self.accept = accept
         self.requested: list[str] = []
 
-    def live(self) -> tuple[tuple[str, str, bool], ...]:
-        return tuple(self.entries)
+    def live(self) -> tuple[RunningCall, ...]:
+        return tuple(RunningCall(cid, name, bg) for cid, name, bg in self.entries)
 
-    def background(self, call_id: str, *, token: int | None = None) -> bool:
-        self.requested.append(call_id)
+    def background(self, call: RunningCall) -> bool:
+        self.requested.append(call.call_id)
         if not self.accept:
             return False
         for idx, (cid, name, bg) in enumerate(self.entries):
-            if cid == call_id and not bg:
+            if cid == call.call_id and not bg:
                 self.entries[idx] = (cid, name, True)
                 return True
         return False
@@ -328,10 +328,15 @@ async def test_background_picker_menu_and_actions(monkeypatch: pytest.MonkeyPatc
     running_record = task(task_id='live-gen-1')
     ui_all.owner.records[running_record.id] = running_record
     [stale_gen_task] = [c for c in ui_all.background_candidates() if c.id == running_record.id]
-    assert stale_gen_task.token == running_record.generation
+    assert stale_gen_task.generation == running_record.generation
     running_record.generation += 1
     stale_tool = BackgroundCandidate(
-        kind='tool', id='missing', name='run_command', label='Tool: run_command', detail=''
+        kind='tool',
+        id='missing',
+        name='run_command',
+        label='Tool: run_command',
+        detail='',
+        call=RunningCall('missing', 'run_command', False),
     )
     assert ui_all.background_candidate(stale_task) == 'No foreground tasks. /tasks opens the task inspector.'
     assert ui_all.background_candidate(stale_gen_task) == 'No foreground tasks. /tasks opens the task inspector.'
@@ -565,10 +570,10 @@ async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
                 await asyncio.wait_for(notice_painted.wait(), timeout=READINESS_WAIT_TIMEOUT)
                 assert editor.notice == 'Moved `slow_a` to background.'
                 assert 'Moved `slow_a` to background.' in notices_painted
-                assert ('call_a', 'slow_a', True) in shell.tasks.calls.live()
-                assert ('call_b', 'slow_b', False) in shell.tasks.calls.live()
+                assert RunningCall('call_a', 'slow_a', True) in shell.tasks.calls.live()
+                assert RunningCall('call_b', 'slow_b', False) in shell.tasks.calls.live()
             else:
-                assert all(not bg for _, _, bg in shell.tasks.calls.live())
+                assert all(not call.backgrounded for call in shell.tasks.calls.live())
 
             release_tools.set()
             outcome = await asyncio.wait_for(turn_task, timeout=READINESS_WAIT_TIMEOUT)
@@ -716,13 +721,13 @@ async def test_second_ctrl_b_while_picker_pending_is_noop_through_terminal_chord
             editor.feed('ctrl-b')
             assert editor.notice == 'Background picker already opening.'
             # Neither tool was backgrounded by the second Ctrl+B.
-            assert all(not bg for _, _, bg in shell.tasks.calls.live())
+            assert all(not call.backgrounded for call in shell.tasks.calls.live())
 
             await asyncio.wait_for(picker_entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
             # Pressing Ctrl+B again while the picker overlay is active also stays a no-op.
             editor.feed('ctrl-b')
             assert editor.notice == 'Background picker already opening.'
-            assert all(not bg for _, _, bg in shell.tasks.calls.live())
+            assert all(not call.backgrounded for call in shell.tasks.calls.live())
 
             picker_release.set()
             release_tools.set()
@@ -819,7 +824,7 @@ async def test_picker_does_not_promote_replacement_when_call_id_is_reused(
 
         picker_continue.set()
         message = await asyncio.wait_for(picker_task, timeout=READINESS_WAIT_TIMEOUT)
-        assert calls.live() == (('dup', 'dup_tool', False),)
+        assert calls.live() == (RunningCall('dup', 'dup_tool', False),)
         assert 'No foreground tasks' in message
 
         replacement_release.set()
@@ -841,13 +846,13 @@ async def test_background_task_rejects_finished_already_backgrounded_and_non_bac
         ui.owner.records[record.id] = record
 
     finished_cand = BackgroundCandidate(
-        kind='task', id=finished.id, name='worker', label='Task: worker', detail='', token=finished.generation
+        kind='task', id=finished.id, name='worker', label='Task: worker', detail='', generation=finished.generation
     )
     already_bg_cand = BackgroundCandidate(
-        kind='task', id=already_bg.id, name='worker', label='Task: worker', detail='', token=already_bg.generation
+        kind='task', id=already_bg.id, name='worker', label='Task: worker', detail='', generation=already_bg.generation
     )
     non_bg_cand = BackgroundCandidate(
-        kind='task', id=non_bg.id, name='worker', label='Task: worker', detail='', token=non_bg.generation
+        kind='task', id=non_bg.id, name='worker', label='Task: worker', detail='', generation=non_bg.generation
     )
     tool_cand = ui.background_candidates()[0]
 

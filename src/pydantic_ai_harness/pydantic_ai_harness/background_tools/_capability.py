@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import count
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
+from weakref import WeakKeyDictionary
 
 import anyio
 import anyio.lowlevel
@@ -52,7 +53,7 @@ from pydantic_ai_harness._background_completion import BackgroundToolResultPart,
 from pydantic_ai_harness.sub_agents._toolset import delegation_depth
 
 if TYPE_CHECKING:
-    from pydantic_ai.capabilities import WrapToolExecuteHandler
+    from pydantic_ai.capabilities import WrapRunHandler, WrapToolExecuteHandler
     from pydantic_ai.run import AgentRunResult
     from pydantic_ai.tool_manager import ToolManager
 
@@ -394,6 +395,16 @@ def _raise_failure(tool_name: str, error: BaseException) -> NoReturn:
     raise error
 
 
+@dataclass(frozen=True)
+class RunningCall:
+    """Snapshot of one running tool call returned by `RunningCalls.live()`."""
+
+    call_id: str
+    tool_name: str
+    backgrounded: bool
+    _token: int = field(default=0, init=False, repr=False, compare=False)
+
+
 @dataclass
 class _TrackedCall:
     """One foreground call tracked by `RunningCalls`, raced against a request to move it to the background."""
@@ -405,6 +416,50 @@ class _TrackedCall:
     request: asyncio.Event = field(default_factory=asyncio.Event)  # noqa: TID251
     backgrounded: bool = False
 
+    def snapshot(self) -> RunningCall:
+        call = RunningCall(call_id=self.call_id, tool_name=self.tool_name, backgrounded=self.backgrounded)
+        object.__setattr__(call, '_token', self.token)
+        return call
+
+
+class _CallRegistry:
+    """Internal per-handle registry backing `RunningCalls`."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, _TrackedCall] = {}
+        self.tokens = count(1)
+
+    def track(self, call: ToolCallPart, handler: WrapToolExecuteHandler, args: dict[str, Any]) -> _TrackedCall | None:
+        if call.tool_call_id in self.entries:
+            return None
+        scoped = ScopedTask(handler(args))
+        entry = _TrackedCall(
+            call_id=call.tool_call_id,
+            tool_name=call.tool_name,
+            scoped=scoped,
+            token=next(self.tokens),
+        )
+        self.entries[entry.call_id] = entry
+        scoped.task.add_done_callback(lambda _: self.discard(entry))
+        return entry
+
+    def discard(self, entry: _TrackedCall) -> None:
+        if self.entries.get(entry.call_id) is entry:
+            del self.entries[entry.call_id]
+
+
+_CALL_REGISTRIES: WeakKeyDictionary[RunningCalls, _CallRegistry] = WeakKeyDictionary()
+
+
+def _track_call(
+    calls: RunningCalls, call: ToolCallPart, handler: WrapToolExecuteHandler, args: dict[str, Any]
+) -> _TrackedCall | None:
+    return _CALL_REGISTRIES[calls].track(call, handler, args)
+
+
+def _untrack_call(calls: RunningCalls, entry: _TrackedCall) -> None:
+    _CALL_REGISTRIES[calls].discard(entry)
+
 
 class RunningCalls:
     """Handle for inspecting a run's eligible foreground tool calls and moving one to the background.
@@ -414,53 +469,27 @@ class RunningCalls:
     """
 
     def __init__(self) -> None:
-        self._entries: dict[str, _TrackedCall] = {}
-        self._tokens = count(1)
+        _CALL_REGISTRIES[self] = _CallRegistry()
 
-    def live(self) -> tuple[tuple[str, str, bool], ...]:
-        """Return `(call_id, tool_name, backgrounded)` for each currently running eligible call."""
-        return tuple(
-            (entry.call_id, entry.tool_name, entry.backgrounded)
-            for entry in self._entries.values()
-            if not entry.scoped.task.done()
-        )
+    def live(self) -> tuple[RunningCall, ...]:
+        """Return a snapshot of each currently running eligible call."""
+        registry = _CALL_REGISTRIES[self]
+        return tuple(entry.snapshot() for entry in registry.entries.values() if not entry.scoped.task.done())
 
-    def token(self, call_id: str) -> int | None:
-        """Return a stable per-invocation token for `call_id` while it is live, or `None`."""
-        entry = self._entries.get(call_id)
-        if entry is None or entry.scoped.task.done():
-            return None
-        return entry.token
+    def background(self, call: RunningCall) -> bool:
+        """Request that `call` move to the background; return `True` only on the first accepted request.
 
-    def background(self, call_id: str, *, token: int | None = None) -> bool:
-        """Request that `call_id` move to the background; return `True` only on the first accepted request.
-
-        When `token` is given, return `False` if `call_id` now refers to a different invocation.
+        Returns `False` if `call` is unknown, already backgrounded, finished, or from a superseded invocation.
         """
-        entry = self._entries.get(call_id)
+        registry = _CALL_REGISTRIES[self]
+        entry = registry.entries.get(call.call_id)
         if (
-            entry is None
-            or entry.backgrounded
-            or entry.scoped.task.done()
-            or (token is not None and entry.token != token)
+            entry is None or entry.backgrounded or entry.scoped.task.done() or entry.token != call._token  # pyright: ignore[reportPrivateUsage]
         ):
             return False
         entry.backgrounded = True
         entry.request.set()
         return True
-
-    def _has(self, call_id: str) -> bool:
-        return call_id in self._entries
-
-    def _next_token(self) -> int:
-        return next(self._tokens)
-
-    def _register(self, entry: _TrackedCall) -> None:
-        self._entries[entry.call_id] = entry
-
-    def _discard(self, entry: _TrackedCall) -> None:
-        if self._entries.get(entry.call_id) is entry:
-            del self._entries[entry.call_id]
 
 
 @dataclass
@@ -566,6 +595,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     Their `tool_calls` reservations are not released yet. Other work in the registry can share their kind, so a pause
     or pending model response waits for or cancels only these.
     """
+    _adopted: dict[str, _TrackedCall] = field(
+        default_factory=dict[str, _TrackedCall], init=False, repr=False, compare=False
+    )
+    """Adopted foreground calls by their work ID, so teardown cancels any whose registry task never started."""
     _completed: list[_Completion] = field(default_factory=list[_Completion], init=False, repr=False, compare=False)
     """Finished calls in completion order, not delivered yet: `after_node_run` takes them at the node boundary."""
     _failed: bool = field(default=False, init=False, repr=False, compare=False)
@@ -708,9 +741,9 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             if (
                 self.calls is not None
                 and self._can_background_live(ctx, tool_def)
-                and not self.calls._has(call.tool_call_id)  # pyright: ignore[reportPrivateUsage]
+                and (entry := _track_call(self.calls, call, handler, args)) is not None
             ):
-                return await self._run_with_background_handle(ctx, call, args, handler)
+                return await self._run_with_background_handle(ctx, call, args, handler, entry)
             return await handler(args)
 
         return self._start_background(ctx, call, args, handler)
@@ -721,18 +754,11 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         call: ToolCallPart,
         args: dict[str, Any],
         handler: WrapToolExecuteHandler,
+        entry: _TrackedCall,
     ) -> Any:
         calls = self.calls
         assert calls is not None
-        scoped = ScopedTask(handler(args))
-        entry = _TrackedCall(
-            call_id=call.tool_call_id,
-            tool_name=call.tool_name,
-            scoped=scoped,
-            token=calls._next_token(),  # pyright: ignore[reportPrivateUsage]
-        )
-        calls._register(entry)  # pyright: ignore[reportPrivateUsage]
-        scoped.task.add_done_callback(lambda _: calls._discard(entry))  # pyright: ignore[reportPrivateUsage]
+        scoped = entry.scoped
         request_task = asyncio.create_task(entry.request.wait())
         adopted = False
         try:
@@ -745,7 +771,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         finally:
             await cancel_and_drain(request_task)
             if not adopted:
-                calls._discard(entry)  # pyright: ignore[reportPrivateUsage]
+                _untrack_call(calls, entry)
                 if not scoped.task.done():
                     if in_cancelled_anyio_scope():
                         await scoped.wait()
@@ -774,10 +800,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         execute: Callable[[], Awaitable[Any]] = (
             adopted.scoped.result if adopted is not None else partial(_execute_traced, ctx, call, handler, args)
         )
-        run = self._background_run(ctx, call, execute, dispatched, work_id, adopted=adopted)
+        run = self._background_run(ctx, call, execute, dispatched, work_id)
         work = ctx.in_flight.start(run, kind=_KIND, name=tool_name, id=work_id, on_end='drain')
         if adopted is not None:
-            self._link_adopted(work, adopted)
+            self._adopted[work_id] = adopted
         ctx.usage.tool_calls += 1
         self._works[work_id] = work
         self._receipts.add(tool_name)
@@ -793,26 +819,16 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         # Only an eager task factory runs the work's `finally` after `_release_settled` has released it.
         if self._works.pop(work_id, None) is not None:  # pragma: no branch
             ctx.usage.tool_calls -= 1
+        if (adopted := self._adopted.pop(work_id, None)) is not None and not adopted.scoped.task.done():
+            if self.calls is not None:  # pragma: no branch
+                _untrack_call(self.calls, adopted)
+            adopted.scoped.task.cancel()
 
-    def _release_settled(self, ctx: RunContext[AgentDepsT]) -> None:
+    def _release_settled(self, ctx: RunContext[AgentDepsT], *, all_adopted: bool = False) -> None:
         """Release the reservations of calls whose work has settled, including a task cancelled before it ran."""
         for work_id, work in [*self._works.items()]:
-            if work.state != 'running':
+            if work.state != 'running' or (all_adopted and work_id in self._adopted):
                 self._release(ctx, work_id)
-
-    def _link_adopted(self, work: InFlightWork[Any], adopted: _TrackedCall) -> None:
-        """Cancel an adopted foreground task if its registry task finishes before awaiting it."""
-        task = work._task  # pyright: ignore[reportPrivateUsage]
-        calls = self.calls
-
-        def _cleanup(_: asyncio.Task[Any]) -> None:
-            if not adopted.scoped.task.done():
-                if calls is not None:  # pragma: no branch
-                    calls._discard(adopted)  # pyright: ignore[reportPrivateUsage]
-                adopted.scoped.task.cancel()
-
-        if task is not None:  # pragma: no branch
-            task.add_done_callback(_cleanup)
 
     def _background_run(
         self,
@@ -821,8 +837,6 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         execute: Callable[[], Awaitable[Any]],
         dispatched: tuple[int, int],
         work_id: str,
-        *,
-        adopted: _TrackedCall | None = None,
     ) -> Callable[[], Awaitable[None]]:
         """The coroutine function that runs `call` in the background and hands its outcome to `after_node_run`."""
         task_id = call.tool_call_id
@@ -873,8 +887,6 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             try:
                 await _run_call(ctx, partial(_collect_failure, _call, errors))
             finally:
-                if adopted is not None and not adopted.scoped.task.done():
-                    await cancel_and_drain(adopted.scoped.task)
                 # Core counts a successful call when the tool body returns, replacing this reservation.
                 self._release(ctx, work_id)
                 # Checked here, so a failure the call raised still ends the run if the task is cancelled before the
@@ -923,12 +935,18 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self._release_settled(ctx)
         return result
 
+    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        try:
+            return await handler()
+        finally:
+            self._release_settled(ctx, all_adopted=True)
+
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
-        self._release_settled(ctx)
+        self._release_settled(ctx, all_adopted=True)
         return result
 
     async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
-        self._release_settled(ctx)
+        self._release_settled(ctx, all_adopted=True)
         raise error
 
     async def _wait(self, ctx: RunContext[AgentDepsT], *, until: Literal['first', 'all']) -> bool:
