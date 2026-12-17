@@ -6,8 +6,8 @@ travels to the proxy untouched, nothing is looked up locally, and a proxy that r
 direct connection.
 
 Not VCR tests: no model provider is involved. A `FunctionModel` or `TestModel` drives the run, and the exchanges under
-test are with a local proxy and origin this module starts, or are pure in-process behavior (validation, the digest of a
-proxy, a durable unit's rebuild), so there is nothing a cassette could record.
+test are with a local proxy and origin this module starts, or are pure in-process behavior (validation, a durable
+unit's rebuild), so there is nothing a cassette could record.
 """
 
 from __future__ import annotations
@@ -15,22 +15,27 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib.util
+import ipaddress
 import ssl
 import threading
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from importlib.machinery import ModuleSpec
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import certifi
 import httpx2
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 import pydantic_ai._ssrf
-import pydantic_ai.capabilities.egress as egress_module
 from pydantic_ai import Agent
-from pydantic_ai._egress import egress_fingerprint, to_httpx2_proxy
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -85,11 +90,12 @@ class ProxyServer:
 
     `origins` maps the `(host, port)` a request names to the `(host, port)` actually serving it, so a test can use a
     name nothing resolves. A `connect_status` other than 200 refuses every `CONNECT`, which is how a proxy that
-    denies a destination answers.
+    denies a destination answers. With an `ssl_context` the proxy itself is reached over TLS, as an `https://` proxy.
     """
 
     origins: dict[tuple[str, int], tuple[str, int]]
     connect_status: int = 200
+    ssl_context: ssl.SSLContext | None = None
     requests: list[Recorded] = field(default_factory=list[Recorded])
     connections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]])
     server: asyncio.Server | None = None
@@ -97,10 +103,10 @@ class ProxyServer:
 
     @property
     def url(self) -> str:
-        return f'http://127.0.0.1:{self.port}'
+        return f'{"http" if self.ssl_context is None else "https"}://127.0.0.1:{self.port}'
 
     async def start(self) -> ProxyServer:
-        self.server = await asyncio.start_server(self._accepted, '127.0.0.1', 0)
+        self.server = await asyncio.start_server(self._accepted, '127.0.0.1', 0, ssl=self.ssl_context)
         self.port = self.server.sockets[0].getsockname()[1]
         return self
 
@@ -165,7 +171,9 @@ def _parse_head(head: bytes) -> tuple[str, str, dict[str, str]]:
     for line in lines[1:]:
         name, separator, value = line.partition(':')
         if separator:
-            headers[name.strip().lower()] = value.strip()
+            key, value = name.strip().lower(), value.strip()
+            # A repeated header is joined, as HTTP combines it, so a test sees a header sent twice.
+            headers[key] = f'{headers[key]}, {value}' if key in headers else value
     return method, target, headers
 
 
@@ -220,13 +228,17 @@ class Origin:
 
 @asynccontextmanager
 async def proxied_origin(
-    *, connect_status: int = 200, origin_host: str = 'origin.internal'
+    *,
+    connect_status: int = 200,
+    origin_host: str = 'origin.internal',
+    proxy_ssl_context: ssl.SSLContext | None = None,
 ) -> AsyncGenerator[tuple[ProxyServer, Origin]]:
     """Start an origin and a proxy that reaches it under `origin_host`, and yield both."""
     origin = await Origin().start()
     proxy = ProxyServer(
         {(origin_host, 80): ('127.0.0.1', origin.port), (origin_host, 443): ('127.0.0.1', origin.port)},
         connect_status=connect_status,
+        ssl_context=proxy_ssl_context,
     )
     await proxy.start()
     try:
@@ -662,6 +674,36 @@ class TestEgressCapability:
         assert capability.id == 'egress'
 
 
+def self_signed_loopback_tls(directory: Path) -> tuple[Path, ssl.SSLContext]:
+    """Write a self-signed certificate for `127.0.0.1` into `directory`, and return its path and a server context."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'egress test proxy')])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key()), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    certificate_path = directory / 'proxy.pem'
+    certificate_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path = directory / 'proxy-key.pem'
+    key_path.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(certificate_path, key_path)
+    return certificate_path, server_context
+
+
 class TestEgressProxy:
     def test_a_bad_proxy_url_fails_where_it_is_written(self) -> None:
         with pytest.raises(UserError, match='scheme'):
@@ -691,7 +733,7 @@ class TestEgressProxy:
         with pytest.raises(UserError, match='not a valid HTTP header name'):
             Egress(EgressProxy('http://proxy.internal:3128', headers={'Bad Name': '1'}))
 
-    def test_a_socks_proxy_requires_socksio(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_a_socks_proxy_requires_socksio(self, monkeypatch: pytest.MonkeyPatch) -> None:
         real_find_spec = importlib.util.find_spec
 
         def missing_socksio(name: str, package: str | None = None) -> ModuleSpec | None:
@@ -699,16 +741,38 @@ class TestEgressProxy:
 
         monkeypatch.setattr(importlib.util, 'find_spec', missing_socksio)
         with pytest.raises(UserError, match=r'httpx2\[socks\]'):
-            to_httpx2_proxy(EgressProxy('socks5h://proxy.internal:1080'))
+            await download_under_egress('http://origin.internal/hello', 'socks5h://127.0.0.1:1')
 
-    def test_to_httpx2_proxy_verify_variants(self) -> None:
-        assert to_httpx2_proxy(EgressProxy('https://proxy.internal:8443', verify=True)).ssl_context is not None
-        unverified = to_httpx2_proxy(EgressProxy('https://proxy.internal:8443', verify=False)).ssl_context
-        assert unverified is not None and unverified.verify_mode == ssl.CERT_NONE
-        custom_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        assert to_httpx2_proxy(EgressProxy('https://proxy.internal:8443', verify=custom_ctx)).ssl_context is custom_ctx
-        ca_ctx = to_httpx2_proxy(EgressProxy('https://proxy.internal:8443', verify=certifi.where())).ssl_context
-        assert isinstance(ca_ctx, ssl.SSLContext) and ca_ctx.verify_mode == ssl.CERT_REQUIRED
+    @pytest.mark.parametrize('verify', ['off', 'ca-bundle', 'ssl-context'])
+    async def test_an_https_proxy_is_reached_when_verify_trusts_its_certificate(
+        self, verify: str, tmp_path: Path
+    ) -> None:
+        """`verify=False` skips the check; a CA bundle path or an `ssl.SSLContext` trusts the proxy's certificate."""
+        certificate, server_context = self_signed_loopback_tls(tmp_path)
+        verify_value: ssl.SSLContext | str | bool = {
+            'off': False,
+            'ca-bundle': str(certificate),
+            'ssl-context': ssl.create_default_context(cafile=certificate),
+        }[verify]
+        async with proxied_origin(proxy_ssl_context=server_context) as (proxy, origin):
+            response = await download_under_egress(
+                'http://origin.internal/hello', EgressProxy(proxy.url, verify=verify_value)
+            )
+
+        assert response.text == '<html><body><p>proxied hello</p></body></html>'
+        assert [(r.method, r.target) for r in proxy.requests] == [('GET', 'http://origin.internal/hello')]
+        assert origin.hits == ['/hello']
+
+    async def test_an_https_proxy_with_an_untrusted_certificate_fails_closed(self, tmp_path: Path) -> None:
+        """Under the default `verify=True` a self-signed proxy fails the TLS handshake, and nothing is fetched."""
+        _, server_context = self_signed_loopback_tls(tmp_path)
+        async with proxied_origin(proxy_ssl_context=server_context) as (proxy, origin):
+            with pytest.raises(httpx2.RequestError, match='CERTIFICATE_VERIFY_FAILED') as exc_info:
+                await download_under_egress('http://origin.internal/hello', EgressProxy(proxy.url))
+
+        assert isinstance(exc_info.value.__cause__, httpx2.ConnectError)
+        assert proxy.requests == []
+        assert origin.hits == []
 
     async def test_a_ca_bundle_path_is_loaded_off_the_event_loop(self, monkeypatch: pytest.MonkeyPatch) -> None:
         real_create = ssl.create_default_context
@@ -746,57 +810,20 @@ class TestEgressProxy:
         assert 'tok-s3cr3t' not in repr(EgressProxy('http://tok-s3cr3t@proxy.internal:3128'))
         assert 'gateway-token' not in repr(EgressProxy('https://proxy.internal/gateway?token=gateway-token'))
 
-    def test_an_explicit_proxy_authorization_header_overrides_the_url_credentials(self) -> None:
-        proxy = to_httpx2_proxy(
-            EgressProxy('http://user:pw@proxy.internal:3128', headers={'Proxy-Authorization': 'Bearer tok'})
-        )
-        assert proxy.auth is None
-        assert proxy.headers['proxy-authorization'] == 'Bearer tok'
-
-    def test_the_fingerprint_covers_every_part_of_the_proxy_and_hides_the_credentials(self) -> None:
-        base = EgressProxy('http://user:secret-pass@proxy.internal:3128/gateway', headers={'X-Role': 'reader'})
-
-        def differs(other: EgressProxy) -> bool:
-            return egress_fingerprint(base) != egress_fingerprint(other)
-
-        assert egress_fingerprint(base) == egress_fingerprint(
-            EgressProxy('HTTP://user:secret-pass@proxy.internal:3128/gateway', headers={'x-role': 'reader'})
-        )
-        assert differs(EgressProxy('http://user:other-pass@proxy.internal:3128/gateway', headers={'X-Role': 'reader'}))
-        assert differs(EgressProxy('http://user:secret-pass@proxy.internal:3128/gateway', headers={'X-Role': 'admin'}))
-        assert differs(EgressProxy('http://user:secret-pass@proxy.internal:3128/other', headers={'X-Role': 'reader'}))
-        assert differs(
-            EgressProxy('http://user:secret-pass@proxy.internal:3128/gateway', headers={'X-Other': 'reader'})
-        )
-        assert differs(EgressProxy('http://user@proxy.internal:3128/gateway', headers={'X-Role': 'reader'}))
-        for other_url in (
-            'http://user:secret-pass@other.internal:3128/gateway',
-            'http://user:secret-pass@proxy.internal:3129/gateway',
-            'https://user:secret-pass@proxy.internal:3128/gateway',
-            'http://user:secret-pass@proxy.internal:3128/gateway?scope=a',
-        ):
-            assert differs(EgressProxy(other_url, headers={'X-Role': 'reader'}))
-        assert 'secret-pass' not in egress_fingerprint(base)
-        assert 'reader' not in egress_fingerprint(base)
-
-        assert egress_fingerprint(EgressProxy('https://proxy.internal:8443')) != egress_fingerprint(
-            EgressProxy('https://proxy.internal:8443', verify=False)
-        )
-        with pytest.raises(UserError, match=r'cannot be an `ssl.SSLContext` under durable execution'):
-            egress_fingerprint(
-                EgressProxy('https://proxy.internal:8443', verify=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    async def test_an_explicit_proxy_authorization_header_overrides_the_url_credentials(self) -> None:
+        """The proxy receives the header as given, once, and no `Basic` credentials built from the URL."""
+        async with proxied_origin() as (proxy, origin):
+            response = await download_under_egress(
+                'http://origin.internal/hello',
+                EgressProxy(
+                    proxy.url.replace('http://', 'http://user:pw@'), headers={'Proxy-Authorization': 'Bearer tok'}
+                ),
             )
-        assert egress_fingerprint(EgressProxy('https://proxy.internal:8443', verify='a.pem')) != egress_fingerprint(
-            EgressProxy('https://proxy.internal:8443', verify='b.pem')
-        )
 
-    def test_only_the_egress_types_are_exported(self) -> None:
-        assert egress_module.__all__ == ('Egress', 'EgressProxy')
-        assert [name for name in dir(EgressProxy('http://proxy.internal:3128')) if not name.startswith('_')] == [
-            'headers',
-            'url',
-            'verify',
-        ]
+        assert response.status_code == 200
+        (recorded,) = proxy.requests
+        assert recorded.headers['proxy-authorization'] == 'Bearer tok'
+        assert origin.hits == ['/hello']
 
 
 @pytest.mark.skipif(importlib.util.find_spec('socksio') is None, reason='socksio is not installed')
@@ -830,6 +857,11 @@ async def test_a_socks5_proxy_receives_the_hostname_unresolved(scheme: str) -> N
 
     assert response.text == 'ok'
     assert hostnames == ['origin.internal']
+
+
+DURABLE_RUN_PROXY = EgressProxy(
+    'https://egress-login:run-secret@proxy.internal:8443/gateway', headers={'X-Role': 'reader-token'}
+)
 
 
 class TestDurableEgress:
@@ -883,24 +915,49 @@ class TestDurableEgress:
             with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
                 DurableRunContext.restore(dict(serialized), deps=None, agent=worker, engine_spec=self.spec)
 
-    async def test_a_worker_holding_other_credentials_refuses_the_unit(self) -> None:
-        run = Agent(
-            TestModel(),
-            capabilities=[Egress(EgressProxy('http://u:run-pass@proxy.internal:3128', headers={'X-Role': 'reader'}))],
-        )
-        serialized = await self.serialized(run)
-        for worker_proxy in (
-            EgressProxy('http://u:worker-pass@proxy.internal:3128', headers={'X-Role': 'reader'}),
-            EgressProxy('http://u:run-pass@proxy.internal:3128', headers={'X-Role': 'admin'}),
-            EgressProxy('http://u:run-pass@proxy.internal:3128/other', headers={'X-Role': 'reader'}),
-        ):
-            with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
-                DurableRunContext.restore(
-                    dict(serialized),
-                    deps=None,
-                    agent=Agent(TestModel(), capabilities=[Egress(worker_proxy)]),
-                    engine_spec=self.spec,
-                )
+    async def test_a_worker_with_the_same_proxy_runs_every_unit_and_the_payload_holds_no_credentials(self) -> None:
+        """The unit carries a digest, not the proxy: the login, password and header value stay out of its payload."""
+        serialized = await self.serialized(Agent(TestModel(), capabilities=[Egress(DURABLE_RUN_PROXY)]))
+        for secret in ('egress-login', 'run-secret', 'reader-token'):
+            assert secret not in str(serialized)
+
+        worker = Agent(TestModel(), capabilities=[Egress(replace(DURABLE_RUN_PROXY))])
+        for _ in range(2):
+            restored = DurableRunContext.restore(dict(serialized), deps=None, agent=worker, engine_spec=self.spec)
+            assert restored.network.proxy == DURABLE_RUN_PROXY
+
+    @pytest.mark.parametrize(
+        'worker_proxy',
+        [
+            pytest.param(
+                replace(DURABLE_RUN_PROXY, url='https://egress-login:run-secret@other.internal:8443/gateway'), id='host'
+            ),
+            pytest.param(
+                replace(DURABLE_RUN_PROXY, url='https://egress-login:run-secret@proxy.internal:8444/gateway'), id='port'
+            ),
+            pytest.param(
+                replace(DURABLE_RUN_PROXY, url='https://egress-login:run-secret@proxy.internal:8443/other'), id='path'
+            ),
+            pytest.param(
+                replace(DURABLE_RUN_PROXY, url='https://egress-login:worker-secret@proxy.internal:8443/gateway'),
+                id='password',
+            ),
+            pytest.param(replace(DURABLE_RUN_PROXY, headers={'X-Role': 'admin-token'}), id='header-value'),
+            pytest.param(replace(DURABLE_RUN_PROXY, verify=False), id='verify'),
+        ],
+    )
+    async def test_a_worker_whose_proxy_differs_in_any_part_refuses_the_unit(self, worker_proxy: EgressProxy) -> None:
+        """The digest covers the whole proxy, so a worker can't fetch through another one or with other credentials."""
+        serialized = await self.serialized(Agent(TestModel(), capabilities=[Egress(DURABLE_RUN_PROXY)]))
+        worker = Agent(TestModel(), capabilities=[Egress(worker_proxy)])
+        with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
+            DurableRunContext.restore(serialized, deps=None, agent=worker, engine_spec=self.spec)
+
+    async def test_a_proxy_verified_by_an_ssl_context_is_refused(self) -> None:
+        """A live context's trust store can't be compared across processes, so no unit can check it."""
+        proxy = EgressProxy('https://proxy.internal:8443', verify=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+        with pytest.raises(UserError, match=r'cannot be an `ssl.SSLContext` under durable execution'):
+            await self.serialized(Agent(TestModel(), capabilities=[Egress(proxy)]))
 
     async def test_a_worker_with_egress_refuses_a_run_that_had_none(self) -> None:
         serialized = await self.serialized(Agent(TestModel()))

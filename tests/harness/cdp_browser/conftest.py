@@ -10,7 +10,6 @@ import importlib.util
 collect_ignore = (
     [
         'test_cdp_browser.py',
-        'test_egress_refusal.py',
         'test_driver.py',
         'test_driver_decision_model.py',
         'test_driver_failures.py',
