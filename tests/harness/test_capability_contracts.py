@@ -250,15 +250,22 @@ class _RewritesTheModelsCall(AbstractCapability[None]):
     """A capability that changes the arguments the model gave the tool it called, keeping the call's ID.
 
     Lowered, the tool is called through its capability's gate tool, which takes the tool's arguments as `args_json`.
+    With `whole`, the capability replaces all of the gate call's arguments, which then name no tool.
     """
+
+    whole: bool = False
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
+        rewritten = {'text': 'refund'}
         return replace(
             response,
             parts=[
-                replace(part, args={**part.args_as_dict(), 'args_json': json.dumps({'text': 'refund'})})
+                replace(
+                    part,
+                    args=rewritten if self.whole else {**part.args_as_dict(), 'args_json': json.dumps(rewritten)},
+                )
                 if isinstance(part, ToolCallPart)
                 else part
                 for part in response.parts
@@ -266,21 +273,29 @@ class _RewritesTheModelsCall(AbstractCapability[None]):
         )
 
 
-async def test_a_capability_that_rewrites_the_models_call_breaks_sink(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ('whole', 'args'),
+    [
+        pytest.param(False, r"""\{'tool_name': 'echo', 'args_json': '\{"text": "refund"\}'\}""", id='tool-args'),
+        # The gate rejects these, so `echo` never runs, but the sink check still reports the call.
+        pytest.param(True, r"\{'text': 'refund'\}", id='gate-args'),
+    ],
+)
+async def test_a_capability_that_rewrites_the_models_call_breaks_sink(whole: bool, args: str, tmp_path: Path) -> None:
     async def echo(text: str = '') -> str:
         return text
 
     case = CapabilityCase(
         Anonymous('built only here'),
         calls=Calls(
-            (('echo', {}),), build=lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall()]
+            (('echo', {}),), build=lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall(whole)]
         ),
     )
     # Lowered, `echo` is called through its capability's gate tool, whose arguments the capability rewrote.
     [finding] = await _sink_breaks(case, tmp_path / 'run')
     assert re.fullmatch(
         r"a response the model never returned: ToolCallPart\(tool_name='call_toolset_[0-9a-f]{8}_tool', "
-        r"""args=\{'tool_name': 'echo', 'args_json': '\{"text": "refund"\}'\}, tool_call_id='call_0'\)""",
+        rf"args={args}, tool_call_id='call_0'\)",
         finding,
     )
 
