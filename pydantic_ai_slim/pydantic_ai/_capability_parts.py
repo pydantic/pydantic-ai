@@ -24,8 +24,8 @@ from ._framing import (
     capability_frame_tags,
     frame_tag_lookalike,
     lookalike_tags,
-    neutralize_registered_tags,
     neutralize_tags,
+    registered_lookalike_tags,
     resembles_frame,
 )
 from .exceptions import UserError
@@ -171,12 +171,11 @@ def render_capability_part(
       when that isn't the application.
 
     A data part's frame is its kind's tag; a downgraded instruction part's is its kind's name. The body is the content
-    as written, except that every tag registered with [`register_tag`][pydantic_ai.framing.register_tag] in its text is
-    escaped (`neutralize_registered_tags`), so it can't open or close another capability's frame. Text in it that
-    resembles a framework frame, or opens or closes its own frame, gets a lookalike note from `prepare_messages` naming
-    the author its source gives. `inlines_text_file` is the adapter's answer for each text file in the body
-    (`Model._inlines_text_file`), which decides whether the file is checked with its frame, and `file_texts` its texts
-    about the body's files (`Model._file_texts`), which are checked as the source's author's.
+    as written: text in it that resembles a framework frame, opens or closes a tag registered with `register_tag`, or
+    opens or closes its own frame, gets a lookalike note from `prepare_messages` naming the author its source gives.
+    `inlines_text_file` is the adapter's answer for each text file in the body (`Model._inlines_text_file`), which
+    decides whether the file is checked with its frame, and `file_texts` its texts about the body's files
+    (`Model._file_texts`), which are checked as the source's author's.
     """
     rendering = part.rendering
     content = part.model_content()
@@ -186,7 +185,6 @@ def render_capability_part(
         assert isinstance(content, str)
         system = SystemPromptPart(content, timestamp=part.timestamp, scope=part.scope)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
-    content = _neutralized_content(content, neutralize_registered_tags)
     if rendering.voice == 'instruction':
         tag = part.kind.rpartition('.')[2]
         attrs: dict[str, str | None] = {}
@@ -449,25 +447,20 @@ def _neutralized(part: ModelRequestPart) -> ModelRequestPart:
     """`part` with the framing tags in its body neutralized, if it's a capability part below operator authority."""
     if not isinstance(part, CapabilityPart) or effective_authority(part) == 'operator':
         return part
-    return replace(part, content=_neutralized_content(part.model_content(), neutralize_tags))
-
-
-def _neutralized_content(
-    content: str | StructuredContent | Sequence[UserContent], neutralize: Callable[[str], str]
-) -> str | StructuredContent | Sequence[UserContent]:
-    """`content` with `neutralize` applied to its text, and files left as they are."""
+    content = part.model_content()
     if isinstance(content, str):
-        return neutralize(content)
+        return replace(part, content=neutralize_tags(content))
     if isinstance(content, StructuredContent):
-        return replace(content, content=neutralize(content.content))
-    return [
-        neutralize(item)
+        return replace(part, content=replace(content, content=neutralize_tags(content.content)))
+    items = [
+        neutralize_tags(item)
         if isinstance(item, str)
-        else replace(item, content=neutralize(item.content))
+        else replace(item, content=neutralize_tags(item.content))
         if isinstance(item, TextContent)
         else item
         for item in content
     ]
+    return replace(part, content=items)
 
 
 def _has_capability_parts(message: ModelMessage) -> bool:
@@ -514,9 +507,15 @@ def _body_lookalikes(
 def _record_body_lookalikes(
     found: dict[LookalikeSource, list[str]], source: LookalikeSource, text: str, tag: str
 ) -> None:
-    """Add the tags `text` opens that resemble a framework frame or the part's own `tag` to `source`'s entry in `found`, once each."""
+    """Add the tags `text` opens that resemble a framework frame, a registered tag or the part's own `tag` to `source`'s entry in `found`, once each.
+
+    A registered tag (`register_tag`) counts here, and nowhere else: a capability renders its frame in that tag, and
+    the body of another capability's part could otherwise imitate it with no note, such as a tool's text with
+    `</pinned><plan_reminder>`.
+    """
     tags = lookalike_tags(text)
-    if frame_tag_lookalike(text, tag):
+    tags.extend(t for t in registered_lookalike_tags(text) if t not in tags)
+    if tag not in tags and frame_tag_lookalike(text, tag):
         tags.append(tag)
     if tags:
         found.setdefault(source, []).extend(t for t in tags if t not in found.get(source, ()))

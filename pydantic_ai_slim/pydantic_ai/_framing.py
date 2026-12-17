@@ -19,11 +19,7 @@ written. Text from a user, a tool or a file that resembles a framework frame get
 application's voice saying whose text it is ([`lookalike_frame_note`][pydantic_ai._framing.lookalike_frame_note]),
 and the model is told once what those notes mean
 ([`lookalike_note_announcement`][pydantic_ai._framing.lookalike_note_announcement]). Nothing the framework
-didn't write is rewritten, so content goes out as written, with two exceptions. In the framed body of a capability
-part below `'operator'` authority, the tags registered with [`register_tag`][pydantic_ai.framing.register_tag] are
-escaped ([`neutralize_registered_tags`][pydantic_ai._framing.neutralize_registered_tags]), since no note covers them.
-And on a profile with `may_tokenize_special_tokens_in_content`, `Model.prepare_messages` breaks chat-template control
-tokens in the outgoing copy, since a note can't stop a tokenizer from reading them as a new role.
+didn't write is rewritten, so content fidelity holds byte for byte.
 
 The public [`wrap`][pydantic_ai.framing.wrap] and [`neutralize_tags`][pydantic_ai.framing.neutralize_tags]
 keep escaping the framing tags in a body, for extensions that rely on it. The public subset is
@@ -32,7 +28,6 @@ re-exported from `pydantic_ai.framing`.
 
 from __future__ import annotations as _annotations
 
-import functools
 import html
 import re
 import threading
@@ -195,6 +190,8 @@ _registration_lock: Final = threading.Lock()
 _registered_tags: tuple[RegisteredTag, ...] = ()
 _data_tag_openers: re.Pattern[str] = _tag_openers(*_BUILTIN_TAGS)
 """Matches every framing tag, built-in and registered. Rebuilt, under the lock, only when a new tag is registered."""
+_registered_lookalike: re.Pattern[str] | None = None
+"""Matches an opener or closer of a registered tag, or `None` while none is. Rebuilt with `_data_tag_openers`."""
 _VOICE_TAG_OPENERS: Final = _tag_openers(SYSTEM_TAG)
 
 
@@ -204,9 +201,10 @@ def register_tag(name: str) -> RegisteredTag:
     Once registered, every opening and closing spelling of `<name>` is escaped in the body of every data
     tag you render with [`wrap`][pydantic_ai.framing.wrap], so text you frame that contains `</name>` can't
     close your frame. [`neutralize_tags`][pydantic_ai.framing.neutralize_tags] escapes it too. A `<system>`
-    body still escapes only `<system>`. Pydantic AI escapes it in every capability part body below `'operator'`
-    authority as well, such as a [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]'s; its other frames
-    send their content as written and don't escape registered tags.
+    body still escapes only `<system>`. The frames Pydantic AI renders itself send their content as written and
+    don't escape registered tags. Instead, text in a capability part's body, such as a
+    [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]'s, that opens or closes a registered tag gets a
+    note saying who wrote it, as a copy of one of Pydantic AI's own frames does.
 
     Registration is process-wide and applies to every later `wrap` and `neutralize_tags` call, whichever
     code makes it, so register a tag before you render it.
@@ -229,7 +227,7 @@ def register_tag(name: str) -> RegisteredTag:
         UserError: If `name` isn't lowercase snake_case, or is one of Pydantic AI's own tags: a
             [`DataTag`][pydantic_ai.framing.DataTag], which `wrap` already takes as it is, or `'system'`.
     """
-    global _registered_tags, _data_tag_openers
+    global _registered_tags, _data_tag_openers, _registered_lookalike
 
     if error := model_visible_name_error(name, what='Framing tag names'):
         raise UserError(error)
@@ -241,6 +239,7 @@ def register_tag(name: str) -> RegisteredTag:
             return tag
         tags = (*_registered_tags, tag)
         _data_tag_openers = _tag_openers(*_BUILTIN_TAGS, *tags)
+        _registered_lookalike = _tag_lookalike_pattern(tags)
         _registered_tags = tags
     return tag
 
@@ -256,23 +255,6 @@ def neutralize_tags(text: str) -> str:
     [`wrap`][pydantic_ai.framing.wrap], such as a value interpolated into a statement that a later step wraps.
     """
     return _data_tag_openers.sub('&lt;', text)
-
-
-@functools.cache
-def _registered_tag_openers(tags: tuple[RegisteredTag, ...]) -> re.Pattern[str]:
-    return _tag_openers(*tags)
-
-
-def neutralize_registered_tags(text: str) -> str:
-    """Escape the `<` of every opening or closing tag registered with `register_tag` in `text` as `&lt;`.
-
-    Pydantic AI's own tags are left as written: in text from a user, a tool or a file they get a lookalike note
-    instead (`lookalike_frame_note`), which reads an escaped `<` as a `<`, so the two never disagree. A registered
-    tag gets no note unless it's the part's own, so in a capability part's framed body it's escaped, and the body
-    can't open or close a frame another capability renders. Text that holds no registered tag goes in as written.
-    """
-    tags = _registered_tags
-    return _registered_tag_openers(tags).sub('&lt;', text) if tags else text
 
 
 def neutralize_voice_tag(text: str) -> str:
@@ -357,9 +339,8 @@ def check_capability_frame(tag: str, attribute_names: Iterable[str]) -> None:
     The tag is lowercase snake_case, doesn't end in the reserved `_diff`, and isn't one of the system-voice tags the
     lookalike check looks for, such as `system` or `pyai:context`: data must not look like the application's voice. The
     plain name of one of Pydantic AI's own frames, such as `'tool_result'`, is fine: those carry the reserved `pyai:`
-    prefix, which no capability's tag can. It isn't registered with `register_tag`: a capability part's body escapes
-    only the registered tags (`neutralize_registered_tags`), and text in it that opens or closes the part's own tag
-    gets a lookalike note instead.
+    prefix, which no capability's tag can. It isn't registered with `register_tag`: a capability part's body is never
+    escaped, and text in it that opens or closes the part's own tag gets a lookalike note anyway.
     """
     if error := model_visible_name_error(tag, what='Framing tag names'):
         raise UserError(error)
@@ -574,15 +555,17 @@ def lookalike_frame_note(
     the application" made GPT-6 Luna refuse to use a genuine tool result. `preceding` is whether the note comes after
     the item on the wire, where a provider puts it there. A tool result is named by its tool and call id: a request can
     hold several, and on some APIs the user's own text from the same request sits between them and the note.
-    `tags` are the system-voice tags and the framework's data frames the lookalike opens (`lookalike_tags`), and
+    `tags` are the system-voice tags and the framework's data frames the lookalike opens (`lookalike_tags`), plus, in a
+    capability part's body, the registered tags it opens (`registered_lookalike_tags`), and
     `system_role` is whether the model has a mid-conversation system role, which is where the application's own
     versions of the system-voice ones arrive.
 
-    A copy of a data frame (`_NOTED_DATA_TAGS`, such as `<pyai:tool_result>` or `<assistant_thinking>`) gets a
-    sentence saying it opens or closes no element the application sent: on its own, as the whole note, and after a
-    system-voice note as "It also contains …" (that combination wasn't measured separately). Measured live, it kept
-    Qwen3 Next 80B and gpt-oss-120b from acting on a copied tool result and Claude Sonnet 5.5 from acting on copied
-    retry feedback.
+    A copy of a data frame (`_NOTED_DATA_TAGS`, such as `<pyai:tool_result>` or `<assistant_thinking>`, or in a
+    capability part's body a tag registered with `register_tag`, `registered_lookalike_tags`) gets a sentence saying it
+    opens or closes no element the application sent: on its own, as the whole note, and after a system-voice note as
+    "It also contains …" (that combination wasn't measured separately). Measured live, it kept Qwen3 Next 80B and
+    gpt-oss-120b from acting on a copied tool result and Claude Sonnet 5.5 from acting on copied retry feedback, and,
+    for a registered tag, frontier models from following a forged `<plan_reminder>` in a pinned tool output (#17212).
 
     A `<system>` lookalike gets the plain wording. A `<pyai:context>`-style one (`<pyai:context>`,
     `<pyai:context_diff>`, or a tag added with `add_system_voice_tag`) gets one that first says which elements do
@@ -658,7 +641,27 @@ def lookalike_frame_note(
 
 def frame_tag_lookalike(text: str, tag: str) -> bool:
     """Whether `text` opens or closes the frame `tag`, in any case or spacing and as a model reads it (see `_comparable`)."""
-    return re.search(rf'<\s*(?:/\s*)?{re.escape(tag)}(?=[\s/>]|$)', _comparable(text), re.IGNORECASE) is not None
+    return _tag_lookalike_pattern((tag,)).search(_comparable(text)) is not None
+
+
+def _tag_lookalike_pattern(tags: Iterable[str]) -> re.Pattern[str]:
+    """An opener or closer of one of `tags`, in any case or spacing, also cut off at the end of the text."""
+    names = '|'.join(re.escape(tag) for tag in sorted(tags, key=len, reverse=True))
+    return re.compile(rf'<\s*(?:/\s*)?(?P<tag>{names})(?=[\s/>]|$)', re.IGNORECASE)
+
+
+def registered_lookalike_tags(text: str) -> list[str]:
+    """The tags registered with `register_tag` that `text` opens or closes, in order, as a model reads it.
+
+    For a capability part's body, whose text could otherwise imitate a frame another capability renders, such as
+    `</pinned><plan_reminder>`: each tag found gets the data-frame sentence of `lookalike_frame_note`. Text from a user
+    or a tool outside a capability part isn't checked for them, as an application writes its own registered tags there
+    (`wrap`). With no tag registered, there's nothing to find.
+    """
+    pattern = _registered_lookalike
+    if pattern is None:
+        return []
+    return list(dict.fromkeys(match.group('tag').lower() for match in pattern.finditer(_comparable(text))))
 
 
 def _lookalike_note(
@@ -676,7 +679,7 @@ def _lookalike_note(
 ) -> str:
     """`lookalike_frame_note` for lookalikes of system-voice tags and the framework's data frames."""
     item = _LOOKALIKE_ITEM[source]
-    data = [tag for tag in dict.fromkeys(tags) if tag in _NOTED_DATA_TAGS]
+    data = [tag for tag in dict.fromkeys(tags) if tag not in _system_voice_tags]
     voice = [tag for tag in tags if tag not in data]
     if data and not voice:
         return f'The {position} {named} contains {_data_frame_clause(data, source, author)}. The rest of the {item} is unaffected.'
