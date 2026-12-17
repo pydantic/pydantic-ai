@@ -5,7 +5,7 @@ from __future__ import annotations as _annotations
 import base64
 import warnings
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -59,6 +59,7 @@ from ._response_fields import (
     map_usage,
     report_input_transformations,
     response_status_to_state,
+    usage_provider_details,
 )
 from ._settings import OpenAIResponsesModelSettings, echoed_store
 from ._tool_search import (
@@ -129,6 +130,7 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
     # Custom HTTP clients can return streams outside the SDK's AsyncStream class.
     _is_websocket: bool = False
     _citation_content_offsets: bool = field(default=False, kw_only=True)
+    _usage_provider_details: Sequence[str] = field(default=(), kw_only=True)
 
     def get(self) -> ModelResponse:
         self._write_raw_content(*self._unwritten_raw_content)
@@ -185,10 +187,15 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             }
         if (store := echoed_store(response, self._model_settings)) is not None:
             self.provider_details = {**(self.provider_details or {}), 'store': store}
+        self._add_usage_provider_details(response)
         # Merged last so built-in provider details win on collisions, as in `_process_response`; those set later in
         # the stream, like `finish_reason`, do too.
         if hook_provider_details := self._process_provider_details(response):
             self.provider_details = {**hook_provider_details, **(self.provider_details or {})}
+
+    def _add_usage_provider_details(self, response: responses.Response) -> None:
+        if usage_details := usage_provider_details(response.usage, self._usage_provider_details):
+            self.provider_details = {**(self.provider_details or {}), **usage_details}
 
     def get_stream_cancel_errors(self) -> tuple[type[BaseException], ...]:
         # Closing a WebSocket response interrupts its pending read with a connection error at the `read` phase.
