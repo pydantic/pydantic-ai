@@ -94,7 +94,7 @@ To get the fail-fast behavior back, leave `ReportToolErrors` out of `capabilitie
 
 ## Durable execution
 
-Under [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/), a tool runs in an activity, and an exception it raises goes to the activity's retry policy. When that gives up, the workflow gets Temporal's `ActivityError`, which names the tool's exception only by its type, so `ReportToolErrors` leaves it alone and the run fails as it would without the capability.
+Under [Temporal](https://pydantic.dev/docs/ai/harness/temporal/), a tool runs in an activity, and an exception it raises goes to the activity's retry policy. When that gives up, the workflow gets Temporal's `ActivityError`, which names the tool's exception only by its type, so `ReportToolErrors` leaves it alone and the run fails as it would without the capability.
 
 ## Telemetry
 
