@@ -375,8 +375,7 @@ DynamicWorkflow(agents=[...], resource_limits={'max_duration_seconds': 30})
 default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets. Set
 `max_duration_seconds` to stop such loops, except in Temporal workflow code (see below). A partial
 limits dict overrides only the named caps. Pass `'unlimited'` to remove sandbox resource limits; the
-separate 10 MiB print cap remains. `max_duration_secs` is the deprecated name of
-`max_duration_seconds` and still works, with a warning.
+separate 10 MiB print cap remains.
 
 ### Workflows do not nest
 
@@ -551,7 +550,7 @@ orchestrator code, where nothing stops one that computes forever, so `run_workfl
 ## Running under other durable engines
 
 Inside a DBOS workflow, each call to a sub-agent that carries `DBOSDurability` runs in a
-[workflow of its own](https://ai.pydantic.dev/durable_execution/dbos/#parallel-tool-execution), so concurrent calls' steps
+[workflow of its own](https://pydantic.dev/docs/ai/harness/dbos/#parallel-tool-execution), so concurrent calls' steps
 recover apart. The same goes for `AbsurdDurability` and `PGTaskDurability`, whose steps are named
 after each call. That takes the orchestrator carrying the same durability: when it doesn't, or in a
 DBOS workflow recorded before units existed, calls to those sub-agents run one at a time, and the
