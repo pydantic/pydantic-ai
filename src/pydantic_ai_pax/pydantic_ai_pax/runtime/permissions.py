@@ -77,7 +77,7 @@ from pydantic_ai_harness.permissions import (
     permission_requests,
     person_only_request,
 )
-from pydantic_ai_harness.permissions._rules import command_matches
+from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_matches
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests, plan_mode_guards
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -107,9 +107,7 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
-PROTECTED = (
-    "This may change Pax's own settings, session records, or the web orchestrator's state, which only you can approve."
-)
+PROTECTED = "This may change Pax's own settings or session records, which only you can approve."
 """The reason a call held for one of Pax's own settings or session records, or a `pax` settings command, gives."""
 GIT_PROTECTED = "This may change a repository's Git config, hooks, or remotes, which only you can approve."
 """The reason a call held for a Git config or hooks file, or a `git` command that changes them, gives."""
@@ -1036,6 +1034,8 @@ def approval_reason(request: PermissionRequest) -> str:
     if request.protected_matches:
         # Without the session's store: the globs only it adds are its settings database's own files.
         return _reasons_by_glob().get(request.protected_matches[0].glob, PROTECTED)
+    if len(request.subject) > COMMAND_LIMIT:
+        return UNCHECKED  # Harness `Permissions` doesn't parse a command this long, so neither does this.
     for commands, reason in ((_GIT_COMMANDS, GIT_PROTECTED), (_PAX_COMMANDS, PROTECTED)):
         rules = [PermissionRule[Any]('ask', command=command) for command in commands]
         if command_matches(rules, request.subject, posix=os.name != 'nt'):
