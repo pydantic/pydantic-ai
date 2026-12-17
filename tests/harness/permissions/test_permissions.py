@@ -86,6 +86,7 @@ from pydantic_ai_harness.sub_agents import (
     SubAgentToolset,
     TaskControl,
 )
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._deferred_tools import call_then_echo
 from tests.harness._recording_durability import RecordingDurability, SerializedContextDurability
 
@@ -556,6 +557,7 @@ _STRING_PROPERTIES = {
 _NON_STRING_PROPERTIES = {
     'count': {'type': ['integer', 'null']},
     'size': {'oneOf': [{'type': 'integer'}, {'type': 'number'}]},
+    'never': False,
 }
 """Hand-written parameter schemas that never take a string."""
 
@@ -955,6 +957,11 @@ class TestPermissionRules:
                 'A permission rule that denies calls to `raw` globs `size`, which `raw` takes as something '
                 'other than a string, so the rule would match none of its calls.',
             ),
+            (
+                PermissionRule('deny', tools=['raw'], args={'never': '1*'}),
+                'A permission rule that denies calls to `raw` globs `never`, which `raw` takes as something '
+                'other than a string, so the rule would match none of its calls.',
+            ),
         ],
     )
     async def test_ask_or_deny_rule_on_a_named_tools_non_string_argument_raises(
@@ -999,7 +1006,9 @@ class TestPermissionRules:
             PermissionRule('deny', tools=['charge'], args={'amount': '5*'}),
             PermissionRule('deny', args={'reason': 'x*'}),
             PermissionRule('deny', args={'nope': 'x*'}),
-            PermissionRule('deny', tools={'code_arg_language': 'shell'}, args={'amount': 'x*'}),
+            PermissionRule('deny', args={'amount': '5*'}),
+            PermissionRule('deny', tools={'billing': True}, args={'amount': '5*'}),
+            PermissionRule('deny', tools=lambda ctx, tool_def: True, args={'amount': '5*'}),
             PermissionRule('deny', tools=['refund'], args={'memo': 'x*'}),
             PermissionRule('deny', tools=['bare'], args={'memo': 'x*'}),
         ],
@@ -1026,7 +1035,7 @@ class TestPermissionRules:
             deps_type=type(None),
             tools=[
                 _SHELL_TOOL,
-                Tool(refund),
+                Tool(refund, metadata={'billing': True}),
                 Tool(tag),
                 Tool.from_schema(tag, 'raw', None, {'type': 'object', 'properties': _STRING_PROPERTIES}),
                 Tool.from_schema(tag, 'bare', None, {'type': 'object'}),
@@ -1049,6 +1058,7 @@ class TestPermissionRules:
 
         assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
 
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     @pytest.mark.parametrize('tools', ['all', ['lookup']])
     async def test_a_rule_whose_tool_a_step_hides_doesnt_raise(self, tools: Literal['all'] | list[str]) -> None:
         """The check doesn't depend on which tools a step offers: the rule denies once its tool is offered."""
