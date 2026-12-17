@@ -1337,6 +1337,7 @@ async def test_agent_run_in_durable_task(app: App):
 async def test_child_tasks_are_registered(app: App):
     """Every operation is a task with a valid Hatchet name; the agent's own `<agent>` toolset ID is escaped."""
     assert sorted(task.name for task in app.durability.workflows) == [
+        'weather__external_event.draw_key',
         'weather__function_toolset__-3c-agent-3e-.call_tool',
         'weather__function_toolset__-3c-agent-3e-.validate_args',
         'weather__model.cancel_suspended_response',
