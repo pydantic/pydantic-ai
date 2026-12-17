@@ -934,6 +934,9 @@ async def test_an_ended_fork_closes_its_models_and_keeps_no_session_alive(
     await asyncio.gather(record.task, return_exceptions=True)
     assert logged == ([] if failing_hook is None else ['fork #1 failed reporting its end'])
     monkeypatch.undo()
+    # AnyIO can deliver `Session._user_instructions`' result before its worker drops the call.
+    # Reusing the worker guarantees its preceding work item has been released.
+    await anyio.to_thread.run_sync(lambda: None)
     gc.collect()
     assert sessions[0]() is None
     assert closed == [prompt]

@@ -322,6 +322,10 @@ storing_code_mode_agent = _code_mode_agent('storing', CodeMode(monty_sandbox=sto
 not_storing_code_mode_agent = _code_mode_agent(
     'not_storing', CodeMode(id='code', monty_sandbox=partial(stored_session_pool, stores=False))
 )
+limited_storing_code_mode_agent = _code_mode_agent(
+    'limited_storing',
+    CodeMode(id='code', monty_sandbox=stored_session_pool, resource_limits={'max_duration_seconds': 5}),
+)
 
 # Runs that keep the workflow-side path although the server stores sessions.
 workflow_side_code_mode_agents = {
@@ -897,6 +901,7 @@ AGENTS = {
     for agent in [
         storing_code_mode_agent,
         not_storing_code_mode_agent,
+        limited_storing_code_mode_agent,
         *workflow_side_code_mode_agents.values(),
         *call_site_agents.values(),
         refusing_code_mode_agent,
@@ -1822,6 +1827,63 @@ async def test_remote_turns_stay_in_the_workflow_under_temporal_agent(client: Cl
     assert output == 'done: 70'
     history = await _history(client, workflow_id)
     assert 'monty_turn' not in _activity_types(history)
+
+
+with warnings.catch_warnings():
+    warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
+    legacy_limited_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+        Agent(
+            FunctionModel(_code_mode_model),
+            name='code_mode_temporal_legacy_limited_agent',
+            toolsets=[FunctionToolset(tools=[add], id='math')],
+            capabilities=[CodeMode(id='code', resource_limits={'max_duration_seconds': 5})],
+        ),
+        activity_config=BASE_ACTIVITY_CONFIG,
+    )
+
+
+@workflow.defn
+class LegacyLimitedWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        result = await legacy_limited_agent.run('Calculate 3 + 4')
+        return result.output
+
+
+async def test_ignored_time_limit_warns_under_temporal_agent(client: Client, workflow_id: str) -> None:
+    """The deprecated `TemporalAgent` attaches no durability capability, yet its workflow drops the limit and says so.
+
+    The warning names the engine and what it calls its code as Temporal's spec declares them, as under
+    `TemporalDurability`.
+    """
+    spec = TemporalDurability.engine_spec
+    message = (
+        f'`max_duration_seconds` is ignored under {re.escape(spec.engine_name)}: '
+        f'Code Mode runs in {re.escape(spec.durable_container_noun)} code there'
+    )
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[LegacyLimitedWorkflow],
+        activities=legacy_limited_agent.temporal_activities,
+        workflow_runner=_workflow_runner(),
+    ):
+        with pytest.warns(UserWarning, match=message):
+            await client.execute_workflow(
+                LegacyLimitedWorkflow.run,
+                id=workflow_id,
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+
+
+async def test_time_limit_kept_by_turns_that_run_as_activities_does_not_warn(client: Client, workflow_id: str) -> None:
+    """Turns run in activities, where `max_duration_seconds` applies, so the limit is kept and the run stays silent.
+
+    The suite turns warnings into errors, so a warning that the limit is ignored would fail this test.
+    """
+    assert await _run(client, workflow_id, limited_storing_code_mode_agent) == 'done: 70'
+    assert 'monty_turn' in _activity_types(await _history(client, workflow_id))
 
 
 async def test_remote_turns_refuse_results_too_large_for_one_turn(

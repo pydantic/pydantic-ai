@@ -1103,7 +1103,11 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
 
     def _function_json_schema(self, output: FunctionType | MethodType) -> ObjectJsonSchema:
         """Validate the arguments the output function `output` takes, and return their JSON schema."""
-        self._function_schema = _function_schema.function_schema(output, GenerateToolJsonSchema)
+        # Like a structured output value, an output function's arguments keep the `force_download` the model chose:
+        # resetting it is for function tool arguments only.
+        self._function_schema = _function_schema.function_schema(
+            output, GenerateToolJsonSchema, resets_file_url_force_download=False
+        )
         self.validator = self._function_schema.validator
         json_schema = self._function_schema.json_schema
         json_schema['description'] = self._function_schema.description
@@ -1701,6 +1705,8 @@ class TextFunctionOutputProcessor(TextOutputProcessor[OutputDataT]):
 @dataclass(init=False)
 class OutputToolset(AbstractToolset[AgentDepsT]):
     """A toolset that contains output tools for agent output types."""
+
+    _telemetry_internal = True
 
     _tool_defs: list[ToolDefinition]
     """The tool definitions for the output tools in this toolset."""
