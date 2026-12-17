@@ -707,12 +707,12 @@ async def _decided(
 ) -> PermissionRule[AgentDepsT] | None:
     """The rule among `rules` deciding a call, or `None` when none applies; see `decide` for `sent` and `strict`."""
     applying = [rule for rule in rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
-    offered = (ctx.tool_manager.tools if ctx.tool_manager is not None else None) or {}
+    offered = ctx.tools
 
     def takes(rule: PermissionRule[Any], name: str) -> bool:
         """Whether the called tool or another tool `rule` names declares argument `name`; one not offered now may."""
         others = [offered.get(other) for other in tool_names(rule) or () if other != tool_def.name]
-        return _declares(tool_def, name) or any(tool is None or _declares(tool.tool_def, name) for tool in others)
+        return _declares(tool_def, name) or any(tool is None or _declares(tool, name) for tool in others)
 
     return decide(
         applying,
