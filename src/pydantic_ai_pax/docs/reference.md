@@ -414,19 +414,21 @@ after your command line as the repository's data.
 Your own files in your home folder stay yours, whatever folder you work in: your `~` skill folders
 (`skill_folders` entries starting with `~/`, `~/.agents/skills` and `~/.claude/skills` by default),
 your personal agent folders (`~/.agents/agents`, `~/.claude/agents`, `~/.codex/agents` for each
-`agent_folders` name, and any `agent_folders` entry starting with `~/`), your instruction files in your home
-folder (`~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and Codex's `~/.codex/AGENTS.override.md`. Pax names exactly these in the `LocalWorkspace`'s `path_authority` at `'operator'`, so
-your home skills are in the catalog and your home instruction files are in the instructions. The folders
-between the repository and your home are not on that list: their instruction files are still the
-repository's. The same holds for `pax acp`, with the settings of the `coder` plugin it loaded (the
-stock defaults when it loaded none). In your home folder
-itself, an untrusted session therefore treats these files as yours too. A file of yours inside a
-`workspace.untrusted_paths` entry, a dependency folder or a git submodule (see below) gets no authority, as it would in a
-trusted folder. A `/workspace` conversation does not keep these files yours: its workspace is a copy of the folder, and
-takes only the folder's trust. The read-only Review specialist keeps the authority
-for the directory it is sent to. A project MCP server you accepted with `/mcp trust accept` is capped at the folder's authority,
-whatever its own `authority` setting asks for: in an untrusted folder, Pax lowers its capability to `'none'`
-(see [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted)). Agent folders do not check it yet,
+`agent_folders` name, and any `agent_folders` entry starting with `~/`), your instruction files in
+your home folder (`~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
+Codex's `~/.codex/AGENTS.override.md`. Pax names exactly these in the `LocalWorkspace`'s
+`path_authority` at `'operator'`, so your home skills are in the catalog and your home instruction
+files are in the instructions. The folders between the repository and your home are not on that
+list: their instruction files are still the repository's. The same holds for `pax acp`, with the
+settings of the `coder` plugin it loaded (the stock defaults when it loaded none). In your home
+folder itself, an untrusted session therefore treats these files as yours too. A file of yours
+inside a `workspace.untrusted_paths` entry, a dependency folder or a git submodule (see below) gets
+no authority, as it would in a trusted folder. A `/workspace` conversation does not keep these files
+yours: its workspace is a copy of the folder, and takes only the folder's trust. The read-only
+Review specialist keeps the authority for the directory it is sent to. A project MCP server you
+accepted with `/mcp trust accept` is capped at the folder's authority, whatever its own `authority`
+setting asks for: in an untrusted folder, Pax lowers its capability to `'none'` (see [How much a
+server is trusted](../PLUGINS.md#how-much-a-server-is-trusted)). Agent folders do not check it yet,
 and load as before in both cases.
 
 ### Code in a trusted folder that is not yours
