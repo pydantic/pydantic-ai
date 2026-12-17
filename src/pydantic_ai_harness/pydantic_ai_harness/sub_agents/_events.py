@@ -166,9 +166,12 @@ class SubAgentMessageEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, dispatc
         return task_mailbox(self.task_id, 'worker' if self.recipient == 'task' else 'parent')
 
 
-def agent_mailbox(agent_name: str, task_authority: TaskAuthority) -> str:
-    """The mailbox of the workers serving `agent_name` that receives the messages starting a run at `task_authority`."""
-    return f'agent:{agent_name}' if task_authority == 'user' else f'agent:{agent_name}:task-authority'
+def agent_mailbox(agent_name: str, *, applies_task_authority: bool) -> str:
+    """The mailbox of the workers serving `agent_name` that receives the messages starting a run.
+
+    Only a worker that applies task authority serves the one for `applies_task_authority=True`.
+    """
+    return f'agent:{agent_name}:task-authority' if applies_task_authority else f'agent:{agent_name}'
 
 
 def task_mailbox(task_id: str, side: Literal['worker', 'parent']) -> str:
@@ -238,8 +241,8 @@ class TaskRequestEvent(ParentMessageEvent, abstract=True):
         Only a worker that applies task authority serves the second. A worker from before it reads only the first and
         runs the prompt and every later message as its user's own words, so it gets only a task that is all `'user'`.
         """
-        authorities = {self.task_authority, self.steering_authority}
-        return agent_mailbox(self.agent_name, 'user' if authorities == {'user'} else 'none')
+        all_user = self.task_authority == self.steering_authority == 'user'
+        return agent_mailbox(self.agent_name, applies_task_authority=not all_user)
 
 
 @dataclass(kw_only=True)

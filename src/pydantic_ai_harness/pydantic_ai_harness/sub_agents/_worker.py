@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Generic, get_args
+from typing import Any, Generic
 
 import anyio
 import anyio.abc
@@ -44,7 +44,7 @@ from pydantic_ai_harness.sub_agents._events import (
     agent_mailbox,
     task_mailbox,
 )
-from pydantic_ai_harness.sub_agents._parent_message import DelegatedTask, TaskAuthority, task_message
+from pydantic_ai_harness.sub_agents._parent_message import DelegatedTask, task_message
 from pydantic_ai_harness.sub_agents._tasks import CANCELLED_ANSWER
 from pydantic_ai_harness.sub_agents._toolset import delegation_level
 from pydantic_ai_harness.sub_agents._transport import SubAgentTransport
@@ -201,8 +201,9 @@ class SubAgentWorker(Generic[AgentDepsT]):
         async with anyio.create_task_group() as group:
             for name, agent in self.agents.items():
                 # Serving the task authority mailbox is how this worker declares that it applies task authority.
-                for task_authority in get_args(TaskAuthority):
-                    group.start_soon(self._serve_agent, group, name, agent, agent_mailbox(name, task_authority))
+                for applies_task_authority in (False, True):
+                    mailbox = agent_mailbox(name, applies_task_authority=applies_task_authority)
+                    group.start_soon(self._serve_agent, group, name, agent, mailbox)
 
     async def _serve_agent(
         self, group: anyio.abc.TaskGroup, name: str, agent: AbstractAgent[AgentDepsT, object], mailbox: str
