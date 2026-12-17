@@ -819,7 +819,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if path is not None:
             content = (await ctx.workspace.read_bytes(str(path))).decode('utf-8', errors='replace')
             context_file = ContextFile(directory=directory, path=path, content=content)
-        # A parallel traversal can probe the same directory during the awaits.
+        # v2.81.0's `_enqueue_directory` makes this same check after its awaits, so it's kept to replay that version's
+        # path exactly. File events reach `RepoContext` one at a time, so no traversal overlaps this one today.
         if self._surfaced(key, in_history):  # pragma: no cover
             return
         self._checked_dirs.add(key)
