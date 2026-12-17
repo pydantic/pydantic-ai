@@ -1800,40 +1800,6 @@ async def test_a_statement_get_state_copies_from_history_gets_a_record_id_of_its
     assert statements[0].record_id != statements[1].record_id
 
 
-async def test_state_a_hook_enqueues_before_a_message_of_its_own_is_judged_with_the_request():
-    @dataclass
-    class Enqueueing(AbstractCapability[Any]):
-        async def before_model_request(
-            self, ctx: RunContext[Any], request_context: ModelRequestContext
-        ) -> ModelRequestContext:
-            if ctx.run_step == 1:
-                ctx.enqueue(StatePart(key='cart', content='from the hook', source=UserSource()))
-                ctx.enqueue(StatePart(key='page', content='checkout', source=UserSource()))
-                ctx.enqueue(ModelRequest(parts=[UserPromptPart('Separate.')]))
-            return request_context
-
-    agent = Agent(recording_model(Received()), capabilities=[Enqueueing(id='enqueueing')])
-
-    @agent.state(authority='user')
-    def cart() -> str:
-        return 'from get_state'
-
-    result = await agent.run('One')
-    # The capability that states `cart` has precedence over the enqueued part, and the enqueued `page` is recorded on
-    # the request being sent. No request is left holding nothing, and the hook's own message keeps its place.
-    assert [(part.key, part.content) for part in records(result.all_messages())] == [
-        ('cart', 'from get_state'),
-        ('page', 'checkout'),
-    ]
-    requests = [message for message in result.all_messages() if isinstance(message, ModelRequest)]
-    assert all(request.parts for request in requests)
-    assert result.conversation.messages == result.all_messages()
-    assert [[part.content for part in request.parts if isinstance(part, UserPromptPart)] for request in requests] == [
-        ['One'],
-        ['Separate.'],
-    ]
-
-
 async def test_a_hook_that_drops_responses_leaves_the_requests_recorded_state_in_place():
     @dataclass
     class RequestsOnly(AbstractCapability[Any]):

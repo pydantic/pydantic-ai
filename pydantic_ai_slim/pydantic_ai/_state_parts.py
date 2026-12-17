@@ -479,8 +479,7 @@ def record_enqueued_state(
     targets: Sequence[ModelRequest],
     statements: Sequence[StateStatement],
     recorded: Collection[str],
-    existing: Collection[str] = (),
-) -> list[ModelRequest]:
+) -> None:
     """Record the `StatePart`s enqueued onto `targets` during the `before_model_request` hooks.
 
     `recorded` are the `record_id`s of the statements `record_state` recorded before the hooks, which stay as the hooks
@@ -490,18 +489,12 @@ def record_enqueued_state(
     stated again, so a hook that does has the last word on what the model is sent.
 
     Run before the instruction changes are recorded on `targets`: it takes the enqueued parts out of them, which would
-    move the position those changes are recorded from. `existing` are the `record_id`s of every statement the
-    history held before the hooks: a statement on another request that isn't one of them was enqueued by a hook, and is
-    judged with the targets' own. Returns the requests it took every part out of, which the caller removes.
+    move the position those changes are recorded from.
     """
     stated = {statement.state_key for statement in statements}
-    # A hook that enqueues a part and then a message of its own leaves the part on a request of this step before the
-    # targets: it's judged with them, or it would skip the deduplication and the capability's precedence.
-    earlier, emptied = _take_from_other_requests(messages, targets, keep={*recorded, *existing})
-    taken = {state_key(part): part for part in [*earlier, *_take_enqueued(targets, keep=recorded)]}
-    enqueued = [part for key, part in taken.items() if key not in stated]
+    enqueued = [part for part in _take_enqueued(targets, keep=recorded) if state_key(part) not in stated]
     if not enqueued:
-        return emptied
+        return
     visible = StateFold.of(messages, window=True)
     live = StateFold.of(messages, window=False).values.live()
     changes: list[ModelRequestPart] = [
@@ -513,7 +506,6 @@ def record_enqueued_state(
     ]
     for target in targets:
         target.parts = [*target.parts, *changes]
-    return emptied
 
 
 class RequestState:
@@ -722,36 +714,6 @@ def _fresh(part: StatePart, *, content: str | StructuredContent | None) -> State
         timestamp=now_utc(),
         record_id=str(uuid7()),
     )
-
-
-def _take_from_other_requests(
-    messages: Sequence[ModelMessage], targets: Sequence[ModelRequest], *, keep: Collection[str]
-) -> tuple[list[StatePart], list[ModelRequest]]:
-    """Take the `StatePart`s whose `record_id` isn't in `keep` out of the requests in `messages` other than `targets`.
-
-    Taken in order. Also returns the requests this left with no parts.
-    """
-    requests = [
-        message
-        for message in messages
-        if isinstance(message, ModelRequest) and not any(message is target for target in targets)
-    ]
-    taken: list[StatePart] = []
-    emptied: list[ModelRequest] = []
-    for request in requests:
-        parts = _take_unrecorded(request, keep=keep)
-        taken.extend(parts)
-        if parts and not request.parts:
-            emptied.append(request)
-    return taken, emptied
-
-
-def _take_unrecorded(request: ModelRequest, *, keep: Collection[str]) -> list[StatePart]:
-    """Take the `StatePart`s whose `record_id` isn't in `keep` out of `request`, in order."""
-    taken = [part for part in request.parts if isinstance(part, StatePart) and part.record_id not in keep]
-    if taken:
-        request.parts = [part for part in request.parts if not any(part is taken_part for taken_part in taken)]
-    return taken
 
 
 def _take_enqueued(targets: Sequence[ModelRequest], *, keep: Collection[str] = ()) -> list[StatePart]:
