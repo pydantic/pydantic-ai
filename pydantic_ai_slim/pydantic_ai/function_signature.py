@@ -368,6 +368,15 @@ class FunctionSignature:
         finally:
             _type_name_overrides.reset(token)
 
+    def _signature_line(self, prefix: str, name: str, return_str: str) -> str:
+        params_str = ', '.join(str(p) for p in self.params.values())
+        if not params_str:
+            return f'{prefix} {name}() -> {return_str}:'
+        # Force keyword-only params so LLMs always use named arguments; a variadic-only
+        # signature cannot follow a bare *, so it renders without one.
+        bare_star = '*, ' if any(p.kind != 'variadic' for p in self.params.values()) else ''
+        return f'{prefix} {name}({bare_star}{params_str}) -> {return_str}:'
+
     def _render(
         self,
         body: str,
@@ -378,14 +387,9 @@ class FunctionSignature:
     ) -> str:
         async_flag = is_async if is_async is not None else self.is_async
         prefix = 'async def' if async_flag else 'def'
-        params_str = ', '.join(str(p) for p in self.params.values())
 
         return_str = str(self.return_type)
-        if params_str:
-            # Force keyword-only params so LLMs always use named arguments
-            parts = [f'{prefix} {name}(*, {params_str}) -> {return_str}:']
-        else:
-            parts = [f'{prefix} {name}() -> {return_str}:']
+        parts = [self._signature_line(prefix, name, return_str)]
 
         description_sections = [description] if description else []
 
