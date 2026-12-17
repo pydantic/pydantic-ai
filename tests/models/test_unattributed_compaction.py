@@ -47,6 +47,7 @@ from ..conftest import RequestCapture, try_import
 with try_import() as openai_available:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.models.openai_decisions import OpenAIDecisionsModel
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.realtime._openai_protocol import (
         _seed_request_items as _seed_openai_realtime_items,  # pyright: ignore[reportPrivateUsage]
@@ -624,6 +625,41 @@ async def test_a_summary_next_to_a_tool_call_keeps_the_call_answered(allow_model
     assert bodies[0]['messages'][2]['tool_call_id'] == 'c1'
     assert bodies[0]['messages'][3]['content'] == lookalike_note_announcement(system_role=True)
     assert bodies[0]['messages'][4]['content'] == FRAMED
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+@pytest.mark.parametrize(
+    'inline_system, roles',
+    [
+        pytest.param(None, ['system', 'user', 'user'], id='default'),
+        pytest.param(True, ['system', 'user', 'user', 'system'], id='explicit-inline'),
+    ],
+)
+async def test_a_single_leading_system_backend_gets_one_system_message(
+    allow_model_requests: None, inline_system: bool | None, roles: list[str]
+):
+    """A chat template that takes one system message only at the start gets no mid-conversation one after compaction.
+
+    See https://github.com/pydantic/pydantic-ai/issues/9246. Not VCR: the strictness lives in a self-hosted chat
+    template, so the test pins the request shape the template accepts rather than a recorded server. A profile that
+    sets `supports_inline_system_prompts` itself keeps it.
+    """
+    bodies: list[Any] = []
+    client = httpx2.AsyncClient(transport=_capturing_transport(httpx2, bodies))
+    provider = OpenAIProvider(api_key='x', base_url='http://localhost:30000/v1', http_client=client)
+    profile = OpenAIModelProfile(openai_chat_supports_multiple_system_messages=False)
+    if inline_system is not None:
+        profile['supports_inline_system_prompts'] = inline_system
+    model = OpenAIChatModel('qwen3.6-27b', provider=provider, profile=profile)
+    with pytest.raises(ModelHTTPError):
+        await Agent(model, instructions='Be brief.').run(QUESTION, message_history=_compacted_history())
+
+    messages = bodies[0]['messages']
+    assert [message['role'] for message in messages] == roles
+    if inline_system is None:
+        assert messages[0]['content'] == (
+            f'{lookalike_note_announcement(system_role=False)}\n\nYou are a concise assistant.\n\nBe brief.'
+        )
 
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')

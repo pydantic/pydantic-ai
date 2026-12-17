@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 
 if TYPE_CHECKING:
+    from ._code_tools import FOLD_INTO_CODE_MODE, NATIVE_IN_CODE_MODE
     from .absurd import AbsurdDurability
     from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
@@ -143,7 +144,14 @@ if TYPE_CHECKING:
         RequireVerification,
     )
     from .researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher
-    from .shell import LLM_API_KEY_ENV_PATTERNS, RUN_SCOPED_TOOL_NAMES, SHELL_TOOL_NAMES, Shell
+    from .shell import (
+        LLM_API_KEY_ENV_PATTERNS,
+        RUN_SCOPED_TOOL_NAMES,
+        SHELL_TOOL_NAMES,
+        Shell,
+        ShellJobReports,
+        ShellJobWatcher,
+    )
     from .skills import Skills
     from .slack import Slack
     from .smart_search import SmartSearch
@@ -153,7 +161,7 @@ if TYPE_CHECKING:
     from .ssh_workspace import SSHWorkspace, SSHWorkspaceBackend
     from .stackone import StackOne
     from .step_persistence import StepPersistence
-    from .sub_agents import DelegationReports, SubAgent, SubAgents
+    from .sub_agents import DelegatedTask, DelegationReports, SubAgent, SubAgents
     from .system_reminders import RestateChangedInstructions, SystemReminders
     from .temporal import TemporalDurability
     from .timers import Timers
@@ -211,6 +219,8 @@ __all__ = [
     'DEFAULT_CONTEXT_WINDOW',
     'DEFAULT_EDIT_COMMANDS',
     'DEFAULT_VERIFICATION_COMMANDS',
+    'FOLD_INTO_CODE_MODE',
+    'NATIVE_IN_CODE_MODE',
     'RIPGREP_TOOL_NAMES',
     'RUN_SCOPED_TOOL_NAMES',
     'CDP_BROWSER_DEFAULT_ALLOWED_METHODS',
@@ -225,6 +235,7 @@ __all__ = [
     'DaytonaSandboxBackend',
     'DBOSDurability',
     'DeduplicateFileReads',
+    'DelegatedTask',
     'DelegationReports',
     'DenyUnanswered',
     'DetectLoops',
@@ -312,6 +323,8 @@ __all__ = [
     'SSHWorkspaceBackend',
     'SHELL_TOOL_NAMES',
     'Shell',
+    'ShellJobReports',
+    'ShellJobWatcher',
     'Skills',
     'SlidingWindowCompaction',
     'SmartSearch',
@@ -400,10 +413,13 @@ _LAZY_EXPORTS = {
     'DEFAULT_CONTEXT_WINDOW': 'compaction',
     'DEFAULT_EDIT_COMMANDS': 'require_verification',
     'DEFAULT_VERIFICATION_COMMANDS': 'require_verification',
+    'FOLD_INTO_CODE_MODE': '_code_tools',
+    'NATIVE_IN_CODE_MODE': '_code_tools',
     'RIPGREP_TOOL_NAMES': 'file_system',
     'DEFAULT_ALLOWLIST_REACH': 'cdp_browser',
     'DEFAULT_RESOLVED_KINDS': 'cdp_browser',
     'RUN_SCOPED_TOOL_NAMES': 'shell',
+    'DelegatedTask': 'sub_agents',
     'DelegationReports': 'sub_agents',
     'DenyUnanswered': 'deny_unanswered',
     'DetectLoops': 'detect_loops',
@@ -487,6 +503,8 @@ _LAZY_EXPORTS = {
     'Timers': 'timers',
     'SHELL_TOOL_NAMES': 'shell',
     'Shell': 'shell',
+    'ShellJobReports': 'shell',
+    'ShellJobWatcher': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
     'SmartSearch': 'smart_search',

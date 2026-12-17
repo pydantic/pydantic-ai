@@ -11,6 +11,7 @@ on an optional tool `tools=` now names,
 `warn_callable_renamed` a method still callable under its old name, and
 `renamed_duration_limit` a `resource_limits` dict still using the `max_duration_secs` key, and
 `positional_args_deprecated` a constructor that went keyword-only but still takes its old positional calls.
+`warn_deferred_control` is not a deprecation: it flags a safety control deferred on its own.
 """
 
 from __future__ import annotations
@@ -250,6 +251,20 @@ def renamed_duration_limit(
     renamed = copy(limits)
     renamed['max_duration_seconds'] = renamed.pop('max_duration_secs')
     return renamed
+
+
+def warn_deferred_control(owner: str, defer_loading: bool, *, stacklevel: int = 4) -> None:
+    """Emit a `UserWarning` when the safety control `owner` is deferred on its own.
+
+    Its hooks do not run until the model loads it, so the model can avoid the control by never loading it.
+    `stacklevel` defaults to reporting the caller of a dataclass `__post_init__`.
+    """
+    if defer_loading:
+        warnings.warn(
+            f'`{owner}(defer_loading=True)` does nothing until the model loads it, so the run goes unchecked '
+            'until then. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.',
+            stacklevel=stacklevel_past_positional_shim(stacklevel),
+        )
 
 
 _ClassT = TypeVar('_ClassT', bound=type)

@@ -72,10 +72,23 @@ Text in the message that imitates a framing tag is marked as written by the judg
 
 The UI adapters leave capability parts out of the history they send to a frontend, so history that comes back from one has no steering for the judge to see.
 
+## Authority by kind of text
+
+Each kind of text this capability sends the model has a default authority, set by who wrote it:
+
+| Text | Written by | Reaches the model as |
+|---|---|---|
+| The judge's feedback (a `Steer` message) | The judge model, after reading the run's tool results | Data on the user channel, framed as written by the trajectory judge (authority `'none'`) |
+| The note that a judge steered | The library's fixed wording | In the application's voice, as operator text |
+| The line after the feedback, saying tool calls still need the user's request | The library's fixed wording | In the application's voice, as operator text |
+
+There's no option to raise a kind's authority. A capability's own `authority` (set with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]) lowers its operator-voice text, so it reaches the model as data instead. See [capability parts](../capabilities/custom.md#capability-parts) for how a source's authority decides how text is framed.
+
 ## Cadence and window
 
 - `every` counts model requests within the run; the judge evaluates on each multiple.
-- `window` bounds what each evaluation sees: the transcript is clamped to its most recent `window` tokens (estimated at ~4 characters per token), so per-evaluation cost stays bounded no matter how long the run gets. When the transcript is longer than that, the request that started the current run (its user prompts before the agent's first response) is kept at the top, truncated to half the window if it is longer, and the rest of the window holds the most recent trajectory. The judge can then compare the latest work against what was asked even after large tool results. Earlier runs passed as `message_history` are included ahead of it while they fit, and are the first to be dropped.
+- `window` bounds what each evaluation sees: the transcript is clamped to its most recent `window` tokens (estimated at ~4 characters per token), so per-evaluation cost stays bounded no matter how long the run gets. When the transcript is longer than that, the request that started the current run (its user prompts before the agent's first response, or on a sub-agent its task, as a `delegating agent:` line) is kept at the top, truncated to half the window if it is longer, and the rest of the window holds the most recent trajectory. The judge can then compare the latest work against what was asked even after large tool results. Earlier runs passed as `message_history` are included ahead of it while they fit, and are the first to be dropped.
+- The transcript is the judge's own record of the run, kept on every model request as the request hooks left it. History that compaction or a `prune_tool_result` call rewrites after that request still reaches the judge as it was, and a compaction summary shows as a `compaction` entry.
 - At most one evaluation per judge is in flight at a time. A cadence tick that finds the previous evaluation still running is skipped, so a slow judge falls behind rather than piling up concurrent calls.
 - Each evaluation is in-flight work the run owns ([`ctx.in_flight`](../capabilities/custom.md#in-flight-work)), cancelled if still running when the run ends: its steering would have nowhere to go.
 
@@ -172,6 +185,7 @@ TrajectoryJudge(
 
 - [System Reminders](system-reminders.md) is the rule-based sibling: cadence or condition-triggered reminders with no extra model call. Reach for it first; a trajectory judge earns its cost when the condition requires actually understanding the trajectory. Its `LLMReminder` also has a second model read the run, but adds a nudge on every firing rather than only when the run drifts: see [`LLMReminder` or `TrajectoryJudge`](system-reminders.md#llmreminder-or-trajectoryjudge).
 - [Guardrails](guardrails.md) remain the enforcement boundary for inputs, tool calls, and outputs. A judge observes and steers; it does not block or rewrite anything.
+- With `defer_loading=True` on its own, `TrajectoryJudge` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
 
 ## Not spec-serializable
 

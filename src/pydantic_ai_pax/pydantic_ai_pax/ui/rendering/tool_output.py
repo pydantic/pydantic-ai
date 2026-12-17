@@ -37,9 +37,27 @@ def color_system(console: Console) -> ColorSystemName | None:
     return name if name in ('standard', '256', 'truecolor', 'windows') else None
 
 
+def render_to_ansi(
+    draw: Callable[[Console], object], *, width: int, colors: ColorSystemName | None, height: int | None = None
+) -> str:
+    """What `draw` prints to an off-screen terminal console at `width`, in `colors`."""
+    output = io.StringIO()
+    draw(Console(file=output, force_terminal=True, color_system=colors, width=width, height=height))
+    return output.getvalue()
+
+
 def terminal_text(text: str, *, keep: str = '\n\t') -> str:
     """Make untrusted control characters inert before terminal rendering, except those in `keep`."""
     return ''.join(char if char.isprintable() or char in keep else f'\\x{ord(char):02x}' for char in text)
+
+
+PREVIEW_CHARS = 200
+
+
+def one_line(text: str) -> str:
+    """`text` made terminal-safe on one line, cut to `PREVIEW_CHARS`."""
+    line = ' '.join(terminal_text(text[: PREVIEW_CHARS * 4]).split())
+    return line if len(line) <= PREVIEW_CHARS else f'{line[: PREVIEW_CHARS - 3]}...'
 
 
 def terminal_plain_text(text: str) -> str:
@@ -101,9 +119,7 @@ def _shell_header_ansi(*, source: str, width: int, colors: ColorSystemName | Non
 
     `colors` must be the stream console's colour system; see `render_markdown`.
     """
-    output = io.StringIO()
-    _print_shell_header(Console(file=output, force_terminal=True, color_system=colors, width=width), source)
-    return output.getvalue()
+    return render_to_ansi(lambda console: _print_shell_header(console, source), width=width, colors=colors)
 
 
 def _print_shell_header(console: Console, command: str) -> None:
@@ -154,6 +170,24 @@ def shell_text(text: str, decoder: AnsiDecoder) -> Text:
     parts = _SGR.split(text)
     safe = ''.join(part if index % 2 else terminal_text(part) for index, part in enumerate(parts))
     return decoder.decode_line(safe)
+
+
+def print_expanded_shell(console: Console, output: str, *, limit: int | None = None) -> None:
+    """Print shell `output` indented under its row, then how many lines past `limit` were left out."""
+    lines = output.removesuffix('\n').split('\n')
+    decoder = AnsiDecoder()
+    muted = theme.color(theme.MUTED)
+    for line in lines[:limit]:
+        # Printed whole: the transcript wraps it, so a wrapped URL still opens in full.
+        console.print(
+            Text('    ') + shell_text(line.removesuffix('\r'), decoder),
+            style=muted,
+            no_wrap=True,
+            overflow='ignore',
+            crop=False,
+        )
+    if limit is not None and len(lines) > limit:
+        console.print(Text(f'    … +{len(lines) - limit} more lines', style=muted), no_wrap=True)
 
 
 EXPAND_HINT = 'ctrl+o to expand'
@@ -219,21 +253,13 @@ def _row_ansi(
 
     `colors` must be the stream console's colour system; see `render_markdown`.
     """
-    output = io.StringIO()
-    console = Console(file=output, force_terminal=True, color_system=colors, width=width)
-    draw(console, hint=not expanded and bool(source))
-    if expanded and source:
-        decoder = AnsiDecoder()
-        for line in source.removesuffix('\n').split('\n'):
-            # Printed whole: the transcript wraps it, so a wrapped URL still opens in full.
-            console.print(
-                Text('    ') + shell_text(line.removesuffix('\r'), decoder),
-                style=theme.color(theme.MUTED),
-                no_wrap=True,
-                overflow='ignore',
-                crop=False,
-            )
-    return output.getvalue()
+
+    def draw_row(console: Console) -> None:
+        draw(console, hint=not expanded and bool(source))
+        if expanded and source:
+            print_expanded_shell(console, source)
+
+    return render_to_ansi(draw_row, width=width, colors=colors)
 
 
 class DisplayArgs(BaseModel):
@@ -271,6 +297,12 @@ def inspection_argument(part: ToolCallPart) -> str | None:
     first = None if args.limit is None else f'first {args.limit}'
     parts = (args.path or '.', args.glob, None if args.recursive else 'not recursive', first)
     return ' '.join(part for part in parts if part)
+
+
+_HEADED_TOOLS = ('shell', 'write_file', 'edit_file')
+"""Tools whose header `render_call` prints before their events arrive."""
+_MAX_PREVIEW_LINE = 4_096
+"""Most of an unfinished preview line kept; its row shows only a terminal's width of it."""
 
 
 @dataclass
@@ -427,7 +459,7 @@ class ToolOutput:
                 return False
             self.header(event.part.tool_call_id, name=name, argument=inspected)
             return True
-        if name not in ('shell', 'write_file', 'edit_file'):
+        if name not in _HEADED_TOOLS:
             return False
         try:
             args = DisplayArgs.model_validate_json(event.part.args_as_json_str())
@@ -475,7 +507,10 @@ class ToolOutput:
                     shell_text(preview.pending, preview.decoder)
                     preview.pending = ''
                     preview.carriage_return = False
-                preview.pending += char
+                if len(preview.pending) < _MAX_PREVIEW_LINE:
+                    preview.pending += char
+                else:
+                    preview.cut = True
 
     def _shell_line(self, tool_call_id: str | None, preview: ShellPreview) -> None:
         if not (self._blank_owed and self._owed == tool_call_id):
@@ -534,9 +569,10 @@ class ToolOutput:
         self._outputs.clear()
 
     def discard_call(self, tool_call_id: str) -> None:
-        """Release proposed diffs and the header label after a tool result, including refusals and retries."""
+        """Release proposed diffs and the header state after a tool result, including refusals and retries."""
         self._file_changes.discard(tool_call_id)
         self._labels.pop(tool_call_id, None)
+        self._headers -= {(tool_call_id, name) for name in _HEADED_TOOLS}
 
     def render(self, event: AgentStreamEvent) -> bool:
         """Return whether this event belongs to the specialized tool display."""

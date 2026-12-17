@@ -938,7 +938,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             tool_def=tool_def,
             max_retries=max_retries,
             args_validator=tool.function_schema.validator,
-            args_validator_func=tool.args_validator,
+            args_validator_func=tool.function_schema.adapt_args_validator(tool.args_validator),
             call_func=tool.function_schema.call,
             is_async=tool.function_schema.is_async,
             timeout=tool_def.timeout,

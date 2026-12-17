@@ -43,7 +43,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_TIME_METADATA_KEY
-from pydantic_ai_harness.sub_agents import is_task_report
+from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart, is_task_report
 from pydantic_ai_pax.runtime.imported_parts import ImportedPart, ImportNotePart, import_note
 
 JsonObject = dict[str, object]
@@ -152,8 +152,8 @@ def imported_context(
 ) -> UserPromptPart:
     """Context `source` added on the user's channel, as a prompt tagged with metadata the model never sees.
 
-    Pax's own use, such as `/sandbox` recording that the user ran it, and a prompt the user typed that Codex's
-    compaction kept, which stays the user's. What another harness added to a session Pax imports is a part from
+    A prompt the user typed that Codex's compaction kept, which stays the user's, and what Pax's own commands saved
+    this way before they had parts of their own. What another harness added to a session Pax imports is a part from
     `imported_parts`, which has an `ImportedSource` and so no authority.
     """
     metadata = {'origin': IMPORTED_CONTEXT_ORIGIN, 'source': source, 'kind': kind}
@@ -238,6 +238,61 @@ def final_answer(history: Sequence[ModelMessage]) -> str | None:
     if not isinstance(last, ModelResponse) or last.tool_calls:
         return None
     return '\n\n'.join(part.content for part in last.parts if isinstance(part, TextPart))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ImportedFraming:
+    """How Pax frames sessions imported from another agent's harness, and its sub-agents as tasks."""
+
+    harness: str
+    """The harness's name, such as `Codex`."""
+    opening: str
+    """The opening note, with `{subject}` and `{source}` to fill in."""
+    closing: str
+    stopped: str
+    """The output of a sub-agent that never finished."""
+
+    def source(self, session_id: str) -> str:
+        """The session as an opening note names it, or generically when its ID is not a plain identifier."""
+        safe_id = plain_identifier(session_id)
+        return f'{self.harness} session {safe_id}' if safe_id else f'a {self.harness} session'
+
+    def task(
+        self,
+        task: DelegationTask,
+        *,
+        session_id: str,
+        name: str,
+        entries: Sequence[JsonObject],
+        history: Sequence[ModelMessage],
+        output: str | None,
+    ) -> DelegationTask:
+        """Sub-agent `name`'s `task`, finished with its framed `history`, its `output`, and the times of its `entries`.
+
+        One without output was stopped before it reported, when the session ended or was imported mid-run: it is
+        `cancelled`, but still delivered, so opening the session starts no turn of its own; the closing note tells
+        the parent.
+        """
+        safe_name = plain_identifier(name)
+        subject = (
+            f'This sub-agent conversation ({safe_name})' if safe_name else f'This {self.harness} sub-agent conversation'
+        )
+        opening = self.opening.format(subject=subject, source=self.source(session_id))
+        times = [timestamp(entry.get('timestamp')) for entry in entries if entry.get('timestamp')]
+        return replace(
+            task,
+            messages=framed(history, scope=task.id, opening=opening, closing=self.closing),
+            output=self.stopped if output is None else output,
+            outcome='cancelled' if output is None else task.outcome,
+            started_at=times[0].timestamp() if times else task.started_at,
+            finished_at=times[-1].timestamp() if times else None,
+        )
+
+
+def next_task_report(task: DelegationTask, output: str, reports: dict[str, int], *, at: datetime) -> TaskOutputPart:
+    """`task`'s report of `output` at `at`, its generation counted in `reports`, by task ID."""
+    reports[task.id] = generation = reports.get(task.id, 0) + 1
+    return replace(replace(task, output=output, generation=generation).report(), timestamp=at)
 
 
 def is_typed_prompt(part: ModelRequestPart) -> TypeGuard[UserPromptPart]:

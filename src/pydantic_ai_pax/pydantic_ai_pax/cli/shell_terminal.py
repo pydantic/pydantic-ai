@@ -19,14 +19,20 @@ from dataclasses import dataclass
 
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal
 from pydantic_ai_pax.ui.prompt.prompt_resize import resize_notifications
+from pydantic_ai_pax.ui.prompt.prompt_surface import LEAVE, MODES_OFF
 
 FULL_SCREEN = re.compile(rb'\x1b\[\?(?:1049|1047|47)h')
 """Switching to the alternate screen, the moment a program starts drawing a full screen."""
+_SCREEN = re.compile(rb'\x1b\[\?(?:1049|1047|47)([hl])')
+"""Entering or leaving the alternate screen."""
+_SWITCH_LENGTH = len(b'\x1b[?1049h')
 
 _ESCAPE = re.compile(
     rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -/]*[0-OQ-WYZ\\`-~])'
 )
 """Control and colour sequences, which a captured transcript cannot draw."""
+_STRING = re.compile(rb'\x1b(?:\][^\x07\x1b]*|[PX^_][^\x1b]*)')
+"""An OSC, DCS, or other string sequence before its terminator."""
 _MAX_ESCAPE = 4096
 _LINE_END = re.compile(rb'\r+\n')
 _INTERRUPT = b'\x03'
@@ -72,12 +78,29 @@ class TerminalText:
         if not final:
             cut = len(data)
             escape = data.rfind(b'\x1b')
+            # The escape of a string's terminator, split from its `\`, leaves the string open.
+            opened = data.rfind(b'\x1b', 0, escape)
+            if escape == cut - 1 and opened >= 0 and _STRING.fullmatch(data, opened, escape):
+                escape = opened
             if escape >= 0 and not _ESCAPE.match(data, escape) and cut - escape < _MAX_ESCAPE:
                 cut = escape
             cut = len(data[:cut].rstrip(b'\r'))
             data, self._held = data[:cut], data[cut:]
         # The terminal turns a program's `\r\n` into `\r\r\n`; a stray escape byte is not text.
         return _LINE_END.sub(b'\n', _ESCAPE.sub(b'', data)).replace(b'\x1b', b'')
+
+
+def _read_keys(fd: int) -> bytes:
+    """The keys waiting on `fd`; once it ends or hangs up, it stops being read."""
+    try:
+        data = os.read(fd, 4096)
+    except BlockingIOError:  # A spurious wakeup.
+        return b''
+    except OSError:  # A hung-up terminal reports `EIO`.
+        data = b''
+    if not data:
+        asyncio.get_running_loop().remove_reader(fd)
+    return data
 
 
 @contextlib.contextmanager
@@ -93,7 +116,7 @@ def ctrl_c_as_key(terminal: Terminal, interrupt: Callable[[], object]) -> Genera
     loop = asyncio.get_running_loop()
 
     def key() -> None:
-        if _INTERRUPT in os.read(terminal.input, 4096):
+        if _INTERRUPT in _read_keys(terminal.input):
             interrupt()
 
     with raw_mode(terminal.input):
@@ -120,6 +143,9 @@ class PtyRun:
         self.capture = capture
         self.interrupt = interrupt
         self.handed_over = False
+        self._alternate = False
+        self._switch = b''
+        """The start of a screen switch split across reads."""
         self.leader, self.follower = os.openpty()
         # Keys the command is not reading are dropped rather than blocking Pax.
         os.set_blocking(self.leader, False)
@@ -166,9 +192,14 @@ class PtyRun:
         """Stop relaying, give Pax's display its screen back, and restore the terminal's modes."""
         if not self.handed_over:
             self.capture(self._text.feed(b'', final=True))
+        elif self._alternate:
+            # The command ended without leaving the alternate screen, as when killed: leave it, and its modes.
+            self.pass_through((MODES_OFF + LEAVE).encode())
         self._stack.close()
         self._close_follower()
         os.close(self.leader)
+        # A resize the signal already scheduled must not reach whatever reuses the descriptor.
+        self.leader = -1
 
     def _close_follower(self) -> None:
         """Close Pax's copy of the command's end, so the command's exit ends the output."""
@@ -189,7 +220,7 @@ class PtyRun:
             asyncio.get_running_loop().remove_reader(self.leader)
             self.closed.set()
         elif self.handed_over:
-            self.pass_through(data)
+            self._relay(data)
         elif full := FULL_SCREEN.search(data := self._text.release(data)):
             self._hand_over(data, full.start())
         else:
@@ -199,10 +230,19 @@ class PtyRun:
         self.capture(self._text.feed(data[:start], final=True))
         self.handed_over = True
         self._stack.enter_context(full_terminal())
-        self.pass_through(data[start:])
+        self._relay(data[start:])
+
+    def _relay(self, data: bytes) -> None:
+        """Pass `data` through, noting whether the command is left on the alternate screen."""
+        scanned = self._switch + data
+        if switches := _SCREEN.findall(scanned):
+            self._alternate = switches[-1] == b'h'
+        escape = scanned.rfind(b'\x1b')
+        self._switch = scanned[escape:] if escape >= 0 and len(scanned) - escape < _SWITCH_LENGTH else b''
+        self.pass_through(data)
 
     def _key(self) -> None:
-        data = os.read(self.terminal.input, 4096)
+        data = _read_keys(self.terminal.input)
         if not self.handed_over and _INTERRUPT in data:
             data = data[: data.index(_INTERRUPT)]
             self.interrupt()
@@ -218,6 +258,8 @@ class PtyRun:
         import fcntl
         import termios
 
+        if self.leader < 0:
+            return
         with contextlib.suppress(OSError):
             fcntl.ioctl(
                 self.leader, termios.TIOCSWINSZ, fcntl.ioctl(self.terminal.output, termios.TIOCGWINSZ, b'\0' * 8)

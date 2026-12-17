@@ -16,10 +16,10 @@ from dataclasses import KW_ONLY, dataclass, field
 from typing import Any
 
 from pydantic_ai import FunctionToolset, Tool, ToolKind
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ToolCallPart,

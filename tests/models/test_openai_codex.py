@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any, cast
 
 import httpx2
 import pytest
@@ -10,6 +11,7 @@ from cassetter import Cassette, RecordMode
 
 from pydantic_ai import (
     Agent,
+    BinaryContent,
     CachePoint,
     ModelRequest,
     ModelResponse,
@@ -289,6 +291,44 @@ async def test_codex_calls_additional_tool(
             ],
         }
     )
+
+
+async def test_codex_reads_audio_input(
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+    codex_credentials: OpenAICodexCredentials,
+    audio_content: BinaryContent,
+):
+    """GPT-6.3 Astra reads audio sent as `input_audio`, in the prompt and in a tool result."""
+    request_capture.client.event_hooks['request'].insert(0, reject_refresh)
+    provider = OpenAICodexProvider(credentials=codex_credentials, http_client=request_capture.client)
+    agent = Agent(
+        OpenAICodexModel('gpt-6.3-astra', provider=provider),
+        instructions='Answer in one short sentence.',
+    )
+
+    @agent.tool_plain
+    def get_recording() -> BinaryContent:
+        """Return the second recording."""
+        return audio_content
+
+    result = await agent.run(
+        [
+            'Whose name is mentioned in this recording? Then call get_recording and say whose name is mentioned in it.',
+            audio_content,
+        ]
+    )
+
+    assert 'marcelo' in result.output.lower()
+    bodies = request_capture.bodies('/responses')
+    first = cast(list[dict[str, Any]], bodies[0]['input'])
+    last = cast(list[dict[str, Any]], bodies[-1]['input'])
+    prompt = next(item['content'] for item in first if isinstance(item.get('content'), list))
+    tool_output = next(item['output'] for item in last if item.get('type') == 'function_call_output')
+    assert {
+        'prompt': [part['type'] for part in prompt],
+        'tool_output': [part['type'] for part in tool_output],
+    } == snapshot({'prompt': ['input_text', 'input_audio'], 'tool_output': ['input_audio']})
 
 
 @pytest.mark.skipif(not botocore_imports_successful(), reason='botocore not installed')

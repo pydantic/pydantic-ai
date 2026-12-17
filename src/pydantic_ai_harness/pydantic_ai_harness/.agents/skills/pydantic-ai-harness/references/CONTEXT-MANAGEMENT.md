@@ -292,7 +292,8 @@ default half the window), the rest are reduced by `still_matters` rank (summariz
 results are cut to `truncated_result_chars`), and the remainder dropped. Steps holding a user prompt
 are never dropped. `judge_capabilities` attaches capabilities to the internal judge agent (outer
 capabilities do not run on judge requests; built once at construction). All
-judge requests of one compaction count as one request; judgements are cached per instance by task and
+judge requests of one compaction count as one request, plus each further
+request a judge makes (a retry, say); judgements are cached per instance by task and
 step. Failures, `not_smaller` and the `request_limit` decline work as on `SummarizingCompaction`: only a
 `'manual'` compaction raises a judge error; wrap in `FallbackCompaction` to fall back there.
 
@@ -305,18 +306,11 @@ returns or user prompts.
 
 ### `FallbackCompaction`
 
-`FallbackCompaction(fallback_chain, fallback_on=(ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior), *, max_tokens=None, max_fraction=None, context_window=None, fallback_context_window=200_000, tokenizer=None, background_start=None)`:
+`FallbackCompaction(fallback_chain, fallback_on=(ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior), *, tokenizer=None)`:
 when compaction is requested, asks each strategy in turn: the first result wins, one returning `None`
 leaves it to the next, and one raising a `fallback_on` exception falls back; the last one is re-raised
-if all fail. It reports the winning strategy's handler id. Experimental `background_start` (such as
-`0.85`) runs the first strategy early in a background task once the context passes that fraction of
-`max_tokens`/`max_fraction`, and uses its held result when compaction is requested, falling back to
-the chain when it is stale or failed. The background run uses reason `'threshold'` (the request-limit decline
-applies); a stale result's tokens still count in the run that took it. `max_tokens`/`max_fraction`/`context_window`/`fallback_context_window`
-only size `background_start` and never trigger; set without `background_start` they raise `TypeError`.
-Not supported under durable execution. The task can outlive a run, so call `discard_background_compaction()`
-when a conversation ends and `await compaction.aclose()` when done with the instance;
-`take_background_compaction(...)` applies a held result outside a run and returns `None` when there is none.
+if all fail. It reports the winning strategy's handler id. `max_tokens`/`max_fraction`/`context_window`/
+`fallback_context_window` and `background_start` raise `TypeError`.
 
 ```python
 from pydantic_ai import Agent
@@ -496,8 +490,11 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
 
 - `pin(text)` (from `pydantic_ai_harness.compaction`) returns a `UserPromptPart` to place in a
   `ModelRequest` in history; every strategy preserves or re-injects it. `Planning` does not need it.
-  Pass `source='tool'` or `source='model'` for content the user didn't write, so it reaches the model
-  as `<pinned source="...">` data rather than as the user's words. `Memory`'s `MemorySnapshotPart` counts as
+  Pass `source='tool'` or `source='model'` for content the user didn't write: `pin()` then returns a
+  `PinnedPart` (a data capability part with a `ToolResultSource` or `ModelSource`) that reaches the model
+  as `<pinned>` data behind a note, in the application's voice, naming who wrote it, rather than as the
+  user's words. Use `is_pinned(part)` to find pins of any kind: a search for `UserPromptPart` alone misses
+  these. `Memory`'s `MemorySnapshotPart` counts as
   pinned too: harness strategies keep it (provider-native compaction drops it).
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a

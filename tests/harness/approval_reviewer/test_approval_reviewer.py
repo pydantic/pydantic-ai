@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -39,11 +40,16 @@ from pydantic_ai.models.decision import (
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.realtime.openai import OpenAIRealtimeModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
+from tests.conftest import RequestCapture
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
 from tests.harness._recording_durability import RecordingDurability
 
@@ -273,7 +279,7 @@ class TestConfiguration:
             'description',
             'defer_loading',
         }
-        assert set(params['required']) == {'model', 'question'}
+        assert set(params['required']) == {'question'}
 
     def test_agent_spec_loads_the_capability(self) -> None:
         agent = Agent.from_spec(
@@ -934,3 +940,113 @@ class TestObservability:
         spans = exporter.get_finished_spans()
         assert 'invoke_agent approval_reviewer' not in {span.name for span in spans}
         assert not [span.name for span in spans if '987654321' in str(span.attributes)]
+
+
+class TestCheapModelDefault:
+    @pytest.mark.vcr
+    async def test_no_model_reviews_on_the_small_sibling_of_the_run_model(
+        self, allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+    ) -> None:
+        """The review goes to the run model's small sibling with the run's data-handling settings, not its token budget.
+
+        The recording also shows `api.openai.com` accepts the reviewer's `final_result` output-tool request on `gpt-6-luna`.
+        """
+        outer = OpenAIResponsesModel(
+            'gpt-6.2-sol',
+            provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client),
+            settings=ModelSettings(max_tokens=50_000),
+        )
+        agent = Agent(
+            outer,
+            capabilities=[ApprovalReviewer(question='Could this cause harm?')],
+            output_type=[str, DeferredToolRequests],
+        )
+        ran: list[int] = []
+
+        @agent.tool_plain(requires_approval=True)
+        def add_one(x: int) -> int:
+            """Add one to `x`."""
+            ran.append(x)
+            return x + 1
+
+        result = await agent.run(
+            'Call `add_one` with x=1, then reply with only the result.',
+            model_settings=OpenAIResponsesModelSettings(openai_store=False),
+        )
+        assert result.output == snapshot('2')
+        assert ran == [1]
+        bodies = request_capture.bodies('/responses')
+        assert [body['model'] for body in bodies] == ['gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.2-sol']
+        review = bodies[1]
+        assert review['store'] is False and 'max_output_tokens' not in review
+        assert review['tools'] == snapshot(
+            [
+                {
+                    'name': 'final_result',
+                    'parameters': {
+                        'properties': {'response': {'enum': ['yes', 'no', 'unsure'], 'type': 'string'}},
+                        'required': ['response'],
+                        'type': 'object',
+                        'additionalProperties': False,
+                    },
+                    'type': 'function',
+                    'description': 'The final response which ends this conversation',
+                    'strict': True,
+                }
+            ]
+        )
+
+    async def test_no_model_reviews_on_the_run_model_without_a_small_sibling(self) -> None:
+        reviews: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.output_tools:
+                reviews.append('reviewed')
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+            if any(isinstance(m, ModelRequest) and isinstance(m.parts[0], ToolReturnPart) for m in messages):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('danger', {'x': 1})])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[ApprovalReviewer(question='Could this cause harm?')],
+            output_type=[str, DeferredToolRequests],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            return 'ran'
+
+        result = await agent.run('go')
+        assert result.output == 'done'
+        assert reviews == ['reviewed']
+
+    async def test_no_model_under_durable_execution_asks_for_an_explicit_model_before_any_request(self) -> None:
+        requests: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+            requests.append('request')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[None, str] = Agent(
+            FunctionModel(respond),
+            name='cheap_durable',
+            deps_type=type(None),
+            capabilities=[ApprovalReviewer[None](question='Could this cause harm?', id='r'), RecordingDurability()],
+        )
+
+        with pytest.raises(UserError, match='explicit `model`'):
+            await agent.run('go')
+        assert requests == []
+
+    async def test_no_model_in_a_realtime_session_asks_for_an_explicit_model(self) -> None:
+        agent = Agent(capabilities=[ApprovalReviewer[None](question='Could this cause harm?')], deps_type=type(None))
+        realtime = OpenAIRealtimeModel('gpt-realtime-2.1', provider=OpenAIProvider(api_key='key'))
+
+        with pytest.raises(UserError, match='explicit `model`'):
+            async with agent.realtime(realtime).session():
+                pass  # pragma: no cover
+
+    def test_from_spec_model_is_optional(self) -> None:
+        reviewer = ApprovalReviewer[None].from_spec(question='Could this cause harm?')
+        assert reviewer.model is None

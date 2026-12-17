@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, NotRequired, Self
 
@@ -10,24 +11,29 @@ from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
+from pydantic_ai._tool_execution import NestedCallContent
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.function_signature import FunctionSignature
 from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, ToolReturnPart, UserContent
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
-from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness._code_tools import (
+    BLOCKED_CALL_REFUSAL,
+    RunEndingError,
     can_be_sandboxed,
     contains_multimodal,
+    from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
     schema_arg_names,
     signatures_and_conflicts,
+    strictest_ui_visibility,
 )
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
+from pydantic_ai_harness.guardrails._exceptions import GuardrailError
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
 
 RUN_CODE_TOOL_NAME = 'run_code'
@@ -127,8 +133,10 @@ class _Cell:
     call_count: int = 0
     calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
     returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
-    user_content: dict[str, list[UserContent]] = field(default_factory=dict[str, list[UserContent]])
-    run_ending_error: UsageLimitExceeded | WorkspaceUnavailableError | None = None
+    user_content: dict[str, tuple[str | None, str | list[UserContent]]] = field(
+        default_factory=dict[str, tuple[str | None, str | list[UserContent]]]
+    )
+    run_ending_error: RunEndingError | None = None
 
     async def call_function(self, request: str) -> str:
         """Run the tool behind one function call from the kernel and return the JSON reply."""
@@ -140,6 +148,8 @@ class _Cell:
         name = call['name']
         if name not in self.tool.callable_defs:
             return json.dumps({'error': f'{name!r} is no longer an available function.'})
+        if isinstance(self.run_ending_error, GuardrailError):
+            return json.dumps({'error': f'RuntimeError: {BLOCKED_CALL_REFUSAL}'})
         if self.call_count >= self.max_tool_calls:
             return json.dumps(
                 {
@@ -151,7 +161,7 @@ class _Cell:
         self.call_count += 1
         tool_call_id = f'{self.parent_tool_call_id}__{self.call_count}'
         # Reserved before the call runs, so `ToolReturn.content` reaches the model in call order.
-        self.user_content[tool_call_id] = []
+        self.user_content[tool_call_id] = (None, [])
         call_part = ToolCallPart(
             tool_name=self.tool.sanitized_to_original.get(name, name),
             args=schema_arg_names(self.tool.callable_defs[name], call['args']),
@@ -181,7 +191,7 @@ class _Cell:
             return_value = {'output': output, 'result': result}
         return ToolReturn(
             return_value=return_value,
-            content=[item for items in self.user_content.values() for item in items] or None,
+            content=NestedCallContent([segment for segment in self.user_content.values() if segment[1]]) or None,
             metadata={'code_mode': True, 'tool_calls': self.calls, 'tool_returns': self.returns},
         )
 
@@ -199,6 +209,9 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
 
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool; a cell that raises counts as one."""
+
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = field(default=(), kw_only=True)
+    """Capability classes whose tools stay native, matched against each tool's contributing capability."""
 
     max_tool_calls: int = field(default=100, kw_only=True)
     """Maximum function calls one `run_code` call may make; calls past it raise in the kernel."""
@@ -268,6 +281,7 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
             if (
                 can_be_sandboxed(tool_def)
                 and ctx.is_tool_available(tool_def)
+                and not from_native_capability(ctx, tool_def, self.native_capabilities)
                 and await matches_tool_selector(self.tool_selector, ctx, tool_def)
             ):
                 in_kernel[name] = tool
@@ -296,6 +310,7 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 sequential=True,
                 capability_id=capability_id,
                 tool_kind=IPYTHON_RUN_CODE_KIND.id,
+                ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
             args_validator=_RUN_CODE_ARGS_VALIDATOR,

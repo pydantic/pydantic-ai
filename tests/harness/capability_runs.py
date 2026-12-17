@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.sub_agents import ParentMessagePart
 
 from .. import capability_cases as core
 from ..append_only import OneCallPerResponse, build_calls, discover_capabilities, drain_events
@@ -161,7 +162,12 @@ def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = Fals
     prompt's, which a history sent again stores as one request with it.
     """
     requests = [message for message in messages if isinstance(message, ModelRequest)]
-    prompt = next(i for i, request in enumerate(requests) if any(isinstance(p, UserPromptPart) for p in request.parts))
+    # A sub-agent's task reaches it as the delegating agent's message, not a user prompt.
+    prompt = next(
+        i
+        for i, request in enumerate(requests)
+        if any(isinstance(p, UserPromptPart | ParentMessagePart) for p in request.parts)
+    )
     return [
         seen_part(part, with_content=with_content)
         for request in requests[prompt + 1 :]
