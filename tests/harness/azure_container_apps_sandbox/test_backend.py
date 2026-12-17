@@ -178,6 +178,12 @@ class TestClient:
         with pytest.raises(WorkspaceUnavailableError, match='AZURE_CONTAINERAPPS_SANDBOX_GROUP'):
             await AzureContainerAppsSandboxBackend().get_sandbox()
 
+    async def test_a_client_that_cannot_be_built_closes_its_credential(self, fake_azure: FakeAzure) -> None:
+        fake_azure.fail('SandboxGroupClient', ValueError('bad endpoint'))
+        with pytest.raises(ValueError, match='bad endpoint'):
+            await AzureContainerAppsSandboxBackend().get_sandbox()
+        assert [credential.closed for credential in fake_azure.credentials] == [True]
+
     async def test_a_passed_client_is_left_open(self, fake_azure: FakeAzure) -> None:
         group = fake_azure.group()
         backend = AzureContainerAppsSandboxBackend(client=group)
@@ -222,6 +228,20 @@ class TestCommands:
         backend = AzureContainerAppsSandboxBackend(env={'A': 'backend', 'B': 'backend'})
         result = await backend.run('printf %s-%s "$A" "$B"', shell=True, env={'B': 'command'})
         assert result.stdout == 'backend-command'
+        await backend.aclose()
+
+    async def test_an_image_without_setsid_is_refused_before_the_command_starts(
+        self, fake_azure: FakeAzure, tmp_path: Path
+    ) -> None:
+        # The launcher checks for `setsid` with shell builtins alone, so an empty `PATH` stands in for the image.
+        tools = tmp_path / 'bin'
+        tools.mkdir()
+        backend = AzureContainerAppsSandboxBackend()
+        await backend.get_sandbox()
+        fake_azure.path = str(tools)
+        with pytest.raises(WorkspaceError, match='no `setsid`'):
+            await backend.run('touch started', shell=True)
+        assert not (fake_azure.root / 'started').exists()
         await backend.aclose()
 
     async def test_a_timeout_keeps_the_tail_of_the_output(self, fake_azure: FakeAzure) -> None:

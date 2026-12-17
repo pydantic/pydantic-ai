@@ -107,7 +107,6 @@ _ROLE = 'Container Apps SandboxGroup Data Owner'
 _ASYNCIO_ONLY = 'AzureContainerAppsSandbox needs the asyncio event loop: the Azure SDK runs every request on asyncio.'
 
 # Bounds creating a sandbox, and resuming it until it runs.
-_CREATE_TIMEOUT = 120
 _LIFECYCLE_TIMEOUT = 300
 # Each `exec` the backend makes is short: a deadline on its response keeps a lost one from hanging the run.
 _REQUEST_TIMEOUT = 60
@@ -124,6 +123,7 @@ _PARTIAL_OUTPUT_BYTES = 4096
 _MAX_SYMLINKS = 40
 
 _NO_WORKING_DIR = 'no-working-dir'
+_NO_SETSID = 'the sandbox image has no `setsid`, which stopping a command on timeout or cancellation needs'
 
 # A process's start time, which with its PID names it uniquely: a stop must not kill a process that reused the PID.
 # `/proc/<pid>/stat` is read whole because a command name may hold spaces; the start time is the 20th field after
@@ -197,19 +197,31 @@ def _require_env(name: str) -> str:
 class _OwnedClient:
     """A `SandboxGroupClient` opened from the environment, with the credential it closes along with it."""
 
-    def __init__(self) -> None:
+    def __init__(self, client: SandboxGroupClient, credential: DefaultAzureCredential) -> None:
+        self.client = client
+        self.credential = credential
+
+    @classmethod
+    async def open(cls) -> _OwnedClient:
+        """Build the client and credential from the environment; a failure closes the credential already built."""
         endpoint = os.environ.get(ENV_ENDPOINT) or endpoint_for_region(_require_env(ENV_REGION))
         subscription_id = _require_env(ENV_SUBSCRIPTION_ID)
         resource_group = _require_env(ENV_RESOURCE_GROUP)
         sandbox_group = _require_env(ENV_SANDBOX_GROUP)
-        self.credential = DefaultAzureCredential()
-        self.client = SandboxGroupClient(
-            endpoint,
-            self.credential,
-            subscription_id=subscription_id,
-            resource_group=resource_group,
-            sandbox_group=sandbox_group,
-        )
+        credential = DefaultAzureCredential()
+        try:
+            client = SandboxGroupClient(
+                endpoint,
+                credential,
+                subscription_id=subscription_id,
+                resource_group=resource_group,
+                sandbox_group=sandbox_group,
+            )
+        except BaseException:
+            with anyio.move_on_after(_TEARDOWN_TIMEOUT, shield=True):
+                await credential.close()
+            raise
+        return cls(client, credential)
 
     async def close(self) -> None:
         """Close the client and its credential; bounded and shielded, a failure is logged."""
@@ -231,7 +243,7 @@ async def destroy_sandbox(client: SandboxGroupClient | None, sandbox_id: str) ->
     Without `client`, the sandbox group comes from the environment, as for a backend without one.
     """
     require_asyncio(_ASYNCIO_ONLY)
-    owned = _OwnedClient() if client is None else None
+    owned = await _OwnedClient.open() if client is None else None
     group = owned.client if owned is not None else client
     assert group is not None
     try:
@@ -333,6 +345,8 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
         self._lock = anyio.Lock()
         # Set while nothing will call `aclose()`: the owned client then closes when the last operation ends.
         self._close_after_operation = False
+        # Set by `get_sandbox()`: the client it returned is in use, so the owned client stays open until `aclose()`.
+        self._held = False
         self._operations = 0
 
     @property
@@ -345,10 +359,14 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
 
         On a backend with no sandbox yet this creates one, or attaches to the one `ref` names and resumes it.
         Attaching to a sandbox that no longer exists raises `WorkspaceUnavailableError`; nothing is created in its
-        place. The client shares this backend's connection, which an owned client closes in `aclose()`.
+        place. The client shares this backend's connection. When the backend opened that connection itself (no
+        `client=`), it stays open until `aclose()`, which `AzureContainerAppsSandbox` calls when the run ends: a client
+        fetched during a run works until the run ends, and one fetched afterwards until you call `aclose()`.
         """
         async with self._operation():
-            return await self._acquire()
+            sandbox = await self._acquire()
+            self._held = True
+            return sandbox
 
     async def aclose(self) -> None:
         """Close the `SandboxGroupClient` this backend opened for itself.
@@ -359,6 +377,7 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
         """
         if self._owned is None or not running_on_asyncio():
             return
+        self._held = False
         if self._operations:
             # An operation in flight, such as a cancelled command still being stopped, needs the client: the last
             # one to finish closes it.
@@ -378,6 +397,7 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
         """Forget the owned client and the sandbox client built on it; a later operation attaches by `ref` again."""
         owned, self._owned = self._owned, None
         self._sandbox = None
+        self._held = False
         self._last_used = None
         return owned
 
@@ -388,7 +408,7 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
             yield
         finally:
             self._operations -= 1
-            if self._operations == 0 and self._close_after_operation and self._owned is not None:
+            if self._operations == 0 and self._close_after_operation and not self._held and self._owned is not None:
                 # Detached before any await, so an operation starting meanwhile opens its own client.
                 owned = self._detach_client()
                 assert owned is not None
@@ -401,10 +421,11 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
             group = self._client
             if group is None:
                 if self._owned is None:
-                    self._owned = _OwnedClient()
+                    self._owned = await _OwnedClient.open()
                 group = self._owned.client
             if (ref := self._ref) is None:
-                # Creation finishes even if the caller is cancelled, so a billed sandbox is never left unrecorded.
+                # Creation finishes even if the caller is cancelled, so the sandbox is recorded once Azure answers.
+                # No deadline of our own: one could expire after Azure created the sandbox, before its id came back.
                 ref = await run_to_completion(lambda: self._create(group))
             sandbox = self._sandbox
             if sandbox is None:
@@ -422,27 +443,26 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
 
     async def _create(self, group: SandboxGroupClient) -> WorkspaceRef:
         """Create a sandbox; a request Azure refuses, such as an unknown image, is `WorkspaceUnavailableError`."""
-        with anyio.fail_after(_CREATE_TIMEOUT):
-            try:
-                sandbox = await group.create_sandbox(
-                    disk=self._disk,
-                    disk_id=self._disk_id,
-                    snapshot_id=self._snapshot_id,
-                    cpu=self._cpu,
-                    memory=self._memory,
-                    auto_suspend_seconds=self._auto_suspend_seconds,
-                    auto_suspend_mode=self._auto_suspend_mode,
-                )
-            except ClientAuthenticationError as error:
-                raise _auth_error(error) from error
-            except HttpResponseError as error:
-                # A 4xx is a refusal no retry can fix; throttling and server errors stay transient.
-                status = error.status_code
-                if status is None or status == 429 or not 400 <= status < 500:
-                    raise
-                raise WorkspaceUnavailableError(
-                    f'Could not create an Azure Container Apps sandbox: {error.message}'
-                ) from error
+        try:
+            sandbox = await group.create_sandbox(
+                disk=self._disk,
+                disk_id=self._disk_id,
+                snapshot_id=self._snapshot_id,
+                cpu=self._cpu,
+                memory=self._memory,
+                auto_suspend_seconds=self._auto_suspend_seconds,
+                auto_suspend_mode=self._auto_suspend_mode,
+            )
+        except ClientAuthenticationError as error:
+            raise _auth_error(error) from error
+        except HttpResponseError as error:
+            # A 4xx is a refusal no retry can fix; throttling and server errors stay transient.
+            status = error.status_code
+            if status is None or status == 429 or not 400 <= status < 500:
+                raise
+            raise WorkspaceUnavailableError(
+                f'Could not create an Azure Container Apps sandbox: {error.message}'
+            ) from error
         self._ref = ref = WorkspaceRef(provider=PROVIDER, id=sandbox.sandbox_id)
         self._sandbox = sandbox
         self._working_dir_pending = self._working_dir is not None
@@ -568,11 +588,12 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
                 if self._working_dir is None
                 else f'cd -- {shlex.quote(self._working_dir)} || {{ echo {_NO_WORKING_DIR} > {quoted}/rc; exit 0; }}; '
             )
-            # Without `setsid` (a custom image), the stop reaches only the command's own process.
+            # `setsid` makes the job a process group the stop can kill; without it, the stop would kill only the job's
+            # wrapper and leave the command running, so a custom image without it is refused before anything starts.
             launch = (
+                f'command -v setsid >/dev/null 2>&1 || {{ echo {shlex.quote(_NO_SETSID)} >&2; exit 1; }}; '
                 f'mkdir -m 700 -- {quoted} || exit 1; {cd}'
-                'L=; command -v setsid >/dev/null 2>&1 && L=setsid; '
-                f'$L /bin/sh -c {shlex.quote(_JOB)} sh {quoted} {shlex.join(job)} </dev/null >/dev/null 2>&1 &'
+                f'setsid /bin/sh -c {shlex.quote(_JOB)} sh {quoted} {shlex.join(job)} </dev/null >/dev/null 2>&1 &'
             )
             partial = ('', '')
 

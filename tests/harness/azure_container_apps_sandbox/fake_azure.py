@@ -83,6 +83,8 @@ class FakeAzure:
     deleted: list[str] = field(default_factory=list[str])
     errors: dict[str, list[BaseException]] = field(default_factory=dict[str, list[BaseException]])
     """Exceptions a call raises before it does anything, by method name, first in first out."""
+    path: str | None = None
+    """`PATH` for commands, standing in for an image's own tools; `None` keeps the host's."""
 
     def fail(self, method: str, *errors: BaseException) -> None:
         self.errors.setdefault(method, []).extend(errors)
@@ -102,6 +104,7 @@ class FakeAzure:
 
     def group_factory(self, endpoint: str, credential: object, **kwargs: Any) -> FakeGroupClient:
         """Stands in for `SandboxGroupClient` where the backend builds one from the environment."""
+        self.raise_queued('SandboxGroupClient')
         return FakeGroupClient(self, endpoint=endpoint, credential=credential, settings=kwargs)
 
     def credential_factory(self) -> FakeCredential:
@@ -205,19 +208,23 @@ class FakeSandboxClient(SandboxClient):
                     ['/bin/sh', '-c', command],
                     cwd=working_directory or self._fake.root,
                     stdin=subprocess.DEVNULL,
-                    env={**os.environ, _MARKER: self._sandbox_id},
+                    env={
+                        **os.environ,
+                        _MARKER: self._sandbox_id,
+                        **({'PATH': path} if (path := self._fake.path) else {}),
+                    },
                     check=False,
+                )
+                return ExecResult(
+                    exit_code=result.returncode,
+                    stdout=result.stdout.decode(errors='replace'),
+                    stderr=result.stderr.decode(errors='replace'),
+                    execution_time_ms=0,
                 )
             finally:
                 state.running.discard(scope)
-        if scope.cancelled_caught:
-            raise ResourceNotFoundError(message=f'sandbox {self._sandbox_id} not found')
-        return ExecResult(
-            exit_code=result.returncode,
-            stdout=result.stdout.decode(errors='replace'),
-            stderr=result.stderr.decode(errors='replace'),
-            execution_time_ms=0,
-        )
+        # Only a delete cancels the scope, ending the sandbox and the command with it.
+        raise ResourceNotFoundError(message=f'sandbox {self._sandbox_id} not found')
 
     async def read_file(self, path: str, *, container_name: str | None = None, **kwargs: Any) -> bytes:
         await anyio.lowlevel.checkpoint()

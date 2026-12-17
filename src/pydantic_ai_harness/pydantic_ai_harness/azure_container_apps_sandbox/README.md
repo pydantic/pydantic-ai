@@ -87,7 +87,7 @@ To come back without the message history, store `result.workspace.ref` and pass 
 
 The service runs a command as one request that answers when it exits, and takes no timeout and no way to stop it. So each command runs detached: it starts in a session of its own, with stdin at EOF and its output in files under `/tmp`, and the backend asks every 10 seconds or less whether it has exited, then reads its output. On a timeout or cancellation, another command stops the command's process group, and the timeout error carries up to the last 4 KiB of each stream. A command whose combined output passes 10 MiB raises `WorkspaceOutputLimitError`, with the first 64 KiB of each stream; redirect large output to a file instead. A background process the command starts doesn't hold up its result.
 
-The image needs `/bin/sh`, `env`, `setsid`, `base64`, `head`, `tail` and `wc`, which `ubuntu` has. Without `setsid`, stopping a command reaches only its own process, not processes it started.
+The image needs `/bin/sh`, `env`, `setsid`, `base64`, `head`, `tail` and `wc`, which `ubuntu` has. Stopping a command on timeout or cancellation needs `setsid`, so on an image without it every command raises `WorkspaceError` before it starts.
 
 File reads, writes, stats and listings use the sandbox group's file API, and follow symlinks. Making a directory, removing a path and checking that one exists run as short shell commands.
 
