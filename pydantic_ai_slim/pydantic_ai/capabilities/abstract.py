@@ -887,8 +887,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Called once per run, before `get_*()` re-extraction and before any hooks fire.
         Keep state the run changes in a [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], which needs no
         copy; override this for per-run configuration, such as a value resolved from `ctx`.
-        Under durable execution, worker processes re-derive this instance from the deserialized
-        run context, so all per-run state must be derivable from `ctx`.
+        Under durable execution, worker processes call this again on the deserialized run context, so the per-run
+        configuration it returns must be derivable from `ctx`.
         Default: return `self` (shared across runs).
 
         Return per-run instances here, but don't acquire resources (connections, processes,
@@ -1456,12 +1456,20 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         The toolsets the capability contributes are entered before this runs, so the hook can use them. If it raises
         for a capability the model loads, the load fails like a toolset that can't be entered: the model reads why in
         the `load_capability` result, the capability stays unloaded, and `on_deactivate` isn't called for it.
-        If it raises at the run's first model request, the exception propagates and fails the run.
+        If it raises at the run's first model request, or for a load from code, the exception is raised from that step's
+        node, like any other error there: [`on_node_run_error`][pydantic_ai.capabilities.AbstractCapability.on_node_run_error]
+        and [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] see it and can recover the run.
         Since the toolsets are already entered, and may have connected, a check meant to keep them from connecting
         belongs before the load, not here.
 
         A deferred capability's hooks are skipped until it is loaded, so for the capabilities inside a deferred group
         this runs when the group is loaded.
+
+        Don't rely on it running in the task `on_deactivate` runs in. In an agent run it never does: at the start of the
+        run it runs in the task of the first step's node, and for a load by the model in the `load_capability` tool
+        call's own task. A `ContextVar` it sets, or a task group or cancel scope it opens, doesn't last until
+        `on_deactivate`. Start background work on [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] instead,
+        and keep what `on_deactivate` needs on the capability instance.
 
         Like `before_run`, this runs in workflow code in a durable run, so I/O it does has to go through a durable
         operation, and it fires at the same points when the run replays, since they're decided from message history.
@@ -1490,7 +1498,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         If it raises, the other capabilities deactivated at the same point still are, and the exception is raised once
         all of them were: several are raised together in an `ExceptionGroup`. At a step that drops a capability, it's
-        raised from that step, so it ends the run as an error from any other hook would.
+        raised from that step, so it ends the run as an error from any other hook would. When the run is cancelled, the
+        cancellation is what the run raises, not the exception from this hook.
 
         Like `on_activate`, this runs in workflow code in a durable run, so it runs again when the run replays, at the
         same points, since they're decided from message history and the per-step factory, which has to be

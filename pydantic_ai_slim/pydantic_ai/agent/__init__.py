@@ -5892,14 +5892,24 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             if graph_deps.activated_capabilities and (run_error is None or not suspends_run(run_ctx, run_error)):
                 teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
                 teardown_ctx.validation_context = run_ctx.validation_context
-                await _deactivate_recording_failure(teardown_ctx, deactivation_errors)
+                await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
 
 
-async def _deactivate_recording_failure(run_context: RunContext[Any], failures: list[Exception]) -> None:
-    """Deactivate the run's capabilities, adding what `on_deactivate` raised to `failures` before raising it."""
+async def _deactivate_recording_failure(
+    run_context: RunContext[Any], run_error: BaseException | None, failures: list[Exception]
+) -> None:
+    """Deactivate the run's capabilities, adding what `on_deactivate` raised to `failures` before raising it.
+
+    When the run is leaving with a cancellation, or another error that isn't an `Exception`, that stays what it leaves
+    with and what `on_deactivate` raised isn't raised, as when `CombinedCapability` rolls back a cancelled activation:
+    raising it would hide the cancellation from the scope that cancelled the run, and let `on_run_error` recover a
+    cancelled run.
+    """
     try:
         await deactivate_capabilities(run_context)
     except Exception as error:
+        if run_error is not None and not isinstance(run_error, Exception):
+            return
         failures.append(error)
         raise
 
@@ -5928,11 +5938,15 @@ async def _activated(run_context: RunContext[Any], *, enabled: bool) -> AsyncGen
     if not enabled:
         yield
         return
+    session_error: BaseException | None = None
     try:
         await activate_capabilities(run_context)
         yield
+    except BaseException as error:
+        session_error = error
+        raise
     finally:
-        await deactivate_capabilities(run_context)
+        await _deactivate_recording_failure(run_context, session_error, [])
 
 
 @contextmanager
