@@ -221,8 +221,8 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
                     # As owned and hidden as the tools it calls: a capability's gate tool comes with the capability.
                     capability_id=first.tool_def.capability_id,
                 ),
-                # One group's tools share its retry budget.
-                max_retries=first.max_retries,
+                # Each real call also counts against its own tool's budget, so the largest leaves each tool's to decide.
+                max_retries=max(t.max_retries for t in gated.values()),
                 args_validator=_GATE_ARGS_VALIDATOR,
             )
         return offered

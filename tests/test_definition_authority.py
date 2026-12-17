@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, TypeVar
 import pytest
 from dirty_equals import IsStr
 
-from pydantic_ai import Agent, RunContext, ToolKind
+from pydantic_ai import Agent, RunContext, Tool, ToolKind
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -27,7 +27,7 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WebSearch,
 )
-from pydantic_ai.exceptions import ToolFailed, UserError
+from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     Authority,
     CapabilityLoadDeltaPart,
@@ -267,6 +267,33 @@ async def test_an_unknown_tool_or_invalid_arguments_asks_the_model_to_retry(
         if isinstance(part, ToolReturnPart)
     ]
     assert retry.outcome == 'retried' and message in str(retry.content)
+
+
+@pytest.mark.parametrize('order', [('steady', 'flaky'), ('flaky', 'steady')])
+async def test_each_gated_tools_own_retry_budget_decides_whichever_is_listed_first(order: tuple[str, str]) -> None:
+    attempts = 0
+
+    def flaky() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise ModelRetry('Try again.')
+        return 'done'
+
+    def steady() -> str:
+        return 'done'  # pragma: no cover
+
+    tools = {'flaky': Tool(flaky, max_retries=3), 'steady': Tool(steady)}
+    lowered = DefinitionAuthorityToolset(
+        FunctionToolset[None]([tools[name] for name in order], id='docs'), authority='none'
+    )
+    seen = Seen()
+    agent = Agent(model(seen, *(gate_call('flaky', '{}') for _ in range(3))), deps_type=type(None), toolsets=[lowered])
+
+    result = await agent.run('Hi')
+
+    # The gate's budget is the largest of its tools', so `flaky`'s budget of 3, not `steady`'s 1, ends the retries.
+    assert (attempts, result.output) == (3, 'Done.')
 
 
 async def test_an_operator_tool_beside_a_below_operator_one_in_one_toolset_stays_native() -> None:
