@@ -400,6 +400,7 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai_harness/_smolvm_cli.py::_cli': Site(
         'workload', 'Runs the `smolvm` CLI that manages a local VM sandbox.'
     ),
+    'pydantic_ai_harness/agent37_sandbox/_api.py::Agent37API._request': _SANDBOX,
     'pydantic_ai_harness/boxd_sandbox/_backend.py::_new_client': _SANDBOX,
     'pydantic_ai_harness/boxlite_sandbox/_backend.py::runtime': _SANDBOX,
     'pydantic_ai_harness/browser_use/_toolset.py::BrowserUseToolset._build_session': Site(
