@@ -1,6 +1,6 @@
 --- expected
 +++ actual
-@@ -35,19 +35,7 @@
+@@ -35,20 +35,7 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
@@ -18,7 +18,8 @@
 -    {
 -     "kind": "compaction",
 -     "content": "Summary so far: the secret tool is unlocked.",
--     "provider_name": "anthropic"
+-     "provider_name": "anthropic",
+-     "compaction_kind": "summary"
 -    },
 +    }
 +   ]
@@ -27,7 +28,7 @@
 +   "response",
 +   {},
 +   [
-@@ -139,7 +126,0 @@
+@@ -140,7 +126,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
@@ -35,7 +36,7 @@
 -      "secret"
 -     ],
 -     "tool_call_id": "unlock-5"
-@@ -333,7 +313,0 @@
+@@ -334,7 +313,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",

@@ -242,12 +242,17 @@ two of one name, so an agent built that way now needs a distinct `id` on each.
   capability instance is safe to share across concurrent runs.
 - **Inspectable mid-run.** `ManagedPrompt.resolved` exposes the active run's `ResolvedVariable`
   (`value`, `label`, `version`, `reason`), for example from inside a tool. It is `None` outside a run.
-- **Telemetry.** Besides the baggage, Logfire records a `Resolve variable prompt__<name>` span per run with the
-  resolved prompt text, the targeting key, and the targeting attributes.
-  `InstrumentationSettings(include_content=False)` does not apply to this span.
 - **Resolves on the event loop.** Resolution is synchronous. With Logfire's remote variables provider, the
   first resolution in a process waits for the initial fetch of the variables config; set
   `block_before_first_resolve=False` in `logfire.VariablesOptions` to resolve against the code default instead.
+
+## Telemetry
+
+`ManagedPrompt` opens no spans itself. It resolves the managed variable once per run in `wrap_run` and attaches the selected label, and the version on Logfire 4.34 and later, as baggage to every span of the run, so a trace shows which prompt each run used.
+
+Resolving the variable makes Logfire record a `Resolve variable prompt__<name>` span per run with the resolved prompt text, the targeting key, and the targeting attributes. `InstrumentationSettings(include_content=False)` does not apply to this span.
+
+If the resolved prompt is not a valid template, the code default is used and the baggage describes that default. The fallback is reported with a `RuntimeWarning` and logged on the Logfire instance, not recorded in the run's trace.
 
 ## API reference
 

@@ -1,14 +1,21 @@
 """The `/model` commands and menus, the catalog behind it, and per-model settings."""
 
 import sys
+from collections.abc import Callable
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from genai_prices.data_snapshot import get_snapshot
+from genai_prices.types import Provider
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
+from rich.text import Text
 from termflow.tui import MenuItem
 from termflow.tui.completion import CompleteEvent, Document
+from termflow.tui.keys import Key
 from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
@@ -25,8 +32,16 @@ from pydantic_ai_pax.models import model_catalog
 from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
-from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, ModelSettingsSource, open_add_model_menu, run_model_flow
+from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
+from pydantic_ai_pax.ui.menus.model_menu import (
+    ModelMenu,
+    ModelSettingsSource,
+    build_model_settings_picker,
+    open_add_model_menu,
+    run_model_flow,
+)
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
     ModelPickerAction,
@@ -60,6 +75,37 @@ def test_catalog_merges_sources_and_only_lists_runnable_providers() -> None:
     assert astra.provider == 'openai-codex' and astra.context_window is None and astra.prices is None
     sonnet = next(model for model in merged if model.name.startswith('anthropic:claude') and model.prices)
     assert sonnet.context_window and 'MTok' in (sonnet.prices or '')
+
+
+def test_catalog_only_suggests_supported_cloudflare_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = get_snapshot()
+    cloudflare = next(provider for provider in snapshot.providers if provider.id == 'cloudflare')
+    openai = next(provider for provider in snapshot.providers if provider.id == 'openai')
+    cloudflare_ids = (
+        '@cf/cloudflare/clef',
+        '@cf/cloudflare/clef-flash',
+        '@cf/meta/llama-4-scout-17b-16e-instruct',
+        '@cf/cloudflare/clef-omni',
+        '@cf/meta/llama-3.1-8b-instruct-fp8',
+        '@cf/baai/bge-base-en-v1.5',
+    )
+    providers: list[Provider] = [
+        replace(cloudflare, models=[replace(cloudflare.models[0], id=name) for name in cloudflare_ids]),
+        replace(openai, models=[replace(openai.models[0], id='catalog-only')]),
+    ]
+    monkeypatch.setattr(
+        'pydantic_ai_pax.models.model_catalog.get_snapshot', lambda: replace(snapshot, providers=providers)
+    )
+    decisions = {'cloudflare-decisions:@cf/cloudflare/clef', 'cloudflare-decisions:@cf/cloudflare/clef-flash'}
+    supported = {'cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct'}
+    priced = genai_prices_models()
+    assert {model.name for model in priced if model.provider == 'cloudflare'} == supported
+    assert {model.name for model in priced if model.provider == 'cloudflare-decisions'} == decisions
+    assert 'openai:catalog-only' in {model.name for model in priced}
+    suggested = supported | {'cloudflare:@cf/openai/gpt-oss-20b'}
+    assert {model.name for model in catalog() if model.provider == 'cloudflare'} == suggested
+    custom = 'cloudflare:custom-model'
+    assert {model.name for model in catalog(include=[custom]) if model.provider == 'cloudflare'} == suggested | {custom}
 
 
 def test_settings_form_validates_and_converts() -> None:
@@ -127,7 +173,8 @@ def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
     assert menu.providers() == sorted(
-        {model.name.partition(':')[0] for model in menu.models} | {'github-copilot', 'openrouter', 'vllm'}
+        {model.name.partition(':')[0] for model in menu.models}
+        | {'github-copilot', 'openrouter', 'openai-compatible', 'anthropic-compatible'}
     )
     codex = menu.for_provider('openai-codex')
     assert all(model.provider == 'openai-codex' for model in codex.models)
@@ -152,16 +199,22 @@ def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
     assert run_model_flow(menu, Script(lists=[pick('openai-codex'), pick(0)], choices=[], texts=[]).runners) == []
 
 
-def test_settings_shortcut_does_not_consume_search(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('shortcut', [Key.TAB, 'ctrl-s'])
+def test_settings_shortcut_does_not_consume_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], shortcut: str
+) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
-    keys = iter(['s', 'ctrl-s'])
+    keys = iter(['/', 's', shortcut])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     widget = menu.build()
     result = widget.run()
+    output = capsys.readouterr().out
     assert widget.highlighted is not None
     assert 's' in str(widget.highlighted.value).lower()
     assert result == menu.settings_marker(widget, widget.highlighted)
+    assert 'Tab settings' in output
+    assert 'Ctrl+S' not in output
     with pytest.raises(StopIteration):
         next(keys)
 
@@ -183,7 +236,8 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     assert menu.details(MenuItem('stray', value='nope')) == ''
     assert menu.build() is not None
     marker = menu.settings_marker(object(), priced)
-    # `Ctrl+S` closes the list for the model's settings menu, then the list opens again on that model.
+    assert marker is not None
+    # `Tab` closes the list for the model's settings menu, then the list opens again on that model.
     script = Script(
         lists=[pick('anthropic'), marker, pick('max_tokens'), MenuResult(cancelled=True), pick(priced.value)],
         choices=[],
@@ -260,7 +314,7 @@ async def test_saved_model_picker_and_completion(tmp_path: Path) -> None:
     original = context.settings.model
     assert original is not None
     context.store.add_model(name='test')
-    assert model_completions(context, ['']) == ['add', 'settings', 'chains', *sorted([original, 'test'])]
+    assert model_completions(context, ['']) == ['add', 'decision', 'settings', 'chains', *sorted([original, 'test'])]
     assert model_completions(context, ['settings', '']) == sorted([original, 'test'])
     assert 'openai-codex:' in model_completions(context, ['add', ''])
     assert model_completions(context, ['test', 'extra']) == []
@@ -303,11 +357,61 @@ async def test_model_settings_subcommand(tmp_path: Path) -> None:
     assert context.store.model_settings(model) == {'max_tokens': 42}
     picked = Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[])
     assert await model_command(context, ['settings'], console=QUIET, runners=picked.runners) == 'No changes.'
-    with pytest.raises(ValueError, match=r'Model not added: unsaved:model. Use /model add unsaved:model first.'):
-        await model_command(context, ['settings', 'unsaved:model'], console=QUIET)
     with pytest.raises(ValueError, match=r'Usage: /model settings \[NAME\]'):
         await model_command(context, ['settings', model, 'extra'], console=QUIET)
     assert context.settings.model == model and applied == []
+
+
+@pytest.mark.parametrize('confirmation', [pick(True), pick(False), MenuResult(cancelled=True)])
+async def test_model_settings_offers_to_add_model(tmp_path: Path, confirmation: MenuResult) -> None:
+    context, applied = make_context(tmp_path)
+    original = context.settings.model
+    name = 'openai-chat@custom:example/model'
+    accepted = confirmation.item is not None and confirmation.item.value is True
+    script = Script(
+        lists=[pick('max_tokens'), MenuResult(cancelled=True)] if accepted else [],
+        choices=[confirmation],
+        texts=[typed('42')] if accepted else [],
+    )
+    result = await model_command(context, ['settings', name], console=QUIET, runners=script.runners)
+    reopened = SettingsStore(context.store.path)
+    assert (name in reopened.models()) is accepted
+    assert reopened.model_settings(name) == ({'max_tokens': 42} if accepted else {})
+    assert result == (
+        f'Saved max_tokens for {name}. Applies when this model is selected.' if accepted else 'No changes.'
+    )
+    assert script.opened == (['choice', 'list', 'text', 'list'] if accepted else ['choice'])
+    assert context.settings.model == original and reopened.load().model == original and applied == []
+
+
+async def test_model_settings_rejects_missing_sdk_before_prompting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, 'typesafe_sdk', None)
+    monkeypatch.delitem(sys.modules, 'pydantic_ai.providers.typesafe', raising=False)
+    context, applied = make_context(tmp_path)
+    original = context.settings.model
+    name = 'typesafe:jev-latest'
+    with pytest.raises(ValueError, match='not installed') as direct:
+        await model_command(context, [name], console=QUIET)
+    script = Script(lists=[MenuResult(cancelled=True)], choices=[pick(True)], texts=[])
+    with pytest.raises(ValueError) as settings:
+        await model_command(context, ['settings', name], console=QUIET, runners=script.runners)
+    assert str(settings.value) == str(direct.value)
+    assert script.opened == []
+    assert name not in context.store.models()
+    assert context.settings.model == original and context.store.load().model == original and applied == []
+
+
+async def test_model_settings_rejects_unsaved_chain_before_prompting(tmp_path: Path) -> None:
+    context, applied = make_context(tmp_path)
+    original = context.settings.model
+    script = Script(lists=[MenuResult(cancelled=True)], choices=[pick(True)], texts=[])
+    with pytest.raises(ValueError, match='No chain named'):
+        await model_command(context, ['settings', 'chain:missing'], console=QUIET, runners=script.runners)
+    assert script.opened == []
+    assert 'chain:missing' not in context.store.models() and context.store.chains() == {}
+    assert context.settings.model == original and context.store.load().model == original and applied == []
 
 
 @pytest.mark.parametrize('result', [MenuResult(cancelled=True), MenuResult(), pick(0)])
@@ -326,7 +430,7 @@ def test_empty_model_picker(tmp_path: Path) -> None:
         store=SettingsStore(tmp_path / 'empty.db'),
         apply_setting=lambda key, settings: None,
     )
-    assert model_completions(context, []) == ['add', 'settings', 'chains']
+    assert model_completions(context, []) == ['add', 'decision', 'settings', 'chains']
     widget = build_model_picker(context)
     assert widget.highlighted is not None
     assert not widget.highlighted.disabled
@@ -399,7 +503,7 @@ async def test_delete_model_through_picker_keys(
     context.store.set('model', original)
     context.store.add_model(name='unused:model')
     context.store.save_model_settings('unused:model', {'max_tokens': 5})
-    pressed = iter([*'unused:', delete_key, 'down', 'enter', 'escape'])
+    pressed = iter(['/', *'unused:', delete_key, 'down', 'enter', 'escape'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
 
     assert await model_command(context, [], console=QUIET) == 'Deleted unused:model.'
@@ -409,15 +513,6 @@ async def test_delete_model_through_picker_keys(
     assert context.store.model_settings('unused:model') == {}
     assert model_completions(context, ['settings', '']) == [original]
     assert 'Deleted unused:model.' in capsys.readouterr().out
-
-
-def test_model_picker_search_still_accepts_d(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    context, _ = make_context(tmp_path)
-    context.store.add_model(name='unused:model')
-    pressed = iter([*'unused:', 'enter'])
-    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
-    result = build_model_picker(context).run()
-    assert result.item is not None and result.item.value == 'unused:model'
 
 
 @pytest.mark.parametrize('delete_key', ['ctrl-d', 'delete'])
@@ -483,6 +578,10 @@ async def test_cannot_delete_saved_default_model(
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', 'saved:default')
     store.save_model_settings('saved:default', {'max_tokens': 5})
+    # The saved default's reason wins over the naming model's on the same model.
+    store.set('sessions.naming_model', 'saved:default')
+    store.add_model(name='system-one:nimble')
+    store.set('run.decision_model', 'system-one:nimble')
     context = CommandContext(
         settings=Settings(model=current),
         store=store,
@@ -493,6 +592,8 @@ async def test_cannot_delete_saved_default_model(
     assert await model_command(context, [], console=QUIET) == 'No changes.'
     output = capsys.readouterr().out
     assert 'saved:default (saved default)' in output
+    assert 'system-one:nimble (in use)' in output
+    assert 'sessions.naming_model uses this model' not in output
     assert 'This is your saved default model.' in output
     assert '/set model' in output
     assert 'Delete saved:default?' not in output
@@ -508,7 +609,7 @@ async def test_delete_confirmation_keeps_model_by_default(
 ) -> None:
     context, applied = make_context(tmp_path)
     context.store.add_model(name='unused:model')
-    pressed = iter([*'unused:', 'ctrl-d', *keys, 'escape'])
+    pressed = iter(['/', *'unused:', 'ctrl-d', *keys, 'escape'])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
     assert await model_command(context, [], console=QUIET) == 'No changes.'
     assert 'unused:model' in context.store.models() and applied == []
@@ -636,6 +737,33 @@ def test_missing_sdk_without_a_pax_extra_reports_core_error(monkeypatch: pytest.
     assert str(exc_info.value) == f'Cannot use groq:llama with the Python Pax runs on ({sys.executable}): {error}'
 
 
+def test_cloudflare_chat_checks_optional_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloudflare keeps native decision imports independent from the optional chat SDK, which chat still needs.
+
+    A unit test, not a VCR test: `check_installed` makes no request, and a missing SDK can only be produced by
+    raising its import error here.
+    """
+
+    def missing_sdk(module: str):
+        assert module == 'pydantic_ai.models.cloudflare'
+        raise ImportError('Please install the OpenAI SDK')
+
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.import_module', missing_sdk)
+    with pytest.raises(ValueError, match='OpenAI SDK'):
+        model_catalog.check_installed('cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct')
+
+
+def test_cloudflare_clef_does_not_require_chat_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloudflare keeps native decision imports independent from the optional chat SDK: Clef imports no chat module.
+
+    A unit test, not a VCR test: `check_installed` makes no request.
+    """
+    no_chat_import = Mock()
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.import_module', no_chat_import)
+    model_catalog.check_installed('cloudflare-decisions:@cf/cloudflare/clef-flash')
+    no_chat_import.assert_not_called()
+
+
 async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     shell = create_shell(
@@ -659,7 +787,7 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
     assert '/add_model: Deprecated: use /model add' in help_text
     assert '/model_settings: Deprecated: use /model settings' in help_text
     assert '/chain: Alias of /model chains' in help_text
-    assert completions('/model ') == ['add', 'settings', 'chains', 'test']
+    assert completions('/model ') == ['add', 'decision', 'settings', 'chains', 'test']
     assert completions('/model settings ') == completions('/model_settings ') == ['test']
     assert 'openai-codex:' in completions('/model add ') and completions('/model add ') == completions('/add_model ')
     mid_turn = ('/model', '/model add', '/model settings', '/model chains', '/add_model', '/model_settings', '/chain')
@@ -668,8 +796,10 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
     assert await commands.execute_async('/model unsaved:one') == 'Saved model. Applied.'
     assert await commands.execute_async('/add_model unsaved:two') == 'Saved model. Applied.'
     assert store.models() == ['test', 'unsaved:one', 'unsaved:two'] and store.load().model == 'unsaved:two'
-    with pytest.raises(ValueError, match='Use /model add unsaved:three first'):
-        await commands.execute_async('/model_settings unsaved:three')
+    with without_terminal('/model_settings unsaved:three'):
+        with pytest.raises(ValueError, match='opens a terminal menu or prompt'):
+            await commands.execute_async('/model_settings unsaved:three')
+    assert 'unsaved:three' not in store.models()
 
 
 @pytest.mark.parametrize(
@@ -703,3 +833,107 @@ def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:
     priced = next(item for item in menu.items() if str(item.value).startswith('anthropic:claude'))
     context.store.save_model_settings(str(priced.value), {'context_window': 32768})
     assert 'context   32,768 tokens' in menu.details(priced)
+
+
+def test_settings_picker_previews_saved_models_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    context, _ = make_context(tmp_path)
+    for name in context.store.models():
+        context.store.remove_model(name=name)
+    summary = Mock(return_value='Previewed settings')
+    monkeypatch.setattr(model_menu, 'model_settings_summary', summary)
+    monkeypatch.setattr(model_menu, 'menu_key', lambda: Key.ESCAPE)
+    assert build_model_settings_picker(context=context, current=None).run().cancelled
+    assert 'No models added.' in capsys.readouterr().out
+    summary.assert_not_called()
+
+    context.store.add_model(name='openai:gpt-5')
+    assert build_model_settings_picker(context=context, current='openai:gpt-5').run().cancelled
+    assert 'Previewed settings' in capsys.readouterr().out
+    summary.assert_called_with(
+        store=context.store, model='openai:gpt-5', settings_as=context.settings_model('openai:gpt-5')
+    )
+
+
+def test_a_provider_without_models_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Not a VCR test: this local menu flow makes no model request."""
+    context, _ = make_context(tmp_path)
+    keys = iter([Key.TAB, 'ctrl-s', Key.ESCAPE])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
+    assert ModelMenu(context).for_provider('openrouter').build().run().cancelled
+    assert 'No models for this provider.' in capsys.readouterr().out
+
+
+def _picked(result: MenuResult) -> object:
+    return None if result.cancelled or result.item is None else result.item.value
+
+
+def _provider(context: CommandContext) -> object:
+    return _picked(ModelMenu(context).build_providers().run())
+
+
+def _model_to_configure(context: CommandContext) -> object:
+    return _picked(build_model_settings_picker(context=context, current=None).run())
+
+
+def _picker_model(context: CommandContext) -> object:
+    return _picked(build_model_picker(context).run())
+
+
+@pytest.mark.parametrize(
+    ('module', 'choose', 'query', 'expected'),
+    [
+        ('model_menu', _provider, 'anthropic', 'anthropic'),
+        ('model_menu', _model_to_configure, 'gpt-5', 'openai:gpt-5'),
+        ('model_picker', _picker_model, 'gpt-5', 'openai:gpt-5'),
+    ],
+)
+def test_model_menus_search_after_slash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    module: str,
+    choose: Callable[[CommandContext], object],
+    query: str,
+    expected: str,
+) -> None:
+    """Plain letters do not filter and `/` starts the search; in the picker, which has hotkeys, the first Enter keeps the matches.
+
+    Not a VCR test: these menus are driven with scripted keys and make no model request.
+    """
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:gpt-5')
+    enters = ['enter', 'enter'] if module == 'model_picker' else ['enter']
+    pressed = iter([*'zz', '/', *query, *enters])
+    monkeypatch.setattr(f'pydantic_ai_pax.ui.menus.{module}.menu_key', lambda: next(pressed))
+    assert choose(context) == expected
+    with pytest.raises(StopIteration):
+        next(pressed)
+    shown = capsys.readouterr().out
+    assert '/ search - Enter' in shown and 'type to filter -' not in shown
+
+
+@pytest.mark.parametrize('columns', [80, 120])
+def test_model_picker_preview_wraps_to_its_pane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], columns: int
+) -> None:
+    """Termflow cuts preview lines at the pane, so the preview wraps to the pane's width, long names included.
+
+    Not a VCR test: rendering the picker makes no model request.
+    """
+    context, _ = make_context(tmp_path)
+    name = 'openrouter:anthropic/claude-sonnet-with-a-name-longer-than-the-pane'
+    context.store.add_model(name=name)
+    monkeypatch.setenv('COLUMNS', str(columns))
+    monkeypatch.setenv('LINES', '60')
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: Key.ESCAPE)
+    assert build_model_picker(context, focus=name).run().cancelled
+    frame = Text.from_ansi(capsys.readouterr().out.replace('\r\n', '\n')).plain.splitlines()
+    pane = [line.partition(' \u2502 ')[2] for line in frame if ' \u2502 ' in line]
+    assert name in ''.join(pane)
+    assert ' '.join(' '.join(pane).split()).endswith('removes this model and its settings after confirmation.')
+    if columns == 120:
+        assert any('Ctrl+D or Delete removes this model and its' in line for line in pane)

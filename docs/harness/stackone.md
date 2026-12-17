@@ -111,7 +111,7 @@ agent = Agent(
 )
 ```
 
-`auth` replaces `api_key`, which still works but emits a `HarnessDeprecationWarning`. Passing both raises an error.
+`auth` replaces the earlier `api_key` argument, which is removed.
 
 ## Control available actions
 
@@ -230,7 +230,7 @@ Handle the resulting deferred approval requests as described in the linked guide
 ## Define the agent in YAML or JSON
 
 The capability also works with Pydantic AI's [agent spec](../agent-spec.md) format for YAML or JSON.
-Keep the API key in `STACKONE_API_KEY` rather than storing it in the file. Specs take no `auth`, and a spec's `api_key` is deprecated:
+Keep the API key in `STACKONE_API_KEY` rather than storing it in the file. Specs take no `auth` or `api_key`:
 
 ```yaml
 # agent.yaml
@@ -258,6 +258,10 @@ Custom `base_url` and URL-valued `client` values must use HTTPS. The toolset add
 with the configured mode because rewriting would invalidate signed URLs. When using `search_execute` with a signed
 URL, include `tool-mode=search_execute` before signing. Prebuilt clients are used as-is; configure their HTTPS
 transport, auth, account selection, and tool mode yourself.
+
+## Telemetry
+
+`StackOne` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records each StackOne tool call as a tool span.
 
 ## Further reading
 

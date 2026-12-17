@@ -203,10 +203,16 @@ def _map_user_prompt(part: messages.UserPromptPart) -> Iterator[mcp_types.TextCo
     for chunk in chunks:
         if isinstance(chunk, str):
             yield mcp_types.TextContent(type='text', text=chunk)
+        elif isinstance(chunk, messages.TextContent):
+            # A framed part's body, such as a compaction summary, is a list of text items.
+            yield mcp_types.TextContent(type='text', text=chunk.content)
         elif isinstance(chunk, messages.BinaryContent) and chunk.is_image:
             yield mcp_types.ImageContent.model_validate(
                 {'type': 'image', 'data': chunk.base64, 'mimeType': chunk.media_type}
             )
+        elif isinstance(chunk, messages.CachePoint):
+            # MCP sampling has no cache markers, so `CachePoint` is dropped.
+            pass
         # TODO(Marcelo): Add support for audio content.
         else:
             raise NotImplementedError(f'Unsupported content type: {type(chunk)}')

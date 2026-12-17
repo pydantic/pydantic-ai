@@ -1,4 +1,4 @@
-"""`/sandbox opensandbox`: OpenSandbox's credential proxy sets GitHub's `Authorization` header outside the sandbox.
+"""`/workspace opensandbox`: OpenSandbox's credential proxy sets GitHub's `Authorization` header outside the sandbox.
 
 The token goes into the sandbox's Credential Vault, which lives only in the memory of the sandbox's egress
 sidecar, a container of its own next to the sandbox. The proxy there sets `Authorization` on HTTPS requests to
@@ -6,7 +6,7 @@ sidecar, a container of its own next to the sandbox. The proxy there sets `Autho
 token would be. The vault's API never returns the token, but anyone with the server's API key can reach it and
 bind the token to another host, so they can use it; so can anyone who can read the sidecar's memory on the
 server's machine. It goes when the sandbox is deleted, or when the sidecar restarts: then `git` and `gh` there
-are signed out, and a new `/sandbox opensandbox` signs in again. Proven live with a dummy token: git's Basic with
+are signed out, and a new `/workspace opensandbox` signs in again. Proven live with a dummy token: git's Basic with
 the stand-in got 200 from httpbin's basic-auth check bound the same way, a wrong password 401.
 
 OpenSandbox deprecates its credential proxy in a sandbox that can reach any host, so a sandbox with a GitHub
@@ -14,22 +14,22 @@ login reaches only `GITHUB_HOSTS`, and cannot install packages; one without keep
 """
 
 from dataclasses import dataclass
-from importlib.util import find_spec
+from functools import partial
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
-
-import anyio
 
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     GITHUB_HOSTS,
     SANDBOX_ENV,
     GitHubCredential,
+    check_extra_or_key,
     give_github_login,
     saved_key,
+    undo,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
-from pydantic_ai_pax.cli.install import install_hint
+from pydantic_ai_pax.net import LOOPBACK_HOSTS
 
 if TYPE_CHECKING:
     from opensandbox.config import ConnectionConfig
@@ -39,8 +39,6 @@ KEY_NAME = 'OPEN_SANDBOX_API_KEY'
 
 IMAGE = 'python:3.13'
 """Debian with `git`, which the checkout is cloned with."""
-
-LOOPBACK_HOSTS = ('localhost', '127.0.0.1', '::1')
 
 STAND_IN = 'placeholder'
 """What the sandbox's `git` and `gh` send as the token; the proxy replaces the whole header."""
@@ -60,15 +58,14 @@ class OpenSandboxProvider:
         if desktop:
             # Its desktop installs its programs with apt, which the GitHub-only network policy blocks.
             return 'OpenSandbox has no desktop for /computer-use. Use another provider, such as e2b or daytona.'
-        if find_spec('opensandbox') is None:
-            return f'OpenSandbox support is not installed. Install Pax with it: {install_hint("opensandbox")}.'
-        if saved_key(DOMAIN_NAME) is None:
-            return (
-                f"Add your OpenSandbox server's address in /keys as {DOMAIN_NAME}, such as localhost:8080 or "
-                'https://sandbox.example.com (an address without a scheme uses HTTPS unless it is this machine), '
-                f'and its API key as {KEY_NAME} if it needs one.'
-            )
-        return None
+        return check_extra_or_key(
+            title=self.title,
+            extra='opensandbox',
+            add_keys=f"Add your OpenSandbox server's address in /keys as {DOMAIN_NAME}, such as localhost:8080 or "
+            'https://sandbox.example.com (an address without a scheme uses HTTPS unless it is this machine), '
+            f'and its API key as {KEY_NAME} if it needs one.',
+            keys=[DOMAIN_NAME],
+        )
 
     def _connection(self) -> 'ConnectionConfig':
         from opensandbox.config import ConnectionConfig
@@ -141,12 +138,7 @@ class OpenSandboxProvider:
                 # In the sandbox's files rather than the backend's `env`, so it is still there after a reopen.
                 await give_github_login(backend, GitHubCredential(login=github.login, token=STAND_IN))
         except BaseException:
-            with anyio.CancelScope(shield=True):
-                try:
-                    if backend.ref is not None:
-                        await self.delete(backend.ref)
-                finally:
-                    await backend.aclose()
+            await undo(None if backend.ref is None else partial(self.delete, backend.ref), backend.aclose)
             raise
         return WorkspaceRef(provider=self.name, id=sandbox.id), backend
 

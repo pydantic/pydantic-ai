@@ -12,15 +12,18 @@ inspect the body — so a recording would replay green through a regression in e
 
 from __future__ import annotations as _annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+import httpx2
 import pytest
 from pytest_mock import MockerFixture
 
-from pydantic_ai import UploadedFile
-from pydantic_ai.exceptions import UserError
+from pydantic_ai import Agent, BinaryImage, UploadedFile
+from pydantic_ai.capabilities import NativeTool
+from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -32,16 +35,18 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestParameters
-from pydantic_ai.native_tools import WebSearchTool
+from pydantic_ai.native_tools import ImageGenerationTool, WebSearchTool
 from pydantic_ai.profiles.google import GoogleModelProfile, GoogleThinkingLevel
 from pydantic_ai.tools import ToolDefinition
 
+from ..._inline_snapshot import snapshot
 from ...conftest import try_import
 
 with try_import() as imports_successful:
     from google.genai import Client
 
     from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers import Provider
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
@@ -364,11 +369,11 @@ def test_flash_image_thinking_levels_follow_the_client_transport(case: FlashImag
     ('make_provider', 'profile', 'expected'),
     [
         pytest.param(lambda: GoogleProvider(api_key='mock-api-key'), None, ('LOW', 'XHIGH'), id='gemini_api'),
-        pytest.param(lambda: GoogleCloudProvider(api_key='mock-api-key'), None, ('MINIMAL', 'HIGH'), id='google_cloud'),
+        pytest.param(lambda: GoogleCloudProvider(api_key='mock-api-key'), None, ('LOW', 'XHIGH'), id='google_cloud'),
         pytest.param(
             lambda: GoogleProvider(client=Client(vertexai=True, project='test-project', location='us-central1')),
             None,
-            ('MINIMAL', 'HIGH'),
+            ('LOW', 'XHIGH'),
             id='google_cloud_client_in_google_provider',
         ),
         pytest.param(
@@ -379,16 +384,15 @@ def test_flash_image_thinking_levels_follow_the_client_transport(case: FlashImag
         ),
     ],
 )
-def test_neon_thinking_levels_follow_the_client_transport(
+def test_neon_thinking_levels_on_every_transport(
     make_provider: Callable[[], Provider[Client]],
     profile: GoogleModelProfile | None,
     expected: tuple[GoogleThinkingLevel, GoogleThinkingLevel],
 ) -> None:
-    """`gemini-4-neon` takes `LOW` to `XHIGH` only when requests go to the Gemini API.
+    """`gemini-4-neon` takes `LOW` to `XHIGH` on both the Gemini API and Vertex, which both reject `MINIMAL`.
 
-    The Gemini API rejects `MINIMAL` on this model; Vertex isn't probed, so it keeps the default levels, where
-    `thinking=False` sends `MINIMAL` and `'xhigh'` snaps to `HIGH`. Not a VCR test: the level is decided before
-    the request is built. The body-matched `google-gemini-4-neon-xhigh` cassette in
+    So `thinking=False` sends `LOW` and `'xhigh'` sends `XHIGH` on every transport. Not a VCR test: the level is
+    decided before the request is built. The body-matched `google-gemini-4-neon-xhigh` cassette in
     `tests/test_thinking_wire_contract.py` pins the Gemini API side.
     """
     m = GoogleModel('gemini-4-neon', provider=make_provider(), profile=profile)
@@ -398,8 +402,122 @@ def test_neon_thinking_levels_follow_the_client_transport(
     ]
     assert sent == [{'thinking_level': expected[0]}, {'include_thoughts': True, 'thinking_level': expected[1]}]
     if profile is None:
-        # The transport branch sets the level set, so the flag derived from it must agree.
-        assert m.profile.get('google_supports_minimal_thinking_level') is (expected[0] == 'MINIMAL')
+        # The flag derives from the documented level set in `profiles/google.py`, which has no `MINIMAL` for Neon, so
+        # it is off on every transport.
+        assert m.profile.get('google_supports_minimal_thinking_level') is False
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'make_provider', 'expected'),
+    [
+        pytest.param(
+            'gemini-nano-banana-2.1',
+            lambda: GoogleProvider(api_key='mock-api-key'),
+            ('MINIMAL', 'MEDIUM'),
+            id='2.1-gemini_api',
+        ),
+        pytest.param(
+            'gemini-nano-banana-2.1',
+            lambda: GoogleCloudProvider(api_key='mock-api-key'),
+            ('LOW', 'MEDIUM'),
+            id='2.1-google_cloud',
+        ),
+        pytest.param(
+            'gemini-nano-banana-3',
+            lambda: GoogleProvider(api_key='mock-api-key'),
+            ('MINIMAL', 'MEDIUM'),
+            id='3-gemini_api',
+        ),
+        pytest.param(
+            'gemini-nano-banana-3',
+            lambda: GoogleCloudProvider(api_key='mock-api-key'),
+            ('MINIMAL', 'MEDIUM'),
+            id='3-google_cloud',
+        ),
+    ],
+)
+def test_nano_banana_thinking_levels_by_transport(
+    model_name: str,
+    make_provider: Callable[[], Provider[Client]],
+    expected: tuple[GoogleThinkingLevel, GoogleThinkingLevel],
+) -> None:
+    """The Gemini API rejects `LOW` for both models; Vertex rejects it for `gemini-nano-banana-3` only.
+
+    Not a VCR test: the level is decided before the request is built, and Vertex's answers were verified live.
+    """
+    m = GoogleModel(model_name, provider=make_provider())
+    sent = [
+        m._translate_thinking(GoogleModelSettings(), ModelRequestParameters(thinking=thinking))  # pyright: ignore[reportPrivateUsage]
+        for thinking in ('low', 'medium')
+    ]
+    assert sent == [{'include_thoughts': True, 'thinking_level': level} for level in expected]
+
+
+@pytest.mark.parametrize('model_name', ['gemini-nano-banana-2.1', 'gemini-nano-banana-3'])
+@pytest.mark.parametrize(
+    'make_provider',
+    [
+        pytest.param(lambda: GoogleProvider(api_key='mock-api-key'), id='gemini_api'),
+        pytest.param(lambda: GoogleCloudProvider(api_key='mock-api-key'), id='google_cloud'),
+    ],
+)
+async def test_nano_banana_function_tool_raises(
+    allow_model_requests: None, model_name: str, make_provider: Callable[[], Provider[Client]]
+) -> None:
+    """A function tool on a Nano Banana model fails before any request is sent, so there is nothing to record."""
+    agent = Agent(GoogleModel(model_name, provider=make_provider()))
+
+    @agent.tool_plain
+    def favorite_color() -> str:
+        return 'teal'  # pragma: no cover
+
+    with pytest.raises(UserError, match='Tools are not supported by this model'):
+        await agent.run('Call `favorite_color`.')
+
+
+@pytest.mark.parametrize(
+    ('model_class', 'config_key', 'expected'),
+    [
+        pytest.param(
+            'GoogleModel',
+            'generationConfig',
+            snapshot({'responseModalities': ['IMAGE'], 'imageConfig': {'imageSize': '8K'}}),
+            id='GoogleModel',
+        ),
+        pytest.param(
+            'GoogleInteractionsModel',
+            'response_format',
+            snapshot({'type': 'image', 'image_size': '8K'}),
+            id='GoogleInteractionsModel',
+        ),
+    ],
+)
+async def test_google_image_generation_8k_size_is_sent(
+    allow_model_requests: None, model_class: str, config_key: str, expected: object
+) -> None:
+    """`'8K'` reaches the wire on both Google model classes, whose SDK literals don't list it yet.
+
+    A mock transport rather than a recording: an 8K response is about 29 MB. Both requests were verified live on
+    `gemini-nano-banana-3`.
+    """
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(400, json={'error': {'code': 400, 'message': 'stop here', 'status': 'INVALID_ARGUMENT'}})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = GoogleProvider(api_key='mock-api-key', http_client=http_client)
+        model_classes = {'GoogleModel': GoogleModel, 'GoogleInteractionsModel': GoogleInteractionsModel}
+        agent = Agent(
+            model_classes[model_class]('gemini-nano-banana-3', provider=provider),
+            capabilities=[NativeTool(ImageGenerationTool(size='8K'))],
+            output_type=BinaryImage,
+        )
+        with pytest.raises(ModelHTTPError, match='stop here'):
+            await agent.run('A banana on a plate')
+
+    assert bodies[0][config_key] == expected
 
 
 @pytest.mark.parametrize(

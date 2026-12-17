@@ -4,13 +4,16 @@ from __future__ import annotations as _annotations
 
 import base64
 import json
+import re
 from collections.abc import Mapping
 from typing import Any, Literal, assert_never, cast, get_args
 
 from openai.types import responses
+from pydantic_core import to_json
 
+from ..._utils import is_str_dict
 from ...exceptions import UserError
-from ...messages import BinaryImage, FilePart, NativeToolCallPart, NativeToolReturnPart
+from ...messages import BinaryImage, FilePart, ModelResponse, NativeToolCallPart, NativeToolReturnPart
 from ...native_tools import (
     CodeExecutionTool,
     FileSearchTool,
@@ -226,12 +229,35 @@ def map_web_search_call_for_replay(
     )
 
 
+_WEB_SEARCH_RESULT_REFS = re.compile(r'\ue200cite(?:\ue202\w+)+\ue201|(?<=ref_id\\":\\")turn\d+[a-z]+\d+')
+"""The refs to a result in the JSON of web search results: its citation marker, and the `ref_id` of a page opened from it."""
+
+
+def web_search_results_for_replay(item: NativeToolCallPart, message: ModelResponse) -> str | None:
+    """The text of the results that `message` holds for a `WebSearchTool` call, or `None` if it holds none."""
+    if item.tool_name != WebSearchTool.kind:
+        return None
+    for part in message.parts:
+        if (
+            isinstance(part, NativeToolReturnPart)
+            and (part.tool_name, part.tool_call_id) == (item.tool_name, item.tool_call_id)
+            and is_str_dict(part.content)
+            and (results := part.content.get('results'))
+            and isinstance(results, list)
+        ):
+            # A deliberate exception to sending tool text byte for byte: a ref is OpenAI's private citation syntax, not
+            # page text, and only the response that ran the search can resolve it. The model copies a ref it's shown
+            # into its answer as a raw citation marker: in 16 of 16 answers with refs, and in none of 28 without them.
+            return _WEB_SEARCH_RESULT_REFS.sub('', to_json(results).decode())
+    return None
+
+
 def map_web_search_tool_call(
     item: responses.ResponseFunctionWebSearch, provider_name: str
 ) -> tuple[NativeToolCallPart, NativeToolReturnPart]:
     args: dict[str, Any] | None = None
 
-    result = {
+    result: dict[str, Any] = {
         'status': item.status,
     }
 
@@ -242,6 +268,10 @@ def map_web_search_tool_call(
         # To prevent `Unknown parameter: 'input[2].action.sources'` for `ActionSearch`
         if sources := args.pop('sources', None):
             result['sources'] = sources
+
+    # Dumped rather than read off the item, as the SDK keeps `results` as an extra field until its type declares them.
+    if (results := item.model_dump(mode='json', include={'results'}, warnings=False).get('results')) is not None:
+        result['results'] = results
 
     return (
         NativeToolCallPart(
