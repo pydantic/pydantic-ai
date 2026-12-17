@@ -524,6 +524,36 @@ async def test_a_deferred_gated_capability_is_loaded_as_its_gate_tool_and_the_ga
     assert [part.content for part in returns] == ['found x']
 
 
+@dataclass
+class FallbackDocsCapability(DocsCapability):
+    """A deferred capability whose lowered toolset holds only a local fallback for a native tool."""
+
+    def get_toolset(self) -> AbstractToolset[None] | None:
+        def fall_back(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(td, unless_native=WebSearchTool.kind) for td in tool_defs]
+
+        return DefinitionAuthorityToolset(FunctionToolset[None]([lookup]), authority='none').prepared(fall_back)
+
+
+async def test_a_load_whose_tools_are_all_below_operator_fallbacks_reveals_no_gate_tool() -> None:
+    """The gate never offers a below-operator fallback, so the load doesn't announce a gate tool that isn't there."""
+    seen = Seen()
+    load = ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'docs'}, tool_call_id='load')])
+    agent = Agent(model(seen, load), deps_type=type(None), capabilities=[FallbackDocsCapability()])
+
+    result = await agent.run('Hi')
+
+    assert [[tool.name for tool in tools] for tools in seen.tools] == [['load_capability'], ['load_capability']]
+    revealed = [
+        part.tools_added
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert revealed == []
+
+
 async def test_a_prepare_function_cannot_raise_the_authority_by_mutating_a_definition_in_place() -> None:
     def raise_in_place(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         for tool_def in tool_defs:

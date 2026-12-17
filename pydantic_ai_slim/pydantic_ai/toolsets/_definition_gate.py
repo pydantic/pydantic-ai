@@ -78,6 +78,17 @@ def gate_tool_name(namespace: str, wording: GateWording) -> str:
     return f'call_{wording.kind}_{hashlib.sha256(namespace.encode()).hexdigest()[:8]}_tool'
 
 
+def _gets_gate(tool_def: ToolDefinition) -> bool:
+    """Whether `tool_def` is offered through a gate tool: it's below `'operator'`, and not a local fallback.
+
+    A local fallback steps aside on the wire when the serving model supports its native tool, which a catalog stated in
+    history for the step can't follow. So one below `'operator'` is never offered, rather than beside a native tool
+    whose restrictions it may not share. An `MCP` capability below `'operator'` sends no native tool, so its tools carry
+    no `unless_native`.
+    """
+    return tool_def.description_authority != 'operator' and tool_def.unless_native is None
+
+
 def _gate_tool_def(name: str, wording: GateWording) -> ToolDefinition:
     return ToolDefinition(
         name=name,
@@ -158,13 +169,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         for name, tool in tools.items():
             # A tool not offered yet (deferred, and not loaded or discovered) isn't in any catalog or gate: its
             # definition is hidden, and revealing it brings it in here.
-            if tool.tool_def.description_authority == 'operator' or not ctx.is_tool_available(tool.tool_def):
-                continue
-            if tool.tool_def.unless_native is not None:
-                # A local fallback steps aside on the wire when the serving model supports its native tool, which a
-                # catalog stated in history for the step can't follow. So one below `'operator'` is never offered,
-                # rather than beside a native tool whose restrictions it may not share. An `MCP` capability below
-                # `'operator'` sends no native tool, so its tools carry no `unless_native`.
+            if not _gets_gate(tool.tool_def) or not ctx.is_tool_available(tool.tool_def):
                 continue
             namespace = tool.tool_def.capability_id or tool.tool_def.toolset_id
             if namespace is None:
@@ -376,7 +381,9 @@ async def gate_catalogs(
 
 
 def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]) -> list[str]:
-    """The names the model sees for `tool_defs`: a definition below `'operator'` is its gate tool's, once per gate.
+    """The names the model sees for `tool_defs`: a definition that gets a gate is its gate tool's, once per gate.
+
+    A local fallback below `'operator'` gets none, and the model sees no name for it.
 
     For code that announces tools from their definitions as collected under the gate, such as a load's record of what
     it revealed: the names of gated tools only go in the catalog.
@@ -385,11 +392,13 @@ def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]
     visible: dict[str, None] = {}
     for tool_def in tool_defs:
         name = tool_def.name
-        if tool_def.description_authority != 'operator' and (
-            namespace := tool_def.capability_id or tool_def.toolset_id
-        ):
+        if _gets_gate(tool_def) and (namespace := tool_def.capability_id or tool_def.toolset_id):
             wording = _wording(ctx.capabilities.get(namespace))
             name = gate_tool_name(wording.namespace or namespace, wording)
+        elif tool_def.description_authority != 'operator':
+            # Offered neither as it is nor through a gate: a local fallback, or a tool with no namespace to name a
+            # gate for, which the gate refuses.
+            continue
         visible[name] = None
     return list(visible)
 
