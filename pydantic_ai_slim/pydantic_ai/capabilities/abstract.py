@@ -1119,7 +1119,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         `extra_headers` header by header, other keys replaced. Capabilities are asked in order, and a later one wins
         a conflict. It's not recorded in a durable unit's input or output, in
         [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], or on spans, and a replayed
-        request, whose response is recorded, doesn't call it.
+        request, whose response is recorded, doesn't call it, except on Prefect, where it's called in the flow before
+        each model request task, cached or not. The token-counting request `count_tokens_before_request` sends and
+        native compaction's request don't get the settings yet
+        ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)).
 
         Any agent run started inside the run, such as a capability's summary or review, or a run a history processor
         or output validator starts, is asked about too, after the capabilities of the runs it was started in, so check

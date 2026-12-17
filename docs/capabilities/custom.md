@@ -741,7 +741,7 @@ Resolution results are cached by model ID and resolver tree for the duration of 
 
 ## Adding settings where a request is sent
 
-Override [`resolve_model_settings()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_settings] to add settings to each model request that shouldn't be recorded with it, such as a credential in `extra_headers`. It's called once per request, where the request is sent, with the agent, the run's dependencies and the model the request goes to. Under [durable execution](../durable_execution/overview.md#credentials) that's inside the durable unit on the worker, so the settings never reach the engine's history.
+Override [`resolve_model_settings()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_settings] to add settings to each model request that shouldn't be recorded with it, such as a credential in `extra_headers`. It's called once per request, where the request is sent, with the agent, the run's dependencies and the model the request goes to. Under [durable execution](../durable_execution/overview.md#credentials) that's inside the durable unit on the worker, so the settings never reach the engine's history. The token-counting request [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request] sends and native compaction's request don't get them yet ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)).
 
 ```python {title="tenant_credentials.py" run_agent="skip - its capability reads a tenant from deps, which the example run doesn't pass"}
 from dataclasses import dataclass
