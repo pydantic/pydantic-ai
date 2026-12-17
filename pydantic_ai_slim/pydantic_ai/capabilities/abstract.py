@@ -584,7 +584,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     loads the capability via the `load_capability` tool.
 
     Model settings and lifecycle hooks are registered during run setup, but only
-    apply or fire once the capability is loaded.
+    apply or fire once the capability is loaded. That includes `before_run` and `wrap_run`, which aren't run late for
+    a capability loaded mid-run: set up and tear down what it needs in
+    [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] and
+    [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate], which fire at the load.
 
     Requires a stable [`id`][pydantic_ai.capabilities.AbstractCapability.id] so
     message history can identify the capability. A
@@ -1004,7 +1007,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Return per-run instances here, but don't acquire resources (connections, processes,
         temporary files): this runs before any run hook, so nothing releases them if the run fails
-        before it starts. Acquire them in `before_run` or `wrap_run`, and release them in `wrap_run`.
+        before it starts. Acquire them in `before_run` or `wrap_run`, and release them in `wrap_run`; for a capability that
+        can be loaded mid-run, which those hooks don't run for, in `on_activate` and `on_deactivate`.
         """
         return self
 
@@ -1606,6 +1610,100 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         error at the caller's `async with` boundary, after events may already have been observed.
         """
         raise error
+
+    # --- Activation lifecycle hooks ---
+
+    async def on_activate(
+        self,
+        ctx: RunContext[AgentDepsT],
+    ) -> None:
+        """Called when this capability becomes active in a run: the place to set up what it needs to work.
+
+        *Active* means in force on the current step, as in
+        [`ctx.active_capability_ids`][pydantic_ai.tools.RunContext.active_capability_ids]. It fires once per
+        activation, not once per run:
+
+        - at the run's first model request, for a capability that is always on and for a deferred one
+          ([`defer_loading=True`][pydantic_ai.capabilities.AbstractCapability.defer_loading]) already loaded in the
+          message history the run resumes from;
+        - when a deferred capability is loaded during the run, by the model's `load_capability` call or from code
+          with [`ctx.load_capability()`][pydantic_ai.tools.RunContext.load_capability]: in the `load_capability`
+          call for a load by the model, and at the next model request for one from code;
+        - again when a capability is loaded again after it stopped being active, such as one a
+          [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stopped returning and
+          then returned again.
+
+        Capabilities that become active at the same point are activated first to last, in the order their other hooks
+        run, so an outer capability is set up before the ones it wraps.
+
+        For a capability that is always on, or deferred and already loaded in the history, "the run's first model
+        request" is the first step's request preparation, after the first step's node hooks, model selection,
+        per-step `DynamicCapability` factories and tool preparation: `before_node_run` and `wrap_node_run` for the
+        `UserPromptNode` and the first `ModelRequestNode`, model selection (such as `SelectModel`), the factories of a
+        per-step `DynamicCapability`, and `prepare_tools` and dynamic toolset functions can all run on that first
+        step before this does, so they must not depend on what it sets up. Put state those hooks need in
+        [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run]. A deferred capability loaded mid-run
+        has no such window: its other hooks only run once it's active.
+
+        Run it for setup that must also happen for a capability loaded mid-run, which
+        [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run] and
+        [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] don't cover: they run once, when the run
+        starts, and aren't run late for a capability loaded after that. Pair it with
+        [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate], which releases what this sets up.
+
+        The toolsets the capability contributes are entered before this runs, so the hook can use them. If it raises
+        for a capability the model loads, the load fails like a toolset that can't be entered: the model reads why in
+        the `load_capability` result, the capability stays unloaded, and `on_deactivate` isn't called for it.
+        If it raises at the run's first model request, or for a load from code, the exception is raised from that step's
+        node, like any other error there: [`on_node_run_error`][pydantic_ai.capabilities.AbstractCapability.on_node_run_error]
+        and [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] see it and can recover the run.
+        Since the toolsets are already entered, and may have connected, a check meant to keep them from connecting
+        belongs before the load, not here.
+
+        A deferred capability's hooks are skipped until it is loaded, so for the capabilities inside a deferred group
+        this runs when the group is loaded.
+
+        Don't rely on it running in the task `on_deactivate` runs in. In an agent run it never does: at the start of the
+        run it runs in the task of the first step's node, and for a load by the model in the `load_capability` tool
+        call's own task. A `ContextVar` it sets, or a task group or cancel scope it opens, doesn't last until
+        `on_deactivate`. Start background work on [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] instead,
+        and keep what `on_deactivate` needs on the capability instance.
+
+        Like `before_run`, this runs in workflow code in a durable run, so I/O it does has to go through a durable
+        operation, and it fires at the same points when the run replays, since they're decided from message history.
+        A realtime session is a run, so this fires once the session's toolsets are entered.
+        """
+
+    async def on_deactivate(
+        self,
+        ctx: RunContext[AgentDepsT],
+    ) -> None:
+        """Called when this capability stops being active in a run, to release what `on_activate` set up.
+
+        It fires for every capability that was activated and is still active when the run ends, in reverse order of
+        activation, after the run's [in-flight work][pydantic_ai.tools.RunContext.in_flight] that doesn't outlive it
+        has stopped and before the capability's toolsets are exited. It runs even if the run fails or is cancelled.
+        A shield protects cleanup from enclosing AnyIO cancel scopes, but a direct `asyncio.Task.cancel()` can
+        interrupt an awaiting hook and skip subsequent hooks. Put cleanup here rather than in
+        [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run], which a failed or cancelled run may skip.
+
+        A capability that a [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops
+        returning stops being active at the step that drops it: this fires for it as that step is prepared, before the
+        step's model request and before the capability's toolsets are exited, and not again when the run ends.
+
+        It fires once per activation. It isn't called for a capability whose `on_activate` raised, or that was never
+        activated.
+
+        If it raises, the other capabilities deactivated at the same point still are, and the exception is raised once
+        all of them were: several are raised together in an `ExceptionGroup`. At a step that drops a capability, it's
+        raised from that step, so it ends the run as an error from any other hook would. When the run is cancelled, the
+        cancellation is what the run raises, not the exception from this hook.
+
+        Like `on_activate`, this runs in workflow code in a durable run, so it runs again when the run replays, at the
+        same points, since they're decided from message history and the per-step factory, which has to be
+        deterministic: keep the hook deterministic too, and do I/O or any other external side effect through a durable
+        operation.
+        """
 
     # --- Node run lifecycle hooks ---
 

@@ -610,6 +610,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     this one is the answer for a call the model has already made, where it is. See `AnchoredEvidence`.
     """
 
+    _activated_capabilities: dict[int, AbstractCapability[RunContextAgentDepsT]] = field(
+        default_factory=lambda: {}, repr=False
+    )
+    """The capabilities `on_activate` ran for in this run, in order of activation, keyed by `id()`.
+
+    What guarantees each is deactivated exactly once. Shared by reference by every copy of the run's context, like
+    `loaded_capability_ids`.
+    """
+
     _capability: AbstractCapability[RunContextAgentDepsT] | None = field(default=None, repr=False)
     """The capability whose hook is currently being dispatched, if any."""
 
@@ -1387,6 +1396,28 @@ class RunContext(Generic[RunContextAgentDepsT]):
             return ctx
         # Subclasses can rely on reconstruction, e.g. TemporalRunContext's field availability guards.
         return replace(self, _capability=capability)
+
+    @property
+    def attributed_capability_id(self) -> str | None:
+        """The run id of the capability this context is attributed to: the one whose hook or tool is using it.
+
+        During a run, that's the id the capability is registered under in
+        [`capabilities`][pydantic_ai.tools.RunContext.capabilities]: its own `id`, or the one the run gave it. A
+        capability that runs code it doesn't register, like a strategy it delegates to, can use it to attribute what
+        that code records to the capability whose hook is running.
+
+        If the run hasn't registered the capability, this property returns the capability's own `id`, which may be
+        `None`. For example, you might call [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] in a unit
+        test or read this property in [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] before the run
+        assigns an id. Check that the id is in `capabilities` before looking the capability up there.
+
+        It records provenance, not proof: don't authorize on it.
+
+        It's `None` in code the application calls directly, outside any capability's hook or tool. Inside a durable
+        unit that rebuilds the run context outside the run, such as a Temporal activity, reading it raises a
+        `UserError`. A unit that uses the run's own context, such as a DBOS step, reads it as outside durable execution.
+        """
+        return self._calling_capability_id()
 
     def _calling_capability_id(self) -> str | None:
         """The run id of the capability whose hook or tool is using this context, or `None` outside one."""
