@@ -37,7 +37,7 @@ from pydantic_ai.capabilities import (
     ProcessHistory,
     WrapperCapability,
 )
-from pydantic_ai.capabilities.context_state import _ContextState  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.capabilities._context_state import ContextState
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import ModelAPIError, UserError
@@ -2585,7 +2585,7 @@ async def test_capability_state_skips_none_and_renders_with_a_custom_renderer():
     assert received.texts()[-1] == '<state key="cart"><cart>{}</cart></state>'
     result = await agent.run('Hi', deps=Deps({'a': 1}))
     assert received.texts()[-1] == '<state key="cart"><cart>{"a":1}</cart></state>'
-    assert _ContextState.get_serialization_name() is None
+    assert ContextState.get_serialization_name() is None
 
 
 # --- `@agent.state` and `@capability.state` -----------------------------------------------------------------------
@@ -2632,8 +2632,8 @@ async def test_agent_state_states_a_value_under_the_functions_name_and_appends_a
     # A change is appended after what the model saw before, which stays as it was.
     assert third.all_messages()[: len(second.all_messages())] == second.all_messages()
     assert [(part.key, part.content, part.source) for part in records(third.all_messages())] == [
-        ('current_user', 'Alice', CapabilitySource(':_context_state', authority='user')),
-        ('current_user', 'Bob', CapabilitySource(':_context_state', authority='user')),
+        ('current_user', 'Alice', CapabilitySource(':context_state', authority='user')),
+        ('current_user', 'Bob', CapabilitySource(':context_state', authority='user')),
     ]
     assert received.texts(2)[-1] == '<state key="current_user">Bob</state>'
 
@@ -2803,7 +2803,7 @@ def test_context_state_get_state_can_not_call_an_async_value():
     async def value(ctx: RunContext[Any]) -> str:  # pragma: no cover
         return 'milk'
 
-    state = _ContextState(key='cart', value=value, authority='user')
+    state = ContextState(key='cart', value=value, authority='user')
     with pytest.raises(UserError, match="The state function for the key 'cart' is async"):
         state.get_state(
             RunContext(deps=None, model=FunctionModel(lambda m, i: ModelResponse(parts=[])), usage=RunUsage())

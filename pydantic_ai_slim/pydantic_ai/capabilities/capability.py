@@ -15,17 +15,17 @@ from pydantic_ai._instructions import (
     validate_instruction_name,
 )
 from pydantic_ai._run_context import AgentDepsT, RunContext
+from pydantic_ai.capabilities._context_state import (
+    ContextState,
+    StateDecorator,
+    StateFuncT,
+    add_state_function,
+)
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     CapabilityDescription,
     _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
-)
-from pydantic_ai.capabilities.context_state import (
-    StateDecorator,
-    StateFuncT,
-    _ContextState,  # pyright: ignore[reportPrivateUsage]
-    add_state_function,
 )
 from pydantic_ai.messages import (
     Authority,
@@ -95,7 +95,7 @@ class Capability(AbstractCapability[AgentDepsT]):
     _function_toolset: FunctionToolset[AgentDepsT] = field(init=False, repr=False)
     _instructions: list[SourcedInstruction[AgentDepsT]] = field(init=False, repr=False, default_factory=lambda: [])
     _description: CapabilityDescription[AgentDepsT] | None = field(init=False, repr=False, default=None)
-    _state: dict[str, _ContextState[AgentDepsT]] = field(init=False, repr=False, default_factory=lambda: {})
+    _state: dict[str, ContextState[AgentDepsT]] = field(init=False, repr=False, default_factory=lambda: {})
 
     def __init__(
         self,

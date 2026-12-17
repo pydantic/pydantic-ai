@@ -23,7 +23,7 @@ _StateValueT = TypeVar('_StateValueT')
 
 
 class StateDecorator(Protocol[_StateDepsT]):
-    """The decorator `@agent.state(...)` returns: it registers a [`StateFunc`][pydantic_ai.capabilities.context_state.StateFunc] and returns it with its own type."""
+    """The decorator `@agent.state(...)` returns: it registers a `StateFunc` and returns it with its own type."""
 
     @overload
     def __call__(
@@ -35,7 +35,7 @@ class StateDecorator(Protocol[_StateDepsT]):
 
 
 @dataclass
-class _ContextState(AbstractCapability[AgentDepsT]):
+class ContextState(AbstractCapability[AgentDepsT]):
     """The state one function registered with `@agent.state` or `@capability.state` generates from the run context.
 
     `value` is called before each model request with the `RunContext`, and the framework records what changed under
@@ -118,7 +118,7 @@ class _ContextState(AbstractCapability[AgentDepsT]):
 
 
 def add_state_function(
-    states: dict[str, _ContextState[AgentDepsT]],
+    states: dict[str, ContextState[AgentDepsT]],
     func: StateFunc[AgentDepsT],
     *,
     key: str | None,
@@ -147,4 +147,4 @@ def add_state_function(
             return without_ctx()
 
         value = call_without_ctx
-    states[key] = _ContextState(key, value=value, authority=authority, render=render, on_change=on_change)
+    states[key] = ContextState(key, value=value, authority=authority, render=render, on_change=on_change)

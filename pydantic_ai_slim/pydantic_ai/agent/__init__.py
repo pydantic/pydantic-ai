@@ -107,6 +107,12 @@ from ..capabilities import (
     ModelSelector,
     ToolSearch as ToolSearchCap,
 )
+from ..capabilities._context_state import (
+    ContextState,
+    StateDecorator,
+    StateFuncT,
+    add_state_function,
+)
 from ..capabilities._dynamic import (
     DynamicCapability,
     ResolvedDynamicCapability,
@@ -128,12 +134,6 @@ from ..capabilities.abstract import (
     select_workspace,
 )
 from ..capabilities.combined import bind_capabilities_tier, is_deferred_group
-from ..capabilities.context_state import (
-    StateDecorator,
-    StateFuncT,
-    _ContextState,  # pyright: ignore[reportPrivateUsage]
-    add_state_function,
-)
 from ..capabilities.hooks import EventT, Hooks, OnEventHookFunc
 from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
 from ..capabilities.wrapper import WrapperCapability
@@ -1182,7 +1182,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         self._event_hooks: Hooks[AgentDepsT] = Hooks()
         # State registered with `@agent.state`, by key. Like the listeners, it joins each run's capabilities in
         # `_base_run_capability`, so it survives an overridden root capability as `@agent.instructions` do.
-        self._state: dict[str, _ContextState[AgentDepsT]] = {}
+        self._state: dict[str, ContextState[AgentDepsT]] = {}
 
         self._root_capability = CombinedCapability(capabilities)
         _validate_capability_ids(self._root_capability.capabilities)

@@ -77,9 +77,9 @@ from pydantic_ai.capabilities import (
     XSearch,
     conformance,
 )
+from pydantic_ai.capabilities._context_state import ContextState
 from pydantic_ai.capabilities.abstract import AbstractCapability
 from pydantic_ai.capabilities.conformance import CALLS, Calls, ScenarioRun
-from pydantic_ai.capabilities.context_state import _ContextState  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.durable_exec.conformance import Recovery, Support
 from pydantic_ai.messages import (
     BinaryContent,
@@ -702,12 +702,12 @@ CASES: dict[str, CapabilityCase] = {
             prefect=('Get MCP Tools: extra', 'Call MCP Tool: extra_tool'),
         ),
     ),
-    '_ContextState': CapabilityCase(
+    'ContextState': CapabilityCase(
         Anonymous(
             'internal: `@agent.state` builds one per key; two with different keys state two streams, and with the '
             'same key the later one wins'
         ),
-        build=lambda _: _ContextState(key='ui_state', value=lambda ctx: {'items': ['milk']}, authority='user'),
+        build=lambda _: ContextState(key='ui_state', value=lambda ctx: {'items': ['milk']}, authority='user'),
     ),
     'Toolset': CapabilityCase(
         Anonymous('one per toolset'),
