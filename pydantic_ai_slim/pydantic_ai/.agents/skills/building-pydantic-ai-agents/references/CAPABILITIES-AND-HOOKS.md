@@ -255,6 +255,7 @@ Under durable execution, override `durable_traits()` to return a `DurableTraits`
 | Deferred, loaded from code | Where the request that carries the load is prepared | At run end |
 | Run fails or is cancelled | | Shielded from enclosing AnyIO cancel scopes. Direct `asyncio.Task.cancel()` can interrupt cleanup and skip later hooks. |
 
+- `ctx.unload_capability()` ends the activation when the unload takes effect. `on_deactivate` runs then instead of at run end, and reloading calls `on_activate` again.
 - Toolsets are entered before `on_activate` and exited after `on_deactivate`; capabilities deactivate in reverse order of activation, before `after_run`, once the run's `ctx.in_flight` work that doesn't outlive it has stopped.
 - `on_activate` runs with the toolsets already entered, so a check meant to keep them from connecting belongs before the load, not in `on_activate`.
 - A raising `on_activate` fails a load by the model like a toolset that can't be entered (readable `load_capability` failure, capability stays unloaded, no `on_deactivate`); elsewhere (run start, a load from code) it's raised from that step's node, so `on_node_run_error` and `on_run_error` see it and can recover the run.

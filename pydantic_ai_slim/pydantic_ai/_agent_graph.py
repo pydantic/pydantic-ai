@@ -123,7 +123,7 @@ from . import (
 )
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
-from ._capability_activation import activate_capabilities
+from ._capability_activation import activate_capabilities, deactivate_unloaded
 from ._capability_loads import (
     deferred_capability_ids,
     keep_loaded_state,
@@ -4774,7 +4774,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             target.parts = [*target.parts, *parts]
         self._capability_load_records.extend(unloads)
         self._emit_capability_load_records(ctx)
-        self._resolve_settings_without_unloaded(ctx, run_context, request_context, unloads)
+        await self._resolve_settings_without_unloaded(ctx, run_context, request_context, unloads)
         # Captured from the before-chain's own parameters rather than an attempt's copies of them, like the step's
         # first baseline, so each native tool factory still finds the tool it resolved to.
         request_context.model_request_parameters = baseline.model_request_parameters
@@ -5053,6 +5053,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self._capability_load_records = _reveal_tools_of_loads_before_run(
             ctx, self.request, self._capability_load_records
         )
+        await _deactivate_unloads(run_context, self._capability_load_records)
         # With the toolsets of what's active entered, so a hook can use them.
         await activate_capabilities(run_context)
 
@@ -5334,7 +5335,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             parameters, native_tools=[tool for tool in parameters.native_tools if not any(tool is d for d in dropped)]
         )
 
-    def _resolve_settings_without_unloaded(
+    async def _resolve_settings_without_unloaded(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         run_context: RunContext[DepsT],
@@ -5350,6 +5351,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if not any(isinstance(record, _messages.CapabilityLoadDeltaPart) and record.unloaded for record in records):
             return
         _refresh_loaded_capability_ids(ctx)
+        await _deactivate_unloads(run_context, records)
         previous = self._step_model_settings
         final: dict[str, Any] = dict(request_context.model_settings or {})
         resolved: dict[str, Any] = dict(previous.merged or {})
@@ -5402,7 +5404,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             request_context.model_request_parameters = self._without_unloaded_native_tools(
                 request_context.model_request_parameters, loads
             )
-            self._resolve_settings_without_unloaded(ctx, run_context, request_context, loads)
+            await self._resolve_settings_without_unloaded(ctx, run_context, request_context, loads)
         self._emit_capability_load_records(ctx)
         # Diff the tools this request will actually carry — after the hooks, which may have changed them —
         # and record newcomers where both this request and the persisted history will carry them.
@@ -8138,6 +8140,18 @@ def _with_prepared_tools_of_unloads(
         elif tool_def.capability_id not in prepared:
             result.append(tool_def)
     return result
+
+
+async def _deactivate_unloads(ctx: RunContext[DepsT], records: Sequence[_enqueue.CapabilityLoadRecord]) -> None:
+    """End activations once the request records the unload, not when a tool queues it."""
+    unloaded = {
+        name
+        for record in records
+        if isinstance(record, _messages.CapabilityLoadDeltaPart) and record.unloaded
+        for name in record.unloaded
+    }
+    if unloaded:
+        await deactivate_unloaded(ctx, unloaded)
 
 
 async def _record_prepared_tools_of_unloads(

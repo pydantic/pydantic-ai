@@ -1020,6 +1020,25 @@ class _Hooked(AbstractCapability[object]):
         return request_context
 
 
+@pytest.mark.parametrize(('close', 'reopen'), [('close_case', 'load_capability'), ('close_for_good', 'open_case')])
+async def test_unload_ends_one_activation_and_reload_starts_another(close: str, reopen: str) -> None:
+    """Count model requests so cleanup deferred until run teardown cannot satisfy the assertion."""
+    script = Script(['load_capability', close, reopen, 'close_for_good'])
+    events: list[tuple[str, int]] = []
+
+    class Refunds(_Hooked):
+        async def on_activate(self, ctx: RunContext[object]) -> None:
+            events.append(('activate', len(script.seen)))
+
+        async def on_deactivate(self, ctx: RunContext[object]) -> None:
+            events.append(('deactivate', len(script.seen)))
+
+    agent = Agent[object, str](FunctionModel(script), capabilities=[Refunds(id='refunds')])
+    _with_unloading_tool(agent)
+    await agent.run('Was I refunded?')
+    assert events == [('activate', 1), ('deactivate', 2), ('activate', 3), ('deactivate', 4)]
+
+
 async def test_hooks_and_model_settings_stop_applying_with_the_unload() -> None:
     """The capability's model settings stop applying on the request the unload is recorded on, its hooks from the next.
 

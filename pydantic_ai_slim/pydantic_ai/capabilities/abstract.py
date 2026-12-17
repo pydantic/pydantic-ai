@@ -1549,6 +1549,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         returning stops being active at the step that drops it: this fires for it as that step is prepared, before the
         step's model request and before the capability's toolsets are exited, and not again when the run ends.
 
+        An explicit unload fires this hook when the unload takes effect, not when it is queued. Loading the
+        capability again calls `on_activate` again.
+
         It fires once per activation. It isn't called for a capability whose `on_activate` raised, or that was never
         activated.
 
