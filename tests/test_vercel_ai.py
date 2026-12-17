@@ -16454,6 +16454,8 @@ async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_mov
 
     Tab A and tab B show the same conversation. Tab B edits the second prompt, which branches the stored
     conversation, so tab A's next turn would follow tab B's edit, which tab A doesn't show.
+
+    Not a VCR test: the rejection happens before any model request, against an in-memory store.
     """
     agent, requests, _ = server_history_agent()
     store = InMemoryConversationStore()
