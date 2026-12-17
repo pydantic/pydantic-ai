@@ -297,6 +297,17 @@ def _parse_entry(content: bytes) -> WorkLogEntry | None:
         raise
 
 
+async def _cut_short(workspace: Workspace, path: str) -> bool:
+    """Whether the entry file at `path` isn't complete JSON.
+
+    Complete JSON of the wrong shape counts as written here, as it did before, and only `read` refuses it.
+    """
+    try:
+        return _parse_entry(await workspace.read_bytes(path)) is None
+    except ValidationError:
+        return False
+
+
 @dataclass
 class WorkspaceWorkLogStore:
     """One file per entry in the run's workspace, or in a workspace of its own.
@@ -381,11 +392,12 @@ class WorkspaceWorkLogStore:
             seq = seqs.get(digest)
             if seq is not None and digest not in directory.unverified:
                 return seq
-            seq = seq or len(seqs) + 1
+            if seq is None:
+                seq = len(seqs) + 1
             name = f'{seq:08d}-{digest}.json'
             path = await self._entry_path(workspace, directory, log_id, name)
             # An entry listed before this store wrote it may have been cut short by a crash, so it's read once.
-            if digest not in seqs or _parse_entry(await workspace.read_bytes(path)) is None:
+            if digest not in seqs or await _cut_short(workspace, path):
                 await restrict_metadata_dir(workspace, file=(WORK_LOG_DIR, file_name(log_id), name))
                 await workspace.write_bytes(path, _ENTRY.dump_json(WorkLogEntry(**record, seq=seq)))
                 seqs[digest] = seq

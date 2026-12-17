@@ -1557,13 +1557,19 @@ class TestWorkLogStores:
         ]
 
     async def test_workspace_store_still_refuses_a_complete_entry_that_is_not_valid(self, tmp_path: Path) -> None:
-        """Only an entry that isn't complete JSON counts as cut short: one of the wrong shape still raises."""
+        """Only an entry that isn't complete JSON counts as cut short: one of the wrong shape is left as it is.
+
+        `read` still raises on it, and a fresh store's append of its key still counts it as written.
+        """
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
         await WorkspaceWorkLogStore().append(workspace, 'log', _record('k1'))
-        (tmp_path / '.pydantic-ai-harness' / 'work-log' / _name('log') / _entry_name(1, 'k1')).write_bytes(b'{}')
+        entry = tmp_path / '.pydantic-ai-harness' / 'work-log' / _name('log') / _entry_name(1, 'k1')
+        entry.write_bytes(b'{}')
 
         with pytest.raises(ValidationError):
             await WorkspaceWorkLogStore().read(workspace, 'log')
+        assert await WorkspaceWorkLogStore().append(workspace, 'log', _record('k1', 'again')) == 1
+        assert entry.read_bytes() == b'{}'
 
     async def test_workspace_store_forget_drops_cached_names_and_keeps_the_entries(self, tmp_path: Path) -> None:
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
