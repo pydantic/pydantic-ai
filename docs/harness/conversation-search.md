@@ -117,7 +117,7 @@ These stay out of the record:
 
 `ConversationStoreHistorySource` searches the conversations saved in a [`ConversationStore`](conversation-store.md): the in-memory, SQLite, PostgreSQL and MongoDB stores, or your own. It reads through the store's methods, writes nothing and needs no schema. [Usage](#usage) shows it in use.
 
-- **Owner.** `conversation_scope` is required. The source passes it as `scope=` to the store's reads, under `scope='all'` and `scope='conversation'` alike, and the store treats a conversation saved with another scope as one it does not have. Your application chooses the value. Build the source per request to serve several owners. `None` searches every owner's conversations: use it only for a store that holds one principal's history, since conversation-scoped search then trusts the run's `conversation_id`.
+- **Owner.** `conversation_scope` is required. The source passes it as `scope=` to the store's reads, under `scope='all'` and `scope='conversation'` alike, and the store treats a conversation saved with another scope as one it does not have. Your application chooses the value: derive it from the authenticated user, never from an ID the client sends. Build the source per request to serve several owners. `None` searches every owner's conversations: use it only for a store that holds one principal's history, since conversation-scoped search then trusts the run's `conversation_id`.
 - **Current history only.** The search covers the history `store.load` returns, not the [branches](conversation-store.md) a conversation has left. That includes a history your app rewrote and saved, by compacting it for instance: the messages it replaced stay stored on a left branch that the search does not reach.
 - **Forks.** A message that a fork shares with its source is returned once, under the most recently saved in-scope conversation that holds it. The surrounding messages stay within what that conversation contributes: a fork listed after its source shows only what it added.
 - **Cost.** Each search loads the full history of every conversation in scope, then ranks the newest `max_scanned_messages` (2,000 by default) with the same BM25 as the search over a `HistorySource`, taking conversations from the most recently saved. Set it on the source, not on `ConversationSearch`. When older messages were left out, the tool result says so. Deleted conversations are not searched.
@@ -263,22 +263,14 @@ Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a cus
 
 ### Migrating from the `scope='all'` default
 
-`scope` used to default to `'all'` and now defaults to `'conversation'`. Leaving it unset emits one `HarnessDeprecationWarning` per instance; the warning will be removed in the next breaking release. Pass `scope='all'` to keep store-wide search or `scope='conversation'` to accept the new default. To silence every harness deprecation at once:
-
-```python
-import warnings
-
-from pydantic_ai_harness import HarnessDeprecationWarning
-
-warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
-```
+`scope` used to default to `'all'` and now defaults to `'conversation'`. Pass `scope='all'` to keep store-wide search.
 
 ## Key options
 
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, a [`ConversationStoreHistorySource`](#conversation-store), or another [searchable source](#indexed-search). |
-| `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`. Any other value raises `ValueError`. |
+| `scope` | `'conversation'` | Restricts search to the calling run's `conversation_id`. Use `'all'` only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`. Any other value raises `ValueError`. |
 | `max_matches` | `10` | Maximum matching excerpts the search tool returns. |
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |

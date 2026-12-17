@@ -61,6 +61,16 @@ workspace access for a run on purpose, pass `workspace=UnavailableWorkspace(reas
 `run(..., cwd=path)` starts one command in another existing directory (relative to the working directory)
 on any backend, by changing into it through `sh`; a missing one raises `FileNotFoundError`.
 
+`await workspace.read_file(path)` returns a file as `BinaryContent` (a `BinaryImage` for images), with the media type
+taken from the extension as in `BinaryContent.from_path` (`application/octet-stream` when unknown). It reads the whole
+file with no size limit; check `stat(path).size` first to refuse large ones. To get a file the agent made out after the
+run, call it on `result.workspace`. With only a stored ref, for example in a download endpoint, wrap `backend(ref)` of the
+capability that created the sandbox (`DockerContainer`, `E2BSandbox` and the other harness sandboxes that create their
+own environment; wrappers such as `BubblewrappedWorkspace` have none), configured the same way (its `working_dir` and
+`env` carry over), in `Workspace(...)`: the backend attaches on first use, without starting a run. Serve only paths the app chose: `read_file` doesn't confine a path to the working
+directory (absolute paths and `..` reach any file the environment can read), so check a path from the client or the
+model with `realpath` against `working_dir()` first.
+
 `move(src, dst)` and `copy(src, dst)` take `dst` as the new path (never a directory to put `src` in), replace a file
 there and raise `IsADirectoryError` for a directory there (`NotADirectoryError` for a file there when `src` is a directory).
 They use the backend's optional `SupportsMove` / `SupportsCopy` (the local backend's `os.replace` is atomic within one
@@ -131,11 +141,14 @@ for bad arguments. SDK transient errors propagate unchanged (durable engines ret
 cannot tell a dead environment from a failed operation, probe with `working_dir()` and raise
 `WorkspaceUnavailableError`. `UserError` belongs to the facade and policy wrappers, not backends.
 
-`result.workspace` continues with a live backend; `result.workspace.ref` lets another worker attach.
+Inside `agent.iter()`, `agent_run.workspace` is the run's workspace from before its first request (nothing is
+created until first use), so you can show it or use it while the run goes on; `result.workspace` is the same
+workspace once the run ends. `result.workspace` continues with a live backend; `result.workspace.ref` lets another
+worker attach.
 
 Under `TemporalDurability`, `DBOSDurability` or `PrefectDurability`, attach the workspace capability
 at agent construction and nothing else is needed: in workflow code (hooks, output functions,
-`result.workspace`) every `Workspace` call runs as a durable unit, and inside a unit (a
+`agent_run.workspace`, `result.workspace`) every `Workspace` call runs as a durable unit, and inside a unit (a
 tool) `ctx.workspace` is the plain workspace, rebuilt on Temporal from the serialized ref through the
 same capabilities (policy wrappers included). One `ensure` unit at run start creates or attaches the
 environment and records its ref and working directory, so all units share one environment and

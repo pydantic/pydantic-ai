@@ -25,7 +25,7 @@ change instead of reimplementing core behavior in harness.
 - **Capability**: an `AbstractCapability` subclass that bundles tools, hooks, instructions, and model settings into a reusable unit. This is the core abstraction of pydantic-ai-harness.
 - **Hook**: a lifecycle method on `AbstractCapability` that intercepts agent graph execution (e.g. `before_model_request`, `wrap_run`, `after_tool_execute`)
 - **Toolset**: a collection of tools that a capability can provide to the agent
-- **Guard**: a type of capability that validates inputs/outputs or controls tool access (e.g. `InputGuard`, `OutputGuard`)
+- **Guard**: a type of capability that validates inputs/outputs or controls tool access (e.g. `InputGuardrail`, `OutputGuardrail`)
 - **Harness**: this package -- a collection of pre-made capabilities for Pydantic AI.
 - **AICA**: AI Code Assistant -- the automated agent that implements issues, reviews plans, and handles PR feedback
 
@@ -105,7 +105,8 @@ Only text that isn't a capability part, such as a transcript flattened for a sec
 prompt text. It registers the tag once at module level with `pydantic_ai.framing.register_tag()` and renders
 it with `pydantic_ai.framing.wrap()`. Registering is what makes core's own data frames, such as a
 `<pyai:tool_result>`, neutralize the tag, so a tool result can't close the capability's frame. Use
-`neutralize_tags()` for untrusted text placed inside a frame some other way. Do not hand-roll an escaper:
+`neutralize_tags()` for untrusted text placed inside a frame some other way, and run the second model inside
+`pydantic_ai.framing.second_model_prompt()`. Do not hand-roll an escaper:
 escaping only a frame's own closing tag leaves its opener and the `<system>` voice tag free to forge
 structure. Tag names are lowercase snake_case. See
 <https://pydantic.dev/docs/ai/capabilities/custom/#framing-data-in-prompt-text>.

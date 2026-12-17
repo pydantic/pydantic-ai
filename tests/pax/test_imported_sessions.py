@@ -6,7 +6,7 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
@@ -50,6 +50,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -83,6 +84,7 @@ from pydantic_ai_pax.runtime.imported_parts import (
     ClaudeCodeFilePart,
     ClaudeCodeMemoryPart,
     ClaudeCodeNoticePart,
+    ClaudeCodePart,
     ClaudeCodeReminderPart,
     ClaudeCodeSetupPart,
     ClaudeCodeShellPart,
@@ -93,6 +95,7 @@ from pydantic_ai_pax.runtime.imported_parts import (
     CodexDeveloperPart,
     CodexEnvironmentPart,
     CodexInstructionsPart,
+    CodexPart,
     CodexShellPart,
     CodexSkillPart,
     CodexTurnAbortedPart,
@@ -111,6 +114,7 @@ from pydantic_ai_pax.runtime.imported_sessions import (
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.sessions import Sessions
+from pydantic_ai_pax.runtime.tasks import TaskRouter
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser, SourceFilter
@@ -602,7 +606,8 @@ def test_claude_code_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     note, listing = closing.parts
     child_id = claude_code_sessions.tasks(path, 'conversation')[1].id
     assert context(note)[1].split("Claude Code's sub-agents")[1] == (
-        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
+        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. "
+        'The accompanying `<claude_code_notice>` lists them.'
     )
     assert context(listing) == (
         'sub_agents',
@@ -783,7 +788,8 @@ def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(
     assert sorted(tasks) == sorted(present)
     note, listing = claude_code_sessions.messages(path)[-1].parts[:2]
     assert context(note)[1].split("Claude Code's sub-agents")[1] == (
-        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
+        " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. "
+        'The accompanying `<claude_code_notice>` lists them.'
     )
     assert context(listing)[1] == '\n'.join(
         [
@@ -843,10 +849,10 @@ async def test_claude_code_sub_agents_become_tasks(tmp_path: Path) -> None:
 async def test_resume_by_id_saves_sub_agents_before_the_task_owner_opens(tmp_path: Path) -> None:
     service, _ = sessions_service(tmp_path)
     # The process's owner, as `--resume-claude` imports before the shell opens it.
-    service.tasks = DelegationTasks(directory=tmp_path / 'tasks')
+    service.tasks = TaskRouter(directory=tmp_path / 'tasks')
     path = claude_agent_session(tmp_path)
     await service.command(['claude', CLAUDE_ID])
-    async with service.tasks.opened() as owner:
+    async with service.tasks.owner.opened() as owner:
         assert {task.id for task in owner.records.values()} == {
             task.id for task in await run_sync(claude_code_sessions.tasks, path, service.session.summary.id)
         }
@@ -984,6 +990,37 @@ def test_tail_records_skip_the_cut_line(tmp_path: Path) -> None:
     assert tail_records(path, size=25) == [{'n': 1}]
     assert tail_records(path) == [{'n': 'x' * 20}, {'n': 1}]
     assert tail_records(path, containing=b'1') == [{'n': 1}]
+
+
+@pytest.mark.parametrize('title', ['Busy session', None])
+def test_claude_session_with_a_late_first_prompt_is_listed_and_resumes_by_id(tmp_path: Path, title: str | None) -> None:
+    """No VCR: discovery parses a local Claude Code transcript without making a model request."""
+    path = write_jsonl(
+        claude_code_sessions.home() / 'projects' / '-work' / 'late.jsonl',
+        [
+            claude_entry('u', None, 'user', '<command-name>/init</command-name>', cwd=str(tmp_path)),
+            claude_entry('a', 'u', 'assistant', [{'type': 'text', 'text': 'Started'}]),
+            *[{'type': 'attachment'} for _ in range(200)],
+            claude_entry('next', 'a', 'user', 'Continue'),
+            *([{'type': 'ai-title', 'aiTitle': title}] if title else []),
+        ],
+    )
+    session = find_import('claude', 'late')
+    assert session.path == path
+    assert session.summary.title == (title or 'late')
+    assert [item.id for item in ImportCatalog(('claude',)).listing()] == [session.summary.id]
+
+
+def test_short_claude_command_without_a_prompt_stays_hidden(tmp_path: Path) -> None:
+    """No VCR: only local transcript parsing is involved."""
+    path = write_jsonl(
+        tmp_path / 'short.jsonl',
+        [
+            claude_entry('u', None, 'user', '<command-name>/init</command-name>', cwd=str(tmp_path)),
+            claude_entry('a', 'u', 'assistant', [{'type': 'text', 'text': 'Started'}]),
+        ],
+    )
+    assert claude_code_sessions.header(path) is None
 
 
 def test_claude_code_headers_and_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1207,7 +1244,15 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
     retained = [p for p in requests if imported_kind(p) == 'compaction_retained:user']
     assert len(retained) == 3 and all(isinstance(p, UserPromptPart) for p in retained)
     encrypted, local = [body for kind, body in contexts if kind == 'compaction']
-    assert 'only OpenAI can read' in encrypted and 'the summary that follows, and' in local
+    # They name the summary, not its position, which providers may reorder.
+    assert encrypted == (
+        "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
+        'which only OpenAI can read, the messages Codex kept with it, and the conversation after them.'
+    )
+    assert local == (
+        "Codex compacted the conversation above at this point: from here on, its model saw only Codex's summary of it, "
+        'the messages Codex kept with it, and the conversation after them.'
+    )
     # The readable summaries, of older versions and of compactions Codex ran itself.
     assert [part.content for part in requests if is_summary_part(part)] == [
         'Summary so far',
@@ -1540,7 +1585,7 @@ def test_codex_sub_agents_become_tasks(tmp_path: Path) -> None:
     )
     note, listing = requests[-2:]
     assert context(note)[0] == 'import_end'
-    assert context(note)[1].endswith('before it answered; the list follows.')
+    assert context(note)[1].endswith('before it answered; the accompanying `<codex_context>` lists them.')
     assert (context(listing)[0], isinstance(listing, CodexContextPart)) == ('sub_agents', True)
     assert all(task.id in context(listing)[1] for task in tasks.values())
     assert not any(task.id in context(note)[1] for task in tasks.values())
@@ -1800,7 +1845,7 @@ async def test_resume_browser_lists_imports_beside_saved_sessions(
         browser.mode = 'sessions'
         assert 'Claude Code · imported ·' in '\n'.join(browser.frame(width=140, height=20))
         # An import makes a Pax session, so the Pax filter lists the copy too, but not what is still to import.
-        browser.source = 'clai'
+        browser.source = 'pax'
         assert {entry.id for entry in browser.visible} == {native_id, imported_id}
         return imported_id
 
@@ -1835,10 +1880,10 @@ async def test_resume_browser_leaves_imports_out_when_turned_off(
     monkeypatch.setattr(SessionBrowser, 'run', own_only)
     assert await service.command([]) == ''
     assert seen == [[()], [()]]
-    assert sources == ['clai', None]
+    assert sources == ['pax', None]
 
     def claude_only(browser: SessionBrowser) -> str:
-        assert browser.filters == (None, 'clai', 'claude')
+        assert browser.filters == (None, 'pax', 'claude')
         return next(entry.id for entry in browser.entries if entry.tags == ('claude',))
 
     monkeypatch.setattr(SessionBrowser, 'run', claude_only)
@@ -2119,7 +2164,7 @@ async def test_terminal_resume_moves_into_the_imported_project(
     await shell.loader.load_all()
     copy = await save_import(shell.sessions.store, await run_sync(find_import, source, native_id))
     # A plugin's `host.conversation.resume` continues it here instead, as it documents.
-    await shell.session.resume(copy, allow_other_workspace=True)
+    await shell.session.resume(copy, allow_other_directory=True)
     assert shell.session.workspace == str(other)
     await shell.session.clear()
     monkeypatch.setattr(SessionBrowser, 'run', pick_first)
@@ -2629,6 +2674,115 @@ def test_imported_context_saved_as_metadata_is_still_recognized() -> None:
     # Pax's own context, such as a recorded `/sandbox`, is still saved this way.
     own = imported_context('The user ran /sandbox.', source='clai', kind='sandbox', at=datetime.now(UTC))
     assert imported_kind(own) == 'sandbox' and not is_typed_prompt(own)
+
+
+async def test_resuming_a_session_saved_before_imported_parts_sends_its_context_as_data(tmp_path: Path) -> None:
+    """An import continued in Pax before `imported_parts` saved its harness context as `imported_context`."""
+    at = datetime.now(UTC)
+    image = ImageUrl('https://example.com/a.png')
+
+    def claude(content: str, kind: str, files: Sequence[ImageUrl] = ()) -> UserPromptPart:
+        return imported_context(content, source='claude-code', kind=kind, files=files, at=at)
+
+    def codex(content: str, kind: str, files: Sequence[ImageUrl] = ()) -> UserPromptPart:
+        return imported_context(content, source='codex', kind=kind, files=files, at=at)
+
+    typed_before_compaction = codex('Typed before compaction', 'compaction_retained:user')
+    old_summary = codex('Summary so far', 'compaction_summary')
+    own = imported_context('The user ran /sandbox.', source='clai', kind='sandbox', at=at)
+    tagged = UserPromptPart([TextContent('Fix it', metadata={'origin': 'my-plugin'})])
+    noted = UserPromptPart([TextContent('Also this', metadata='a note')])
+    legacy: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                claude('Imported from Claude Code', 'import_start'),
+                claude('<system-reminder>Plan mode</system-reminder>', 'plan_mode'),
+                claude('Contents', 'file'),
+                claude('Base directory for this skill: /s', 'meta', [image]),
+                claude('<task-notification>done</task-notification>', 'queued_command:task-notification'),
+                noted,
+                tagged,
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Fixed')]),
+        ModelRequest(
+            parts=[
+                codex('<environment_context>/w</environment_context>', 'environment_context'),
+                codex('Ask first', 'developer'),
+                codex('Kept developer', 'compaction_retained:developer'),
+                codex('# AGENTS.md', 'agents_md.instructions'),
+                codex('Kept', 'compaction_retained:context', [image]),
+                codex('Codex compacted the conversation', 'compaction'),
+                typed_before_compaction,
+                old_summary,
+                own,
+                codex('Imported from Codex', 'import_end'),
+            ]
+        ),
+    ]
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    saved = await store.save(summary=ConversationSummary(workspace=str(tmp_path)), messages=legacy)
+    received: list[ModelMessage] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        received[:] = messages
+        yield 'ok'
+
+    session = Session(Agent(FunctionModel(stream_function=respond)), deps=None, conversations=store, workspace=tmp_path)
+    await session.resume(saved.id, allow_other_directory=True)
+    # Converted as it is loaded: the saved session is left as it was.
+    assert (await store.get(conversation_id=saved.id)).messages == legacy
+    first, _, second = session.messages
+    assert isinstance(first, ModelRequest) and isinstance(second, ModelRequest)
+    assert [(type(part).__name__, imported_kind(part)) for part in [*first.parts, *second.parts]] == [
+        ('ClaudeCodeNoticePart', 'import_start'),
+        ('ClaudeCodeReminderPart', 'plan_mode'),
+        ('ClaudeCodeFilePart', 'file'),
+        ('ClaudeCodeSkillPart', 'meta'),
+        ('ClaudeCodeTaskNotificationPart', 'queued_command:task-notification'),
+        ('UserPromptPart', None),
+        ('UserPromptPart', None),
+        ('CodexEnvironmentPart', 'environment_context'),
+        ('CodexDeveloperPart', 'developer'),
+        ('CodexDeveloperPart', 'compaction_retained:developer'),
+        ('CodexInstructionsPart', 'agents_md.instructions'),
+        ('CodexContextPart', 'compaction_retained:context'),
+        ('CodexContextPart', 'compaction'),
+        ('UserPromptPart', 'compaction_retained:user'),
+        ('UserPromptPart', 'compaction_summary'),
+        ('UserPromptPart', 'sandbox'),
+        ('CodexContextPart', 'import_end'),
+    ]
+    converted: list[ClaudeCodePart | CodexPart] = [
+        part for part in [*first.parts, *second.parts] if isinstance(part, ClaudeCodePart | CodexPart)
+    ]
+    assert {part.source for part in converted} == {ImportedSource('Claude Code'), ImportedSource('Codex')}
+    assert all(part.timestamp == at for part in converted)
+    # Their files come along.
+    skill, kept = (part for part in converted if part.type in ('meta', 'compaction_retained:context'))
+    assert skill.model_content() == ['Base directory for this skill: /s', image]
+    assert kept.model_content() == ['Kept', image]
+    # What the user typed, an old summary, and Pax's own context stay as they were saved.
+    assert first.parts[-2:] == [noted, tagged] and second.parts[6:9] == [typed_before_compaction, old_summary, own]
+    # The model receives the harness's context framed as data, and the rest as it was.
+    await session.prompt('Continue')
+    sent = [part for message in received if isinstance(message, ModelRequest) for part in message.parts]
+    framed_text = '\n'.join(
+        item.content
+        for part in sent
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+        for item in part.content
+        if isinstance(item, TextContent)
+    )
+    for tag in (
+        '<claude_code_notice type="import_start">',
+        '<claude_code_reminder type="plan_mode">',
+        '<claude_code_task_notification type="queued_command:task-notification">',
+        '<codex_developer type="developer">',
+        '<codex_context type="import_end">',
+    ):
+        assert tag in framed_text
+    assert all(kept in sent for kept in (typed_before_compaction, old_summary, own))
 
 
 def test_imported_history_round_trips_as_its_classes(tmp_path: Path) -> None:

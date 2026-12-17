@@ -24,7 +24,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai_harness._from_spec import use_default_from_spec
-from pydantic_ai_harness._warn import positional_args_deprecated
+from pydantic_ai_harness._workspace import METADATA_DIR
 from pydantic_ai_harness.step_persistence._context import (
     IncrementalSaveHint,
     current_run_id,
@@ -101,7 +101,12 @@ def _identical(a: object, b: object) -> bool:
             return False
 
 
-@positional_args_deprecated('store', 'agent_name', 'run_id', 'parent_run_id', 'metadata', 'capture_frontier')
+def _default_store_path(name: str) -> str:
+    """`.pydantic-ai-harness/<name>`, or the old `.<name>` default while only that exists."""
+    path, legacy = f'{METADATA_DIR}/{name}', f'.{name}'
+    return legacy if Path(legacy).exists() and not Path(path).exists() else path
+
+
 @dataclass
 class StepPersistence(AbstractCapability[AgentDepsT]):
     """Append-only step log + continuable snapshots + tool-effect ledger.
@@ -238,11 +243,18 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         """Construct from a serialised spec.
 
         Supports `backend='memory'` (default), `backend='file'` (with
-        `directory`, default `.step-persistence`), or `backend='sqlite'` (with
-        `database`, default `.step-persistence.db`). Raises `ValueError` for any
+        `directory`), or `backend='sqlite'` (with `database`). Raises `ValueError` for any
         other `backend` value, or a `directory`/`database` the backend doesn't
         use -- silently falling back would turn a typo into accidental
         non-durability or data written somewhere unexpected.
+
+        `directory` and `database` default to `.pydantic-ai-harness/step-persistence`
+        and `.pydantic-ai-harness/step-persistence.db`, relative to the agent process's
+        current directory on the machine running the agent, not in the workspace. When a
+        local workspace shares that directory, `FileSystem`'s default read-only patterns
+        cover it (`Shell` can still write there). A store at the old
+        `.step-persistence` or `.step-persistence.db` default is still used while the
+        new one does not exist.
 
         `max_snapshots_per_run` (default `None`, unbounded) is forwarded to
         the constructed store to bound per-run snapshot growth.
@@ -284,13 +296,14 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             from pydantic_ai_harness.step_persistence._store import FileStepStore
 
             store = FileStepStore(
-                '.step-persistence' if directory is None else directory, max_snapshots_per_run=max_snapshots_per_run
+                _default_store_path('step-persistence') if directory is None else directory,
+                max_snapshots_per_run=max_snapshots_per_run,
             )
         elif backend == 'sqlite':
             from pydantic_ai_harness.step_persistence._store import SqliteStepStore
 
             store = SqliteStepStore(
-                database='.step-persistence.db' if database is None else database,
+                database=_default_store_path('step-persistence.db') if database is None else database,
                 max_snapshots_per_run=max_snapshots_per_run,
             )
         else:

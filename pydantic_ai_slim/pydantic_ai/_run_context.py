@@ -5,9 +5,18 @@ import dataclasses
 import sys
 import warnings
 from collections import Counter
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Mapping,
+    Sequence,
+)
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextvars import ContextVar, Token
 from copy import copy
 from dataclasses import field, replace
 from datetime import datetime
@@ -74,6 +83,7 @@ RunContextAgentDepsT = TypeVar('RunContextAgentDepsT', default=object, covariant
 
 CustomEventT = TypeVar('CustomEventT', bound=_messages.CustomEvent)
 CapabilityEventT = TypeVar('CapabilityEventT', bound=_messages.CapabilityEvent)
+_EnteredT = TypeVar('_EnteredT')
 
 
 class OutputSubmitter(Protocol):
@@ -259,6 +269,18 @@ def context_window_fraction(messages: Sequence[_messages.ModelMessage], context_
             tokens = context_tokens(message)
             return tokens / context_window if tokens else None
     return None
+
+
+@dataclasses.dataclass
+class _PermissionLayers:
+    """Private implementation detail -- not part of the public API.
+
+    The managed permission layers one tool call carries into the durable units it starts, as JSON-able data set by
+    the harness `Permissions` and `SubAgents` capabilities. A dedicated type rather than a general bag, so no other
+    capability's value can pass for a permission layer.
+    """
+
+    layers: list[dict[str, Any]] | None = None
 
 
 @dataclasses.dataclass(repr=False, kw_only=True)
@@ -448,6 +470,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
     _run_capabilities_by_id: dict[str, AbstractCapability[Any]] | None = field(default=None, repr=False)
     """Per-run capability instances used for durable recovery, for internal use only."""
 
+    _capability_resolutions: Mapping[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = field(
+        default_factory=lambda: {}, repr=False
+    )
+    """What binding and `for_run` replaced each configured capability with, for the agent run span; internal only."""
+
     _output_submitter: OutputSubmitter | None = field(default=None, repr=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -552,7 +579,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     An always-on capability is active for the whole run, so this reads `True` inside its hooks
     although nothing ever loaded it. A deferred capability has to be loaded before it becomes
-    active, and its hooks are skipped until then — so it reads `True` there too. What it answers is
+    active, and its hooks are skipped until then, except
+    [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools], which runs before the
+    load over a tool listed outside the capability that claims it through `capability_id`, with this set
+    to `False`. What it answers is
     "may this capability act now?", not "was it selected?"; for the latter, look an id up in
     [`loaded_capability_ids`][pydantic_ai.tools.RunContext.loaded_capability_ids].
 
@@ -580,6 +610,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     this one is the answer for a call the model has already made, where it is. See `AnchoredEvidence`.
     """
 
+    _activated_capabilities: dict[int, AbstractCapability[RunContextAgentDepsT]] = field(
+        default_factory=lambda: {}, repr=False
+    )
+    """The capabilities `on_activate` ran for in this run, in order of activation, keyed by `id()`.
+
+    What guarantees each is deactivated exactly once. Shared by reference by every copy of the run's context, like
+    `loaded_capability_ids`.
+    """
+
     _capability: AbstractCapability[RunContextAgentDepsT] | None = field(default=None, repr=False)
     """The capability whose hook is currently being dispatched, if any."""
 
@@ -598,6 +637,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
     The name the executing `ToolManager` holds the current tool under, set when it builds the tool
     call's context. `tool_name` can differ: `PrefixedToolset` and `RenamedToolset` hand the wrapped
     tool its own name. `emit` resolves the tool's owning capability by this name.
+    """
+
+    _tool_call: _messages.ToolCallPart | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The current tool call, whose arguments are as the model or a dispatcher such as Code Mode sent them, before
+    validation, set when the executing `ToolManager` builds the call's context. A durable tool call passes them to an
+    engine that asks for them as `args_as_sent`.
     """
 
     _answered_by: str | None = field(default=None, repr=False, compare=False)
@@ -619,6 +666,30 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     The `execute_tool` span of the tool call a durable unit's context belongs to, carried in from the dispatching
     process, where the span is bound for the call instead. Read through `RunInstrumentation.tool_call_span`.
+    """
+
+    _tool_refusal: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    A refusal decided by the workflow for a tool whose unit must still run on an older journal. Read only by the
+    harness `SubAgentToolset`, on runs recorded before `pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow`;
+    remove it once those runs are gone.
+    """
+
+    _enclosing_runs: tuple[RunContext[Any], ...] = field(default=(), repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The contexts of the agent runs this run was started in, outermost first, such as the run whose capability started
+    this one for a summary or a review. Their capabilities' `resolve_model_settings` add to this run's model requests
+    too. Not carried into a durable unit: a run started there is started in the unit's context.
+    """
+
+    _permission_layers: _PermissionLayers = field(default_factory=_PermissionLayers, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    Fresh for every tool call's execution context, so a layer set while one call runs never reaches another; the
+    `dataclasses.replace` copies made within one call share it, as intended. Read through `permission_layers`, also
+    inside a durable unit, where it arrives only when it was set.
     """
 
     _tool_name_path: ToolNamePath = field(default=(), repr=False, compare=False)
@@ -1079,6 +1150,12 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 in the same response becomes the final result.
             ModelRetry: If a submission from outside a tool call was rejected, carrying the feedback.
         """
+        if self._in_unit() is not self:
+            raise UserError(
+                '`submit_output` cannot be called from a tool call that runs in a durable unit of its own: replaying '
+                'the unit restores its result but not the submission. Mark the tool `sequential=True` or '
+                '`durable=False` to run it in the run itself.'
+            )
         submitter = self._live_output_submitter
         if submitter is None:
             raise UserError(
@@ -1235,7 +1312,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         effects = recorded_unit_side_effects()
         if (
             effects is None
-            or not isinstance(self.pending_messages, EnqueueGuard)
+            or not isinstance(self._in_unit().pending_messages, EnqueueGuard)
             or (isinstance(event, _messages.CapabilityEvent) and event.event_dispatch == 'immediate')
         ):
             return False
@@ -1319,6 +1396,28 @@ class RunContext(Generic[RunContextAgentDepsT]):
             return ctx
         # Subclasses can rely on reconstruction, e.g. TemporalRunContext's field availability guards.
         return replace(self, _capability=capability)
+
+    @property
+    def attributed_capability_id(self) -> str | None:
+        """The run id of the capability this context is attributed to: the one whose hook or tool is using it.
+
+        During a run, that's the id the capability is registered under in
+        [`capabilities`][pydantic_ai.tools.RunContext.capabilities]: its own `id`, or the one the run gave it. A
+        capability that runs code it doesn't register, like a strategy it delegates to, can use it to attribute what
+        that code records to the capability whose hook is running.
+
+        If the run hasn't registered the capability, this property returns the capability's own `id`, which may be
+        `None`. For example, you might call [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] in a unit
+        test or read this property in [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] before the run
+        assigns an id. Check that the id is in `capabilities` before looking the capability up there.
+
+        It records provenance, not proof: don't authorize on it.
+
+        It's `None` in code the application calls directly, outside any capability's hook or tool. Inside a durable
+        unit that rebuilds the run context outside the run, such as a Temporal activity, reading it raises a
+        `UserError`. A unit that uses the run's own context, such as a DBOS step, reads it as outside durable execution.
+        """
+        return self._calling_capability_id()
 
     def _calling_capability_id(self) -> str | None:
         """The run id of the capability whose hook or tool is using this context, or `None` outside one."""
@@ -1450,10 +1549,16 @@ class RunContext(Generic[RunContextAgentDepsT]):
         )
         if pending is None:
             return None
-        if isinstance(self.pending_messages, EnqueueGuard):
+        unit = self._in_unit()
+        if isinstance(guard := unit.pending_messages, EnqueueGuard):
             # Inside a durable unit, where the run's state isn't all available: the guard records the message in
-            # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't.
-            self.pending_messages.append(pending)
+            # the unit's result, and the container queues it through `_queue_pending`, or it says why it can't. In a
+            # tool call's unit of its own, the container queues it as that call, which isn't always this context's
+            # caller (a capability hook, or a tool `ToolBridge` runs under the call's ID), so the message is held to
+            # its caller's authority now. This context is then the live one, unlike one a unit rebuilt from its fields.
+            if unit is not self:
+                self._warn_if_hand_built(*self._stamp_as_caller(pending), stacklevel=2)
+            guard.append(pending)
             return pending.enqueue_id
         # In a durable container, parallel tool calls complete in an order a replay doesn't reproduce, so what's
         # enqueued for a tool call, such as from an `after_tool_execute` hook, queues in call order with what the
@@ -1461,6 +1566,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
         call_order = self._tool_call_order() if self.in_durable_context else None
         self._queue_pending(pending, stacklevel=3, call_order=call_order)
         return pending.enqueue_id
+
+    def _in_unit(self) -> RunContext[Any]:
+        """The guarded context of the durable unit this tool call runs in (see `guarding_tool_call`), or `self`."""
+        guarded = _GUARDED_TOOL_CALL.get()
+        if guarded is not None and guarded.run_id == self.run_id and guarded.tool_call_id == self.tool_call_id:
+            return guarded
+        return self
 
     def _tool_call_order(self) -> tuple[int, int] | None:
         """The run step and the position in its model response of the tool call this context is for, or `None`.
@@ -1485,6 +1597,32 @@ class RunContext(Generic[RunContextAgentDepsT]):
         durable run both pass the `call_order` of the tool call the content is for (see
         `PendingMessageQueue.append_in_call_order`).
         """
+        capability_id, hand_built = self._stamp_as_caller(pending)
+        queue = self.pending_messages
+        assert queue is not None
+        if call_order is not None and isinstance(queue, PendingMessageQueue):
+            queue.append_in_call_order(pending, call_order)
+        else:
+            queue.append(pending)
+        self._warn_if_hand_built(capability_id, hand_built, stacklevel=stacklevel)
+
+    @staticmethod
+    def _warn_if_hand_built(capability_id: str | None, hand_built: str | None, *, stacklevel: int) -> None:
+        """Warn that a capability built `hand_built` by hand, if it did, pointing `stacklevel` frames above the caller."""
+        if hand_built is not None:
+            warnings.warn(
+                f'Capability {capability_id!r} enqueued {hand_built}. Define a `CapabilityPart` subclass for what it '
+                'says, so the framework renders it in the right voice and your code can find it again by type: '
+                'see https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts',
+                UserWarning,
+                stacklevel=stacklevel + 1,
+            )
+
+    def _stamp_as_caller(self, pending: PendingMessage) -> tuple[str | None, str | None]:
+        """Stamp a built message with the calling capability, held to its authority.
+
+        Returns the capability's id, and what it built by hand that the stamping converted, if anything.
+        """
         capability_id = self._calling_capability_id()
         owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
         if owner is None:
@@ -1505,20 +1643,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             # Stamped before it's queued: once queued, a run on another thread may deliver it at once, and it must
             # never reach the model with more authority than the capability has.
             pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)
-        queue = self.pending_messages
-        assert queue is not None
-        if call_order is not None and isinstance(queue, PendingMessageQueue):
-            queue.append_in_call_order(pending, call_order)
-        else:
-            queue.append(pending)
-        if hand_built is not None:
-            warnings.warn(
-                f'Capability {capability_id!r} enqueued {hand_built}. Define a `CapabilityPart` subclass for what it '
-                'says, so the framework renders it in the right voice and your code can find it again by type: '
-                'see https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts',
-                UserWarning,
-                stacklevel=stacklevel,
-            )
+        return capability_id, hand_built
 
     def request_compaction(
         self,
@@ -1575,7 +1700,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         """
         # Read via `__dict__`, like `cancel`: a context rebuilt inside a durable unit raises for fields it
         # wasn't given, and this one never crosses that boundary.
-        requests: CompactionRequests | None = self.__dict__.get('_compaction_requests')
+        requests: CompactionRequests | None = self._in_unit().__dict__.get('_compaction_requests')
         if requests is None:
             raise UserError(
                 '`request_compaction` is only available during an agent run (from tools or capability hooks) '
@@ -1639,7 +1764,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         return set_pending_priority(queue, enqueue_id, priority)  # a hand-built context's list, which nothing drains
 
     def _changeable_queue(self, method: QueueChangeMethod) -> list[PendingMessage]:
-        queue = self.pending_messages
+        queue = self._in_unit().pending_messages
         if queue is None:
             raise UserError(
                 f'`{method}` is only available during an agent run (from tools, capability hooks, or '
@@ -1663,7 +1788,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Call it whenever a model request follows: from a tool function, sync or async, a tool hook such as
         `after_tool_execute`, or `after_model_request` on a response with tool calls the run executes, for the next
         request; from a `before_model_request` hook, for the request being prepared, which gets the capability's tools
-        and instructions (its model settings, native tools and hooks apply from the next request); or from a
+        and instructions (its model settings, native tools and hooks apply from the next request, and the
+        `before_model_request` hooks that filter the request don't see its tools until then); or from a
         `before_run` hook, for the run's first request. The load rides along with that request and never causes one: if
         a step with tool calls ends the run instead (because a tool call needs approval or is deferred, or the run
         produces its output), the load is discarded, and resuming the run doesn't run that tool again. Durable execution
@@ -1688,7 +1814,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Imported here: the loader module imports `RunContext`.
         from .toolsets._deferred_capability_loader import load_capability
 
-        return load_capability(capability, self)
+        # Inside a durable unit, the guarded context refuses it.
+        return load_capability(capability, self._in_unit())
 
     def cancel(self) -> None:
         """Cancel the agent run this context belongs to.
@@ -1716,7 +1843,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Read via `__dict__` because `TemporalRunContext.__getattribute__` raises a
         # serialize-it-yourself `UserError` for absent fields, which would be misleading here:
         # the controller holds a live task reference and can never cross an activity boundary.
-        cancellation: RunCancellation | None = self.__dict__.get('_cancellation')
+        cancellation: RunCancellation | None = self._in_unit().__dict__.get('_cancellation')
         if cancellation is None:
             raise UserError(
                 '`cancel` is only available during an agent run (from tools, event stream handlers, '
@@ -1744,19 +1871,19 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 context from `Agent.system_prompt_parts`, or a realtime session), it runs inside a durable
                 execution unit, where work it starts would be lost on replay, or the run is durable on an engine
                 that identifies each recorded unit by the order it starts in: DBOS, Hatchet, AWS Lambda, Absurd
-                and pgtask, until https://github.com/pydantic/pydantic-ai/issues/14500 lands.
+                and pgtask (see https://github.com/pydantic/pydantic-ai/issues/16537).
         """
         queue = self.pending_messages
         if isinstance(queue, EnqueueGuard):
             raise queue.in_flight_error()
         if (durability := self._run_durability) is not None and durability.in_durable_context:
-            if durability.engine_spec._steps_identified_by_start_order:  # pyright: ignore[reportPrivateUsage]
+            if durability.engine_spec.steps_identified_by_start_order:
                 engine, unit = durability.engine_name, durability.durable_unit_noun
                 raise UserError(
                     f'`ctx.in_flight` is not supported in {engine} runs yet: {engine} identifies each recorded {unit} '
                     f'by the order it starts in, so on recovery work running alongside the run could start its '
                     f'{durability.durable_unit_plural} in a different order and read the recorded result of another '
-                    f'{unit} (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call '
+                    f'{unit} (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call '
                     'itself instead.'
                 )
         # Read via `__dict__`, like `_cancellation` in `cancel`: the registry never crosses a durable boundary.
@@ -1805,6 +1932,17 @@ def _run_context_init_with_capability_loaded(
 # keyword is invisible to `replace()`, and `@wraps` keeps `inspect.signature` resolving to the real
 # one. `TemporalRunContext` defines its own `__init__` and is unaffected either way.
 RunContext.__init__ = _run_context_init_with_capability_loaded
+
+
+def permission_layers(ctx: RunContext[Any]) -> list[dict[str, Any]] | None:
+    """Private: the managed permission layers the current tool call carries, `None` when none were set."""
+    holder = getattr(ctx, '_permission_layers', None)
+    return holder.layers if isinstance(holder, _PermissionLayers) else None
+
+
+def set_permission_layers(ctx: RunContext[Any], layers: list[dict[str, Any]]) -> None:
+    """Private: carry `layers` into the durable units the current tool call starts."""
+    ctx._permission_layers.layers = layers  # pyright: ignore[reportPrivateUsage]
 
 
 def with_tool_name_path(ctx: RunContext[AgentDepsT], path: ToolNamePath) -> RunContext[AgentDepsT]:
@@ -1882,22 +2020,89 @@ _CURRENT_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
 )
 """Context variable storing the current [`RunContext`][pydantic_ai.tools.RunContext]."""
 
+CURRENT_RUN_CONTEXT_VAR = _CURRENT_RUN_CONTEXT
+"""The variable `set_current_run_context` sets, for code that copies context variables between tasks and must leave it
+alone."""
+
 
 def get_current_run_context() -> RunContext[Any] | None:
     """Get the current run context, so code without a `RunContext` argument can find the run it belongs to.
 
     It is set for the whole agent run once `wrap_run` calls its handler: the run's other hooks, tools, output
     validators, history processors and event stream handlers see it, and so does any task they start, which
-    inherits it. `wrap_run` gets `ctx` as an argument, and before it calls its handler there is no current run
-    context, so a durable operation it calls there without a `RunContext` runs inline. Where a step has a context of its
-    own (a model request, a tool call), that step's context is current for its duration. A run started inside
-    another, such as a sub-agent run from a tool, sees its own context and restores the outer run's when it ends.
-    Inside a durable execution unit (a Temporal activity, a DBOS step, ...) it's the context the unit was given.
+    inherits it. Each of the run's steps makes the run's own context current for its duration, so a step sees its own
+    run even when the caller advances several runs from one task. `wrap_run` gets `ctx` as an argument, and before it
+    calls its handler there is no current run context, so a durable operation it calls there without a `RunContext`
+    runs inline. Where a step has a context of its own (a model request, a tool call),
+    that step's context is current for its duration. A run started inside another, such as a sub-agent run from a
+    tool, sees its own context and restores the outer run's when it ends. Inside a durable execution unit (a Temporal
+    activity, a DBOS step, ...) it's the context the unit was given.
 
     Returns:
         The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` outside an agent run.
     """
     return _CURRENT_RUN_CONTEXT.get()
+
+
+_TOOL_FUNCTION_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
+    'pydantic_ai.tool_function_run_context',
+    default=None,
+)
+"""The run context that was current when the running tool function was called, if any; see `current_enclosing_runs`."""
+
+
+def current_enclosing_runs() -> tuple[RunContext[Any], ...]:
+    """The contexts of the runs a run started now is started in, outermost first: the current one and its own.
+
+    A run a tool function starts, such as a sub-agent it delegates to, is started in none of them: it may send its
+    requests to another model or provider, which a credential the enclosing runs' capabilities add must not reach.
+    """
+    current = _CURRENT_RUN_CONTEXT.get()
+    if current is None or _in_tool_function(current, _TOOL_FUNCTION_RUN_CONTEXT.get()):
+        return ()
+    return (*current._enclosing_runs, current)  # pyright: ignore[reportPrivateUsage]
+
+
+def _in_tool_function(current: RunContext[Any], marked: RunContext[Any] | None) -> bool:
+    """Whether `current` is the context of the tool call `marked` marks, or a copy of it, as a durable unit makes."""
+    if marked is None:
+        return False
+    return current is marked or (
+        current.run_id is not None and (current.run_id, current.tool_call_id) == (marked.run_id, marked.tool_call_id)
+    )
+
+
+@contextmanager
+def tool_function_scope() -> Generator[None]:
+    """Mark the current run context as the one a tool function is called in, for `current_enclosing_runs`.
+
+    Restored by setting the previous value rather than with a `reset` token: an abandoned tool coroutine is closed
+    in whatever `Context` collects it, where a token from the call's own `Context` raises.
+    """
+    previous = _TOOL_FUNCTION_RUN_CONTEXT.get()
+    _TOOL_FUNCTION_RUN_CONTEXT.set(_CURRENT_RUN_CONTEXT.get())
+    try:
+        yield
+    finally:
+        _TOOL_FUNCTION_RUN_CONTEXT.set(previous)
+
+
+_GUARDED_TOOL_CALL: ContextVar[RunContext[Any] | None] = ContextVar('_GUARDED_TOOL_CALL', default=None)
+
+
+@contextmanager
+def guarding_tool_call(guarded: RunContext[Any]) -> Generator[None]:
+    """Give the contexts of `guarded`'s tool call the guards of `guarded` while it runs in a durable unit.
+
+    A tool and the capability hooks around its call each get their own copy of the run's context, so a unit that
+    runs the call can't guard the copy the tool gets; their `enqueue`, `emit`, `cancel` and `request_compaction`
+    use the guards of the context set here instead, when they're for the same run and tool call.
+    """
+    token = _GUARDED_TOOL_CALL.set(guarded)
+    try:
+        yield
+    finally:
+        _GUARDED_TOOL_CALL.reset(token)
 
 
 @contextmanager
@@ -1915,6 +2120,121 @@ def set_current_run_context(run_context: RunContext[Any] | None) -> Generator[No
         yield
     finally:
         _CURRENT_RUN_CONTEXT.reset(token)
+
+
+ContextValues: TypeAlias = Sequence[tuple[ContextVar[Any], Any]]
+"""Context variable values to make current together, like those a run's `wrap_run` and `before_run` set."""
+
+
+class RunStepValues(list[tuple[ContextVar[Any], Any]]):
+    """A run's own `wrap_run` and `before_run` values, kept as its steps last left them (see `run_step_scope`)."""
+
+    applied: bool = False
+    """Whether a step of the run has had these applied, because another run's values were current."""
+
+
+RUN_STEP_VALUES_VAR: ContextVar[RunStepValues | None] = ContextVar('pydantic_ai.run_step_values', default=None)
+"""The current run's own `RunStepValues`: which run's values the context holds, by the identity of that list."""
+
+_APPLIED_STEP_VALUES: ContextVar[RunStepValues | None] = ContextVar('pydantic_ai.applied_step_values', default=None)
+"""The `RunStepValues` a `run_step_scope` this context is in applied: scopes nested in it find the step's values current."""
+
+
+@contextmanager
+def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextValues = ()) -> Generator[None]:
+    """Make `run_context`, and the run's `context_values` where needed, current for one of its steps.
+
+    `context_values` are the values the run's `wrap_run` and `before_run` set: applied again for a step, never by
+    running those hooks again. Where the run is already current, as for a run advanced on its own or a scope nested in
+    one of its steps, the context already holds its values and nothing is applied, so a value a step sets stays current
+    after it, as without this scope. Once the run's values have been applied over another run's, its own list is the
+    latest, so they are applied again for each step that isn't nested in one of its steps that applied them. Which run's
+    values the context holds is told by the identity of the run's own list (`RUN_STEP_VALUES_VAR`), not by its `run_id`,
+    which two live runs can share. Where another run is current, as when the caller advances several runs from one task,
+    the step gets this run's values, and what was current before is restored after it. Either way, as the step ends, the
+    values it leaves current are kept in `context_values` when that's the run's own list and the context still holds it,
+    for its later steps and post-run hooks. Without a `run_context`, the current run context is left as it is.
+
+    Restored by `reset` where possible. A step closed in a different `Context` than it was entered in, as a Temporal
+    workflow evicted mid-step is, sets the values that were current before it back instead, where `reset` raises.
+    """
+    run_values = context_values if isinstance(context_values, RunStepValues) else None
+    holds_own = run_values is not None and RUN_STEP_VALUES_VAR.get() is run_values
+    # Once this run's values have been applied over another run's, the context can hold its marker with values older
+    # than its list, as when a run opened after it closes and restores what was current before: only a scope nested in
+    # one of its applying scopes finds the latest values current then.
+    nested = run_values is not None and _APPLIED_STEP_VALUES.get() is run_values
+    if run_values is not None and holds_own and (not run_values.applied or nested):
+        applied: list[tuple[ContextVar[Any], Any]] = []
+    else:
+        applied = list(context_values)
+        if run_values is not None:
+            # The run's own values: mark the step as this run's, for scopes nested in it and for keeping its values.
+            run_values.applied = True
+            applied += [(RUN_STEP_VALUES_VAR, run_values), (_APPLIED_STEP_VALUES, run_values)]
+    values = [*applied, (_CURRENT_RUN_CONTEXT, run_context)] if run_context is not None else applied
+    entered = [(var, _value_before(var), var.set(value)) for var, value in values]
+    try:
+        yield
+    finally:
+        # Only where the context still holds this run's values: not in another `Context` the step was closed in.
+        if (run_values := RUN_STEP_VALUES_VAR.get()) is not None and run_values is context_values:
+            _keep_current_values(run_values)
+        for var, before, token in reversed(entered):
+            _restore_context_var(var, before, token)
+
+
+def _keep_current_values(context_values: RunStepValues) -> None:
+    for index, (var, _) in enumerate(context_values):
+        if (value := _value_before(var)) is not _NO_VALUE:
+            context_values[index] = (var, value)
+
+
+_NO_VALUE: Any = object()
+"""What `_value_before` returns for a variable with neither a value nor a default."""
+
+
+def _value_before(var: ContextVar[Any]) -> Any:
+    try:
+        return var.get()
+    except LookupError:
+        return _NO_VALUE
+
+
+def _restore_context_var(var: ContextVar[Any], before: Any, token: Token[Any]) -> None:
+    try:
+        var.reset(token)
+    except ValueError:
+        # Created in another `Context`: set the value that was current before back in this one, even where that was
+        # only the variable's default, so the step's value doesn't stay. A variable that had neither a value nor a
+        # default can't be unset, so it keeps the step's.
+        if before is not _NO_VALUE:
+            var.set(before)
+
+
+@asynccontextmanager
+async def entered_in_run_step(
+    context_manager: AbstractAsyncContextManager[_EnteredT],
+    run_context: RunContext[Any] | None,
+    context_values: ContextValues = (),
+) -> AsyncGenerator[_EnteredT]:
+    """Enter and exit `context_manager` each as a step of the run, leaving the block in between as it was.
+
+    For something a run's setup enters and its teardown exits, like the run's toolset, when the block in between hands
+    control back to the caller. See `run_step_scope`.
+    """
+    with run_step_scope(run_context, context_values):
+        entered = await context_manager.__aenter__()
+    try:
+        yield entered
+    except BaseException as exc:
+        with run_step_scope(run_context, context_values):
+            suppress = await context_manager.__aexit__(type(exc), exc, exc.__traceback__)
+        if not suppress:
+            raise
+    else:
+        with run_step_scope(run_context, context_values):
+            await context_manager.__aexit__(None, None, None)
 
 
 def swap_current_run_context(run_context: RunContext[Any] | None) -> RunContext[Any] | None:

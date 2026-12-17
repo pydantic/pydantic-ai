@@ -15,11 +15,9 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness._warn import warn_default_changed
 from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_MAX_SCANNED_MESSAGES,
-    SCOPE_DEFAULT_CHANGE_IMPACT,
     ConversationSearchToolset,
     SearchScope,
     SearchWhen,
@@ -100,21 +98,15 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     index. `max_scanned_messages`, `bm25_k1` and `bm25_b` apply only to a `HistorySource`;
     setting one to a non-default value with a searchable source raises a `UserError`."""
 
-    scope: SearchScope | None = None
+    scope: SearchScope = 'conversation'
     """How much of the store one search may reach.
 
     `conversation` restricts the corpus to runs whose `conversation_id` matches the
     calling run's. A run with no `conversation_id` searches nothing and the tool says
     so, rather than falling back to every other unlabelled run. `all` searches
     everything the source holds and must only be used when the store is already isolated
-    to one principal. A `SearchableHistorySource` applies the restriction itself.
-
-    `None` means the caller did not choose. It resolves to `conversation` and emits a
-    `HarnessDeprecationWarning` once per instance, because this default was `all` in
-    earlier releases and a store-wide caller would otherwise get a narrower corpus with no
-    error. Pass either value to silence it; neither is deprecated. The warning will be
-    removed in the next breaking release; the conversation-scoped default will remain.
-    Any other value raises `ValueError`.
+    to one principal. A `SearchableHistorySource` applies the restriction itself. Any other
+    value raises `ValueError`.
     """
 
     tool_id: str = 'conversation-search'
@@ -185,15 +177,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     """The one search toolset, so a run that re-collects toolsets returns the leaf durable execution registered."""
 
     def __post_init__(self) -> None:
-        if self.scope is None:
-            warn_default_changed(
-                owner='ConversationSearch',
-                option='scope',
-                old='all',
-                new='conversation',
-                impact=SCOPE_DEFAULT_CHANGE_IMPACT,
-            )
-        check_scope(self.effective_scope)
+        check_scope(self.scope)
         check_search_when(self.search_when)
         if self.domain is not None and self.search_when != 'always':
             raise UserError("`domain` is only used with `search_when='always'`.")
@@ -204,11 +188,6 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
         """Two under one `id` are one search stated twice; two that disagree raise rather than merge."""
         return one_per_id(capabilities)
-
-    @property
-    def effective_scope(self) -> SearchScope:
-        """The scope actually applied: the caller's choice, or `conversation` when unset."""
-        return 'conversation' if self.scope is None else self.scope
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """Provide the `search_conversation_history` tool over the source, built once."""
@@ -234,7 +213,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             context_lines=self.context_lines,
             bm25_k1=self.bm25_k1,
             bm25_b=self.bm25_b,
-            scope=self.effective_scope,
+            scope=self.scope,
             max_scanned_messages=self.max_scanned_messages,
             search_when=self.search_when,
         )
@@ -248,7 +227,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         if not self.add_instructions:
             return None
         runs = 'past runs' if self.domain is None else f'past {self.domain} runs'
-        if self.effective_scope == 'all':
+        if self.scope == 'all':
             sources = f'earlier turns, {runs} and saved conversations in the same store'
         else:
             sources = f'earlier turns and {runs} of this conversation'

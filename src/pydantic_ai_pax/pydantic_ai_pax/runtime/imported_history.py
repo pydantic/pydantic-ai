@@ -5,7 +5,7 @@ alternating requests and responses; core's `repair_messages` then pairs every to
 
 Content the other agent's harness added on the user's channel, rather than its user, is imported as the data
 parts of `imported_parts`, with an `ImportedSource` and so no authority. Sessions saved before those parts
-carry it as `imported_context`, which `is_imported_context` still recognizes.
+carry it as `imported_context`, which `is_imported_context` still recognizes and `with_imported_parts` converts.
 
 A summary the other agent wrote when it compacted its conversation is imported as `imported_summary`,
 stored as Pax's own compaction stores its summaries.
@@ -43,8 +43,18 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_TIME_METADATA_KEY
-from pydantic_ai_harness.sub_agents import is_task_report
-from pydantic_ai_pax.runtime.imported_parts import ImportedPart, ImportNotePart, import_note
+from pydantic_ai_harness.sub_agents import DelegationTask, TaskOutputPart, is_task_report
+from pydantic_ai_pax.runtime.imported_parts import (
+    CLAUDE_CODE,
+    ClaudeCodeNoticePart,
+    ImportedPart,
+    ImportNotePart,
+    claude_code_attachment,
+    claude_code_meta,
+    claude_code_queued,
+    codex_part,
+    import_note,
+)
 
 JsonObject = dict[str, object]
 
@@ -152,8 +162,8 @@ def imported_context(
 ) -> UserPromptPart:
     """Context `source` added on the user's channel, as a prompt tagged with metadata the model never sees.
 
-    Pax's own use, such as `/sandbox` recording that the user ran it, and a prompt the user typed that Codex's
-    compaction kept, which stays the user's. What another harness added to a session Pax imports is a part from
+    A prompt the user typed that Codex's compaction kept, which stays the user's, and what Pax's own commands saved
+    this way before they had parts of their own. What another harness added to a session Pax imports is a part from
     `imported_parts`, which has an `ImportedSource` and so no authority.
     """
     metadata = {'origin': IMPORTED_CONTEXT_ORIGIN, 'source': source, 'kind': kind}
@@ -240,6 +250,61 @@ def final_answer(history: Sequence[ModelMessage]) -> str | None:
     return '\n\n'.join(part.content for part in last.parts if isinstance(part, TextPart))
 
 
+@dataclass(frozen=True, kw_only=True)
+class ImportedFraming:
+    """How Pax frames sessions imported from another agent's harness, and its sub-agents as tasks."""
+
+    harness: str
+    """The harness's name, such as `Codex`."""
+    opening: str
+    """The opening note, with `{subject}` and `{source}` to fill in."""
+    closing: str
+    stopped: str
+    """The output of a sub-agent that never finished."""
+
+    def source(self, session_id: str) -> str:
+        """The session as an opening note names it, or generically when its ID is not a plain identifier."""
+        safe_id = plain_identifier(session_id)
+        return f'{self.harness} session {safe_id}' if safe_id else f'a {self.harness} session'
+
+    def task(
+        self,
+        task: DelegationTask,
+        *,
+        session_id: str,
+        name: str,
+        entries: Sequence[JsonObject],
+        history: Sequence[ModelMessage],
+        output: str | None,
+    ) -> DelegationTask:
+        """Sub-agent `name`'s `task`, finished with its framed `history`, its `output`, and the times of its `entries`.
+
+        One without output was stopped before it reported, when the session ended or was imported mid-run: it is
+        `cancelled`, but still delivered, so opening the session starts no turn of its own; the closing note tells
+        the parent.
+        """
+        safe_name = plain_identifier(name)
+        subject = (
+            f'This sub-agent conversation ({safe_name})' if safe_name else f'This {self.harness} sub-agent conversation'
+        )
+        opening = self.opening.format(subject=subject, source=self.source(session_id))
+        times = [timestamp(entry.get('timestamp')) for entry in entries if entry.get('timestamp')]
+        return replace(
+            task,
+            messages=framed(history, scope=task.id, opening=opening, closing=self.closing),
+            output=self.stopped if output is None else output,
+            outcome='cancelled' if output is None else task.outcome,
+            started_at=times[0].timestamp() if times else task.started_at,
+            finished_at=times[-1].timestamp() if times else None,
+        )
+
+
+def next_task_report(task: DelegationTask, output: str, reports: dict[str, int], *, at: datetime) -> TaskOutputPart:
+    """`task`'s report of `output` at `at`, its generation counted in `reports`, by task ID."""
+    reports[task.id] = generation = reports.get(task.id, 0) + 1
+    return replace(replace(task, output=output, generation=generation).report(), timestamp=at)
+
+
 def is_typed_prompt(part: ModelRequestPart) -> TypeGuard[UserPromptPart]:
     """Whether `part` is a prompt the user typed, not a task's report or context another agent's harness added."""
     return isinstance(part, UserPromptPart) and not is_task_report(part) and not is_imported_context(part)
@@ -262,12 +327,74 @@ def imported_kind(part: ModelRequestPart) -> str | None:
         # The harness's own name for it where it gave one, else what its class stands for, such as `command`.
         return part.type or part.kind.rpartition('.')[2]
     # Saved before `imported_parts`, or Pax's own.
+    saved = _saved_context(part)
+    return None if saved is None else text(saved.metadata.get('kind'))
+
+
+@dataclass(frozen=True, kw_only=True)
+class _SavedContext:
+    content: str
+    metadata: dict[str, object]
+    files: Sequence[UserContent]
+
+
+def _saved_context(part: ModelRequestPart) -> _SavedContext | None:
+    """The text, metadata and files of `imported_context`, or `None` for any other part."""
     if not isinstance(part, UserPromptPart) or isinstance(part.content, str) or not part.content:
         return None
-    first = part.content[0]
-    raw: object = first.metadata if isinstance(first, TextContent) else None
-    metadata = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
-    return text(metadata.get('kind')) if metadata.get('origin') == IMPORTED_CONTEXT_ORIGIN else None
+    first, *files = part.content
+    if not isinstance(first, TextContent):
+        return None
+    raw: object = first.metadata
+    if not isinstance(raw, dict):
+        return None
+    metadata = cast(dict[str, object], raw)
+    if metadata.get('origin') != IMPORTED_CONTEXT_ORIGIN:
+        return None
+    return _SavedContext(content=first.content, metadata=metadata, files=files)
+
+
+_KEPT_AS_SAVED = frozenset({'compaction_retained:user', 'compaction_retained:user_continued', 'compaction_summary'})
+"""The kinds of Codex's `imported_context` that stay as saved: prompts the user typed, and a summary read as one."""
+
+
+def with_imported_parts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """`messages` with the Claude Code and Codex context an older import saved as `imported_context` as `imported_parts`.
+
+    A session imported and continued in Pax before those parts was saved with what the other harness added as
+    prompts, which the model would read as the user's. Converted as it is loaded, so the saved session is left
+    as it was until Pax next saves it. Pax's own `imported_context` stays as it is.
+    """
+    return [
+        replace(message, parts=[_imported_part(part) for part in message.parts])
+        if isinstance(message, ModelRequest)
+        else message
+        for message in messages
+    ]
+
+
+def _imported_part(part: ModelRequestPart) -> ModelRequestPart:
+    if not isinstance(part, UserPromptPart) or (saved := _saved_context(part)) is None:
+        return part
+    content, files, at = saved.content, saved.files, part.timestamp
+    kind = text(saved.metadata.get('kind'))
+    match saved.metadata.get('source'):
+        # The `SOURCE`s of `claude_code_sessions` and `codex_sessions`, which import this module.
+        case 'claude-code':
+            if kind == 'meta' or files:
+                # Only `meta` had files; any other with files keeps them as a notice.
+                return claude_code_meta(content, files, at=at)
+            if kind.startswith('queued_command:'):
+                return claude_code_queued(content, type=kind, from_peer=False, at=at)
+            if kind in ('import_start', 'import_end'):
+                # Pax's notes on the change of harness, which are data like the rest when converted.
+                return ClaudeCodeNoticePart(content=content, source=CLAUDE_CODE, type=kind, timestamp=at)
+            return claude_code_attachment(kind, content, at=at)
+        case 'codex' if kind not in _KEPT_AS_SAVED:
+            role = 'developer' if kind in ('developer', 'compaction_retained:developer') else 'user'
+            return codex_part(content, files, kind=kind, role=role, at=at)
+        case _:
+            return part
 
 
 @dataclass(kw_only=True)

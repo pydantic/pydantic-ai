@@ -142,6 +142,73 @@ agent = Agent(
 )
 ```
 
+### Moving a foreground call to the background
+
+Pass a [`RunningCalls`][pydantic_ai_harness.background_tools.RunningCalls] handle to `BackgroundTools(calls=...)`
+to inspect eligible foreground calls from outside the agent loop (for example, a terminal shortcut) and move one
+to the background without restarting it. Set `tools=[]` and `model_facing=False` alongside `calls=...` to keep
+backgrounding strictly host- or user-driven, without adding background instructions, auto-backgrounding marked
+tools, or exposing `run_in_background` arguments:
+
+```python {test="skip - needs a live model and waits on a running tool"}
+import asyncio
+
+from pydantic_ai import Agent
+from pydantic_ai_harness import BackgroundTools, RunningCalls
+
+calls = RunningCalls()
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[BackgroundTools(tools=[], model_facing=False, calls=calls)],
+)
+
+
+async def background_running_calls() -> None:
+    # Call from the event loop running the agent, e.g. a key handler or a timer.
+    for call in calls.live():
+        if not call.backgrounded:
+            calls.background(call)
+
+
+async def main() -> None:
+    run = asyncio.create_task(agent.run('Run the slow build'))
+    await asyncio.sleep(5)
+    await background_running_calls()
+    print((await run).output)
+```
+
+`calls.live()` returns a [`RunningCall`][pydantic_ai_harness.background_tools.RunningCall] snapshot
+(`call_id`, `tool_name`, `backgrounded`, `run_id`) for each running eligible foreground call and
+each call moved to the background that has not finished yet; pass `conversation_id=...` to filter by conversation.
+A call is listed once its approval checks and `before_tool_execute` hooks have passed and the tool is about to run.
+Each tracked call gets an opaque `invocation` identity on `RunningCall` and `BackgroundCallCompletion`, so concurrent
+runs and repeated call IDs within one run stay isolated, and `calls.background(call)` and `calls.cancel(call)` reject
+foreign handles and superseded invocations. `calls.background(call)` returns `True` only on the first accepted
+request; unknown, foreign, completed, already-backgrounded, superseded, or ineligible calls (output tools,
+sequential tools or sequential runs, realtime sessions, durable runs, and nested tool dispatches) return `False`.
+`calls.cancel(call)` cancels a live backgrounded call tracked by the handle and returns `True` when cancellation was
+requested (returning `False` for foreground, unknown, foreign, finished, or superseded calls); in both drain and detach
+modes, the cancelled call delivers a failed cancellation `BackgroundToolResultPart` for the model.
+
+By default, backgrounded calls stay attached to the originating run (`on_end='drain'`): the run stays open, the same
+task transfers to `ctx.in_flight`, the model receives the started receipt immediately, and the final result arrives
+once as a `BackgroundToolResultPart` before the run ends. Pass `RunningCalls(on_complete=...)` to detach backgrounded
+calls from the originating run instead (`on_end='detach'`): the run can finish while the call keeps running,
+`on_complete` receives a [`BackgroundCallCompletion`][pydantic_ai_harness.background_tools.BackgroundCallCompletion]
+once it settles (including a failed `BackgroundToolResultPart` when cancelled), and
+`await calls.aclose(conversation_id=..., reason=...)` cancels and drains any detached calls still running when the
+owning session closes.
+
+Detach mode is meant for tools that do not depend on run-scoped resources. Because a detached call's handler chain
+still runs inside the originating run's scopes, a toolset the run entered (for example an MCP session such as
+[`MCPToolset`][pydantic_ai.mcp.MCPToolset]), a toolset `for_run` copy's `__aexit__`, or a capability `wrap_run`
+cleanup (such as [`Shell`](shell.md) with `persist_cwd=True` clearing the run cwd) can close resources or make the call fail
+after the turn ends. When that happens, the call settles through `on_complete` with a failed `BackgroundToolResultPart`
+-- `outcome='failed'` for tool-signalled failures (`ModelRetry`, `ToolFailed`), or `outcome='error'` with
+`Tool failed with <ExceptionType>.` for unhandled exceptions -- and its `background_tools execute` span remains
+parented to the originating run's span even after that span has ended. Use `RunningCalls()` without `on_complete`
+(drain mode) when backgrounded calls need run-scoped resources to stay open.
+
 ## What happens during a run
 
 When a background tool is called, the model immediately receives a started message with a task ID.
@@ -235,7 +302,8 @@ Pydantic AI's `execute_tool {tool_name}` span for a background call ends when th
 returned. `BackgroundTools` records the tool's actual work as a `background_tools execute {tool_name}`
 span. It goes under the run's span, as the work outlives the call's span, and links to the call's
 `execute_tool` span; `gen_ai.tool.call.id` also matches the two. Spans the tool opens are children
-of the new span.
+of the new span. For a call detached through `RunningCalls(on_complete=...)`, this span stays
+parented to the originating run's span even after that run's span has ended.
 
 | Attribute | Value |
 | --- | --- |
@@ -277,14 +345,14 @@ and lose its result. So inside an Absurd or pgtask task with
 tools and one would run in the background: usually before its first model request, or later if a
 background tool only becomes available mid-run, for example through `defer_loading` or a dynamic toolset.
 
-With DBOS, `ctx.in_flight` is unavailable until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500), so
+With DBOS, `ctx.in_flight` is unavailable (see [#16537](https://github.com/pydantic/pydantic-ai/issues/16537)), so
 background tools run in the foreground there, with one `UserWarning` per run and no background instructions for the
-model. Put durable work in an explicit DBOS step and call that step from the tool. A DBOS workflow that started on
+model. Put durable work in an explicit DBOS step and call that step from the tool. With a workspace attached, such a
+call runs alongside the response's other tool calls, each in a [workflow of its own](dbos.md#parallel-tool-execution), so recovery
+replays its steps. A DBOS workflow that started on
 `pydantic-ai-harness` 0.80 or earlier, which ran such tools in the background, records its steps in a different
 order, so let it finish on workers still running 0.80 or earlier, for example by deploying the newer version under a
-new DBOS `application_version`. Recovered on the newer version, it could match its recorded steps to the wrong calls. DBOS also runs tools
-sequentially when a workspace is attached and no toolset runs in a child workflow, and with child-workflow
-toolsets it marks every other tool `sequential`, which runs those tools in the foreground without the warning.
+new DBOS `application_version`. Recovered on the newer version, it could match its recorded steps to the wrong calls.
 
 A background tool's `ctx.enqueue()` inside its durable activity, step or task is carried in that unit's
 recorded result and queued when the tool finishes, on replay too, not while it runs. Other durable units,
@@ -321,4 +389,10 @@ agent = Agent.from_file('agent.yaml', custom_capability_types=[BackgroundTools])
 
 ::: pydantic_ai_harness.BackgroundTools
 
+::: pydantic_ai_harness.background_tools.BackgroundCallCompletion
+
 ::: pydantic_ai_harness.background_tools.BackgroundToolResultPart
+
+::: pydantic_ai_harness.background_tools.RunningCall
+
+::: pydantic_ai_harness.background_tools.RunningCalls

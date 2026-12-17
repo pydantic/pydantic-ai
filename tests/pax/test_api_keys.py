@@ -10,7 +10,7 @@ from termflow.tui.menu import Menu, MenuResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config import api_keys
-from pydantic_ai_pax.config.credential_store import credentials_path, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import credentials_path, save_credentials
 from pydantic_ai_pax.models import compatible, openrouter
 from pydantic_ai_pax.ui.menus import set_menu
 from tests.pax.menu_script import QUIET, make_context
@@ -53,7 +53,7 @@ def test_invalid_name(name: str) -> None:
 def test_empty_and_corrupt() -> None:
     with pytest.raises(ValueError, match='required'):
         api_keys.save_key(name='KEY', value=' ')
-    save_codex_credentials(account='api-keys', value='{"KEY": ["do-not-leak"]}')
+    save_credentials(account='api-keys', value='{"KEY": ["do-not-leak"]}')
     with pytest.raises(UserError, match='Stored API keys') as error:
         api_keys.load_keys()
     assert 'do-not-leak' not in str(error.value)

@@ -19,7 +19,7 @@ load exactly the same way as in a regular run; nothing realtime-specific is requ
 | `process_history` | Runs once over the seeded history before connecting; see [processing seeded history](#processing-seeded-history). |
 | Tool validation/execution hooks | Runs around each local function-tool call. |
 | `handle_deferred_tool_calls` | Resolves deferred requests inline; see [deferred and approval-required tools](tools.md#deferred-and-approval-required-tools). |
-| Graph node, other model-request, `get_wrapper_model`, `compact_history`, and output-processing hooks | Do not run; no agent graph, model request, or output-processing stage exists. |
+| Graph node, other model-request, `get_wrapper_model`, `resolve_model_settings`, `compact_history`, and output-processing hooks | Do not run; no agent graph, model request, or output-processing stage exists. |
 
 All regular [tool validation](../hooks.md#tool-validation-hooks) and
 [tool execution](../hooks.md#tool-execution-hooks) hooks — `before`, `after`, `wrap`, and `on_error`
@@ -42,6 +42,8 @@ hooks it registers. Built-ins whose behavior the session provides another way, s
 `before_run`, `after_run`, `wrap_run`, and `on_run_error` [run hooks](../hooks.md#run-hooks) run
 once around the session — a realtime session is a run — with the same close-boundary recovery and
 result-transformation semantics as [`iter()`][pydantic_ai.agent.AbstractAgent.iter].
+
+[`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] fires for each capability once the session's toolsets are entered, and again for a [deferred capability](../capabilities/on-demand.md) the model loads mid-session. [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] fires for every active capability, in reverse order, when the session closes. See [activation hooks](../capabilities/custom.md#activation-hooks).
 
 ## The event stream
 

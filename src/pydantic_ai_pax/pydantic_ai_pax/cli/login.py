@@ -24,7 +24,7 @@ async def sign_in(target: str, *, store: SettingsStore) -> int:
         try:
             message = await login_command(
                 [target] if target else [],
-                codex=CodexAuth(Console(), providers=codex.providers, hold=codex.hold),
+                codex=CodexAuth(Console(), providers=codex.providers, hold=codex.hold, release=codex.release),
                 store=store,
             )
         except (UserError, ValueError) as exc:

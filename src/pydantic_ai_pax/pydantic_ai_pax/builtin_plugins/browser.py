@@ -17,13 +17,15 @@ from importlib.util import find_spec
 from urllib.parse import urlsplit
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.cdp_browser import EgressPolicy, EgressRequest
+from pydantic_ai_pax.builtin_plugins.cdp_browser import BrowserBaseSettings, DomainsFieldSource
 from pydantic_ai_pax.cli.install import install_hint
 from pydantic_ai_pax.plugins import DepsT, Plugin
-from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
+from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
+from pydantic_ai_pax.runtime.permissions import ToolHoldGuard
 
 CAPABILITY_ID = 'playwright_browser'
 DESCRIPTION = (
@@ -76,28 +78,12 @@ class _ChromiumCheck:
             return None
 
 
-class BrowserSettings(BaseModel):
+class BrowserSettings(BrowserBaseSettings):
     """The JSON a `browser` declaration may carry."""
 
-    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    headless: bool = Field(
-        default=True,
-        description='Run Chromium without a window; a visible window lets the model paste from your desktop clipboard.',
-    )
     chromium_sandbox: bool = Field(
         default=True,
         description='Run Chromium with its renderer sandbox. Turn off only where the sandbox cannot start.',
-    )
-    allowed_domains: list[str] | None = Field(
-        default=None,
-        description=(
-            'Domains, with their subdomains, that navigation and page data requests (`fetch`, XHR, WebSocket, '
-            '`sendBeacon`) may reach; images and other subresources are not limited. Unset allows every public host.'
-        ),
-    )
-    block_private_addresses: bool = Field(
-        default=True,
-        description='Refuse loopback, private, and link-local addresses. Turn off to reach a local dev server.',
     )
 
 
@@ -128,11 +114,53 @@ class _BrowserEgressPolicy(EgressPolicy):
         return plain.needs_resolution(request)
 
 
+def _description(key: str) -> str:
+    return BrowserSettings.model_fields[key].description or ''
+
+
+_ROWS = (
+    FieldRow(
+        key='headless',
+        label='Headless',
+        description=_description('headless'),
+        default='true',
+        choices=('true', 'false'),
+        choice_labels={'true': 'headless', 'false': 'visible window'},
+        allow_custom=False,
+    ),
+    FieldRow(
+        key='chromium_sandbox',
+        label='Renderer sandbox',
+        description=_description('chromium_sandbox'),
+        default='true',
+        choices=('true', 'false'),
+        choice_labels={'true': 'on', 'false': 'off'},
+        allow_custom=False,
+    ),
+    FieldRow(
+        key='allowed_domains',
+        label='Allowed domains',
+        description='Comma-separated domains, with their subdomains, that navigation and page data requests may '
+        'reach; subresources are not limited. Reset to allow every public host.',
+        default='',
+    ),
+    FieldRow(
+        key='block_private_addresses',
+        label='Block private addresses',
+        description=_description('block_private_addresses'),
+        default='true',
+        choices=('true', 'false'),
+        choice_labels={'true': 'blocked', 'false': 'allowed'},
+        allow_custom=False,
+    ),
+)
+
+
 class BrowserPlugin(Plugin[BrowserSettings, DepsT]):
     """Harness `PlaywrightBrowser`, headless and refusing private addresses by default, deferred until loaded."""
 
-    def _permission_mode(self) -> str:
-        return host_permission_mode(self.host.setting)
+    def settings_menu(self) -> SettingsMenu:
+        return SettingsMenu(source=DomainsFieldSource(self.host, BrowserSettings, title='Browser', rows=_ROWS))
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         if find_spec('playwright') is None:
@@ -156,9 +184,9 @@ class BrowserPlugin(Plugin[BrowserSettings, DepsT]):
                 defer_loading=True,
                 description=DESCRIPTION,
             ),
-            ToolHoldGuard[DepsT](
+            ToolHoldGuard[DepsT].for_host(
+                self.host,
                 capability_id=CAPABILITY_ID,
-                permission_mode=self._permission_mode,
                 reason='Browser access can reach external hosts.',
                 check_available=_ChromiumCheck(),
             ),

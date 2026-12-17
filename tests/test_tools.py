@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import importlib.util
 import inspect
 import json
@@ -33,19 +34,22 @@ from pydantic import (
     WithJsonSchema,
 )
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
-from pydantic_core import PydanticSerializationError, core_schema
+from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema
 from pytest import LogCaptureFixture
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
+    AbstractToolset,
     Agent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CombinedToolset,
     ConcurrencyLimit,
     ConcurrencyLimiter,
     EndStrategy,
     ExternalToolset,
     FunctionToolset,
+    ImageUrl,
     InstructionBaselinePart,
     ModelMessage,
     ModelRequest,
@@ -60,6 +64,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
+    ToolsetTool,
     UseEnumMemberDocstrings,
     UserError,
     UserPromptPart,
@@ -73,11 +78,14 @@ from pydantic_ai.exceptions import (
     ModelRetry,
     PydanticAIDeprecationWarning,
     ToolFailed,
+    ToolFailedError,
+    ToolRetriesExceeded,
     UnexpectedModelBehavior,
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
     DeferredToolResultsEvent,
+    ForceDownloadMode,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessagesTypeAdapter,
@@ -1710,6 +1718,95 @@ def test_call_tool_without_unrequired_parameters():
         ]
     )
     assert tool_returns == snapshot([15, 17, 51, 68, None])
+
+
+class _ImageAlbum(BaseModel):
+    images: list[ImageUrl]
+
+
+@pytest.mark.parametrize('force_download', [True, 'allow-local'])
+@pytest.mark.parametrize('args_as_json', [False, True], ids=['dict-args', 'json-args'])
+def test_tool_args_file_url_force_download_is_reset(force_download: ForceDownloadMode, args_as_json: bool):
+    """The model chooses a tool's arguments, so a `FileUrl` in them gets `force_download=False`, at any depth.
+
+    `sanitize_messages` resets it the same way on client-submitted files. A file the tool itself builds keeps its own.
+    Not a VCR test: it needs model-chosen `force_download` values, as dict and JSON arguments, that a recorded
+    provider response wouldn't reliably produce.
+    """
+    file = {'url': 'https://example.com/image.png', 'force_download': force_download}
+    calls = {
+        'show': {'image': file, 'album': {'images': [file]}},
+        'show_album': {'images': [file]},
+    }
+
+    def call_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(name, json.dumps(args) if args_as_json else args, tool_call_id=name)
+                    for name, args in calls.items()
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tools))
+    received: dict[str, list[ImageUrl]] = {}
+
+    @agent.tool_plain
+    def show(image: ImageUrl, album: _ImageAlbum) -> str:
+        own = ImageUrl('https://example.com/own.png', force_download=force_download)
+        received['show'] = [image, *album.images, own]
+        return 'shown'
+
+    @agent.tool_plain
+    def show_album(album: _ImageAlbum) -> str:
+        received['show_album'] = album.images
+        return 'shown'
+
+    agent.run_sync('Hello')
+    assert received == {
+        'show': [
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/own.png', force_download=force_download),
+        ],
+        'show_album': [ImageUrl('https://example.com/image.png')],
+    }
+
+
+def test_tool_args_file_url_force_download_is_reset_on_revalidation():
+    """Durable engines revalidate a tool's arguments after they cross a boundary, by alias or by name.
+
+    A unit test, as no engine sends arguments the first validation didn't produce.
+    """
+
+    def show(image: Annotated[ImageUrl, Field(alias='picture')], caption: str) -> str:
+        return 'shown'  # pragma: no cover
+
+    function_schema = Tool(show).function_schema
+    file = {'url': 'https://example.com/image.png', 'force_download': 'allow-local'}
+    assert function_schema.revalidator is not None
+    assert function_schema.revalidate({'image': file, 'caption': 'A'}) == {
+        'image': ImageUrl('https://example.com/image.png'),
+        'caption': 'A',
+    }
+
+
+def test_tool_json_args_keep_json_validation_rules():
+    """JSON arguments are validated as JSON, so a strict field takes the string JSON spells its value as.
+
+    A unit test, pinning that resetting `force_download` doesn't validate them as Python objects.
+    """
+
+    def schedule(when: Annotated[datetime.datetime, Field(strict=True)], image: ImageUrl) -> str:
+        return 'scheduled'  # pragma: no cover
+
+    validator = Tool(schedule).function_schema.validator
+    args = '{"when": "2024-01-01T00:00:00", "image": {"url": "https://example.com/image.png", "force_download": true}}'
+    assert validator.validate_json(args) == {
+        'when': datetime.datetime(2024, 1, 1),
+        'image': ImageUrl('https://example.com/image.png'),
+    }
 
 
 def test_schema_generator():
@@ -7563,3 +7660,179 @@ async def test_validation_works_on_own_copy_without_capabilities():
     assert await tool_manager.handle_call(call) == 'ok'
     assert seen == [['a', 'validated']]
     assert call.args == {'items': ['a']}
+
+
+async def _run_validated_call(toolset: AbstractToolset[None], name: str, args: dict[str, Any]) -> Any:
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(toolset).for_run_step(ctx)
+    return await tool_manager.handle_call(ToolCallPart(name, args))
+
+
+@pytest.mark.parametrize('use_async', [False, True])
+async def test_args_validator_var_positional_tool(use_async: bool):
+    """A validator that mirrors a `*args` tool receives the values positionally (#16225). Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    received: list[tuple[int, ...]] = []
+
+    def sum_all(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)
+
+    def validate(ctx: RunContext[None], *nums: int) -> None:
+        received.append(nums)
+
+    async def validate_async(ctx: RunContext[None], *nums: int) -> None:
+        received.append(nums)
+
+    toolset = FunctionToolset([Tool(sum_all, args_validator=validate_async if use_async else validate)])
+    assert await _run_validated_call(toolset, 'sum_all', {'nums': [1, 2, 3]}) == 6
+    assert await _run_validated_call(toolset, 'sum_all', {'nums': []}) == 0
+    assert received == [(1, 2, 3), ()]
+
+
+async def test_args_validator_positional_only_tool():
+    """A validator that mirrors a positional-only tool receives the values positionally (#16225). Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    received: list[tuple[Any, ...]] = []
+
+    def mixed(a: int, b: int = 2, /, *rest: int, c: int = 0) -> int:
+        return a + b + sum(rest) + c
+
+    def validate(ctx: RunContext[None], a: int, b: int = 2, /, *rest: int, c: int = 0) -> None:
+        received.append((a, b, rest, c))
+
+    toolset = FunctionToolset([Tool(mixed, takes_ctx=False, args_validator=validate)])
+    assert await _run_validated_call(toolset, 'mixed', {'a': 1, 'b': 5, 'rest': [3, 4], 'c': 10}) == 23
+    assert received == [(1, 5, (3, 4), 10)]
+
+
+async def test_args_validator_generic_signature_keeps_keyword_arguments():
+    """A generic `(ctx, *args, **kwargs)` validator still gets every argument by keyword. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    received: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def validate(ctx: RunContext[None], *args: Any, **kwargs: Any) -> None:
+        received.append((args, kwargs))
+
+    def named(ctx: RunContext[None], args: list[str]) -> int:
+        return len(args)
+
+    def var_positional(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)
+
+    toolset = FunctionToolset([Tool(named, args_validator=validate), Tool(var_positional, args_validator=validate)])
+    assert await _run_validated_call(toolset, 'named', {'args': ['--delete']}) == 1
+    assert await _run_validated_call(toolset, 'var_positional', {'nums': [1, 2]}) == 3
+    assert received == [((), {'args': ['--delete']}), ((), {'nums': [1, 2]})]
+
+
+async def test_args_validator_custom_toolset_tool_keeps_keyword_arguments():
+    """A tool that isn't a function tool has no Python signature to mirror, so its validator gets keyword arguments. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    received: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def validate(ctx: RunContext[None], *args: Any, **kwargs: Any) -> None:
+        received.append((args, kwargs))
+
+    class CustomToolset(AbstractToolset[None]):
+        @property
+        def id(self) -> str | None:
+            return None
+
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            tool_def = ToolDefinition(
+                name='custom',
+                parameters_json_schema={'type': 'object', 'properties': {'args': {'type': 'array'}}},
+            )
+            return {
+                'custom': ToolsetTool(
+                    toolset=self,
+                    tool_def=tool_def,
+                    max_retries=1,
+                    args_validator=SchemaValidator(core_schema.dict_schema()),
+                    args_validator_func=validate,
+                )
+            }
+
+        async def call_tool(
+            self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
+        ) -> Any:
+            return len(tool_args['args'])
+
+    toolset = CombinedToolset([CustomToolset()])
+    assert await _run_validated_call(toolset, 'custom', {'args': ['--delete']}) == 1
+    assert received == [((), {'args': ['--delete']})]
+
+
+async def test_args_validator_leaves_arguments_intact_for_call_tool():
+    """The validator's positional split doesn't pop the arguments that `call_tool` receives afterwards. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    seen: list[dict[str, Any]] = []
+
+    def sum_all(ctx: RunContext[None], first: int, /, *rest: int) -> int:
+        return first + sum(rest)
+
+    def validate(ctx: RunContext[None], first: int, /, *rest: int) -> None:
+        pass
+
+    class Recording(FunctionToolset[None]):
+        async def call_tool(
+            self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
+        ) -> Any:
+            seen.append(dict(tool_args))
+            return await super().call_tool(name, tool_args, ctx, tool)
+
+    toolset = Recording([Tool(sum_all, args_validator=validate)])
+    assert await _run_validated_call(toolset, 'sum_all', {'first': 1, 'rest': [2, 3]}) == 6
+    assert seen == [{'first': 1, 'rest': [2, 3]}]
+
+
+@pytest.mark.parametrize(
+    ('exc', 'raised', 'message'),
+    [
+        (ModelRetry('try again'), ToolRetriesExceeded, 'exceeded max retries'),
+        (ToolFailed('nope'), ToolFailedError, 'nope'),
+    ],
+)
+async def test_args_validator_var_positional_tool_exceptions(exc: Exception, raised: type[Exception], message: str):
+    """`ModelRetry` and `ToolFailed` raised by a mirror validator keep their meaning. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+
+    def sum_all(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)  # pragma: no cover
+
+    def validate(ctx: RunContext[None], *nums: int) -> None:
+        raise exc
+
+    toolset = FunctionToolset([Tool(sum_all, args_validator=validate)])
+    with pytest.raises(raised, match=message):
+        await _run_validated_call(toolset, 'sum_all', {'nums': [1]})
+
+
+async def test_args_validator_positional_call_does_not_chain_bind_error():
+    """A validator's own exception isn't chained onto the internal `bind` error. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+
+    def sum_all(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)  # pragma: no cover
+
+    def validate(ctx: RunContext[None], *nums: int) -> None:
+        raise ValueError('boom')
+
+    toolset = FunctionToolset([Tool(sum_all, args_validator=validate)])
+    with pytest.raises(ValueError, match='boom') as exc_info:
+        await _run_validated_call(toolset, 'sum_all', {'nums': [1]})
+    assert exc_info.value.__context__ is None
+
+
+async def test_args_validator_with_unreadable_signature_is_called_as_before():
+    """A validator whose signature can't be read is called with keyword arguments, as before.
+
+    Not a VCR test: it checks internal validator dispatch, which no provider request exercises.
+    """
+    received: list[dict[str, Any]] = []
+
+    class Unreadable:
+        __signature__ = 'not a signature'
+
+        def __call__(self, ctx: RunContext[None], *nums: int, **kwargs: Any) -> None:
+            received.append(kwargs)
+
+    def sum_all(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)
+
+    toolset = FunctionToolset([Tool(sum_all, args_validator=Unreadable())])
+    assert await _run_validated_call(toolset, 'sum_all', {'nums': [1, 2]}) == 3
+    assert received == [{'nums': [1, 2]}]

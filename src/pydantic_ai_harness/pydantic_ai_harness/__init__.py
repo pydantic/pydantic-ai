@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from .ask_user import AskUser
     from .aws_lambda import AWSLambdaDurability
     from .azure_durable_task import AzureDurableTaskDurability
-    from .background_tools import BackgroundTools
+    from .background_tools import BackgroundCallCompletion, BackgroundTools, RunningCall, RunningCalls
     from .bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
     from .boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
     from .boxlite_sandbox import BoxLiteSandbox, BoxLiteSandboxBackend
@@ -52,16 +52,12 @@ if TYPE_CHECKING:
     from .computer_use import ComputerUse
     from .conversation_search import ConversationSearch
     from .convert_files import ConvertFiles
-
-    # Deprecated names: the redundant aliases type them for users; at runtime they resolve lazily, with a warning.
-    from .current_time import CurrentTime as CurrentTime  # pyright: ignore[reportDeprecated]
     from .day_ai import DayAI
     from .daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
     from .dbos import DBOSDurability
     from .deny_unanswered import DenyUnanswered
     from .detect_loops import DetectLoops
     from .docker_container import DockerContainer, DockerContainerBackend
-    from .docker_sandbox import DockerSandbox as DockerSandbox, DockerSandboxBackend as DockerSandboxBackend  # pyright: ignore[reportDeprecated]
     from .dynamic_output import DynamicOutput
     from .dynamic_workflow import DynamicWorkflow
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
@@ -144,7 +140,14 @@ if TYPE_CHECKING:
         RequireVerification,
     )
     from .researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher
-    from .shell import LLM_API_KEY_ENV_PATTERNS, RUN_SCOPED_TOOL_NAMES, SHELL_TOOL_NAMES, Shell
+    from .shell import (
+        LLM_API_KEY_ENV_PATTERNS,
+        RUN_SCOPED_TOOL_NAMES,
+        SHELL_TOOL_NAMES,
+        Shell,
+        ShellJobReports,
+        ShellJobWatcher,
+    )
     from .skills import Skills
     from .slack import Slack
     from .smart_search import SmartSearch
@@ -154,7 +157,7 @@ if TYPE_CHECKING:
     from .ssh_workspace import SSHWorkspace, SSHWorkspaceBackend
     from .stackone import StackOne
     from .step_persistence import StepPersistence
-    from .sub_agents import DelegationReports, SubAgent, SubAgents
+    from .sub_agents import DelegatedTask, DelegationReports, SubAgent, SubAgents
     from .system_reminders import RestateChangedInstructions, SystemReminders
     from .temporal import TemporalDurability
     from .timers import Timers
@@ -179,6 +182,7 @@ __all__ = [
     'AskUser',
     'AWSLambdaDurability',
     'AzureDurableTaskDurability',
+    'BackgroundCallCompletion',
     'BackgroundTools',
     'BedrockAgentCoreSandbox',
     'BedrockAgentCoreSandboxBackend',
@@ -228,6 +232,7 @@ __all__ = [
     'DaytonaSandboxBackend',
     'DBOSDurability',
     'DeduplicateFileReads',
+    'DelegatedTask',
     'DelegationReports',
     'DenyUnanswered',
     'DetectLoops',
@@ -309,12 +314,16 @@ __all__ = [
     'Researcher',
     'ResetCompaction',
     'RestateChangedInstructions',
+    'RunningCall',
+    'RunningCalls',
     'Slack',
     'Timers',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
     'SHELL_TOOL_NAMES',
     'Shell',
+    'ShellJobReports',
+    'ShellJobWatcher',
     'Skills',
     'SlidingWindowCompaction',
     'SmartSearch',
@@ -365,6 +374,7 @@ _LAZY_EXPORTS = {
     'AskUser': 'ask_user',
     'AWSLambdaDurability': 'aws_lambda',
     'AzureDurableTaskDurability': 'azure_durable_task',
+    'BackgroundCallCompletion': 'background_tools',
     'BackgroundTools': 'background_tools',
     'BedrockAgentCoreSandbox': 'bedrock_agentcore_sandbox',
     'BedrockAgentCoreSandboxBackend': 'bedrock_agentcore_sandbox',
@@ -409,6 +419,7 @@ _LAZY_EXPORTS = {
     'DEFAULT_ALLOWLIST_REACH': 'cdp_browser',
     'DEFAULT_RESOLVED_KINDS': 'cdp_browser',
     'RUN_SCOPED_TOOL_NAMES': 'shell',
+    'DelegatedTask': 'sub_agents',
     'DelegationReports': 'sub_agents',
     'DenyUnanswered': 'deny_unanswered',
     'DetectLoops': 'detect_loops',
@@ -488,10 +499,14 @@ _LAZY_EXPORTS = {
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
     'RestateChangedInstructions': 'system_reminders',
+    'RunningCall': 'background_tools',
+    'RunningCalls': 'background_tools',
     'Slack': 'slack',
     'Timers': 'timers',
     'SHELL_TOOL_NAMES': 'shell',
     'Shell': 'shell',
+    'ShellJobReports': 'shell',
+    'ShellJobWatcher': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
     'SmartSearch': 'smart_search',
@@ -531,20 +546,6 @@ _LAZY_EXPORTS = {
     'wrapped_up_by': 'wrap_up_at_limits',
     'YouResearch': 'youdotcom',
     'YouSearch': 'youdotcom',
-    # Pre-rename names; the target module's `__getattr__` emits the
-    # deprecation warning when these resolve.
-    'BubblewrapSandbox': 'bubblewrap_sandbox',
-    'GuardResult': 'guardrails',
-    'InputGuard': 'guardrails',
-    'InputGuardFunc': 'guardrails',
-    'OutputGuard': 'guardrails',
-    'OutputGuardFunc': 'guardrails',
-    # Pre-rename names; importing the `pydantic_ai_harness.docker_sandbox` shim emits
-    # the deprecation warning.
-    # Pre-rename name; importing the `pydantic_ai_harness.current_time` shim emits the deprecation warning.
-    'CurrentTime': 'current_time',
-    'DockerSandbox': 'docker_sandbox',
-    'DockerSandboxBackend': 'docker_sandbox',
 }
 
 

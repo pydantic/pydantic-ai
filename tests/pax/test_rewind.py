@@ -75,7 +75,8 @@ def test_menu_selects_run_boundaries_and_sanitizes_preview(monkeypatch: pytest.M
     # The menu paints CRLF rows, and Rich 15.0.0's `from_ansi` blanks each one:
     # https://github.com/Textualize/rich/issues/4090
     text = ' '.join(Text.from_ansi(output.getvalue().replace('\r\n', '\n')).plain.split())
-    assert 'Rewind conversation' in text and 'does NOT undo files' in text
+    assert 'Rewind conversation' in text and '/ search - Enter rewind - Esc cancel' in text
+    assert 'Files and tool side effects' in text and 'are NOT undone.' in text
     assert 'Replaces your current draft' in text and 'and its attachments.' in text
     assert 'steering' not in text and 'not a boundary' not in text
     assert '\x1b]52;' not in output.getvalue() and '\x07' not in output.getvalue()
@@ -518,3 +519,24 @@ def test_build_fork_menu_supports_slash_search_and_special_labels(monkeypatch: p
     ]
     assert disabled_menu.run().cancelled
     assert 'Cannot fork here' in disabled_output.getvalue()
+
+
+def test_rewind_menu_searches_and_wraps_its_preview(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('COLUMNS', '80')
+    monkeypatch.setenv('LINES', '30')
+    output = StringIO()
+    monkeypatch.setattr('sys.stdout', output)
+    long_prompt = 'design the schema ' + 'carefully ' * 20 + 'zebratail'
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(long_prompt)], run_id='r1'),
+        ModelResponse(parts=[TextPart('schema ready')], run_id='r1'),
+        ModelRequest(parts=[UserPromptPart('add OAuth login')], run_id='r2'),
+        ModelResponse(parts=[TextPart('oauth ready')], run_id='r2'),
+    ]
+    keys = iter(['/', *'design', 'enter'])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.rewind.menu_key', lambda: next(keys))
+    result = build_rewind_menu(messages).run()
+    assert result.item is not None and result.item.value == RewindPoint(message_index=0, text=long_prompt, images=())
+    text = Text.from_ansi(output.getvalue().replace('\r\n', '\n')).plain
+    assert '/ search - Enter rewind - Esc cancel' in text
+    assert 'zebratail' in text
