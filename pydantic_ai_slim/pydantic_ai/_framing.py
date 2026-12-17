@@ -109,7 +109,7 @@ RETRY_FEEDBACK_TAG: Final = framework_tag('retry_feedback')
 """Frames a `ModelRetry` message fed back to the model in the user voice, behind the same line."""
 
 CONVERSATION_SUMMARY_TAG: Final = framework_tag('conversation_summary')
-"""Frames a summary that replaced the earlier conversation, behind a line saying it stands in for it."""
+"""Frames a summary that replaced the earlier conversation; a line inside it or a note after it says what it is."""
 
 DATA_FRAME_TAGS: Final[tuple[FrameworkTag, ...]] = (
     TOOL_RESULT_TAG,

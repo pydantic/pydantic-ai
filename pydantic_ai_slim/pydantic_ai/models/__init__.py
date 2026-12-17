@@ -2324,10 +2324,16 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         Drops [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]s: the
         model sees a capability's load as its instructions and tools, not as the record that loads it.
 
+        Turns each request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart] no provider produced into data
+        from the summarization model: its summary in a `<pyai:conversation_summary>` frame on the user channel,
+        followed by a note in the application's voice (after the body, so the system prefix stays unchanged). A model
+        that sets `_renders_compaction_summary` receives the part itself.
+
         Renders each [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] into the parts every adapter maps: an
         instruction part as a mid-conversation `SystemPromptPart`, a data part as its content in its tag on the user
-        channel, behind its note. They're rendered in the lookalike pass, from the part's own fields, so an override
-        that runs before calling this sees the typed parts, and the result holds none.
+        channel, behind its note (a compaction summary's note comes after it instead). They're rendered in the
+        lookalike pass, from the part's own fields, so an override that runs before calling this sees the typed parts,
+        and the result holds none.
 
         Renders [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s as
         `SystemPromptPart`s for this model's delivery path, dropping deltas from before the latest
@@ -6532,8 +6538,9 @@ def _sendable_request_parts(
 def sendable_request_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
     """A request's parts as the built-in adapters map them, for a [custom model](../../models/overview.md#custom-models).
 
-    For a direct `Model.request` call, which skips [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] and
-    so can carry parts it would have translated. Renders a request-side
+    Use this on a direct `Model.request` call, which skips
+    [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] and so can carry parts it would have translated:
+    it renders a request-side
     [`CompactionPart`][pydantic_ai.messages.CompactionPart]'s summary as a
     [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], inside the frame that says it's historical context, not new
     instructions, and the deprecated `RetryPromptPart`. Every other part comes through unchanged, so an index into the
