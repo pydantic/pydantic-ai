@@ -133,7 +133,8 @@ async def run_headless(
                     ) as notice:
                         if warning := _resume_warning(notice):
                             print(warning, file=sys.stderr)
-                        await _load_plugins(shell.loader)
+                        with shell.loader.starting():
+                            await _load_plugins(shell.loader)
                     start = TurnStart(text=text)
                     ended = TurnEnd(text=text, outcome='cancelled')
                     with handling(shell.live_session):
