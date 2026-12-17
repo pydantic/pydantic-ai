@@ -45,6 +45,8 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     the run's history, makes it active. It stays entered, and exits with the run.
     """
 
+    _telemetry_internal = True
+
     capability: AbstractCapability[AgentDepsT]
 
     _gate: _ActivationGate[AgentDepsT] | None = field(default=None, repr=False, compare=False)

@@ -8,11 +8,11 @@ run's `deps`, and the worker validates them back and rebuilds the `RunContext` f
 from __future__ import annotations
 
 import types
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, Union, cast, get_args, get_origin, get_type_hints
 
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, with_config
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
@@ -22,6 +22,7 @@ from pydantic_ai.durable_exec._capability_operation import (
     serialized_with_history_processed,
     split_history_processed,
 )
+from pydantic_ai.durable_exec._engine_support import without_rejected_computed_fields
 from pydantic_ai.durable_exec._operation import (
     DynamicToolsetCallToolParams,
     EventStreamHandlerParams,
@@ -535,7 +536,21 @@ class HatchetParameterTransports(ParameterTransports):
         self, toolset: FunctionToolset[Any], params: ToolsetCallToolParams
     ) -> ToolsetCallToolParams:
         # The arguments crossed as JSON, so the tool gets them revalidated against its schema.
-        return await revalidate_function_call(toolset, params, engine_spec=HATCHET_ENGINE_SPEC)
+        try:
+            return await revalidate_function_call(toolset, params, engine_spec=HATCHET_ENGINE_SPEC)
+        except ValidationError as error:
+            # They're dumped with their computed fields, which a model with `extra='forbid'` rejects. Leaving them
+            # out of the dump instead would change the input of the call's child task, which a replay compares
+            # against the recorded one, so a durable task in flight across the upgrade would fail to replay.
+            if (
+                params.tool is None
+                or (tool_args := without_rejected_computed_fields(toolset, params.tool, params.tool_args, error))
+                is None
+            ):
+                raise
+        return await revalidate_function_call(
+            toolset, replace(params, tool_args=tool_args), engine_spec=HATCHET_ENGINE_SPEC
+        )
 
     def mcp_call(self, toolset: AbstractToolset[Any]) -> _MCPCallTransport:
         return _MCPCallTransport(self._runtime, toolset)
