@@ -720,15 +720,17 @@ def _domain_key(host: str, *, canonical_ip: bool = False) -> str:
     # and must not collapse to one key -- an `allowed_domains` entry for one would
     # otherwise authorize the other.
     host = address.lower() + separator + zone
+    # An IP literal is keyed even where the encoder below gives up on its length.
+    unencodable_key = (_ip_literal_key(address.lower()) if canonical_ip else None) or host
     try:
         key = _idna_ascii(host)
     except UnicodeError:
         if len(host) > _MAX_HOST_LENGTH:
-            return host
+            return unencodable_key
         try:
             key = host.encode('idna').decode('ascii')
         except UnicodeError:
-            return host
+            return unencodable_key
     # A zone identifier may itself end in `.`, and `_normalized_host` already stripped the address's root label.
     key = key if separator else key.rstrip('.')
     if canonical_ip and (ip_key := _ip_literal_key(key.partition('%')[0])) is not None:

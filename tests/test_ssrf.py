@@ -2252,6 +2252,8 @@ class TestSafeDownload:
             ('127.0.0.1', '[64:ff9b::7f00:1]'),
             ('127.0.0.1', '[fe80::5efe:7f00:1]'),
             ('127.0.0.1', '[::5efe:127.0.0.1]'),
+            ('127.0.0.1', f'{"0" * 70}177.0.0.1'),
+            ('::1', f'[::1%25{"0" * 300}1]'),
         ],
     )
     async def test_blocked_ip_entry_covers_every_spelling_of_the_address(
