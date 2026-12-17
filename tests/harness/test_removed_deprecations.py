@@ -89,7 +89,9 @@ def test_moved_module_paths_are_gone(module: str) -> None:
     ],
 )
 def test_renamed_aliases_are_gone(module: str, name: str) -> None:
-    assert not hasattr(importlib.import_module(module), name)
+    imported = importlib.import_module(module)
+    assert not hasattr(imported, name)
+    assert name not in getattr(imported, '__all__', ())
 
 
 @pytest.mark.parametrize('name', ['AcpFileSystemToolset', 'AcpSession', 'AcpSessionConfig', 'AcpTerminalToolset'])

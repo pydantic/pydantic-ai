@@ -668,8 +668,6 @@ A definition file below `'operator'` [authority](../workspace-custom.md#workspac
 - A sequence of workspace paths, absolute or relative to the working directory, loads from exactly those folders, in order. A run without a workspace fails at its start.
 - `None`, the default, disables disk loading.
 
-Convention discovery warns once when it skips a `.agents/` or `.claude/` folder in the current or home directory that the workspace does not reach, naming the folder and the `workspace=` that reads it.
-
 ### Definition format
 
 A definition is a Claude-style markdown file with optional frontmatter, or a Codex-style TOML file. Markdown:

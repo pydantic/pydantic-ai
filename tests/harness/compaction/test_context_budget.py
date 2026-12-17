@@ -293,6 +293,14 @@ class TestReportContextUsageInARun:
         await agent.run('go', message_history=_history(6))
 
         assert not monitor.has_on_event
+        hooks, seen = _usage_hooks()
+        agent = Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[CompactPastMessages(3), SlidingWindowCompaction(keep_messages=2), monitor, hooks],
+        )
+        await agent.run('go', message_history=_history(6))
+        assert [reading.used_tokens for reading in seen] == snapshot([1215])
 
     async def test_a_compaction_is_followed_by_a_reading_of_the_compacted_history(self):
         hooks, seen = _usage_hooks()
