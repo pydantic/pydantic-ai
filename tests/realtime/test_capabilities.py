@@ -2022,10 +2022,11 @@ class _FileMappingConnection(_ScriptedConnection):
     """Maps the files a tool result carries as the OpenAI-protocol connections do, downloading each `ImageUrl` on send."""
 
     async def send_input(self, content: RealtimeInput) -> None:
-        if isinstance(content, ToolResult) and content.content:
-            await seed_user_content(
-                part=UserPromptPart(content=content.content), provider_name='fake', supports_images=True
-            )
+        # The tests built on it send only tool results that carry a file.
+        assert isinstance(content, ToolResult) and content.content is not None
+        await seed_user_content(
+            part=UserPromptPart(content=content.content), provider_name='fake', supports_images=True
+        )
         await super().send_input(content)
 
 
