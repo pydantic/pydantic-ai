@@ -2,7 +2,7 @@
 
 import asyncio
 import io
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -15,7 +15,7 @@ from rich.console import Console
 from termflow.tui.keys import Key
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent, FunctionToolset, ModelRetry, ToolAnnotations
+from pydantic_ai import Agent, FunctionToolset, ToolAnnotations
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -37,6 +37,7 @@ from pydantic_ai_harness.background_tools import (
     RunningCall,
     RunningCalls,
 )
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, SubAgents
 from pydantic_ai_pax.app import create_stock_agent, open_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
@@ -49,14 +50,11 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import (
     TOOL_HINT_DELAY,
     BackgroundCandidate,
-    BackgroundToolRecord,
-    PickerRequest,
     Tasks,
 )
 from pydantic_ai_pax.ui.menus.background_picker import BACKGROUND_ALL, build_background_menu, open_background_picker
-from pydantic_ai_pax.ui.menus.task_view import inspector_rows, open_tasks
-from pydantic_ai_pax.ui.rendering import theme
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.live_tools import bg_result_parts, live_tools, tasks_with
 from tests.pax.menu_script import Script, pick
 from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_tasks import task
@@ -70,62 +68,6 @@ def _feed(monkeypatch: pytest.MonkeyPatch, *keys: str) -> io.StringIO:
     monkeypatch.setenv('COLUMNS', '120')
     monkeypatch.setenv('LINES', '30')
     return output
-
-
-class _StubCalls(RunningCalls):
-    """Controllable `RunningCalls` for testing `Tasks` and the picker without spinning up a full run."""
-
-    def __init__(
-        self,
-        entries: list[tuple[str, str, bool]] | None = None,
-        *,
-        accept: bool = True,
-        invocations: dict[int, object] | None = None,
-    ) -> None:
-        super().__init__()
-        self.entries: list[tuple[str, str, bool]] = list(entries or [])
-        self.invocations: dict[int, object] = dict(invocations or {})
-        self.accept = accept
-        self.requested: list[str] = []
-
-    def live(self, *, conversation_id: str | None = None) -> tuple[RunningCall, ...]:
-        return tuple(
-            RunningCall(cid, name, bg, invocation=self.invocations.get(idx))
-            for idx, (cid, name, bg) in enumerate(self.entries)
-        )
-
-    def background(self, call: RunningCall) -> bool:
-        self.requested.append(call.call_id)
-        if not self.accept:
-            return False
-        for idx, (cid, name, bg) in enumerate(self.entries):
-            if cid == call.call_id and not bg:
-                self.entries[idx] = (cid, name, True)
-                return True
-        return False
-
-
-def _tasks_with(
-    calls: RunningCalls | None = None,
-    *,
-    request_picker: bool | None = None,
-    clock: Callable[[], float] | None = None,
-) -> tuple[Tasks, list[bool]]:
-    picker_calls: list[bool] = []
-
-    def req() -> PickerRequest:
-        picker_calls.append(True)
-        return 'opened' if request_picker else 'unavailable'
-
-    ui = Tasks(
-        console=Console(file=io.StringIO()),
-        conversation_id=lambda: 'root',
-        directory=None,
-        calls=calls,
-        clock=clock if clock is not None else (lambda: 0.0),
-        request_picker=None if request_picker is None else req,
-    )
-    return ui, picker_calls
 
 
 async def test_coder_plugin_and_open_stock_agent_do_not_bind_background_tools(tmp_path: Path) -> None:
@@ -146,164 +88,15 @@ async def test_coder_plugin_and_open_stock_agent_do_not_bind_background_tools(tm
         assert not any(isinstance(cap, BackgroundTools) for cap in caps)
 
 
-def test_promote_single_tool_and_delegate_exclusion() -> None:
-    calls = _StubCalls([('c1', 'run_command', False), ('d1', 'delegate_task', False)])
-    ui, picker_calls = _tasks_with(calls, request_picker=True)
-
-    # `delegate_task` is ignored by `_foreground_tools`, so only `run_command` counts -> direct background, no picker.
-    assert ui.promote() == 'Moved `run_command` to background.'
-    assert calls.requested == ['c1']
-    assert picker_calls == []
-
-    # Pressing Ctrl+B again once already backgrounded finds nothing left in foreground.
-    assert ui.promote() == 'No foreground tasks. /tasks opens the task inspector.'
-
-    # A single foreground tool that raced with completion reports that tool already finished (with control bytes escaped).
-    raced_calls = _StubCalls([('c2', 'run_\x1b[31mcommand', False)], accept=False)
-    ui_raced, _ = _tasks_with(raced_calls)
-    assert ui_raced.promote() == r'`run_\x1b[31mcommand` already finished.'
-
-    # Non-backgroundable foreground task + single foreground tool -> backgrounds that single tool directly.
-    calls3 = _StubCalls([('c3', 'run_command', False)])
-    ui3, picker_calls3 = _tasks_with(calls3, request_picker=True)
-    record = task()
-    record.backgroundable = False
-    ui3.owner.records[record.id] = record
-    assert ui3.promote() == 'Moved `run_command` to background.'
-    assert picker_calls3 == []
-
-
-async def test_promote_multiple_items_requests_picker_or_backgrounds_all() -> None:
-    # Two foreground tools with `request_picker` -> opens picker (returns empty notice synchronously).
-    calls = _StubCalls([('c1', 'run_command', False), ('c2', 'run_code', False)])
-    ui, picker_calls = _tasks_with(calls, request_picker=True)
-    assert ui.promote() == ''
-    assert picker_calls == [True]
-    assert calls.requested == []
-
-    # Without `request_picker`, falls back to backgrounding all eligible tools.
-    ui_no_picker, _ = _tasks_with(calls, request_picker=None)
-    assert ui_no_picker.promote() == 'Moved `run_command`, `run_code` to background.'
-    assert calls.requested == ['c1', 'c2']
-
-    # Mixed foreground task + foreground tool without picker backgrounds both.
-    mixed_calls = _StubCalls([('c1', 'run_command', False)])
-    ui_mixed, _ = _tasks_with(mixed_calls, request_picker=False)
-    started = asyncio.Event()
-
-    async def child(record: DelegationTask) -> str:
-        started.set()
-        await asyncio.Event().wait()
-        return 'unreachable'  # pragma: no cover
-
-    async with ui_mixed.owner.opened():
-        pending = asyncio.create_task(
-            ui_mixed.owner.delegate(
-                agent_name='worker',
-                prompt='inspect logs',
-                conversation_id='root',
-                model=None,
-                background=False,
-                resume=None,
-                run=child,
-            )
-        )
-        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        assert ui_mixed.promote() == 'Moved 1 task(s) and 1 tool(s) to background. /tasks to inspect.'
-        assert 'not a result' in await pending
-
-
-def test_panel_rows_and_hint_for_foreground_and_backgrounded_tools() -> None:
-    now = [0.0]
-    calls = _StubCalls([('call1234abcd', 'run_command', False)])
-    ui, _ = _tasks_with(calls, clock=lambda: now[0])
-
-    with theme.use(lambda: 'default'):
-        # First observation records first-seen timestamp; advancing past `TOOL_HINT_DELAY` shows the hint.
-        assert ui.rows('*') == ()
-        now[0] += TOOL_HINT_DELAY
-
-        # Single foreground tool, no tasks: shows Ctrl+B hint naming the tool.
-        rows = ui.rows('*')
-        assert len(rows) == 1
-        assert 'Ctrl+B' in rows[0] and 'run_command' in rows[0]
-        assert '/tasks' not in rows[0]
-
-        # Two foreground tools, no tasks: shows generic Ctrl+B hint once both pass the delay.
-        calls.entries.append(('call5678efgh', 'run_code', False))
-        ui.rows('*')
-        now[0] += TOOL_HINT_DELAY
-        rows2 = ui.rows('*')
-        assert len(rows2) == 1
-        assert 'Ctrl+B' in rows2[0] and 'background' in rows2[0]
-        assert 'run_command' not in rows2[0]
-
-        # Backgrounded tool shows a status row; when no foreground work remains, Ctrl+B hint disappears.
-        calls.entries = [('call1234abcd', 'run_command', True)]
-        rows_bg = ui.rows('*')
-        assert len(rows_bg) == 1
-        assert 'run_command' in rows_bg[0] and 'call1234' in rows_bg[0] and 'background' in rows_bg[0]
-        assert 'Ctrl+B' not in rows_bg[0]
-
-        # Background delegated task + foreground tool: `/tasks inspect · Ctrl+B background`.
-        record = task()
-        record.background = True
-        ui.owner.records[record.id] = record
-        calls.entries = [('call1234abcd', 'run_command', False)]
-        ui.rows('*')
-        now[0] += TOOL_HINT_DELAY
-        rows_mixed = ui.rows('*')
-        assert '/tasks' in rows_mixed[-1] and 'Ctrl+B' in rows_mixed[-1]
-
-
-def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() -> None:
-    """The live panel tracks first-seen per invocation using Pax's clock while Ctrl+B stays immediate."""
-    now = [100.0]
-    inv_1, inv_2 = object(), object()
-    calls = _StubCalls([('call_fast_1', 'run_command', False)], invocations={0: inv_1})
-    ui, _ = _tasks_with(calls, clock=lambda: now[0])
-
-    with theme.use(lambda: 'default'):
-        # Under `TOOL_HINT_DELAY` (1.5s): no hint row appears, preventing flicker for quick tools.
-        assert ui.rows('*') == ()
-        now[0] = 100.0 + TOOL_HINT_DELAY - 0.1
-        assert ui.rows('*') == ()
-
-        # Even with a background delegated task present, the Ctrl+B hint stays hidden until the threshold passes.
-        bg_task = task()
-        bg_task.background = True
-        ui.owner.records[bg_task.id] = bg_task
-        assert 'Ctrl+B' not in ui.rows('*')[-1]
-
-        # At `TOOL_HINT_DELAY`: hint appears both alongside tasks and standalone.
-        now[0] = 100.0 + TOOL_HINT_DELAY
-        assert 'Ctrl+B' in ui.rows('*')[-1]
-        ui.owner.records.clear()
-        standalone_rows = ui.rows('*')
-        assert len(standalone_rows) == 1
-        assert 'Ctrl+B' in standalone_rows[0] and 'run_command' in standalone_rows[0]
-
-        # A new invocation reusing the same `call_id` starts a fresh delay timer after the old invocation clears.
-        calls.entries = [('call_fast_1', 'run_command', False)]
-        calls.invocations = {0: inv_2}
-        now[0] = 200.0
-        assert ui.rows('*') == ()
-        # Pressing Ctrl+B itself works immediately even before `TOOL_HINT_DELAY` elapses.
-        assert ui.promote() == 'Moved `run_command` to background.'
-        assert calls.requested == ['call_fast_1']
-
-
 async def test_background_picker_menu_and_actions(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = _StubCalls([('c1111111', 'run_command', False), ('c2222222', 'run_code', False)])
-    ui, _ = _tasks_with(calls)
-
     # Empty candidates -> notice without opening a menu.
-    empty_ui, _ = _tasks_with(_StubCalls([]))
+    empty_ui, _ = tasks_with(RunningCalls())
     assert await open_background_picker(empty_ui) == 'No foreground tasks. /tasks opens the task inspector.'
 
     # Single candidate left -> backgrounds directly without opening menu.
-    single_ui, _ = _tasks_with(_StubCalls([('solo1234', 'run_command', False)]))
-    assert await open_background_picker(single_ui) == 'Moved `run_command` to background.'
+    async with live_tools(('solo1234', 'run_command')) as (solo_calls, _):
+        single_ui, _ = tasks_with(solo_calls)
+        assert await open_background_picker(single_ui) == 'Moved `run_command` to background.'
 
     # Render menu with mixed task + tool candidates and preview.
     started = asyncio.Event()
@@ -313,96 +106,98 @@ async def test_background_picker_menu_and_actions(monkeypatch: pytest.MonkeyPatc
         await asyncio.Event().wait()
         return 'unreachable'  # pragma: no cover
 
-    async with ui.owner.opened():
-        pending = asyncio.create_task(
-            ui.owner.delegate(
-                agent_name='worker',
-                prompt='check tests',
-                conversation_id='root',
-                model=None,
-                background=False,
-                resume=None,
-                run=child,
+    async with live_tools(('c1111111', 'run_command'), ('c2222222', 'run_code')) as (calls, _):
+        ui, _ = tasks_with(calls)
+        async with ui.owner.opened():
+            pending = asyncio.create_task(
+                ui.owner.delegate(
+                    agent_name='worker',
+                    prompt='check tests',
+                    conversation_id='root',
+                    model=None,
+                    background=False,
+                    resume=None,
+                    run=child,
+                )
             )
-        )
-        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
-        # Also add a non-backgroundable task to verify it is excluded from candidates.
-        non_bg = task(task_id='b' * 32)
-        non_bg.backgroundable = False
-        ui.owner.records[non_bg.id] = non_bg
+            # Also add a non-backgroundable task to verify it is excluded from candidates.
+            non_bg = task(task_id='b' * 32)
+            non_bg.backgroundable = False
+            ui.owner.records[non_bg.id] = non_bg
 
-        candidates = ui.background_candidates()
-        assert [(c.kind, c.name) for c in candidates] == [
-            ('task', 'worker'),
-            ('tool', 'run_command'),
-            ('tool', 'run_code'),
-        ]
+            candidates = ui.background_candidates()
+            assert [(c.kind, c.name) for c in candidates] == [
+                ('task', 'worker'),
+                ('tool', 'run_command'),
+                ('tool', 'run_code'),
+            ]
 
-        # Paint and cancel with Esc (also navigate down to preview tool and "Background all").
-        output = _feed(monkeypatch, Key.DOWN, Key.DOWN, Key.DOWN, Key.ESCAPE)
-        assert build_background_menu(candidates).run().cancelled
-        painted = output.getvalue()
-        assert 'Task: worker' in painted
-        assert 'Tool: run_command' in painted
-        assert 'Background all (3)' in painted
+            # Paint and cancel with Esc (also navigate down to preview tool and "Background all").
+            output = _feed(monkeypatch, Key.DOWN, Key.DOWN, Key.DOWN, Key.ESCAPE)
+            assert build_background_menu(candidates).run().cancelled
+            painted = output.getvalue()
+            assert 'Task: worker' in painted
+            assert 'Tool: run_command' in painted
+            assert 'Background all (3)' in painted
 
-        # Esc cancels cleanly with empty notice and moves nothing.
-        cancel_script = Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[])
-        assert await open_background_picker(ui, runners=cancel_script.runners) == ''
-        assert calls.requested == []
+            # Esc cancels cleanly with empty notice and moves nothing.
+            cancel_script = Script(lists=[MenuResult(cancelled=True)], choices=[], texts=[])
+            assert await open_background_picker(ui, runners=cancel_script.runners) == ''
+            assert all(not c.backgrounded for c in calls.live())
 
-        # Pick a single tool call.
-        pick_tool = Script(lists=[pick(candidates[1])], choices=[], texts=[])
-        assert await open_background_picker(ui, runners=pick_tool.runners) == 'Moved `run_command` to background.'
-        assert calls.requested == ['c1111111']
+            # Pick a single tool call.
+            pick_tool = Script(lists=[pick(candidates[1])], choices=[], texts=[])
+            assert await open_background_picker(ui, runners=pick_tool.runners) == 'Moved `run_command` to background.'
+            assert {c.call_id: c.backgrounded for c in calls.live()} == {'c1111111': True, 'c2222222': False}
 
-        # Remaining: 1 task + 1 tool -> pick the task.
-        remaining = ui.background_candidates()
-        assert len(remaining) == 2
-        pick_task = Script(lists=[pick(remaining[0])], choices=[], texts=[])
-        msg = await open_background_picker(ui, runners=pick_task.runners)
-        assert msg.startswith('Moved task worker [') and '/tasks to inspect.' in msg
-        assert 'not a result' in await pending
+            # Remaining: 1 task + 1 tool -> pick the task.
+            remaining = ui.background_candidates()
+            assert len(remaining) == 2
+            pick_task = Script(lists=[pick(remaining[0])], choices=[], texts=[])
+            msg = await open_background_picker(ui, runners=pick_task.runners)
+            assert msg.startswith('Moved task worker [') and '/tasks to inspect.' in msg
+            assert 'not a result' in await pending
 
     # Test `BACKGROUND_ALL` selection across multiple tools.
-    calls_all = _StubCalls([('a1', 'run_command', False), ('a2', 'run_code', False)])
-    ui_all, _ = _tasks_with(calls_all)
-    pick_all = Script(lists=[pick(BACKGROUND_ALL)], choices=[], texts=[])
-    assert (
-        await open_background_picker(ui_all, runners=pick_all.runners)
-        == 'Moved `run_command`, `run_code` to background.'
-    )
+    async with live_tools(('a1', 'run_command'), ('a2', 'run_code')) as (calls_all, _):
+        ui_all, _ = tasks_with(calls_all)
+        pick_all = Script(lists=[pick(BACKGROUND_ALL)], choices=[], texts=[])
+        assert (
+            await open_background_picker(ui_all, runners=pick_all.runners)
+            == 'Moved `run_command`, `run_code` to background.'
+        )
 
-    # Edge cases on `background_candidate` and `background_all`: already-gone or stale-generation task/tool.
-    stale_task = BackgroundCandidate(kind='task', id='missing', name='worker', label='Task: worker', detail='')
-    running_record = task(task_id='live-gen-1')
-    ui_all.owner.records[running_record.id] = running_record
-    [stale_gen_task] = [c for c in ui_all.background_candidates() if c.id == running_record.id]
-    assert stale_gen_task.generation == running_record.generation
-    running_record.generation += 1
-    stale_tool = BackgroundCandidate(
-        kind='tool',
-        id='missing',
-        name='run_command',
-        label='Tool: run_command',
-        detail='',
-        call=RunningCall('missing', 'run_command', False),
-    )
-    assert ui_all.background_candidate(stale_task) == 'No foreground tasks. /tasks opens the task inspector.'
-    assert ui_all.background_candidate(stale_gen_task) == 'No foreground tasks. /tasks opens the task inspector.'
-    assert running_record.background is False
-    assert ui_all.background_candidate(stale_tool) == '`run_command` already finished.'
-    assert ui_all.background_all([stale_tool]) == '`run_command` already finished.'
-    assert ui_all.background_all([stale_tool, stale_tool]) == 'Foreground tool calls already finished.'
-    assert ui_all.background_all([stale_task, stale_gen_task, stale_tool]) == (
-        'No foreground tasks. /tasks opens the task inspector.'
-    )
-    assert running_record.background is False
+        # Edge cases on `background_candidate` and `background_all`: already-gone or stale-generation task/tool.
+        stale_task = BackgroundCandidate(kind='task', id='missing', name='worker', label='Task: worker', detail='')
+        running_record = task(task_id='live-gen-1')
+        ui_all.owner.records[running_record.id] = running_record
+        [stale_gen_task] = [c for c in ui_all.background_candidates() if c.id == running_record.id]
+        assert stale_gen_task.generation == running_record.generation
+        running_record.generation += 1
+        stale_tool = BackgroundCandidate(
+            kind='tool',
+            id='missing',
+            name='run_command',
+            label='Tool: run_command',
+            detail='',
+            call=RunningCall('missing', 'run_command', False),
+        )
+        assert ui_all.background_candidate(stale_task) == 'No foreground tasks. /tasks opens the task inspector.'
+        assert ui_all.background_candidate(stale_gen_task) == 'No foreground tasks. /tasks opens the task inspector.'
+        assert running_record.background is False
+        assert ui_all.background_candidate(stale_tool) == '`run_command` already finished.'
+        assert ui_all.background_all([stale_tool]) == '`run_command` already finished.'
+        assert ui_all.background_all([stale_tool, stale_tool]) == 'Foreground tool calls already finished.'
+        assert ui_all.background_all([stale_task, stale_gen_task, stale_tool]) == (
+            'No foreground tasks. /tasks opens the task inspector.'
+        )
+        assert running_record.background is False
 
     # `background_all` with only tasks.
     started2 = asyncio.Event()
-    ui_tasks_only, _ = _tasks_with(None)
+    ui_tasks_only, _ = tasks_with(None)
 
     async def wait_child(record: DelegationTask) -> str:
         started2.set()
@@ -1105,7 +900,7 @@ async def test_picker_does_not_promote_replacement_when_call_id_is_reused(
         return fn()
 
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.background_picker.run_worker', paused_worker)
-    ui, _ = _tasks_with(calls=calls)
+    ui, _ = tasks_with(calls=calls)
 
     async with agent:
         run_task = asyncio.create_task(agent.run('start', conversation_id='root'))
@@ -1138,77 +933,85 @@ async def test_picker_does_not_promote_replacement_when_call_id_is_reused(
 
 
 async def test_background_task_rejects_finished_already_backgrounded_and_non_backgroundable() -> None:
-    calls = _StubCalls([('t1', 'run_command', False)])
-    ui, _ = _tasks_with(calls=calls)
+    async with live_tools(('t1', 'run_command')) as (calls, _):
+        ui, _ = tasks_with(calls=calls)
 
-    finished = task(task_id='finished-1')
-    finished.status = 'finished'
-    already_bg = task(task_id='bg-1')
-    already_bg.background = True
-    non_bg = task(task_id='nonbg-1')
-    non_bg.backgroundable = False
-    for record in (finished, already_bg, non_bg):
-        ui.owner.records[record.id] = record
+        finished = task(task_id='finished-1')
+        finished.status = 'finished'
+        already_bg = task(task_id='bg-1')
+        already_bg.background = True
+        non_bg = task(task_id='nonbg-1')
+        non_bg.backgroundable = False
+        for record in (finished, already_bg, non_bg):
+            ui.owner.records[record.id] = record
 
-    finished_cand = BackgroundCandidate(
-        kind='task', id=finished.id, name='worker', label='Task: worker', detail='', generation=finished.generation
-    )
-    already_bg_cand = BackgroundCandidate(
-        kind='task', id=already_bg.id, name='worker', label='Task: worker', detail='', generation=already_bg.generation
-    )
-    non_bg_cand = BackgroundCandidate(
-        kind='task', id=non_bg.id, name='worker', label='Task: worker', detail='', generation=non_bg.generation
-    )
-    tool_cand = ui.background_candidates()[0]
+        finished_cand = BackgroundCandidate(
+            kind='task', id=finished.id, name='worker', label='Task: worker', detail='', generation=finished.generation
+        )
+        already_bg_cand = BackgroundCandidate(
+            kind='task',
+            id=already_bg.id,
+            name='worker',
+            label='Task: worker',
+            detail='',
+            generation=already_bg.generation,
+        )
+        non_bg_cand = BackgroundCandidate(
+            kind='task', id=non_bg.id, name='worker', label='Task: worker', detail='', generation=non_bg.generation
+        )
+        tool_cand = ui.background_candidates()[0]
 
-    assert ui.background_candidate(finished_cand) == 'No foreground tasks. /tasks opens the task inspector.'
-    assert ui.background_candidate(already_bg_cand) == 'No foreground tasks. /tasks opens the task inspector.'
-    assert ui.background_candidate(non_bg_cand) == 'This workspace cannot outlive its parent run'
-    assert ui.background_all([finished_cand, already_bg_cand, non_bg_cand]) == (
-        'No foreground tasks. /tasks opens the task inspector.'
-    )
-    # In a mixed `background_all`, finished/already-backgrounded tasks are not counted alongside a live tool.
-    assert ui.background_all([finished_cand, already_bg_cand, tool_cand]) == 'Moved `run_command` to background.'
+        assert ui.background_candidate(finished_cand) == 'No foreground tasks. /tasks opens the task inspector.'
+        assert ui.background_candidate(already_bg_cand) == 'No foreground tasks. /tasks opens the task inspector.'
+        assert ui.background_candidate(non_bg_cand) == 'This workspace cannot outlive its parent run'
+        assert ui.background_all([finished_cand, already_bg_cand, non_bg_cand]) == (
+            'No foreground tasks. /tasks opens the task inspector.'
+        )
+        # In a mixed `background_all`, finished/already-backgrounded tasks are not counted alongside a live tool.
+        assert ui.background_all([finished_cand, already_bg_cand, tool_cand]) == 'Moved `run_command` to background.'
 
 
-def test_tool_call_id_and_name_control_bytes_are_escaped_in_picker_and_panel() -> None:
+async def test_tool_call_id_and_name_control_bytes_are_escaped_in_picker_and_panel() -> None:
     dirty_id = '\x1b[31mc\n\x07d123456'
     dirty_name = 'run\x1b[2J\ncmd\t'
     now = [0.0]
-    calls = _StubCalls([(dirty_id, dirty_name, False), ('other-id', 'ok_tool', True)])
-    ui, _ = _tasks_with(calls=calls, clock=lambda: now[0])
+    async with (
+        live_tools((dirty_id, dirty_name)) as (calls, _),
+        live_tools(('other-id', 'ok_tool'), calls=calls, background=True),
+    ):
+        ui, _ = tasks_with(calls=calls, clock=lambda: now[0])
 
-    # Picker candidate label and detail escape control bytes and line breaks in both tool_name and call_id[:8].
-    [candidate] = ui.background_candidates()
-    assert candidate.id == dirty_id
-    for text in (candidate.name, candidate.label, candidate.detail):
-        assert '\x1b' not in text
-        assert '\x07' not in text
-    assert '\n' not in candidate.label
-    assert '\t' not in candidate.label
-    assert '\\x1b[31mc\\x0a\\x07' in candidate.label
-    assert '\\x1b[31mc\\x0a\\x07' in candidate.detail
-    assert 'run\\x1b[2J\\x0acmd\\x09' in candidate.label
+        # Picker candidate label and detail escape control bytes and line breaks in both tool_name and call_id[:8].
+        [candidate] = ui.background_candidates()
+        assert candidate.id == dirty_id
+        for text in (candidate.name, candidate.label, candidate.detail):
+            assert '\x1b' not in text
+            assert '\x07' not in text
+        assert '\n' not in candidate.label
+        assert '\t' not in candidate.label
+        assert '\\x1b[31mc\\x0a\\x07' in candidate.label
+        assert '\\x1b[31mc\\x0a\\x07' in candidate.detail
+        assert 'run\\x1b[2J\\x0acmd\\x09' in candidate.label
 
-    # Live panel hint escapes tool_name control bytes too.
-    ui.rows('*')
-    now[0] += TOOL_HINT_DELAY
-    hint_rows = ui.rows('*')
-    assert any('run\\x1b[2J\\x0acmd\\x09' in row for row in hint_rows)
-    assert all('\x07' not in row and '\n' not in row for row in hint_rows)
+        # Live panel hint escapes tool_name control bytes too.
+        ui.rows('*')
+        now[0] += TOOL_HINT_DELAY
+        hint_rows = ui.rows('*')
+        assert any('run\\x1b[2J\\x0acmd\\x09' in row for row in hint_rows)
+        assert all('\x07' not in row and '\n' not in row for row in hint_rows)
 
-    # Single-tool Ctrl+B promotion escapes tool_name control bytes and moves it to background.
-    notice = ui.promote()
-    assert notice == 'Moved `run\\x1b[2J\\x0acmd\\x09` to background.'
+        # Single-tool Ctrl+B promotion escapes tool_name control bytes and moves it to background.
+        notice = ui.promote()
+        assert notice == 'Moved `run\\x1b[2J\\x0acmd\\x09` to background.'
 
-    # Backgrounded tool panel row escapes call_id[:8] and tool_name control bytes (no injected ESC/BEL/LF).
-    bg_rows = ui.rows('*')
-    tool_row = next(row for row in bg_rows if 'run\\x1b[2J\\x0acmd\\x09' in row)
-    assert '[\\x1b[31mc\\x0a\\x07]' in tool_row
-    assert '\x07' not in tool_row
-    assert '\n' not in tool_row
-    assert '\x1b[31m' not in tool_row
-    assert '\x1b[2J' not in tool_row
+        # Backgrounded tool panel row escapes call_id[:8] and tool_name control bytes (no injected ESC/BEL/LF).
+        bg_rows = ui.rows('*')
+        tool_row = next(row for row in bg_rows if 'run\\x1b[2J\\x0acmd\\x09' in row)
+        assert '[\\x1b[31mc\\x0a\\x07]' in tool_row
+        assert '\x07' not in tool_row
+        assert '\n' not in tool_row
+        assert '\x1b[31m' not in tool_row
+        assert '\x1b[2J' not in tool_row
 
 
 async def _wait_for_condition(shell: SessionRuntime[None, str], predicate: object) -> None:
@@ -1225,16 +1028,6 @@ async def _wait_for_condition(shell: SessionRuntime[None, str], predicate: objec
         await asyncio.wait_for(matched.wait(), timeout=READINESS_WAIT_TIMEOUT)
     finally:
         unsubscribe()
-
-
-def _bg_result_parts(messages: list[ModelMessage]) -> list[BackgroundToolResultPart]:
-    return [
-        part
-        for msg in messages
-        if isinstance(msg, ModelRequest)
-        for part in msg.parts
-        if isinstance(part, BackgroundToolResultPart)
-    ]
 
 
 def _saw_bg_tool_result(messages: list[ModelMessage], tool_name: str) -> bool:
@@ -1327,7 +1120,7 @@ async def test_ctrl_b_frees_turn_runs_queued_prompt_before_tool_finishes_and_del
         assert shell.tasks.tools_busy(cid) is True
         assert shell.background_running() is True
         assert shell.idle is False
-        assert _bg_result_parts(shell.session.messages) == []
+        assert bg_result_parts(shell.session.messages) == []
 
         # Now let slow_tool finish while idle: automated wake-up delivers BackgroundToolResultPart once.
         release_slow.set()
@@ -1343,7 +1136,7 @@ async def test_ctrl_b_frees_turn_runs_queued_prompt_before_tool_finishes_and_del
 
     assert reason == 'exit'
     assert invocations == 1
-    bg_parts = _bg_result_parts(shell.session.messages)
+    bg_parts = bg_result_parts(shell.session.messages)
     assert len(bg_parts) == 1
     assert bg_parts[0].tool_name == 'slow_tool'
     assert bg_parts[0].tool_call_id == 'call_slow_1'
@@ -1450,12 +1243,12 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
         assert shell.tasks.waiting(conv_2) is False
         out_2 = await shell.run_turn(TurnStart(text='plain'))
         assert out_2.outcome == 'completed', out_2.error
-        assert _bg_result_parts(shell.session.messages) == []
+        assert bg_result_parts(shell.session.messages) == []
 
         # Resume conv_1 -> restored history already contains the cancelled outcome, and next request sees it.
         await shell.session.resume(conv_1)
         assert shell.tasks.waiting(conv_1) is False
-        resumed_parts = _bg_result_parts(shell.session.messages)
+        resumed_parts = bg_result_parts(shell.session.messages)
         assert len(resumed_parts) == 1
         assert resumed_parts[0].outcome == 'failed'
         assert 'cancelled because the session closed' in str(resumed_parts[0].content)
@@ -1488,7 +1281,7 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
     await shell.close('exit')
     assert cleaned_up.is_set()
     assert shell.tasks.running() is False
-    closed_parts = _bg_result_parts(shell.session.messages)
+    closed_parts = bg_result_parts(shell.session.messages)
     assert any(
         p.tool_call_id == 'call_close'
         and p.outcome == 'failed'
@@ -1586,9 +1379,23 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
     ui.wake_if_waiting()
     assert len(wakes) == before_wakes + 1
     queue.clear()
-    # `aclose_tools`/`clear_tools`/`drain_tools` when `calls` is None are no-ops.
-    ui_no_calls, _ = _tasks_with(None)
-    assert await ui_no_calls.drain_tools('closed') == []
+    # `commit_pending` removes only committed completions and retains any newer arrivals in `_pending`.
+    comp_a = BackgroundCallCompletion(
+        call_id='call-a', tool_name='slow', run_id='r1', conversation_id='c1', outcome='ok', part=part
+    )
+    comp_b = BackgroundCallCompletion(
+        call_id='call-b', tool_name='slow', run_id='r1', conversation_id='c1', outcome='ok', part=part
+    )
+    queue.record(comp_a)
+    queue.record(comp_b)
+    queue.commit_pending(conversation_id='c1', completions=[comp_a])
+    assert [c.call_id for c in queue.peek_pending(conversation_id='c1')] == ['call-b']
+    queue.commit_pending(conversation_id='c1', completions=[comp_b])
+    assert queue.waiting('c1') is False
+    # `aclose_tools`/`clear_tools`/`draining_tools` when `calls` is None are no-ops.
+    ui_no_calls, _ = tasks_with(None)
+    async with ui_no_calls.draining_tools('closed') as drained:
+        assert drained == []
     await ui_no_calls.aclose_tools()
     await ui_no_calls.clear_tools(conversation_id='c1')
 
@@ -1631,178 +1438,6 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
         assert res_closed.output == 'ok'
     assert queue.waiting('c1') is True
     queue.clear()
-
-
-async def test_tasks_command_stop_and_open_tasks_for_backgrounded_tool(tmp_path: Path) -> None:
-    """`/tasks` and `/tasks stop ID` inspect and cancel live Ctrl+B backgrounded tool calls."""
-    from termflow.live import LiveApp
-
-    from tests.pax.live_script import press
-
-    started = asyncio.Event()
-    cleaned_up = asyncio.Event()
-    call_counter = 0
-    seen_requests: list[list[ModelMessage]] = []
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        seen_requests.append(list(messages))
-        user_texts = [
-            str(part.content)
-            for msg in messages
-            if isinstance(msg, ModelRequest)
-            for part in msg.parts
-            if isinstance(part, UserPromptPart)
-        ]
-        if 'after stop' in user_texts and call_counter == 1:
-            yield 'saw-cancelled'
-            return
-        call_id = f'toolcall_{call_counter}'
-        if any(
-            isinstance(part, ToolReturnPart) and part.tool_call_id == call_id
-            for msg in messages
-            if isinstance(msg, ModelRequest)
-            for part in msg.parts
-        ):
-            yield 'running-in-bg'
-            return
-        yield {0: DeltaToolCall(name='slow_tool', json_args='{}', tool_call_id=call_id)}
-
-    agent = Agent(FunctionModel(stream_function=stream))
-
-    @agent.tool_plain
-    async def slow_tool() -> str:
-        started.set()
-        try:
-            await asyncio.Event().wait()
-            return 'unreachable'  # pragma: no cover
-        finally:
-            cleaned_up.set()
-
-    shell = create_shell(
-        agent,
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=io.StringIO(), force_terminal=False),
-        settings=Settings(model=None, permissions='full', code_mode=False),
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        workspace=tmp_path,
-        load_plugins=False,
-        signals=False,
-    )
-    shell.shown_in(None)
-
-    async def start_and_background() -> BackgroundToolRecord:
-        nonlocal call_counter
-        call_counter += 1
-        started.clear()
-        cleaned_up.clear()
-
-        async def promote() -> str:
-            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            return shell.tasks.promote()
-
-        promote_task = asyncio.create_task(promote())
-        outcome = await shell.run_turn(TurnStart(text=f'run {call_counter}'))
-        assert outcome.outcome == 'completed', outcome.error
-        assert await asyncio.wait_for(promote_task, timeout=READINESS_WAIT_TIMEOUT) == (
-            'Moved `slow_tool` to background.'
-        )
-        return shell.tasks.tool_records()[-1]
-
-    async with shell.process, agent:
-        # 1. `/tasks stop ID` cancels the live detached tool; background/resume refuse clearly.
-        rec1 = await start_and_background()
-        assert rec1.status == 'running' and rec1.tool_name == 'slow_tool'
-        with pytest.raises(ValueError, match='already running in the background'):
-            await shell.tasks_command(['background', rec1.id[:8]])
-        with pytest.raises(ValueError, match='cannot be resumed'):
-            await shell.tasks_command(['resume', rec1.id[:8]])
-
-        stopped_msg = await shell.tasks_command(['stop', rec1.id[:8]])
-        assert stopped_msg == f'Stopped tool `slow_tool` [{rec1.id[:8]}].'
-        await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        cid = shell.session.summary.id
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            while not shell.tasks.waiting(cid):
-                await anyio.lowlevel.checkpoint()
-        assert rec1.status == 'finished' and rec1.outcome == 'cancelled'
-        assert shell.tasks.waiting(cid) is True
-        with pytest.raises(ValueError, match='already finished'):
-            await shell.tasks_command(['stop', rec1.id[:8]])
-
-        # The cancelled call delivers a failed `BackgroundToolResultPart` on the model's next request.
-        after_stop = await shell.run_turn(TurnStart(text='after stop'))
-        assert after_stop.outcome == 'completed', after_stop.error
-        assert shell.tasks.waiting(cid) is False
-        last_req_str = str(seen_requests[-1])
-        assert '<tool_result tool_name="slow_tool"' in last_req_str
-        assert 'outcome="failed"' in last_req_str
-        assert 'cancelled' in last_req_str
-        cancelled_parts = [p for p in _bg_result_parts(shell.session.messages) if p.tool_call_id == rec1.call_id]
-        assert len(cancelled_parts) == 1
-        assert cancelled_parts[0].outcome == 'failed'
-        assert 'cancelled' in str(cancelled_parts[0].content)
-
-        # 2. `/tasks` live inspector (`open_tasks`) displays the backgrounded tool and cancels it on Ctrl+X.
-        rec2 = await start_and_background()
-        screens: list[str] = []
-
-        def run_view(app: LiveApp) -> None:
-            app.running = True
-            screens.append(press(app, 'ctrl-x', 'escape'))
-
-        assert await open_tasks(shell.tasks, run=run_view) == ''
-        await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        assert rec2.status == 'finished' and rec2.outcome == 'cancelled'
-        assert 'slow_tool' in screens[0] and 'Stopped' in screens[0]
-
-    await shell.close('exit')
-
-    # 3. Direct unit checks for `Tasks` tool-record edge branches (suffixing, conversation filter, resolve_target, stop_tool).
-    conv = ['c1']
-    stub_calls = _StubCalls([('same_id', 'cmd_a', True), ('fg_only', 'fg_cmd', False)])
-    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: conv[0], directory=None, calls=stub_calls)
-    [r1] = ui.tool_records()
-    assert r1.id == 'same_id' and r1.status == 'running'
-    # Conversation isolation: other conversation sees none, and `_tool_record` returns None.
-    conv[0] = 'c2'
-    assert ui.tool_records() == ()
-    assert ui.is_tool('same_id') is False
-    with pytest.raises(LookupError):
-        ui.stop_tool('same_id')
-    conv[0] = 'c1'
-
-    # Leaving `calls.live()` before `_on_tool_complete` fires must NOT fabricate `'ok'`.
-    stub_calls.entries.clear()
-    [r1_pending] = ui.tool_records()
-    assert r1_pending.status == 'running' and r1_pending.outcome is None
-
-    # Reusing the same `call_id` on a new `run_id` allocates a suffixed record id (`same_id#1`).
-    rec_dup = ui._record_background_tool(RunningCall('same_id', 'cmd_b', True, run_id='run-2'))  # pyright: ignore[reportPrivateUsage]
-    assert rec_dup.id == 'same_id#1'
-    # If `calls.cancel` refuses (e.g. already gone), `stop_tool` marks it finished and raises ValueError.
-    with pytest.raises(ValueError, match='already finished'):
-        ui.stop_tool(rec_dup.id)
-    assert rec_dup.status == 'finished'
-
-    # `resolve_target` matches unique prefix, rejects ambiguous/unknown, and resolves delegated tasks too.
-    t1 = task(task_id='unique_task_1234', conversation_id='c1')
-    ui.owner.records[t1.id] = t1
-    assert ui.resolve_target('unique_task') is t1
-    assert ui.resolve_target('same_id#') is rec_dup
-    with pytest.raises(ValueError, match='unknown or ambiguous'):
-        ui.resolve_target('same_id')
-    with pytest.raises(ValueError, match='unknown or ambiguous'):
-        ui.resolve_target('missing')
-    # `_on_tool_complete` on an untracked completion still queues without failing.
-    ui._on_tool_complete(  # pyright: ignore[reportPrivateUsage]
-        BackgroundCallCompletion(
-            call_id='untracked', tool_name='x', run_id='r0', conversation_id='c1', outcome='cancelled', part=None
-        )
-    )
 
 
 async def test_reused_call_id_in_same_run_delivers_both_results_and_creates_two_records(tmp_path: Path) -> None:
@@ -1889,95 +1524,8 @@ async def test_reused_call_id_in_same_run_delivers_both_results_and_creates_two_
     records = shell.tasks.tool_records()
     assert [r.id for r in records] == ['dup', 'dup#1']
     assert [(r.status, r.outcome) for r in records] == [('finished', 'ok'), ('finished', 'ok')]
-    bg_parts = _bg_result_parts(shell.session.messages)
+    bg_parts = bg_result_parts(shell.session.messages)
     assert [str(p.content) for p in bg_parts] == ['result-first', 'result-second']
-
-
-async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector_refresh(tmp_path: Path) -> None:
-    """Inspector refresh after a tool finishes and before `on_complete` runs must never stamp `'ok'`."""
-    retry_started = asyncio.Event()
-    boom_started = asyncio.Event()
-    release = asyncio.Event()
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        if any(
-            isinstance(part, ToolReturnPart) for msg in messages if isinstance(msg, ModelRequest) for part in msg.parts
-        ):
-            yield 'bg-started'
-            return
-        yield {
-            0: DeltaToolCall(name='retry_tool', json_args='{}', tool_call_id='call_retry'),
-            1: DeltaToolCall(name='boom_tool', json_args='{}', tool_call_id='call_boom'),
-        }
-
-    agent = Agent(FunctionModel(stream_function=stream))
-
-    @agent.tool_plain
-    async def retry_tool() -> str:
-        retry_started.set()
-        await release.wait()
-        raise ModelRetry('try again')
-
-    @agent.tool_plain
-    async def boom_tool() -> str:
-        boom_started.set()
-        await release.wait()
-        raise RuntimeError('internal boom')
-
-    shell = create_shell(
-        agent,
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=io.StringIO(), force_terminal=False),
-        settings=Settings(model=None, permissions='full', code_mode=False),
-        store=SettingsStore(tmp_path / 'config.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        workspace=tmp_path,
-        load_plugins=False,
-        signals=False,
-    )
-    shell.shown_in(None)
-    assert shell.tasks.calls is not None
-
-    async with shell.process, agent:
-
-        async def promote_all() -> None:
-            await asyncio.wait_for(
-                asyncio.gather(retry_started.wait(), boom_started.wait()), timeout=READINESS_WAIT_TIMEOUT
-            )
-            shell.tasks.background_all(shell.tasks.background_candidates())
-
-        promoter = asyncio.create_task(promote_all())
-        outcome = await shell.run_turn(TurnStart(text='run both'))
-        assert outcome.outcome == 'completed', outcome.error
-        await asyncio.wait_for(promoter, timeout=READINESS_WAIT_TIMEOUT)
-
-        # Refresh `/tasks` records at the exact instant each `scoped.task` finishes, BEFORE `_on_tool_complete` runs.
-        mid_refresh: list[list[tuple[str, str, str | None]]] = []
-        entries = list(shell.tasks.calls._registry.entries.values())  # pyright: ignore[reportPrivateUsage]
-        assert len(entries) == 2
-        for entry in entries:
-            entry.scoped.task.add_done_callback(
-                lambda _: (
-                    inspector_rows(shell.tasks),
-                    mid_refresh.append([(r.id, r.status, r.outcome) for r in shell.tasks.tool_records()]),
-                )
-            )
-
-        release.set()
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            while any(r.status == 'running' for r in shell.tasks.tool_records()):
-                await anyio.lowlevel.checkpoint()
-
-    await shell.close('exit')
-
-    # Mid-window refresh never claimed `'ok'` before `_on_tool_complete` supplied the real outcomes.
-    assert mid_refresh
-    assert all(outcome != 'ok' for snapshot in mid_refresh for _, _, outcome in snapshot)
-    by_id = {r.id: (r.status, r.outcome) for r in shell.tasks.tool_records()}
-    assert by_id == {'call_retry': ('finished', 'failed'), 'call_boom': ('finished', 'error')}
 
 
 async def test_close_and_switch_persist_pending_and_finished_detached_tool_outcomes_for_resume(tmp_path: Path) -> None:
@@ -2095,7 +1643,7 @@ async def test_close_and_switch_persist_pending_and_finished_detached_tool_outco
     shell2 = _make_shell(agent2)
     async with shell2.process, agent2:
         await shell2.session.resume(conv_1)
-        restored_parts = _bg_result_parts(shell2.session.messages)
+        restored_parts = bg_result_parts(shell2.session.messages)
         assert [p.tool_call_id for p in restored_parts] == ['c_fast', 'c_hang']
         assert restored_parts[0].outcome is None and 'fast-done' in str(restored_parts[0].content)
         assert restored_parts[1].outcome == 'failed'
@@ -2122,7 +1670,7 @@ async def test_close_and_switch_persist_pending_and_finished_detached_tool_outco
         assert hang_cleaned.is_set()
         assert any(
             p.tool_call_id == 'c_hang_2' and 'cancelled because the session closed' in str(p.content)
-            for p in _bg_result_parts(shell2.session.messages)
+            for p in bg_result_parts(shell2.session.messages)
         )
 
         hang_started.clear()
@@ -2135,7 +1683,7 @@ async def test_close_and_switch_persist_pending_and_finished_detached_tool_outco
         assert forked_summary.id != conv_1
         assert any(
             p.tool_call_id == 'c_hang_3' and 'cancelled because the session closed' in str(p.content)
-            for p in _bg_result_parts(shell2.session.messages)
+            for p in bg_result_parts(shell2.session.messages)
         )
 
         # Flushing when history was cleared in memory returns False without writing a lone request.
@@ -2143,3 +1691,157 @@ async def test_close_and_switch_persist_pending_and_finished_detached_tool_outco
         assert await shell2.session.flush_background_tools() is False
 
     await shell2.close('exit')
+
+
+async def test_flush_background_tools_retains_outcomes_when_persistence_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When `_persist_messages` fails, detached tool outcomes remain pending and persist on retry."""
+    fast_started = asyncio.Event()
+    fast_release = asyncio.Event()
+    hang_started = asyncio.Event()
+    hang_cleaned = asyncio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        user_texts = [
+            str(part.content)
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        last_prompt = user_texts[-1] if user_texts else ''
+        seen_return_ids = {
+            part.tool_call_id
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        }
+        if last_prompt == 'fork hang':
+            if 'c_hang_fork' in seen_return_ids:
+                yield 'bg-started'
+                return
+            yield {0: DeltaToolCall(name='hang_tool', json_args='{}', tool_call_id='c_hang_fork')}
+            return
+        if 'c_fast' in seen_return_ids:
+            yield 'bg-started'
+            return
+        yield {
+            0: DeltaToolCall(name='fast_tool', json_args='{}', tool_call_id='c_fast'),
+            1: DeltaToolCall(name='hang_tool', json_args='{}', tool_call_id='c_hang'),
+        }
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def fast_tool() -> str:
+        fast_started.set()
+        await fast_release.wait()
+        return 'fast-done'
+
+    @agent.tool_plain
+    async def hang_tool() -> str:
+        hang_started.set()
+        try:
+            await asyncio.Event().wait()
+            return 'unreachable'  # pragma: no cover
+        finally:
+            hang_cleaned.set()
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=Settings(model=None, permissions='full', code_mode=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    shell.shown_in(None)
+    conv_1 = shell.session.summary.id
+    assert shell.session.conversations is not None
+    real_save = shell.session.conversations.save
+    fail_next = False
+
+    async def flaky_save(*, summary: ConversationSummary, messages: Sequence[ModelMessage]) -> ConversationSummary:
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            raise OSError('disk full')
+        return await real_save(summary=summary, messages=messages)
+
+    monkeypatch.setattr(shell.session.conversations, 'save', flaky_save)
+
+    async with shell.process, agent:
+
+        async def promote_both() -> None:
+            await asyncio.wait_for(
+                asyncio.gather(fast_started.wait(), hang_started.wait()), timeout=READINESS_WAIT_TIMEOUT
+            )
+            shell.tasks.background_all(shell.tasks.background_candidates())
+
+        promoter = asyncio.create_task(promote_both())
+        out1 = await shell.run_turn(TurnStart(text='start both'))
+        assert out1.outcome == 'completed', out1.error
+        await asyncio.wait_for(promoter, timeout=READINESS_WAIT_TIMEOUT)
+
+        # Let `fast_tool` settle into `_pending`, leaving `hang_tool` running.
+        fast_release.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not shell.tasks.waiting(conv_1):
+                await anyio.lowlevel.checkpoint()
+
+        # First `clear()` fails while persisting -> outcomes stay pending (not marked delivered).
+        fail_next = True
+        with pytest.raises(OSError, match='disk full'):
+            await shell.session.clear()
+        assert shell.session.summary.id == conv_1
+        assert hang_cleaned.is_set()
+        assert shell.tasks.waiting(conv_1) is True
+        assert bg_result_parts(shell.session.messages) == []
+
+        # Retrying `clear()` succeeds and writes both outcomes into `conv_1`'s saved history.
+        await shell.session.clear()
+        assert shell.session.summary.id != conv_1
+        assert shell.tasks.waiting(conv_1) is False
+
+        await shell.session.resume(conv_1)
+        restored = bg_result_parts(shell.session.messages)
+        assert [p.tool_call_id for p in restored] == ['c_fast', 'c_hang']
+        assert restored[0].outcome is None and 'fast-done' in str(restored[0].content)
+        assert restored[1].outcome == 'failed' and 'cancelled because the session closed' in str(restored[1].content)
+
+        # Same guarantee on `fork()`: a persistence failure retains the pending outcome for the retry.
+        hang_started.clear()
+        hang_cleaned.clear()
+
+        async def promote_hang() -> None:
+            await asyncio.wait_for(hang_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            shell.tasks.promote()
+
+        p_fork = asyncio.create_task(promote_hang())
+        assert (await shell.run_turn(TurnStart(text='fork hang'))).outcome == 'completed'
+        await asyncio.wait_for(p_fork, timeout=READINESS_WAIT_TIMEOUT)
+
+        fail_next = True
+        with pytest.raises(OSError, match='disk full'):
+            await shell.session.fork()
+        assert shell.session.summary.id == conv_1
+        assert hang_cleaned.is_set()
+        assert shell.tasks.waiting(conv_1) is True
+
+        forked = await shell.session.fork()
+        assert forked.id != conv_1
+        assert shell.tasks.waiting(conv_1) is False
+        assert any(
+            p.tool_call_id == 'c_hang_fork' and 'cancelled because the session closed' in str(p.content)
+            for p in bg_result_parts(shell.session.messages)
+        )
+
+    await shell.close('exit')

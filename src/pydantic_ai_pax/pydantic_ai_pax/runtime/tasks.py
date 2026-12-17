@@ -373,11 +373,6 @@ def _nothing_backgrounded(candidates: Sequence[BackgroundCandidate]) -> str:
     return 'No foreground tasks. /tasks opens the task inspector.'
 
 
-def _invocation_key(item: RunningCall | BackgroundCallCompletion) -> object:
-    """Distinct per-invocation identity from `RunningCalls`, falling back to `(run_id, call_id)` for test stubs."""
-    return item.invocation if item.invocation is not None else (item.run_id, item.call_id)
-
-
 _ToolPriority = Literal['asap', 'when_idle']
 
 
@@ -409,7 +404,7 @@ class _DetachedToolQueue:
     def record(self, completion: BackgroundCallCompletion) -> None:
         if completion.part is None:
             return
-        if _invocation_key(completion) in self._delivered:
+        if completion.invocation in self._delivered:
             return
         cid = completion.conversation_id or self._conversation_id()
         self._pending.setdefault(cid, []).append(completion)
@@ -424,14 +419,19 @@ class _DetachedToolQueue:
         finally:
             self._suppress_wake -= 1
 
-    def take_pending(self, *, conversation_id: str) -> list[BackgroundToolResultPart]:
-        """Pop and mark delivered all pending detached tool results for `conversation_id`."""
-        parts: list[BackgroundToolResultPart] = []
-        for completion in self._pending.pop(conversation_id, []):
-            assert completion.part is not None
-            self._delivered.add(_invocation_key(completion))
-            parts.append(completion.part)
-        return parts
+    def peek_pending(self, *, conversation_id: str) -> list[BackgroundCallCompletion]:
+        """Return currently pending detached tool completions for `conversation_id` without marking delivered."""
+        return list(self._pending.get(conversation_id, ()))
+
+    def commit_pending(self, *, conversation_id: str, completions: Sequence[BackgroundCallCompletion]) -> None:
+        """Mark persisted completions delivered and drop them from `_pending`, preserving any newer arrivals."""
+        committed = {completion.invocation for completion in completions}
+        self._delivered.update(committed)
+        remaining = [c for c in self._pending.get(conversation_id, ()) if c.invocation not in committed]
+        if remaining:
+            self._pending[conversation_id] = remaining
+        else:
+            self._pending.pop(conversation_id, None)
 
     def waiting(self, conversation_id: str) -> bool:
         return bool(self._pending.get(conversation_id))
@@ -486,7 +486,7 @@ class _DetachedToolQueue:
         acked = self._in_flight.pop(enqueue_id, None)
         if acked is not None:
             _, completion, _ = acked
-            self._delivered.add(_invocation_key(completion))
+            self._delivered.add(completion.invocation)
 
     def _drain_pending(self, conversation_id: str, receiver: _ToolReceiver, *, priority: _ToolPriority) -> bool:
         queued = self._pending.pop(conversation_id, [])
@@ -675,7 +675,7 @@ class Tasks:
         )
 
     def _on_tool_complete(self, completion: BackgroundCallCompletion) -> None:
-        record_id = self._tool_keys.get(_invocation_key(completion))
+        record_id = self._tool_keys.get(completion.invocation)
         if record_id is not None and (record := self._tool_records.get(record_id)) is not None:
             record.status = 'finished'
             record.outcome = completion.outcome
@@ -683,7 +683,7 @@ class Tasks:
         self._tool_queue.record(completion)
 
     def _record_background_tool(self, call: RunningCall) -> BackgroundToolRecord:
-        key = _invocation_key(call)
+        key = call.invocation
         if (existing_id := self._tool_keys.get(key)) is not None and existing_id in self._tool_records:
             return self._tool_records[existing_id]
         record_id, n = call.call_id, 0
@@ -757,13 +757,21 @@ class Tasks:
             call.backgrounded for call in self._live_tools(conversation_id=conversation_id)
         )
 
-    async def drain_tools(self, reason: str) -> list[BackgroundToolResultPart]:
-        """Cancel detached backgrounded tool calls for the active conversation and take all pending results."""
+    @asynccontextmanager
+    async def draining_tools(self, reason: str) -> AsyncGenerator[list[BackgroundToolResultPart]]:
+        """Cancel detached calls for the active conversation; commit outcomes delivered only if the caller succeeds."""
         cid = self.conversation_id()
         with self._tool_queue.suppress_wake():
             if self.calls is not None:
                 await self.calls.aclose(conversation_id=cid, reason=reason)
-        return self._tool_queue.take_pending(conversation_id=cid)
+        pending = self._tool_queue.peek_pending(conversation_id=cid)
+        parts: list[BackgroundToolResultPart] = []
+        for completion in pending:
+            assert completion.part is not None
+            parts.append(completion.part)
+        yield parts
+        if pending:
+            self._tool_queue.commit_pending(conversation_id=cid, completions=pending)
 
     async def aclose_tools(self, *, reason: str | None = None) -> None:
         """Cancel and drain any detached backgrounded tool calls and clear pending notices."""
@@ -781,7 +789,7 @@ class Tasks:
         removed = [rid for rid, rec in self._tool_records.items() if rec.conversation_id == conversation_id]
         for rid in removed:
             rec = self._tool_records.pop(rid)
-            self._tool_keys.pop(_invocation_key(rec.call), None)
+            self._tool_keys.pop(rec.call.invocation, None)
 
     async def observe(self, update: DelegationTaskEvent) -> None:
         """What the owner tells the router, which reaches this view when it holds the task's conversation."""
@@ -925,13 +933,11 @@ class Tasks:
         """Foreground tool calls visible for at least `TOOL_HINT_DELAY` seconds, avoiding sub-second hint flicker."""
         now = self.clock()
         foreground = self._foreground_tools()
-        live_keys = {_invocation_key(call) for call in foreground}
+        live_keys = {call.invocation for call in foreground}
         for stale in [key for key in self._first_seen if key not in live_keys]:
             del self._first_seen[stale]
         return [
-            call
-            for call in foreground
-            if now - self._first_seen.setdefault(_invocation_key(call), now) >= TOOL_HINT_DELAY
+            call for call in foreground if now - self._first_seen.setdefault(call.invocation, now) >= TOOL_HINT_DELAY
         ]
 
     def background_candidates(self) -> tuple[BackgroundCandidate, ...]:

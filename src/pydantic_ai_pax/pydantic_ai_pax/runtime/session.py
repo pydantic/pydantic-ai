@@ -8,7 +8,14 @@ import sys
 import threading
 import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    AsyncExitStack,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
@@ -1470,8 +1477,10 @@ class Session(Generic[DepsT, OutputT]):
         self.shell_jobs: ShellJobWatcher | None = None
         self.running_calls: Callable[[], RunningCalls | None] = lambda: None
         self.tool_reports: Callable[[], AbstractCapability[object] | None] = lambda: None
-        self.resolve_background_tools: Callable[[str], Awaitable[Sequence[ModelRequestPart]]] | None = None
-        """Cancel/drain unresolved detached tool calls for the active conversation, returning parts to persist."""
+        self.resolve_background_tools: (
+            Callable[[str], AbstractAsyncContextManager[Sequence[ModelRequestPart]]] | None
+        ) = None
+        """Cancel/drain unresolved detached tool calls for the active conversation, committing only after persist."""
         self.peer_input = PeerInput[DepsT]()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
@@ -1933,11 +1942,11 @@ class Session(Generic[DepsT, OutputT]):
         """Resolve any running or undelivered detached tool calls and persist their outcomes into history."""
         if self.resolve_background_tools is None:
             return False
-        parts = await self.resolve_background_tools(reason)
-        if not parts or not self._messages:
-            return False
-        await self._persist_messages([*self._messages, ModelRequest(parts=list(parts))])
-        return True
+        async with self.resolve_background_tools(reason) as parts:
+            if not parts or not self._messages:
+                return False
+            await self._persist_messages([*self._messages, ModelRequest(parts=list(parts))])
+            return True
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:

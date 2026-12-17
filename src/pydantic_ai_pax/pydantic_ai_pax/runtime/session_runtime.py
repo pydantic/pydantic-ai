@@ -690,7 +690,7 @@ def create_shell(
     if not headless:
         shell.session.running_calls = lambda: shell.tasks.calls if shell.can_wake else None
         shell.session.tool_reports = shell.tasks.tool_reports
-        shell.session.resolve_background_tools = shell.tasks.drain_tools
+        shell.session.resolve_background_tools = shell.tasks.draining_tools
     _go_live(shell, transcript=transcript, headless=headless, settings_for=settings_for)
     return shell
 

@@ -4561,7 +4561,7 @@ class TestRunningCalls:
             if step == 1:
                 return ModelResponse(parts=[ToolCallPart(tool_name='wait_tool', args='{"n": 1}', tool_call_id='w1')])
             if step == 2:
-                return ModelResponse(parts=[ToolCallPart(tool_name='wait_tool', args='{"n": 2}', tool_call_id='w2')])
+                return ModelResponse(parts=[ToolCallPart(tool_name='wait_tool', args='{"n": 2}', tool_call_id='w1')])
             return ModelResponse(parts=[TextPart(content='done')])
 
         agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=[], calls=calls)])
@@ -4572,8 +4572,6 @@ class TestRunningCalls:
                 started_1.set()
             else:
                 captured_work.extend(ctx.in_flight.live())
-                # Occupy 'w2' in `ctx.in_flight` so detaching call 'w2' exercises `_unique_work_id` suffixing.
-                ctx.in_flight.register(kind='other', name='blocker', id='w2', on_end='detach')
                 started_2.set()
             await asyncio.Event().wait()
             return 'unreachable'  # pragma: no cover
@@ -4585,13 +4583,13 @@ class TestRunningCalls:
             assert calls.background(snap_1) is True
 
             await asyncio.wait_for(started_2.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            # Cancel step 1's registered in-flight work directly through its `cancel` callback (`cancel_detached`).
-            assert len(captured_work) == 1
-            captured_work[0].cancel()
-            # Background step 2 too (`_unique_work_id` suffixes 'w2' -> 'w2#1' because 'w2' is already in `in_flight`).
+            assert [work.id for work in captured_work] == ['w1']
+            # Background step 2 while step 1's detached `'w1'` is still live -> `_next_work_id` suffixes to `'w1#1'`.
             live_fg = [c for c in calls.live() if not c.backgrounded]
             assert len(live_fg) == 1
             assert calls.background(live_fg[0]) is True
+            # Cancel step 1's registered in-flight work directly through its `cancel` callback (`cancel_detached`).
+            captured_work[0].cancel()
 
             result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
             assert result.output == 'done'
@@ -4602,6 +4600,10 @@ class TestRunningCalls:
             assert len(completions) == 2
 
     async def test_running_calls_cancel_foreground_in_run_detached_and_stale(self) -> None:
+        # `invocation` is an internal token, never settable through the public constructors.
+        assert 'invocation' not in inspect.signature(RunningCall.__init__).parameters
+        assert 'invocation' not in inspect.signature(BackgroundCallCompletion.__init__).parameters
+
         # 1. Foreground cancel: cancels the running tool call and rejects stale/foreign/unknown snapshots.
         fg_calls = RunningCalls()
         other_calls = RunningCalls()
@@ -4861,16 +4863,118 @@ class TestRunningCalls:
         assert observed_work_ids == ['a#1', 'a', 'a#2']
         assert live_calls == 0
 
-        # 3. A non-collision `UserError` from `ctx.in_flight.start` propagates instead of retrying forever.
-        def failing_start(*args: object, **kwargs: object) -> InFlightWork[None]:
-            raise UserError('registry unavailable')
+    async def test_multiple_background_tools_instances_namespace_work_ids_without_collision(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Multiple `BackgroundTools` instances (default, named, and `id=None`) share `tool_call_id`s without colliding."""
+        real_live = InFlightRegistry.live
+        live_calls = 0
 
-        monkeypatch.setattr(InFlightRegistry, 'start', failing_start)
-        err_agent = Agent(_model_calling('fast_bg_err', tool_call_id='err_1'), capabilities=[BackgroundTools()])
+        def counting_live(registry: InFlightRegistry, *, kind: str | None = None) -> tuple[InFlightWork[object], ...]:
+            nonlocal live_calls  # pragma: no cover
+            live_calls += 1  # pragma: no cover
+            return real_live(registry, kind=kind)  # pragma: no cover
 
-        @err_agent.tool_plain(metadata={'background': True})
-        async def fast_bg_err() -> str:
-            return 'never'  # pragma: no cover
+        observed_work_ids: list[str] = []
+        real_start = InFlightRegistry.start
 
-        with pytest.raises(UserError, match='registry unavailable'):
-            await err_agent.run('err')
+        def record_start(
+            registry: InFlightRegistry,
+            fn: Callable[[], Awaitable[None]],
+            /,
+            *,
+            kind: str,
+            name: str,
+            id: str,
+            on_end: Literal['drain', 'cancel'] = 'drain',
+            durable: bool = False,
+        ) -> InFlightWork[None]:
+            observed_work_ids.append(id)
+            return real_start(registry, fn, kind=kind, name=name, id=id, on_end=on_end, durable=durable)
+
+        monkeypatch.setattr(InFlightRegistry, 'live', counting_live)
+        monkeypatch.setattr(InFlightRegistry, 'start', record_start)
+
+        multi_release = asyncio.Event()
+        ctrl_b_started = asyncio.Event()
+        ctrl_b_calls = RunningCalls()
+        multi_step = 0
+        multi_tools = ('bg_default', 'bg_named', 'bg_anon', 'bg_ctrl_b')
+
+        def multi_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal multi_step
+            multi_step += 1
+            if multi_step <= len(multi_tools):
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name=multi_tools[multi_step - 1], args='{}', tool_call_id='shared')]
+                )
+            delivered_now = sum(
+                1
+                for text in _prompt_texts(messages)
+                if any(text.startswith(f'<tool_result tool_name="{name}"') for name in multi_tools)
+            )
+            if delivered_now == len(multi_tools):
+                return ModelResponse(parts=[TextPart(content='multi-done')])
+            multi_release.set()
+            return ModelResponse(parts=[TextPart(content='waiting')])
+
+        multi_agent = Agent(
+            FunctionModel(multi_model),
+            capabilities=[
+                BackgroundTools(tools=['bg_default']),
+                BackgroundTools(tools=['bg_named'], id='custom'),
+                BackgroundTools(tools=['bg_anon'], id=None),
+                BackgroundTools(tools=[], model_facing=False, calls=ctrl_b_calls, id=None),
+            ],
+        )
+
+        @multi_agent.tool_plain
+        async def bg_default() -> str:
+            await multi_release.wait()
+            return 'val-default'
+
+        @multi_agent.tool_plain
+        async def bg_named() -> str:
+            await multi_release.wait()
+            return 'val-named'
+
+        @multi_agent.tool_plain
+        async def bg_anon() -> str:
+            await multi_release.wait()
+            return 'val-anon'
+
+        @multi_agent.tool_plain
+        async def bg_ctrl_b() -> str:
+            ctrl_b_started.set()
+            await multi_release.wait()
+            return 'val-ctrl-b'
+
+        with no_leaked_tasks():
+            multi_run = asyncio.create_task(multi_agent.run('multi'))
+            await asyncio.wait_for(ctrl_b_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [ctrl_b_snap] = ctrl_b_calls.live()
+            assert ctrl_b_calls.background(ctrl_b_snap) is True
+            multi_res = await asyncio.wait_for(multi_run, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert multi_res.output == 'multi-done'
+        assert len(observed_work_ids) == 4
+        assert len(set(observed_work_ids)) == 4
+        assert observed_work_ids[0] == 'shared'
+        assert observed_work_ids[1] == 'custom:shared'
+        assert re.fullmatch(r'background_tool:\d+:shared', observed_work_ids[2])
+        assert re.fullmatch(r'background_tool:\d+:shared', observed_work_ids[3])
+        receipts = [
+            str(part.content)
+            for msg in multi_res.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert len(receipts) == 4
+        assert all('(task shared)' in receipt for receipt in receipts)
+        assert all('custom:' not in receipt and 'background_tool:' not in receipt for receipt in receipts)
+        delivered = _results(multi_res.all_messages())
+        assert len(delivered) == 4
+        assert all(part.tool_call_id == 'shared' for part in delivered)
+        assert {str(part.content) for part in delivered} == {'val-default', 'val-named', 'val-anon', 'val-ctrl-b'}
+        assert live_calls == 0

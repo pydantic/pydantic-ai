@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import warnings
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextvars import ContextVar
@@ -65,6 +66,9 @@ _RUN_IN_BACKGROUND = 'run_in_background'
 
 _KIND = 'background_tool'
 """The `kind` of the in-flight work a background call is tracked as."""
+
+_ANONYMOUS_WORK_PREFIX = itertools.count(1)
+"""Per-instance suffix for anonymous `BackgroundTools(id=None)` work ID namespaces."""
 
 _RUN_IN_BACKGROUND_SCHEMA = {
     'type': 'boolean',
@@ -453,17 +457,16 @@ def _finish_detached_task(
         outcome, part, error = done_task.result()
     work_ids.discard(work.id)
     ctx.in_flight.settle(work, error=error)
-    on_complete(
-        BackgroundCallCompletion(
-            call_id=call.tool_call_id,
-            tool_name=call.tool_name,
-            run_id=ctx.run_id,
-            conversation_id=ctx.conversation_id,
-            outcome=outcome,
-            part=part,
-            invocation=adopted.invocation,
-        )
+    completion = BackgroundCallCompletion(
+        call_id=call.tool_call_id,
+        tool_name=call.tool_name,
+        run_id=ctx.run_id,
+        conversation_id=ctx.conversation_id,
+        outcome=outcome,
+        part=part,
     )
+    object.__setattr__(completion, 'invocation', adopted.invocation)
+    on_complete(completion)
 
 
 def _background_receipt(tool_name: str, task_id: str) -> str:
@@ -491,7 +494,7 @@ class RunningCall:
     tool_name: str
     backgrounded: bool
     run_id: str | None = None
-    invocation: object = field(default=None, repr=False, compare=False, kw_only=True)
+    invocation: object = field(init=False, default_factory=object, repr=False, compare=False)
     """Opaque per-invocation identity distinguishing calls that reuse the same `call_id`."""
 
 
@@ -505,7 +508,7 @@ class BackgroundCallCompletion:
     conversation_id: str | None
     outcome: Literal['ok', 'failed', 'cancelled', 'error']
     part: BackgroundToolResultPart | None = None
-    invocation: object = field(default=None, repr=False, compare=False)
+    invocation: object = field(init=False, default_factory=object, repr=False, compare=False)
     """Opaque per-invocation identity matching `RunningCall.invocation`."""
 
 
@@ -525,13 +528,14 @@ class _TrackedCall:
     cancel_reason: str | None = None
 
     def snapshot(self) -> RunningCall:
-        return RunningCall(
+        snap = RunningCall(
             call_id=self.call_id,
             tool_name=self.tool_name,
             backgrounded=self.backgrounded,
             run_id=self.run_id,
-            invocation=self.invocation,
         )
+        object.__setattr__(snap, 'invocation', self.invocation)
+        return snap
 
 
 class _CallRegistry:
@@ -799,6 +803,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     """Live work IDs allocated by this capability (attached and detached), for O(1) collision checks."""
     _work_id_next: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
     """Next suffix index per `task_id`, keeping repeated-ID allocation O(1) amortized."""
+    _work_prefix: str = field(init=False, repr=False, compare=False)
+    """Per-instance namespace for `ctx.in_flight` work IDs, kept out of model-visible task IDs."""
     _adopted: dict[str, _TrackedCall] = field(
         default_factory=dict[str, _TrackedCall], init=False, repr=False, compare=False
     )
@@ -813,6 +819,14 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     """Whether a call has failed with an error that ends the run, which the registry raises after the step."""
     _warned_foreground: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run has warned that its tools run in the foreground, because it can't run them in the background."""
+
+    def __post_init__(self) -> None:
+        if self.id == 'background_tools':
+            self._work_prefix = ''
+        elif self.id is not None:
+            self._work_prefix = f'{self.id}:'
+        else:
+            self._work_prefix = f'{_KIND}:{next(_ANONYMOUS_WORK_PREFIX)}:'
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None] | None:
         return _instructions if self.model_facing else None
@@ -996,20 +1010,14 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         tool_name = call.tool_name
         dispatched = (ctx.run_step, _position_in_response(ctx, call))
 
-        # The model-visible task ID stays the call's, but the work needs an ID none of the run's live work has,
-        # as a call ID can repeat. Checked in O(1) against `_work_ids`, so dispatching many calls stays linear.
+        # The model-visible task ID stays the call's, while the work ID is namespaced to this capability instance
+        # and checked in O(1) against `_work_ids`, so dispatching many calls stays linear without collisions.
+        work_id = self._next_work_id(task_id)
         action: Callable[[], Awaitable[Any]] = adopted.scoped.result if adopted is not None else partial(handler, args)
         execute = partial(_execute_traced, ctx, call, action)
-        work_id, work = self._allocate_work(
-            task_id,
-            lambda candidate: ctx.in_flight.start(
-                self._background_run(ctx, call, execute, dispatched, candidate),
-                kind=_KIND,
-                name=tool_name,
-                id=candidate,
-                on_end='drain',
-            ),
-        )
+        run = self._background_run(ctx, call, execute, dispatched, work_id)
+        work = ctx.in_flight.start(run, kind=_KIND, name=tool_name, id=work_id, on_end='drain')
+        self._work_ids.add(work_id)
         if adopted is not None:
             adopted.cancel_work = work.cancel
             self._adopted[work_id] = adopted
@@ -1019,25 +1027,16 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self._started = True
         return _background_receipt(tool_name, task_id)
 
-    def _allocate_work(
-        self, task_id: str, create: Callable[[str], InFlightWork[None]]
-    ) -> tuple[str, InFlightWork[None]]:
-        """Allocate an unused work ID in O(1) without scanning `ctx.in_flight.live()`."""
+    def _next_work_id(self, task_id: str) -> str:
+        """Pick an unused work ID in O(1) within this capability instance's namespace."""
+        base = f'{self._work_prefix}{task_id}'
         repeats = self._work_id_next.get(task_id, 0)
         while True:
-            work_id = task_id if repeats == 0 else f'{task_id}#{repeats}'
+            work_id = base if repeats == 0 else f'{base}#{repeats}'
             repeats += 1
-            if work_id in self._work_ids:
-                continue
-            try:
-                work = create(work_id)
-            except UserError as exc:
-                if 'already running in this run' not in str(exc):
-                    raise
-                continue
-            self._work_id_next[task_id] = repeats
-            self._work_ids.add(work_id)
-            return work_id, work
+            if work_id not in self._work_ids:
+                self._work_id_next[task_id] = repeats
+                return work_id
 
     def _start_detached(
         self,
@@ -1059,12 +1058,9 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             if detached_task is not None and not detached_task.done():  # pragma: no branch
                 detached_task.cancel()
 
-        work_id, work = self._allocate_work(
-            task_id,
-            lambda candidate: ctx.in_flight.register(
-                kind=_KIND, name=tool_name, id=candidate, on_end='detach', cancel=cancel_detached
-            ),
-        )
+        work_id = self._next_work_id(task_id)
+        work = ctx.in_flight.register(kind=_KIND, name=tool_name, id=work_id, on_end='detach', cancel=cancel_detached)
+        self._work_ids.add(work_id)
         adopted.cancel_work = cancel_detached
         detached_task = asyncio.create_task(
             _run_detached_call(ctx, call, adopted), name=f'background_tool_detached {work_id}'
