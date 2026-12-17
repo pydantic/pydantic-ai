@@ -1451,7 +1451,7 @@ CASES: dict[str, CapabilityCase] = {
     'RestateChangedInstructions': CapabilityCase(
         Anonymous('only a request hook; two would each enqueue the same restatement')
     ),
-    'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
+    'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would state the same key')),
     'ResetCompaction': CapabilityCase(
         Combines(
             'two would each clear the history, the second clearing what the first just kept',

@@ -4,35 +4,40 @@ from __future__ import annotations
 
 import shutil
 from collections.abc import AsyncIterator, Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai import Agent, RunContext, StructuredContent
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, LocalWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
+    CompactionPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
-    TextPart,
+    OperatorSource,
+    SystemPromptPart,
+    TextContent,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
     WorkspaceSource,
 )
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import FileEntry, LocalWorkspaceBackend, Workspace, WorkspaceError
 from pydantic_ai_harness import FileSystem, ReportStaleFiles
-from pydantic_ai_harness.report_stale_files import StaleFilesPart
-from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
+from pydantic_ai_harness.report_stale_files import StaleFilesState
+from pydantic_ai_harness.report_stale_files._capability import StaleFilesPart
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.file_system.test_windows_paths import DriveBackend
 
@@ -46,14 +51,14 @@ CHANGED = (
 )
 
 
-def _notices(messages: list[ModelMessage]) -> list[list[str]]:
-    """The stale-file notices each model request carried, one list per request."""
-    requests: list[list[str]] = [[]]
+def _notices(messages: list[ModelMessage]) -> list[list[str | None]]:
+    """The stale-file statements each model request recorded, one list per request: `None` for a withdrawal."""
+    requests: list[list[str | None]] = [[]]
     for message in messages:
         if isinstance(message, ModelResponse):
             requests.append([])
             continue
-        requests[-1].extend(part.content for part in message.parts if isinstance(part, StaleFilesPart))
+        requests[-1].extend(part.text for part in message.parts if isinstance(part, StaleFilesState))
     return requests[:-1]
 
 
@@ -129,8 +134,7 @@ _LIST = ToolCallPart('list_directory', {'path': '.'})
 
 
 class TestReportStaleFiles:
-    @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
-    async def test_changed_file_is_reported_until_read_again(self, tmp_path: Path) -> None:
+    async def test_changed_file_is_stated_once_and_withdrawn_when_read_again(self, tmp_path: Path) -> None:
         config = tmp_path / 'config.py'
         config.write_text('A = 1\n')
         agent = _agent(
@@ -142,8 +146,8 @@ class TestReportStaleFiles:
             (None, 'done'),
         )
         result = await agent.run('go')
-        notice = f'{CHANGED}\n- `config.py`'
-        assert _notices(result.all_messages()) == [[], [], [notice], [notice], []]
+        # Unchanged on the fourth request, so nothing is added; the re-read on the fifth withdraws it.
+        assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `config.py`'], [], [None]]
 
     async def test_own_writes_and_edits_are_not_reported(self, tmp_path: Path) -> None:
         (tmp_path / 'notes.md').write_text('Sunny.\n')
@@ -158,7 +162,6 @@ class TestReportStaleFiles:
         result = await agent.run('go')
         assert _notices(result.all_messages()) == [[], [], [], [], [f'{CHANGED}\n- `new.md`']]
 
-    @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
     async def test_deleted_file_is_reported_once(self, tmp_path: Path) -> None:
         (tmp_path / 'old.py').write_text('x = 1\n')
         agent = _agent(
@@ -173,7 +176,6 @@ class TestReportStaleFiles:
             [[], [], ['These files you read or wrote were deleted from the workspace:\n- `old.py`'], []]
         )
 
-    @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
     async def test_file_replaced_by_a_directory_is_reported_deleted_once(self, tmp_path: Path) -> None:
         target = tmp_path / 'data.txt'
         target.write_text('one\n')
@@ -194,7 +196,8 @@ class TestReportStaleFiles:
             (None, 'done'),
         )
         result = await agent.run('go')
-        assert _notices(result.all_messages()) == [[], [], [f'{DELETED}\n- `data.txt`'], []]
+        # Back as a file the model hasn't seen, so it goes from deleted to changed.
+        assert _notices(result.all_messages()) == [[], [], [f'{DELETED}\n- `data.txt`'], [f'{CHANGED}\n- `data.txt`']]
 
     async def test_paths_are_named_as_the_file_tools_take_them(self, tmp_path: Path) -> None:
         """The working directory is inside the `FileSystem` root, so event paths are relative to a different root."""
@@ -401,7 +404,6 @@ These files you read or wrote were deleted from the workspace:
         result = await agent.run('go')
         assert _notices(result.all_messages()) == [[], [], []]
 
-    @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
     async def test_deleted_link_read_through_is_reported_once(self, tmp_path: Path) -> None:
         (tmp_path / 'target.txt').write_text('one\n')
         link = tmp_path / 'link.txt'
@@ -467,9 +469,22 @@ These files you read or wrote were deleted from the workspace:
             for message in result.all_messages()
             if isinstance(message, ModelRequest)
             for part in message.parts
-            if isinstance(part, StaleFilesPart)
+            if isinstance(part, StaleFilesState)
         ]
-        assert [(part.source.authority, part.changed, part.deleted) for part in parts] == [('none', ('config.py',), ())]
+        assert [(part.source.authority, part.content) for part in parts] == snapshot(
+            [
+                (
+                    'none',
+                    StructuredContent(
+                        content="""\
+These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. Read them again before relying on them or editing them:
+- `config.py`\
+""",
+                        value={'changed': ['config.py'], 'deleted': []},
+                    ),
+                )
+            ]
+        )
         assert [part.source.path for part in parts if isinstance(part.source, WorkspaceSource)] == ['config.py']
 
     async def test_file_the_workspace_fails_to_resolve_after_a_read_is_not_tracked(self, tmp_path: Path) -> None:
@@ -575,16 +590,99 @@ These files you read or wrote were deleted from the workspace:
 
     async def test_run_without_a_conversation_id_keeps_its_own_observations(self, tmp_path: Path) -> None:
         capability = await _observed(tmp_path)
-        request: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('go')])]
-        assert await _enqueued(capability, tmp_path, None, request) == []
-        assert await _enqueued(capability, tmp_path, 'observed', request) == [f'{CHANGED}\n- `config.py`']
+        assert await _stated(capability, tmp_path, None) is None
+        assert await _stated(capability, tmp_path, 'observed') == f'{CHANGED}\n- `config.py`'
 
-    async def test_provider_resume_turn_gets_no_notice(self, tmp_path: Path) -> None:
-        capability = await _observed(tmp_path)
-        resume: list[ModelMessage] = [ModelResponse(parts=[TextPart('prior')])]
-        assert await _enqueued(capability, tmp_path, 'observed', resume) == []
-        request: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('go')])]
-        assert await _enqueued(capability, tmp_path, 'observed', request) == [f'{CHANGED}\n- `config.py`']
+    async def test_deleted_file_is_stated_until_written_again(self, tmp_path: Path) -> None:
+        (tmp_path / 'old.py').write_text('x = 1\n')
+        agent = _agent(
+            tmp_path,
+            (None, _read('old.py')),
+            (lambda: (tmp_path / 'old.py').unlink(), _LIST),
+            (None, ToolCallPart('write_file', {'path': 'old.py', 'content': 'x = 2\n'})),
+            (None, 'done'),
+        )
+        result = await agent.run('go')
+        assert _notices(result.all_messages()) == [[], [], [f'{DELETED}\n- `old.py`'], [None]]
+        assert StaleFilesState.current(result.all_messages(), 'stale_files') is None
+
+    async def test_unchanged_stale_files_add_nothing_on_a_later_run(self, tmp_path: Path) -> None:
+        config = tmp_path / 'config.py'
+        config.write_text('A = 1\n')
+        agent = _agent(tmp_path, (None, _read('config.py')), (None, 'done'), (None, 'done again'), (None, 'still'))
+        first = await agent.run('go')
+        config.write_text('A = 2\n')
+        second = await agent.run('again', message_history=first.all_messages())
+        third = await agent.run('and again', message_history=second.all_messages())
+        assert _notices(third.all_messages()) == [[], [], [f'{CHANGED}\n- `config.py`'], []]
+        current = StaleFilesState.current(third.all_messages(), 'stale_files')
+        assert current is not None
+        assert isinstance(current.content, StructuredContent)
+        assert current.content.value == {'changed': ['config.py'], 'deleted': []}
+
+    async def test_stale_files_are_stated_again_after_a_compaction(self, tmp_path: Path) -> None:
+        @dataclass
+        class CompactOnce(AbstractCapability[None]):
+            """Compacts the history down to the latest exchange before the request it's asked for."""
+
+            compact: bool = False
+
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                if self.compact:
+                    ctx.request_compaction()
+                return request_context
+
+            async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult:
+                part = CompactionPart(content='Summary.')
+                return CompactionResult(
+                    messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='summary'
+                )
+
+        config = tmp_path / 'config.py'
+        config.write_text('A = 1\n')
+        received: list[list[ModelMessage]] = []
+        reads = iter([True])
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            received.append(messages)
+            if next(reads, False):
+                yield {0: DeltaToolCall(name='read_file', json_args='{"path": "config.py"}')}
+            else:
+                yield 'done'
+
+        compact_once = CompactOnce()
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            deps_type=type(None),
+            capabilities=[LocalWorkspace(tmp_path), FileSystem(), ReportStaleFiles(), compact_once],
+        )
+        first = await agent.run('go')
+        config.write_text('A = 2\n')
+        second = await agent.run('again', message_history=first.all_messages())
+        compact_once.compact = True
+        await agent.run('and again', message_history=second.all_messages())
+
+        notice = f'{CHANGED}\n- `config.py`'
+        assert notice in _text(received[2][-1])
+        # The compaction summarized the request that held the statement, and the model is sent it again.
+        summary, *_, latest = received[3]
+        assert isinstance(summary, ModelRequest) and isinstance(summary.parts[0], CompactionPart)
+        assert notice not in ''.join(_text(m) for m in received[3][:-1] if isinstance(m, ModelRequest))
+        assert notice in _text(latest)
+
+    def test_histories_with_the_old_notice_still_load(self) -> None:
+        with pytest.warns(PydanticAIDeprecationWarning, match='`StaleFilesPart` is no longer sent'):
+            from pydantic_ai_harness.report_stale_files import StaleFilesPart as Deprecated
+        assert Deprecated is StaleFilesPart
+        old = StaleFilesPart(
+            content=f'{CHANGED}\n- `config.py`', source=OperatorSource(), scope='request', changed=('config.py',)
+        )
+        stored = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[old])])
+        [loaded] = ModelMessagesTypeAdapter.validate_json(stored)
+        assert isinstance(loaded, ModelRequest)
+        assert [type(part) for part in loaded.parts] == [StaleFilesPart]
 
     def test_limits_must_be_positive(self) -> None:
         with pytest.raises(ValueError, match=r'`max_tracked_files` must be at least 1\.'):
@@ -593,6 +691,21 @@ These files you read or wrote were deleted from the workspace:
             ReportStaleFiles[None](max_reported_files=0)
         with pytest.raises(ValueError, match=r'`max_checked_bytes` must be at least 1\.'):
             ReportStaleFiles[None](max_checked_bytes=0)
+
+
+def _text(message: ModelMessage) -> str:
+    """The text of the request parts the model was sent, as `prepare_messages` rendered them."""
+    assert isinstance(message, ModelRequest)
+    texts: list[str] = []
+    for part in message.parts:
+        if isinstance(part, SystemPromptPart):
+            texts.append(part.content)
+        elif isinstance(part, UserPromptPart):
+            if isinstance(part.content, str):
+                texts.append(part.content)
+            else:
+                texts.extend(item.content for item in part.content if isinstance(item, TextContent))
+    return ''.join(texts)
 
 
 def _ctx(tmp_path: Path, conversation_id: str | None) -> RunContext[None]:
@@ -618,16 +731,9 @@ async def _observed(tmp_path: Path) -> ReportStaleFiles[None]:
     return capability
 
 
-async def _enqueued(
-    capability: ReportStaleFiles[None], tmp_path: Path, conversation_id: str | None, messages: list[ModelMessage]
-) -> list[str]:
-    """The notices a run of `conversation_id` enqueues before a request whose history is `messages`."""
+async def _stated(capability: ReportStaleFiles[None], tmp_path: Path, conversation_id: str | None) -> str | None:
+    """What a run of `conversation_id` states before a request: the statement's text, or `None` for nothing stale."""
     ctx = _ctx(tmp_path, conversation_id)
     run = await capability.for_run(ctx)
-    enqueued: list[object] = []
-    ctx.enqueue = lambda *content, priority='asap', placement='append': enqueued.extend(content)
-    request_context = ModelRequestContext(
-        model=TestModel(), messages=messages, model_settings=None, model_request_parameters=ModelRequestParameters()
-    )
-    assert await run.before_model_request(ctx, request_context) is request_context
-    return [part.content for part in enqueued if isinstance(part, StaleFilesPart)]
+    statement = (await run.get_state(ctx))['stale_files']
+    return None if statement is None else statement.text
