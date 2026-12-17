@@ -12,42 +12,12 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).parent.parent
+from ._outbound_sites import GUARDED_HTTP_CLIENTS, REPO_ROOT, dotted, imported_names, parse
+
 SOURCE_ROOTS = {
     'pydantic_ai': REPO_ROOT / 'pydantic_ai_slim' / 'pydantic_ai',
     'pydantic_ai_harness': REPO_ROOT / 'src' / 'pydantic_ai_harness' / 'pydantic_ai_harness',
 }
-
-_HTTPX_CONVENIENCE_CALLS = ('get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'request', 'stream')
-
-GUARDED_HTTP_CLIENTS = frozenset(
-    {
-        'httpx2.AsyncClient',
-        'httpx2.Client',
-        'httpx2.AsyncHTTPTransport',
-        'httpx2.HTTPTransport',
-        *(f'httpx2.{fn}' for fn in _HTTPX_CONVENIENCE_CALLS),
-        'httpx.AsyncClient',
-        'httpx.Client',
-        'httpx.AsyncHTTPTransport',
-        'httpx.HTTPTransport',
-        *(f'httpx.{fn}' for fn in _HTTPX_CONVENIENCE_CALLS),
-        'httpcore2.AsyncConnectionPool',
-        'httpcore2.ConnectionPool',
-        'httpcore2.AsyncHTTPProxy',
-        'httpcore2.HTTPProxy',
-        'httpcore2.AsyncSOCKSProxy',
-        'httpcore2.SOCKSProxy',
-        'urllib.request.urlopen',
-        'urllib.request.urlretrieve',
-        'aiohttp.ClientSession',
-        'pydantic_ai._http.create_async_httpx2_client',
-        'pydantic_ai.models.create_async_httpx2_client',
-        'pydantic_ai.models.create_async_http_client',
-        'pydantic_ai.models.cached_async_http_client',
-    }
-)
-"""Calls that open an outbound HTTP connection, build an HTTP client, or construct a transport that does."""
 
 REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     'pydantic_ai/_http.py': '`create_async_httpx2_client` is the factory every reviewed client is built with.',
@@ -96,53 +66,16 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
 }
 
 
-def _resolve_relative_module(package_parts: tuple[str, ...], level: int, module: str | None) -> str:
-    """Resolve a `from ..sub import name` target against `package_parts`."""
-    anchor = package_parts[: len(package_parts) - level + 1]
-    return '.'.join([*anchor, *(module.split('.') if module else [])])
-
-
-def _imported_names(tree: ast.Module, package_parts: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
-    """Map every bound name to the dotted path it stands for, including relative `from ._http import ...` imports."""
-    modules: dict[str, str] = {}
-    names: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                # `import urllib.request` binds `urllib`, while `import x as y` binds `y` to the whole path.
-                target = alias.name if alias.asname else alias.name.split('.')[0]
-                modules[alias.asname or target] = target
-        elif isinstance(node, ast.ImportFrom):
-            base = (
-                _resolve_relative_module(package_parts, node.level, node.module) if node.level else (node.module or '')
-            )
-            for alias in node.names:
-                names[alias.asname or alias.name] = f'{base}.{alias.name}'
-    return modules, names
-
-
-def _dotted(node: ast.AST, modules: dict[str, str], names: dict[str, str]) -> str | None:
-    """The dotted path a call's target names, following the module's imports, or `None` when it isn't a name."""
-    attributes: list[str] = []
-    while isinstance(node, ast.Attribute):
-        attributes.append(node.attr)
-        node = node.value
-    if not isinstance(node, ast.Name):
-        return None
-    root = names.get(node.id) or modules.get(node.id, node.id)
-    return '.'.join([root, *reversed(attributes)])
-
-
 def _calls(path: Path, package_parts: tuple[str, ...]) -> set[str]:
     """Every dotted name this module calls."""
-    tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
-    modules, names = _imported_names(tree, package_parts)
+    tree = parse(path)
+    modules, names = imported_names(tree, package_parts)
     called: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            dotted = _dotted(node.func, modules, names)
-            if dotted is not None:
-                called.add(dotted)
+            target = dotted(node.func, modules, names)
+            if target is not None:
+                called.add(target)
     return called
 
 
