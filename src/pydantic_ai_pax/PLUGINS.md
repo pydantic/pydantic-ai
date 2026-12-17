@@ -1930,7 +1930,10 @@ Drag over the question, its header, or an option, or double- or triple-click one
 select text; releasing copies it to the clipboard without choosing an answer. Transcript
 text remains selectable too.
 `/plugins disable ask_user` takes the tool away, and a session without a terminal, such as
-`pax --web` or piped output, never gets it. While the [`web` plugin](#web-this-session-in-your-browser)
+`pax --web` or piped output, never gets it. Settings: `questions` (default `true`; `false` keeps the
+approval picker but offers no `ask_user_question`, for a session nobody watches) and
+`question_timeout_seconds` (default empty, wait for an answer; harness `AskUser.timeout`, which never
+applies to approvals). While the [`web` plugin](#web-this-session-in-your-browser)
 is loaded, it asks the questions instead, in the browser and this picker at once.
 
 The same picker asks about the calls [`/permissions`](docs/reference.md#permissions) holds: the plugin also binds
