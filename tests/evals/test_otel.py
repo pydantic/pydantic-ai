@@ -285,6 +285,7 @@ async def test_span_node_matches_json_serialized_attributes():
             numeric_str='42',
             bool_str='true',
             deep_str='[' * 10000 + ']' * 10000,
+            big_int_str='{"a": ' + '1' * 5_000 + '}',
         ):
             pass
 
@@ -318,6 +319,8 @@ async def test_span_node_matches_json_serialized_attributes():
 
     # A pathologically nested stored string doesn't crash matching
     assert not node.matches(SpanQuery(has_attributes={'deep_str': [1]}))
+    # Nor does one holding an integer past the digit limit
+    assert not node.matches(SpanQuery(has_attributes={'big_int_str': {'a': 1}}))
 
 
 async def test_span_node_matches_native_sequence_attributes():

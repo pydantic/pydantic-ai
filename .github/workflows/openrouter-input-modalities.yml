@@ -11,7 +11,7 @@ name: OpenRouter input modalities
 # most. It isn't set to auto-merge: the data comes from outside the repository, and a model whose
 # flags flip changes what is sent to it, so a maintainer reviews the diff.
 #
-# This follows `clai2-web-bundle.yml`: `main` takes changes only through the merge queue, so this opens
+# This follows `pax-web-bundle.yml`: `main` takes changes only through the merge queue, so this opens
 # a pull request rather than pushing, with a `pydantic-docs` App installation token, because GitHub
 # starts no workflow runs for a pull request opened with GITHUB_TOKEN. The script reads data from the
 # network, so it runs in a job of its own with no credentials and hands the snapshot over as an artifact.

@@ -10,6 +10,7 @@ from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
 from pydantic_ai import Agent, UserError
 from pydantic_ai.computer_use import ComputerReturnPart
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness.computer_use import ComputerUse
 from pydantic_ai_harness.opensandbox_sandbox import OpenSandbox, OpenSandboxBackend
 
@@ -80,6 +81,24 @@ async def test_a_desktop_sandbox_reattaches_with_its_display(
     (start,) = display.starts
     assert start.endswith(' sh 1440x900')
     assert OpenSandbox(connection=server.connection, working_dir=working_dir).backend(ref).display is None
+
+
+async def test_an_x_server_outside_the_sandbox_on_its_display_stops_the_start(
+    server: FakeOpenSandbox, working_dir: str
+) -> None:
+    refusal = 'another X server, outside this sandbox, already uses display :1'
+
+    def other_x_server(command: str, timeout: float | None) -> tuple[str, str, int]:
+        # Only the start runs: its probe of the abstract socket finds the other server and refuses.
+        assert 'Xvfb' in command and '/proc/net/unix' in command
+        return '', f'{refusal} through a network namespace the sandbox shares\n', 1
+
+    server.display = other_x_server
+    backend = _backend(server, working_dir, desktop=True)
+
+    with pytest.raises(WorkspaceUnavailableError, match=f'Could not start the display in .*: {refusal}'):
+        await full_display(backend).screenshot()
+    await backend.aclose()
 
 
 async def test_a_desktop_capability_runs_the_computer_tool_without_exposing_a_port(

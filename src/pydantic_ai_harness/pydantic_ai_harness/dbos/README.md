@@ -50,5 +50,9 @@ async def answer(question: str) -> str:
     return result.output
 ```
 
-The [DBOS docs](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/) cover tools with
+The [DBOS docs](https://pydantic.dev/docs/ai/harness/dbos/) cover tools with
 side effects, step configuration, child workflows, streaming, and the rest of the integration.
+
+## Telemetry
+
+`DBOSDurability` emits no spans of its own. Pydantic AI's agent run, model request, and tool spans come from core, and DBOS records the workflow and step history. The integration is the one in [`pydantic_ai.durable_exec.dbos`](https://github.com/pydantic/pydantic-ai/tree/main/pydantic_ai_slim/pydantic_ai/durable_exec/dbos/), re-exported here.

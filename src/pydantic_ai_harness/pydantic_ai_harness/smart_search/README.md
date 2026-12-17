@@ -105,8 +105,10 @@ Each search opens a `smart search` span under its tool call, on the run's tracer
 | `smart_search.query` | the query, only when the run includes content in traces |
 
 A failed search records no exception on this span; the enclosing tool span reports it, redacted by the run's
-`include_content`. The judge runs themselves are not instrumented, as their prompts carry source, but their usage
-is added to the run's.
+`include_content`. The judge runs are traced under the host run's instrumentation and `include_content` setting (and
+not at all when the host run isn't instrumented), and their usage is added to the run's. Inside a durable engine
+worker, such as a Temporal activity, the run's capabilities are not available, so the judge runs follow the worker's
+own instrumentation, recording content only if the run allowed it.
 
 See the [Smart Search docs](https://pydantic.dev/docs/ai/harness/smart-search/) for the search
 pipeline, the result shape, choosing the judge, usage limits, caching and tuning `threshold`.

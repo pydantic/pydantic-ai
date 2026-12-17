@@ -266,6 +266,15 @@ _DESKTOP_LOG = '/tmp/pydantic-ai-desktop.log'
 _FAILED_DESKTOP_INSTALL_FILE = '/tmp/pydantic-ai-desktop-install-failed'
 """The desktop programs whose install failed, so later starts skip `apt-get` while the same ones are missing."""
 
+_STARTED_BEFORE_DIR = f'/tmp/.pydantic-ai-display-{DISPLAY_NUMBER}-started'
+"""Made once a start script has an X server running, so a later script that starts one knows it replaces another.
+
+It's kept in the environment, so every backend object on it, such as one per durable step, finds it. A directory,
+because `mkdir` doesn't follow a symlink."""
+
+DISPLAY_RESTARTED = 'pydantic-ai-display-restarted'
+"""What a start script prints when it started an X server where one ran before, so the windows open on it are gone."""
+
 _PANEL_SHOWS = 'xdotool search --onlyvisible --class tint2 >/dev/null 2>&1'
 
 
@@ -394,6 +403,8 @@ def start_display_script(xvfb_log: str, *, with_desktop: bool = True) -> str:
 
     It takes `TAKE_START_LOCK` and holds it until the script exits, so anything the script starts in the background must
     close it with `9>&-`.
+
+    It prints `DISPLAY_RESTARTED` when it starts an X server after an earlier start script saw one in the environment.
     """
     return (
         # Read the X lock instead of asking for an X server. With a shared network, such as Docker's `--network host`,
@@ -461,8 +472,11 @@ def start_display_script(xvfb_log: str, *, with_desktop: bool = True) -> str:
         # file in /tmp/.X11-unix.
         f'setsid Xvfb {DISPLAY} -screen 0 "$1"x24 -nolisten tcp -nolisten local -noreset >/dev/null 2>{xvfb_log} 8>&- 9>&- & '
         + wait_until_ready_script('xdotool getdisplaygeometry >/dev/null 2>&1', '$!', 'the X server', xvfb_log)
-        + 'fi; '
-        + (_START_DESKTOP_PROGRAMS if with_desktop else '')
+        # An X server ran here before, so the windows open on it are gone.
+        + f'if [ -e {_STARTED_BEFORE_DIR} ] || [ -L {_STARTED_BEFORE_DIR} ]; then echo {DISPLAY_RESTARTED}; fi; '
+        'fi; '
+        # Also made for an X server the script found running, such as the image's own, so one replacing it counts.
+        f'mkdir {_STARTED_BEFORE_DIR} 2>/dev/null || true; ' + (_START_DESKTOP_PROGRAMS if with_desktop else '')
     )
 
 
@@ -491,7 +505,7 @@ def x11_display(
     if size is None:
         return None
 
-    async def start() -> None:
+    async def start() -> bool:
         width, height = size
         # Always on `DISPLAY`, whatever the backend's own env sets, so it checks the X server the actions go to.
         argv = ['sh', '-c', start_script, 'sh', f'{width}x{height}']
@@ -500,6 +514,7 @@ def x11_display(
             raise WorkspaceUnavailableError(
                 f'Could not start the display in {describe_environment()}: {(result.stderr or result.stdout).strip()}'
             )
+        return DISPLAY_RESTARTED in result.stdout.splitlines()
 
     return LazyDisplay(X11DisplayDriver(run_command), start)
 

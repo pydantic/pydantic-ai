@@ -13,6 +13,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai_harness.compaction import ClampOversizedMessages, ClearToolResults
@@ -91,15 +92,18 @@ async def test_cleared_tool_inputs_reach_the_model(
         f'Call `save` once, with `text` set to {LINES}, separated by newlines. '
         'Do not write the lines as text. After the tool returns, reply `OK`.'
     )
-    clear = ClearToolResults(keep_pairs=0, clear_tool_inputs=True, max_messages=1)
-    second = await Agent(model, tools=[save], capabilities=[clear]).run(ASK, message_history=first.all_messages())
+    clear = ClearToolResults(keep_pairs=0, clear_tool_inputs=True)
+    second = await Agent(model, tools=[save], capabilities=[CompactionThreshold(tokens=1), clear]).run(
+        ASK, message_history=first.all_messages()
+    )
 
     assert second.response.usage.input_tokens < first.response.usage.input_tokens / 2
     assert second.output == snapshot('0')
     assert _input_shape(request_capture.body('/responses', 2)) == snapshot(
         [
             ('user', False),
-            ('reasoning', True),
+            ('user', False),
+            ('system', False),
             ('function_call', False),
             ('function_call_output', False),
             ('message', True),

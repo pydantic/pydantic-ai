@@ -23,9 +23,9 @@ REPO = 'pydantic/pydantic-ai'
 PREFIX = 'test-durations-3.12-all-extras-'
 CREATED_AT = '2026-10-09T12:00:00Z'
 CURRENT_RUN_PATH = f'repos/{REPO}/actions/runs/999'
-HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C{CREATED_AT}&per_page=20'
+HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C{CREATED_AT}&per_page=100'
 BASELINES: list[tuple[str, int]] = [
-    ('3.11-all-extras', 3),
+    ('3.11-all-extras', 4),
     ('3.11-lowest-versions', 2),
     ('3.12-all-extras', 2),
     ('3.12-lowest-versions', 2),
@@ -126,8 +126,8 @@ def test_batch_fetch_shares_reads_and_preserves_outputs(
     single_paths = Counter(api.paths)
     assert single_paths[CURRENT_RUN_PATH] == single_paths[HISTORY_PATH] == 9
     assert single_paths[f'repos/{REPO}/actions/runs/200/artifacts?per_page=100'] == 9
-    assert sum(path.endswith('/zip') for path in api.paths) == 19
-    assert len(api.paths) == 46
+    assert sum(path.endswith('/zip') for path in api.paths) == 20
+    assert len(api.paths) == 47
 
     api.paths.clear()
     api.rate_limit_paths.clear()
@@ -141,8 +141,8 @@ def test_batch_fetch_shares_reads_and_preserves_outputs(
     batch_paths = Counter(api.paths)
     assert batch_paths[CURRENT_RUN_PATH] == batch_paths[HISTORY_PATH] == 1
     assert batch_paths[f'repos/{REPO}/actions/runs/200/artifacts?per_page=100'] == 1
-    assert sum(path.endswith('/zip') for path in api.paths) == 19
-    assert len(api.paths) == 22
+    assert sum(path.endswith('/zip') for path in api.paths) == 20
+    assert len(api.paths) == 23
     assert {path.name for path in batch.iterdir()} == {f'{name}.json' for name, _ in BASELINES}
     for name, shards in BASELINES:
         expected: dict[str, float] = {
@@ -364,7 +364,7 @@ def test_fetch_merges_shards_of_newest_complete_main_run():
     )
     assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api) == (200, {'a': 1.0, 'b': 2.0})
     assert api.paths[0] == (
-        f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C2026-10-09T12:00:00Z&per_page=20'
+        f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C2026-10-09T12:00:00Z&per_page=100'
     )
 
 

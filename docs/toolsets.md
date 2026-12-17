@@ -610,7 +610,7 @@ _(This example is complete, it can be run "as is")_
 
 [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] also accepts `defer_loading=True` in its constructor to mark all tools for deferred loading. It applies to `Tool` instances too; only a function added with `defer_loading=False` opts out. For other toolsets, call [`.defer_loading()`][pydantic_ai.toolsets.AbstractToolset.defer_loading] — pass a list of tool names to hide only specific tools, or `None` (the default) to hide all.
 
-```python {title="deferred_loading_toolset.py" lint="skip" test="skip"}
+```python {title="deferred_loading_toolset.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 
@@ -984,7 +984,7 @@ Toolsets support lifecycle hooks for per-run isolation and per-step state manage
 
 ### Custom toolsets and durable execution
 
-The [durable execution](durable_execution/overview.md) integrations wrap the toolset types they know: [`MCPToolset`][pydantic_ai.mcp.MCPToolset] and dynamic toolsets on all three engines, and [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] tool calls on Temporal (an activity) and Prefect (a task), while DBOS runs function tools in workflow code unless you decorate them with `@DBOS.step`. A custom toolset is not one of those types, so its own `get_tools()` and `call_tool()` run in workflow or flow code rather than inside an activity, step, or task. Each engine's page has the details for function tools: [Temporal](durable_execution/temporal.md), [DBOS](durable_execution/dbos.md), [Prefect](durable_execution/prefect.md).
+The [durable execution](durable_execution/overview.md) integrations wrap the toolset types they know: [`MCPToolset`][pydantic_ai.mcp.MCPToolset] and dynamic toolsets on all three engines, and [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] tool calls on Temporal (an activity) and Prefect (a task), while DBOS runs function tools in workflow code unless you decorate them with `@DBOS.step`. A custom toolset is not one of those types, so its own `get_tools()` and `call_tool()` run in workflow or flow code rather than inside an activity, step, or task. Each engine's page has the details for function tools: [Temporal](harness/temporal.md), [DBOS](harness/dbos.md), [Prefect](harness/prefect.md).
 
 If your custom toolset is pure, with tool listing and calling that perform no I/O and are deterministic given the run context, that's fine, and it works with all three engines as is.
 
@@ -1066,7 +1066,7 @@ If you'd like to use tools or a [toolkit](https://python.langchain.com/docs/conc
 
 You will need to install the `langchain-community` package and any others required by the tools in question.
 
-```python {test="skip" typecheck="skip - langchain-community is not installed in the test environment"}
+```python {test="skip - needs langchain-community, which the docs tests do not install" typecheck="skip - langchain-community is not installed in the test environment"}
 from langchain_community.agent_toolkits import SlackToolkit
 
 from pydantic_ai import Agent
@@ -1085,7 +1085,7 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 
 You will need to install the `pydantic-ai-ejentum` package and set your Ejentum API key in the `EJENTUM_API_KEY` environment variable (free and paid tiers at <https://ejentum.com/pricing>), or pass `api_key=` to the constructor.
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs pydantic-ai-ejentum, which the docs tests do not install" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_ejentum import EjentumToolset
 

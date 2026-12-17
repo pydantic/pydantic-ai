@@ -209,7 +209,10 @@ async def test_fast_command_tracks_active_model(tmp_path: Path, model: str | Non
         ['on', 'off', 'ultrafast'] if available else []
     )
     assert list(shell.commands.get_completions(Document('/fast on '), CompleteEvent())) == []
-    assert not shell.commands.runs_during_turn('/fast')
+    assert shell.commands.runs_during_turn('/fast') is available
+    assert shell.commands.runs_during_turn('/fast on') is available
+    assert shell.commands.runs_during_turn('/fast off') is available
+    assert shell.commands.runs_during_turn('/fast ultrafast') is available
     if not available:
         with pytest.raises(ValueError, match='Unknown command /fast'):
             await shell.commands.execute_async('/fast')

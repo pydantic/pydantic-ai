@@ -36,7 +36,6 @@ from pydantic_ai.models.function import (
     FunctionModel,
 )
 from pydantic_ai.providers.anthropic import AnthropicProvider
-from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.compaction import (
     CompactionReceiptPart,
     ResetCompaction,
@@ -47,12 +46,9 @@ from pydantic_ai_harness.compaction import (
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
 from ..append_only import OneCallPerResponse, drain_events
-from .test_capability_routes import RouteRun, _built  # pyright: ignore[reportPrivateUsage]
+from .capability_runs import RouteRun, build_lowered
+from .compaction._compact import compacted
 from .test_history_transformations import NativeRun, Transform, Transformation
-
-
-def _context() -> RunContext[None]:
-    return RunContext(deps=None, model=FunctionModel(_summarize), usage=RunUsage(), run_step=1)
 
 
 def _not_standing_prompt(part: ModelRequestPart) -> bool:
@@ -94,7 +90,7 @@ async def _model_fallback_switch(native: RouteRun, directory: Path) -> list[Mode
     """The case rerun with a `FallbackModel` whose primary fails from its second request, so the backup finishes it."""
     assert isinstance(native, NativeRun)
     primary, backup = _failing_primary(native)
-    capabilities, observer = await _built(native.calls, directory)
+    capabilities, observer = await build_lowered(native.calls, directory)
     agent = Agent(FallbackModel(primary, backup), deps_type=type(None), capabilities=[*capabilities, observer])
     result = await agent.run('go', event_stream_handler=drain_events)
     return result.all_messages()
@@ -111,7 +107,7 @@ async def _model_fallback_capability_switch(native: RouteRun, directory: Path) -
     """
     assert isinstance(native, NativeRun)
     primary, backup = _failing_primary(native)
-    capabilities, observer = await _built(native.calls, directory)
+    capabilities, observer = await build_lowered(native.calls, directory)
     agent = Agent(primary, deps_type=type(None), capabilities=[*capabilities, observer, ModelFallback[None](backup)])
     result = await agent.run('go', event_stream_handler=drain_events)
     return result.all_messages()
@@ -127,20 +123,25 @@ def _summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 async def _summarizing(native: RouteRun, directory: Path) -> list[ModelMessage]:
     """`SummarizingCompaction` keeping only the newest message, with a receipt for what it summarized."""
     compaction = SummarizingCompaction[None](model=FunctionModel(_summarize), keep_messages=1, receipts=True)
-    return await compaction.compact(list(native.messages), _context())
+    return await compacted(compaction, list(native.messages), model=FunctionModel(_summarize))
 
 
 async def _sliding_window(native: RouteRun, directory: Path) -> list[ModelMessage]:
     """`SlidingWindowCompaction` keeping only the newest message, with a receipt for what it dropped."""
-    return await SlidingWindowCompaction[None](keep_messages=1, receipts=True).compact(
-        list(native.messages), _context()
-    )
+    return await compacted(SlidingWindowCompaction[None](keep_messages=1, receipts=True), list(native.messages))
 
 
 async def _reset(native: RouteRun, directory: Path) -> list[ModelMessage]:
     """`ResetCompaction` keeping only the newest message, with its notice pointing at an in-memory work log."""
-    reset = ResetCompaction[None](WorkLog[None](InMemoryWorkLogStore()), keep_messages=1)
-    return await reset.compact(list(native.messages), _context())
+    work_log = WorkLog[None](InMemoryWorkLogStore())
+    agent = Agent(
+        FunctionModel(_summarize),
+        deps_type=type(None),
+        capabilities=[work_log, ResetCompaction[None](work_log, keep_messages=1)],
+    )
+    result = await agent.compact_history(list(native.messages), reason='manual')
+    assert result.compactions
+    return result.all_messages()
 
 
 def is_reset_notice(part: ModelRequestPart) -> bool:
@@ -184,7 +185,7 @@ async def run_with_processor(
 ) -> list[ModelMessage]:
     """The case rerun with a `ProcessHistory` capability, which also rewrites the history the run keeps."""
     script = OneCallPerResponse(native.calls.made)
-    capabilities, observer = await _built(native.calls, directory)
+    capabilities, observer = await build_lowered(native.calls, directory)
     capability = ProcessHistory[None](processor)
     agent = Agent(script.model, deps_type=type(None), capabilities=[*capabilities, observer, capability])
     result = await agent.run('go', event_stream_handler=drain_events)
@@ -214,40 +215,34 @@ RUN_LEVEL_TRANSFORMS: dict[Transformation, Transform] = {
         creates_part=lambda part: isinstance(part, CompactionPart) or is_receipt(part),
         # The receipt is the harness's own note about the cut, not replaced content.
         notes=is_receipt,
-        functions=(
-            'pydantic_ai_harness.compaction._summarizing_compaction.SummarizingCompaction.compact',
-            'pydantic_ai_harness.compaction._summarizing_compaction.SummarizingCompaction._insert_receipt',
-        ),
+        functions=('pydantic_ai_harness.compaction._summarizing_compaction.SummarizingCompaction._insert_receipt',),
     ),
     'sliding_window': Transform(
         'sliding_window',
         _sliding_window,
         drops=_not_standing_prompt,
-        creates_part=is_receipt,
-        notes=is_receipt,
-        functions=(
-            'pydantic_ai_harness.compaction._sliding_window_compaction.SlidingWindowCompaction.compact',
-            'pydantic_ai_harness.compaction._sliding_window_compaction.SlidingWindowCompaction._prepend_receipt',
-            'pydantic_ai_harness.compaction._sliding_window_compaction.SlidingWindowCompaction._without_receipts',
-            'pydantic_ai_harness.compaction._sliding_window_compaction.SlidingWindowCompaction._dropped_messages',
-        ),
+        # The note standing in for what it dropped, the receipt with `receipts=True`, at no authority.
+        creates_part=lambda part: isinstance(part, CompactionPart),
+        functions=('pydantic_ai_harness.compaction._sliding_window_compaction._user_content',),
     ),
     'reset': Transform(
         'reset',
         _reset,
         drops=_not_standing_prompt,
-        creates_part=is_reset_notice,
+        # The note saying how much was cleared, at no authority, and the notice pointing at the work log.
+        creates_part=lambda part: isinstance(part, CompactionPart) or is_reset_notice(part),
         notes=is_reset_notice,
         functions=(
-            'pydantic_ai_harness.compaction._reset_compaction.ResetCompaction.compact',
             'pydantic_ai_harness.compaction._reset_compaction.without_reset_parts',
-            'pydantic_ai_harness.compaction._shared.prepend_first_user_message',
+            'pydantic_ai_harness.compaction._reset_compaction._first_user_content',
         ),
     ),
     'compaction_part': Transform(
         'compaction_part',
         _compaction_part,
         drops=_not_standing_prompt,
+        # It adds the provider's compaction block on purpose, and the trim keeps what follows it.
+        compacts=True,
         functions=(
             'pydantic_ai.models.Model._trim_before_compaction',
             'pydantic_ai.models._trim_messages_before_compaction',
@@ -256,6 +251,9 @@ RUN_LEVEL_TRANSFORMS: dict[Transformation, Transform] = {
     'history_processor': Transform(
         'history_processor',
         _history_processor,
-        functions=('pydantic_ai.capabilities.process_history._run_history_processor',),
+        functions=(
+            'pydantic_ai.capabilities.process_history._run_history_processor',
+            'pydantic_ai.capabilities.process_history.ProcessHistory.process_history',
+        ),
     ),
 }

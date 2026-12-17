@@ -4,27 +4,37 @@
 that sends lowered text as a system message, and run a history with text at every authority and in every channel
 through each way `prepare_messages` places system messages.
 
+The all-authorities wire run, at the end, reads the same check at what each provider's adapter builds from such a history: one run in
+which an `'operator'`, a `'user'` and a `'none'` capability all speak, under both profile variants.
+
 Not VCR tests: the check runs inside `Model.prepare_messages`, before any adapter builds a provider request, so no
-recording can observe it.
+recording can observe it, and the wire tests answer each request offline with `capture`.
 """
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
 
+import pydantic_core
 import pytest
 from pydantic_core import ErrorDetails
 
 import pydantic_ai.models as models
+from pydantic_ai import Agent, RunContext
 from pydantic_ai._capability_parts import (
     RenderedCapabilityPart,
     effective_authority,
     lowered_text_in_system_voice,
 )
+from pydantic_ai._file_input import InlinesTextFile
+from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityPart,
+    CapabilitySource,
     CompactionPart,
     DataCapabilityPart,
     ImageUrl,
@@ -35,6 +45,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    OperatorText,
     RetryFeedbackPart,
     RetryInfo,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
@@ -47,12 +58,17 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolResultSource,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
     UserSource,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+
+from .function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
+from .provider_capture import CAPTURED_PROVIDERS, CapturedProvider, capture
 
 USER = 'Please summarize the attached quarterly report for me.'
 TOOL = 'Quarterly revenue grew by eleven percent year over year.'
@@ -98,12 +114,19 @@ def _history() -> list[ModelMessage]:
         ModelResponse(parts=[TextPart('{"summary": "ok"}')]),
         # After the compaction, which supersedes an instruction change before it.
         ModelRequest(
-            parts=[CompactionPart(content=SUMMARY), InstructionDeltaPart(id=NOTES_ID, content=DELTA, authority='none')]
+            parts=[
+                CompactionPart(content=SUMMARY),
+                InstructionDeltaPart(
+                    id=NOTES_ID, content=DELTA, source=CapabilitySource(capability_id='notes', authority='none')
+                ),
+            ]
         ),
     ]
 
 
-def _as_system_message(part: CapabilityPart) -> RenderedCapabilityPart:
+def _as_system_message(
+    part: CapabilityPart, *, inlines_text_file: InlinesTextFile, file_texts: Callable[[UserPromptPart], list[str]]
+) -> RenderedCapabilityPart:
     """A broken renderer that sends a capability part's text as a system message."""
     content = part.model_content()
     assert isinstance(content, str)
@@ -210,7 +233,9 @@ def test_a_short_application_text_inside_lowered_text_does_not_hide_it() -> None
         ToolReturnPart('fetch', [LOW, ImageUrl('https://example.com/chart.png')], tool_call_id='c1'),
         RetryFeedbackPart(content=LOW, retry=RetryInfo(cause='model_retry')),
         CompactionPart(content=LOW),
-        InstructionDeltaPart(id=NOTES_ID, content=LOW, authority='none'),
+        InstructionDeltaPart(
+            id=NOTES_ID, content=LOW, source=CapabilitySource(capability_id='notes', authority='none')
+        ),
         SpeechPart(speaker='user', transcript=LOW),
         FetchedPagePart(content=LOW, source=ToolResultSource(tool_name='fetch')),
         FetchedPagePart(content=[TextContent(LOW)], source=ToolResultSource(tool_name='fetch')),
@@ -262,7 +287,9 @@ def test_a_legacy_retry_prompts_validation_errors_are_looked_for_as_the_text_tha
 @pytest.mark.parametrize(
     'part',
     [
-        InstructionDeltaPart(id=NOTES_ID, content=None, authority='none'),
+        InstructionDeltaPart(
+            id=NOTES_ID, content=None, source=CapabilitySource(capability_id='notes', authority='none')
+        ),
         SpeechPart(speaker='user'),
         ToolAvailabilityDeltaPart(tools_added=['fetch']),
     ],
@@ -271,3 +298,163 @@ def test_a_legacy_retry_prompts_validation_errors_are_looked_for_as_the_text_tha
 def test_a_part_without_text_has_nothing_to_look_for(part: ModelRequestPart) -> None:
     leaked = [ModelRequest(parts=[SystemPromptPart(f'Note: {LOW}')])]
     assert not lowered_text_in_system_voice([ModelRequest(parts=[part])], leaked)
+
+
+# The same check at the wire: what each provider's adapter builds from a history, read back by voice.
+# Not VCR tests: `capture` answers the request offline, and what is checked is the request the model built.
+
+WIRE_OPERATOR = ('OPERATOR-agent', 'OPERATOR-static', 'OPERATOR-dynamic')
+"""What the application and an `'operator'` capability say: in the system voice, wherever the provider has one."""
+
+WIRE_LOWERED = {
+    authority: (
+        f'{authority}-static',
+        f'{authority}-dynamic',
+        f'{authority}-toolreturn',
+        f'{authority}-datapart',
+        f'{authority}-nudge',
+        f'{authority}-enqueued',
+    )
+    for authority in ('USER', 'NONE')
+}
+"""Each marker a capability below `'operator'` can put in the conversation, by authority."""
+
+TOOL_DESCRIPTION = '{}-tooldescription'
+
+
+@dataclass
+class _Deps:
+    count: int = 0
+
+
+def _capability(id: str, prefix: str, *, tool_name: str) -> Capability[_Deps]:
+    """A capability with static and changing instructions, and a tool that changes them and says more."""
+    capability = Capability[_Deps](id=id, instructions=f'{prefix}-static')
+
+    @capability.instructions
+    def _dynamic(ctx: RunContext[_Deps]) -> str:
+        return f'{prefix}-dynamic-{ctx.deps.count}'
+
+    @capability.tool(name=tool_name, description=TOOL_DESCRIPTION.format(prefix))
+    def _bump(ctx: RunContext[_Deps]) -> ToolReturn:
+        ctx.deps.count += 1
+        source = ToolResultSource(tool_name=tool_name)
+        ctx.enqueue(
+            FetchedPagePart(content=f'{prefix}-datapart', source=source),
+            NudgePart(content=OperatorText(f'{prefix}-nudge'), source=UserSource()),
+            f'{prefix}-enqueued',
+        )
+        return ToolReturn('bumped', content=f'{prefix}-toolreturn')
+
+    return capability
+
+
+async def _conversation() -> tuple[list[ModelMessage], ModelRequestParameters]:
+    """A run of three capabilities' instructions and tools, and the history it leaves, ready for another request."""
+    parameters = ModelRequestParameters()
+    calls = [
+        ModelResponse(
+            parts=[ToolCallPart(f'bump_{name}', {}, tool_call_id=name) for name in ('operator', 'user', 'none')]
+        )
+    ]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal parameters
+        parameters = ModelRequestParameters(function_tools=info.function_tools)
+        return calls.pop() if calls else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=ModelProfile(supports_inline_system_prompts=True)),
+        deps_type=_Deps,
+        instructions='OPERATOR-agent',
+        capabilities=[
+            _capability('operator', 'OPERATOR', tool_name='bump_operator'),
+            _capability('user', 'USER', tool_name='bump_user').with_authority('user'),
+            _capability('none', 'NONE', tool_name='bump_none').with_authority('none'),
+        ],
+    )
+    result = await agent.run('Hi', deps=_Deps())
+    history = result.all_messages()
+    previous = history[-2]
+    assert isinstance(previous, ModelRequest)
+    # The next run states the instructions as they are now, as an agent does for each request it sends.
+    again = ModelRequest(parts=[UserPromptPart('And again?')], instructions=previous.instructions)
+    return [*history, again], parameters
+
+
+_MOVES_PREFIX = pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
+
+CASES = [
+    pytest.param(provider, inline, id=f'{provider}-{label}')
+    for provider in CAPTURED_PROVIDERS
+    for inline, label in ((True, 'inline'), (False, 'tagged'))
+]
+"""A case per provider and per profile: with and without the native mid-conversation system role."""
+
+_HIGH = frozenset({'system', 'developer'})
+
+
+@pytest.fixture(scope='module')
+async def conversation() -> tuple[list[ModelMessage], ModelRequestParameters]:
+    return await _conversation()
+
+
+@_MOVES_PREFIX
+def test_the_conversation_holds_every_marker(conversation: tuple[list[ModelMessage], ModelRequestParameters]) -> None:
+    """A guard on the scenario: a marker the run never produced would pass every check below for nothing."""
+    history, parameters = conversation
+    dumped = json.dumps(pydantic_core.to_jsonable_python(history, fallback=str))
+    for marker in (*WIRE_OPERATOR, *WIRE_LOWERED['USER'], *WIRE_LOWERED['NONE']):
+        assert marker in dumped, marker
+    assert [tool.name for tool in parameters.function_tools] == ['bump_operator', 'bump_user', 'bump_none']
+    assert any(
+        isinstance(part, InstructionDeltaPart)
+        for message in history
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+
+
+@_MOVES_PREFIX
+@pytest.mark.parametrize(('provider', 'inline'), CASES)
+async def test_no_text_below_operator_reaches_the_system_voice(
+    provider: CapturedProvider,
+    inline: bool,
+    conversation: tuple[list[ModelMessage], ModelRequestParameters],
+    allow_model_requests: None,
+) -> None:
+    history, parameters = conversation
+    captured = await capture(provider, history, parameters, ModelProfile(supports_inline_system_prompts=inline))
+
+    # Not vacuous: what the application and an `'operator'` capability say is in the system voice.
+    assert [marker for marker in WIRE_OPERATOR if 'system' not in captured.voices_of(marker)] == []
+    # Nor are the tool definitions: the `'operator'` capability's tool reaches the model, and reads as the system voice.
+    assert 'system' in captured.voices_of('bump_operator')
+    assert 'system' in captured.voices_of(TOOL_DESCRIPTION.format('OPERATOR'))
+
+    lowered = {marker: captured.voices_of(marker) for markers in WIRE_LOWERED.values() for marker in markers}
+    # Each lowered marker reached the model, so its absence from the system voice isn't for nothing.
+    assert [marker for marker, voices in lowered.items() if not voices] == []
+    assert {marker: voices for marker, voices in lowered.items() if _HIGH.intersection(voices)} == {}
+
+
+TOOLS_XFAIL = pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason='#15747 / #14985: a lowered capability keeps its tool definitions, which reach the model as written',
+)
+
+
+@TOOLS_XFAIL
+@_MOVES_PREFIX
+@pytest.mark.parametrize(('provider', 'inline'), CASES)
+async def test_no_tool_definition_holds_text_below_operator(
+    provider: CapturedProvider,
+    inline: bool,
+    conversation: tuple[list[ModelMessage], ModelRequestParameters],
+    allow_model_requests: None,
+) -> None:
+    history, parameters = conversation
+    captured = await capture(provider, history, parameters, ModelProfile(supports_inline_system_prompts=inline))
+    lowered = ('bump_user', 'bump_none', *(TOOL_DESCRIPTION.format(authority) for authority in ('USER', 'NONE')))
+    assert [text for text in lowered if 'system' in captured.voices_of(text)] == []

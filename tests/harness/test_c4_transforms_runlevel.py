@@ -15,7 +15,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, SystemPromptPart
 
 from .c4_transforms_runlevel import is_receipt, is_reset_notice, rebuilt, run_with_processor
-from .test_capability_routes import PROBES, _native  # pyright: ignore[reportPrivateUsage]
+from .capability_runs import PROBES, run_native
 from .test_history_transformations import TRANSFORMS, NativeRun, Signature, Transformation, signature
 
 _PROBE = next(iter(PROBES))
@@ -27,8 +27,8 @@ def _signatures(messages: Sequence[ModelMessage]) -> list[Signature]:
 
 async def _transformed(transformation: Transformation, directory: Path) -> tuple[NativeRun, list[ModelMessage]]:
     calls = PROBES[_PROBE]
-    run = await _native(calls, directory / 'native')
-    native = NativeRun(run.messages, run.ran, _PROBE, calls)
+    run = await run_native(calls, directory / 'native')
+    native = NativeRun(run.messages, run.ran, run.params, name=_PROBE, calls=calls)
     output = await TRANSFORMS[transformation].apply(native, directory / transformation)
     return native, list(output)
 
@@ -72,7 +72,14 @@ async def test_the_sliding_window_keeps_the_opening_prompt_and_the_newest_messag
     native, output = await _transformed('sliding_window', tmp_path)
     assert native.messages[0] in output and output[-1] == native.messages[-1]
     assert native.messages[1] not in output and native.messages[2] not in output
-    assert any(is_receipt(part) for message in output if isinstance(message, ModelRequest) for part in message.parts)
+    receipts = [
+        part
+        for message in output
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, CompactionPart)
+    ]
+    assert [part.kind for part in receipts] == ['truncation']
 
 
 async def test_reset_clears_down_to_a_notice(tmp_path: Path) -> None:
@@ -99,8 +106,8 @@ async def test_the_provider_trim_cuts_at_the_compaction_block(tmp_path: Path) ->
 
 async def test_the_processor_runs_before_every_request(tmp_path: Path) -> None:
     calls = PROBES[_PROBE]
-    run = await _native(calls, tmp_path / 'native')
-    native = NativeRun(run.messages, run.ran, _PROBE, calls)
+    run = await run_native(calls, tmp_path / 'native')
+    native = NativeRun(run.messages, run.ran, run.params, name=_PROBE, calls=calls)
     given: list[int] = []
 
     def counted(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:

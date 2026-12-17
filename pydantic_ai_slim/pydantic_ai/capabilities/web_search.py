@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.native_tools import WebSearchTool, WebSearchUserLocation
+from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool, WebSearchUserLocation
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
+from ._native_restrictions import NativeRestriction
 from .native_or_local import NativeOrLocalTool
 
 WebSearchLocalStrategy = Literal['duckduckgo']
@@ -37,16 +38,19 @@ class WebSearch(NativeOrLocalTool[AgentDepsT]):
     """Localize search results based on user location. Native-only; ignored by local tools."""
 
     blocked_domains: list[str] | None
-    """Domains to exclude from results. Requires native support."""
+    """Domains to exclude from results. Requires native support. A tool passed as `native` has to set the same value."""
 
     allowed_domains: list[str] | None
-    """Only include results from these domains. Requires native support."""
+    """Only include results from these domains. Requires native support. A tool passed as `native` has to set the same value."""
 
     max_uses: int | None
-    """Maximum number of web searches per run. Requires native support."""
+    """Maximum number of web searches per run. Requires native support. A tool passed as `native` has to set the same value."""
 
     external_web_access: bool | None
-    """Whether OpenAI Responses may fetch live web content. `False` requires native support."""
+    """Whether OpenAI Responses may fetch live web content.
+
+    `False` requires native support, and a tool passed as `native` has to set it too.
+    """
 
     id: str | None = 'web_search'
     """One-off: an agent searches, fetches or generates one way, so the id is fixed.
@@ -123,3 +127,18 @@ class WebSearch(NativeOrLocalTool[AgentDepsT]):
 
     def _requires_native(self) -> bool:
         return bool(self._default_native().restricting_settings)
+
+    def _native_restrictions(
+        self, native: AbstractNativeTool | None
+    ) -> dict[str, tuple[NativeRestriction, NativeRestriction]]:
+        tool = native if isinstance(native, WebSearchTool) else WebSearchTool()
+        return {
+            'allowed_domains': (self.allowed_domains, tool.allowed_domains),
+            'blocked_domains': (self.blocked_domains, tool.blocked_domains),
+            'max_uses': (self.max_uses, tool.max_uses),
+            # Only `False` restricts the search.
+            'external_web_access': (
+                False if self.external_web_access is False else None,
+                False if tool.external_web_access is False else None,
+            ),
+        }

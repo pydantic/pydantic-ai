@@ -19,8 +19,6 @@ from pathlib import Path
 import anyio
 import pytest
 
-import pydantic_ai_harness
-import pydantic_ai_harness.bubblewrap_sandbox as bubblewrap_sandbox
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import UserError
@@ -675,7 +673,9 @@ async def test_capability_wraps_the_ssh_workspace(tools: FakeRemoteTools, tmp_pa
     assert BubblewrappedWorkspace is SubmoduleBubblewrappedWorkspace
     agent = Agent(
         TestModel(call_tools=['probe']),
-        capabilities=[BubblewrappedWorkspace(SSHWorkspace('box', working_dir=str(tmp_path)), network=True)],
+        capabilities=[
+            BubblewrappedWorkspace(SSHWorkspace('box', working_dir=str(tmp_path)), allow_internet_access=True)
+        ],
     )
 
     @agent.tool
@@ -701,27 +701,15 @@ async def test_capability_keeps_the_wrapped_policy_and_declines_foreign_refs(tmp
         await agent.run('go', workspace=WorkspaceRef(provider='local', id=str(tmp_path / 'elsewhere')))
 
 
-async def test_deprecated_bubblewrap_sandbox_alias_warns_and_wraps(tmp_path: Path) -> None:
-    expected = 'BubblewrapSandbox is deprecated, use BubblewrappedWorkspace instead; it will be removed in v1.'
-    with pytest.warns(HarnessDeprecationWarning, match=f'^{expected}$'):
-        from_root = pydantic_ai_harness.BubblewrapSandbox
-    with pytest.warns(HarnessDeprecationWarning, match=f'^{expected}$'):
-        from_submodule = bubblewrap_sandbox.BubblewrapSandbox
-
-    assert from_root is BubblewrappedWorkspace
-    assert from_submodule is BubblewrappedWorkspace
-    assert 'BubblewrapSandbox' not in pydantic_ai_harness.__all__
-    assert 'BubblewrapSandbox' not in bubblewrap_sandbox.__all__
-    with pytest.raises(AttributeError, match='has no attribute'):
-        _ = bubblewrap_sandbox.DoesNotExist
-
+def test_network_is_a_deprecated_name_for_allow_internet_access(tmp_path: Path) -> None:
     wrapped = LocalWorkspace(tmp_path)
-    assert from_root(wrapped, network=True, bwrap_args=('--tmpfs', '/opt')) == BubblewrappedWorkspace(
-        wrapped, network=True, bwrap_args=('--tmpfs', '/opt')
-    )
-    agent = Agent(TestModel(), capabilities=[from_root(wrapped)])
-    result = await agent.run('go')
-    assert workspace_layers(result.workspace) == [BubblewrapWorkspace, LocalWorkspaceBackend]
+    renamed = r'`BubblewrappedWorkspace\(network=\.\.\.\)` has been renamed to `BubblewrappedWorkspace\(allow_internet_access=\.\.\.\)`'
+    with pytest.warns(HarnessDeprecationWarning, match=renamed):
+        assert BubblewrappedWorkspace(wrapped, network=True).allow_internet_access is True
+    with pytest.warns(HarnessDeprecationWarning, match=renamed):
+        assert BubblewrappedWorkspace(wrapped, network=False).allow_internet_access is False
+    with pytest.raises(TypeError, match='Pass `allow_internet_access` only'):
+        BubblewrappedWorkspace(wrapped, network=True, allow_internet_access=True)
 
 
 @pytest.mark.parametrize(

@@ -12,6 +12,8 @@ from anyio.lowlevel import checkpoint
 from pydantic import BaseModel, ConfigDict, JsonValue
 from pytest_mock import MockerFixture
 
+from pydantic_ai.messages import ImageUrl
+
 from ..conftest import RequestCapture, try_import
 
 if TYPE_CHECKING:
@@ -218,6 +220,17 @@ def serve_text_files(monkeypatch: pytest.MonkeyPatch, sizes: dict[str, int]) -> 
     return in_flight
 
 
+def serve_images(monkeypatch: pytest.MonkeyPatch, *, force_download: bool = False) -> list[ImageUrl]:
+    """Serve a 1 KiB PNG at every URL, and return three of them: each under the per-file cap, together over a 2560-byte total."""
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request
+        ),
+    )
+    return [ImageUrl(url=f'https://93.184.215.14/img{i}.png', force_download=force_download) for i in range(3)]
+
+
 class InfAsString(BaseModel):
     model_config = ConfigDict(ser_json_inf_nan='strings')
     value: float
@@ -301,19 +314,19 @@ def cassette_ctx(request: pytest.FixtureRequest, vcr: Cassette) -> CassetteConte
     from tests.cassette_utils import CassetteContext
 
     provider = 'vcr'
-    if callspec := getattr(request.node, 'callspec', None):  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
+    if callspec := getattr(request.node, 'callspec', None):
         params = cast(dict[str, object], callspec.params)
         p = params.get('provider')
         if isinstance(p, str):  # pragma: no branch
             provider = p
 
-    test_module: str = request.node.fspath.basename.replace('.py', '')  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
-    test_dir = Path(request.node.fspath).parent  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
+    test_module: str = request.node.fspath.basename.replace('.py', '')
+    test_dir = Path(request.node.fspath).parent
     return CassetteContext(
         provider=provider,
         vcr=vcr,
-        test_name=request.node.name,  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
-        test_module=test_module,  # pyright: ignore[reportUnknownArgumentType]
+        test_name=request.node.name,
+        test_module=test_module,
         test_dir=test_dir,
     )
 

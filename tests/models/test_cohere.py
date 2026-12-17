@@ -42,6 +42,7 @@ from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.exceptions import (
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     UserError,
 )
 from pydantic_ai.messages import MultiModalContent
@@ -644,7 +645,7 @@ def test_text_content_in_request(allow_model_requests: None):
             )
         ]
     )
-    assert list(CohereModel._map_user_message(req)) == snapshot(  # pyright: ignore[reportPrivateUsage]
+    assert list(CohereModel._map_user_message(req, model_name='command-r')) == snapshot(  # pyright: ignore[reportPrivateUsage]
         [
             UserChatMessageV2(
                 content=[
@@ -660,7 +661,7 @@ def test_text_content_in_request(allow_model_requests: None):
 
 def test_cache_point_silently_skipped_user_prompt_part(allow_model_requests: None):
     req = ModelRequest(parts=[UserPromptPart(content=['Hello there!', CachePoint()])])
-    assert list(CohereModel._map_user_message(req)) == snapshot(  # pyright: ignore[reportPrivateUsage]
+    assert list(CohereModel._map_user_message(req, model_name='command-r')) == snapshot(  # pyright: ignore[reportPrivateUsage]
         [
             UserChatMessageV2(
                 content=[
@@ -677,7 +678,7 @@ async def test_multimodal(allow_model_requests: None):
     m = CohereModel('command-r7b-12-2024', provider=CohereProvider(cohere_client=mock_client))
     agent = Agent(m)
 
-    with pytest.raises(RuntimeError, match=re.escape('Cohere does not yet support multi-modal inputs.')):
+    with pytest.raises(RuntimeError, match=re.escape('Cohere does not yet support multi-modal inputs.')) as exc_info:
         await agent.run(
             [
                 'hello',
@@ -686,17 +687,19 @@ async def test_multimodal(allow_model_requests: None):
                 ),
             ]
         )
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'image_input'
 
 
 @pytest.mark.parametrize(
-    'file',
+    ('file', 'feature'),
     [
-        ImageUrl(url='https://example.com/image.png'),
-        DocumentUrl(url='https://example.com/document.pdf'),
-        UploadedFile(file_id='file-abc', provider_name='openai'),
+        (ImageUrl(url='https://example.com/image.png'), 'image_input'),
+        (DocumentUrl(url='https://example.com/document.pdf'), 'document_input'),
+        (UploadedFile(file_id='file-abc', provider_name='openai'), 'uploaded_file_input'),
     ],
 )
-def test_multimodal_tool_return(file: MultiModalContent):
+def test_multimodal_tool_return(file: MultiModalContent, feature: str):
     """A file in a tool return raises instead of being dropped from the tool message.
 
     An agent run replaces an image, document, audio or video file with a note before mapping, but a direct
@@ -704,8 +707,10 @@ def test_multimodal_tool_return(file: MultiModalContent):
     any request is made, so there is nothing to record.
     """
     req = ModelRequest(parts=[ToolReturnPart(tool_name='get_file', content=['Here it is.', file], tool_call_id='1')])
-    with pytest.raises(NotImplementedError, match='Files are not supported in Cohere tool returns'):
-        list(CohereModel._map_user_message(req))  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(NotImplementedError, match='Files are not supported in Cohere tool returns') as exc_info:
+        list(CohereModel._map_user_message(req, model_name='command-r'))  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == feature
 
 
 def test_model_status_error(allow_model_requests: None) -> None:

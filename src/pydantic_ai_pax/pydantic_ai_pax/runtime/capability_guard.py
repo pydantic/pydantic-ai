@@ -18,6 +18,7 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Wrappe
 from pydantic_ai.capabilities.abstract import WrapRunHandler
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
+from pydantic_ai_pax.plugins.compatibility import parts
 
 
 class CapabilitySetupError(Exception):
@@ -89,7 +90,10 @@ def setup_errors(error: BaseException) -> list[CapabilitySetupError] | None:
 
 
 def raised_here(capabilities: Sequence[AgentCapability[AgentDepsT]], error: CapabilitySetupError) -> bool:
-    """Whether one of `capabilities` is the guard `error` came from, not a guard bound elsewhere."""
+    """Whether one of `capabilities`, or a wrapper's part of one, is the guard `error` came from, not one bound elsewhere."""
     return any(
-        isinstance(capability, PluginGuard) and capability.origin is error.capability for capability in capabilities
+        isinstance(part, PluginGuard) and part.origin is error.capability
+        for capability in capabilities
+        if isinstance(capability, AbstractCapability)
+        for part in parts(cast('AbstractCapability[AgentDepsT]', capability))
     )

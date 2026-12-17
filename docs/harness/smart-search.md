@@ -51,7 +51,7 @@ only finds what you can already name.
 Pass the judge as `model`, which is required (see [Choosing the judge](#choosing-the-judge)). `SmartSearch` searches the run's
 [workspace](../workspace.md), so attach one next to it:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import SmartSearch
@@ -63,6 +63,7 @@ agent = Agent(
 
 result = agent.run_sync('Where do we retry failed webhook deliveries?')
 print(result.output)
+#> In the webhook delivery worker.
 ```
 
 The workspace must be able to run commands and have [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`)
@@ -199,9 +200,11 @@ attributes:
 - `smart_search.query`: the query, only when the run includes content in traces.
 
 A failed search records no exception on this span; the enclosing tool span reports it, redacted by the run's
-`include_content`. The judge runs themselves are not instrumented. Their prompts carry source snippets, so global
-instrumentation must not export them past the host agent's own `instrument` or `include_content` settings. Their
-usage is still added to the run's.
+`include_content`. The judge runs are traced under the host run's instrumentation and `include_content` setting, so
+their prompts, which carry source snippets, are exported only as far as the host agent's own settings allow, and not
+at all when the host run isn't instrumented. Inside a durable engine worker, such as a Temporal activity, the run's
+capabilities are not available, so the judge runs follow the worker's own instrumentation, recording content only if
+the run allowed it. Their usage is added to the run's.
 
 ## Agent spec (YAML/JSON)
 
@@ -216,7 +219,7 @@ capabilities:
       threshold: 0.6
 ```
 
-```python {test="skip"}
+```python {test="skip - loads agent.yaml from disk"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import SmartSearch
 

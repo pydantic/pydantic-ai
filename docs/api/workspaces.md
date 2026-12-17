@@ -16,6 +16,8 @@
             - SupportsCommands
             - SupportsFilesystem
             - SupportsRealpath
+            - SupportsMove
+            - SupportsCopy
             - SupportsPlatform
             - SupportsRunInDirectory
             - WorkspacePlatform

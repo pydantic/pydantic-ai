@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
@@ -58,7 +58,12 @@ from pydantic_ai.durable_exec._operation_names import (
     JournalOperationNamer,
 )
 from pydantic_ai.durable_exec._retry_after import model_error_retry_after
-from pydantic_ai.durable_exec._utils import mark_streamed_before_failing, streamed_before_failing
+from pydantic_ai.durable_exec._utils import (
+    mark_resolved_output_mode,
+    mark_streamed_before_failing,
+    resolved_output_mode,
+    streamed_before_failing,
+)
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -194,11 +199,24 @@ def _model_error_message(error: ModelAPIError) -> str:
         return str(error)
     # What the stream produced before failing, which tells the run its events already went out.
     streamed = streamed_before_failing(error)
-    model_error: JsonValue = {
+    model_error: dict[str, JsonValue] = {
         'error': encoded,
         'streamed': _response_adapter.dump_python(streamed, mode='json') if streamed is not None else None,
     }
+    if (output_mode := resolved_output_mode(error)) is not None:
+        # The output mode the stream's answering model resolved `'auto'` to, absent from errors that don't carry one.
+        model_error['output_mode'] = output_mode
     return _encoded_error_message('model_error', model_error, str(error))
+
+
+def _rebuild_model_error(model_error: dict[str, Any]) -> BaseException | None:
+    """The model error `_model_error_message` encoded, with what its stream produced and the output mode it resolved."""
+    rebuilt = decode_model_error(model_error['error'])
+    if rebuilt is not None and (streamed := model_error.get('streamed')) is not None:
+        mark_streamed_before_failing(rebuilt, _response_adapter.validate_python(streamed))
+    if rebuilt is not None and (output_mode := model_error.get('output_mode')) in ('tool', 'native', 'prompted'):
+        mark_resolved_output_mode(rebuilt, output_mode)
+    return rebuilt
 
 
 def _rebuild_error(error: TaskRunError) -> BaseException | None:
@@ -213,11 +231,7 @@ def _rebuild_error(error: TaskRunError) -> BaseException | None:
     kind = encoded.get('kind')
     payload = encoded.get('payload')
     if kind == 'model_error' and isinstance(payload, dict):
-        model_error = cast(dict[str, Any], payload)
-        rebuilt = decode_model_error(model_error['error'])
-        if rebuilt is not None and (streamed := model_error.get('streamed')) is not None:
-            mark_streamed_before_failing(rebuilt, _response_adapter.validate_python(streamed))
-        return rebuilt
+        return _rebuild_model_error(cast(dict[str, Any], payload))
     if kind == 'retry_model_request':
         model = cast(dict[str, Any], payload).get('model') if isinstance(payload, dict) else None
         return RetryModelRequest(model if isinstance(model, str) else None)
@@ -355,26 +369,65 @@ class HatchetBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gene
                 'and configure it with `toolset_task_config`.'
             )
         payload = cast(TaskInput, self._operation.parameter_transport.dump(params))
-        metadata = {
-            'pydantic_ai_agent': self._agent_name,
-            **_summary_metadata(self._operation.operation_id, params),
-            **resolved.get('additional_metadata', {}),
-        }
+        metadata = _summary_metadata(self._operation.operation_id, params)
         try:
-            output = await self.task.aio_run(
-                payload,
-                additional_metadata=metadata,
-                priority=resolved.get('priority'),
-                sticky=resolved.get('sticky', False),
-                desired_worker_labels=resolved.get('desired_worker_labels'),
-            )
+            output = await run_task(self.task, payload, resolved, agent_name=self._agent_name, metadata=metadata)
         except TaskRunError as error:
             rebuilt = _rebuild_error(error)
             if rebuilt is not None:
                 raise rebuilt from error
             raise
         advance_durable_clock(output.completed_at)
-        return self._operation.result_codec.load(output.payload)
+        return self._operation.result_codec.load(_stored_key_order(output.payload))
+
+
+def register_task(
+    hatchet: Hatchet,
+    name: str,
+    fn: Callable[[TaskInput, Context], Coroutine[Any, Any, TaskOutput]],
+    config: HatchetTaskConfig,
+) -> Standalone[TaskInput, TaskOutput]:
+    """Register `fn` as a Hatchet task with `config`'s registration options."""
+    registration: dict[str, Any] = {key: config[key] for key in _REGISTRATION_KEYS if key in config}
+    return hatchet.task(name=name, input_validator=TaskInput, **registration)(fn)
+
+
+async def run_task(
+    task: Standalone[TaskInput, TaskOutput],
+    payload: TaskInput,
+    config: HatchetTaskConfig,
+    *,
+    agent_name: str,
+    metadata: Mapping[str, str] | None = None,
+) -> TaskOutput:
+    """Spawn `task` from the durable task with `config`'s run options."""
+    return await task.aio_run(
+        payload,
+        additional_metadata={
+            'pydantic_ai_agent': agent_name,
+            **(metadata or {}),
+            **config.get('additional_metadata', {}),
+        },
+        priority=config.get('priority'),
+        sticky=config.get('sticky', False),
+        desired_worker_labels=config.get('desired_worker_labels'),
+    )
+
+
+def _stored_key_order(value: JsonValue) -> JsonValue:
+    """`value` with its objects' keys in the order Hatchet's `jsonb` storage keeps: shorter keys first, then by bytes.
+
+    A replay reads a child task's result back from storage in that order, while a live run gets it as the task
+    returned it. Anything built from the result, like a later task's input, has to come out the same on both.
+    """
+    if isinstance(value, dict):
+        return {
+            key: _stored_key_order(value[key])
+            for key in sorted(value, key=lambda key: (len(key.encode()), key.encode()))
+        }
+    if isinstance(value, list):
+        return [_stored_key_order(item) for item in value]
+    return value
 
 
 class HatchetOperationBackend(RegisteredOperationBackend[HatchetTaskConfig]):
@@ -413,8 +466,7 @@ class HatchetOperationBackend(RegisteredOperationBackend[HatchetTaskConfig]):
                 operation, input, runtime=runtime, non_retryable_model_errors=non_retryable_model_errors
             )
 
-        registration: dict[str, Any] = {key: config[key] for key in _REGISTRATION_KEYS if key in config}
-        task = self._hatchet.task(name=name, input_validator=TaskInput, **registration)(operation_task)
+        task = register_task(self._hatchet, name, operation_task, config)
         runtime._register_task(task)  # pyright: ignore[reportPrivateUsage]
         bound = HatchetBoundOperation(operation, task=task, name=name, config=config, agent_name=self._agent_name)
         return bound, (cast(Callable[..., object], task),)

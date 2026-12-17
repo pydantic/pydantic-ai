@@ -15,11 +15,19 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic_ai import Agent, DeferredToolRequests, PendingModelResponse, RunContext
 from pydantic_ai.capabilities import AbstractCapability, Hooks, LocalWorkspace
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturn,
+)
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import DeferredToolResults, Tool, ToolDenied
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import (
     DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS,
     FileSystem,
@@ -28,9 +36,11 @@ from pydantic_ai_harness import (
     RequireVerification,
     Shell,
     ToolOutputLimits,
+    WrapUpAtLimits,
 )
 from pydantic_ai_harness.require_verification import CompletionUnverifiedEvent, VerificationRequiredPart
 from pydantic_ai_harness.tool_output_limits import Band, Summarize
+from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
 from tests.harness._deferred_tools import BackgroundModel
 
 _SHELL = {'code_arg_language': 'shell', 'code_arg_name': 'command'}
@@ -123,8 +133,9 @@ class TestRequireVerification:
         assert (tmp_path / 'app.py').read_text() == 'x = 1\n'
         assert _redirects(result.new_messages()) == [(DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS, 1)]
 
-    async def test_a_passing_check_after_the_last_edit_ends_the_run(self, tmp_path: Path) -> None:
-        agent = _agent(tmp_path, _write(), _run('pytest -q'), 'Done.')
+    @pytest.mark.parametrize('output', ['(no output)', ToolReturn('ok')])
+    async def test_a_passing_check_after_the_last_edit_ends_the_run(self, tmp_path: Path, output: object) -> None:
+        agent = _agent(tmp_path, _write(), _run('pytest -q'), 'Done.', outputs=lambda command: output)
 
         result = await agent.run('Fix the bug')
 
@@ -214,6 +225,12 @@ class TestRequireVerification:
         [
             'pytest -q',
             'uv run pytest tests/test_app.py',
+            'uv run --frozen pytest -x',
+            'pytest -qV tests',
+            'pytest -k "not -V"',
+            'pytest tests/test_-V.py',
+            'pytest -x "a -V b"',
+            'uv run --frozen --no-sync pytest tests -x',
             'python -m pytest',
             'CI=1 pytest',
             'env CI=1 uv run pyright',
@@ -246,6 +263,9 @@ class TestRequireVerification:
             'yarn workspace web test',
             'cargo +nightly test',
             'export CI=1\npytest -q\n',
+            # `-V` shows the version and also builds.
+            'mvn -V verify',
+            'mvn verify -V',
         ],
     )
     async def test_recognizes_verification_commands(self, tmp_path: Path, command: str) -> None:
@@ -268,10 +288,33 @@ class TestRequireVerification:
             'pytest $(cat args)',
             'pytest `cat args`',
             ';',
+            'uv run',
             'pytest --version',
             'pyright --help',
             'pytest --collect-only -q',
             'ruff check -h',
+            'pytest -V',
+            'uv run pytest -V',
+            'uv run --frozen pytest -V',
+            'python -m pytest -V',
+            'pytest -V -q',
+            'pytest -q -V',
+            'pytest -VV',
+            'python -m pytest -VV',
+            'pytest tests -V',
+            'pytest -VVV',
+            'pytest -VVVV',
+            'pytest -qVV',
+            'pytest -VVq',
+            'pytest -xVV tests',
+            'py.test tests -V',
+            'py.test -VV tests',
+            'uv run python -m pytest -V',
+            'uv run python -m pytest -VV',
+            'uv run python -m pytest tests -V',
+            '.venv/bin/python -m pytest tests -V',
+            'pytest tests -- -VV',
+            'ruff check --exit-zero',
             'echo "ok && pytest"',
             'git commit -m "fix parser; pytest passes"',
         ],
@@ -292,14 +335,17 @@ class TestRequireVerification:
             'partial\n[output truncated]\n[terminated by signal SIGKILL]',
             'PID: 7 (supervisor)\nOutput: /tmp/o\nStatus: /tmp/s\n{"pid": 7, "exit_code": 1}',
             'FAILED x\n1 failed\nPID: 7 (supervisor)\nOutput: /tmp/o\nStatus: /tmp/s\n{"pid": 7, "exit_code": 1}',
+            ToolReturn('FAILED test_app.py\n[exit code: 1]'),
         ],
     )
-    async def test_a_failed_check_is_not_evidence(self, tmp_path: Path, output: str) -> None:
-        agent = _agent(tmp_path, _write(), _run('pytest -q'), 'Done.', outputs=lambda command: output)
+    async def test_a_failed_check_is_not_evidence(self, tmp_path: Path, output: object) -> None:
+        events, hooks = _unverified()
+        agent = _agent(tmp_path, _write(), _run('pytest -q'), 'Done.', outputs=lambda command: output, extra=[hooks])
 
         result = await agent.run('Fix the bug')
 
         assert _attempts(result.new_messages()) == [1]
+        assert [(event.attempts, event.failed_commands) for event in events] == [(1, ['pytest -q'])]
 
     @pytest.mark.parametrize(
         'output',
@@ -310,11 +356,91 @@ class TestRequireVerification:
             'PID: 7 (supervisor)\nOutput: /tmp/o\nStatus: /tmp/s\n{not json',
             'PID: 7 (supervisor)\nOutput: /tmp/o\nStatus: /tmp/s\n[1, 2]',
             "Started background command: 'pytest'\nID: 1",
+            # `max_output_chars` cut the head and kept too little to hold a failure trailer: no evidence either way.
+            '[... output truncated, showing last 6 chars]\n: 1]\n',
+            '[... output truncated, showing last 150 chars]\n' + 'x' * 150,
             {'ok': True},
+            ToolReturn({'ok': True}),
+            ToolReturn(
+                'PID: 7 (supervisor)\nOutput: /tmp/o\nStatus: /tmp/s\n{"pid": 7, "exit_code": 0}',
+                metadata={'exit_code': None},
+            ),
+            ToolReturn('(no output)', metadata={'exit_code': True}),
         ],
     )
     async def test_a_check_that_has_not_finished_is_not_evidence(self, tmp_path: Path, output: object) -> None:
         agent = _agent(tmp_path, _write(), _run('pytest -q'), 'Done.', outputs=lambda command: output)
+
+        result = await agent.run('Fix the bug')
+
+        assert _attempts(result.new_messages()) == [1]
+
+    async def test_a_version_probe_behind_a_long_list_of_runner_options_is_not_a_check(self, tmp_path: Path) -> None:
+        command = 'uv run ' + '-x ' * 2000 + 'pytest -V'
+        agent = _agent(tmp_path, _write(), _run(command), 'Done.')
+
+        result = await agent.run('Fix the bug')
+
+        assert _attempts(result.new_messages()) == [1]
+
+    async def test_a_background_command_whose_result_a_limit_cut_is_not_a_check(self, tmp_path: Path) -> None:
+        # The start message is cut from the head by `max_output_chars`, so the call is read as a background start
+        # from the tool's metadata, not from the text.
+        def start_command(command: str) -> str:
+            return '[... output truncated, showing last 5000 chars]\n' + 'ID: 1\n' * 1000
+
+        agent = Agent[None, str](
+            _scripted(_write(), ToolCallPart('start_command', {'command': 'pytest -q'}), 'Done.'),
+            deps_type=type(None),
+            tools=[Tool(start_command, metadata={**_SHELL, 'starts_background_command': True})],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem(), RequireVerification()],
+        )
+
+        result = await agent.run('Fix the bug')
+
+        assert _attempts(result.new_messages()) == [1]
+
+    async def test_a_passing_check_whose_output_a_limit_cut_still_counts(self, tmp_path: Path) -> None:
+        # The cut keeps the tail, where a failure trailer would be, so a tail long enough for one shows a pass.
+        output = '[... output truncated, showing last 5000 chars]\n' + 'ok\n' * 1700
+        result = await _agent(tmp_path, _write(), _run('pytest -q'), 'Done.', outputs=lambda command: output).run(
+            'Fix the bug'
+        )
+
+        assert result.output == 'Done.'
+        assert _redirects(result.new_messages()) == []
+
+    async def test_starting_a_passed_check_in_the_background_clears_its_pass(self, tmp_path: Path) -> None:
+        # As on main: a start of the same command replaces the earlier result, and a start is no check.
+        def run_command(command: str) -> str:
+            return '(no output)'
+
+        def start_command(command: str) -> str:
+            return f'Started background command: {command!r}\nID: 1'
+
+        agent = Agent[None, str](
+            _scripted(_write(), _run('pytest -q'), ToolCallPart('start_command', {'command': 'pytest -q'}), 'Done.'),
+            deps_type=type(None),
+            tools=[
+                Tool(run_command, metadata=_SHELL),
+                Tool(start_command, metadata={**_SHELL, 'starts_background_command': True}),
+            ],
+            capabilities=[LocalWorkspace(tmp_path), FileSystem(), RequireVerification()],
+        )
+
+        result = await agent.run('Fix the bug')
+
+        assert _attempts(result.new_messages()) == [1]
+
+    async def test_a_result_cut_with_no_marker_is_not_a_pass(self, tmp_path: Path) -> None:
+        # A cap too small for the truncation marker leaves a bare tail, which `ShellToolset` flags in the metadata.
+        agent = _agent(
+            tmp_path,
+            _write(),
+            _run('pytest -q'),
+            'Done.',
+            outputs=lambda command: ToolReturn('ok', metadata={'truncated': True}),
+        )
 
         result = await agent.run('Fix the bug')
 
@@ -752,6 +878,71 @@ class TestRequireVerification:
 
         assert _attempts(result.new_messages()) == ([] if verified else [1])
 
+    async def test_shell_tool_return_records_pass_and_failure(self, tmp_path: Path) -> None:
+        """`Shell(tools=['shell'])` returns a `ToolReturn[str]`, which records both passing and failing checks."""
+        for folder, status in (('ok', 0), ('bad', 1)):
+            script = tmp_path / folder / 'pytest'
+            script.parent.mkdir()
+            script.write_text(f'#!/bin/sh\nexit {status}\n')
+            script.chmod(0o755)
+
+        passed_events, passed_hooks = _unverified()
+        passing = Agent[None, str](
+            _scripted(_write(), ToolCallPart('shell', {'command': 'ok/pytest -q'}), 'Done.'),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Shell(denied_commands=[], tools=['shell']),
+                RequireVerification(max_attempts=1),
+                passed_hooks,
+            ],
+        )
+        passed = await passing.run('Fix the bug')
+        assert passed.output == 'Done.'
+        assert _attempts(passed.new_messages()) == []
+        assert passed_events == []
+
+        failed_events, failed_hooks = _unverified()
+        failing = Agent[None, str](
+            _scripted(_write(), ToolCallPart('shell', {'command': 'bad/pytest -q'}), 'Tests fail.'),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Shell(denied_commands=[], tools=['shell']),
+                RequireVerification(max_attempts=0),
+                failed_hooks,
+            ],
+        )
+        failed = await failing.run('Fix the bug')
+        assert failed.output == 'Tests fail.'
+        assert [(event.attempts, event.failed_commands) for event in failed_events] == [(0, ['bad/pytest -q'])]
+
+    async def test_tool_return_exit_code_metadata_takes_precedence_over_text(self, tmp_path: Path) -> None:
+        passed = await _agent(
+            tmp_path,
+            _write(),
+            _run('pytest -q'),
+            'Done.',
+            outputs=lambda command: ToolReturn('FAILED\n[exit code: 1]', metadata={'exit_code': 0}),
+        ).run('Fix the bug')
+        assert passed.output == 'Done.'
+        assert _attempts(passed.new_messages()) == []
+
+        events, hooks = _unverified()
+        failed = await _agent(
+            tmp_path,
+            _write(),
+            _run('pytest -q'),
+            'Done.',
+            capability=RequireVerification(max_attempts=0),
+            outputs=lambda command: ToolReturn('(no output)', metadata={'exit_code': 2}),
+            extra=[hooks],
+        ).run('Fix the bug')
+        assert failed.output == 'Done.'
+        assert [(event.attempts, event.failed_commands) for event in events] == [(0, ['pytest -q'])]
+
     async def test_records_spans(self, tmp_path: Path) -> None:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
@@ -785,6 +976,32 @@ class TestRequireVerification:
         result = await agent.run('Look around')
 
         assert result.output == 'Done.'
+
+    @pytest.mark.moves_cache_prefix(reason='the request-scoped WrapUpPart from turn 1 is omitted from turn 2')
+    async def test_does_not_redirect_a_wrap_up_response(self, tmp_path: Path) -> None:
+        events, hooks = _unverified()
+        agent = _agent(
+            tmp_path,
+            _write(),
+            'Wrapped up without verifying.',
+            _write('other.py'),
+            'Done.',
+            _run('pytest -q'),
+            'Verified.',
+            extra=[WrapUpAtLimits(), hooks],
+        )
+
+        wrapped = await agent.run('Fix the bug', usage_limits=UsageLimits(request_limit=2))
+
+        assert wrapped.output == 'Wrapped up without verifying.'
+        assert wrapped_up_by(wrapped.new_messages()) == 'request_limit'
+        assert _attempts(wrapped.new_messages()) == []
+        assert [(event.attempts, event.failed_commands) for event in events] == [(0, [])]
+
+        # An earlier wrapped-up turn in history does not stop a later turn from verifying.
+        later = await agent.run('Fix the other bug', message_history=wrapped.all_messages())
+        assert later.output == 'Verified.'
+        assert _attempts(later.new_messages()) == [1]
 
     def test_rejects_a_negative_attempt_limit(self) -> None:
         with pytest.raises(ValueError, match='`max_attempts` must be at least 0, got -1'):
