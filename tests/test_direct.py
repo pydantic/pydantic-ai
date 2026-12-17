@@ -395,6 +395,60 @@ Be verbose.
     )
 
 
+@pytest.mark.parametrize('stream', [False, True])
+async def test_model_request_replays_append_instruction_window_like_agent(stream: bool):
+    """A stored request in an `on_change='append'` window is sent the instruction parts an agent run sent it.
+
+    The deltas `prepare_messages` renders name the ids the instructions tag their append-mode blocks with, so the
+    replay has to send those tags and the supersession sentence too, not the recorded text as one part. Not a VCR
+    test: the claim is about the instructions and messages the model receives, which a provider cassette doesn't
+    assert.
+    """
+    received: list[tuple[str | None, list[InstructionPart] | None, list[ModelMessage]]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append((info.instructions, info.model_request_parameters.instruction_parts, messages))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def stream_respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        received.append((info.instructions, info.model_request_parameters.instruction_parts, messages))
+        yield 'ok'
+
+    model = FunctionModel(respond, stream_function=stream_respond)
+    agent = Agent(model, instructions='Be helpful.')
+    todo = 'Write tests.'
+
+    @agent.instructions(name='todo', on_change='append')
+    def todo_instructions() -> str:
+        return f'Todo: {todo}'
+
+    first = await agent.run('Hello')
+    todo = 'Ship it.'
+    second = await agent.run('Again', message_history=first.all_messages())
+    agent_instructions, agent_parts, agent_messages = received[-1]
+    history = second.all_messages()[:-1]
+
+    if stream:
+        async with model_request_stream(model, history) as response:
+            async for _ in response:
+                pass
+    else:
+        await model_request(model, history)
+
+    instructions, parts, sent = received[-1]
+    assert instructions == agent_instructions
+    assert instructions == snapshot("""\
+Be helpful.
+
+<pyai:context id="agent:todo">
+Todo: Write tests.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""")
+    assert parts == agent_parts
+    assert sent == agent_messages
+
+
 @pytest.mark.parametrize(
     'native, fallback',
     [

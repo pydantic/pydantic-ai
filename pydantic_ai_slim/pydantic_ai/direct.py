@@ -20,6 +20,7 @@ import anyio
 from pydantic_ai.usage import RequestUsage
 
 from . import agent, messages, models, settings
+from ._instructions import instruction_window, recorded_prefix
 from ._special_tokens import break_special_tokens_in_messages
 from ._sync_stream import SyncStreamBridge
 from ._utils import run_until_complete as _run_until_complete
@@ -54,22 +55,51 @@ __all__ = (
 def _ensure_instruction_parts(
     msgs: Sequence[messages.ModelMessage],
     model_request_parameters: models.ModelRequestParameters,
+    model: models.Model | None = None,
 ) -> models.ModelRequestParameters:
     """Populate instruction_parts from message history if not already set.
 
     When using the direct API, users set `instructions` on `ModelRequest` but may not set
     `instruction_parts` on `ModelRequestParameters`. This bridges the gap so models that
     read `instruction_parts` directly still see the instructions.
+
+    Given the `model` the history is prepared for, a request an agent run sent in an `on_change='append'`
+    instruction window gets the parts that run sent, as `_recorded_instruction_parts` describes. The batch helper
+    doesn't prepare a stored history, so it passes no model.
     """
     if model_request_parameters.instruction_parts is not None:
         return model_request_parameters
-    for message in reversed(msgs):
+    for index in range(len(msgs) - 1, -1, -1):
+        message = msgs[index]
         if isinstance(message, messages.ModelRequest) and message.instructions is not None:
             return dataclasses.replace(
                 model_request_parameters,
-                instruction_parts=[messages.InstructionPart(content=message.instructions)],
+                instruction_parts=_recorded_instruction_parts(model, msgs[: index + 1], message.instructions)
+                if model is not None
+                else [messages.InstructionPart(content=message.instructions)],
             )
     return model_request_parameters
+
+
+def _recorded_instruction_parts(
+    model: models.Model, msgs: Sequence[messages.ModelMessage], instructions: str
+) -> list[messages.InstructionPart]:
+    """The instruction parts for the recorded `instructions` of the request `msgs` end in.
+
+    The history records the joined text. In an `on_change='append'` window, an agent run sends the append-mode
+    blocks tagged with their ids, with the sentence saying a later element with the same id replaces the earlier
+    one, and the deltas `prepare_messages` renders refer to those ids. So the parts are rebuilt from the text and
+    the window's baseline, as an agent run continuing the history does. Any other text is one part, as before.
+    """
+    if (baseline := instruction_window(msgs)) is not None and (
+        parts := recorded_prefix(
+            baseline,
+            instructions,
+            rewrites_outside_prefix=model._rewrite_instructions_outside_prefix,  # pyright: ignore[reportPrivateUsage]
+        )
+    ) is not None:
+        return parts
+    return [messages.InstructionPart(content=instructions)]
 
 
 _PARTS_ONLY_PREPARATION_RENDERS = (
@@ -203,7 +233,9 @@ async def model_request(
     """
     model_instance = _prepare_model(model, instrument)
     check_resumable(model_instance, messages)
-    mrp = _ensure_instruction_parts(messages, model_request_parameters or models.ModelRequestParameters())
+    mrp = _ensure_instruction_parts(
+        messages, model_request_parameters or models.ModelRequestParameters(), model_instance
+    )
     deadline = start_request_deadline(model_instance, model_settings, stream=False)
     with enforce_request_deadline(deadline):
         return await model_instance.request(
@@ -597,7 +629,9 @@ def model_request_stream(
     """
     model_instance = _prepare_model(model, instrument)
     check_resumable(model_instance, messages)
-    mrp = _ensure_instruction_parts(messages, model_request_parameters or models.ModelRequestParameters())
+    mrp = _ensure_instruction_parts(
+        messages, model_request_parameters or models.ModelRequestParameters(), model_instance
+    )
     return open_request_stream(
         model_instance,
         _prepare_messages_if_needed(model_instance, messages, model_settings, mrp),
