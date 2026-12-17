@@ -174,7 +174,7 @@ def messages(path: Path) -> list[ModelMessage]:
     closing = _FRAMING.closing + (
         "\n\nClaude Code's sub-agents were imported as tasks, by task ID. A report that isn't above, such as one "
         "from before a compaction, is its task's output; one that stopped before it reported has none. "
-        f'The accompanying `<{listing.rendering.tag}>` lists them.'
+        'The accompanying list of imported sub-agents names them.'
         if listing
         else ''
     )

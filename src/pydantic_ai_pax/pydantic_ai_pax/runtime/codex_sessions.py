@@ -202,7 +202,7 @@ def messages(path: Path) -> list[ModelMessage]:
     listing = CodexContextPart(content='\n'.join(lines), source=CODEX, type='sub_agents') if lines else None
     closing = _FRAMING.closing + (
         "\n\nCodex's sub-agents were imported as tasks, by task ID. One whose report is not above stopped "
-        f'before it answered; the accompanying `<{listing.rendering.tag}>` lists them.'
+        'before it answered; the accompanying list of imported sub-agents names them.'
         if listing
         else ''
     )
