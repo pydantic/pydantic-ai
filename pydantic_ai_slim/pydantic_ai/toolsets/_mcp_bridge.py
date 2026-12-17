@@ -35,7 +35,7 @@ from typing_extensions import TypedDict
 
 from .._instructions import normalize_toolset_instruction_parts
 from .._run_context import AgentDepsT, RunContext
-from .._tool_call_reservations import ToolCallReservation, reserved_tool_calls
+from .._usage_reservations import ToolCallReservation, reserved_tool_calls
 from .._utils import is_str_dict
 from ..exceptions import (
     ApprovalRequired,

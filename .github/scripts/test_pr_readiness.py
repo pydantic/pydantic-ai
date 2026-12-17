@@ -167,7 +167,7 @@ def test_a_queued_pull_request_is_terminal():
         ({'verified_runs': []}, 'douwebot'),
         ({'pull': {'labels': {'nodes': []}}}, 'size'),
         ({'pull': {'labels': {'nodes': [{'name': 'size: S'}, {'name': 'size: M'}]}}}, 'size'),
-        ({'pull': {'labels': {'nodes': [{'name': 'size: M'}, {'name': 'needs-durable-exec-review'}]}}}, 'labels'),
+        ({'pull': {'labels': {'nodes': [{'name': 'size: M'}, {'name': 'needs-douwe-review'}]}}}, 'labels'),
         ({'pull': {'labels': {'nodes': [{'name': 'size: M'}, {'name': 'douwebot'}]}}}, 'douwebot'),
         ({'reviews': []}, 'douwebot'),
         ({'contexts': [check('check', 'CANCELLED'), *CONTEXTS[1:]]}, 'required_checks'),
@@ -512,13 +512,13 @@ def test_a_cached_ready_is_confirmed_by_a_fresh_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     data = snap()
-    data['pull']['labels'] = {'nodes': [{'name': 'size: M'}, {'name': 'needs-durable-exec-review'}]}
+    data['pull']['labels'] = {'nodes': [{'name': 'size: M'}, {'name': 'needs-douwe-review'}]}
     fake = FakeGh(data)
     monkeypatch.setattr(pr_readiness, 'gh', fake)
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
     directory = cached(tmp_path, verdict='READY', blocking=[], to_read=[])
     assert pr_readiness.main(['-R', 'o/r', '--cache', str(directory), '7']) == 1
-    assert "label 'needs-durable-exec-review' is on" in capsys.readouterr().out
+    assert "label 'needs-douwe-review' is on" in capsys.readouterr().out
 
 
 def test_body_parsing_is_linear_and_output_escapes_control_characters():

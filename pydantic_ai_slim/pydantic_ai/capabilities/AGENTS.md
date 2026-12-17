@@ -63,6 +63,9 @@ The public description is [Composition and middleware semantics](../../../docs/c
 | `compact_history`, `resolve_model_id`, `get_workspace` | first to last | the first result wins |
 | `get_model` | first to last | the last one set wins; a default such as `ModelFallback`'s counts only when nothing else is set |
 | `get_model_settings` | first to last | merged, the later value wins |
+| `resolve_model_settings` | first to last, after the capabilities of the runs this run was started in | merged over the request's settings, `extra_headers` per header; the later value wins |
+
+- `resolve_model_settings` runs where a request is sent: in `_agent_graph.model_request` for a model that sends it itself, and in the durable model-request unit for one that hands it to a unit (`Model._hands_requests_to_durable_unit`). Its result never reaches `ctx.model_settings`, a unit's recorded input or output, or a span. (#17355)
 
 - Every `wrap_*` of a stage enters before any of its `before_*` and exits after every `after_*`. A wrapper that returns without calling its handler skips the rest of the stage, `before_*` and `after_*` included, so policy that must always run goes in an outer `wrap_*`. (#7053)
 - `process_history` is for lasting history changes. It runs inside the `before_model_request` chain, at its capability's position. (#15036)
