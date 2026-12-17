@@ -229,7 +229,7 @@ DECISION_SITES: dict[Site, str] = {
 """Every site the scan finds in capability code, with the reason it is safe, which a reviewer can check.
 
 A reason says what the read decides and why the text can't move it. Start it with `KNOWN: <issue>` for a site that
-decides from the text, and with `UNVERIFIED: <why>` for one listed without the voice-authority lead's confirmation:
+decides from the text, and with `UNVERIFIED: <why>` for one listed before a maintainer confirmed its reason:
 both are debts, not approvals.
 """
 
