@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+import hashlib
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -19,12 +21,12 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
+    StatePart,
     TextContent,
     UserPromptPart,
     WorkspaceSource,
     post_compaction_window,
 )
-from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import (
@@ -97,9 +99,10 @@ class ContextFilePart(
 ):
     """An instruction file's contents, sent as repository data rather than as instructions.
 
-    `RepoContext(nested_inject='contents')` surfaces nested files this way, and the walk-up sends an ancestor's file
-    this way when it's below `'operator'` [authority][pydantic_ai.workspaces.Workspace.authority_of]. Repository data
-    on the user channel, in a `<context_file>` tag naming the file. Find them in history by this type.
+    `RepoContext(nested_inject='contents')` surfaces nested files this way: repository data on the user channel, in a
+    `<context_file>` tag naming the file. Find them in history by this type. An autoloaded file below `'operator'`
+    [authority][pydantic_ai.workspaces.Workspace.authority_of] is stated as a `ContextFileState` instead; a history
+    from an earlier version holds it as this type.
     """
 
     path: str
@@ -107,6 +110,17 @@ class ContextFilePart(
 
     directory: str
     """The directory the file applies to: one the traversal surfaced, or one the walk-up scanned. Never sent to the model."""
+
+
+class ContextFileState(StatePart, namespace='repo_context', name='context_file_state', tag='context_file'):
+    """An autoloaded instruction file below `'operator'` authority, stated as repository data.
+
+    The walk-up sends an ancestor's file, and `extra_sources` an extra file, this way when it's below `'operator'`
+    [authority][pydantic_ai.workspaces.Workspace.authority_of]. Its `key` is the file's label: its path relative to
+    the working directory, with `..` steps for an ancestor's file, prefixed with `file:` when it doesn't start with a
+    letter, digit or `_`, or a digest of it when it holds characters a key can't. Read the current one with
+    `ContextFileState.current(messages, key)`.
+    """
 
 
 @dataclass(kw_only=True)
@@ -147,7 +161,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
        [authority][pydantic_ai.workspaces.Workspace.authority_of] is never put in the
        instructions: the working directory's own file is named there for the model
        to read with its file tools, and an ancestor's file, which those tools can't
-       reach, is sent as repository data, a `ContextFilePart`.
+       reach, is stated as repository data, a `ContextFileState`.
 
     2. Asset inventory (`tools=['inventory_agent_context']`, off by default): a tool that
        reports where the repo's coding-assistant assets live (`.claude`/`.agents`/`.codex`/
@@ -284,19 +298,16 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _unloaded_file: ContextFile | None = field(default=None, init=False, repr=False, compare=False)
     """The working directory's own walk-up file when it's below `'operator'` authority, named in the instructions."""
 
-    _data_parts: list[ContextFilePart] = field(
-        default_factory=list[ContextFilePart], init=False, repr=False, compare=False
+    _data_state: dict[str, ContextFileState] = field(
+        default_factory=dict[str, ContextFileState], init=False, repr=False, compare=False
     )
-    """Autoloaded ancestor and extra-source files below `'operator'` authority, sent as repository data."""
+    """Autoloaded ancestor and extra-source files below `'operator'` authority, stated as repository data, by key."""
 
-    _pending_data: set[tuple[str, str]] = field(
+    _data_files: set[tuple[str, str]] = field(
         default_factory=set[tuple[str, str]], init=False, repr=False, compare=False
     )
-    """`(directory, path)` keys whose `_data_parts` entry is enqueued but not yet in history."""
-
-    _data_compaction: CompactionPart | None = field(default=None, init=False, repr=False, compare=False)
-    """The latest compaction in history when `_pending_data` was last checked; a new one clears them."""
-
+    """The `(directory, path)` of each file in `_data_state`, which a `ContextFilePart` an earlier version sent for it
+    also has: those aren't nested notes, so they don't count against `nested_max_chars`."""
     _lowered: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run reads instruction files below `'operator'` authority, which leaves out `_NESTED_PRECEDENCE`."""
 
@@ -363,9 +374,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run = replace_no_init(self)
         run._context_files = None
         run._unloaded_file = None
-        run._data_parts = []
-        run._pending_data = set()
-        run._data_compaction = None
+        run._data_state = {}
+        run._data_files = set()
         run._pending_dirs = set()
         run._loaded_dirs = set()
         run._checked_dirs = set()
@@ -407,18 +417,17 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             else:
                 self._lowered = True
                 loaded_labels.append(item.label)
-                self._data_parts.append(
-                    ContextFilePart(
-                        content=context_file_part_content(context_file),
-                        source=await WorkspaceSource.from_workspace(
-                            autoload_view,
-                            context_file.path.as_posix(),
-                            label=item.label if item.source != 'walk_up' else None,
-                        ),
-                        path=item.label,
-                        directory=str(context_file.directory),
-                    )
+                key = _state_key(item.label)
+                self._data_state[key] = ContextFileState(
+                    key=key,
+                    content=context_file_part_content(context_file),
+                    source=await WorkspaceSource.from_workspace(
+                        autoload_view,
+                        context_file.path.as_posix(),
+                        label=item.label if item.source != 'walk_up' else None,
+                    ),
                 )
+                self._data_files.add((str(context_file.directory), item.label))
         self._loaded_file_labels = tuple(loaded_labels)
         # Strategy 1 already loaded these directories (or an identical copy at the same level), so nested traversal has
         # nothing to add there. A file that appears in `working_dir` later in the run is still surfaced.
@@ -548,22 +557,14 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """
         return bool(self.asset_roots) and all(in_working_dir(root) for root in self.asset_roots)
 
-    async def before_model_request(
-        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        """Send autoloaded ancestor and extra-source files below `'operator'` authority as repository data.
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, ContextFileState]:
+        """State autoloaded ancestor and extra-source files below `'operator'` authority as repository data.
 
-        Each goes in unless the history the model sees already holds it with the same text, checked on every request:
-        a conversation records a file again when it changed, and a run puts back one a compaction dropped, at the end
-        of the request being sent. A run that resumes from tool results sends a changed file after them too: unlike
-        user text, the part's frame and note say it's the repository's file, not a new message from the user.
+        Read once in `before_run`. The framework records a file when the model hasn't been sent it with the same text:
+        a conversation records a changed file again, as a diff when that's shorter, and a compaction states every file
+        again in full. A file no longer loaded is withdrawn.
         """
-        if not self._data_parts:
-            return request_context
-        self._data_compaction = _sync_and_enqueue_data_parts(
-            ctx, self._data_parts, self._pending_data, self._data_compaction
-        )
-        return request_context
+        return self._data_state
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """The asset-inventory toolset, or `None` when the tool is disabled."""
@@ -715,12 +716,12 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             self._latest_compaction = latest
             self._pending_dirs.clear()
             self._pending_inlined.clear()
-        # Autoload data parts share the type, but they aren't nested notes: they don't count against the budget.
-        preloaded = {(part.directory, part.path) for part in self._data_parts}
+        # An earlier version sent autoloaded files as this type too, but they aren't nested notes: they don't count
+        # against the budget.
         notes = [
             (directory, content)
             for directory, path, content in _notes_in_window(messages)
-            if (directory, path) not in preloaded
+            if (directory, path) not in self._data_files
         ]
         in_history = dict(notes)
         self._window_chars = sum(len(content) for _, content in notes if content is not None)
@@ -829,38 +830,16 @@ def _autoload_view(
     return AuthorityWorkspace(workspace, authority='operator', path_authority=dict.fromkeys(paths, 'operator'))
 
 
-def _sync_and_enqueue_data_parts(
-    ctx: RunContext[Any],
-    parts: Sequence[ContextFilePart],
-    pending: set[tuple[str, str]],
-    last_compaction: CompactionPart | None,
-) -> CompactionPart | None:
-    compaction = _latest_compaction(ctx.messages)
-    if compaction is not last_compaction:
-        # Whatever was enqueued before this compaction may not survive it.
-        pending.clear()
-    latest = _latest_context_files(ctx.messages)
-    for part in parts:
-        key = (part.directory, part.path)
-        if latest.get(key) == part.content:
-            pending.discard(key)
-        # Enqueued parts land in the request being sent, so one is only still pending when this hook runs
-        # again for that same request, as after an earlier hook's retry.
-        elif key not in pending:  # pragma: no branch
-            pending.add(key)
-            ctx.enqueue(part)
-    return compaction
+_STATE_KEY = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}')
+"""What a `StatePart.key` may be, as `pydantic_ai.messages` checks it."""
 
 
-def _latest_context_files(messages: Sequence[ModelMessage]) -> dict[tuple[str, str], str]:
-    """The text of the latest `ContextFilePart` for each `(directory, path)` in the post-compaction window."""
-    return {
-        (part.directory, part.path): part.content
-        for message in post_compaction_window(messages)
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, ContextFilePart)
-    }
+def _state_key(label: str) -> str:
+    """The state key for a file `label`: the label itself, or prefixed with `file:`, or a digest when neither is a key."""
+    for key in (label, f'file:{label}'):
+        if _STATE_KEY.fullmatch(key):
+            return key
+    return f'file:{hashlib.sha256(label.encode()).hexdigest()[:16]}'
 
 
 def _latest_compaction(messages: Sequence[ModelMessage]) -> CompactionPart | None:

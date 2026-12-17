@@ -227,7 +227,7 @@ Walk-up files become part of the agent's instructions, so the model gives them t
 Whatever the workspace's [authority](../workspace.md#workspace-authority), the walk-up reads each file at its own level, `Workspace.authority_of(path)`. A file above the working directory gets the level of the `path_authority` entry covering it, or else the workspace's own level, so a plain workspace loads its ancestors' files as before. Only files at `'operator'` go in the instructions:
 
 - The working directory's own file below `'operator'` is named in the instructions, by its configured name, and the model reads it with its file tools, so its contents reach it as tool output.
-- An ancestor's or extra source's file below `'operator'` is sent as a `ContextFilePart` with the run's first request: repository data on the user channel, with a note saying who wrote it. It's sent again when its text changed, and put back on the next request when a compaction drops it.
+- An ancestor's or extra source's file below `'operator'` is stated as a `ContextFileState`, [state](../capabilities/custom.md#state) keyed by the file's label (`file:../AGENTS.md` for an ancestor's): repository data on the user channel, with a note saying who wrote it. It's stated again when its text changed, as a diff when that's shorter, stated again in full after a compaction, and withdrawn when the file is gone.
 - When the workspace or a `path_authority` entry puts any file in the working directory below `'operator'`, or the walk-up loads an instruction file below it, the instructions leave out the sentence on how nested instruction files relate ("the more deeply nested one takes precedence"), which would rank repository files over the operator's.
 
 Give the operator's own files above an untrusted checkout their level with `path_authority`, such as `LocalWorkspace('./checkout', authority='none', path_authority={'~/AGENTS.md': 'operator'})`.
@@ -322,6 +322,8 @@ Nested traversal now sends a nested instruction file again when it changed since
 ::: pydantic_ai_harness.repo_context.RepoContext
 
 ::: pydantic_ai_harness.repo_context.ContextSource
+
+::: pydantic_ai_harness.repo_context.ContextFileState
 
 ::: pydantic_ai_harness.repo_context.AgentContextInventory
 
