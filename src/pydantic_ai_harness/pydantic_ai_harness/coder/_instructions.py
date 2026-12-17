@@ -47,14 +47,16 @@ _REPO_FILES_NOT_LOADED = (
     "At this workspace's authority, {files} aren't loaded as instructions, "
     "so they aren't in your context as instructions, whatever the guidance above says."
 )
-"""Appended below `'operator'` workspace authority, where `RepoContext` withholds the files or sends them as data."""
+"""Appended below `'operator'` workspace authority with no zone raised to `'operator'`, where `RepoContext` withholds
+the files or sends them as data."""
 
 _REPO_FILES_SOME_LOADED = (
     'Per-path authority in this workspace can keep {files} from being loaded as instructions; '
     'only those that were loaded are in your context as instructions.'
 )
-"""Appended at `'operator'` authority when a `path_authority` zone is lower, which may withhold a file or send it as
-data."""
+"""Appended when per-path authority differs from the workspace's: at `'operator'` with a lower `path_authority` zone,
+which may withhold a file or send it as data, or below `'operator'` with a zone raised to `'operator'`, which may
+load a file as instructions."""
 
 _DELEGATION = (
     "Don't spawn sub-agents with `{tool_name}` unless the user or AGENTS.md asks, "
@@ -227,8 +229,9 @@ def repo_context_sentences(repo_context: RepoContext[AgentDepsT] | None) -> list
 def repo_context_notes(repo_context: RepoContext[AgentDepsT] | None) -> tuple[str, str] | None:
     """What qualifies `repo_context_sentences` for a run whose workspace authority keeps instruction files out.
 
-    The note for a run below `'operator'` authority, and the one for an `'operator'` run with a `path_authority`
-    zone below it. `None` when there are no sentences to qualify. The sentences stay in the cached prefix as they
+    The note for a run below `'operator'` authority, and the one for a run where per-path authority differs from
+    the workspace's: at `'operator'` with a `path_authority` zone below it, or below it with a zone raised to
+    `'operator'`. `None` when there are no sentences to qualify. The sentences stay in the cached prefix as they
     are, and `Coder` appends the note that applies, so a change of authority between runs adds to the history
     instead of rewriting the instructions.
     """
