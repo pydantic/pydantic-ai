@@ -1200,6 +1200,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     # The delegating model can only answer from the background.
                     can_ask_questions=can_ask and backgroundable,
                     task_authority=task_authority,
+                    steering_authority=task_authority,
                     forward_events=self._forward_events,
                     usage_limits=ctx.usage_limits,
                 ),
@@ -1237,7 +1238,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     resumable=resumable,
                     working_directory=directory,
                     in_flight=in_flight,
-                    task_authority=task_authority,
+                    task_authority=start.steering_authority,
                 )
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.

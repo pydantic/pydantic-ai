@@ -3081,7 +3081,9 @@ class TestSubAgentMessages:
             'agent:a:task-authority',
             'task:t:worker',
         ]
-        assert TaskAssignedEvent(task_id='t', agent_name='a', prompt='p', task_authority='user').mailbox == 'agent:a'
+        raised = TaskAssignedEvent(task_id='t', agent_name='a', prompt='p', task_authority='user')
+        assert raised.mailbox == 'agent:a:task-authority'
+        assert replace(raised, steering_authority='user').mailbox == 'agent:a'
         assert messages[6].mailbox == 'task:t:parent'
 
     def test_deserialize_message_rejects_other_events(self) -> None:

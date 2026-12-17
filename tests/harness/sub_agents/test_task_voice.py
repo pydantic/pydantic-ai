@@ -512,6 +512,27 @@ class TestSubAgentsTaskAuthorityUser:
         sent, _ = child.first
         assert sent == [('user', TASK)]
 
+    async def test_a_worker_from_before_task_authority_never_gets_a_task_whose_prompt_alone_was_raised(self) -> None:
+        # The delegating model's later messages to the task stay at `'none'`, which such a worker would run as the
+        # user's own words, so the task doesn't go to it.
+        @dataclass
+        class OnTheUsersBehalf(AbstractCapability[object]):
+            @on_event(TaskAssignedEvent)
+            async def assigned(self, ctx: RunContext[object], event: TaskAssignedEvent) -> None:
+                event.task_authority = 'user'
+
+        transport = InMemoryTransport()
+        child = Child()
+        worker = SubAgentWorker(agents={'remote': child.agent()}, transport=BeforeTaskAuthority(transport), deps=None)
+        control = TaskControl(remote_agents=[RemoteSubAgent(name='remote')], transport=transport, accept_timeout=0.01)
+        parent = Agent(delegating('remote'), capabilities=[SubAgents[object](task_control=control), OnTheUsersBehalf()])
+        with anyio.fail_after(WAIT):
+            async with serving(worker):
+                result = await parent.run('Go.')
+        [returned] = tool_returns(result.all_messages())
+        assert "No worker picked up the task within 0.01s, so sub-agent 'remote' is unavailable." in returned
+        assert child.requests == []
+
     async def test_a_created_agent_keeps_its_instructions_and_user_prompt(self) -> None:
         child = Child()
         dynamic = DynamicAgents[object](instructions_authority='operator', task_authority='user')

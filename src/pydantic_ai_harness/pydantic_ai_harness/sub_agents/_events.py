@@ -216,6 +216,12 @@ class TaskRequestEvent(ParentMessageEvent, abstract=True):
 
     A listener can change it, such as to `'user'` for a prompt the application sends on the user's behalf."""
 
+    steering_authority: TaskAuthority = 'none'
+    """How much authority the delegating model's later messages to the task carry, as `TaskSteeredEvent.task_authority`:
+    the delegate's `task_authority`, which a listener can change.
+
+    A listener that raises `task_authority` to `'user'` raises the prompt alone, so this stays at `'none'`."""
+
     forward_events: bool = False
     """Whether the sub-agent's stream events are forwarded as `TaskProgressEvent`s."""
 
@@ -227,12 +233,13 @@ class TaskRequestEvent(ParentMessageEvent, abstract=True):
 
     @property
     def mailbox(self) -> str:
-        """`agent:<agent_name>` for a prompt at `task_authority='user'`, else `agent:<agent_name>:task-authority`.
+        """`agent:<agent_name>` if `task_authority` and `steering_authority` are `'user'`, else with `:task-authority`.
 
-        Only a worker that applies task authority serves the second, so a worker from before it, which would run the
-        prompt as its user's own words, never receives a prompt it must not.
+        Only a worker that applies task authority serves the second. A worker from before it reads only the first and
+        runs the prompt and every later message as its user's own words, so it gets only a task that is all `'user'`.
         """
-        return agent_mailbox(self.agent_name, self.task_authority)
+        authorities = {self.task_authority, self.steering_authority}
+        return agent_mailbox(self.agent_name, 'user' if authorities == {'user'} else 'none')
 
 
 @dataclass(kw_only=True)
