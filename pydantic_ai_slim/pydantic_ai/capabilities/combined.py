@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -638,7 +640,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         wrapped = toolset
         any_wrapped = False
         for capability in reversed(self._dispatch):
-            if capability.defer_loading is True:
+            if capability.defer_loading is True and _gates_deferred_wrappers.get():
                 # Unlike a wrapper model, a deferred capability's wrapper keeps applying before it loads: one that
                 # hides or guards the agent's tools must not stop doing so. The gate keeps the tools it adds hidden
                 # until the load, or skips a wrapper that only moves the agent's tools behind its own.
@@ -1479,6 +1481,39 @@ def is_deferred_group(capability: AbstractCapability[Any]) -> TypeIs[CombinedCap
     in, undeferred.
     """
     return isinstance(capability, CombinedCapability) and capability.defer_loading is True
+
+
+_gates_deferred_wrappers: ContextVar[bool] = ContextVar(
+    'pydantic_ai.capabilities.gates_deferred_wrappers', default=True
+)
+"""Whether `CombinedCapability.get_wrapper_toolset` gates a deferred capability's wrapper toolset on its load.
+
+`False` only while building the toolset of a durable run recorded before the gate, see `gating_deferred_wrappers`.
+"""
+
+
+@contextmanager
+def gating_deferred_wrappers(gate: bool) -> Generator[None]:
+    """Gate a deferred capability's wrapper toolset on its load, or, with `gate=False`, apply it as is.
+
+    A durable run recorded before the gate offered the tools such a wrapper adds, and applied a wrapper that only
+    relocates the agent's tools, before the capability loaded, so it replays that way.
+    """
+    token = _gates_deferred_wrappers.set(gate)
+    try:
+        yield
+    finally:
+        _gates_deferred_wrappers.reset(token)
+
+
+def wraps_toolset_while_deferred(capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability`'s tree holds a deferred capability that can wrap the run's toolset, so the gate applies."""
+    if isinstance(capability, WrapperCapability):
+        return wraps_toolset_while_deferred(capability.wrapped)
+    return isinstance(capability, CombinedCapability) and any(
+        (child.defer_loading is True and child._can_wrap_toolset) or wraps_toolset_while_deferred(child)  # pyright: ignore[reportPrivateUsage]
+        for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
+    )
 
 
 @dataclass

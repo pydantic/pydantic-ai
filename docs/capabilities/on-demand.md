@@ -109,6 +109,8 @@ A deferred capability's [`get_wrapper_toolset`][pydantic_ai.capabilities.Abstrac
 
 The Pydantic AI Harness [`CodeMode`](../harness/code-mode.md), [`IPythonCodeMode`](../harness/ipython-code-mode.md) and [`ToolBridge`](../harness/tool-bridge.md) capabilities are the exception: their wrapper only moves the agent's tools behind tools of its own, such as `run_code`, and restricts none of them. Until one of them loads, its wrapper is skipped, so the agent's tools are offered and called as they would be without it. Once it loads, they move behind its tools on the next request.
 
+A [durable](../durable_execution/overview.md) run recorded before a deferred capability's wrapper was gated this way, on an engine that can tell such a run apart (Temporal, DBOS, Absurd, AWS Lambda and pgtask), replays with the wrapper applied as it was then: the tools it adds are offered before the load, and a code mode or tool bridge wrapper applies before the load too. Runs that start on the new version are gated, and a run without such a capability records nothing new.
+
 ## When to use it
 
 **Reach for on-demand capabilities when:**

@@ -4263,6 +4263,85 @@ async def test_wrapper_toolset_leaf_of_a_nested_capability_runs_in_a_durable_uni
     assert 'wrapper_leaves__function_toolset__wrapper-tool.call_tool:wrapper_tool' in _units(agent)
 
 
+class PatchRecordingDurability(WrapperLeafRecordingDurability):
+    """Records each replay patch the run asks about, answering `False` for a run recorded before `patched`."""
+
+    def __init__(self, *, patched: bool = True) -> None:
+        super().__init__()
+        self.patched = patched
+
+    async def _patched(self, patch_id: str) -> bool:
+        self.calls.append((f'patch:{patch_id}', ()))
+        return self.patched
+
+
+class RelocatesAgentTools(AbstractCapability[None]):
+    """Moves the agent's tools behind a tool of its own, as code mode and a tool bridge do."""
+
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        return True
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        relocated = FunctionToolset([Tool(_where_tool_ran, name='relocated')], id='relocated-tools')
+        return CombinedToolset([toolset.filtered(lambda ctx, tool_def: False), relocated])
+
+
+def _call_every_tool_without_loading(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return _call_every_tool(messages, info)
+    return ModelResponse(
+        parts=[ToolCallPart(tool.name, {}) for tool in info.function_tools if tool.name != 'load_capability']
+    )
+
+
+@pytest.mark.parametrize(
+    ('capability', 'patched', 'output'),
+    [
+        pytest.param(AddsWrapperTool(), True, snapshot('agent_tool=unit'), id='adds-a-tool'),
+        pytest.param(
+            AddsWrapperTool(), False, snapshot('agent_tool=unit wrapper_tool=unit'), id='adds-a-tool-recorded-before'
+        ),
+        pytest.param(RelocatesAgentTools(), True, snapshot('agent_tool=unit'), id='relocates'),
+        pytest.param(RelocatesAgentTools(), False, snapshot('relocated=unit'), id='relocates-recorded-before'),
+    ],
+)
+async def test_deferred_wrapper_gate_is_a_replay_patch(
+    capability: AbstractCapability[None], patched: bool, output: str
+) -> None:
+    """A durable run recorded before a deferred capability's wrapper was gated on its load replays with it applied.
+
+    The run asks the patch once its capabilities are resolved. Recorded before it, the wrapper's own tools are offered
+    and run before the load, and a wrapper that relocates the agent's tools does so before the load, as they did.
+    """
+    group = CombinedCapability([capability], id='group', description='Group.', defer_loading=True)
+    agent = _wrapper_tool_agent(
+        group, PatchRecordingDurability(patched=patched), respond=_call_every_tool_without_loading
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == output
+    units = _units(agent, PatchRecordingDurability)
+    assert units[:2] == ['patch:pydantic_ai:deferred_wrapper_gate', 'wrapper_leaves__model.request']
+    assert units.count('patch:pydantic_ai:deferred_wrapper_gate') == 1
+
+
+async def test_deferred_wrapper_gate_is_asked_only_with_a_deferred_wrapper() -> None:
+    """A run without a deferred capability that can wrap the toolset records no patch marker."""
+    agent = _wrapper_tool_agent(
+        AddsWrapperTool(),
+        CombinedCapability([AbstractCapability[None]()], id='group', description='Group.', defer_loading=True),
+        PatchRecordingDurability(patched=False),
+        respond=_call_every_tool_without_loading,
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+    assert not any(unit.startswith('patch:') for unit in _units(agent, PatchRecordingDurability))
+
+
 @pytest.mark.parametrize(
     ('capabilities', 'engine', 'output'),
     [
