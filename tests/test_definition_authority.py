@@ -1158,6 +1158,7 @@ def per_step_dynamic_returning_a_lowered_capability() -> AbstractCapability[None
     return DynamicCapability[None](lambda ctx: deferred_docs_capability().with_authority('none'), per_run_step=True)
 
 
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 @pytest.mark.parametrize(
     'capability',
     [
