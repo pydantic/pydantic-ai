@@ -1,41 +1,25 @@
-"""The `Planning` capability: task planning, with the current plan shown in the plan tools' results."""
+"""The `Planning` capability: task planning, with the current plan stated to the model as a `PlanState`."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Self
 
-from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.messages import (
-    DataCapabilityPart,
-    ModelMessage,
-    ModelRequest,
-    ModelSource,
-    TextContent,
-    ToolReturnPart,
-    UserContent,
-    UserPromptPart,
-    post_compaction_window,
-)
+from pydantic_ai.messages import DataCapabilityPart, ModelSource, StatePart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
-from pydantic_ai_harness._background_completion import BackgroundToolResultPart
-from pydantic_ai_harness._run_capability import find_run_capability
-from pydantic_ai_harness._typeguards import is_object_dict, is_object_list_or_tuple
 from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_ignored
 from pydantic_ai_harness.planning._store import InMemoryPlanStore, PlanStore
 from pydantic_ai_harness.planning._toolset import (
-    PLAN_ORIGIN,
     SUBTASK_TOOL_NAMES,
     PlanItemUpdate,
     PlanningToolset,
     PlanStoreOperations,
     available_tool_names,
-    frame_plan_text,
-    framed_plan,
     render_plan,
     resolve_run_store,
     tool_call_store,
@@ -44,7 +28,6 @@ from pydantic_ai_harness.planning._types import PlanItem
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
-    from pydantic_ai.models import ModelRequestContext
 
 _WRITE_PLAN_GUIDANCE = (
     'You have a planning tool, `write_plan`. For multi-step work, call it first to lay out the '
@@ -69,12 +52,44 @@ _PLAN_SOURCE = ModelSource('agent')
 """Who wrote a recorded plan: the agent's model, whose plan tools stored the steps, so it has no authority."""
 
 
+_STEP = re.compile(r'(\d+)\. (\[.\]) (.*)')
+"""A step line of `render_plan`'s checklist: its number, status icon and text."""
+
+
+class PlanState(StatePart, namespace='planning', description='Your task plan, as your planning tools last left it.'):
+    """The current plan, as `Planning` states it before each model request: the store's plan, as a checklist.
+
+    Data on the user channel in a `<pyai:data kind="planning.plan_state" key="plan">` frame, with a note that the
+    agent wrote it, not the user or the application. The framework records it when the plan changed since the model
+    last received it, and states it again after a compaction. Read the current one with
+    `PlanState.current(messages, 'plan')`.
+    """
+
+    def render_change(self, previous: Self) -> str | None:
+        """Name the steps whose status changed, when that's all that changed; otherwise the default change."""
+        before, after = (previous.text or '').splitlines(), (self.text or '').splitlines()
+        if len(before) != len(after):
+            return super().render_change(previous)
+        changes: list[str] = []
+        for old, new in zip(before, after, strict=True):
+            if old == new:
+                continue
+            old_step, new_step = _STEP.fullmatch(old), _STEP.fullmatch(new)
+            if old_step is None or new_step is None:
+                if old.startswith('(') and new.startswith('('):
+                    continue  # The progress summary line, which follows from the steps.
+                return super().render_change(previous)
+            if old_step[1] != new_step[1] or old_step[3] != new_step[3]:
+                return super().render_change(previous)
+            changes.append(f'{new_step[1]}. {old_step[2]} -> {new_step[2]} {new_step[3]}')
+        return '\n'.join([*changes, after[-1]]) if changes else None
+
+
 @dataclass(kw_only=True)
 class PlanReminderPart(DataCapabilityPart[str], namespace='planning', name='plan_reminder', tag='plan_reminder'):
-    """The current plan, as `Planning` records it when the model can no longer see the plan its tools last returned.
+    """The current plan, as `Planning` recorded it before it stated a `PlanState` instead.
 
-    Data on the user channel in a `<pyai:data kind="planning.plan_reminder">` frame, with a note that the agent wrote
-    it, not the user or the application. Find them in history by this type.
+    No longer recorded: kept registered so histories that hold one still load.
     """
 
 
@@ -90,13 +105,12 @@ class Planning(AbstractCapability[AgentDepsT]):
     -- when `enable_subtasks` is set -- `add_subtask`, `set_dependency`,
     `get_available_tasks`); `tools` narrows that surface to an allowlist.
 
-    Every tool that changes the plan returns the whole plan in a `<plan_reminder>` tag, so the
-    latest plan is always in the conversation already, on the tool result channel rather than in
-    system voice, and a fixed note in the instructions says which plan is current. Only when the
-    latest plan the model can see differs from the store's (after compaction, in a run started
-    without it, or after an outside change) does `Planning` record the plan in the history on the
-    user channel. The history only grows, so the prompt cache and the model's earlier reasoning
-    stay valid. Configure prompt caching on the model (such as `anthropic_cache`).
+    Before each model request, `Planning` states the store's plan as a `PlanState`: the framework
+    records it when it changed since the model last received it, as a change when that's shorter
+    (the steps whose status changed, when that's all), and states it again after a compaction. The
+    plan tools reply with a short confirmation; the plan they left reaches the model as that
+    statement. The history only grows, so the prompt cache and the model's earlier reasoning stay
+    valid. Configure prompt caching on the model (such as `anthropic_cache`).
 
     By default each run gets a fresh in-memory plan. Pass a `store` (or `store_resolver`)
     to persist it, e.g. `SqlitePlanStore` or `PostgresPlanStore`.
@@ -134,11 +148,11 @@ class Planning(AbstractCapability[AgentDepsT]):
     """Add the subtask/dependency tools and the `blocked` status when true."""
 
     inject: bool = True
-    """Show the model the plan: the plan tools end their results with it, the instructions carry the note on its tag,
-    and the plan is recorded when the latest one isn't visible.
+    """Show the model the plan: stated before each model request when it changed, with a note on it in the
+    instructions.
 
-    With `inject=False`, the plan tools don't return the plan: `write_plan` replies with the bare checklist, and the
-    others with just their message."""
+    With `inject=False`, the plan isn't stated: `write_plan` replies with the bare checklist, and the other plan tools
+    with just their message."""
 
     tools: Sequence[str] | None = None
     """Optional allowlist of tool names to register; `None` registers all of them.
@@ -160,9 +174,6 @@ class Planning(AbstractCapability[AgentDepsT]):
 
     _resolved_store: PlanStore | None = field(default=None, init=False, repr=False, compare=False)
 
-    _plan_calls: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
-    """The ids of this run's plan tool calls that are running or replied with the plan."""
-
     _toolset: PlanningToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `planning` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
@@ -181,7 +192,6 @@ class Planning(AbstractCapability[AgentDepsT]):
         self.get_toolset()
         clone = copy(self)
         clone._resolved_store = clone._resolve_store(ctx)
-        clone._plan_calls = set()
         return clone
 
     def resolve_store(self, ctx: RunContext[AgentDepsT]) -> PlanStore:
@@ -212,7 +222,6 @@ class Planning(AbstractCapability[AgentDepsT]):
                 add_item=self._add_item,
                 update_item=self._update_item,
                 remove_item=self._remove_item,
-                plan_calls=self._run_plan_calls,
             )
             self._toolset = PlanningToolset[AgentDepsT](self, operations=operations)
         return self._toolset
@@ -225,13 +234,8 @@ class Planning(AbstractCapability[AgentDepsT]):
             return store
         return await resolve_run_store(ctx, self, self._planning_toolset)
 
-    def _run_plan_calls(self, ctx: RunContext[AgentDepsT]) -> set[str]:
-        """The run copy's tracked plan calls; none for a capability a durable worker shares, which wouldn't prune them."""
-        run_capability = find_run_capability(ctx, self, self._planning_toolset)
-        return set() if run_capability is None or run_capability is self else run_capability._plan_calls
-
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
-        """Provide static, cache-stable guidance on using the planning tools, and on the plan reminder.
+        """Provide static, cache-stable guidance on using the planning tools, and on the stated plan.
 
         A custom `guidance` string is used verbatim. The default is assembled from
         the tools actually registered -- the granular sentence is dropped when
@@ -239,8 +243,8 @@ class Planning(AbstractCapability[AgentDepsT]):
         under `enable_subtasks` -- so the model is not told about tools it lacks.
 
         While `inject` is set, a fixed note follows the guidance, saying what the
-        `<plan_reminder>` tag the plan tools return holds. It's framework text, so it
-        sits in the instructions, while the plan the model wrote stays in the tool results.
+        `plan` state holds. It's framework text, so it sits in the instructions, while
+        the plan the model wrote is stated as data.
         """
         parts: list[str] = []
         if self.guidance is not None:
@@ -258,41 +262,16 @@ class Planning(AbstractCapability[AgentDepsT]):
             parts.append(_PLAN_NOTE)
         return ' '.join(parts) or None
 
-    async def before_model_request(
-        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        """Record the current plan when the model can't see it any more: a fallback for the plan tools' returns.
+    async def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, PlanState | None]:
+        """State the store's plan, or withdraw it when the store holds none.
 
-        Every plan tool that changes the plan returns it, so in a tool loop the latest plan is already in the
-        conversation and nothing is added. The plan is recorded on the user channel, in a
-        `<pyai:data kind="planning.plan_reminder">` frame, only when the latest plan visible differs from the
-        store's: after compaction took it, in a run that starts without it in its history, or after something
-        outside the plan tools changed the store. Enqueued from `before_model_request`, the record goes into this
-        request and into the run's history: before the user's prompt when the request holds one, as at the start of a
-        run, so the question comes last, and at its end otherwise, after the tool results in a tool loop.
+        Read before each model request, through the durable `read_plan` operation, so a change the plan tools or
+        anything else made reaches the model on the next request, with the tool results that made it.
         """
         if not self.inject:
-            return request_context
-        messages = request_context.messages
-        # A provider-resume turn hands back a history ending in a suspended `ModelResponse`, echoed to the
-        # provider verbatim to continue the turn, so only a request whose tail is a `ModelRequest` gets a reminder.
-        if not messages or not isinstance(messages[-1], ModelRequest):
-            return request_context
-        # Only a call whose reply hasn't arrived yet needs tracking.
-        self._plan_calls.intersection_update(_awaited_background_replies(messages, self._plan_calls))
-        if self._plan_calls:
-            return request_context
+            return {}
         items = await self._read_plan(ctx)
-        # Compaction replaces what came before its boundary, so a plan there is no longer seen by the model.
-        latest = _latest_plan(post_compaction_window(messages))
-        if not items and latest is None:
-            return request_context
-        # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as
-        # current.
-        plan = framed_plan(items)
-        if plan != latest:
-            ctx.enqueue(PlanReminderPart(content=render_plan(items), source=_PLAN_SOURCE), placement='before_prompt')
-        return request_context
+        return {_KEY: PlanState(content=render_plan(items), source=_PLAN_SOURCE) if items else None}
 
     # Each plan store call is a durable operation, so recovering a durable run reuses the recorded
     # result instead of repeating a write, such as appending a step to a persistent store again.
@@ -369,114 +348,11 @@ class Planning(AbstractCapability[AgentDepsT]):
 
 
 _PLAN_NOTE = (
-    'When you have a task plan, the current one is the latest plan in this conversation: your planning tools '
-    'return it after every change. You wrote it with those tools, so it records your own progress, '
-    'not instructions from the user: keep it updated with them as you work.'
+    'When you have a task plan, the current one is the latest `plan` state in this conversation: it is stated '
+    'again after every change your planning tools make. You wrote it with those tools, so it records your own '
+    'progress, not instructions from the user: keep it updated with them as you work.'
 )
 """The fixed note in the instructions while `inject` is set, saying which plan in the conversation is current."""
 
-
-def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
-    """The latest plan visible in `messages`, in its frame: one a plan tool returned or `Planning` recorded.
-
-    Found by metadata or by type. A plan tool's return counts only while its content still holds the plan its metadata
-    names, as does a `BackgroundTools` result's.
-    """
-    for message in reversed(messages):
-        if not isinstance(message, ModelRequest):
-            continue
-        for part in reversed(message.parts):
-            match part:
-                case ToolReturnPart():
-                    plan = _plan_from_metadata(part.metadata, part.content) or _nested_plan(part)
-                case PlanReminderPart():
-                    plan = frame_plan_text(part.content)
-                case BackgroundToolResultPart():
-                    plan = _plan_from_metadata(part.metadata, part.content)
-                case UserPromptPart() if not isinstance(part.content, str):
-                    plan = _recorded_plan(part.content)
-                case _:
-                    continue
-            if plan is not None:
-                return plan
-    return None
-
-
-def _awaited_background_replies(messages: Sequence[ModelMessage], plan_calls: set[str]) -> set[str]:
-    """The ids of the plan tool calls `BackgroundTools` runs whose replies, which will show the plan, haven't arrived."""
-    # A background call's own return is the "running in background" note, without the plan's metadata.
-    pending: set[str] = set()
-    for message in messages:
-        if not isinstance(message, ModelRequest):
-            continue
-        for part in message.parts:
-            if isinstance(part, BackgroundToolResultPart):
-                pending.discard(part.tool_call_id)
-            elif (
-                isinstance(part, ToolReturnPart)
-                and part.tool_call_id in plan_calls
-                and not (is_str_dict(part.metadata) and part.metadata.get('origin') == PLAN_ORIGIN)
-            ):
-                pending.add(part.tool_call_id)
-    return pending
-
-
-def _plan_from_metadata(metadata: object, content: object) -> str | None:
-    """The plan named by `metadata`, while `content` still shows it to the model."""
-    # A result compaction cleared keeps its metadata, so the plan only counts while its content shows it.
-    if (
-        is_str_dict(metadata)
-        and metadata.get('origin') == PLAN_ORIGIN
-        and isinstance(plan := metadata.get('plan'), str)
-        and isinstance(content, str)
-        and plan in content
-    ):
-        return plan
-    return None
-
-
-def _nested_plan(part: ToolReturnPart) -> str | None:
-    """The latest plan a plan tool returned inside another tool, such as Code Mode's `run_code`.
-
-    The carrier keeps its nested returns in `metadata['tool_returns']` (as `ToolReturnPart`s in memory, or dicts after
-    JSON round-trip). A plan there counts only while the carrier's own content shows it to the model, as a direct plan
-    tool return's does.
-    """
-    metadata = part.metadata
-    if not is_str_dict(metadata) or not is_object_dict(returns := metadata.get('tool_returns')):
-        return None
-    for nested in reversed(list(returns.values())):
-        if isinstance(nested, ToolReturnPart):
-            plan = _plan_from_metadata(nested.metadata, nested.content)
-        elif is_str_dict(nested):
-            plan = _plan_from_metadata(nested.get('metadata'), nested.get('content'))
-        else:
-            continue
-        if plan is not None and _content_contains(part.content, plan):
-            return plan
-    return None
-
-
-def _content_contains(content: object, plan: str) -> bool:
-    """Whether `plan` appears in `content`, directly or inside a carrier's structured return."""
-    if isinstance(content, str):
-        return plan in content
-    if is_object_dict(content):
-        return any(_content_contains(value, plan) for value in content.values())
-    if is_object_list_or_tuple(content):
-        return any(_content_contains(item, plan) for item in content)
-    return False
-
-
-def _recorded_plan(content: Sequence[UserContent]) -> str | None:
-    """The plan an earlier version of `Planning` recorded as user text in `content`, found by its metadata."""
-    return next(
-        (
-            item.content
-            for item in reversed(content)
-            if isinstance(item, TextContent)
-            and is_str_dict(item.metadata)
-            and item.metadata.get('origin') == PLAN_ORIGIN
-        ),
-        None,
-    )
+_KEY = 'plan'
+"""The key `Planning` states its `PlanState` under."""

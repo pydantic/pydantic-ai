@@ -24,12 +24,13 @@ Start with `SubAgents` when unsure; its sub-agents move to a `DynamicWorkflow` c
 
 ## Planning
 
-Gives the model plan tools and keeps the current plan in front of it: every tool that changes the plan
-ends its result with the whole plan in a `<plan_reminder>` tag, and a fixed note in the static
-instructions says what the tag holds. Only when the latest plan isn't visible (after compaction, in a
-run started without it, or after an outside store change) does `Planning` record it as user-channel
-data, a `PlanReminderPart` (from `pydantic_ai_harness.planning`; find records by type). The plan never goes in system voice, and the history only grows, so plan edits don't break the
-prompt cache or preserved thinking.
+Gives the model plan tools and keeps the current plan in front of it: before each request `Planning` states
+the store's plan as a `PlanState` (a `StatePart` from `pydantic_ai_harness.planning`, key `'plan'`, framed as
+`<pyai:data kind="planning.plan_state" key="plan">`), which the framework records only when it changed (a
+status-only change names the steps), states again after compaction, and withdraws when the plan is emptied. The
+plan tools reply with a short confirmation, and a fixed note in the static instructions says the latest `plan`
+state is the current plan. The plan never goes in system voice, and the history only grows, so plan edits don't
+break the prompt cache or preserved thinking.
 
 ```python
 from pydantic_ai import Agent

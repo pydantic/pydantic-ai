@@ -2184,13 +2184,14 @@ class TestEndToEnd:
         agent: Agent[None, str] = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=capabilities)
         result = await agent.run('go')
         assert result.output == 'done'
-        # The plan is in the `write_plan` tool return, and the reminder is enqueued after it.
+        # The `write_plan` result comes first, then the plan `Planning` states, and the reminder is enqueued after both.
         last = captured['messages'][-1]
         assert isinstance(last, ModelRequest)
         tool_return = last.parts[0]
-        assert isinstance(tool_return, ToolReturnPart) and '<plan_reminder>' in str(tool_return.content)
-        assert [getattr(part, 'content', None) for part in last.parts[1:]] == ['<system>stay focused</system>']
-        # The reminders are kept in history as request-scoped prompts; `Planning` records nothing of its own.
+        assert isinstance(tool_return, ToolReturnPart) and tool_return.content == 'Plan updated: 1 step(s).'
+        assert '1. [~] Step A' in str(last.parts[1:-1])
+        assert getattr(last.parts[-1], 'content', None) == '<system>stay focused</system>'
+        # The reminders are kept in history as request-scoped prompts; the plan is a `PlanState`, not a user prompt.
         history = result.all_messages()
         assert 'done' in _all_text(history)
         assert [part.content for message in history for part in message.parts if isinstance(part, UserPromptPart)] == [

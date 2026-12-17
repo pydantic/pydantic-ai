@@ -87,7 +87,8 @@ class Script:
     def respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = without_working_directory(messages[-1:])[0]
         assert isinstance(request, ModelRequest)
-        part = request.parts[-1]
+        # The plan `Planning` states goes after a plan tool's result, and before the user's prompt.
+        part = next((part for part in request.parts if isinstance(part, ToolReturnPart)), request.parts[-1])
         if isinstance(part, UserPromptPart):
             self.tools.append([tool.name for tool in info.function_tools])
             assert isinstance(part.content, str)

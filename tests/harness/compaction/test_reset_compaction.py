@@ -676,7 +676,7 @@ class TestResetCompaction:
                 'request: CompactionPart, notice #1',
                 "request: user 'Plan the trip.'",
                 'response: call lookup c2',
-                'request: return lookup c2',
+                'request: return lookup c2, PlanState',
                 "response: text 'done'",
             ]
         )
