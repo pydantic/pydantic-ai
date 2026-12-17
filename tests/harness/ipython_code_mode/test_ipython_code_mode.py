@@ -32,7 +32,6 @@ from pydantic_ai.messages import (
     BinaryImage,
     ModelMessage,
     ModelResponse,
-    RetryPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -903,10 +902,10 @@ def book(*, trip: Trip, travellers: int) -> str:
             ]
         )
         assert [
-            (part.tool_name, part.model_response() if isinstance(part, RetryPromptPart) else part.content)
+            (part.tool_name, part.content)
             for message in result.all_messages()
             for part in message.parts
-            if isinstance(part, ToolReturnPart | RetryPromptPart) and part.tool_name != 'load_capability'
+            if isinstance(part, ToolReturnPart) and part.tool_name != 'load_capability'
         ] == snapshot(
             [
                 (

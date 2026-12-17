@@ -66,7 +66,6 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     RetryInfo,
-    RetryPromptPart,
     TextPart,
     ToolAvailabilityDeltaEvent,
     ToolAvailabilityDeltaPart,
@@ -473,13 +472,13 @@ def _agent_with_secret_and_public_tools(
 
 
 def _tool_outcomes(messages: list[ModelMessage]) -> list[tuple[str | None, str]]:
-    """Each tool call's return, or the retry prompt it got, leaving out the loads."""
+    """Each tool call's return, including the retries, leaving out the loads."""
     return [
-        (part.tool_name, part.model_response() if isinstance(part, RetryPromptPart) else str(part.content))
+        (part.tool_name, str(part.content))
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, ToolReturnPart | RetryPromptPart) and part.tool_name != LOAD_CAPABILITY_TOOL_NAME
+        if isinstance(part, ToolReturnPart) and part.tool_name != LOAD_CAPABILITY_TOOL_NAME
     ]
 
 
@@ -587,8 +586,6 @@ def test_toolset_capability_get_toolset():
 
     ts_b = FunctionToolset()
     combined_cap = Capability[object](toolsets=[ts, ts_b])
-    from pydantic_ai.toolsets import CombinedToolset
-
     combined = cast(CombinedToolset, combined_cap.get_toolset())
     assert list(combined.toolsets) == [ts, ts_b]
 
@@ -597,7 +594,6 @@ def test_capability_stamps_id_on_contributed_function_toolset():
     """A capability's `id` is stamped on its contributed function toolset so it can be used with
     durable execution, which wraps leaf toolsets by `id` at construction time. User-provided
     toolsets keep their own ids and are never overwritten."""
-    from pydantic_ai.toolsets import CombinedToolset
 
     def my_tool(x: int) -> int:
         return x + 1  # pragma: no cover
@@ -656,8 +652,6 @@ def test_capability_combines_toolsets_and_tools_together():
     toolset = FunctionToolset()
     cap = Capability[object](toolsets=[toolset], tools=[_noop_greet])
 
-    from pydantic_ai.toolsets import CombinedToolset
-
     combined = cast(CombinedToolset, cap.get_toolset())
     function_toolset, provided_toolset = combined.toolsets
     assert isinstance(function_toolset, FunctionToolset)
@@ -671,8 +665,6 @@ def test_capability_tool_plain_combines_with_toolsets():
     cap = Capability[object](toolsets=[toolset])
     cap.tool_plain(_noop_greet)
 
-    from pydantic_ai.toolsets import CombinedToolset
-
     combined = cast(CombinedToolset, cap.get_toolset())
     function_toolset, provided_toolset = combined.toolsets
     assert isinstance(function_toolset, FunctionToolset)
@@ -685,8 +677,6 @@ def test_capability_tool_combines_with_toolsets():
     toolset = FunctionToolset()
     cap = Capability[object](toolsets=[toolset])
     cap.tool(_noop_greet_with_context)
-
-    from pydantic_ai.toolsets import CombinedToolset
 
     combined = cast(CombinedToolset, cap.get_toolset())
     function_toolset, provided_toolset = combined.toolsets

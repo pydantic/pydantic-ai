@@ -80,7 +80,6 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolReturnPart,
     NativeToolSearchReturnPart,
-    RetryPromptPart,
     SystemPromptPart,
     TextPart,
     ToolCallPart,
@@ -3388,11 +3387,11 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
             ]
         )
         assert [
-            (part.tool_name, part.model_response() if isinstance(part, RetryPromptPart) else part.content)
+            (part.tool_name, part.content)
             for message in result.all_messages()
             if isinstance(message, ModelRequest)
             for part in message.parts
-            if isinstance(part, ToolReturnPart | RetryPromptPart) and part.tool_name != 'load_capability'
+            if isinstance(part, ToolReturnPart) and part.tool_name != 'load_capability'
         ] == snapshot(
             [
                 (
