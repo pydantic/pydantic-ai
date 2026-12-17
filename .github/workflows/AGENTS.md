@@ -93,8 +93,6 @@ restores them with its own `actions/cache/restore` step, only when `github.ref` 
 passes `cache-hit` to the action; a job on a pull request event installs the pinned tools every run.
 Give `setup-uv` `enable-cache: false` in such a job: its default, `auto`, caches on `pull_request`.
 
-Pin every `astral-sh/setup-uv` call with `version: "0.13.7"`, the same value in each. An unpinned call installs the
-latest uv, and a release from the same day can break CI (0.14.0 fails `uv run --script` under `UV_FROZEN=1`).
 
 A job with a write or `id-token` permission, or with no `permissions:` block at the job or workflow
 level, restores no cache on any event. The `stale` job of `stale.yml` is exempt.
@@ -194,6 +192,10 @@ defines it:
   When it needs a remote action, it calls that action itself: the disabled `harness-localstack-integration` job
   calls `astral-sh/setup-uv`. Never call `$/` from such a job, and never add a `uses:` of a remote action
   to a shell-only action or an `if: false` step that restates one.
+
+Pin every hand-written `astral-sh/setup-uv` call with `version: "0.13.7"`, the same value in each, so a uv released
+that day cannot break CI (0.14.0 fails `uv run --script` on a script with no lockfile under `UV_FROZEN=1`). gh-aw's compiled
+`*.lock.yml` files install uv through gh-aw, set no `UV_FROZEN`, and stay as generated.
 
 A privileged job that runs on `schedule` or `workflow_dispatch` only may check out the workflow's own commit
 (`job.workflow_sha`, or no `ref`) instead of the default branch. A manual run then uses the ref it was started

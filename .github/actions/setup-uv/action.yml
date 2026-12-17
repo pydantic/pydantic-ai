@@ -28,9 +28,9 @@ inputs:
 runs:
   using: composite
   steps:
-    # Every `setup-uv` call in the repository pins `version` to the same uv release, so CI never
-    # runs a uv published the same day. uv 0.14.0 made `UV_FROZEN=1` fail `uv run --script`. Move
-    # all of them together, with `grep -rn 'version: "0.13.7"' .github`.
+    # Every hand-written `setup-uv` call pins `version` to the same uv release, so CI does not pick up
+    # a uv published the same day. uv 0.14.0 made `uv run --script` fail on a script with no lockfile
+    # under `UV_FROZEN=1`. Move all of them together: `grep -rn 'version: "0.13.7"' .github`.
     # `setup-uv` retries the request for uv's version manifest only until the response headers
     # arrive. A body that stalls for 5 seconds fails the step without a retry, even with an exact
     # `version` (https://github.com/pydantic/pydantic-ai/issues/15727).
