@@ -156,6 +156,8 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
     is stated in history as data, not sent here: see `catalogs`.
     """
 
+    _telemetry_internal = True
+
     _groups: dict[str, GateGroup[AgentDepsT]] = field(
         default_factory=dict[str, GateGroup[AgentDepsT]], init=False, repr=False, compare=False
     )
