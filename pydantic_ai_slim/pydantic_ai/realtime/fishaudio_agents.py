@@ -253,9 +253,10 @@ class FishAudioAgentsRealtimeModelSettings(RealtimeModelSettings, total=False):
     - `'error'` (default): raise [`UserError`][pydantic_ai.exceptions.UserError] describing every
       difference between the session's [`ToolDefinition`][pydantic_ai.tools.ToolDefinition]s and the
       live version's client tools.
-    - `'sync'`: reconcile workspace client tools over REST (patching only Pydantic AI-owned fields),
-      check that the agent's draft has no unrelated unpublished changes (`config_hash`), and atomically
-      publish a new live version with `expected_config_hash`.
+    - `'sync'`: reconcile workspace client tools over REST by creating or adopting matching client
+      tools (never mutating attached tools in place), verifying that the agent's draft has no
+      unrelated unpublished changes (`config_hash`), and atomically re-pointing `tool_ids` and publishing
+      a new live version with `expected_config_hash`.
     - `'off'`: skip the check and trust the agent's published tool definitions.
     """
     fishaudio_agents_overrides: dict[str, Any]
@@ -300,11 +301,6 @@ class _AgentDraftConfig(BaseModel):
     @property
     def tool_ids(self) -> list[str]:
         return list(self.tools.tool_ids) if self.tools is not None else []
-
-    @property
-    def config_snapshot(self) -> dict[str, Any]:
-        """All draft fields except volatile hash/timestamp metadata, to detect concurrent edits."""
-        return self.model_dump(exclude={'config_hash', 'updated_at'})
 
 
 class _AgentVersionSummary(BaseModel):
@@ -1461,30 +1457,18 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         _raise_for_status(response, self.agent_id)
         return _WorkspaceToolDetail.model_validate_json(response.content).tool_id
 
-    async def _patch_client_tool(self, tool_id: str, owned_payload: dict[str, Any]) -> None:
-        """Update only Pydantic AI-owned fields so provider-side fields (timeouts, mocks) are never clobbered."""
-        with _map_rest_errors(self.agent_id):
-            response = await self._http_client.patch(
-                f'{self._provider.base_url}/v1/agent/tools/{tool_id}',
-                headers=self._rest_headers(json_body=True),
-                content=to_json(owned_payload).decode(),
-            )
-        _raise_for_status(response, self.agent_id)
-
     async def _publish_tools(
         self,
         *,
         expected_config_hash: str,
         target_tool_ids: list[str],
-        draft_tool_ids: list[str],
     ) -> None:
-        """Atomically apply `tools.tool_ids` (if changed) and publish, guarded by `expected_config_hash`."""
+        """Atomically apply `tools.tool_ids` and publish, guarded by `expected_config_hash`."""
         payload: dict[str, Any] = {
             'expected_config_hash': expected_config_hash,
             'version_title': 'Sync client tools from Pydantic AI',
+            'config': {'tools': {'tool_ids': target_tool_ids}},
         }
-        if target_tool_ids != draft_tool_ids:
-            payload['config'] = {'tools': {'tool_ids': target_tool_ids}}
         with _map_rest_errors(self.agent_id):
             response = await self._http_client.post(
                 f'{self._provider.base_url}/v1/agent/agents/{self.agent_id}/publish',
@@ -1721,40 +1705,20 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             tool_name=lambda t: t.name,
         )
         target_tool_ids = list(preserved_ids)
-        patched_attached = False
         for tool in tools:
             payload = owned_payloads[tool.name]
             existing_id = attached_client_ids.get(tool.name)
-            if existing_id is None:
-                target_tool_ids.append(await self._adopt_or_create_tool(tool, payload, adoptable))
-                continue
-            remote = live_resolved.get(existing_id) or await self._fetch_tool_detail(existing_id)
-            if remote is not None and _tool_mismatches([tool], [remote]):
-                if await self._tool_used_elsewhere(existing_id):
-                    # Shared across agents: create a dedicated tool rather than mutating the shared one.
-                    target_tool_ids.append(await self._create_client_tool(payload))
+            if existing_id is not None:
+                remote = live_resolved.get(existing_id) or await self._fetch_tool_detail(existing_id)
+                if remote is not None and not _tool_mismatches([tool], [remote]):
+                    target_tool_ids.append(existing_id)
                     continue
-                await self._patch_client_tool(existing_id, payload)
-                patched_attached = True
-            target_tool_ids.append(existing_id)
+            # Never PATCH an attached tool in place: modifying a tool alters the agent draft before the
+            # guarded publish, so a concurrent-edit abort or HTTP 409 would leave the draft dirty or
+            # edited out from under live callers. Create/adopt a clean tool and swap `tool_ids` at publish.
+            target_tool_ids.append(await self._adopt_or_create_tool(tool, payload, adoptable))
 
-        expected_hash = await self._resolve_publish_hash(draft, patched_attached=patched_attached)
-        await self._publish_tools(
-            expected_config_hash=expected_hash,
-            target_tool_ids=target_tool_ids,
-            draft_tool_ids=draft_tool_ids,
-        )
-
-    async def _resolve_publish_hash(self, draft: _AgentDraftConfig, *, patched_attached: bool) -> str:
-        if not patched_attached:
-            return draft.config_hash
-        refreshed = await self._fetch_draft_config()
-        if refreshed.config_snapshot != draft.config_snapshot:
-            raise UserError(
-                f'Cannot sync tools for Fish Audio agent {self.agent_id!r}: the agent draft changed during '
-                'tool sync. Publish or revert those concurrent draft edits before retrying.'
-            )
-        return refreshed.config_hash
+        await self._publish_tools(expected_config_hash=draft.config_hash, target_tool_ids=target_tool_ids)
 
     async def _adopt_or_create_tool(
         self,
@@ -1913,7 +1877,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
 
     @property
     def reconnect_restores_in_flight_state(self) -> bool:
-        """`False`: LiveKit reconnects at transport level, but Fish Audio does not replay dropped data-channel frames."""
+        """`False`: LiveKit reconnects at transport level, without frame replay or preserved running calls."""
         return False
 
     @property
@@ -1924,6 +1888,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
 
     def _tool_call_unanswered(self, tool_call_id: str) -> None:
         self._pending_tool_results.discard(tool_call_id)
+        self._fire_and_forget_tool_call_ids.discard(tool_call_id)
 
     async def send(self, content: RealtimeInput) -> Sequence[LifecycleEvent]:
         """Send audio, text turns, interrupts, or client tool results to the Fish Audio agent."""
@@ -2097,7 +2062,9 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     def _handle_reconnect(self, event: _ReconnectEvent) -> RealtimeFrame:
         if event.phase == 'reconnecting':
             return []
-        # LiveKit reconnected at transport level, but Fish Audio guarantees no data-channel replay.
+        # LiveKit reconnected at transport level, but Fish Audio guarantees no data-channel replay;
+        # `RealtimeSession` cancels all running tools on `state_restored=False`, so fire-and-forget ids clear too.
+        self._fire_and_forget_tool_call_ids.clear()
         ended = self._end_calls() if self._calls_open else []
         self._reset_turn_state()
         return self._name_session(

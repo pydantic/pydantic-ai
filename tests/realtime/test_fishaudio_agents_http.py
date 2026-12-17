@@ -2,7 +2,7 @@
 
 These complement the network-free `test_fishaudio_agents.py` unit tests and LiveKit simulator:
 every REST call against `api.fish.audio` (`GET /v1/agent/agents/{id}`, versions, config, tools,
-`POST`/`PATCH /v1/agent/tools`, atomic `POST .../publish` with `expected_config_hash`,
+`POST /v1/agent/tools`, atomic `POST .../publish` with `expected_config_hash` re-pointing `tool_ids`,
 `POST /v1/agent/sessions`, and `POST /v1/agent/sessions/{id}/end`) is recorded against the real
 Fish Audio API through `cassetter` and replayed offline in CI. The three REST-focused tests stub
 LiveKit room joins at `_open_transport`; `test_fishaudio_agents_live_webrtc_session` records both
@@ -11,13 +11,13 @@ into `cassettes/test_fishaudio_agents_http_and_http/` and replays both offline.
 
 To re-record the three REST tests sequentially against a clean, published agent (`FISHAUDIO_TEST_AGENT_ID`)
 with no attached tools and `overrides_allowed` including `system_prompt` (the three tests chain through
-remote version bumps and an in-place tool `PATCH`, so start from a fresh toolless agent):
+creating and then replacing `get_weather` via `tool_ids`, so start from a fresh toolless agent):
 
 ```bash
 FISHAUDIO_TEST_AGENT_ID=<rest_agent_id> uv run pytest --record-mode=rewrite -p no:randomly \
     tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_sync_create_and_publish \
     tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_error_preflight_and_session \
-    tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_sync_update_in_place_and_end_on_join_failure
+    tests/realtime/test_fishaudio_agents_http.py::test_fishaudio_agents_sync_replace_tool_and_end_on_join_failure
 ```
 
 To re-record the end-to-end LiveKit WebRTC session against a dedicated agent
@@ -84,7 +84,7 @@ pytestmark = [
 
 # Purpose-built test agent ids used when recording the HTTP and LiveKit cassettes; not secrets,
 # and pin the recorded REST paths for offline replay.
-AGENT_ID = os.environ.get('FISHAUDIO_TEST_AGENT_ID', 'ebeb52dd22d34ea3b046ced8017a2975')
+AGENT_ID = os.environ.get('FISHAUDIO_TEST_AGENT_ID', '541cc152a27445f6b8d0258dc59a958f')
 LIVE_WEBRTC_AGENT_ID = os.environ.get('FISHAUDIO_TEST_LIVE_WEBRTC_AGENT_ID', '0dd63d1f7383433a968b124307ba858a')
 LIVEKIT_CASSETTES_DIR = Path(__file__).parent / 'cassettes' / 'test_fishaudio_agents_http_and_http'
 
@@ -153,7 +153,7 @@ def _capture_methods(request_capture: RequestCapture) -> list[tuple[str, str]]:
 
 
 def _request_json(request_capture: RequestCapture, calls: list[tuple[str, str]], method: str, path: str) -> Any:
-    """Return the single JSON body captured for `(method, path)` (distinguishing `POST`/`PATCH` from `GET`)."""
+    """Return the single JSON body captured for `(method, path)`."""
     [raw] = [raw for call, raw in zip(calls, request_capture.raw_bodies) if call == (method, path)]
     return json.loads(raw)
 
@@ -190,7 +190,7 @@ async def test_fishaudio_agents_sync_create_and_publish(
         [
             ('GET', f'/v1/agent/agents/{AGENT_ID}'),
             ('GET', f'/v1/agent/agents/{AGENT_ID}/versions'),
-            ('GET', f'/v1/agent/agents/{AGENT_ID}/versions/3'),
+            ('GET', f'/v1/agent/agents/{AGENT_ID}/versions/1'),
             ('GET', f'/v1/agent/agents/{AGENT_ID}/config'),
             ('GET', '/v1/agent/tools'),
             ('POST', '/v1/agent/tools'),
@@ -215,9 +215,9 @@ async def test_fishaudio_agents_sync_create_and_publish(
     )
     assert request_capture.body(f'/v1/agent/agents/{AGENT_ID}/publish') == snapshot(
         {
-            'expected_config_hash': 'sha256:9ac9d8fcb882d90ecde5c6f4a7b42b180198cd507ee2c42be961139b92680fa7',
+            'expected_config_hash': 'sha256:326bf921dd66f91bddaef56b1d45032cd9bce7a6d0f4d824ab26deebef5f06e8',
             'version_title': 'Sync client tools from Pydantic AI',
-            'config': {'tools': {'tool_ids': ['6be6a78c8dba42d0aef3f45047534ce1']}},
+            'config': {'tools': {'tool_ids': ['42dcf125d28445dda462257233afb828']}},
         }
     )
     assert request_capture.body('/v1/agent/sessions') == snapshot(
@@ -273,12 +273,12 @@ async def test_fishaudio_agents_error_preflight_and_session(
         [
             ('GET', f'/v1/agent/agents/{AGENT_ID}'),
             ('GET', f'/v1/agent/agents/{AGENT_ID}/versions'),
-            ('GET', f'/v1/agent/agents/{AGENT_ID}/versions/4'),
-            ('GET', '/v1/agent/tools/6be6a78c8dba42d0aef3f45047534ce1'),
+            ('GET', f'/v1/agent/agents/{AGENT_ID}/versions/2'),
+            ('GET', '/v1/agent/tools/42dcf125d28445dda462257233afb828'),
             ('POST', '/v1/agent/sessions'),
         ]
     )
-    stored_tool = tool_responses['/v1/agent/tools/6be6a78c8dba42d0aef3f45047534ce1']
+    stored_tool = tool_responses['/v1/agent/tools/42dcf125d28445dda462257233afb828']
     assert {
         key: stored_tool[key]
         for key in ('name', 'description', 'tool_type', 'parameters', 'parameter_mode', 'expects_response')
@@ -309,10 +309,10 @@ async def test_fishaudio_agents_error_preflight_and_session(
     assert transport.closed is True
 
 
-async def test_fishaudio_agents_sync_update_in_place_and_end_on_join_failure(
+async def test_fishaudio_agents_sync_replace_tool_and_end_on_join_failure(
     fishaudio_api_key: str, request_capture: RequestCapture
 ) -> None:
-    """`fishaudio_agents_tool_sync='sync'` patches a changed tool in place, publishes, and ends the pending session on LiveKit join failure."""
+    """`fishaudio_agents_tool_sync='sync'` creates a replacement tool, re-points `tool_ids` on publish, and ends the pending session on LiveKit join failure."""
     calls = _capture_methods(request_capture)
     provider = FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client)
     model = FishAudioAgentsRealtimeModel(
@@ -353,22 +353,19 @@ async def test_fishaudio_agents_sync_update_in_place_and_end_on_join_failure(
         [
             ('GET', f'/v1/agent/agents/{AGENT_ID}'),
             ('GET', f'/v1/agent/agents/{AGENT_ID}/versions'),
-            ('GET', f'/v1/agent/agents/{AGENT_ID}/versions/4'),
-            ('GET', '/v1/agent/tools/6be6a78c8dba42d0aef3f45047534ce1'),
+            ('GET', f'/v1/agent/agents/{AGENT_ID}/versions/2'),
+            ('GET', '/v1/agent/tools/42dcf125d28445dda462257233afb828'),
             ('GET', f'/v1/agent/agents/{AGENT_ID}/config'),
             ('GET', '/v1/agent/tools'),
-            ('GET', '/v1/agent/tools/6be6a78c8dba42d0aef3f45047534ce1/agents'),
-            ('PATCH', '/v1/agent/tools/6be6a78c8dba42d0aef3f45047534ce1'),
-            ('GET', f'/v1/agent/agents/{AGENT_ID}/config'),
+            ('POST', '/v1/agent/tools'),
             ('POST', f'/v1/agent/agents/{AGENT_ID}/publish'),
             ('POST', '/v1/agent/sessions'),
-            ('POST', '/v1/agent/sessions/sess_0d93575e-63bc-4a73-bd94-2d5a43bd1373/end'),
+            ('POST', '/v1/agent/sessions/sess_855280b3-d40b-4f2a-b1ab-d6b9291e16fd/end'),
         ]
     )
-    assert _request_json(
-        request_capture, calls, 'PATCH', '/v1/agent/tools/6be6a78c8dba42d0aef3f45047534ce1'
-    ) == snapshot(
+    assert _request_json(request_capture, calls, 'POST', '/v1/agent/tools') == snapshot(
         {
+            'tool_type': 'client',
             'name': 'get_weather',
             'description': 'Look up the current weather forecast for a city.',
             'parameters': {
@@ -386,8 +383,9 @@ async def test_fishaudio_agents_sync_update_in_place_and_end_on_join_failure(
     )
     assert request_capture.body(f'/v1/agent/agents/{AGENT_ID}/publish') == snapshot(
         {
-            'expected_config_hash': 'sha256:786ed94a85d7c20f4291e09badb48a39cefc2c6fd34f55eb65e4e6a4682c64fa',
+            'expected_config_hash': 'sha256:69152fe5877b37b32f903d9abd4e1af968a461048b20c17e12ca0ab5aec9f4e5',
             'version_title': 'Sync client tools from Pydantic AI',
+            'config': {'tools': {'tool_ids': ['ac27365543054082872766fc46dd4c25']}},
         }
     )
     assert request_capture.body('/v1/agent/sessions') == snapshot(

@@ -5415,12 +5415,17 @@ async def test_send_context_input_requires_profile_support() -> None:
         await unsupported.send('Background note.', respond=False)
     with pytest.raises(UserError, match='does not support non-responding context'):
         await unsupported.send(SystemPromptPart('Stay brief.'), respond=False)
-    with pytest.raises(UserError, match='does not support non-responding context'):
+    with pytest.raises(UserError, match=r'does not support non-responding context.*`send\(\[\.\.\.\], respond=True\)`'):
         await unsupported.send(['first', 'second'], respond=True)
     with pytest.raises(UserError, match='does not support non-responding context'):
         await unsupported.send(['first', 'second'], respond=False)
     assert conn.sent == []
     assert unsupported.all_messages() == []
+
+    # An audio-first sequence has no leading text context, so `respond=True` works even when `supports_context_input=False`.
+    audio = BinaryContent(data=b'\x00\x00', media_type='audio/pcm')
+    await unsupported.send([audio, 'second'], respond=True)
+    assert [type(item).__name__ for item in conn.sent] == ['BinaryAudio', 'str']
 
     # With default `respond=None`, each sequence item keeps its normal turn-taking behavior (`respond=True`).
     seq_conn = FakeRealtimeConnection([])

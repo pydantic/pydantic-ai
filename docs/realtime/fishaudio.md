@@ -208,16 +208,16 @@ tools at connect time:
   - Validates every tool name (`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`) before making any mutation.
   - Compares the agent's current draft `config_hash` against the live version's `config_hash` and
     refuses loudly if the draft already has unrelated unpublished edits.
-  - Preserves all server-side webhook, MCP, and system tools on the agent, and detaches any attached
-    client tools not defined on the Pydantic AI agent.
-  - Patches differing attached client tools with **only** Pydantic AI-owned fields (`name`,
-    `description`, `parameters`, `parameter_mode`, `expects_response`), preserving Fish Audio-side
-    settings such as `timeout_seconds` and `mock_responses`.
-  - Creates a new client tool with Pydantic AI-owned fields (Fish Audio defaults apply to provider-side
-    settings such as `timeout_seconds`) instead of mutating in place when a differing tool is shared with
-    another agent.
-  - Adopts matching unattached workspace client tools when available, otherwise creates new ones.
-  - Publishes live with `POST /v1/agent/agents/{agent_id}/publish` guarded by `expected_config_hash`.
+  - Preserves all server-side webhook, MCP, and system tools on the agent, keeps unchanged attached
+    client tools intact, and detaches any attached client tools not defined on the Pydantic AI agent.
+  - Leaves existing attached tools untouched instead of mutating them in place when a tool is missing or
+    differs: adopts a matching unattached workspace client tool (not shared with another agent) when
+    available, or creates a new client tool with Pydantic AI-owned fields (`name`, `description`,
+    `parameters`, `parameter_mode`, `expects_response`; Fish Audio defaults apply to provider-side settings
+    such as `timeout_seconds`), so neither the live agent nor its attached tools change before publishing.
+  - Re-points `tools.tool_ids` and publishes live with `POST /v1/agent/agents/{agent_id}/publish` guarded by
+    `expected_config_hash`. If publishing fails with HTTP 409 because of a concurrent draft edit or publish,
+    retry connecting once the draft matches live to adopt the newly created tool and complete the publish.
   Treat `'sync'` as a deploy-time or warm-up step rather than something every caller's first connect
   pays for, and avoid running `'sync'` concurrently across workers for the same agent (a concurrent
   publish returns HTTP 409 and raises a retryable [`UserError`][pydantic_ai.exceptions.UserError]).
@@ -252,7 +252,7 @@ enabled, their calls and outcomes are recorded in history as
 | Async tool calls | Unsupported | The hosted agent waits for each client tool result (see [concurrent tool execution](tools.md#concurrent-tool-execution)) |
 | Tools revealed mid-session | Unsupported | Client tools belong to published agent versions, so [hidden tools are rejected](tools.md#tools-revealed-mid-session) before connecting |
 | Usage | Unsupported | LiveKit streams carry no token counts or cost; [`unmeasured_requests`][pydantic_ai.usage.UsageBase.unmeasured_requests] counts responses and `usage.cost` is `None` (see [Usage and cost](#usage-and-cost)) |
-| State-restoring reconnect | Unsupported | `reconnect` is ignored with a warning; if LiveKit reconnects the transport, Fish Audio does not replay dropped data-channel frames and the session emits `RealtimeSessionReconnectEvent(state_restored=False)` |
+| State-restoring reconnect | Unsupported | `reconnect` is ignored with a warning; if LiveKit reconnects the transport, Fish Audio does not replay dropped data-channel frames, the session emits `RealtimeSessionReconnectEvent(state_restored=False)`, and running client tools are cancelled as interrupted without sending `client_tool.result` |
 | Session duration | Agent-configured cap | Capped by the agent's `conversation.max_duration_seconds`; hitting the cap ends the call with `session.ended` (`conversation_timeout`), raising [`RealtimeError`][pydantic_ai.realtime.RealtimeError] |
 
 See [Audio, images, and transcripts](audio.md), [Turns and interruptions](turns.md),
@@ -293,9 +293,11 @@ Look up the session's transcript, duration, and tool-call record afterwards via
   confined to your server-side session so no untrusted party can join the room, and authorize every local
   client tool against trusted [`deps`](../dependencies.md).
 - **No-replay reconnects**: if LiveKit drops into a `reconnecting` state, outbound data-channel and audio
-  sends fail explicitly rather than silently disappearing, and a transport-level reconnect emits
+  sends fail explicitly rather than silently disappearing. When LiveKit reconnects at the transport level,
+  Fish Audio does not replay missed `agent-event` or `client-event` frames, so Pydantic AI emits
   [`RealtimeSessionReconnectEvent(state_restored=False)`][pydantic_ai.realtime.RealtimeSessionReconnectEvent]
-  because Fish Audio does not replay missed `agent-event` or `client-event` frames.
+  and cancels any running client tools with an interrupted return (without sending `client_tool.result` back,
+  so the hosted agent waits out its configured tool timeout while the room stays up).
 - **Tool result size limit**: Fish Audio's LiveKit data channel caps outbound `client_tool.result` frames
   at ~60 KB. Returning a larger tool result raises [`UserError`][pydantic_ai.exceptions.UserError], delivers
   the standard failed tool return to the model so it is not left waiting for a result, and records that

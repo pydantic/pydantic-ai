@@ -2,7 +2,7 @@ version: 1
 interactions:
 - request:
     method: GET
-    uri: https://api.fish.audio/v1/agent/agents/ebeb52dd22d34ea3b046ced8017a2975
+    uri: https://api.fish.audio/v1/agent/agents/541cc152a27445f6b8d0258dc59a958f
     headers:
       accept:
       - "*/*"
@@ -29,13 +29,15 @@ interactions:
       - max-age=2592000
       transfer-encoding:
       - chunked
+      vary:
+      - accept-encoding
     body:
       type: json
       content:
-        agent_id: ebeb52dd22d34ea3b046ced8017a2975
+        agent_id: 541cc152a27445f6b8d0258dc59a958f
         workspace_id: scrubbed
-        name: pydantic-ai-live-verify
-        description: Temporary test agent for Pydantic AI live verification
+        name: pydantic-ai-http-sync-verify
+        description: Temporary test agent for Pydantic AI HTTP tool sync cassette recording
         status: active
         publication_state: live
         public_enabled: false
@@ -43,18 +45,14 @@ interactions:
         restrict_origins: false
         overrides_allowed:
         - system_prompt
-        - first_message
-        - voice_id
-        - language
-        - asr.model
-        - llm.fallback
         avatar: null
-        created_at: 2026-12-07T17:39:02.823000Z
-        updated_at: 2026-12-07T17:55:26.015000Z
-  recorded_at: 2026-12-07T17:56:28.569729+00:00
+        template: null
+        created_at: 2026-12-17T15:51:06.746000Z
+        updated_at: 2026-12-17T15:51:07.742000Z
+  recorded_at: 2026-12-17T15:52:14.102411+00:00
 - request:
     method: GET
-    uri: https://api.fish.audio/v1/agent/agents/ebeb52dd22d34ea3b046ced8017a2975/config
+    uri: https://api.fish.audio/v1/agent/agents/541cc152a27445f6b8d0258dc59a958f/config
     headers:
       accept:
       - "*/*"
@@ -81,19 +79,28 @@ interactions:
       - max-age=2592000
       transfer-encoding:
       - chunked
+      vary:
+      - accept-encoding
     body:
       type: json
       content:
-        agent_id: ebeb52dd22d34ea3b046ced8017a2975
-        config_hash: sha256:9ac9d8fcb882d90ecde5c6f4a7b42b180198cd507ee2c42be961139b92680fa7
+        agent_id: 541cc152a27445f6b8d0258dc59a958f
+        config_hash: sha256:326bf921dd66f91bddaef56b1d45032cd9bce7a6d0f4d824ab26deebef5f06e8
+        mode: pipeline
         prompt:
-          system_prompt: Be very concise. Always answer in one short sentence.
+          system_prompt: ""
           first_message_mode: prompt
-          first_message: ""
+          first_message: Hi! Thanks for calling -- how can I help you today?
           first_message_prompt: Greet the caller and ask what you can help with.
-          first_message_start: wait_for_caller
+          first_message_start: agent_first
           first_message_max_wait_ms: 3000
           first_message_interruptible: true
+          disclosure:
+            mode: "off"
+            text: ""
+            voice_id: null
+            speed: null
+            audio_asset_id: null
         voice:
           voice_id: clara
           speaking_language: en
@@ -167,6 +174,7 @@ interactions:
         knowledge_base:
           enabled: false
           knowledge_source_ids: []
+          knowledge_sources: []
         analysis:
           summary:
             enabled: true
@@ -190,12 +198,12 @@ interactions:
         variables:
           defaults: {}
           on_missing: keep
-        updated_at: 2026-12-07T17:55:25.980000Z
-  recorded_at: 2026-12-07T17:56:29.009109+00:00
+        updated_at: 2026-12-17T15:51:06.746000Z
+  recorded_at: 2026-12-17T15:52:15.037455+00:00
 - request:
     method: GET
     uri: >-
-      https://api.fish.audio/v1/agent/agents/ebeb52dd22d34ea3b046ced8017a2975/versions/3
+      https://api.fish.audio/v1/agent/agents/541cc152a27445f6b8d0258dc59a958f/versions/1
     headers:
       accept:
       - "*/*"
@@ -222,26 +230,35 @@ interactions:
       - max-age=2592000
       transfer-encoding:
       - chunked
+      vary:
+      - accept-encoding
     body:
       type: json
       content:
-        version_number: 3
-        version_title: Reset tools for cassette recording
+        version_number: 1
+        version_title: Initial v1 for HTTP cassette recording
         version_description: null
-        config_hash: sha256:9ac9d8fcb882d90ecde5c6f4a7b42b180198cd507ee2c42be961139b92680fa7
-        published_at: 2026-12-07T17:55:26.015000Z
+        config_hash: sha256:326bf921dd66f91bddaef56b1d45032cd9bce7a6d0f4d824ab26deebef5f06e8
+        published_at: 2026-12-17T15:51:07.742000Z
         is_live: true
         config:
-          agent_id: ebeb52dd22d34ea3b046ced8017a2975
-          config_hash: sha256:9ac9d8fcb882d90ecde5c6f4a7b42b180198cd507ee2c42be961139b92680fa7
+          agent_id: 541cc152a27445f6b8d0258dc59a958f
+          config_hash: sha256:326bf921dd66f91bddaef56b1d45032cd9bce7a6d0f4d824ab26deebef5f06e8
+          mode: pipeline
           prompt:
-            system_prompt: Be very concise. Always answer in one short sentence.
+            system_prompt: ""
             first_message_mode: prompt
-            first_message: ""
+            first_message: Hi! Thanks for calling -- how can I help you today?
             first_message_prompt: Greet the caller and ask what you can help with.
-            first_message_start: wait_for_caller
+            first_message_start: agent_first
             first_message_max_wait_ms: 3000
             first_message_interruptible: true
+            disclosure:
+              mode: "off"
+              text: ""
+              voice_id: null
+              speed: null
+              audio_asset_id: null
           voice:
             voice_id: clara
             speaking_language: en
@@ -315,6 +332,7 @@ interactions:
           knowledge_base:
             enabled: false
             knowledge_source_ids: []
+            knowledge_sources: []
           analysis:
             summary:
               enabled: true
@@ -338,12 +356,12 @@ interactions:
           variables:
             defaults: {}
             on_missing: keep
-          updated_at: 2026-12-07T17:55:26.015000Z
-  recorded_at: 2026-12-07T17:56:28.869882+00:00
+          updated_at: 2026-12-17T15:51:07.742000Z
+  recorded_at: 2026-12-17T15:52:14.805122+00:00
 - request:
     method: GET
     uri: >-
-      https://api.fish.audio/v1/agent/agents/ebeb52dd22d34ea3b046ced8017a2975/versions?page_size=100
+      https://api.fish.audio/v1/agent/agents/541cc152a27445f6b8d0258dc59a958f/versions?page_size=100
     headers:
       accept:
       - "*/*"
@@ -370,32 +388,22 @@ interactions:
       - max-age=2592000
       transfer-encoding:
       - chunked
+      vary:
+      - accept-encoding
     body:
       type: json
       content:
         versions:
-        - version_number: 3
-          version_title: Reset tools for cassette recording
-          version_description: null
-          config_hash: sha256:9ac9d8fcb882d90ecde5c6f4a7b42b180198cd507ee2c42be961139b92680fa7
-          published_at: 2026-12-07T17:55:26.015000Z
-          is_live: true
-        - version_number: 2
-          version_title: Sync client tools from Pydantic AI
-          version_description: null
-          config_hash: sha256:c615e90e235801954137837054607611bc165e4bd5e1ea7aa0d6e98b26b27788
-          published_at: 2026-12-07T17:39:06.646000Z
-          is_live: false
         - version_number: 1
-          version_title: Initial test publish
+          version_title: Initial v1 for HTTP cassette recording
           version_description: null
-          config_hash: sha256:9ac9d8fcb882d90ecde5c6f4a7b42b180198cd507ee2c42be961139b92680fa7
-          published_at: 2026-12-07T17:39:03.243000Z
-          is_live: false
+          config_hash: sha256:326bf921dd66f91bddaef56b1d45032cd9bce7a6d0f4d824ab26deebef5f06e8
+          published_at: 2026-12-17T15:51:07.742000Z
+          is_live: true
         has_more: false
         next_cursor: null
         total: null
-  recorded_at: 2026-12-07T17:56:28.708335+00:00
+  recorded_at: 2026-12-17T15:52:14.647565+00:00
 - request:
     method: GET
     uri: https://api.fish.audio/v1/agent/tools?page_size=100
@@ -425,6 +433,8 @@ interactions:
       - max-age=2592000
       transfer-encoding:
       - chunked
+      vary:
+      - accept-encoding
     body:
       type: json
       content:
@@ -432,10 +442,10 @@ interactions:
         has_more: false
         next_cursor: null
         total: null
-  recorded_at: 2026-12-07T17:56:29.165967+00:00
+  recorded_at: 2026-12-17T15:52:15.286433+00:00
 - request:
     method: POST
-    uri: https://api.fish.audio/v1/agent/agents/ebeb52dd22d34ea3b046ced8017a2975/publish
+    uri: https://api.fish.audio/v1/agent/agents/541cc152a27445f6b8d0258dc59a958f/publish
     headers:
       accept:
       - "*/*"
@@ -452,12 +462,12 @@ interactions:
     body:
       type: json
       content:
-        expected_config_hash: sha256:9ac9d8fcb882d90ecde5c6f4a7b42b180198cd507ee2c42be961139b92680fa7
+        expected_config_hash: sha256:326bf921dd66f91bddaef56b1d45032cd9bce7a6d0f4d824ab26deebef5f06e8
         version_title: Sync client tools from Pydantic AI
         config:
           tools:
             tool_ids:
-            - 6be6a78c8dba42d0aef3f45047534ce1
+            - 42dcf125d28445dda462257233afb828
   response:
     status: 200
     headers:
@@ -473,26 +483,35 @@ interactions:
       - max-age=2592000
       transfer-encoding:
       - chunked
+      vary:
+      - accept-encoding
     body:
       type: json
       content:
-        version_number: 4
+        version_number: 2
         version_title: Sync client tools from Pydantic AI
         version_description: null
-        config_hash: sha256:d8077e1b4f2dd56e540ec62742b3ffc3725a68ca8e074b78673c4224e37e91a3
-        published_at: 2026-12-07T17:56:29.501000Z
+        config_hash: sha256:69152fe5877b37b32f903d9abd4e1af968a461048b20c17e12ca0ab5aec9f4e5
+        published_at: 2026-12-17T15:52:15.709000Z
         is_live: true
         config:
-          agent_id: ebeb52dd22d34ea3b046ced8017a2975
-          config_hash: sha256:d8077e1b4f2dd56e540ec62742b3ffc3725a68ca8e074b78673c4224e37e91a3
+          agent_id: 541cc152a27445f6b8d0258dc59a958f
+          config_hash: sha256:69152fe5877b37b32f903d9abd4e1af968a461048b20c17e12ca0ab5aec9f4e5
+          mode: pipeline
           prompt:
-            system_prompt: Be very concise. Always answer in one short sentence.
+            system_prompt: ""
             first_message_mode: prompt
-            first_message: ""
+            first_message: Hi! Thanks for calling -- how can I help you today?
             first_message_prompt: Greet the caller and ask what you can help with.
-            first_message_start: wait_for_caller
+            first_message_start: agent_first
             first_message_max_wait_ms: 3000
             first_message_interruptible: true
+            disclosure:
+              mode: "off"
+              text: ""
+              voice_id: null
+              speed: null
+              audio_asset_id: null
           voice:
             voice_id: clara
             speaking_language: en
@@ -552,7 +571,7 @@ interactions:
           tools:
             enabled: true
             tool_ids:
-            - 6be6a78c8dba42d0aef3f45047534ce1
+            - 42dcf125d28445dda462257233afb828
             system_tools:
               hang_up_call: true
               hang_up_call_farewell_mode: generated
@@ -567,6 +586,7 @@ interactions:
           knowledge_base:
             enabled: false
             knowledge_source_ids: []
+            knowledge_sources: []
           analysis:
             summary:
               enabled: true
@@ -590,9 +610,9 @@ interactions:
           variables:
             defaults: {}
             on_missing: keep
-          updated_at: 2026-12-07T17:56:29.501000Z
+          updated_at: 2026-12-17T15:52:15.709000Z
         created: true
-  recorded_at: 2026-12-07T17:56:29.643005+00:00
+  recorded_at: 2026-12-17T15:52:15.802714+00:00
 - request:
     method: POST
     uri: https://api.fish.audio/v1/agent/sessions
@@ -612,7 +632,7 @@ interactions:
     body:
       type: json
       content:
-        agent_id: ebeb52dd22d34ea3b046ced8017a2975
+        agent_id: 541cc152a27445f6b8d0258dc59a958f
         overrides:
           system_prompt: Answer in one short sentence.
         record_audio: false
@@ -631,16 +651,18 @@ interactions:
       - max-age=2592000
       transfer-encoding:
       - chunked
+      vary:
+      - accept-encoding
     body:
       type: json
       content:
-        session_id: sess_188b76ac-de86-494b-99f8-9e26058fa2a2
-        expires_at: 2026-12-07T18:01:29.917Z
+        session_id: sess_3410650b-a98d-4f62-a3bb-0a8ada77a15e
+        expires_at: 2026-12-17T15:57:16.168000Z
         max_duration_seconds: 1800
         transport: livekit
         livekit_url: wss://livekit.example
         token: scrubbed
-  recorded_at: 2026-12-07T17:56:30.187010+00:00
+  recorded_at: 2026-12-17T15:52:16.430127+00:00
 - request:
     method: POST
     uri: https://api.fish.audio/v1/agent/tools
@@ -688,10 +710,12 @@ interactions:
       - max-age=2592000
       transfer-encoding:
       - chunked
+      vary:
+      - accept-encoding
     body:
       type: json
       content:
-        tool_id: 6be6a78c8dba42d0aef3f45047534ce1
+        tool_id: 42dcf125d28445dda462257233afb828
         workspace_id: scrubbed
         name: get_weather
         description: Look up the current weather for a city.
@@ -699,8 +723,8 @@ interactions:
         method: POST
         url: ""
         used_by: 0
-        created_at: 2026-12-07T17:56:29.277959Z
-        updated_at: 2026-12-07T17:56:29.277959Z
+        created_at: 2026-12-17T15:52:15.482848Z
+        updated_at: 2026-12-17T15:52:15.482848Z
         arguments:
         - name: city
           description: ""
@@ -729,4 +753,4 @@ interactions:
           secret_created_at: null
           previous_secret_expires_at: null
         warnings: []
-  recorded_at: 2026-12-07T17:56:29.338129+00:00
+  recorded_at: 2026-12-17T15:52:15.556133+00:00

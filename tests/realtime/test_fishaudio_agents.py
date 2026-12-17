@@ -26,7 +26,7 @@ from pydantic import BaseModel
 
 from pydantic_ai import Agent, Tool
 from pydantic_ai._http import AsyncHTTPClient
-from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
+from pydantic_ai.exceptions import UnsupportedSettingWarning, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     AudioUrl,
     BinaryAudio,
@@ -52,7 +52,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.providers import Provider
 from pydantic_ai.providers.fishaudio import FishAudioProvider
-from pydantic_ai.realtime import RealtimeError, RealtimeModelProfileSpec
+from pydantic_ai.realtime import RealtimeError, RealtimeEvent, RealtimeModelProfileSpec
 from pydantic_ai.realtime.codec import (
     CommitAudio,
     TextContext,
@@ -60,6 +60,7 @@ from pydantic_ai.realtime.codec import (
 )
 from pydantic_ai.realtime.lifecycle import RealtimeFrame
 from pydantic_ai.settings import ToolOrOutput
+from pydantic_ai.usage import UsageLimits
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import no_leaked_tasks, try_import
@@ -248,10 +249,11 @@ class FakeFishRest:
 
     def _handle_publish(self, body: dict[str, Any] | None) -> httpx2.Response:
         assert body is not None
-        assert body.get('expected_config_hash') == self.draft_config_hash
-        if (cfg := body.get('config')) and 'tools' in cfg and 'tool_ids' in cfg['tools']:
-            self.draft_tool_ids = list(cfg['tools']['tool_ids'])
-            self.draft_config_hash = f'{self.draft_config_hash}_published'
+        if body.get('expected_config_hash') != self.draft_config_hash:
+            return httpx2.Response(409, json={'error': 'draft_changed'})
+        cfg = body['config']
+        self.draft_tool_ids = list(cfg['tools']['tool_ids'])
+        self.draft_config_hash = f'{self.draft_config_hash}_published'
         self.live_tool_ids = list(self.draft_tool_ids)
         self.live_config_hash = self.draft_config_hash
         self.live_version_number += 1
@@ -296,12 +298,6 @@ class FakeFishRest:
             if tid not in self.tools:
                 return httpx2.Response(404, json={'detail': 'not found'})
             if method == 'GET':
-                return httpx2.Response(200, json=self.tools[tid])
-            if method == 'PATCH':
-                assert body is not None
-                self.tools[tid].update(body)
-                assert tid in self.draft_tool_ids
-                self.draft_config_hash = f'{self.draft_config_hash}_patched'
                 return httpx2.Response(200, json=self.tools[tid])
         raise AssertionError(f'unhandled {method} {path}')  # pragma: no cover
 
@@ -779,8 +775,8 @@ async def test_tool_sync_rejects_invalid_tool_name_before_any_mutation() -> None
     assert not any(method in ('POST', 'PATCH', 'DELETE') for method, _, _, _ in rest.requests)
 
 
-async def test_tool_sync_patches_owned_fields_and_is_idempotent() -> None:
-    """`tool_sync='sync'` patches only Pydantic AI-owned fields (preserving Fish settings) and is idempotent on reconnect."""
+async def test_tool_sync_replaces_differing_tool_via_repoint_and_is_idempotent() -> None:
+    """`tool_sync='sync'` leaves differing attached tools untouched, creates a new tool, swaps `tool_ids` at publish, and is idempotent."""
     agent = Agent()
 
     @agent.tool_plain
@@ -811,19 +807,33 @@ async def test_tool_sync_patches_owned_fields_and_is_idempotent() -> None:
         transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
         _ = [e async for e in session]
 
-    patch_reqs = [req for req in rest.requests if req[0] == 'PATCH' and req[1] == '/v1/agent/tools/t_owned']
-    assert len(patch_reqs) == 1
-    patch_body = patch_reqs[0][2]
-    assert patch_body is not None
-    assert set(patch_body.keys()) == {'name', 'description', 'parameters', 'parameter_mode', 'expects_response'}
+    assert not any(req[0] == 'PATCH' for req in rest.requests)
+    create_reqs = [req for req in rest.requests if req[0] == 'POST' and req[1] == '/v1/agent/tools']
+    assert len(create_reqs) == 1
+    create_body = create_reqs[0][2]
+    assert create_body is not None
+    assert set(create_body.keys()) == {
+        'tool_type',
+        'name',
+        'description',
+        'parameters',
+        'parameter_mode',
+        'expects_response',
+    }
+    assert rest.tools['t_owned']['description'] == 'Old weather'
     assert rest.tools['t_owned']['timeout_seconds'] == 90
     assert rest.tools['t_owned']['mock_responses'] == [{'name': 'sunny', 'status_code': 200, 'body': '{}'}]
+    assert rest.live_tool_ids == ['tool_created_1']
+    assert rest.draft_tool_ids == ['tool_created_1']
     publish_reqs = [
         req for req in rest.requests if req[0] == 'POST' and req[1] == f'/v1/agent/agents/{AGENT_ID}/publish'
     ]
     assert len(publish_reqs) == 1
-    assert publish_reqs[0][2] is not None
-    assert publish_reqs[0][2]['expected_config_hash'] == 'sha256:live_v2_patched'
+    assert publish_reqs[0][2] == {
+        'expected_config_hash': 'sha256:live_v2',
+        'version_title': 'Sync client tools from Pydantic AI',
+        'config': {'tools': {'tool_ids': ['tool_created_1']}},
+    }
 
     # Second connect with identical tools makes zero write calls.
     rest.requests.clear()
@@ -836,7 +846,7 @@ async def test_tool_sync_patches_owned_fields_and_is_idempotent() -> None:
 
 
 async def test_tool_sync_creates_dedicated_copy_for_shared_tool() -> None:
-    """When a differing attached tool is shared with another agent, `tool_sync='sync'` creates a new tool instead of patching in place."""
+    """When a differing attached tool is shared with another agent, `tool_sync='sync'` leaves it untouched and publishes a new tool."""
     agent = Agent()
 
     @agent.tool_plain
@@ -2247,29 +2257,42 @@ async def test_tool_sync_skips_mismatched_orphan_and_creates_new_tool() -> None:
     assert 't_bad_orphan' not in rest.live_tool_ids
 
 
-async def test_tool_sync_in_place_patch_publishes_without_config_override() -> None:
-    """Patching an existing exclusive tool in place publishes with `expected_config_hash` and omits `config`."""
+async def test_tool_sync_keeps_matching_tool_and_replaces_only_differing_tool() -> None:
+    """When one attached tool matches and another differs, `sync` keeps the match and re-points only the differing one."""
     agent = Agent()
 
     @agent.tool_plain
     async def keep_me_only() -> str:
+        """Up to date."""
+        raise NotImplementedError
+
+    @agent.tool_plain
+    async def update_me() -> str:
         """Updated."""
         raise NotImplementedError
 
     rest = FakeFishRest(
-        live_tool_ids=['t1'],
-        draft_tool_ids=['t1'],
+        live_tool_ids=['t_keep', 't_update'],
+        draft_tool_ids=['t_keep', 't_update'],
         tools={
-            't1': {
-                'tool_id': 't1',
+            't_keep': {
+                'tool_id': 't_keep',
                 'name': 'keep_me_only',
+                'description': 'Up to date.',
+                'tool_type': 'client',
+                'parameters': {'additionalProperties': False, 'type': 'object', 'properties': {}},
+                'expects_response': True,
+            },
+            't_update': {
+                'tool_id': 't_update',
+                'name': 'update_me',
                 'description': 'Outdated.',
                 'tool_type': 'client',
                 'parameters': {'additionalProperties': False, 'type': 'object', 'properties': {}},
                 'expects_response': True,
-            }
+            },
         },
-        tool_dependents={'t1': [{'agent_id': AGENT_ID}]},
+        tool_dependents={'t_keep': [{'agent_id': AGENT_ID}], 't_update': [{'agent_id': AGENT_ID}]},
     )
     transport = FakeLiveKitTransport()
     model = _make_model(
@@ -2278,8 +2301,9 @@ async def test_tool_sync_in_place_patch_publishes_without_config_override() -> N
     async with agent.realtime(model).session() as session:
         transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
         _ = [e async for e in session]
-    pub_reqs = [req for req in rest.requests if req[1].endswith('/publish')]
-    assert pub_reqs and pub_reqs[0][2] is not None and 'config' not in pub_reqs[0][2]
+    assert rest.live_tool_ids == ['t_keep', 'tool_created_1']
+    assert rest.tools['t_update']['description'] == 'Outdated.'
+    assert not any(method == 'PATCH' for method, _, _, _ in rest.requests)
 
 
 async def test_default_open_transport_publishes_microphone_only_in_audio_mode(
@@ -2801,41 +2825,14 @@ async def test_override_deep_merge_isolates_shared_model_settings() -> None:
     assert 'api_key' not in shared_fallback
 
 
-async def test_tool_sync_aborts_when_draft_changes_during_tool_patch() -> None:
-    """Concurrent draft edits made while patching an attached tool fail loudly before publishing."""
+async def test_tool_sync_concurrent_draft_change_leaves_attached_tool_intact_and_adopts_on_retry() -> None:
+    """A concurrent draft edit fails publish with 409 without mutating attached tools, and retry adopts cleanly."""
     agent_sync = Agent()
 
     @agent_sync.tool_plain
     async def owned() -> str:
         """Updated description."""
         raise NotImplementedError
-
-    config_fetches = 0
-
-    def _concurrent_draft(request: httpx2.Request) -> httpx2.Response | None:
-        nonlocal config_fetches
-        if request.method == 'GET' and request.url.path == f'/v1/agent/agents/{AGENT_ID}/config':
-            config_fetches += 1
-            if config_fetches == 1:
-                return httpx2.Response(
-                    200,
-                    json={
-                        'agent_id': AGENT_ID,
-                        'config_hash': 'sha256:live_v2',
-                        'prompt': {'system_prompt': 'Original'},
-                        'tools': {'enabled': True, 'tool_ids': ['t1']},
-                    },
-                )
-            return httpx2.Response(
-                200,
-                json={
-                    'agent_id': AGENT_ID,
-                    'config_hash': 'sha256:live_v2_concurrent',
-                    'prompt': {'system_prompt': 'Edited concurrently'},
-                    'tools': {'enabled': True, 'tool_ids': ['t1']},
-                },
-            )
-        return None
 
     rest_race = FakeFishRest(
         live_tool_ids=['t1'],
@@ -2851,17 +2848,58 @@ async def test_tool_sync_aborts_when_draft_changes_during_tool_patch() -> None:
             }
         },
         tool_dependents={'t1': [{'agent_id': AGENT_ID}]},
-        custom_handler=_concurrent_draft,
     )
+
+    def _concurrent_draft_edit(request: httpx2.Request) -> httpx2.Response | None:
+        if request.method == 'POST' and request.url.path == '/v1/agent/tools':
+            # Simulate a concurrent console draft edit landing while the new client tool is created.
+            rest_race.draft_config_hash = 'sha256:live_v2_concurrent'
+        return None
+
+    rest_race.custom_handler = _concurrent_draft_edit
     model_race = _make_model(
         rest_race,
         FakeLiveKitTransport(),
         settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='sync'),
     )
-    with pytest.raises(UserError, match='draft changed during tool sync'):
+    with pytest.raises(UserError, match=r'HTTP 409.*Retry connecting'):
         async with agent_sync.realtime(model_race).session():
             pass  # pragma: no cover
-    assert not any(path.endswith('/publish') for _, path, _, _ in rest_race.requests)
+
+    # Attached tool and live/draft state must remain untouched; the created replacement stays unattached.
+    assert not any(method == 'PATCH' for method, _, _, _ in rest_race.requests)
+    assert rest_race.tools['t1']['description'] == 'Old description.'
+    assert rest_race.live_tool_ids == ['t1']
+    assert rest_race.draft_tool_ids == ['t1']
+    assert rest_race.live_config_hash == 'sha256:live_v2'
+    assert rest_race.tools['tool_created_1']['description'] == 'Updated description.'
+
+    # Retrying while the unrelated draft edit is still open refuses before mutating anything further.
+    rest_race.requests.clear()
+    rest_race.custom_handler = None
+    with pytest.raises(UserError, match='already has unpublished changes'):
+        async with agent_sync.realtime(model_race).session():
+            pass  # pragma: no cover
+    assert not any(method in ('POST', 'PATCH', 'DELETE') for method, _, _, _ in rest_race.requests)
+
+    # Once the unrelated draft edit is reverted, retrying still sees the live mismatch and adopts `tool_created_1`.
+    rest_race.draft_config_hash = 'sha256:live_v2'
+    rest_race.requests.clear()
+    transport_retry = FakeLiveKitTransport()
+    model_retry = _make_model(
+        rest_race,
+        transport_retry,
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='sync'),
+    )
+    async with agent_sync.realtime(model_retry).session() as session:
+        transport_retry.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+
+    assert not any(method == 'POST' and path == '/v1/agent/tools' for method, path, _, _ in rest_race.requests)
+    assert rest_race.live_tool_ids == ['tool_created_1']
+    assert rest_race.draft_tool_ids == ['tool_created_1']
+    assert rest_race.draft_config_hash == rest_race.live_config_hash
+    assert rest_race.tools['t1']['description'] == 'Old description.'
 
 
 @pytest.mark.parametrize('has_trailing_delta', [True, False])
@@ -3989,15 +4027,38 @@ def test_model_repr_excludes_settings() -> None:
 
 
 async def test_tool_sync_publish_409_raises_retryable_user_error() -> None:
-    """A concurrent publish returning HTTP 409 (`draft_changed`) raises a retryable `UserError`."""
+    """A concurrent publish returning HTTP 409 (`draft_changed`) leaves live/attached tools unchanged and retry adopts cleanly."""
+    rest: FakeFishRest
 
-    def _conflict_publish(request: httpx2.Request) -> httpx2.Response | None:
+    def _concurrent_publish(request: httpx2.Request) -> httpx2.Response | None:
         if request.method == 'POST' and request.url.path == f'/v1/agent/agents/{AGENT_ID}/publish':
-            return httpx2.Response(409, json={'error': 'draft_changed'})
+            # Simulate a concurrent worker publishing an unrelated version right before our publish lands.
+            rest.live_version_number = 3
+            rest.live_config_hash = 'sha256:live_v3'
+            rest.draft_config_hash = 'sha256:live_v3'
+            rest.custom_handler = None
+            return None
         return None
 
-    rest = FakeFishRest(custom_handler=_conflict_publish)
-    transport = FakeLiveKitTransport()
+    rest = FakeFishRest(
+        live_tool_ids=['t_old'],
+        draft_tool_ids=['t_old'],
+        tools={
+            't_old': {
+                'tool_id': 't_old',
+                'name': 'get_weather',
+                'description': 'Old weather.',
+                'tool_type': 'client',
+                'parameters': {
+                    'additionalProperties': False,
+                    'type': 'object',
+                    'properties': {'city': {'type': 'string'}},
+                },
+                'expects_response': True,
+            }
+        },
+        custom_handler=_concurrent_publish,
+    )
     agent = Agent()
 
     @agent.tool_plain
@@ -4005,10 +4066,31 @@ async def test_tool_sync_publish_409_raises_retryable_user_error() -> None:
         """Look up weather."""
         return city  # pragma: no cover
 
-    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'sync'})
+    model = _make_model(rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'sync'})
     with pytest.raises(UserError, match=r'HTTP 409.*Retry connecting'):
         async with agent.realtime(model).session():
             pass  # pragma: no cover
+
+    # After 409: existing attached tool is untouched, live/draft stay consistent on v3, new tool is unattached.
+    assert rest.tools['t_old']['description'] == 'Old weather.'
+    assert rest.live_tool_ids == ['t_old']
+    assert rest.draft_tool_ids == ['t_old']
+    assert rest.live_config_hash == 'sha256:live_v3'
+    assert rest.draft_config_hash == 'sha256:live_v3'
+    assert rest.tools['tool_created_1']['description'] == 'Look up weather.'
+
+    # Retry adopts `tool_created_1` without creating a second tool and publishes cleanly.
+    transport_retry = FakeLiveKitTransport()
+    model_retry = _make_model(rest, transport_retry, settings={'fishaudio_agents_tool_sync': 'sync'})
+    async with agent.realtime(model_retry).session() as session:
+        transport_retry.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+
+    create_calls = [req for req in rest.requests if req[0] == 'POST' and req[1] == '/v1/agent/tools']
+    assert len(create_calls) == 1
+    assert rest.live_tool_ids == ['tool_created_1']
+    assert rest.draft_tool_ids == ['tool_created_1']
+    assert rest.draft_config_hash == rest.live_config_hash
 
 
 async def test_session_exit_while_reconnecting_ends_session_over_rest() -> None:
@@ -4964,9 +5046,13 @@ async def test_dynamic_instruction_change_mid_session_warns_once_and_keeps_call_
             await session.wait_for_reply()
             await session.send('third')
 
-            # Explicit `respond=False` from caller still raises `UserError`.
+            # Explicit `respond=False` from caller and `send([...], respond=True)` both raise `UserError`.
             with pytest.raises(UserError, match='does not support non-responding context'):
                 await session.send('silent note', respond=False)
+            with pytest.raises(
+                UserError, match=r'does not support non-responding context.*`send\(\[\.\.\.\], respond=True\)`'
+            ):
+                await session.send(['first', 'second'], respond=True)
 
             transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
             _ = [ev async for ev in session]
@@ -4980,3 +5066,168 @@ async def test_dynamic_instruction_change_mid_session_warns_once_and_keeps_call_
             )
 
     assert len(recorded_warnings) == 1
+
+
+async def test_reconnect_cancels_running_client_tools_and_clears_fire_and_forget_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reconnect cancels running tools as interrupted (no `client_tool.result`) and clears fire-and-forget ids,
+    while normal turn boundaries keep active fire-and-forget tracking intact and unanswered calls discard their ids.
+    """
+    monkeypatch.setattr(rt_fish, '_TOOL_CALL_BATCH_WINDOW', 0.01)
+    rest = FakeFishRest()
+
+    # 1. Slow fire-and-forget call finishes across a normal turn boundary without emitting `client_tool.result`.
+    slow_release = anyio.Event()
+    slow_started = anyio.Event()
+    tool_result_seen = anyio.Event()
+    agent_slow = Agent()
+
+    @agent_slow.tool_plain
+    async def slow_log() -> str:
+        """Slow fire and forget."""
+        slow_started.set()
+        await slow_release.wait()
+        return 'logged-later'
+
+    t_slow = FakeLiveKitTransport()
+    m_slow = _make_model(rest, t_slow, settings={'fishaudio_agents_tool_sync': 'off'})
+    done_seen = anyio.Event()
+    async with agent_slow.realtime(m_slow).session() as session_slow:
+        conn_slow = session_slow._connection  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(conn_slow, FishAudioAgentsRealtimeConnection)
+        t_slow.push_agent_event(
+            {
+                'type': 'client_tool.call',
+                'callId': 'c_ff_slow',
+                'toolName': 'slow_log',
+                'params': {},
+                'expectsResponse': False,
+            }
+        )
+
+        async def _drive_slow() -> None:
+            await slow_started.wait()
+            # Close the tool-calling turn with a spoken turn while `slow_log` is still running.
+            t_slow.push(_AgentStateEvent('speaking'))
+            t_slow.push(_TranscriptionEvent('agent_1', 'seg-s', 'Done.', True, False, True, True))
+            t_slow.push(_AgentStateEvent('listening'))
+            await done_seen.wait()
+            slow_release.set()
+            await tool_result_seen.wait()
+            t_slow.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_drive_slow)
+            async for ev in session_slow:
+                if isinstance(ev, PartStartEvent) and isinstance(ev.part, SpeechPart):
+                    done_seen.set()
+                elif isinstance(ev, FunctionToolResultEvent):
+                    tool_result_seen.set()
+        assert conn_slow._fire_and_forget_tool_call_ids == set()  # pyright: ignore[reportPrivateUsage]
+
+    assert not any(ev.get('type') == 'client_tool.result' for _, ev in t_slow.published_data)
+
+    # 2. LiveKit reconnect cancels running client tools (normal and fire-and-forget) and clears fire-and-forget tracking.
+    tool_started = anyio.Event()
+    ff_started = anyio.Event()
+    tool_cancelled = False
+    never = anyio.Event()
+    agent_reconn = Agent()
+
+    @agent_reconn.tool_plain
+    async def lookup_slow() -> str:
+        """Wait until cancelled by reconnect."""
+        nonlocal tool_cancelled
+        tool_started.set()
+        try:
+            await never.wait()
+        except asyncio.CancelledError:
+            tool_cancelled = True
+            raise
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    @agent_reconn.tool_plain
+    async def ff_slow() -> str:
+        """Fire and forget wait until reconnect."""
+        ff_started.set()
+        await never.wait()
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    t_reconn = FakeLiveKitTransport()
+    m_reconn = _make_model(rest, t_reconn, settings={'fishaudio_agents_tool_sync': 'off'})
+    async with agent_reconn.realtime(m_reconn).session() as session_reconn:
+        conn = session_reconn._connection  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(conn, FishAudioAgentsRealtimeConnection)
+        t_reconn.push_agent_event(
+            {
+                'type': 'client_tool.call',
+                'callId': 'c_normal_run',
+                'toolName': 'lookup_slow',
+                'params': {},
+                'expectsResponse': True,
+            }
+        )
+        t_reconn.push_agent_event(
+            {
+                'type': 'client_tool.call',
+                'callId': 'c_ff_run',
+                'toolName': 'ff_slow',
+                'params': {},
+                'expectsResponse': False,
+            }
+        )
+
+        async def _trigger_reconnect() -> None:
+            await tool_started.wait()
+            await ff_started.wait()
+            assert 'c_ff_run' in conn._fire_and_forget_tool_call_ids  # pyright: ignore[reportPrivateUsage]
+            t_reconn.push(_ReconnectEvent(phase='reconnecting'))
+            t_reconn.push(_ReconnectEvent(phase='reconnected'))
+            t_reconn.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+        events: list[RealtimeEvent] = []
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_trigger_reconnect)
+            events = [ev async for ev in session_reconn]
+        assert conn._fire_and_forget_tool_call_ids == set()  # pyright: ignore[reportPrivateUsage]
+
+    assert tool_cancelled is True
+    assert any(isinstance(ev, RealtimeSessionReconnectEvent) and not ev.state_restored for ev in events)
+    assert not any(ev.get('type') == 'client_tool.result' for _, ev in t_reconn.published_data)
+    interrupted_returns = [
+        part
+        for msg in session_reconn.all_messages()
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'interrupted'
+    ]
+    assert {part.tool_call_id for part in interrupted_returns} == {'c_normal_run', 'c_ff_run'}
+
+    # 3. Unanswered fire-and-forget tool call (usage limit hit before send) discards its callId via `_tool_call_unanswered`.
+    t_limit = FakeLiveKitTransport()
+    m_limit = _make_model(rest, t_limit, settings={'fishaudio_agents_tool_sync': 'off'})
+    agent_limit = Agent()
+
+    @agent_limit.tool_plain
+    async def limited_ff() -> str:
+        """Blocked by usage limit."""
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    conn_lim: FishAudioAgentsRealtimeConnection | None = None
+    with pytest.raises(UsageLimitExceeded):
+        async with agent_limit.realtime(m_limit, usage_limits=UsageLimits(tool_calls_limit=0)).session() as s_lim:
+            raw_conn = s_lim._connection  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(raw_conn, FishAudioAgentsRealtimeConnection)
+            conn_lim = raw_conn
+            t_limit.push_agent_event(
+                {
+                    'type': 'client_tool.call',
+                    'callId': 'c_ff_limit',
+                    'toolName': 'limited_ff',
+                    'params': {},
+                    'expectsResponse': False,
+                }
+            )
+            _ = [ev async for ev in s_lim]
+    assert conn_lim is not None
+    assert conn_lim._fire_and_forget_tool_call_ids == set()  # pyright: ignore[reportPrivateUsage]
