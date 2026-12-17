@@ -152,6 +152,8 @@ def _dotted(node: ast.AST, modules: dict[str, str], names: dict[str, str]) -> st
 
 def _calls(path: Path, package_parts: tuple[str, ...], source: str | None = None) -> set[str]:
     """Every dotted name this module calls, optionally using an already-read ``source``."""
+    # Python's parser NFKC-normalizes identifiers before building the AST, so a fullwidth spelling of a guarded
+    # name resolves to its ASCII form. Normalizing the whole source here would also rewrite string literals.
     tree = ast.parse(source if source is not None else path.read_text(encoding='utf-8'), filename=str(path))
     modules, names = _imported_names(tree, package_parts)
     called: set[str] = set()
@@ -258,24 +260,38 @@ def test_guard_prefilter_admits_every_guarded_client(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ('source', 'package_parts'),
+    ('source', 'package_parts', 'guarded'),
     [
-        ('import httpx2 as h\nh.AsyncClient()\n', ('pydantic_ai',)),
-        ('from httpx2 import AsyncClient as Client\nClient()\n', ('pydantic_ai',)),
-        ('httpx2.AsyncClient()\n', ('pydantic_ai',)),
-        ('from .._http import create_async_httpx2_client as make_client\nmake_client()\n', ('pydantic_ai', 'tools')),
-        ('from . import _http\n_http.create_async_httpx2_client()\n', ('pydantic_ai',)),
-        ('def make():\n    from httpcore2 import AsyncConnectionPool as Pool\n    return Pool()\n', ('pydantic_ai',)),
-        ('AsyncClient()\nfrom httpx2 import AsyncClient\n', ('pydantic_ai',)),
-        ('import ｈｔｔｐｘ２\nｈｔｔｐｘ２.AsyncClient()\n', ('pydantic_ai',)),
+        ('import httpx2 as h\nh.AsyncClient()\n', ('pydantic_ai',), 'httpx2.AsyncClient'),
+        ('from httpx2 import AsyncClient as Client\nClient()\n', ('pydantic_ai',), 'httpx2.AsyncClient'),
+        ('httpx2.AsyncClient()\n', ('pydantic_ai',), 'httpx2.AsyncClient'),
+        (
+            'from .._http import create_async_httpx2_client as make_client\nmake_client()\n',
+            ('pydantic_ai', 'tools'),
+            'pydantic_ai._http.create_async_httpx2_client',
+        ),
+        (
+            'from . import _http\n_http.create_async_httpx2_client()\n',
+            ('pydantic_ai',),
+            'pydantic_ai._http.create_async_httpx2_client',
+        ),
+        (
+            'def make():\n    from httpcore2 import AsyncConnectionPool as Pool\n    return Pool()\n',
+            ('pydantic_ai',),
+            'httpcore2.AsyncConnectionPool',
+        ),
+        ('AsyncClient()\nfrom httpx2 import AsyncClient\n', ('pydantic_ai',), 'httpx2.AsyncClient'),
+        ('import ｈｔｔｐｘ２\nｈｔｔｐｘ２.AsyncClient()\n', ('pydantic_ai',), 'httpx2.AsyncClient'),
     ],
 )
-def test_guard_prefilter_keeps_guarded_call_forms(source: str, package_parts: tuple[str, ...], tmp_path: Path) -> None:
+def test_guard_prefilter_keeps_guarded_call_forms(
+    source: str, package_parts: tuple[str, ...], guarded: str, tmp_path: Path
+) -> None:
     """Aliased, relative, late, unimported and NFKC-normalized forms pass the filter and resolve."""
     assert _may_create_guarded_client(source)
     sample = tmp_path / 'sample.py'
     sample.write_text(source, encoding='utf-8')
-    assert _calls(sample, package_parts) & GUARDED_HTTP_CLIENTS
+    assert _calls(sample, package_parts) & GUARDED_HTTP_CLIENTS == {guarded}
 
 
 @pytest.mark.parametrize('source', ['VALUE = 1\n', '# 中文注释\nVALUE = 1\n'])
@@ -294,6 +310,7 @@ def test_guard_scan_reports_an_unreviewed_client(tmp_path: Path, monkeypatch: py
     )
     (source_root / 'unrelated.py').write_text('# 中文注释\nVALUE = 1\n', encoding='utf-8')
     monkeypatch.setattr(sys.modules[__name__], 'SOURCE_ROOTS', {'pydantic_ai': source_root})
+    monkeypatch.setattr(sys.modules[__name__], 'REVIEWED_HTTP_CLIENT_SITES', {})
     assert _guarded_http_sites() == {'pydantic_ai/providers/new_client.py': {'httpx2.AsyncClient'}}
     with pytest.raises(AssertionError, match=r"\['pydantic_ai/providers/new_client\.py'\]"):
         test_no_unreviewed_http_client_is_created()
