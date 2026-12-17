@@ -1875,8 +1875,11 @@ Up also recalls queued messages (see Up/down above). Control bytes in completion
 text are escaped in previews and prompt echoes; the submitted text is unchanged.
 
 With the default `input.busy_delivery=after-turn`, messages and slash commands
-run in submission order after the current turn and cleanup finish, including
-after an interrupt; queued entries do not steer the active turn.
+run in submission order after the current turn and cleanup finish; queued
+entries do not steer the active turn. After an interrupted turn, consecutive
+plain queued prompts go into one turn as separate user parts; the batch stops
+at a slash command, a `!` line, a `$MODEL`/`+EFFORT` override, a held edit, or
+an `on_turn_start` cancellation.
 
 For new busy composer prompts, press F4 (configurable in `/input`) then `m` to switch delivery persistently,
 or use `/set input.busy_delivery next-checkpoint`. **Next checkpoint** transfers
@@ -3064,8 +3067,8 @@ belongs in a [gateway](../../../docs/gateway.md).
 | macOS | `/Library/Application Support/Pax/managed-settings.json` |
 | Windows | `%ProgramData%\Pax\managed-settings.json` |
 
-No environment variable moves it. Without the file, nothing changes. A file the current user can write still
-applies, but `pax config show` warns that it is not locked down.
+No environment variable moves it. Without the file, nothing changes. A file the current user can write, or whose folder they can write, still
+applies, but `pax config show` warns that it is not locked down. On Windows, where `os.access` ignores ACLs, Pax reads the ACLs of the file it opened, from the same handle it read the settings from, and of its folder: they are locked down only when the owner and every account that can write the file, or delete or take over it or its folder, is the `Administrators` group, `SYSTEM` or `TrustedInstaller`. A user who may only add files to the folder, as the default `%ProgramData%` ACL allows, does not unlock it. It does not matter who runs Pax, as long as they can read the ACLs; ACLs they cannot read count as not locked down. A path that leads somewhere else, such as through a junction or symbolic link at the file, its folder or a folder above it, counts as not locked down; so does one that reaches the file through a short (8.3) name or a mapped drive, so check where `%ProgramData%` leads when the warning appears. A hard link is not detected, and on POSIX the check is by path.
 
 ```json
 {
@@ -3104,11 +3107,11 @@ a message that names the file: `/set` and `/config` of a locked key, `pax config
 A file that cannot be read, is not valid JSON, has a key Pax does not know outside `defaults`, has a bad rule
 string, or has a `locked` entry that is not a setting or has no value in `defaults`, stops Pax starting, with a message
 naming the file and the key. A `defaults` key Pax does not know, or a value it rejects, prints a warning naming
-the key and is dropped; the rest apply. The file is also protected like Pax's own settings: outside `full`, a write to
+the key and is dropped; the rest apply. The file's path is also protected like Pax's own settings, even when no file exists: outside `full`, a write to
 it or a command naming it asks.
 
-When the file applies, every span of a run carries `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
-(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down; left out on Windows, where Pax can't read the folder's ACL), and `pax.managed.version` when set.
+When the file applies, the `Pax session` root span and each run's span (not its model and tool spans) carry `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
+(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down), and `pax.managed.version` when set.
 
 ### A decision model
 
@@ -3464,10 +3467,29 @@ as a `?` task row, and the parent answers it with `answer_task`. Like a report, 
 question continues an idle parent without a user prompt, and one queued on a turn
 you cancel waits for your next prompt.
 
-- **Ctrl+B** moves foreground children of the main run to the background without
-  restarting them. The hint appears only while a foreground child can be
-  backgrounded. In tmux, send Ctrl+B through to the application or change the
-  tmux prefix.
+- **Ctrl+B** moves a running foreground tool call (such as a slow shell command)
+  or foreground delegated children of the main run to the background without
+  restarting them, letting the current turn finish so queued prompts run right
+  away while the backgrounded call keeps running. When the call finishes (or is
+  cancelled via `/tasks`), its result is delivered automatically as a follow-up
+  message (waking an idle session just like delegated tasks and watched shell
+  jobs). Closing the session, or clearing, forking, or switching conversations,
+  cancels any backgrounded tool calls still running and writes their cancelled
+  outcomes and any undelivered results into the saved history so a resumed
+  conversation sees them resolved. When only delegated tasks qualify, Ctrl+B
+  backgrounds them directly; when a single tool call qualifies, it backgrounds
+  that call directly; when multiple eligible tasks or tool calls are running,
+  Ctrl+B opens a picker to move one or all of them. A call becomes eligible once
+  its approval checks and `before_tool_execute` hooks have passed and the tool is
+  about to run, so pending approvals are never shown or backgrounded. The
+  foreground-tool hint appears once a call has been visible for 1.5 seconds so
+  fast calls do not flicker the panel (Ctrl+B itself works immediately). Because a backgrounded
+  tool call is detached when the turn finishes, tools that rely on run-scoped
+  resources (such as an MCP session entered only for that turn, a per-run
+  toolset copy, or `Shell(persist_cwd=True)`'s run cwd) can fail once the turn
+  ends and report that failure in the follow-up result; detached calls also stay
+  parented to the ended turn's trace span. In tmux, send Ctrl+B
+  through to the application or change the tmux prefix.
 
 Task rows use the selected `/theme`: foreground and background modes, running
 activity, and failures each have their own role colour.
@@ -3588,7 +3610,11 @@ Definition files are read as data and never executed.
   so a paste is never sent until you press Enter.
 - **Ctrl+B / `/tasks background ID`** backgrounds the selected child.
 - **Ctrl+X / `/tasks stop ID`** stops that child and its descendants, leaving siblings
-  running. Stopping a child prevents automatic model resume.
+  running, or cancels a running Ctrl+B backgrounded tool call (delivering a cancelled
+  result to the model's next request). Stopping a child prevents
+  automatic model resume. Backgrounded tool calls also appear in `/tasks` with their
+  running/finished/failed/cancelled status and elapsed time; steering, prompting, and
+  resuming apply only to delegated tasks.
 - **Ctrl+R** on a finished child does what `/tasks resume ID` does, and closes the view.
 - **`/tasks resume ID`** explicitly authorizes resume and queues a request to the
   parent to continue the saved child. Explore and Plan cannot resume. The parent

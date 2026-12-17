@@ -6,15 +6,18 @@ Not VCR tests: they drive the local terminal UI with injected callbacks and make
 import asyncio
 import io
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from itertools import count
 from pathlib import Path
 
 import anyio
+import anyio.lowlevel
 import pytest
 from inline_snapshot import snapshot
 from rich.console import Console
+from termflow.live import LiveApp
 
+from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -25,13 +28,32 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness.background_tools import RunningCalls
 from pydantic_ai_harness.sub_agents import DelegationOutcome, DelegationTask, ParentMessagePart
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, KeyboardLabels
-from pydantic_ai_pax.runtime.tasks import Tasks
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import TurnStart
+from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.tasks import BackgroundToolRecord, Tasks
 from pydantic_ai_pax.ui.control_hints import keyboard_hints
-from pydantic_ai_pax.ui.menus.task_view import Action, TaskView, perform, task_rows, transcript_blocks
+from pydantic_ai_pax.ui.menus.task_view import (
+    Action,
+    TaskView,
+    ToolRow,
+    inspector_rows,
+    open_tasks,
+    perform,
+    task_rows,
+    tool_blocks,
+    transcript_blocks,
+)
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.live_script import frame, press
+from tests.pax.live_tools import bg_result_parts, live_tools
 
 SIZE = (110, 26)
 
@@ -489,3 +511,360 @@ async def test_perform_stops_and_resumes() -> None:
         assert record.user_stopped and record.status == 'finished'
         assert await perform(ui, 'resume', record.id) == f'Resuming {record.id[:8]}.'
         assert len(sent) == 1 and record.id in sent[0] and not record.user_stopped
+
+
+async def test_task_view_displays_backgrounded_tools_and_supports_ctrl_x_cancel() -> None:
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None, detach_tools=True)
+    assert ui.calls is not None
+    delegated = task('a', outcome='ok')
+    ui.owner.records[delegated.id] = delegated
+
+    # Populate settled ok and failed tool records through real `RunningCalls` completions.
+    async with live_tools(('toolok1111', 'fetch_logs'), calls=ui.calls, background=True) as (_, rel_ok):
+        inspector_rows(ui)
+        rel_ok.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while ui.tool_records()[0].status == 'running':
+                await anyio.lowlevel.checkpoint()
+
+    async with live_tools(('toolfail22', 'deploy'), calls=ui.calls, background=True, fail='deploy failed') as (
+        _,
+        rel_fail,
+    ):
+        inspector_rows(ui)
+        rel_fail.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while ui.tool_records()[1].status == 'running':
+                await anyio.lowlevel.checkpoint()
+
+    ok_tool, failed_tool = ui.tool_records()
+    assert ok_tool.outcome == 'ok' and failed_tool.outcome == 'failed'
+
+    async with live_tools(('toolrun1234', 'run_command'), calls=ui.calls, background=True):
+        rows = inspector_rows(ui)
+        assert len(rows) == 4
+        assert isinstance(rows[1], ToolRow) and rows[1].tool.id == 'toolok1111'
+        assert isinstance(rows[3], ToolRow) and rows[3].tool.id == 'toolrun1234'
+
+        actions: list[tuple[Action, str, str]] = []
+
+        def act(action: Action, target_id: str, text: str) -> str:
+            actions.append((action, target_id, text))
+            if action == 'stop':
+                ui.stop_tool(target_id)
+                return f'Stopped {target_id[:8]}.'
+            return 'unexpected'  # pragma: no cover
+
+        view = TaskView(snapshot=lambda: inspector_rows(ui), act=act, size=lambda: SIZE)
+        view.app.running = True
+        screen = frame(view.app)
+        assert 'run_command toolrun1' in screen
+        assert 'tool · bg' in screen
+        assert 'Tool `run_command` takes no messages.' in screen
+        assert 'stop' in screen and 'background' not in screen.splitlines()[-1]
+
+        # Unsupported actions on a tool row refuse cleanly with a clear message.
+        assert 'does not support background' in press(view.app, 'ctrl-b')
+        assert 'does not support resume' in press(view.app, 'ctrl-r')
+        press(view.app, *'hello')
+        typed = press(view.app, 'enter')
+        assert 'Tool `run_command` takes no messages.' in typed
+        assert view.draft == 'hello'
+        press(view.app, 'escape')
+
+        # Ctrl+X cancels the running tool row and updates its status to cancelled.
+        after_stop = press(view.app, 'ctrl-x')
+        assert actions == [('stop', 'toolrun1234', '')]
+        assert ui.calls.live() == ()
+        assert 'Stopped toolrun1.' in after_stop
+        assert 'tool · cancelled' in after_stop
+
+        # Pressing Ctrl+X again on the now-finished tool row refuses cleanly.
+        assert 'Stop needs a running tool call.' in press(view.app, 'ctrl-x')
+
+        # Inspecting settled ok and failed tool rows shows their status and summary blocks.
+        assert 'fetch_logs' in '\n'.join(tool_blocks(ok_tool))
+        assert 'failed' in '\n'.join(tool_blocks(failed_tool))
+        screen_after_move = press(view.app, 'up')
+        assert 'deploy' in screen_after_move and 'tool · failed' in screen_after_move
+
+    # `perform` supports `'stop'` on a running tool call and rejects steer/prompt/background/resume.
+    async with live_tools(('toolrun2', 'slow_cmd'), calls=ui.calls, background=True):
+        inspector_rows(ui)
+        for unsupported in ('steer', 'prompt', 'background', 'resume'):
+            with pytest.raises(ValueError, match=f'does not support {unsupported}'):
+                await perform(ui, unsupported, 'toolrun2', 'hi')
+        assert await perform(ui, 'stop', 'toolrun2') == 'Stopped toolrun2.'
+        assert ui.calls.live() == ()
+    await ui.aclose_tools()
+
+
+async def test_tasks_command_stop_and_open_tasks_for_backgrounded_tool(tmp_path: Path) -> None:
+    """`/tasks` and `/tasks stop ID` inspect and cancel live Ctrl+B backgrounded tool calls."""
+    started = asyncio.Event()
+    cleaned_up = asyncio.Event()
+    call_counter = 0
+    seen_requests: list[list[ModelMessage]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen_requests.append(list(messages))
+        user_texts = [
+            str(part.content)
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        if 'after stop' in user_texts and call_counter == 1:
+            yield 'saw-cancelled'
+            return
+        call_id = f'toolcall_{call_counter}'
+        if any(
+            isinstance(part, ToolReturnPart) and part.tool_call_id == call_id
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+        ):
+            yield 'running-in-bg'
+            return
+        yield {0: DeltaToolCall(name='slow_tool', json_args='{}', tool_call_id=call_id)}
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def slow_tool() -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+            return 'unreachable'  # pragma: no cover
+        finally:
+            cleaned_up.set()
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=Settings(model=None, permissions='full', code_mode=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    shell.shown_in(None)
+
+    async def start_and_background() -> BackgroundToolRecord:
+        nonlocal call_counter
+        call_counter += 1
+        started.clear()
+        cleaned_up.clear()
+
+        async def promote() -> str:
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            return shell.tasks.promote()
+
+        promote_task = asyncio.create_task(promote())
+        outcome = await shell.run_turn(TurnStart(text=f'run {call_counter}'))
+        assert outcome.outcome == 'completed', outcome.error
+        assert await asyncio.wait_for(promote_task, timeout=READINESS_WAIT_TIMEOUT) == (
+            'Moved `slow_tool` to background.'
+        )
+        return shell.tasks.tool_records()[-1]
+
+    async with shell.process, agent:
+        # 1. `/tasks stop ID` cancels the live detached tool; background/resume refuse clearly.
+        rec1 = await start_and_background()
+        assert rec1.status == 'running' and rec1.tool_name == 'slow_tool'
+        with pytest.raises(ValueError, match='already running in the background'):
+            await shell.tasks_command(['background', rec1.id[:8]])
+        with pytest.raises(ValueError, match='cannot be resumed'):
+            await shell.tasks_command(['resume', rec1.id[:8]])
+
+        stopped_msg = await shell.tasks_command(['stop', rec1.id[:8]])
+        assert stopped_msg == f'Stopped tool `slow_tool` [{rec1.id[:8]}].'
+        await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        cid = shell.session.summary.id
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not shell.tasks.waiting(cid):
+                await anyio.lowlevel.checkpoint()
+        assert rec1.status == 'finished' and rec1.outcome == 'cancelled'
+        assert shell.tasks.waiting(cid) is True
+        with pytest.raises(ValueError, match='already finished'):
+            await shell.tasks_command(['stop', rec1.id[:8]])
+
+        # The cancelled call delivers a failed `BackgroundToolResultPart` on the model's next request.
+        after_stop = await shell.run_turn(TurnStart(text='after stop'))
+        assert after_stop.outcome == 'completed', after_stop.error
+        assert shell.tasks.waiting(cid) is False
+        last_req_str = str(seen_requests[-1])
+        assert '<tool_result tool_name="slow_tool"' in last_req_str
+        assert 'outcome="failed"' in last_req_str
+        assert 'cancelled' in last_req_str
+        cancelled_parts = [p for p in bg_result_parts(shell.session.messages) if p.tool_call_id == rec1.call_id]
+        assert len(cancelled_parts) == 1
+        assert cancelled_parts[0].outcome == 'failed'
+        assert 'cancelled' in str(cancelled_parts[0].content)
+
+        # 2. `/tasks` live inspector (`open_tasks`) displays the backgrounded tool and cancels it on Ctrl+X.
+        rec2 = await start_and_background()
+        screens: list[str] = []
+
+        def run_view(app: LiveApp) -> None:
+            app.running = True
+            screens.append(press(app, 'ctrl-x', 'escape'))
+
+        assert await open_tasks(shell.tasks, run=run_view) == ''
+        await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert rec2.status == 'finished' and rec2.outcome == 'cancelled'
+        assert 'slow_tool' in screens[0] and 'Stopped' in screens[0]
+
+    await shell.close('exit')
+
+    # 3. Direct checks for `Tasks` tool-record edge branches using real `RunningCalls` snapshots.
+    conv = ['c1']
+    real_calls = RunningCalls()
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: conv[0], directory=None, calls=real_calls)
+    async with live_tools(('same_id', 'cmd_a'), ('fg_only', 'fg_cmd'), calls=real_calls, conversation_id='c1'):
+        [cmd_a_snap] = [c for c in real_calls.live() if c.call_id == 'same_id']
+        assert real_calls.background(cmd_a_snap) is True
+        [r1] = ui.tool_records()
+        assert r1.id == 'same_id' and r1.status == 'running'
+        # Conversation isolation: other conversation sees none, and `_tool_record` returns None.
+        conv[0] = 'c2'
+        assert ui.tool_records() == ()
+        assert ui.is_tool('same_id') is False
+        with pytest.raises(LookupError):
+            ui.stop_tool('same_id')
+        conv[0] = 'c1'
+
+    # Leaving `calls.live()` before `_on_tool_complete` fires must NOT fabricate `'ok'`.
+    [r1_pending] = ui.tool_records()
+    assert r1_pending.status == 'running' and r1_pending.outcome is None
+
+    # Reusing the same `call_id` on a new real invocation allocates a suffixed record id (`same_id#1`).
+    async with live_tools(('same_id', 'cmd_b'), calls=real_calls, conversation_id='c1', background=True):
+        [_, rec_dup] = ui.tool_records()
+        assert rec_dup.id == 'same_id#1'
+    # Once finished, `calls.cancel` refuses -> `stop_tool` marks it finished and raises ValueError.
+    with pytest.raises(ValueError, match='already finished'):
+        ui.stop_tool(rec_dup.id)
+    assert rec_dup.status == 'finished'
+
+    # `resolve_target` matches unique prefix, rejects ambiguous/unknown, and resolves delegated tasks too.
+    t1 = DelegationTask(
+        id='unique_task_1234', agent_name='worker', prompt='inspect', conversation_id='c1', started_at=1.0
+    )
+    ui.owner.records[t1.id] = t1
+    assert ui.resolve_target('unique_task') is t1
+    assert ui.resolve_target('same_id#') is rec_dup
+    with pytest.raises(ValueError, match='unknown or ambiguous'):
+        ui.resolve_target('same_id')
+    with pytest.raises(ValueError, match='unknown or ambiguous'):
+        ui.resolve_target('missing')
+    # A detached tool that completes without a prior `/tasks` record still queues its completion cleanly.
+    ui_untracked = Tasks(
+        console=Console(file=io.StringIO()),
+        conversation_id=lambda: 'c1',
+        directory=None,
+        detach_tools=True,
+    )
+    assert ui_untracked.calls is not None
+    async with live_tools(('untracked', 'x'), calls=ui_untracked.calls, conversation_id='c1', background=True):
+        pass
+    assert ui_untracked.waiting('c1') is True
+    await ui_untracked.aclose_tools()
+
+
+async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector_refresh(tmp_path: Path) -> None:
+    """Inspector refresh after a tool finishes and before `on_complete` runs must never stamp `'ok'`."""
+    retry_started = asyncio.Event()
+    boom_started = asyncio.Event()
+    release = asyncio.Event()
+    mid_refresh: list[list[tuple[str, str, str | None]]] = []
+
+    def _schedule_mid_window_refresh() -> None:
+        loop = asyncio.get_running_loop()
+
+        def _refresh() -> None:
+            inspector_rows(shell.tasks)
+            mid_refresh.append([(r.id, r.status, r.outcome) for r in shell.tasks.tool_records()])
+
+        # Run right after the tool coroutine exits (when `calls.live()` drops it) and before `on_complete` settles.
+        loop.call_soon(loop.call_soon, _refresh)
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(
+            isinstance(part, ToolReturnPart) for msg in messages if isinstance(msg, ModelRequest) for part in msg.parts
+        ):
+            yield 'bg-started'
+            return
+        yield {
+            0: DeltaToolCall(name='retry_tool', json_args='{}', tool_call_id='call_retry'),
+            1: DeltaToolCall(name='boom_tool', json_args='{}', tool_call_id='call_boom'),
+        }
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def retry_tool() -> str:
+        retry_started.set()
+        try:
+            await release.wait()
+            raise ModelRetry('try again')
+        finally:
+            _schedule_mid_window_refresh()
+
+    @agent.tool_plain
+    async def boom_tool() -> str:
+        boom_started.set()
+        try:
+            await release.wait()
+            raise RuntimeError('internal boom')
+        finally:
+            _schedule_mid_window_refresh()
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=Settings(model=None, permissions='full', code_mode=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    shell.shown_in(None)
+    assert shell.tasks.calls is not None
+
+    async with shell.process, agent:
+
+        async def promote_all() -> None:
+            await asyncio.wait_for(
+                asyncio.gather(retry_started.wait(), boom_started.wait()), timeout=READINESS_WAIT_TIMEOUT
+            )
+            shell.tasks.background_all(shell.tasks.background_candidates())
+
+        promoter = asyncio.create_task(promote_all())
+        outcome = await shell.run_turn(TurnStart(text='run both'))
+        assert outcome.outcome == 'completed', outcome.error
+        await asyncio.wait_for(promoter, timeout=READINESS_WAIT_TIMEOUT)
+
+        release.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while any(r.status == 'running' for r in shell.tasks.tool_records()):
+                await anyio.lowlevel.checkpoint()
+
+    await shell.close('exit')
+
+    # Mid-window refresh never claimed `'ok'` before `_on_tool_complete` supplied the real outcomes.
+    assert mid_refresh
+    assert all(outcome != 'ok' for snap in mid_refresh for _, _, outcome in snap)
+    by_id = {r.id: (r.status, r.outcome) for r in shell.tasks.tool_records()}
+    assert by_id == {'call_retry': ('finished', 'failed'), 'call_boom': ('finished', 'error')}
