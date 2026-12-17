@@ -701,6 +701,7 @@ async def test_xai_reorders_tool_return_parts_by_tool_call_id(allow_model_reques
         ModelRequest(
             parts=[
                 ToolReturnPart(tool_name='tool_b', content='tool_b', tool_call_id='tool_b'),
+                UserPromptPart(content='Summarize the tool results.'),
                 ToolReturnPart(tool_name='tool_a', content='tool_a', tool_call_id='tool_a'),
                 ToolReturnPart(tool_name='tool_c', content='tool_c', tool_call_id='tool_c'),
             ]
@@ -742,6 +743,7 @@ async def test_xai_reorders_tool_return_parts_by_tool_call_id(allow_model_reques
                     {'content': [{'text': 'tool_a'}], 'role': 'ROLE_TOOL', 'tool_call_id': 'tool_a'},
                     {'content': [{'text': 'tool_c'}], 'role': 'ROLE_TOOL', 'tool_call_id': 'tool_c'},
                     {'content': [{'text': 'tool_b'}], 'role': 'ROLE_TOOL', 'tool_call_id': 'tool_b'},
+                    {'content': [{'text': 'Summarize the tool results.'}], 'role': 'ROLE_USER'},
                 ],
                 'tools': None,
                 'tool_choice': None,

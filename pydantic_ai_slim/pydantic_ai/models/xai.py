@@ -554,6 +554,7 @@ class XaiModel(Model[AsyncClient]):
         """Map ModelRequest parts to xAI messages."""
         xai_messages: list[chat_types.chat_pb2.Message] = []
         tool_results: list[ToolReturnPart] = []
+        first_tool_result_index: int | None = None
 
         for part in _sendable_request_parts(parts):
             if isinstance(part, SystemPromptPart):
@@ -562,6 +563,8 @@ class XaiModel(Model[AsyncClient]):
                 if user_msg := await self._map_user_prompt(part):
                     xai_messages.append(user_msg)
             elif isinstance(part, ToolReturnPart):
+                if first_tool_result_index is None:
+                    first_tool_result_index = len(xai_messages)
                 tool_results.append(part)
             elif isinstance(part, (InstructionBaselinePart, InstructionDeltaPart)):
                 raise _unprojected_instruction_delta_error()
@@ -573,8 +576,11 @@ class XaiModel(Model[AsyncClient]):
             else:
                 assert_never(part)
 
-        if tool_results:
-            xai_messages.extend(await self._map_tool_results(tool_results, pending_tool_call_ids))
+        if first_tool_result_index is not None:
+            # Keep the call-ordered results together before any later user or system messages.
+            xai_messages[first_tool_result_index:first_tool_result_index] = await self._map_tool_results(
+                tool_results, pending_tool_call_ids
+            )
 
         return xai_messages
 
