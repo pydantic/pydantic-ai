@@ -648,6 +648,28 @@ async def test_repo_context_global_files_setting_is_tagged_for_older_builds(
     )
 
 
+async def test_ask_user_unattended_settings_are_tagged_for_older_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A build that predates the settings drops them and keeps asking, instead of rejecting the declaration."""
+    harness = Harness(tmp_path)
+    await harness.loader.command(
+        ['add', 'ask_user', 'pydantic_ai_pax.builtin_plugins.ask_user_menu', '{"questions": false}']
+    )
+    assert tags(harness.store, 'ask_user') == {'questions': ['ask-user-unattended']}
+    monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'ask-user-unattended'})
+    older = PluginLoader[None](
+        store=harness.store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+    )
+    await older.load('ask_user', reason='enabled')
+    entry = next(entry for entry in older.entries() if entry.name == 'ask_user')
+    assert entry.loaded is not None
+    assert entry.ignored == 'ask_user: ignored saved questions (needs ask-user-unattended); using defaults.'
+
+
 def test_plugin_class_requires_passes_tags_through_from_host() -> None:
     class Options(BaseModel):
         mode: str = 'plain'

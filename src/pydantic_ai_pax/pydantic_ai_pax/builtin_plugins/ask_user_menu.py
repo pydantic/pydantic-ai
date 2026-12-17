@@ -248,15 +248,19 @@ def terminal_plan_approver(answerer: TerminalAnswerer) -> PlanApprover:
     return approve
 
 
-class AskUserSettings(BaseModel):
-    """Whether the model may ask you questions, and how long one waits for you."""
+UNATTENDED_FEATURE = 'ask-user-unattended'
+"""Builds without it would reject a saved `questions` or `question_timeout_seconds`, so they drop them instead."""
 
-    model_config = ConfigDict(extra='forbid', use_attribute_docstrings=True)
+
+class AskUserSettings(BaseModel):
+    """Whether the terminal picker offers the model questions, and how long each one waits for you."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True, use_attribute_docstrings=True)
 
     questions: bool = True
     """Offer the model `ask_user_question`. Turn off in a session nobody watches; approvals still ask you."""
     question_timeout_seconds: float | None = Field(default=None, gt=0)
-    """Seconds a question waits before the model is told nobody answered and picks for itself. Empty waits for you.
+    """Seconds each `ask_user_question` call waits before the model is told nobody answered. Empty waits for you.
 
     Approvals always wait: a question timing out never approves anything.
     """
@@ -264,6 +268,11 @@ class AskUserSettings(BaseModel):
 
 class AskUserPlugin(Plugin[AskUserSettings]):
     """`AskUser` and `/permissions` / `/plan` approvals with the terminal answerer, a readable call header, and answer lines."""
+
+    requires = {
+        'questions': [UNATTENDED_FEATURE],
+        'question_timeout_seconds': [UNATTENDED_FEATURE],
+    }
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         # The picker needs a terminal; a session without one, such as one the browser runs, gets no question tool.

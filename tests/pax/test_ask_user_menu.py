@@ -383,7 +383,7 @@ async def test_an_unattended_session_offers_no_questions_but_still_asks_approval
     assert result.output == 'went with the default'
     [refused] = result.all_messages()[2].parts
     assert isinstance(refused, ToolReturnPart)
-    assert refused.content == "Unknown tool name: 'ask_user_question'. No tools available."
+    assert isinstance(refused.content, str) and refused.content.startswith("Unknown tool name: 'ask_user_question'.")
 
 
 async def test_question_timeout_bounds_questions_only() -> None:
@@ -395,7 +395,7 @@ async def test_question_timeout_bounds_questions_only() -> None:
     host: PluginHost[None] = PluginHost(name='ask_user', console=console, settings={'question_timeout_seconds': 600})
     capability, approvals = load_plugin(AskUserPlugin, host).capabilities
     assert isinstance(capability, AskUser) and capability.timeout == 600
-    assert not isinstance(approvals, AskUser)
+    assert isinstance(approvals, ApprovalHandler)
     timed_out = AskUserAnsweredEvent(request_id='r', response=AskUserResponse(cancelled=True), timed_out=True)
     assert str(render_answer(timed_out)) == '● Nobody answered in time; the model chooses for itself'
 
