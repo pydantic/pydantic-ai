@@ -214,8 +214,9 @@ class InFlightWork(Generic[T]):
         """Cancel the work, if it's still running.
 
         Work run by [`start()`][pydantic_ai.in_flight.InFlightRegistry.start] has its task cancelled, and
-        settles once the task has stopped, or once its `cancel_timeout` has passed. Registered work has the `cancel` callback it was registered with
-        called, and settles as cancelled right away, even if the callback raises.
+        settles once the task has stopped, or once its `cancel_timeout` has passed. Registered work has the
+        `cancel` callback it was registered with called, and settles as cancelled right away, even if the
+        callback raises.
         """
         if self._state != 'running':
             return

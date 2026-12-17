@@ -561,6 +561,7 @@ async def test_work_abandoned_during_the_run_is_reported_in_its_settled_event(em
     agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
     release = anyio.Event()
     started = anyio.Event()
+    finished = anyio.Event()
 
     async def stubborn() -> None:
         try:
@@ -568,6 +569,8 @@ async def test_work_abandoned_during_the_run_is_reported_in_its_settled_event(em
             await anyio.sleep_forever()
         except anyio.get_cancelled_exc_class():
             await release.wait()
+        finally:
+            finished.set()
 
     @agent.tool
     async def start(ctx: RunContext) -> str:
@@ -585,6 +588,7 @@ async def test_work_abandoned_during_the_run_is_reported_in_its_settled_event(em
         ('cancelled', True)
     ]
     release.set()
+    await asyncio.wait_for(finished.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
 
 async def test_an_output_function_doesnt_run_for_a_refused_output(emitted: _Emitted):
