@@ -5,12 +5,12 @@ An editor launches `pax acp` in whatever checkout is open, so that checkout's `.
 certificate variables), or choose a program or code Pax runs (executable, Git and loader variables). The snapshot travels from
 `__main__.main()` to `cli._launch` as an argument, so a `python -m` launch shares it without module state.
 
-The module also records the names the startup `.env` set (`DOTENV_VARS`, filled by `load_dotenv_vars`), so the
-environment `runtime.git_command.without_api_keys` builds for commands can leave them out.
+The module also records the names the startup `.env` set in the `PAX_DOTENV_VARS` variable (`load_dotenv_vars`), so
+the environment `runtime.git_command.without_api_keys` builds for commands can leave them out.
 """
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 CONFIG_DIR_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH')
 """Directory variables a checkout `.env` may not set for `pax acp`, whose plugin folder follows them."""
@@ -98,35 +98,30 @@ def restore_launcher_env(inherited: dict[str, str | None]) -> list[str]:
     return skipped
 
 
-DOTENV_VARS: set[str] = set()
-"""Names a `.env` set in this process at startup, kept out of the environment of commands Pax starts.
+DOTENV_VARS_ENV = 'PAX_DOTENV_VARS'
+"""The variable naming, one per line, the variables Pax loaded from a `.env`, which commands it starts leave out.
 
-Pax uses these values itself. A variable that was already exported is not in here: the `.env` did not set it.
-This registry is process state because the `.env` is applied to the process environment, and commands
-Pax starts build their environment from it far from startup.
+Pax uses these values itself. A variable that was already exported is not named: the `.env` did not set it.
+The names live in the environment they describe, so a process `/update` starts inherits them with the values,
+and commands Pax starts build their environment from it far from startup.
 """
 
 
+def dotenv_var_names(environment: Mapping[str, str]) -> set[str]:
+    """The names `environment` records as loaded from a `.env`."""
+    return set(environment.get(DOTENV_VARS_ENV, '').split('\n')) - {''}
+
+
 def load_dotenv_vars(load: Callable[[], object]) -> None:
-    """Run `load`, which applies a `.env` to `os.environ`, and record the names it set."""
+    """Run `load`, which applies a `.env` to `os.environ`, and add the names it set to `PAX_DOTENV_VARS`.
+
+    An inherited `PAX_DOTENV_VARS` only adds names, so a preset value can never make Pax pass on more.
+    """
+    inherited = dotenv_var_names(os.environ)
     before = set(os.environ)
     try:
         load()
     finally:
-        DOTENV_VARS.update(set(os.environ) - before)
-
-
-RELAUNCH_DOTENV_VARS = 'PAX_RELAUNCH_DOTENV_VARS'
-"""Carries `DOTENV_VARS` across `/update`, whose new process inherits the loaded values, so its own `.env` load sets none."""
-
-
-def hand_over_dotenv_vars() -> None:
-    """Have the build `/update` starts keep leaving out the names this process's `.env` set."""
-    if DOTENV_VARS:
-        os.environ[RELAUNCH_DOTENV_VARS] = '\n'.join(sorted(DOTENV_VARS))
-
-
-def take_over_dotenv_vars() -> None:
-    """Record the names the build before `/update` loaded from a `.env`, whose values this process inherited."""
-    if handed := os.environ.pop(RELAUNCH_DOTENV_VARS, None):
-        DOTENV_VARS.update(handed.split('\n'))
+        added = set(os.environ) - before - {DOTENV_VARS_ENV}
+        names = inherited | dotenv_var_names(os.environ) | added
+        os.environ[DOTENV_VARS_ENV] = '\n'.join(sorted(names))

@@ -36,9 +36,8 @@ def quiet_telemetry_logs() -> Generator[None]:
 
 def main() -> None:
     """Load the project environment, then cover heavyweight imports with the splash."""
-    from pydantic_ai_pax.cli.config_env import launcher_env_vars, load_dotenv_vars, take_over_dotenv_vars
+    from pydantic_ai_pax.cli.config_env import launcher_env_vars, load_dotenv_vars
 
-    take_over_dotenv_vars()
     launcher_env = launcher_env_vars()
     dotenv_path = '.env'
     try:

@@ -6,7 +6,7 @@ import runpy
 import subprocess
 import sys
 import warnings
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 import pytest
@@ -14,7 +14,7 @@ import pytest
 import pydantic_ai_pax.cli.cli
 from pydantic_ai_pax import app
 from pydantic_ai_pax.__main__ import main
-from pydantic_ai_pax.cli.config_env import DOTENV_VARS, RELAUNCH_DOTENV_VARS
+from pydantic_ai_pax.cli.config_env import DOTENV_VARS_ENV
 from pydantic_ai_pax.cli.self_update import Relaunch
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import LEGACY_DIRECTORY_NAME, config_dir, state_dir
@@ -27,18 +27,15 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 def isolated_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     """Restore variables added by dotenv, not just those set through monkeypatch."""
     monkeypatch.setattr(os, 'environ', os.environ.copy())
-    for name in ('CLAI_DOTENV_TEST', 'CLAI_DOTENV_PARENT_ONLY', 'CLAI_NO_SPLASH', 'PYTHON_DOTENV_DISABLED'):
+    for name in (
+        'CLAI_DOTENV_TEST',
+        'CLAI_DOTENV_PARENT_ONLY',
+        'CLAI_NO_SPLASH',
+        'PYTHON_DOTENV_DISABLED',
+        DOTENV_VARS_ENV,
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')
-
-
-@pytest.fixture(autouse=True)
-def isolated_dotenv_vars() -> Iterator[None]:
-    """Restore the registry of names a `.env` set, which `main()` fills."""
-    saved = set(DOTENV_VARS)
-    yield
-    DOTENV_VARS.clear()
-    DOTENV_VARS.update(saved)
 
 
 @pytest.mark.parametrize('nested', [False, True])
@@ -396,7 +393,7 @@ def test_commands_do_not_inherit_variables_loaded_from_dotenv(tmp_path: Path, mo
     assert seen[0]['HF_TOKEN'] == 'h'
     assert seen[0]['FOO'] == 'bar'
     command_env = without_api_keys(os.environ)
-    assert {'MISTRAL_API_KEY', 'HF_TOKEN', 'FOO', 'CLAI_NO_SPLASH'}.isdisjoint(command_env)
+    assert {'MISTRAL_API_KEY', 'HF_TOKEN', 'FOO', 'CLAI_NO_SPLASH', DOTENV_VARS_ENV}.isdisjoint(command_env)
     # Exported before startup: the `.env` did not set it, so it passes through.
     assert command_env['SHELL_EXPORTED'] == 'from shell'
     # Provider patterns still strip exported keys.
@@ -413,7 +410,6 @@ def test_update_restart_keeps_variables_loaded_from_dotenv_out_of_commands(
     (tmp_path / '.env').write_text('FOO=bar\nCLAI_NO_SPLASH=1\n')
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv('FOO', raising=False)
-    monkeypatch.delenv(RELAUNCH_DOTENV_VARS, raising=False)
     execed: list[list[str]] = []
     chats: list[str] = []
 
@@ -434,13 +430,44 @@ def test_update_restart_keeps_variables_loaded_from_dotenv_out_of_commands(
     monkeypatch.setattr(sys, 'argv', ['pax', '--database', str(tmp_path / 'config.db')])
     main()
     assert len(execed) == 1
-    # The new build starts with an empty registry and the `.env` values already in its environment.
-    DOTENV_VARS.clear()
+    # The new build inherits the `.env` values, so its own `.env` load sets nothing.
     monkeypatch.setattr(sys, 'argv', execed[0])
     main()
 
     assert chats == ['bar', 'bar']
-
-    assert RELAUNCH_DOTENV_VARS not in os.environ
     assert os.environ['FOO'] == 'bar'
     assert 'FOO' not in without_api_keys(os.environ)
+
+
+@pytest.mark.parametrize('preset_in', ['shell', 'dotenv'])
+def test_preset_dotenv_vars_only_add_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preset_in: str) -> None:
+    """A `PAX_DOTENV_VARS` from the shell or the `.env` adds names to leave out and never removes one.
+
+    Not a VCR test: it checks local environment handling and sends no model request.
+    """
+    dotenv = 'FOO=bar\nCLAI_NO_SPLASH=1\n'
+    if preset_in == 'shell':
+        monkeypatch.setenv(DOTENV_VARS_ENV, 'SHELL_LISTED')
+    else:
+        dotenv += f'{DOTENV_VARS_ENV}=SHELL_LISTED\n'
+    (tmp_path / '.env').write_text(dotenv)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['clai2'])
+    monkeypatch.delenv('FOO', raising=False)
+    monkeypatch.setenv('SHELL_LISTED', 'listed')
+    monkeypatch.setenv('SHELL_EXPORTED', 'exported')
+
+    def no_splash(splash: Splash) -> None:
+        pass
+
+    def no_run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+        pass
+
+    monkeypatch.setattr(Splash, 'start', no_splash)
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', no_run)
+    main()
+
+    assert os.environ[DOTENV_VARS_ENV] == 'CLAI_NO_SPLASH\nFOO\nSHELL_LISTED'
+    command_env = without_api_keys(os.environ)
+    assert {'FOO', 'CLAI_NO_SPLASH', 'SHELL_LISTED', DOTENV_VARS_ENV}.isdisjoint(command_env)
+    assert command_env['SHELL_EXPORTED'] == 'exported'
