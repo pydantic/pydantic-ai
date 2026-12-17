@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,6 +27,7 @@ from pydantic import ValidationError
 from pydantic_ai import Agent, AgentStreamEvent
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, repair_messages
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUser, AskUserAnswer
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
@@ -66,11 +68,11 @@ _REPLACE_RETRIES = (0.05, 0.1, 0.2, 0.4) if sys.platform == 'win32' else ()
 
 INSTRUCTIONS = """\
 You are Pax's orchestrator. You manage workspaces: checkouts of a repository on their own branch, each \
-with a Pax session of its own that you give tasks to. Create them, give their agents tasks, watch them, steer \
-them, and report back to the user what they did. `workspace_list` shows the workspaces and the kinds you \
+with a Pax session of its own that you give tasks to. Create them, give their agents tasks, watch them, follow \
+up, and report back to the user what they did. `workspace_list` shows the workspaces and the kinds you \
 can make; `workspace_create` makes one (it does not start anything); `session_start` starts its session with \
 a prompt; `session_wait` waits for the turn to end, a question, or an approval; `session_read` shows the latest \
-items; `session_send` steers it with another prompt; `session_answer` answers its questions; \
+items; `session_send` queues another prompt for after the running turn; `session_answer` answers its questions; \
 `session_interrupt` stops a turn. When a session waits for the user to approve a tool call or a plan, tell them: only \
 they can approve it, in that session; `session_wait` then keeps waiting until they have answered and the \
 session moves on. Ask the user with `ask_user_question` when a choice is theirs. Never \
@@ -181,7 +183,7 @@ class Orchestrator:
         return self._saved
 
     def enabled(self) -> bool:
-        """Whether the `workspaces` plugin is on, which the orchestrator's tools work over."""
+        """Whether the `worktrees` plugin is on, which the orchestrator's tools work over."""
         return configured(self.host.plugins) is not None
 
     async def state(self) -> OrchestratorState:
@@ -251,12 +253,12 @@ class Orchestrator:
     # What the browser does.
 
     async def send(self, text: str) -> None:
-        """Start a turn with `text`; one runs at a time, and only while the `workspaces` plugin is on."""
+        """Start a turn with `text`; one runs at a time, and only while the `worktrees` plugin is on."""
         text = text.strip()
         if not text:
             raise ValueError('Type a message for the orchestrator.')
         if not self.enabled():
-            raise RuntimeError('Turn the `workspaces` plugin on first.')
+            raise RuntimeError('Turn the `worktrees` plugin on first.')
         saved = await self.load()
         if self.running:  # Checked after the read, as another request may have started a turn meanwhile.
             raise RuntimeError('The orchestrator is still working. Wait for it, or stop it.')
@@ -279,9 +281,12 @@ class Orchestrator:
             model = await self.host.default_model()
             if model is None:
                 raise RuntimeError('Choose a model with /model first.')
-            async with self.agent().iter(
-                prompt, message_history=messages, model=model, capabilities=self._compaction()
-            ) as run:
+            async with (
+                nullcontext() if isinstance(model, str) else model,
+                self.agent().iter(
+                    prompt, message_history=messages, model=model, capabilities=self._compaction()
+                ) as run,
+            ):
                 try:
                     async for node in run:
                         if Agent.is_model_request_node(node) or Agent.is_call_tools_node(node):
@@ -297,7 +302,7 @@ class Orchestrator:
             outcome = 'cancelled'
             raise
         except Exception as exc:  # noqa: BLE001 -- the turn fails in the chat, as a session turn does.
-            error = str(exc) or type(exc).__name__
+            error = redact_echoed_header_value(str(exc)) or type(exc).__name__
         finally:
             self._stopping = True
             self._turn.clear()
@@ -336,9 +341,11 @@ class Orchestrator:
         self.answerer.reply(request_id, answers)
 
     async def clear(self) -> None:
-        """Start a new orchestrator chat, forgetting this one; its workspaces are kept."""
+        """Start a new orchestrator chat, forgetting this one; its workspaces are kept, their sessions no longer followed."""
         if self.running:
             raise RuntimeError('Stop the orchestrator before starting a new chat.')
+        if self._tools is not None:
+            await self._tools.close()
         await to_thread.run_sync(functools.partial(self.path.unlink, missing_ok=True))
         self._unsaved = None
         self._translator.reset()

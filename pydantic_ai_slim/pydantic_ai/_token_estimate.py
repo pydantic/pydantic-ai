@@ -18,7 +18,7 @@ from collections.abc import Callable, Sequence
 from json import dumps
 from typing import TYPE_CHECKING, assert_never
 
-from ._context_size import compaction_kept_responses, context_input_tokens, context_tokens
+from ._context_size import compacted_size, compaction_kept_responses, context_input_tokens, context_tokens
 from ._instructions import instruction_window_start, is_loaded_block, window_boundary_index
 from .messages import (
     CapabilityLoadDeltaPart,
@@ -376,7 +376,9 @@ def estimate_context_tokens(
     parameters.
 
     A response before the latest `CompactionPart`, or one a compaction kept as it was, measured the
-    history the compaction replaced, so it's no anchor: see `_latest_usage_anchor`.
+    history the compaction replaced, so it's no anchor: see `_latest_usage_anchor`. When the anchor is from
+    the run that compacted, the messages that compaction replaced and a history reloaded from a conversation
+    store still holds are estimated too, since that run's requests never sent them but the next one does.
 
     A history rewritten *after* the anchor's request went out (a capability editing older
     messages mid-cycle) is overestimated, because the anchor still describes the pre-rewrite
@@ -384,9 +386,9 @@ def estimate_context_tokens(
     mode; the heuristic's multi-x underestimate on dense content, which lets the history blow the
     context window, is the expensive one.
     """
-    if anchor := _latest_usage_anchor(messages):
-        index, message = anchor
-        anchored = context_tokens(message)
+    if anchor := _latest_usage_anchor(messages, tokenizer):
+        index, message, unsent = anchor
+        anchored = context_tokens(message) + unsent
         segments = [
             *collect_message_text(messages[index + 1 :]),
             *_revealed_tool_schema_text(messages[index + 1 :], model_request_parameters),
@@ -464,8 +466,10 @@ def has_reported_usage(messages: Sequence[ModelMessage]) -> bool:
     )
 
 
-def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelResponse] | None:
-    """Return the most recent response with provider-reported input usage that measured the compacted history.
+def _latest_usage_anchor(
+    messages: Sequence[ModelMessage], tokenizer: Callable[[str], int] | None = None
+) -> tuple[int, ModelResponse, int] | None:
+    """Return the latest usage anchor's index and response, and the estimated tokens before it that it never measured.
 
     A response before the latest `CompactionPart` measured the history that compaction replaced. So did one the
     compaction kept as it was, after its part: core records how many responses with usage a compaction kept on the
@@ -473,6 +477,9 @@ def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelRe
     again right after a compaction. Counting responses rather than messages holds when consecutive requests are merged
     for sending. The response holding a provider's compaction part is one: its usage says what the compaction left
     behind.
+
+    A conversation store keeps the messages a compaction replaced, so a reloaded history can hold more before the
+    compacted request than it sent: core records the compacted history's size on that request to find them.
     """
     holder = next(
         (
@@ -490,7 +497,45 @@ def _latest_usage_anchor(messages: Sequence[ModelMessage]) -> tuple[int, ModelRe
     if holder is not None:
         fresh = [anchor for anchor in anchors if anchor[0] > holder][compaction_kept_responses(messages[holder]) :]
         anchors = fresh or [anchor for anchor in anchors if anchor[0] == holder]
-    return anchors[-1] if anchors else None
+    if not anchors:
+        return None
+    index, response = anchors[-1]
+    return index, response, _unsent_tokens(messages, index, response, holder, tokenizer)
+
+
+def _unsent_tokens(
+    messages: Sequence[ModelMessage],
+    index: int,
+    anchor: ModelResponse,
+    holder: int | None,
+    tokenizer: Callable[[str], int] | None,
+) -> int:
+    """The estimated tokens a reloaded history holds up to `anchor` that the compacted request, so `anchor`, never sent.
+
+    Those are the messages the compaction replaced, wherever a store keeps them: the reloaded history up to the request
+    holding the record, less the compacted history's own estimate. The record is in the default estimate's units, so
+    the difference is scaled to *tokenizer*'s. Only a response of the compacting run measured the compacted history
+    alone: a later run sent what it reloaded.
+    """
+    stop = -1 if holder is None else holder - 1
+    record = next(
+        (
+            (position, size)
+            for position in range(index - 1, stop, -1)
+            if isinstance(request := messages[position], ModelRequest) and (size := compacted_size(request)) is not None
+        ),
+        None,
+    )
+    if record is None:
+        return 0
+    position, sent = record
+    answer = next(message for message in messages[position + 1 :] if isinstance(message, ModelResponse))
+    if answer.run_id != anchor.run_id:
+        return 0
+    stored = messages[: position + 1]
+    held = estimate_token_count(stored)
+    unsent = max(held - sent, 0)
+    return unsent * estimate_token_count(stored, tokenizer) // held if tokenizer and unsent else unsent
 
 
 def _revealed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:

@@ -51,11 +51,12 @@ from tests.harness.step_persistence._histories import (
     record_less_json,
     tool_files_history,
 )
+from tests.pax.function_models import EnteredModel
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, Web, make_web, receive_until
 
 __all__ = ('make_web',)
 
-WORKSPACES = PluginSettings(id='workspaces', factory='pydantic_ai_pax.builtin_plugins.workspaces')
+WORKSPACES = PluginSettings(id='worktrees', factory='pydantic_ai_pax.builtin_plugins.workspaces')
 QUESTION = {'questions': [{'question': 'Make one?', 'header': 'Make', 'options': [{'label': 'Yes'}, {'label': 'No'}]}]}
 EventT = TypeVar('EventT')
 
@@ -78,6 +79,8 @@ async def orchestrating(messages: list[ModelMessage], info: AgentInfo) -> AsyncI
         await anyio.sleep_forever()
     if 'fail' in prompt:
         raise RuntimeError('the model broke')
+    if 'reject' in prompt:
+        raise RuntimeError("Illegal header value b'Bearer malformedVALUE9f3a2b'")
     if 'hello' in prompt:
         yield 'Hello.'
         return
@@ -184,6 +187,35 @@ def test_a_conversation_it_cannot_save(make_web: MakeWeb) -> None:
     assert len(web_.portal.call(Orchestrator(service=web_.plugin.service).state).items) == 4
 
 
+def test_each_turn_enters_and_closes_its_model(make_web: MakeWeb) -> None:
+    """The default model a turn resolves is entered for the turn and closed after it.
+
+    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
+    """
+    model = EnteredModel(stream_function=orchestrating)
+    web_ = make_web(Agent(model, deps_type=type(None)), extra=[WORKSPACES])
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        before = model.entered, model.open
+        web_.post('/api/orchestrator/input', {'text': 'Say hello'})
+        assert orchestrator_until(socket, TurnEnded)[1].outcome == 'completed'
+    assert (model.entered - before[0], model.open) == (1, before[1])
+
+
+def test_a_turn_on_a_model_name_leaves_it_to_core(make_web: MakeWeb) -> None:
+    """A default model name reaches core unentered, which builds the model, so its error is the turn's."""
+    web_ = make_web(Agent('nowhere:model', deps_type=type(None), defer_model_check=True), extra=[WORKSPACES])
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        web_.post('/api/orchestrator/input', {'text': 'Say hello'})
+        ended = orchestrator_until(socket, TurnEnded)[1]
+    assert (ended.outcome, ended.error) == ('failed', 'Unknown model: nowhere:model')
+
+
 def test_stopping_failing_and_starting_over(make_web: MakeWeb, tmp_path: Path) -> None:
     web_ = orchestrated(make_web)
     orchestrator = web_.plugin.service.orchestrator
@@ -252,12 +284,31 @@ def test_it_forgets_a_turns_parts_after_the_turn_and_on_clear(
         assert translator.translate(stale) == []
 
 
+def test_a_failed_turn_hides_a_rejected_header_value(make_web: MakeWeb) -> None:
+    """A header value the transport rejected and echoed does not reach the page.
+
+    Not a VCR test: the model's failure is injected locally and no provider request is made.
+    """
+    web_ = orchestrated(make_web)
+    with web_.client.websocket_connect(
+        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
+    ) as socket:
+        opened(socket)
+        assert web_.post('/api/orchestrator/input', {'text': 'Now reject'}).status_code == 204
+        assert orchestrator_until(socket, TurnEnded)[1] == TurnEnded(
+            outcome='failed', error="Illegal header value '[redacted]'"
+        )
+
+
 def test_the_orchestrator_needs_workspaces(make_web: MakeWeb) -> None:
-    """While `workspaces` is off the chat says so, and turning it on from the page lets it run."""
+    """While `worktrees` is off the chat says so, and turning it on from the page lets it run.
+
+    The committed web bundle still sends the old `workspaces` id, which the web API resolves.
+    """
     web_ = orchestrated(make_web, workspaces=False)
     assert web_.get('/api/orchestrator/state').json()['enabled'] is False
     refused = web_.post('/api/orchestrator/input', {'text': 'Hi'})
-    assert (refused.status_code, refused.json()['detail']) == (409, 'Turn the `workspaces` plugin on first.')
+    assert (refused.status_code, refused.json()['detail']) == (409, 'Turn the `worktrees` plugin on first.')
     assert web_.post('/api/plugins/workspaces/enable').status_code == 204
     assert web_.get('/api/orchestrator/state').json()['enabled'] is True
 
@@ -477,7 +528,7 @@ def test_the_orchestrator_compacts_at_the_saved_compaction_settings(make_web: Ma
     compaction = PluginSettings(
         id='compaction',
         factory='pydantic_ai_pax.builtin_plugins.compaction',
-        settings={'strategy': 'truncation', 'threshold_tokens': 50_000},
+        settings={'strategy': 'sliding_window', 'threshold_tokens': 50_000},
     )
     web_ = make_web(
         Agent(FunctionModel(stream_function=orchestrating), deps_type=type(None)), extra=[WORKSPACES, compaction]
@@ -486,7 +537,7 @@ def test_the_orchestrator_compacts_at_the_saved_compaction_settings(make_web: Ma
     assert len(saved_after_a_turn(web_, chat)) == len(chat) + 2
     plugins = web_.plugin.service.orchestrator.host.plugins
     assert plugins is not None
-    lower = CompactionSettings(strategy='truncation', threshold_tokens=2_000, protected_tokens=500)
+    lower = CompactionSettings(strategy='sliding_window', threshold_tokens=2_000, protected_tokens=500)
     web_.portal.call(plugins.save_settings, 'compaction', lower)
     assert_compacted(saved_after_a_turn(web_, chat), chat)
 

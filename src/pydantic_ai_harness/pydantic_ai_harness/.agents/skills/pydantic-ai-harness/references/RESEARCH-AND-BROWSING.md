@@ -39,8 +39,8 @@ To use the provider's native search where the model has one and Exa, You.com, or
 `ExaSearch(native=True)` / `YouSearch(native=True)` / `FirecrawlSearch(native=True)` (their `web_search` is then only sent to models without
 native search, or whose native search can't apply the `include_domains`/`exclude_domains` filters, like Gemini's;
 `get_page` stays), or pass `WebSearch(local=ExaSearch().web_search_tool())` to keep core
-`WebSearch`'s native options. `KeenableSearch().web_search_tool()` works as that keyless fallback too, with `web_search` only (no
-`get_page`); `KeenableSearch` has no `native` flag.
+`WebSearch`'s native options, and `WebFetch(local=ExaSearch().web_fetch_tool())` for core `WebFetch`. Each of the four has both
+methods; `KeenableSearch().web_search_tool()` is the keyless fallback. `KeenableSearch` has no `native` flag.
 
 ## Researcher
 
@@ -227,7 +227,7 @@ from pydantic_ai_harness import KeenableSearch
 agent = Agent('anthropic:claude-sonnet-5', capabilities=[KeenableSearch(max_results=5)])
 ```
 
-Fields: `max_results=5` (1 to 50; `num_results` is its deprecated name), `max_snippet_chars=500`
+Fields: `max_results=5` (1 to 50), `max_snippet_chars=500`
 (per-hit excerpt cap), `max_page_chars=10_000` (`get_page` cap; the truncation marker counts
 against it, and a budget too small to hold the marker ends the page with `…` instead),
 `guidance=None`, `client=None`.

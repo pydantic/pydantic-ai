@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
 from pydantic_ai._egress import egress_fingerprint
+from pydantic_ai._run_context import permission_layers
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
 from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
@@ -201,6 +202,9 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # A fetch routed through one egress proxy must not replay a result fetched through another. The fingerprint
         # carries no credential. Projected only when a proxy is set, so the keys of runs without one are unchanged.
         **({'network': egress_fingerprint(value.network.proxy)} if value.network.proxy is not None else {}),
+        # A delegation run under a different managed permission layer can end differently, so it must not replay
+        # another's result. Projected only when set, so the keys of runs without one are unchanged.
+        **({'_permission_layers': layers} if (layers := permission_layers(value)) is not None else {}),
     }
 
 

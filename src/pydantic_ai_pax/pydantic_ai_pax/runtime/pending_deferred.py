@@ -222,15 +222,15 @@ class PendingCheckpoint:
         """A restored pause waiting to be re-asked, or failed closed by the next prompt."""
         self.tracking = False
         """Whether the running turn's events are watched for pauses."""
-        self._row = False
-        """Whether a row may exist for the current conversation, so clears can skip the table."""
+        self._run: str | None = None
+        """The run whose row may exist for the current conversation, so clears skip the table or another run's row."""
         self._ids: frozenset[str] = frozenset()
         """Call IDs of the pause this turn saved."""
 
     def reset(self) -> None:
         """Forget everything about the conversation left behind (cleared, forked or switched)."""
         self.requests = None
-        self._row = False
+        self._run = None
         self._ids = frozenset()
 
     def end_turn(self) -> None:
@@ -243,19 +243,20 @@ class PendingCheckpoint:
         requests, self.requests = self.requests, None
         return requests
 
-    async def restore(self, summary: ConversationSummary, *, restorable: bool) -> PendingDeferred | None:
-        """The pause `summary`'s interrupted run left, to re-ask; any other row of its run is flagged for cleanup.
+    async def restore(self, summary: ConversationSummary, *, forking: bool, here: bool) -> PendingDeferred | None:
+        """The pause `summary`'s interrupted run left, to re-ask; any other row of it is flagged for cleanup.
 
-        A settled row, or a live one on a finished turn, is never re-asked: the flag has the next clear delete it.
+        A row of an earlier run, a settled row, a live one on a finished turn, or one continued outside its folder
+        (not `here`) is never re-asked: the flag has the next clear delete it. A fork leaves the source's row alone.
         """
-        self._row, self._ids = False, frozenset()
-        if not restorable or not summary.run_id or self.store is None:
+        self._run, self._ids = None, frozenset()
+        if forking or self.store is None:
             return None
         pending = await self.store.get(summary.id)
-        if pending is None or pending.run_id != summary.run_id:
+        if pending is None:
             return None
-        self._row = True
-        if pending.cancelled or summary.outcome not in PAUSED_OUTCOMES:
+        self._run = pending.run_id
+        if not here or pending.run_id != summary.run_id or pending.cancelled or summary.outcome not in PAUSED_OUTCOMES:
             return None
         return pending
 
@@ -269,7 +270,7 @@ class PendingCheckpoint:
         if self.store is None or not self.tracking:
             return
         if isinstance(event, DeferredToolResultsEvent):
-            if self._row and self._ids & {*event.results.approvals, *event.results.calls}:
+            if self._run is not None and self._ids & {*event.results.approvals, *event.results.calls}:
                 await self.delete_strict()
         elif isinstance(event, DeferredToolRequestsEvent) and run_id is not None:
             await self._save(run_id, messages, event.requests)
@@ -281,16 +282,20 @@ class PendingCheckpoint:
         if paused is None or not all(p.tool_call_id in ids for p in paused.parts if isinstance(p, ToolCallPart)):
             return
         await self.store.save(self._conversation_id(), run_id=run_id, requests=requests, messages=messages)
-        self._row, self._ids = True, frozenset(ids)
+        self._run, self._ids = run_id, frozenset(ids)
 
     async def clear(self) -> None:
         """Drop the flagged row once a turn settles; a lock defers it to the next turn.
 
-        A row still `pending` here lost its settle to a lock: settle it first, so a declined pause is never re-asked.
+        A row another Pax saved for a later run since is left alone. A row still `pending` here (never settled, or its
+        settle lost to a lock) is settled first, so a declined pause is never re-asked.
         """
-        if not self._row or self.store is None:
+        if self._run is None or self.store is None:
             return
         pending = await self.store.get(self._conversation_id())
+        if pending is not None and pending.run_id != self._run:
+            self._run = None
+            return
         if pending is None or pending.cancelled or await self.store.settle(self._conversation_id()):
             await self.delete()
 
@@ -300,20 +305,20 @@ class PendingCheckpoint:
         Not for a session closing mid-wait: that pause stays re-askable. The row is kept as `cancelled` until the
         next clear, so a restart before then sees the settle.
         """
-        if self._row and self.store is not None and await self.store.settle(self._conversation_id()):
-            self._row = False
+        if self._run is not None and self.store is not None and await self.store.settle(self._conversation_id()):
+            self._run = None
 
     async def drop(self) -> None:
         """Forget the pause after a history replacement, deleting its row when the database allows."""
         self.requests = None
-        if self._row:
+        if self._run is not None:
             await self.delete()
 
     async def delete_strict(self) -> None:
         """Delete the row before a restored or approved call runs; a lock error propagates and stops it."""
         assert self.store is not None
         await self.store.delete(self._conversation_id())
-        self._row, self._ids = False, frozenset()
+        self._run, self._ids = None, frozenset()
 
     async def delete(self) -> None:
         """Delete the row, logging and retrying on a later clear when another Pax holds the database."""
@@ -325,4 +330,4 @@ class PendingCheckpoint:
                 raise
             logging.getLogger(__name__).info('Could not delete the answered pending pause yet; will retry: %s', exc)
         else:
-            self._row = False
+            self._run = None

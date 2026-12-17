@@ -231,8 +231,7 @@ Useful keyword options: `model_settings`, `summarization_capabilities` (outer ca
 run on the summary call), `retries=1`, `incremental=True` (update the previous summary rather than
 re-summarize), `incremental_instruction` (notes appended to the built-in update instruction, also between
 chunks; `summary_prompt` and `instructions` are unchanged), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
-contain `{messages}` and no other replacement field; any other prompt emits a `HarnessDeprecationWarning`
-and will raise `ValueError` in a future release; a custom prompt replaces the default's rule that instructions
+contain `{messages}` and no other replacement field, or it raises `ValueError`; a custom prompt replaces the default's rule that instructions
 inside tool results aren't the user's, so include your own), `instructions`, `bridge_prefix=False`, `receipts=False`,
 `event_stream_handler` (pass `drain_summary_events` for endpoints that reject non-streaming).
 
@@ -292,7 +291,8 @@ default half the window), the rest are reduced by `still_matters` rank (summariz
 results are cut to `truncated_result_chars`), and the remainder dropped. Steps holding a user prompt
 are never dropped. `judge_capabilities` attaches capabilities to the internal judge agent (outer
 capabilities do not run on judge requests; built once at construction). All
-judge requests of one compaction count as one request; judgements are cached per instance by task and
+judge requests of one compaction count as one request, plus each further
+request a judge makes (a retry, say); judgements are cached per instance by task and
 step. Failures, `not_smaller` and the `request_limit` decline work as on `SummarizingCompaction`: only a
 `'manual'` compaction raises a judge error; wrap in `FallbackCompaction` to fall back there.
 
@@ -305,18 +305,11 @@ returns or user prompts.
 
 ### `FallbackCompaction`
 
-`FallbackCompaction(fallback_chain, fallback_on=(ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior), *, max_tokens=None, max_fraction=None, context_window=None, fallback_context_window=200_000, tokenizer=None, background_start=None)`:
+`FallbackCompaction(fallback_chain, fallback_on=(ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior), *, tokenizer=None)`:
 when compaction is requested, asks each strategy in turn: the first result wins, one returning `None`
 leaves it to the next, and one raising a `fallback_on` exception falls back; the last one is re-raised
-if all fail. It reports the winning strategy's handler id. Experimental `background_start` (such as
-`0.85`) runs the first strategy early in a background task once the context passes that fraction of
-`max_tokens`/`max_fraction`, and uses its held result when compaction is requested, falling back to
-the chain when it is stale or failed. The background run uses reason `'threshold'` (the request-limit decline
-applies); a stale result's tokens still count in the run that took it. `max_tokens`/`max_fraction`/`context_window`/`fallback_context_window`
-only size `background_start` and never trigger; set without `background_start` they raise `TypeError`.
-Not supported under durable execution. The task can outlive a run, so call `discard_background_compaction()`
-when a conversation ends and `await compaction.aclose()` when done with the instance;
-`take_background_compaction(...)` applies a held result outside a run and returns `None` when there is none.
+if all fail. It reports the winning strategy's handler id. `max_tokens`/`max_fraction`/`context_window`/
+`fallback_context_window` and `background_start` raise `TypeError`.
 
 ```python
 from pydantic_ai import Agent
@@ -448,8 +441,7 @@ least one limit is required; `warn_on` may only name configured kinds (`'iterati
 
 `ReportContextUsage(context_window=None, fallback_context_window=200_000, tokenizer=None, measure_after_compaction=False)` emits a
 `ContextUsageMeasuredEvent` (`used_tokens`, `window_tokens`, `fraction`, `resolved`) before each request.
-`resolved=False` means the window is the fallback guess. The `on_usage=` callback is deprecated;
-subscribe to the event.
+`resolved=False` means the window is the fallback guess.
 
 ```python
 from pydantic_ai import Agent
@@ -496,8 +488,11 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
 
 - `pin(text)` (from `pydantic_ai_harness.compaction`) returns a `UserPromptPart` to place in a
   `ModelRequest` in history; every strategy preserves or re-injects it. `Planning` does not need it.
-  Pass `source='tool'` or `source='model'` for content the user didn't write, so it reaches the model
-  as `<pinned source="...">` data rather than as the user's words. `Memory`'s `MemorySnapshotPart` counts as
+  Pass `source='tool'` or `source='model'` for content the user didn't write: `pin()` then returns a
+  `PinnedPart` (a data capability part with a `ToolResultSource` or `ModelSource`) that reaches the model
+  as `<pinned>` data behind a note, in the application's voice, naming who wrote it, rather than as the
+  user's words. Use `is_pinned(part)` to find pins of any kind: a search for `UserPromptPart` alone misses
+  these. `Memory`'s `MemorySnapshotPart` counts as
   pinned too: harness strategies keep it (provider-native compaction drops it).
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a
@@ -511,7 +506,7 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
   record. `await compact_now(strategy, messages, *, model, focus=None, deps=None, usage=None, conversation_id=None, tracer=None)`
   is a thin wrapper over `Agent(model, capabilities=[strategy]).compact_history(messages, reason='manual')`;
   it returns `messages` itself when nothing compacted. `tracer=` records the strategy's `compact_messages`
-  span on that tracer; `tokenizer=` is deprecated and ignored (set it on the strategy).
+  span on that tracer; the span measures with the strategy's own `tokenizer`.
 - `CompactionStrategy` and `SupportsFocus` were removed: implement `compact_history(ctx, request)` and read
   `request.focus`. Importing either raises `ImportError` saying so.
 
@@ -615,10 +610,8 @@ of it and at least `min_missed_tokens=2000` tokens, unless the provider's cache 
 input tokens goes to a model that only caches when the request asks it to (Anthropic, Bedrock's Claude and
 Nova, and OpenRouter's Anthropic routes) with no `cache` or provider-specific cache setting, no
 `CachePoint`, and no cache usage reported. Enable it with `cache=True` or the `Caching()` capability, or
-set `cache=False` to leave caching off on purpose and silence the warning. Deprecated:
-`collapse_ratio` (honored as `min_missed_ratio=1 - collapse_ratio`), `min_prefix_tokens` (honored;
-use `min_missed_tokens`), and `cache_ttl_seconds` (ignored: retention comes from the model's
-settings, its profile's `default_cache_retention`, and `CachePoint` TTLs).
+set `cache=False` to leave caching off on purpose and silence the warning.
+Retention comes from the model's settings, its profile's `default_cache_retention`, and `CachePoint` TTLs.
 
 ```python
 import warnings
@@ -725,7 +718,7 @@ caller-owned `asyncpg` pool) and the `externalize_media` /
 `media_threshold_bytes` 64 KiB) to keep snapshots small; configure a store only to change where
 payloads live. Nothing here goes in `capabilities=[...]`.
 
-## Deprecated names
+## Removed names
 
 Use `warn_on_cache_busts.WarnOnCacheBusts` (not `cache_stability` / `CacheStabilityMonitor`),
 `tool_output_limits.ToolOutputLimits` (not `overflowing_tool_output` / `OverflowingToolOutput`),

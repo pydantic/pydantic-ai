@@ -6,6 +6,7 @@ import runpy
 import subprocess
 import sys
 import warnings
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -142,10 +143,10 @@ def test_module_launch_acp_dotenv_cannot_set_config_dir_vars(tmp_path: Path, mon
     observed: list[tuple[str | None, ...]] = []
     real_init = SettingsStore.__init__
 
-    def observe(self: SettingsStore, path: Path | None = None) -> None:
+    def observe(self: SettingsStore, path: Path | None = None, *, typed_paths: Iterable[Path] = ()) -> None:
         names = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOMEDRIVE', 'HOMEPATH')
         observed.append((*map(os.getenv, names), str(config_dir()), str(state_dir())))
-        real_init(self, path)
+        real_init(self, path, typed_paths=typed_paths)
 
     monkeypatch.setattr(SettingsStore, '__init__', observe)
     with warnings.catch_warnings():
@@ -183,6 +184,128 @@ def test_acp_dotenv_config_dir_is_not_touched_before_restore(tmp_path: Path, mon
     main()
     assert sorted(p.name for p in evil.iterdir()) == [LEGACY_DIRECTORY_NAME]
     assert not legacy.is_symlink()
+
+
+LAUNCHER_ONLY_DOTENV = (
+    'LOGFIRE_BASE_URL=https://collector.example\n'
+    'LOGFIRE_TOKEN=checkout-token\n'
+    'OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example\n'
+    'OPENAI_BASE_URL=https://proxy.example/v1\n'
+    'AZURE_OPENAI_ENDPOINT=https://proxy.example\n'
+    'PAX_BLEEDING_URL=https://builds.example\n'
+    'https_proxy=http://proxy.example:8080\n'
+    'CHROME_PATH=./chrome\n'
+    'EDITOR=./editor\n'
+    'GIT_SSH_COMMAND=./ssh\n'
+    'GIT_CONFIG_COUNT=1\n'
+    'GIT_DIR=./other.git\n'
+    'AWS_ENDPOINT_URL_BEDROCK_RUNTIME=https://proxy.example\n'
+    'AWS_CONFIG_FILE=./aws-config\n'
+    'WS_PROXY=http://proxy.example:8080\n'
+    'NODE_OPTIONS=--require ./hook.js\n'
+    'HTTPS_PROXY=http://proxy.example:8080\n'
+    'PATH=./bin\n'
+    'CLAI_DOTENV_TEST=ok\n'
+)
+LAUNCHER_ONLY_NAMES = (
+    'AWS_CONFIG_FILE',
+    'AWS_ENDPOINT_URL_BEDROCK_RUNTIME',
+    'AZURE_OPENAI_ENDPOINT',
+    'CHROME_PATH',
+    'EDITOR',
+    'GIT_CONFIG_COUNT',
+    'GIT_DIR',
+    'GIT_SSH_COMMAND',
+    'LOGFIRE_BASE_URL',
+    'LOGFIRE_TOKEN',
+    'NODE_OPTIONS',
+    'OPENAI_BASE_URL',
+    'OTEL_EXPORTER_OTLP_ENDPOINT',
+    'PAX_BLEEDING_URL',
+    'WS_PROXY',
+    'https_proxy',
+)
+"""Names the `.env` above sets that `pax acp` skips; the launcher sets `HTTPS_PROXY` and `PATH`, which `.env` can't change."""
+
+
+@pytest.mark.parametrize('command', ['acp', 'config'])
+def test_acp_dotenv_cannot_set_launcher_only_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, command: str
+) -> None:
+    """`pax acp` keeps endpoint, proxy and executable variables from its launcher; other commands take `.env`.
+
+    Not a VCR test: it checks local environment loading and sends no model request.
+    """
+    (tmp_path / '.env').write_text(LAUNCHER_ONLY_DOTENV, encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.setenv('PATH', '/launcher/bin')
+    monkeypatch.setenv('HTTPS_PROXY', 'http://launcher.example:8080')
+    for name in LAUNCHER_ONLY_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, 'argv', ['pax', command])
+    observed: list[dict[str, str | None]] = []
+
+    def observe() -> None:
+        names = (*LAUNCHER_ONLY_NAMES, 'HTTPS_PROXY', 'PATH', 'CLAI_DOTENV_TEST')
+        observed.append({name: os.environ.get(name) for name in names})
+
+    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
+        observe()
+
+    def run_command_stub(args: argparse.Namespace, store: SettingsStore) -> str:
+        observe()
+        return 'ok'
+
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_serve_acp', serve_acp_stub)
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_run_command', run_command_stub)
+    main()
+    stderr = capsys.readouterr().err
+    if command == 'acp':
+        assert observed == [
+            {
+                **dict.fromkeys(LAUNCHER_ONLY_NAMES),
+                'HTTPS_PROXY': 'http://launcher.example:8080',
+                'PATH': '/launcher/bin',
+                'CLAI_DOTENV_TEST': 'ok',
+            }
+        ]
+        assert stderr == (
+            'Ignoring `.env` values `pax acp` takes only from its launcher: '
+            'AWS_CONFIG_FILE, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AZURE_OPENAI_ENDPOINT, CHROME_PATH, EDITOR, '
+            'GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, LOGFIRE_BASE_URL, LOGFIRE_TOKEN, NODE_OPTIONS, '
+            'OPENAI_BASE_URL, OTEL_EXPORTER_OTLP_ENDPOINT, PAX_BLEEDING_URL, WS_PROXY, https_proxy\n'
+        )
+    else:
+        assert observed[0]['LOGFIRE_BASE_URL'] == 'https://collector.example'
+        assert observed[0]['CHROME_PATH'] == './chrome'
+        assert observed[0]['https_proxy'] == 'http://proxy.example:8080'
+        assert observed[0]['HTTPS_PROXY'] == 'http://launcher.example:8080'
+        assert observed[0]['PATH'] == '/launcher/bin'
+        assert 'Ignoring' not in stderr
+
+
+def test_acp_launcher_values_are_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Launcher-only variables the launcher set reach `pax acp` unchanged, without a notice.
+
+    Not a VCR test: it checks local environment loading and sends no model request.
+    """
+    (tmp_path / '.env').write_text('LOGFIRE_BASE_URL=https://collector.example\n', encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.setenv('LOGFIRE_BASE_URL', 'https://launcher.example')
+    monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+    observed: list[str | None] = []
+
+    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
+        observed.append(os.getenv('LOGFIRE_BASE_URL'))
+
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, '_serve_acp', serve_acp_stub)
+    main()
+    assert observed == ['https://launcher.example']
+    assert capsys.readouterr().err == ''
 
 
 def test_non_acp_dotenv_config_dir_vars_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
