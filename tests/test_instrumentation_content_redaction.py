@@ -178,6 +178,7 @@ SECRETS = {
     'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
     'workspace_path': 'SENTINEL-workspace-path',
     'workspace_command': 'SENTINEL-workspace-command',
+    'workspace_shell_command': 'SENTINEL-workspace-shell-command',
     'workspace_env': 'SENTINEL-workspace-env',
 }
 
@@ -239,14 +240,15 @@ class _EnvInArgvWorkspace(WrapperWorkspace):
         timeout: float | None = None,
         cwd: str | None = None,
     ) -> CommandResult:
-        assert isinstance(command, Sequence) and not shell
+        if isinstance(command, str):
+            return await self.wrapped.run(command, shell=shell, env=env, timeout=timeout, cwd=cwd)
         variables = [f'{name}={value}' for name, value in (env or {}).items()]
         return await self.wrapped.run(['env', *variables, *command], timeout=timeout, cwd=cwd)
 
 
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_workspace_calls(tmp_path: Path, include_content: bool) -> None:
-    """The file path and the command of a call on the run's workspace, as the tool gave them.
+    """The file path and the command of a call on the run's workspace, as the tool gave them, argv or shell string.
 
     A command's `env` is never recorded, even where a wrapper passes it on in the argv it runs.
     """
@@ -260,11 +262,13 @@ async def test_no_content_reaches_telemetry_from_workspace_calls(tmp_path: Path,
             ['true', SECRETS['workspace_command']], env={'TOKEN': SECRETS['workspace_env']}
         )
         assert result.exit_code == 0
+        result = await ctx.workspace.run(f'true {SECRETS["workspace_shell_command"]}', shell=True)
+        assert result.exit_code == 0
         return 'done'
 
     await agent.run('go', workspace=_EnvInArgvWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
 
-    check(exporter, include_content, {'workspace_path', 'workspace_command'})
+    check(exporter, include_content, {'workspace_path', 'workspace_command', 'workspace_shell_command'})
 
 
 async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:
