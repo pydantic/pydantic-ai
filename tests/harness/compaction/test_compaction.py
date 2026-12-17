@@ -247,7 +247,8 @@ def _make_ctx(
         def enqueue(self, *content: Any) -> None:
             self.enqueued.extend(content)
 
-        def _calling_capability_id(self) -> str | None:
+        @property
+        def attributed_capability_id(self) -> str | None:
             # As outside any capability's hook: a strategy called directly runs under none.
             return None
 
@@ -1807,8 +1808,8 @@ class TestCompaction:
         [
             pytest.param(
                 None,
-                ModelSettings(extra_headers={'X-Api-Key': 'primary'}),
-                ModelSettings(extra_headers={'X-Api-Key': 'primary'}),
+                ModelSettings(extra_headers={'X-Route': 'primary'}),
+                ModelSettings(extra_headers={'X-Route': 'primary'}),
                 id='from-primary-model-settings',
             ),
             pytest.param(
@@ -1850,10 +1851,8 @@ class TestCompaction:
             fallback_observed.append(info.model_settings)
             return ModelResponse(parts=[TextPart(content='Fallback summary.')])
 
-        primary_model = FunctionModel(primary_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'primary'}))
-        fallback_model = FunctionModel(
-            fallback_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'fallback'})
-        )
+        primary_model = FunctionModel(primary_respond, settings=ModelSettings(extra_headers={'X-Route': 'primary'}))
+        fallback_model = FunctionModel(fallback_respond, settings=ModelSettings(extra_headers={'X-Route': 'fallback'}))
         agent = Agent(
             primary_model,
             name='durable_summary_settings',
@@ -1874,7 +1873,7 @@ class TestCompaction:
         )
 
         assert primary_observed == [expected_primary_summary, expected_primary_run]
-        assert fallback_observed == [ModelSettings(extra_headers={'X-Api-Key': 'fallback'})]
+        assert fallback_observed == [ModelSettings(extra_headers={'X-Route': 'fallback'})]
 
     @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
     async def test_durable_summary_preserves_provider_model_settings_across_boundary(self):
