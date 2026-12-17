@@ -606,7 +606,7 @@ async def test_kept_parts_are_unchanged(name: str, transformation: Transformatio
 
 
 async def test_no_part_gains_authority(name: str, transformation: Transformation, tmp_path: Path) -> None:
-    """A created part has no more authority than the lowest of the parts it replaces."""
+    """A created part has no more authority than what it replaces or carries the text of."""
     compared = await _compare(name, transformation, tmp_path)
     gained = compared.gained()
     assert not gained, f'{transformation} created {gained} above the authority of what they replace'
