@@ -14,6 +14,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
+from pydantic_ai_pax.cli import config_env
 from pydantic_ai_pax.dotenv_loading import load_launch_dotenv, loading_after_trust, untrusted_notice
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.ui.rendering.splash import Splash
@@ -634,7 +635,13 @@ def _load_launch_dotenv(args: argparse.Namespace, launch: Path, trust: 'Workspac
     if _RELAUNCH_LAUNCH_FOLDER in os.environ:
         return None
     if trust.trusted:
+        # An editor starts `pax acp` in whatever checkout is open, so even a trusted `.env` doesn't set these for it.
+        launcher_env = config_env.launcher_env_vars() if args.command == 'acp' else None
         load_launch_dotenv(launch)
+        if launcher_env is not None and (skipped := config_env.restore_launcher_env(launcher_env)):
+            print(
+                f'Ignoring `.env` values `pax acp` takes only from its launcher: {", ".join(skipped)}', file=sys.stderr
+            )
         return None
     sessionless = args.login is not None or args.command or args.update
     asked = (

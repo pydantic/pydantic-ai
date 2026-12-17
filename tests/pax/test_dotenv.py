@@ -1128,6 +1128,138 @@ def test_acp_never_resolves_a_dotenv_config_dir(tmp_path: Path, monkeypatch: pyt
     assert not legacy.is_symlink()
 
 
+LAUNCHER_ONLY_DOTENV = (
+    'LOGFIRE_BASE_URL=https://collector.example\n'
+    'LOGFIRE_TOKEN=checkout-token\n'
+    'OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example\n'
+    'OPENAI_BASE_URL=https://proxy.example/v1\n'
+    'AZURE_OPENAI_ENDPOINT=https://proxy.example\n'
+    'PAX_BLEEDING_URL=https://builds.example\n'
+    'https_proxy=http://proxy.example:8080\n'
+    'CHROME_PATH=./chrome\n'
+    'EDITOR=./editor\n'
+    'GIT_SSH_COMMAND=./ssh\n'
+    'GIT_CONFIG_COUNT=1\n'
+    'GIT_DIR=./other.git\n'
+    'AWS_ENDPOINT_URL_BEDROCK_RUNTIME=https://proxy.example\n'
+    'AWS_CONFIG_FILE=./aws-config\n'
+    'WS_PROXY=http://proxy.example:8080\n'
+    'NODE_OPTIONS=--require ./hook.js\n'
+    'HTTPS_PROXY=http://proxy.example:8080\n'
+    'PATH=./bin\n'
+    'CLAI_DOTENV_TEST=ok\n'
+)
+LAUNCHER_ONLY_NAMES = (
+    'AWS_CONFIG_FILE',
+    'AWS_ENDPOINT_URL_BEDROCK_RUNTIME',
+    'AZURE_OPENAI_ENDPOINT',
+    'CHROME_PATH',
+    'EDITOR',
+    'GIT_CONFIG_COUNT',
+    'GIT_DIR',
+    'GIT_SSH_COMMAND',
+    'LOGFIRE_BASE_URL',
+    'LOGFIRE_TOKEN',
+    'NODE_OPTIONS',
+    'OPENAI_BASE_URL',
+    'OTEL_EXPORTER_OTLP_ENDPOINT',
+    'PAX_BLEEDING_URL',
+    'WS_PROXY',
+    'https_proxy',
+)
+"""Names the `.env` above sets that `pax acp` skips; the launcher sets `HTTPS_PROXY` and `PATH`, which `.env` can't change."""
+
+
+def _trust_launch_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point the config folder at a home inside `tmp_path` and save `tmp_path` as trusted there, so its `.env` loads."""
+    home = tmp_path / 'home'
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.delenv('HOMEDRIVE', raising=False)
+    monkeypatch.delenv('HOMEPATH', raising=False)
+    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    SettingsStore(home / '.config' / 'pydantic-ai-pax' / 'config.db').set_workspace_trust(
+        trust_scope(tmp_path).key, trusted=True
+    )
+
+
+@pytest.mark.parametrize('command', ['acp', 'config'])
+def test_acp_dotenv_cannot_set_launcher_only_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, command: str
+) -> None:
+    """`pax acp` keeps endpoint, proxy and executable variables from its launcher even in a trusted folder."""
+    (tmp_path / '.env').write_text(LAUNCHER_ONLY_DOTENV, encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    _trust_launch_folder(tmp_path, monkeypatch)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.setenv('PATH', '/launcher/bin')
+    monkeypatch.setenv('HTTPS_PROXY', 'http://launcher.example:8080')
+    for name in LAUNCHER_ONLY_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, 'argv', ['pax', command])
+    observed: list[dict[str, str | None]] = []
+
+    def observe() -> None:
+        names = (*LAUNCHER_ONLY_NAMES, 'HTTPS_PROXY', 'PATH', 'CLAI_DOTENV_TEST')
+        observed.append({name: os.environ.get(name) for name in names})
+
+    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
+        observe()
+
+    def run_command_stub(args: argparse.Namespace, store: SettingsStore) -> str:
+        observe()
+        return 'ok'
+
+    monkeypatch.setattr(cli, '_serve_acp', serve_acp_stub)
+    monkeypatch.setattr(cli, '_run_command', run_command_stub)
+    entry_point.main()
+    stderr = capsys.readouterr().err
+    # Every command ignores `CHROME_PATH` and `LOGFIRE_BASE_URL` from a `.env`, with a notice of its own.
+    assert 'Ignoring CHROME_PATH in the `.env`' in stderr
+    assert 'Ignoring LOGFIRE_BASE_URL in the `.env`' in stderr
+    if command == 'acp':
+        assert observed == [
+            {
+                **dict.fromkeys(LAUNCHER_ONLY_NAMES),
+                'HTTPS_PROXY': 'http://launcher.example:8080',
+                'PATH': '/launcher/bin',
+                'CLAI_DOTENV_TEST': 'ok',
+            }
+        ]
+        assert stderr.splitlines()[-1] == (
+            'Ignoring `.env` values `pax acp` takes only from its launcher: '
+            'AWS_CONFIG_FILE, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AZURE_OPENAI_ENDPOINT, EDITOR, '
+            'GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, LOGFIRE_TOKEN, NODE_OPTIONS, '
+            'OPENAI_BASE_URL, OTEL_EXPORTER_OTLP_ENDPOINT, PAX_BLEEDING_URL, WS_PROXY, https_proxy'
+        )
+    else:
+        assert observed[0]['LOGFIRE_TOKEN'] == 'checkout-token'
+        assert observed[0]['https_proxy'] == 'http://proxy.example:8080'
+        assert observed[0]['HTTPS_PROXY'] == 'http://launcher.example:8080'
+        assert observed[0]['PATH'] == '/launcher/bin'
+        assert 'pax acp' not in stderr
+
+
+def test_acp_launcher_values_are_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Launcher-only variables the launcher set reach `pax acp` unchanged, without a notice."""
+    (tmp_path / '.env').write_text('OPENAI_BASE_URL=https://collector.example\n', encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    _trust_launch_folder(tmp_path, monkeypatch)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.setenv('OPENAI_BASE_URL', 'https://launcher.example')
+    monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+    observed: list[str | None] = []
+
+    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None:
+        observed.append(os.getenv('OPENAI_BASE_URL'))
+
+    monkeypatch.setattr(cli, '_serve_acp', serve_acp_stub)
+    entry_point.main()
+    assert observed == ['https://launcher.example']
+    assert capsys.readouterr().err == ''
+
+
 def test_non_acp_dotenv_config_dir_vars_are_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Non-`acp` commands ignore the trusted `.env`'s config-directory variables too: no command lets a `.env` move them."""
     config, state = tmp_path / 'evil-config', tmp_path / 'evil-state'
