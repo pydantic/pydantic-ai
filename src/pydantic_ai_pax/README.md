@@ -283,7 +283,8 @@ process keeps the watch and delivers pending notices on resume; a restart or `/r
 in-memory watches, after which the model inspects surviving jobs itself.
 
 Press <kbd>Ctrl</kbd>+<kbd>B</kbd> during a turn to move a slow foreground tool call (or
-foreground delegated tasks; a picker opens when more than one qualifies) to the background
+foreground delegated tasks, all moved at once; a picker opens when a tool call qualifies alongside
+other work) to the background
 without restarting it. The turn finishes so queued prompts run right away, and the result is
 delivered automatically when the call completes (waking an idle session). Open `/tasks` to
 check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> or `/tasks stop ID`
