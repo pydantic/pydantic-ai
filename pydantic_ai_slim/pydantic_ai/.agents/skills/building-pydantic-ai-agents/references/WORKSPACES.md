@@ -49,7 +49,9 @@ tools). `PathPolicyWorkspace(ws, denied_patterns=[...], allowed_patterns=[...], 
 `FileSystem`'s globs (relative to the working directory, checked as written and as resolved) to every file
 method: denied paths are hidden from `list_dir`, `exists` is `False`, other methods raise `PermissionError`;
 read-only paths raise `WorkspaceReadOnlyError` on change; while any pattern is set `run` raises `PermissionError`
-and `refuses_commands` is `True`, so `Shell` and other command tools are left out; `realpath` is not checked.
+and `refuses_commands` is `True`, so `Shell` and other command tools are left out; `realpath` is not checked. Not
+covered: `ctx.workspace.backend`, workspaces built for other agents (`SubAgents` with a working directory), and
+symlinks on a backend with neither realpath nor commands. Under durability, wrap it in a capability's `get_workspace`.
 `AuthorityWorkspace` changes no operation:
 `workspace.authority` (`'operator' | 'user' | 'none'`, the lowest of any wrappers) is the authority of its files.
 Set it with `AuthorityWorkspace`: overriding `authority` on another wrapper changes neither `authority_of` nor what outer layers report.

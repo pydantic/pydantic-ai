@@ -438,8 +438,9 @@ For a single run, pass `workspace=ReadOnlyWorkspace(...)`, as the
 
 ## Hiding and protecting paths
 
-[`PathPolicyWorkspace`][pydantic_ai.workspaces.PathPolicyWorkspace] limits which paths every reader of
-the workspace can see, read and write, with glob patterns relative to the working directory:
+[`PathPolicyWorkspace`][pydantic_ai.workspaces.PathPolicyWorkspace] applies glob patterns, relative to the
+working directory, to the file methods of `Workspace`, so it limits which paths tools can see, read and write
+through `ctx.workspace`:
 
 ```python {title="path_policy.py"}
 from pydantic_ai.workspaces import LocalWorkspaceBackend, PathPolicyWorkspace, Workspace
@@ -465,15 +466,43 @@ Pass it to a run with `agent.run(..., workspace=workspace)`, as the
   [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 
 The patterns work like the arguments of the same names on the harness [`FileSystem`](harness/filesystem.md),
-and they apply to every tool and capability that goes through
-`ctx.workspace`, not only to one toolset. A path is checked as written and as it resolves when the call is
-made; a listing can still show a link's own name. While any pattern is set, commands are refused, since a
-command can read any file, and [`refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] is
-`True`, so tools that run commands, such as the harness `Shell`, are left out. This limits what tools can do
-through the workspace; it is not a sandbox.
+and they apply to every tool and capability that uses the file methods of `ctx.workspace`, not only to one
+toolset. A path is checked as written and as it resolves when the call is made; a listing can still show a
+link's own name, and removing or moving a link also checks where it leads. While any pattern is set,
+commands are refused, since a command can read any file, and
+[`refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] is `True`, so tools that run
+commands, such as the harness `Shell`, are left out.
 
-Under [durable execution](#durable-execution), return the wrapped workspace from the capability that
-supplies it, as [Settings belong on the capability](#settings-belong-on-the-capability) explains.
+This limits what tools can do through the workspace; it is not a sandbox. It doesn't cover:
+
+- `ctx.workspace.backend`, which reaches the backend directly and skips every wrapper.
+- Workspaces built for other agents, such as a harness `SubAgents` delegation with its own working
+  directory: wrap those separately.
+- Symlinks on a backend that can neither resolve paths nor run commands, where `realpath` only normalizes
+  the text, so a link isn't followed when it is checked.
+
+Under [durable execution](#durable-execution), each step rebuilds the workspace from the agent's
+capability, so wrap it there, as [Settings belong on the capability](#settings-belong-on-the-capability)
+explains:
+
+```python {title="path_policy_capability.py"}
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import LocalWorkspace, WrapperCapability
+from pydantic_ai.workspaces import PathPolicyWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
+
+
+class HideSecrets(WrapperCapability[object]):
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        workspace = super().get_workspace(ctx, ref=ref)
+        if workspace is None:
+            return None
+        if not isinstance(workspace, Workspace):
+            workspace = Workspace(workspace)
+        return PathPolicyWorkspace(workspace, denied_patterns=['**/.env', 'secrets'])
+
+
+agent = Agent('{{ anthropic:medium }}', capabilities=[HideSecrets(LocalWorkspace('.'))])
+```
 
 ## Choosing a run's workspace
 

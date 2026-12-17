@@ -213,7 +213,9 @@ To hide or protect paths from every capability, not only `FileSystem`, wrap the 
 `PathPolicyWorkspace(ws, denied_patterns=[...], allowed_patterns=[...], read_only_patterns=[...])`
 (`pydantic_ai.workspaces`), with the same arguments and glob rules as `FileSystem`. While any pattern is set it
 refuses commands (`workspace.refuses_commands`), so `Shell` offers no tools and `FileSystem` search falls back to its
-Python walker.
+Python walker. It applies to `Workspace`'s file methods only: not `ctx.workspace.backend`, not a `SubAgents`
+delegation's own workspace (wrap it in `workspace_resolver`), and not symlinks on a backend with neither realpath
+nor commands.
 
 History cannot move a `LocalWorkspace` to another directory. With a sandbox, `agent.to_web()` starts a
 new sandbox per message (no ref in the web protocol); the CLI keeps one per session.

@@ -16,8 +16,9 @@ __all__ = ('PathPolicyWorkspace',)
 class PathPolicyWorkspace(WrapperWorkspace):
     """A [`Workspace`][pydantic_ai.workspaces.Workspace] that hides denied paths and refuses writes to read-only ones.
 
-    Every reader of `ctx.workspace` gets the same rules, whether it's the harness `FileSystem` tools, `RepoContext`'s
-    inventory, `Shell`'s file helpers, Code Mode, or a capability that calls `ctx.workspace.read_*` itself.
+    The patterns apply to the file methods of `Workspace`, so every reader of them through `ctx.workspace` gets
+    the same rules, whether it's the harness `FileSystem` tools, `RepoContext`'s inventory, `Shell`'s file
+    helpers, Code Mode, or a capability that calls `ctx.workspace.read_*` itself.
 
     Patterns are globs over paths relative to the working directory, with the semantics of the arguments of the
     same names on `FileSystem`: matching ignores case for `denied_patterns` and `read_only_patterns`, a pattern
@@ -37,12 +38,16 @@ class PathPolicyWorkspace(WrapperWorkspace):
       [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 
     Removing, moving or copying a directory checks every path under it, at its old and its new place, before
-    anything changes. [`realpath`][pydantic_ai.workspaces.Workspace.realpath] answers for any path, as it reads
+    anything changes. Removing or moving a symlink also checks where it leads, though only the link changes.
+    [`realpath`][pydantic_ai.workspaces.Workspace.realpath] answers for any path, as it reads
     no file, so it can show where a link to a denied path leads.
 
     While any pattern is set, [`run`][pydantic_ai.workspaces.Workspace.run] raises `PermissionError`, since a
     command can read and change any file its process can, so the harness `Shell` tools are left out. This
-    restricts the workspace API; it is not isolation.
+    restricts the workspace API; it is not isolation. It doesn't cover `ctx.workspace.backend`, which skips every
+    wrapper, workspaces built for other agents such as a `SubAgents` delegation with its own working directory,
+    or symlinks on a backend that can neither resolve paths nor run commands, where
+    [`realpath`][pydantic_ai.workspaces.Workspace.realpath] only normalizes the text.
     """
 
     def __init__(
@@ -218,8 +223,8 @@ class PathPolicyWorkspace(WrapperWorkspace):
         """Every path under `directory`: relative to it, whether it is a directory, and where it leads.
 
         Where it leads is relative to the working directory, as `_locations` gives it. A link to a directory, at the
-        top or below it, is listed but not followed, as removing, moving or copying the tree treats them as links. Reads the wrapped
-        workspace, so paths this policy hides are included.
+        top or below it, is listed but not followed, as removing, moving or copying the tree treats them as links.
+        Reads the wrapped workspace, so paths this policy hides are included.
         """
         if not await self._is_real_dir(directory):
             return []
