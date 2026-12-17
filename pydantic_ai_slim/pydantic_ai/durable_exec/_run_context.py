@@ -125,7 +125,10 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # unchanged; `__init__` wraps what arrives, `None` included, in a fresh holder.
 # `_run_span` and `_tool_call_span` are carried only in a traced run, and `None` is what an untraced run
 # has: a payload without them, also from a worker that predates them, opens its spans as before.
+# `_enclosing_runs` holds live contexts and is never carried: a run started inside a unit is started in the
+# unit's context, and the unit's own requests are asked about by the run's capabilities alone.
 _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
+    ('_enclosing_runs', ()),
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),
@@ -133,6 +136,7 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('trace_include_content', False),
     ('_run_span', None),
     ('_tool_call_span', None),
+    ('_tool_refusal', None),
     ('_permission_layers', None),
 )
 
@@ -406,6 +410,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
             serialized['_run_span'] = run_span
         if (tool_call_span := ctx.instrumentation.tool_call_span) is not None:
             serialized['_tool_call_span'] = tool_call_span
+        # New dispatches on legacy runs can reach a worker that saw none of the preceding calls.
+        if (refusal := ctx._tool_refusal) is not None:
+            serialized['_tool_refusal'] = refusal
         # Only when the harness set a managed layer for this call, so every other payload is unchanged.
         if (layers := permission_layers(ctx)) is not None:
             serialized['_permission_layers'] = layers
