@@ -1603,6 +1603,44 @@ The user wants you to delete X.\
         ]
         assert recorded == ['first', 'second', 'third']
 
+    async def test_results_follow_dispatch_order_when_calls_finish_out_of_order(self) -> None:
+        """A result that finishes before a call the model made earlier in the same step waits for it.
+
+        Finishing order depends on timing, so delivering in it would give two runs of the same workflow
+        different histories, and a durable replay a different one. `fast` finishes at once; `slow` only once
+        the model has answered the request after the step, so `fast` would otherwise be delivered first.
+        """
+        release_slow = asyncio.Event()
+
+        async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='slow', args='{}'), ToolCallPart(tool_name='fast', args='{}')]
+                )
+            release_slow.set()
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def slow() -> str:
+            await release_slow.wait()
+            return 'slow value'
+
+        @agent.tool_plain(metadata={'background': True})
+        async def fast() -> str:
+            return 'fast value'
+
+        result = await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result.output == 'done'
+        delivered = [
+            [part.tool_name for part in _results([message])]
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+        ]
+        assert delivered == [[], [], ['slow'], ['fast']]
+
     async def test_pending_model_response_end_cancels_a_live_background_task(self) -> None:
         """A run that ends with a `PendingModelResponse` ends once its request is submitted, without waiting.
 

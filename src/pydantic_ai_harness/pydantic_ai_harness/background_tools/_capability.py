@@ -480,6 +480,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     Their `tool_calls` reservations are not released yet. Other work in the registry can share their kind, so a pause
     or pending model response waits for or cancels only these.
     """
+    _dispatched: dict[str, tuple[int, int]] = field(
+        default_factory=dict[str, tuple[int, int]], init=False, repr=False, compare=False
+    )
+    """Where the model made each call in `_works`, by the ID of its in-flight work."""
     _completed: list[_Completion] = field(default_factory=list[_Completion], init=False, repr=False, compare=False)
     """Finished calls in completion order, not delivered yet: `after_node_run` takes them at the node boundary."""
     _failed: bool = field(default=False, init=False, repr=False, compare=False)
@@ -626,6 +630,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         work = ctx.in_flight.start(run, kind=_KIND, name=tool_name, id=work_id, on_end='drain')
         ctx.usage.tool_calls += 1
         self._works[work_id] = work
+        self._dispatched[work_id] = dispatched
         self._receipts.add(tool_name)
         self._started = True
         return (
@@ -639,6 +644,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         # Only an eager task factory runs the work's `finally` after `_release_settled` has released it.
         if self._works.pop(work_id, None) is not None:  # pragma: no branch
             ctx.usage.tool_calls -= 1
+            del self._dispatched[work_id]
 
     def _release_settled(self, ctx: RunContext[AgentDepsT]) -> None:
         """Release the reservations of calls whose work has settled, including a task cancelled before it ran."""
@@ -782,7 +788,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                     self._raise_if_retries_exhausted(ctx, self._completed[checked:])
                     checked = len(self._completed)
                 # A call that failed before the wait began isn't live any more, so the flag, not `works`, says one has.
-                if self._failed or (until == 'first' and self._completed) or settled.all:
+                if self._failed or (until == 'first' and self._deliverable()) or settled.all:
                     break
                 await settled.changed()
         finally:
@@ -806,11 +812,37 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self._queued = {enqueue_id: c for enqueue_id, c in self._queued.items() if enqueue_id in still_queued}
         return node
 
+    def _deliverable(self) -> list[_Completion]:
+        """The finished calls to deliver now, in the order they were dispatched.
+
+        A call waits for every call the model made before it in the same step, so the results reach the history in
+        the same order however the calls' timing goes, as a durable replay and the prompt cache need.
+        """
+        finished = {completion.dispatched for completion in self._completed}
+        # A call whose completion is in but whose task hasn't returned yet holds nothing back.
+        running = [
+            dispatched
+            for work_id, work in self._works.items()
+            if work.state == 'running' and (dispatched := self._dispatched[work_id]) not in finished
+        ]
+        return sorted(
+            (
+                completion
+                for completion in self._completed
+                if not any(
+                    step == completion.dispatched[0] and (step, position) < completion.dispatched
+                    for step, position in running
+                )
+            ),
+            key=lambda completion: completion.dispatched,
+        )
+
     def _deliver_completed(self, ctx: RunContext[AgentDepsT]) -> None:
-        completed, self._completed = self._completed, []
-        for completion in completed:
+        deliverable = self._deliverable()
+        self._completed = [completion for completion in self._completed if completion not in deliverable]
+        for completion in deliverable:
             self._enqueue(ctx, completion)
-        self._unsettled.extend(completed)
+        self._unsettled.extend(deliverable)
 
     def _enqueue(self, ctx: RunContext[AgentDepsT], completion: _Completion) -> None:
         enqueue_id = ctx.enqueue(completion.result)
