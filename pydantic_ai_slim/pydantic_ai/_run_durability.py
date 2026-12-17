@@ -90,7 +90,7 @@ class RunDurability:
         """Whether a task the run has running, such as [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] work, keeps running while the run waits.
 
         `False` where the engine parks a run by ending it, for a durable sleep or a wait for an external event, as AWS
-        Lambda, Absurd and pgtask do: ending the run cancels its tasks. Outside a durable workflow or flow it's `True`:
+        Lambda, Absurd, pgtask and Hatchet do: ending the run cancels its tasks. Outside a durable workflow or flow it's `True`:
         a run that isn't durable waits in process, and its tasks run on meanwhile. It doesn't say whether
         `ctx.in_flight` is available, which some engines refuse.
         """
