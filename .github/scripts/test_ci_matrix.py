@@ -443,7 +443,23 @@ def test_durable_exec_suite_selects_its_tests():
     script = '\n'.join(line for line in str(step['run']).splitlines() if not line.lstrip().startswith('#'))
     harness, durable = script.split('if [[ "$SUITE" == "harness-temporal" ]]; then\n', 1)[1].split('\nelif ', 1)
     assert '-m temporal' in harness and 'tests/durable_exec' not in harness
+    assert 'temporal_modules+=("$CORE_TEMPORAL_MODULE")' in harness
     assert 'tests/durable_exec' in durable and '-m temporal' not in durable
+    assert 'runner+=(--ignore "$CORE_TEMPORAL_MODULE")' in durable
+
+
+@pytest.mark.parametrize('event_name', ('pull_request', 'merge_group'))
+@pytest.mark.parametrize('route', ('full', 'harness_only'))
+def test_core_temporal_module_moves_only_on_full_python_312_runs(event_name: str, route: str):
+    env = _mapping(_job('test-durable-exec')['env'])
+    for leg in _expand('test-durable-exec', event_name, route):
+        context = {**_context(event_name, route), 'matrix': leg}
+        module = _render(env['CORE_TEMPORAL_MODULE'], context)
+        if route == 'full' and leg['python-version'] == '3.12':
+            assert module == 'tests/durable_exec/temporal/test_durability.py'
+            assert _render(env['COLLECT_COVERAGE'], context) is True
+        else:
+            assert module == ''
 
 
 # Steps that add coverage, or report to the author of the pull request.
