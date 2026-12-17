@@ -3,30 +3,76 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
+import anyio
 import pytest
 
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.planning import (
     InMemoryPlanStore,
     PlanItem,
+    Planning,
     PlanStore,
     SqlitePlanStore,
     TaskStatus,
 )
 from pydantic_ai_harness.planning._store import validate_table_name
+from tests.harness._recording_durability import RecordingDurability
 
 StoreFactory = Callable[[], PlanStore]
 
 
-@pytest.fixture(params=['memory', 'sqlite'])
-def store_factory(request: pytest.FixtureRequest, tmp_path: Path) -> StoreFactory:
+@asynccontextmanager
+async def _durable_run_store_factory() -> AsyncGenerator[StoreFactory]:
+    """The store `Planning` keeps a durable run's plan in, reached from inside a durable agent's run.
+
+    The plan is capability state, available only while the run lasts, so the run is held open until the context exits.
+    """
+    planning = Planning[None]()
+    captured = anyio.Event()
+    finish = anyio.Event()
+    contexts: list[RunContext[None]] = []
+
+    async def hold_run(ctx: RunContext[None]) -> str:
+        contexts.append(ctx)
+        captured.set()
+        await finish.wait()
+        return 'done'
+
+    agent = Agent(
+        TestModel(),
+        name='run_state_store',
+        deps_type=type(None),
+        tools=[hold_run],
+        capabilities=[planning, RecordingDurability()],
+    )
+
+    def factory() -> PlanStore:
+        return planning.resolve_store(contexts[0])
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(agent.run, 'go')
+        await captured.wait()
+        try:
+            yield factory
+        finally:
+            finish.set()
+
+
+@pytest.fixture(params=['memory', 'sqlite', 'run_state'])
+async def store_factory(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[StoreFactory]:
     if request.param == 'memory':
-        return InMemoryPlanStore
-    database = str(tmp_path / 'plan.db')
-    return lambda: SqlitePlanStore(database)
+        yield InMemoryPlanStore
+    elif request.param == 'run_state':
+        async with _durable_run_store_factory() as factory:
+            yield factory
+    else:
+        database = str(tmp_path / 'plan.db')
+        yield lambda: SqlitePlanStore(database)
 
 
 def _item(content: str, **kwargs: object) -> PlanItem:
@@ -119,6 +165,19 @@ class TestCrudAcrossBackends:
             ('original', ['first']),
             ('updated', ['second']),
         ]
+
+
+@pytest.mark.parametrize('backend', ['memory', 'run_state'])
+async def test_add_rejects_an_id_already_in_the_plan(backend: str) -> None:
+    async with _durable_run_store_factory() as run_state_factory:
+        store = InMemoryPlanStore() if backend == 'memory' else run_state_factory()
+        await _assert_add_rejects_a_duplicate_id(store)
+
+
+async def _assert_add_rejects_a_duplicate_id(store: PlanStore) -> None:
+    item = await store.add_item(_item('first'))
+    with pytest.raises(ValueError, match=f'A step with id {item.id!r} is already in this plan.'):
+        await store.add_item(_item('again', id=item.id))
 
 
 class TestSqliteSpecifics:

@@ -99,7 +99,7 @@ Pass `enable_subtasks=True` to add three more tools, the `blocked` status, and a
 
 ## Persistence
 
-By default the plan is a fresh, isolated in-memory plan per run. Pass a `store` to persist it:
+By default each run gets a fresh, isolated plan, which lasts until the run ends. Pass a `store` to persist it across runs:
 
 ```python
 from pydantic_ai_harness import Planning
@@ -193,7 +193,18 @@ With a [durable execution](../durable_execution/overview.md) capability attached
 
 Under an engine that runs function tools in workflow code, like DBOS, a plan tool call runs alone without overlapping other tool calls and emits its run events after its last store call. Its recorded store calls therefore keep the same order on replay, including relative to steps an `event_stream_handler` runs for those events.
 
-Engines that run tools and capability operations in a separate worker, like Temporal, don't carry the run's in-memory plan there: each call resolves its store from the run context. Pass a persistent `store` or a `store_resolver` (such as `SqlitePlanStore` or `PostgresPlanStore`) to keep the plan across steps.
+Without a `store` or `store_resolver`, a durable agent's run keeps the plan itself, in [capability state](../capabilities/custom.md#state-tools-change). Each plan tool call works on a copy of the plan that goes into its Temporal activity, DBOS step or Prefect task, and its change comes back in the recorded result. So the next tool call sees the plan the last one left, even in another worker process, and so does a replay or recovery. In such a run, plan tool calls execute one at a time, so two never change copies of the same plan. A run recorded by an earlier release called plan tools alongside its other tool calls. How such a run behaves when it replays or recovers after the upgrade depends on the engine:
+
+| Engine | Run in flight across the upgrade |
+|---|---|
+| Temporal | Keeps calling plan tools alongside its other tool calls, so it finds the units it recorded. Two overlapping plan calls keep the last write, as before |
+| DBOS | Nothing changes: plan tools already ran alone |
+| Absurd | As Temporal in `'parallel'` mode; nothing changes in the default `'sequential'` mode |
+| pgtask | In `'parallel'` mode, as Temporal once [#17592](https://github.com/pydantic/pydantic-ai/issues/17592) lands; until then, as the last row. Nothing changes in the default `'sequential'` mode |
+| AWS Lambda | As Temporal, once [#17581](https://github.com/pydantic/pydantic-ai/issues/17581) lands; until then, as the last row |
+| Hatchet, Prefect, Azure Durable Task, Render | Limited: a run started before the upgrade replays on the new scheduling ([#17467](https://github.com/pydantic/pydantic-ai/issues/17467)) |
+
+A `store` or `store_resolver` you pass keeps the plan instead, as without durable execution. Every worker that runs a plan tool reads and writes that store, so it needs to be one they can all reach, such as `PostgresPlanStore` or `RedisPlanStore`: an `InMemoryPlanStore` you pass lives in one process's memory.
 
 ## Configuration
 
@@ -202,7 +213,7 @@ from pydantic_ai_harness import Planning
 
 Planning(
     guidance=None,           # static tool guidance; None = default, '' = omit (the plan note stays)
-    store=None,              # None = fresh in-memory plan per run; or a PlanStore to persist
+    store=None,              # None = fresh plan per run; or a PlanStore to persist
     enable_subtasks=False,   # add subtask/dependency tools and the 'blocked' status
     inject=True,             # show the model the plan: in the plan tools' results, the note, and a record
     tools=None,              # None = every tool the mode registers; or an allowlist of names
