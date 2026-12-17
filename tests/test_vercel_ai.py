@@ -16483,6 +16483,126 @@ async def test_conversation_store_resubmission_keeps_a_history_a_capability_rewr
     assert conversation_view(final.messages[4:]) == ['user-prompt: and then?', 'text: answer 4']
 
 
+def _unloading_agent(reloadable: bool) -> tuple[Agent[None, str | DeferredToolRequests], list[list[ModelMessage]]]:
+    """An agent whose model loads `refunds` on its first turn, has the application unload it on its second, and then
+    calls `load_capability` and the capability's `refund_status` on the next, with the requests it was sent.
+    """
+    requests: list[list[ModelMessage]] = []
+    script: list[DeltaToolCalls | str] = [
+        {0: DeltaToolCall(name='load_capability', json_args='{"id": "refunds"}', tool_call_id='load-1')},
+        'ok',
+        {0: DeltaToolCall(name='close_case', json_args='{}', tool_call_id='close-1')},
+        'ok',
+        {0: DeltaToolCall(name='load_capability', json_args='{"id": "refunds"}', tool_call_id='load-2')},
+        {0: DeltaToolCall(name='refund_status', json_args='{"order_id": "A1"}', tool_call_id='status-1')},
+        'ok',
+    ]
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(messages)
+        yield script[len(requests) - 1]
+
+    def refund_status(order_id: str) -> str:
+        return f'{order_id}: refunded'
+
+    refunds = Capability[None](
+        id='refunds',
+        description='Refunds.',
+        instructions='Quote the refund policy.',
+        tools=[refund_status],
+        defer_loading=True,
+    )
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[refunds],
+    )
+
+    @agent.tool
+    def close_case(ctx: RunContext[None]) -> str:
+        return f'unloaded: {ctx.unload_capability("refunds", reloadable=reloadable)}'
+
+    return agent, requests
+
+
+def _tool_results(messages: list[ModelMessage]) -> dict[str, object]:
+    return {
+        part.tool_call_id: part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart | RetryPromptPart)  # pyright: ignore[reportDeprecated]
+    }
+
+
+@pytest.mark.parametrize('held', ['server message_history', 'conversation_store'])
+@pytest.mark.parametrize(('resubmission', 'prompt'), _RESUBMISSIONS)
+async def test_resubmission_keeps_a_non_reloadable_unload_it_cuts_off(
+    resubmission: SubmitMessage | RegenerateMessage, prompt: str, held: str
+):
+    """A client can't undo an application's `reloadable=False` unload by resubmitting the message whose run made it.
+
+    The resubmission cuts the stored history before that turn, which keeps the model's earlier load of the capability
+    and would drop the unload that ended it. The unload is recorded again on the kept history, so the capability stays
+    unloaded for good: the model's `load_capability` and its call to the capability's tool are refused.
+    """
+    agent, requests = _unloading_agent(reloadable=False)
+    store = InMemoryConversationStore()
+
+    async def turn(
+        run_input: SubmitMessage | RegenerateMessage, stored: list[ModelMessage] | None
+    ) -> list[ModelMessage]:
+        if held == 'server message_history':
+            return await _server_history_turn(agent, run_input, stored)
+        await _stored_turn(agent, store, run_input)
+        conversation = await store.load('chat')
+        assert conversation is not None
+        return conversation.messages
+
+    stored = await turn(SubmitMessage(id='chat', messages=[_HI]), None)
+    assert parse_loaded_capabilities(stored) == {'refunds'}
+    stored = await turn(SubmitMessage(id='chat', messages=[_HI, _OK, _AND_NOW]), stored)
+    assert code_unloaded_capability_ids(stored) == {'refunds': False}
+
+    resubmitted = await turn(resubmission, stored)
+
+    # The model is told of the unload again, after its earlier load and ahead of the resubmitted prompt.
+    view = conversation_view(requests[4])
+    revoked = "user-prompt: <system>Capability 'refunds' was unloaded and is no longer available.</system>"
+    assert view.index('call load-1') < view.index(revoked) < view.index(f'user-prompt: {prompt}')
+    assert code_unloaded_capability_ids(resubmitted) == {'refunds': False}
+    assert 'refunds' not in parse_loaded_capabilities(resubmitted)
+    results = _tool_results(resubmitted)
+    assert results['load-2'] == snapshot(
+        "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again."
+    )
+    assert results['status-1'] == snapshot(
+        "Tool 'refund_status' is not available: its capability 'refunds' was unloaded and is no longer available."
+    )
+
+
+@pytest.mark.parametrize(('resubmission', 'prompt'), _RESUBMISSIONS)
+async def test_resubmission_drops_a_reloadable_unload_it_cuts_off(
+    resubmission: SubmitMessage | RegenerateMessage, prompt: str
+):
+    """A reloadable unload is the history's state like any other, so a resubmission that cuts it off drops it.
+
+    The capability is loaded again, as the kept history loaded it, and its tool runs.
+    """
+    agent, requests = _unloading_agent(reloadable=True)
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[_HI]), None)
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[_HI, _OK, _AND_NOW]), stored)
+    assert code_unloaded_capability_ids(stored) == {'refunds': True}
+
+    resubmitted = await _server_history_turn(agent, resubmission, stored)
+
+    assert conversation_view(requests[4])[-1] == f'user-prompt: {prompt}'
+    assert code_unloaded_capability_ids(resubmitted) == {}
+    assert parse_loaded_capabilities(resubmitted) == {'refunds'}
+    assert _tool_results(resubmitted)['status-1'] == 'A1: refunded'
+
+
 @pytest.mark.parametrize(('resubmission', 'prompt'), _RESUBMISSIONS)
 async def test_conversation_store_resubmission_stores_the_turn_a_capability_rewrote_as_sent(
     resubmission: SubmitMessage | RegenerateMessage, prompt: str

@@ -28,6 +28,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypeVar
 
 from pydantic_ai import CancellationToken, DeferredToolRequests, DeferredToolResults, _instructions
+from pydantic_ai._capability_loads import keep_capability_revocations
 from pydantic_ai._conversation_marks import mark_stored
 from pydantic_ai._deferred_capabilities import (
     code_unloaded_capability_ids,
@@ -693,6 +694,11 @@ def _take_new_turn(
     dropped with the response it's in. A client's return for a stored `load_capability` call naming a capability the
     application unloaded for good is dropped too, so the call stays pending: see `_drop_revoked_capability_loads`.
 
+    An unload the application made for good (`reloadable=False`) that the cut drops is recorded again at the end of
+    the kept history, after the last load of its capability, as a compaction does: only the application can end it,
+    and a client resubmitting an earlier message mustn't. A reloadable unload the cut drops stays dropped, as it
+    would for an application that runs from an earlier point of the history itself.
+
     `waiting_on` is the stored conversation's deferred tool requests, when a conversation store says what
     each pending call is waiting for: a tool result is then kept only for a call waiting on one, not for a
     call waiting on an approval.
@@ -701,11 +707,14 @@ def _take_new_turn(
     new_turn = client_messages[last_response + 1 :]
 
     history = list(message_history)
+    # Read from the whole stored history: a resubmission must not end an unload the application made for good.
+    revoked = _revoked_capability_ids(history)
     resubmitted_results: set[str] = set()
     ui_message_id = get_ui_message_id(new_turn[0]) if new_turn else None
     cut_at = _resubmitted_request_index(history, ui_message_id)
     if cut_at is not None:
         history, resubmitted_results = _cut_history(history, cut_at)
+        history = keep_capability_revocations(message_history, history, index=len(history), deferred_ids=None)
     elif regenerate:
         raise UserError(
             f'The message to regenerate ({ui_message_id!r}) is not in the stored conversation. Either the server never '
@@ -714,7 +723,7 @@ def _take_new_turn(
             f'or reload the conversation from the server.'
         )
 
-    new_turn = _drop_revoked_capability_loads(new_turn, _revoked_capability_ids(history), history)
+    new_turn = _drop_revoked_capability_loads(new_turn, revoked, history)
     calls = {call.tool_call_id: call for call in pending_tool_calls(history)}
     pending = set(calls)
     answerable = _waiting_for_results(pending, waiting_on)
