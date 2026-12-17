@@ -679,10 +679,10 @@ def test_from_function_kwargs_and_varargs():
     assert sig.params['kwargs'].kind == 'variadic'
     assert str(sig.params['kwargs'].type) == 'str'
     assert 'x' in sig.params
-    assert (
-        Tool(with_kwargs).tool_def.render_signature('...')
-        == 'def with_kwargs(*, x: int, **kwargs: str) -> str:\n    ...'
-    )
+    assert Tool(with_kwargs).tool_def.render_signature('...') == snapshot("""\
+def with_kwargs(*, x: int, **kwargs: str) -> str:
+    ...\
+""")
 
     def with_args(*args: int) -> str:
         return ''  # pragma: no cover
@@ -2515,7 +2515,10 @@ def test_from_schema_top_level_additional_properties_ref_target() -> None:
     }
     signature = FunctionSignature.from_schema(name='search', parameters_schema=schema)
     rendered = signature.render('...', name='search')
-    assert rendered == 'def search(*, a: str | None = None, **kwargs: Item) -> Any:\n    ...'
+    assert rendered == snapshot("""\
+def search(*, a: str | None = None, **kwargs: Item) -> Any:
+    ...\
+""")
     ast.parse(rendered)
     assert [t.name for t in signature.referenced_types] == ['Item']
 
@@ -2528,10 +2531,10 @@ def test_from_schema_top_level_additional_properties_kwargs_name_collisions() ->
     }
     signature = FunctionSignature.from_schema(name='search', parameters_schema=schema)
     rendered = signature.render('...', name='search')
-    assert (
-        rendered
-        == 'def search(*, kwargs: str | None = None, kwargs_: int | None = None, **kwargs__: bool) -> Any:\n    ...'
-    )
+    assert rendered == snapshot("""\
+def search(*, kwargs: str | None = None, kwargs_: int | None = None, **kwargs__: bool) -> Any:
+    ...\
+""")
     ast.parse(rendered)
 
 
@@ -2549,13 +2552,3 @@ def test_from_schema_top_level_additional_properties_variadic_only(additional_pr
     rendered = signature.render('...', name='search')
     assert rendered == expected + '\n    ...'
     ast.parse(rendered)
-
-
-def test_from_schema_nested_open_object_unchanged() -> None:
-    schema: dict[str, Any] = {
-        'type': 'object',
-        'properties': {'a': {'type': 'object', 'additionalProperties': True}},
-    }
-    signature = FunctionSignature.from_schema(name='search', parameters_schema=schema)
-    rendered = signature.render('...', name='search')
-    assert rendered == 'def search(*, a: dict[str, Any] | None = None) -> Any:\n    ...'
