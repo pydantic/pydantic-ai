@@ -90,8 +90,8 @@ logfire = ["logfire[httpx]>=4.39.0", "opentelemetry-instrumentation-httpx>=0.65b
 # `_responses_websocket.py`). It also types `reasoning_deadline_exceeded` in `IncompleteDetails.reason` and
 # `Response.input_transformations`, which the Responses model reports in `provider_details`. Every extra below that
 # installs `openai` shares this floor, since the streaming `match` runs on the default Responses path.
-# `openai>=3.70.0` is the first release that types `ResponseFunctionWebSearch.results`, and so the first whose
-# results carry `ResultText.title`, which the results passthrough keeps and the web-search snapshots pin.
+# `openai>=3.70.0` is the first release that types `ResponseFunctionWebSearch.results`, which
+# `map_web_search_tool_call` (`_native_tools.py`) reads and dumps per result.
 openai = ["openai>=3.70.0,<4", "tiktoken>=0.12.0"]
 cohere = ["cohere>=5.20.6,<8; platform_system != 'Emscripten'"]
 # `google-genai>=2.34.0` is the first release that continues an Interactions API long decode, and raises
