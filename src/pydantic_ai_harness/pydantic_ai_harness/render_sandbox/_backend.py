@@ -218,7 +218,8 @@ class RenderSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
                     raise WorkspaceUnavailableError('Render sandbox is missing or access was rejected') from error
                 except TimeoutError as error:
                     raise TimeoutError('Render sandbox readiness exceeded its deadline') from error
-            self._resolved_working_dir = self._canonical_dir(result)
+                resolved = self._canonical_dir(result)
+            self._resolved_working_dir = resolved
             self._working_dir_pending = False
             return self._resolved_working_dir
 

@@ -641,4 +641,9 @@ async def test_creating_and_attaching_are_traced_under_the_call_that_needed_them
             ),
         ]
     )
-    assert 'sensitive-template-name' not in str([(span.attributes, span.events, span.status) for span in spans])
+    exported = [
+        (span.name, dict(span.attributes or {}), [(event.name, dict(event.attributes or {})) for event in span.events])
+        for span in spans
+    ]
+    assert 'sensitive-template-name' not in repr(exported)
+    assert all('sensitive-template-name' not in (span.status.description or '') for span in spans)
