@@ -14,7 +14,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any, ClassVar, Literal, Self, assert_type
+from typing import Any, ClassVar, Literal, Self, assert_type, cast
 
 import pytest
 from pydantic import BaseModel, field_serializer
@@ -77,7 +77,12 @@ from ._inline_snapshot import snapshot
 from .conftest import IsStr
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY, HOOK_REWRITES_REQUEST
-from .test_history_properties import MAPPER_CASES, MapperCase
+from .test_history_properties import (
+    MAPPER_CASES,
+    MapperCase,
+    _prepare as prepare_for,  # pyright: ignore[reportPrivateUsage]
+    google_imports_successful,
+)
 
 REWRITE_DROPS_EARLIER_STATEMENTS = "`on_change='rewrite'` leaves the earlier statements off the request"
 
@@ -3090,6 +3095,88 @@ async def test_every_adapter_sends_state_statements_in_the_channel_of_their_auth
             assert {message.role for message in carrying} == {case.baseline[0].role}
             assert f'<{"state"} key="{authority}_state" change="json-patch">' in text
             assert 'pyai:context' not in json.dumps(body.system)
+
+
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id, marks=case.marks) for case in MAPPER_CASES])
+async def test_operator_state_goes_out_in_the_same_channel_and_framing_as_an_instruction_change(case: MapperCase):
+    """An operator statement takes the route an appended instruction change takes on every adapter's wire.
+
+    Both are sent in the application's voice: as a mid-conversation system message where the model has them, and as a
+    `<system>` block in the user turn only where it doesn't. Checked on the body each adapter maps, with a statement
+    and an instruction change in the same request.
+    """
+    deps = Deps({'plan': 'basic'})
+    mode = {'value': 'shopping'}
+    agent = state_agent(Received(), authority='operator', key='account')
+
+    @agent.instructions(name='mode', on_change='append')
+    def current_mode() -> str:
+        return f'The user is {mode["value"]}.'
+
+    first = await agent.run('One', deps=deps)
+    deps.state = {'plan': 'pro'}
+    mode['value'] = 'checking out'
+    second = await agent.run('Two', deps=deps, message_history=first.all_messages())
+
+    body = await case.body(second.all_messages())
+    wire = case.wire(body.messages)
+
+    def carrier(marker: str) -> tuple[str, bool]:
+        """The role of the message whose text holds `marker`, and whether that text is a `<system>` block."""
+        [(role, text)] = [
+            (message.role, block.value)
+            for message in wire
+            for block in message.blocks
+            if block.kind == 'text' and marker in block.value
+        ]
+        return role, text.startswith('<system>')
+
+    state = carrier('<pyai:context_diff id="state:account"')
+    instruction = carrier('The user is checking out.')
+    assert state == instruction
+    assert state == (('system', False) if case.id in _INLINE_SYSTEM_CASES else (case.baseline[0].role, True))
+    # Neither goes into the system prompt the conversation opens with.
+    assert 'state:account' not in json.dumps(body.system)
+    assert 'checking out' not in json.dumps(body.system)
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+async def test_operator_state_takes_the_route_of_an_instruction_change_on_gemini_4():
+    """On a Gemini model whose Interactions API takes a `system_input` step, both take the same route.
+
+    A `system_input` step can only come right before a `user_input` step, and both follow the user's text in the request
+    they're recorded in, so both go out as a `<system>` block in a `user_input` step.
+    """
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
+    from pydantic_ai.providers.google import GoogleProvider
+
+    deps = Deps({'plan': 'basic'})
+    mode = {'value': 'shopping'}
+    agent = state_agent(Received(), authority='operator', key='account')
+
+    @agent.instructions(name='mode', on_change='append')
+    def current_mode() -> str:
+        return f'The user is {mode["value"]}.'
+
+    first = await agent.run('One', deps=deps)
+    deps.state = {'plan': 'pro'}
+    mode['value'] = 'checking out'
+    second = await agent.run('Two', deps=deps, message_history=first.all_messages())
+
+    model = GoogleInteractionsModel('gemini-4-hydrogen', provider=GoogleProvider(api_key='test-key'))
+    parameters, messages = prepare_for(model, second.all_messages())
+    _, steps = await model._map_messages(messages, parameters)  # pyright: ignore[reportPrivateUsage]
+    dumped: list[dict[str, Any]] = json.loads(json.dumps(steps, default=str))
+    texts = [
+        (str(step['type']), str(content['text']))
+        for step in dumped
+        for content in cast(list[dict[str, Any]], step.get('content') or [])
+        if 'text' in content
+    ]
+    [(state_step, state_text)] = [(kind, text) for kind, text in texts if 'context_diff id="state:account"' in text]
+    [(instruction_step, instruction_text)] = [(kind, text) for kind, text in texts if 'checking out' in text]
+    assert state_step == instruction_step == 'user_input'
+    assert state_text.startswith('<system>') and instruction_text.startswith('<system>')
 
 
 async def test_operator_state_changed_mid_run_goes_in_the_request_with_the_tool_results():
