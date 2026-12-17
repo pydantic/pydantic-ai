@@ -428,6 +428,13 @@ def test_workspace_path_authority_does_not_follow_a_windows_link_to_a_network_sh
         path=SimpleNamespace(realpath=realpath, normpath=os.path.normpath),
     )
     monkeypatch.setattr('pydantic_ai.workspaces._host.os', fake_os)
+    real_resolve = Path.resolve
+
+    def resolve(self: Path, strict: bool = False) -> Path:
+        resolved.append(str(self))
+        return real_resolve(self, strict)
+
+    monkeypatch.setattr(Path, 'resolve', resolve)
 
     paths = workspace_path_authority([], [], working_dir=folder, authority='operator')
     assert paths is not None
