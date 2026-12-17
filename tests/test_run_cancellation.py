@@ -3487,7 +3487,7 @@ async def test_external_cancellation_does_not_stop_a_tool_before_its_body_starts
     with pytest.raises(RunCancelled):
         async with agent.run_stream_events('go', cancellation_token=token) as events:
             async for _ in events:
-                pass  # pragma: no cover
+                pass
 
     assert started == ['after']
 
