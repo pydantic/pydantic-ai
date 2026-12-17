@@ -18,10 +18,10 @@ import httpx
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
+from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import AgentStreamEvent
-from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
@@ -39,6 +39,8 @@ with try_import() as imports_successful:
     from pydantic_ai.durable_exec.prefect import (
         PrefectAgent,  # pyright: ignore[reportDeprecated]
         PrefectDurability,
+        PrefectModel,
+        TaskConfig,
         _request_settings as prefect_request_settings,
     )
     from pydantic_ai.durable_exec.prefect._cache_policies import PrefectAgentInputs
@@ -210,32 +212,18 @@ def _persisted_response_keys(since: float, model_name: str) -> set[str]:
     }
 
 
-async def test_a_request_outside_a_flow_is_resolved_once() -> None:
-    """Outside a flow, the agent graph adds the settings before the model gets the request, and the model's dispatch
-    asks no capability again."""
+async def test_a_model_request_outside_a_flow_asks_no_capability() -> None:
+    """Outside a flow, `PrefectModel.request` runs its task without resolving settings: there is no run to ask, and in an
+    agent run outside a flow, the agent graph already added them."""
     sent: list[ModelSettings | None] = []
-    models: list[str] = []
-    agent = Agent(
-        _recording_model(sent),
-        name='prefect_outside_flow_request_settings',
-        deps_type=str,
-        capabilities=[CountedCredentials(models), PrefectDurability()],
-    )
+    model = PrefectModel(_recording_model(sent), task_config=TaskConfig(), get_event_stream_handler=lambda: None)
 
-    assert (await agent.run('go', deps='acme')).output == 'done'
-    assert sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}'}}]
-    assert len(models) == 1
+    # The task runs standalone, and Prefect warns that its logs have no flow run to go to.
+    with pytest.warns(UserWarning, match='without a flow run id'):
+        response = await model.request([ModelRequest.user_text_prompt('go')], None, ModelRequestParameters())
 
-
-@dataclass
-class CountedCredentials(AbstractCapability[str]):
-    """`TenantCredentials`, noting the model each time it's asked."""
-
-    models: list[str]
-
-    async def resolve_model_settings(self, ctx: ModelResolutionContext[str], *, model: Model) -> ModelSettings | None:
-        self.models.append(model.model_name)
-        return {'extra_headers': {'Authorization': _SECRETS[ctx.deps]}}
+    assert response.parts == [TextPart('done')]
+    assert sent == [None]
 
 
 @dataclass
