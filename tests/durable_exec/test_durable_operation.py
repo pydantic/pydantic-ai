@@ -1280,7 +1280,7 @@ async def test_a_failed_load_whose_rollback_suspends_passes_the_suspension_on_an
                 raise RuntimeError('listing failed')
             return await super().get_tools(ctx)
 
-        async def __aexit__(self, *args: Any) -> bool | None:
+        async def __aexit__(self, *args: object) -> bool | None:
             log.append('billing: toolset exit')
             return await super().__aexit__(*args)
 
