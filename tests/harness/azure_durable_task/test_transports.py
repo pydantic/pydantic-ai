@@ -6,11 +6,11 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
 from importlib import import_module
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Self, cast
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, SecretStr, computed_field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import (
@@ -23,12 +23,15 @@ from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
 from pydantic_ai.messages import (
+    BinaryContent,
+    ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
     ToolKind,
+    UploadedFile,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -268,6 +271,75 @@ def test_secret_tool_arguments_cross_the_activity_input_as_their_values(durable_
     with registered_agent(durable_worker, agent):
         assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
     assert seen == [('hunter2', 'swordfish')]
+
+
+def test_computed_field_tool_arguments_cross_the_activity_input(durable_worker: 'InMemoryWorker') -> None:
+    """Arguments with computed fields run in the activity with the values the orchestrator validated.
+
+    The computed field of a model with `extra='forbid'` is left out, which the activity's validation would reject
+    with `extra_forbidden`, and computed again there. The `ImageUrl` media type, `BinaryContent` identifier and
+    `UploadedFile` media type and identifier the model set are kept, which `round_trip=True` leaves out with the
+    computed fields, so the URL with no extension has a media type and the identifiers aren't derived from the data
+    or file ID instead.
+
+    Not a VCR test: the claim is about the arguments crossing into the activity input, and no provider request is
+    involved.
+    """
+
+    class Order(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+
+        qty: int
+
+        @computed_field
+        @property
+        def doubled(self) -> int:
+            return self.qty * 2
+
+    seen: dict[str, object] = {}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('place', {'order': {'qty': 2}}, tool_call_id='place'),
+                ToolCallPart(
+                    'show',
+                    {
+                        'image': {'url': 'https://example.com/a', 'media_type': 'image/png'},
+                        'note': {'data': 'aGk=', 'media_type': 'text/plain', 'identifier': 'note-1'},
+                        'derived': {'data': 'aGk=', 'media_type': 'text/plain'},
+                        'upload': {
+                            'file_id': 'file-abc',
+                            'provider_name': 'openai',
+                            'media_type': 'image/png',
+                            'identifier': 'upload-1',
+                        },
+                    },
+                    tool_call_id='show',
+                ),
+            ]
+        )
+
+    agent = Agent(FunctionModel(model), name='computed-args', capabilities=[AzureDurableTaskDurability()])
+
+    @agent.tool_plain
+    def place(order: Order) -> str:
+        seen['place'] = order, order.doubled
+        return 'placed'
+
+    @agent.tool_plain
+    def show(image: ImageUrl, note: BinaryContent, derived: BinaryContent, upload: UploadedFile) -> str:
+        seen['show'] = (image.media_type, note.identifier, derived.identifier, upload.media_type, upload.identifier)
+        return 'shown'
+
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+    assert seen == {
+        'place': (Order(qty=2), 4),
+        'show': ('image/png', 'note-1', 'c22b5f', 'image/png', 'upload-1'),
+    }
 
 
 def test_choice_action_output_and_partial_output(durable_worker: 'InMemoryWorker') -> None:
@@ -733,3 +805,83 @@ async def test_model_request_transport_carries_mcp_telemetry_redaction_fields() 
                 compact_transport.dump(compact), runtime=None
             ).request_context.model_request_parameters
         )
+
+
+async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_fingerprint() -> None:
+    """A function tool call's activity input has no `discovered_fingerprint` key, so it's what it was before.
+
+    A dynamic tool call's input recorded before the key existed decodes with no fingerprint, which runs the call
+    unchecked, as it did then.
+    """
+    from pydantic_ai.durable_exec import DynamicToolsetCallToolParams, ToolsetCallToolParams
+    from pydantic_ai.toolsets import DynamicToolset
+
+    def double(x: int) -> int:
+        return x * 2  # pragma: no cover
+
+    agent = Agent(TestModel(), name='fingerprint-transport', capabilities=[AzureDurableTaskDurability()])
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    transports = capability.get_durable_operation_backend().parameter_transports
+    toolset = FunctionToolset[object]([double], id='tools')
+    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+    tool = (await toolset.get_tools(ctx))['double']
+
+    function_input = transports.function_call(toolset).dump(
+        ToolsetCallToolParams('double', tool_args={'x': 1}, ctx=ctx, tool=tool)
+    )
+    assert isinstance(function_input, dict) and isinstance(function_input['parameters'], dict)
+    assert 'discovered_fingerprint' not in function_input['parameters']
+
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        dynamic_transport = transports.dynamic_call(DynamicToolset[object](lambda ctx: toolset, id='dynamic'))
+        dynamic_input = dynamic_transport.dump(
+            DynamicToolsetCallToolParams(
+                'double', tool_args={'x': 1}, ctx=ctx, tool_def=tool.tool_def, discovered_fingerprint='fingerprint'
+            )
+        )
+        assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint == 'fingerprint'
+
+        assert isinstance(dynamic_input, dict) and isinstance(dynamic_input['parameters'], dict)
+        del dynamic_input['parameters']['discovered_fingerprint']
+        assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
+
+
+async def test_only_capability_operation_activity_inputs_after_processed_history_carry_the_flag() -> None:
+    """A capability operation's activity input carries the history processed flag only when it's set.
+
+    Any other input is what it was before the flag was carried, and an input without it decodes as unset.
+    """
+    from pydantic_ai.durable_exec import CapabilityOperationParams
+
+    class BeforeModelRequest(AbstractCapability[object]):
+        id = 'before'
+
+        @durable_operation('before_model_request')
+        async def before_model_request(  # pragma: no cover - only its declaration is used
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            return request_context
+
+    agent = Agent(
+        TestModel(),
+        name='history-processed-transport',
+        capabilities=[BeforeModelRequest(), AzureDurableTaskDurability()],
+    )
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    declaration = capability._capability_declarations[('before', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
+    transport = capability.get_durable_operation_backend().parameter_transports.capability_operation(declaration)
+    ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
+        unset_context = cast(dict[str, Any], unset)['parameters']['context']['context']
+        assert '_history_processed' not in unset_context
+        assert not transport.load(unset, runtime=None).history_processed
+
+        processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
+        processed_context = cast(dict[str, Any], processed)['parameters']['context']['context']
+        assert processed_context['_history_processed'] is True
+        assert {k: v for k, v in processed_context.items() if k != '_history_processed'} == unset_context
+        assert transport.load(processed, runtime=None).history_processed

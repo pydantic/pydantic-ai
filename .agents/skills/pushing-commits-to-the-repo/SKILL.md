@@ -56,8 +56,8 @@ After addressing comments, obtain a clean approval on the resulting head.
 Resolve every review thread.
 
 Douwebot posts as `github-actions[bot]` through the trusted [PR Bots publisher](../../../.github/workflows/bots.yml).
-Verify its successful run and `<!-- douwebot:review run=<id> head=<sha> engine=<claude|opencode|opencode-zai> -->` receipt.
-Legacy receipts omit `engine` or carry `engine=opencode-deepinfra`.
+Verify its successful run and `<!-- douwebot:review run=<id> head=<sha> engine=<claude|opencode|opencode-refuseless> -->` receipt.
+Legacy receipts omit `engine` or carry `engine=opencode-zai` or `engine=opencode-deepinfra`.
 Retired gh-aw review workflows (`CI Review`, `UI security review`) used the same bot account with separate gh-aw receipts; they cannot satisfy this bar.
 Associate inline comments with the `head=` in their parent review's receipt, or with the comment's `original_commit_id` when the parent has none, because GitHub can move both a review's and a comment's `commit_id` after a push.
 A clean, maintainer-authorized `douwebot:review-agent-config` approval satisfies the same requirement for protected paths.
@@ -144,7 +144,7 @@ All of these must hold:
 - The diff removes no test.
 - The diff adds no `skip`, `skipif`, `xfail`, `flaky` or rerun marker.
 - The diff deletes no assertion.
-- The diff loosens no assertion: no wider tolerance, longer timeout or weaker matcher. Replacing a short readiness wait with `READINESS_WAIT_TIMEOUT` from `tests/_timeouts.py`, as `agent_docs/concurrency.md` recommends, is not a longer timeout.
+- The diff loosens no assertion: no wider tolerance, longer timeout or weaker matcher. Replacing a short readiness wait with `READINESS_WAIT_TIMEOUT` from `tests/_timeouts.py`, as `agent_docs/concurrency.md` recommends, is not a longer timeout. Neither is replacing a real wait with `LONG_TIMEOUT` and advancing a `Clock`, both from `tests/clock_utils.py`: the test makes the deadline pass instead of waiting for it.
 - The diff adds no real wait or in-test retry. A `sleep` or a polling loop is a real wait; waiting on an `Event` is not.
 
 If any condition fails, hand the PR to a maintainer.
@@ -163,19 +163,21 @@ Follow the title and template rules in the root `AGENTS.md`.
 
 Put every closing issue reference at the start of the body, immediately after any required
 attribution line. These references are the first non-attribution content; use one `Closes #<issue>`
-line per issue the PR will close. Put related but non-closing issues in the explanation instead.
+line per issue the PR will close. Follow them with the opening explanation that the PR template
+defines. Put related but non-closing issues in the opening explanation instead.
 
-A delta that states or implies a security rule gets a human's eye before it ships: list each such
-sentence in the body under a `Security claims` heading, and ask the author to confirm them. A
-non-interactive run has nobody to ask, so it lists them under that heading and says in its handback
-that they are unconfirmed, rather than skipping the list or stalling on a question. This holds for
-every PR, the prose-only documentation path included, which is where such sentences are usually
+A delta that states or implies a security rule is confirmed before it ships: list each such
+sentence in the body under a `Security claims` heading, and ask the author to confirm them or to
+have a verifier they choose, other than the run that wrote them, confirm them. A non-interactive
+run has nobody to ask, so it lists them under that heading and says in its handback that they are
+unconfirmed, rather than skipping the list or stalling on a question. This holds for every PR, the
+prose-only documentation path included, which is where such sentences are usually
 written. The heading and its list do not count toward the body limit below.
 
 Keep visible body content within 40 lines. Exclude template lines and collapsed `<details>`
 contents from the count. For a feature or behavior change, use this order:
 
-1. **Why we make these changes** — State the problem and decision in a few sentences. Link the issue.
+1. **Opening explanation** — Keep it to a few sentences. Link the issue.
 2. **New public surface** — List each new maintained symbol. Write `none` when there is none.
 3. **User-visible behavior** — Show the smallest before-and-after example. Replace it with a
    call-path diff when the changed call chain explains the behavior; do not include both.
@@ -185,7 +187,7 @@ contents from the count. For a feature or behavior change, use this order:
 5. **What changes for existing users** — State the effect in one sentence. `Nothing` is valid.
 
 Use one collapsed `<details>` section per goal only when the PR has multiple independent goals.
-For a trivial PR, use the issue link, a short summary, and the test plan.
+For a trivial PR, use the issue link, the opening explanation, and the test plan.
 
 #### User-visible call-path diff
 

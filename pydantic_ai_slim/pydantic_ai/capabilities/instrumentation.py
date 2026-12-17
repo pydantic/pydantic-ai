@@ -6,7 +6,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from types import MethodType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
 from opentelemetry.context import Context, attach as _otel_attach, detach as _otel_detach
@@ -24,10 +24,12 @@ from pydantic_ai._instrumentation import (
     InstrumentationNames,
     MessageJsonCache,
     get_agent_run_baggage_attributes,
+    get_instruction_parts,
     get_instructions,
     has_stale_message_json,
     mcp_telemetry_history_ids,
     mcp_telemetry_url_ids,
+    mcp_telemetry_url_toolset_ids,
     model_request_telemetry_url_ids,
     model_response_span_capture,
     open_model_request_span,
@@ -71,6 +73,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from .abstract import (
     AbstractCapability,
     CapabilityOrdering,
+    DurableTraits,
     RawToolArgs,
     ValidatedToolArgs,
     WrapModelRequestHandler,
@@ -184,11 +187,8 @@ class Instrumentation(AbstractCapability[Any]):
     request parts are merged into one message), not into the message history.
     """
 
-    _safe_at_runtime: ClassVar[bool] = True
-    """Workflow-side only — no toolsets, native tools, or model wrapping introduced — so safe
-    to attach per-run even when a durability capability is bound. Internal flag read by the
-    bundled durable-execution integrations.
-    """
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
 
     settings: InstrumentationSettings = field(default_factory=lambda: _default_settings())
     """OTel/Logfire instrumentation settings. Defaults to `InstrumentationSettings()`,
@@ -447,7 +447,6 @@ class Instrumentation(AbstractCapability[Any]):
         """
         settings = self.settings
 
-        last_instructions = get_instructions(message_history, self._last_model_request_parameters)
         mcp_url_ids = (
             frozenset(model_request_telemetry_url_ids(self._last_model_request_parameters))
             if self._last_model_request_parameters is not None
@@ -456,6 +455,19 @@ class Instrumentation(AbstractCapability[Any]):
                     ctx.capabilities.values(), ctx.tool_manager.toolset if ctx.tool_manager is not None else None
                 )
             )
+        )
+        last_parameters = self._last_model_request_parameters
+        instruction_parts = get_instruction_parts(
+            message_history,
+            last_parameters,
+            url_ids=set(mcp_url_ids),
+            toolset_ids=(
+                last_parameters._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
+                if last_parameters is not None
+                else mcp_telemetry_url_toolset_ids(ctx.tool_manager.toolset)
+                if ctx.tool_manager is not None
+                else None
+            ),
         )
         history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
 
@@ -480,7 +492,7 @@ class Instrumentation(AbstractCapability[Any]):
         all_messages, new_message_index = _run_otel_messages(settings, message_history, new_messages, history_ids)
         attrs: dict[str, Any] = {
             'pydantic_ai.all_messages': all_messages,
-            **settings.system_instructions_attributes(last_instructions),
+            **settings.system_instructions_attributes(instruction_parts),
         }
         if new_message_index > 0:
             attrs['pydantic_ai.new_message_index'] = new_message_index

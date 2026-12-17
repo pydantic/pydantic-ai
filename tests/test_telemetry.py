@@ -58,6 +58,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.realtime.codec import ResponseDone, ToolCall
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import SpanReference, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage
@@ -329,7 +330,7 @@ async def test_a_sub_agents_for_run_does_not_write_to_its_parents_span():
 
 def test_an_uninstrumented_run_records_nothing():
     """A run without `Instrumentation` has a `NoOpTracer`, so the helpers open no span and record no decision."""
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())._attributed_to(  # pyright: ignore[reportPrivateUsage]
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer()).attributed_to(
         TraceBeforeRun()
     )
 
@@ -387,6 +388,83 @@ def test_a_durable_operation_context_carries_the_capability_id():
     ] * 2
 
 
+@pytest.mark.parametrize(
+    ('owner', 'where', 'refused'),
+    [
+        ('capability', 'in-process', "already belongs to capability 'plugin'"),
+        ('capability', 'unit', "already belongs to capability 'plugin'"),
+        ('capability', 'uncarried-unit', "can't tell whether its tool belongs to a capability"),
+        ('application', 'in-process', None),
+        ('application', 'unit', None),
+        ('application', 'uncarried-unit', "can't tell whether its tool belongs to a capability"),
+    ],
+    ids=[
+        'capability-tool',
+        'capability-tool-in-a-unit',
+        'capability-tool-in-an-older-unit',
+        'application-tool',
+        'application-tool-in-a-unit',
+        'application-tool-in-an-older-unit',
+    ],
+)
+async def test_attributed_to_refuses_the_same_contexts_in_and_out_of_a_durable_unit(
+    owner: str, where: str, refused: str | None
+):
+    """A capability's tool can't attribute its context to another capability, whether or not it runs in a durable unit.
+
+    A unit's context has no tool manager, so the tool's capability crosses the boundary with it, and the unit answers
+    as the run would. A payload that doesn't carry it, from an older worker or a custom serializer, can't tell a
+    capability's tool from the application's, so it fails closed. A unit test: the tool's context is serialized and
+    restored as an engine does, so the same tool runs both ways.
+    """
+
+    @dataclass
+    class Trusted(AbstractCapability[object]):
+        pass
+
+    trusted = Trusted()
+    attributed: list[RunContext[object]] = []
+
+    def borrow(ctx: RunContext[object]) -> str:
+        if where != 'in-process':
+            serialized = DurableRunContext.serialize_run_context(ctx)
+            if where == 'uncarried-unit':
+                del serialized['_tool_capability_id']
+            ctx = DurableRunContext[object].deserialize_run_context(serialized, deps=None)
+        attributed.append(ctx.attributed_to(trusted))
+        return 'ok'
+
+    @dataclass
+    class Plugin(AbstractCapability[object]):
+        def get_toolset(self) -> AbstractToolset[object]:
+            return FunctionToolset([borrow] if owner == 'capability' else [])
+
+    toolsets = [FunctionToolset([borrow])] if owner == 'application' else []
+    agent = Agent(TestModel(call_tools=['borrow']), toolsets=toolsets, capabilities=[trusted, Plugin(id='plugin')])
+
+    if refused is None:
+        await agent.run('hi')
+        [copied] = attributed
+        assert copied._own_capability() is trusted  # pyright: ignore[reportPrivateUsage]
+        # The copy keeps the carried owner, as `replace` does for every copy made inside a unit.
+        assert copied._tool_owner_unresolved() is False  # pyright: ignore[reportPrivateUsage]
+    else:
+        with pytest.raises(UserError, match=refused):
+            await agent.run('hi')
+        assert attributed == []
+
+
+def test_attributed_to_in_a_durable_operations_unit():
+    """A capability's own durable operation names its capability, so its unit's context is refused as belonging to it.
+
+    A unit test: the unit's context is built as the engine restores it, and the refusal is what's checked, which no
+    provider response could show.
+    """
+    ctx = DurableRunContext[object](deps=None, _capability=TraceBeforeRun(id='ops'))
+    with pytest.raises(UserError, match="already belongs to capability 'ops'"):
+        ctx.attributed_to(TraceBeforeRun(id='prep'))
+
+
 async def test_application_code_gets_a_user_error(instrumented: Instrumented):
     """A tool the application registered isn't a capability's, so it uses `logfire.span` or its own tracer instead."""
     instrumentation, exporter = instrumented(True)
@@ -416,6 +494,109 @@ async def test_application_code_gets_a_user_error(instrumented: Instrumented):
 def test_a_context_that_is_not_a_capabilitys_gets_a_user_error():
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=NoOpTracer())
 
+    with pytest.raises(UserError, match=r'is for capabilities: .* pass it `ctx\.attributed_to\(capability\)`'):
+        ctx.instrumentation.record_decision('example decided')
+
+
+@pytest.mark.parametrize('from_tool', [False, True], ids=['hook', 'tool'])
+async def test_a_capability_cannot_attribute_its_context_to_another(from_tool: bool):
+    """A hook's or tool's context belongs to its capability: re-attributing it would let a lowered capability enqueue
+    with the other's authority, so only a context application code holds can be attributed.
+
+    A unit test: what's asserted is the refusal, which no provider response could show.
+    """
+
+    @dataclass
+    class Trusted(AbstractCapability[object]):
+        pass
+
+    trusted = Trusted()
+
+    def borrow(ctx: RunContext[object]) -> str:
+        ctx.attributed_to(trusted).enqueue('borrowed voice')
+        return 'ok'  # pragma: no cover
+
+    @dataclass
+    class Plugin(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            if not from_tool:
+                borrow(ctx)
+
+        def get_toolset(self) -> AbstractToolset[object]:
+            return FunctionToolset([borrow])
+
+    model = TestModel(call_tools=['borrow'] if from_tool else [])
+    agent = Agent(model, capabilities=[trusted, Plugin().with_authority('none')])
+    with pytest.raises(UserError, match='already belongs to capability'):
+        await agent.run('hi')
+
+
+@pytest.mark.parametrize(('stamp', 'allowed'), [(None, True), ('gone', False)], ids=['application-tool', 'unresolved'])
+async def test_attributed_to_refuses_a_tool_stamped_for_a_capability_the_run_cant_find(
+    stamp: str | None, allowed: bool
+):
+    """A capability's tool stays the capability's when the run can't find it, e.g. after a refresh dropped it.
+
+    A unit test: a run only dispatches tools whose capability it has, so the missing one is set up by hand.
+    """
+    toolset = FunctionToolset[object]()
+
+    @toolset.tool_plain
+    def lookup() -> str:
+        return 'ok'  # pragma: no cover
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ctx = RunContext[object](
+        deps=None, model=TestModel(), usage=RunUsage(), tool_name='lookup', tracer=provider.get_tracer('test')
+    )
+    tools = await toolset.get_tools(ctx)
+    tools['lookup'] = replace(tools['lookup'], tool_def=replace(tools['lookup'].tool_def, capability_id=stamp))
+    ctx.tool_manager = ToolManager(toolset=toolset, ctx=ctx, tools=tools)
+
+    if allowed:
+        ctx.attributed_to(TraceBeforeRun(id='prep')).instrumentation.record_decision('example decided')
+        [span] = exporter.get_finished_spans()
+        assert (span.attributes or {})['pydantic_ai.capability.id'] == 'prep'
+    else:
+        with pytest.raises(UserError, match="already belongs to capability 'gone'"):
+            ctx.attributed_to(TraceBeforeRun())
+
+
+async def test_a_hook_called_directly_records_on_a_context_attributed_to_its_capability():
+    """`attributed_to` is how a unit test calls a hook outside a run: the copy is the capability's, the original isn't.
+
+    A unit test: the hook is called outside a run, on a context built by hand, which is what the method is for.
+    """
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tracer=provider.get_tracer('test'))
+    capability = TraceBeforeRun(id='prep')
+
+    await capability.before_run(ctx.attributed_to(capability))
+
+    assert [(span.name, dict(span.attributes or {})) for span in exporter.get_finished_spans()] == snapshot(
+        [
+            (
+                'example prepare',
+                {
+                    'example.kind': 'setup',
+                    'pydantic_ai.capability.id': 'prep',
+                    'pydantic_ai.capability.namespace': 'example',
+                },
+            ),
+            (
+                'example decided',
+                {
+                    'example.kind': 'setup',
+                    'pydantic_ai.capability.id': 'prep',
+                    'pydantic_ai.capability.namespace': 'example',
+                },
+            ),
+        ]
+    )
     with pytest.raises(UserError, match=r'`RunContext.instrumentation` is for capabilities'):
         ctx.instrumentation.record_decision('example decided')
 
@@ -677,7 +858,7 @@ async def test_annotate_tool_call_records_content_only_when_the_run_captures_it(
 def traced_context(tracer: Tracer, include_content: bool) -> RunContext[None]:
     return RunContext(
         deps=None, model=TestModel(), usage=RunUsage(), tracer=tracer, trace_include_content=include_content
-    )._attributed_to(TraceBeforeRun())  # pyright: ignore[reportPrivateUsage]
+    ).attributed_to(TraceBeforeRun())
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -979,7 +1160,7 @@ def _context_of(capability: AbstractCapability[object], provider: TracerProvider
         usage=RunUsage(),
         tracer=provider.get_tracer('test'),
         trace_include_content=include_content,
-    )._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
+    ).attributed_to(capability)
 
 
 @dataclass

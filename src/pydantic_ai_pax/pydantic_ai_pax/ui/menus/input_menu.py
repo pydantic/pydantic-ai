@@ -18,6 +18,7 @@ _ACTION_DESCRIPTIONS: dict[InputAction, str] = {
     'question': 'Focus a waiting question or approval in composer mode (F2 by default; Fn+F2 on MacBooks). Test on this client.',
     'queue': 'Open queue actions and busy delivery controls (F4 by default; Fn+F4 on MacBooks). Test on this client.',
 }
+_TEST_TAKES_NO_VALUE = 'Choose Test a key to capture one.'
 
 
 class InputSource(SettingsSource):
@@ -35,7 +36,7 @@ class InputSource(SettingsSource):
                     key=action,
                     label=action.capitalize(),
                     description=_ACTION_DESCRIPTIONS[action],
-                    default='',
+                    default=InputBindings().key(action),
                 )
                 for action in _ACTIONS
             ),
@@ -51,6 +52,26 @@ class InputSource(SettingsSource):
         if row.key in _ACTIONS:
             return self.context.settings.input_bindings.key(row.key)
         return '' if row.key == 'test' else super().current(row)
+
+    def problem(self, row: FieldRow, text: str) -> str | None:
+        if row.key == 'test':
+            return _TEST_TAKES_NO_VALUE
+        if row.key in _ACTIONS:
+            try:
+                canonical_key(text)
+            except ValueError as exc:
+                return str(exc)
+            return None
+        return super().problem(row, text)
+
+    def apply(self, row: FieldRow, raw: str) -> str:
+        if row.key == 'test':
+            return f'test: {_TEST_TAKES_NO_VALUE}'
+        if row.key not in _ACTIONS:
+            return super().apply(row, raw)
+        if problem := self.problem(row, raw):
+            return f'{row.key}: {problem}'
+        return ' '.join(_rebind(self.context, row.key, canonical_key(raw)))
 
     def reset(self, row: FieldRow) -> str:
         if row.key in _ACTIONS:

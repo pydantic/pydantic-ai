@@ -35,6 +35,7 @@ import pytest
 import tenacity
 import yaml
 from anthropic import APITimeoutError, AsyncAnthropic, RateLimitError
+from openai import APITimeoutError as OpenAIAPITimeoutError
 from opentelemetry.instrumentation.httpx import HTTPX2ClientInstrumentor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -61,7 +62,7 @@ from pydantic_ai_gh_aw_shim import (
 
 from pydantic_ai import Agent, ModelRetry
 from pydantic_ai.capabilities import NativeTool
-from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
     BinaryContent,
@@ -81,8 +82,11 @@ from pydantic_ai.models import Model as _Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, PrefixedToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -944,17 +948,23 @@ def test_multi_edit_replace_all(tmp_path: Path):
 def test_web_fetch_only_enabled_on_real_anthropic(monkeypatch: pytest.MonkeyPatch):
     """`web_fetch_20250910` is Anthropic-specific; compatible endpoints may not support it."""
     monkeypatch.delenv('ANTHROPIC_BASE_URL', raising=False)
-    caps = shim._anthropic_native_capabilities()  # pyright: ignore[reportPrivateUsage]
+    anthropic_model, _ = shim.build_model(shim.Args(model='claude-sonnet-4-6'))
+    caps = shim._anthropic_native_capabilities(anthropic_model)  # pyright: ignore[reportPrivateUsage]
     assert len(caps) == 1 and isinstance(caps[0], NativeTool)
 
     monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://api.anthropic.com')
-    assert len(shim._anthropic_native_capabilities()) == 1  # pyright: ignore[reportPrivateUsage]
+    assert len(shim._anthropic_native_capabilities(anthropic_model)) == 1  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://api.minimax.io/anthropic')
-    assert shim._anthropic_native_capabilities() == []  # pyright: ignore[reportPrivateUsage]
+    assert shim._anthropic_native_capabilities(anthropic_model) == []  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://proxy.example.com/api.anthropic.com')
-    assert shim._anthropic_native_capabilities() == []  # pyright: ignore[reportPrivateUsage]
+    assert shim._anthropic_native_capabilities(anthropic_model) == []  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.delenv('ANTHROPIC_BASE_URL', raising=False)
+    monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
+    openai_model, _ = shim.build_model(shim.Args(model='openai-chat:deepseek-v4.1-flash-fast'))
+    assert shim._anthropic_native_capabilities(openai_model) == []  # pyright: ignore[reportPrivateUsage]
 
 
 def test_todo_write_renders_plan_via_harness():
@@ -2671,6 +2681,38 @@ def test_build_model_applies_llm_timeout_and_retries(monkeypatch: pytest.MonkeyP
     assert client.max_retries == shim._LLM_MAX_RETRIES  # pyright: ignore[reportPrivateUsage]
 
 
+def test_build_model_supports_openai_chat_deepseek_and_compatible(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv('OPENAI_BASE_URL', 'http://host.docker.internal:10000/v1')
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+
+    deepseek_model, deepseek_label = shim.build_model(shim.Args(model='openai-chat:deepseek-v4.1-flash-fast'))
+    assert deepseek_label == 'openai-chat:deepseek-v4.1-flash-fast'
+    assert isinstance(deepseek_model, OpenAIChatModel)
+    assert isinstance(deepseek_model._provider, DeepSeekProvider)  # pyright: ignore[reportPrivateUsage]
+    assert deepseek_model.base_url == 'http://host.docker.internal:10000/v1/'
+    assert deepseek_model.client.api_key == shim.PROXY_BEARER_PLACEHOLDER
+    assert deepseek_model.client.timeout == shim._LLM_TIMEOUT  # pyright: ignore[reportPrivateUsage]
+    assert deepseek_model.client.max_retries == shim._LLM_MAX_RETRIES  # pyright: ignore[reportPrivateUsage]
+    assert deepseek_model.profile.get('supports_thinking') is True
+    assert deepseek_model.profile.get('thinking_enabled_by_default') is True
+    assert deepseek_model.profile.get('openai_chat_thinking_field') == 'reasoning_content'
+    assert deepseek_model.settings == {'openai_reasoning_effort': 'low'}
+
+    other_model, other_label = shim.build_model(shim.Args(model='openai-chat:qwen/qwen3-coder'))
+    assert other_label == 'openai-chat:qwen/qwen3-coder'
+    assert isinstance(other_model, OpenAIChatModel)
+    assert isinstance(other_model._provider, OpenAICompatibleProvider)  # pyright: ignore[reportPrivateUsage]
+    assert other_model.base_url == 'http://host.docker.internal:10000/v1/'
+    assert other_model.settings is None
+
+
+def test_failure_details_recognizes_openai_timeout():
+    cause = OpenAIAPITimeoutError(request=httpx2.Request('POST', 'https://api.refuseless.com/v1/chat/completions'))
+    error = ModelAPIError(model_name='deepseek-v4.1-flash-fast', message='Request timed out.')
+    error.__cause__ = cause
+    assert shim.failure_details(error) == {'kind': 'timeout'}
+
+
 _MESSAGE_RESPONSE = {
     'id': 'msg_1',
     'type': 'message',
@@ -3723,7 +3765,37 @@ def _zai_429_body(code: str | int) -> dict[str, object]:
         (ModelHTTPError(429, 'glm-5.3-flash', _zai_429_body('1310')), 'plan_limit', 429),
         (ModelHTTPError(429, 'glm-5.3-flash', _zai_429_body(1311)), 'plan_limit', 429),
         (ModelHTTPError(429, 'glm-5.3-flash', _zai_429_body('9999')), 'rate_limit', 429),
+        (
+            ModelHTTPError(
+                403, 'deepseek-v4.1-flash-fast', {'type': 'max_cache_misses_exceeded', 'message': 'Cache misses'}
+            ),
+            'cache_miss_limit',
+            403,
+        ),
+        (
+            ModelHTTPError(402, 'deepseek-v4.1-flash-fast', {'code': 'key_budget_exceeded', 'type': 'api_error'}),
+            'plan_limit',
+            402,
+        ),
+        (
+            ModelHTTPError(402, 'deepseek-v4.1-flash-fast', {'code': 'insufficient_credits', 'type': 'api_error'}),
+            'plan_limit',
+            402,
+        ),
+        (
+            ModelHTTPError(
+                402, 'deepseek-v4.1-flash-fast', {'error': {'code': 'key_daily_budget_exceeded', 'type': 'api_error'}}
+            ),
+            'plan_limit',
+            402,
+        ),
         (ModelHTTPError(402, 'test-model', {'error': {'type': 'payment_required_error'}}), 'other', 402),
+        (ModelHTTPError(402, 'test-model', {'type': 'payment_required_error'}), 'other', 402),
+        (
+            ModelHTTPError(403, 'test-model', {'type': 'max_cache_misses_exceeded', 'error': 'not-a-dict'}),
+            'authentication',
+            403,
+        ),
         (UsageLimitExceeded('request limit'), 'request_limit', None),
         (shim.RunTimeLimitExceeded(), 'time_limit', None),
         (TimeoutError(), 'timeout', None),

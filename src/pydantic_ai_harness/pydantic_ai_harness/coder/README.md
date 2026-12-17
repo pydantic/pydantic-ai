@@ -1,7 +1,7 @@
 # Coder
 
 `Coder` gives a Pydantic AI agent tools and guidance for investigating, editing, and testing a codebase.
-It works in the run's workspace, on this machine or in a sandbox. It is a regular combined capability made from [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/), [`Shell`](https://pydantic.dev/docs/ai/harness/shell/), [`RepoContext`](https://pydantic.dev/docs/ai/harness/repo-context/), [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/), and the [context management](https://pydantic.dev/docs/ai/harness/compaction/) capabilities, so you can use it whole or take it apart. [Build your own coding agent in Python](https://pydantic.dev/docs/ai/guides/build-your-own-coding-agent/) takes it apart step by step and runs the result in a terminal, an editor, a web UI, and CI.
+It works in the run's workspace, on this machine or in a sandbox. It is a regular combined capability made from [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/), [`Shell`](https://pydantic.dev/docs/ai/harness/shell/), [`RepoContext`](https://pydantic.dev/docs/ai/harness/repo-context/), [`Skills`](https://pydantic.dev/docs/ai/harness/skills/), [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/), and the [context management](https://pydantic.dev/docs/ai/harness/compaction/) capabilities, so you can use it whole or take it apart. [Build your own coding agent in Python](https://pydantic.dev/docs/ai/guides/build-your-own-coding-agent/) takes it apart step by step and runs the result in a terminal, an editor, a web UI, and CI.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
@@ -166,17 +166,32 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    Pass your own `RepoContext` as `repo_context=` to use it in this one's place, or `repo_context=False` to leave
    it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
-5. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True)`, so the agent can hand a self-contained
+5. [`Skills`](https://pydantic.dev/docs/ai/harness/skills/)`('.agents/skills', '.claude/skills')`, offering the Agent Skills the project ships. Only the
+   workspace's project folders in its working directory are read, so personal folders such as `~/.agents/skills` are
+   not; a missing folder is skipped, and when both define a name, `.agents` wins. Bundled-discovery limits
+   apply, and none applies to a `Skills` passed as
+   `skills=`, which reads what it names without them: a library or `SKILL.md` that
+   resolves outside the working directory is skipped (a `.claude/skills` symlinked
+   to a shared checkout elsewhere is skipped too; pass it as `skills=` instead). One load looks at no more than
+   100 skill directories and reads no more than 8 MiB of `SKILL.md` files, each at most 1 MiB with at most 64 KiB of
+   frontmatter; the rest are skipped with a warning. A backend that reports no size reads a file before it can tell,
+   so an oversized one is read once, counted, then skipped. An explicit `Skills` with the same capability ID replaces the
+   bundled one. For a separate ID, pass `skills=False` to avoid overlapping discovery. Each skill's authority comes from
+   its `SKILL.md` in the workspace, so a skill below `'operator'` is offered as data through `list_skills` and
+   `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it
+   in this one's place, such as to add personal folders by absolute path (`~` is not expanded; for a local workspace,
+   `str(Path.home() / '.agents/skills')`), or `skills=False` to leave it out.
+6. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True)`, so the agent can hand a self-contained
    sub-task to a fresh run of itself (see below). Pass your own `SubAgents` as `sub_agents=` to use it in this
    one's place while keeping `Coder`'s delegation guidance and tool settings, or `sub_agents=False` to leave it out.
    Pass `agent_folders=` (same values as `SubAgents`) to also load disk-defined agents; it defaults to `None`.
 
 Then capabilities that shape the run without adding tools:
 
-6. A private [`CompactionThreshold`](https://pydantic.dev/docs/ai/capabilities/compaction/#compacting-past-a-size-threshold)
+7. A private [`CompactionThreshold`](https://pydantic.dev/docs/ai/capabilities/compaction/#compacting-past-a-size-threshold)
    at 70% of the model's context window, or of 200,000 tokens when the model's window is unknown, and
    [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`()`, the only capability it compacts with: a summarizer bound next to `Coder` keeps its own threshold.
-7. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that spills any tool result over 64,000 characters
+8. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that spills any tool result over 64,000 characters
    to a file in the run's workspace, under `.pydantic-ai-harness/tool-output/`. The model gets a marker naming the
    file and a preview of its start and end, and reads the rest with `read_file` and searches it with `grep`; the marker
    names `read_file` as it is called in the run, prefixed or renamed. The history keeps only the marker, so a run
@@ -185,24 +200,24 @@ Then capabilities that shape the run without adding tools:
    `read_tool_result` or `grep_tool_result` tool. Its stable ID, `coder_tool_output_limits`, lets durability
    capabilities bind its inherited operations without colliding with a separately configured `ToolOutputLimits`.
    Under one, the file is written in a durable operation, so a replay reuses the recorded path instead of writing again.
-8. [`RepairToolArguments`](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/) repairs malformed JSON tool arguments before normal validation (see below).
-9. Once a tool's retries run out while it executes, its last error goes back to the model as a failed tool result
+9. [`RepairToolArguments`](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/) repairs malformed JSON tool arguments before normal validation (see below).
+10. Once a tool's retries run out while it executes, its last error goes back to the model as a failed tool result
    with a prompt to try a different approach, rather than ending the run. This covers every tool, `delegate_task`
    included, so consecutive delegate failures do not abort the parent. Running out on argument validation
-   (see item 8) still ends the run, and usage limits still bound a model that never changes course.
-10. [`DetectLoops`](https://pydantic.dev/docs/ai/harness/detect-loops/)`(repeated_call_threshold=None)`, which asks the model to change its approach when it
+   (see item 9) still ends the run, and usage limits still bound a model that never changes course.
+11. [`DetectLoops`](https://pydantic.dev/docs/ai/harness/detect-loops/)`(repeated_call_threshold=None)`, which asks the model to change its approach when it
    repeats the same calls with unchanged results or repeats text without progress (see
    [Loops and usage limits](#loops-and-usage-limits)). It runs outermost, so it comes first in `Coder().capabilities`.
    Pass `detect_loops=False` to leave it out, or your own `DetectLoops` to use it in its place.
-11. [`WrapUpAtLimits`](https://pydantic.dev/docs/ai/harness/wrap-up-at-limits/)`()`, which makes the last request a usage limit allows give a final answer
+12. [`WrapUpAtLimits`](https://pydantic.dev/docs/ai/harness/wrap-up-at-limits/)`()`, which makes the last request a usage limit allows give a final answer
    instead of the run raising `UsageLimitExceeded` (see [Loops and usage limits](#loops-and-usage-limits)). A
    `delegate_task` child shares the parent's budget and can still spend that last request on its own answer, causing
    the parent to raise. It runs inside compactions that make model requests, such as
    `SummarizingCompaction`, wherever they are listed, so it counts what they spent. Pass `wrap_up_at_limits=False` to
    leave it out, or your own `WrapUpAtLimits` to use it in its place.
-12. Prompt caching, the same as [`Caching()`](https://pydantic.dev/docs/ai/capabilities/caching/) unless the model, the agent, or a capability listed before
+13. Prompt caching, the same as [`Caching()`](https://pydantic.dev/docs/ai/capabilities/caching/) unless the model, the agent, or a capability listed before
    `Coder` already sets `cache` (see below). Pass `caching=False` to leave it out.
-13. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
+14. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
 
 Every tool comes from `FileSystem`, `Shell`, or `SubAgents`; those pages document each one in full. Build the same
 agent from the pieces to change any setting, for example to keep content hashes, add `list_directory`,
@@ -438,9 +453,9 @@ the model should plan around its budget.
 | `agent_folders` | `None` | `agents`, in the project's and your home's `.agents`, `.claude` and `.codex` | Delegates a repository defines load only when you opt in. |
 | `task_control` | `None` | `TaskControl()` | Background tasks add tools and need a host to steer them. |
 | `DetectLoops` | `DetectLoops(repeated_call_threshold=None)` | `Coder(detect_loops=False)`, plus `DetectLoops(action='nudge', stream_channels=('thinking',))` from its `detect_loops` plugin | Rerunning tests after an edit repeats a call without looping, so `Coder` flags only calls whose results don't change. |
-| Strict mode | off for `Coder`'s tools | off for every tool and output tool | `Coder` leaves tools bound next to it alone. |
+| Strict mode | off for `Coder`'s tools | off for every tool and output tool that leaves it unset | `Coder` leaves tools bound next to it alone. |
 
-To compact like Pax, bind the chain next to `Coder`:
+To compact like Pax, bind the chain before `Coder`. The first compaction handler to answer a request wins, and `Coder`'s own `ClearToolResults` answers whenever it has old tool results to clear, so a chain listed after it runs only where it declines:
 
 ```python
 from pydantic_ai import Agent
@@ -458,7 +473,6 @@ agent = Agent(
     'anthropic:claude-opus-5-5',
     capabilities=[
         LocalWorkspace('.'),
-        Coder(),
         CompactionThreshold(fraction=0.85),
         FallbackCompaction(
             fallback_chain=[
@@ -467,9 +481,35 @@ agent = Agent(
             ],
             fallback_on=(ModelAPIError, FallbackExceptionGroup, UsageLimitExceeded, UnexpectedModelBehavior),
         ),
+        Coder(),
     ],
 )
 ```
+
+## Agent spec (YAML/JSON)
+
+`Coder` works with Pydantic AI's
+[agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/). List a workspace capability next to it, as `Coder` needs one:
+
+```yaml
+# agent.yaml
+model: anthropic:claude-opus-5-5
+capabilities:
+  - LocalWorkspace: .
+  - Coder:
+      autonomy: high
+      sub_agents: false
+```
+
+```python
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import Coder
+
+agent = Agent.from_file('agent.yaml', custom_capability_types=[Coder])
+```
+
+A spec sets the same options as the constructor, but turns each bundled part (`repo_context`, `sub_agents`, `detect_loops`, `wrap_up_at_limits`) only on or off: a configured part, or a `task_control`, needs the constructor.
 
 ## Durable execution
 
@@ -486,11 +526,12 @@ Recent releases changed these `Coder` defaults and harness-wide conventions. Rem
 - **Repository instructions.** The bundled `RepoContext` is `RepoContext(walk_up='repo_root')`: it loads instruction files from the repository root down to the working directory, and a subdirectory's file the first time the agent works under it. To get close to the old behavior, pass `Coder(repo_context=RepoContext(filenames=('CLAUDE.md', 'AGENTS.md'), nested_traversal=False))`.
 - **Working directory.** The instructions name the working directory through [`AnnounceWorkingDirectory`](../announce_working_directory/), which creates the sandbox before the model's first request.
 - **Benchmark guidance.** Instructions about self-contained deliverables and using every field of the provided data moved to `BenchmarkInstructions()` (see [Benchmarking](#benchmarking)).
+- **Workspace skills.** `Coder` loads the Agent Skills in the workspace's `.agents/skills` and `.claude/skills` by default, where it loaded none before, so a project's skills reach the agent without any setup. Each skill's authority follows its `SKILL.md` in the workspace, so one below `'operator'` is offered as data, not in the operator's catalog. To keep the old behavior, pass `Coder(skills=False)`, or `Coder(skills=Skills(...))` to choose the folders.
 - **Prompt caching** is on; pass `caching=False` or set `cache` yourself to turn it off (see [Prompt caching](#prompt-caching)).
 - **Loops and usage limits.** `Coder` bundles `DetectLoops(repeated_call_threshold=None)` and `WrapUpAtLimits()`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded` (unless a `delegate_task` child spends the last request from the shared budget). Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)). If you already bind `DetectLoops` next to `Coder`, move your instance into `Coder(detect_loops=...)` or pass `detect_loops=False` so both copies don't run and enqueue duplicate reminders. Two `WrapUpAtLimits` on one agent [combine into one](https://pydantic.dev/docs/ai/harness/wrap-up-at-limits/#usage) at the later position (keeping the later custom `prompt` and the larger `timeout_margin`); pass `Coder(wrap_up_at_limits=...)` or `wrap_up_at_limits=False` if you set `timeout_margin=None`, since combining with `Coder`'s default `0.0` keeps timeout wrap-up on.
 - **Strict mode** is off for `Coder`'s tools; pass `strict=None` to keep the provider's default (see [Strict tool schemas](#strict-tool-schemas)).
 - **Large tool results.** A tool result over 64,000 characters is written to `.pydantic-ai-harness/tool-output/` in the workspace instead of being truncated, and the model gets the file's path and a preview (see [Composition](#composition)). Nothing prunes these files: delete the directory when you no longer need them. Under a durable engine, writing that file is a durable operation. A run in flight across the upgrade that had already returned such a result recorded no operation for it, so it fails to replay on Temporal, DBOS and the other journaling engines, and Prefect runs the model request after it again: let in-flight runs finish or version the deployment first.
-- **Durable runs in flight.** The workspace and repository-instruction changes alter what a durable run records at its start, so Temporal and DBOS runs started before the upgrade no longer replay. Bundling `DetectLoops` and `WrapUpAtLimits` also runs their hooks during Temporal, DBOS, and Prefect replay, which can enqueue a nudge or wrap-up prompt that an earlier run never sent. Let in-flight runs finish or version the deployment first; see the workspace guide's [Durable execution](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) section.
+- **Durable runs in flight.** The workspace and repository-instruction changes alter what a durable run records at its start, so Temporal and DBOS runs started before the upgrade no longer replay. A Temporal, DBOS or Absurd run recorded before the workspace skills replays without them; on Prefect, Azure Durable Task, Hatchet, AWS Lambda and pgtask, which can't tell such a run apart yet, it doesn't replay. A `Coder` that a capability function or `DynamicCapability` returns isn't covered: pass it `skills=False` until in-flight runs finish. Bundling `DetectLoops` and `WrapUpAtLimits` also runs their hooks during Temporal, DBOS, and Prefect replay, which can enqueue a nudge or wrap-up prompt that an earlier run never sent. Let in-flight runs finish, version the deployment, or pass `Coder(skills=False)` first; see the workspace guide's [Durable execution](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) section.
 
 ## Benchmarking
 
@@ -521,6 +562,6 @@ See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_
 
 ## Telemetry
 
-`Coder` emits no spans of its own. The capabilities it bundles record theirs: see the Telemetry sections of [FileSystem](https://pydantic.dev/docs/ai/harness/filesystem/#telemetry), [Shell](https://pydantic.dev/docs/ai/harness/shell/#telemetry), [Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#telemetry), [Subagents](https://pydantic.dev/docs/ai/harness/subagents/), [Tool Output Limits](https://pydantic.dev/docs/ai/harness/tool-output-limits/), and [Repair Tool Arguments](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/#telemetry). Its own work is a retry guard that turns an exhausted retry budget into a failed tool call with steering, which shows in core's tool spans, and a `UserWarning` when it is used with a `FallbackModel`.
+`Coder` emits no spans of its own. The capabilities it bundles record theirs: see the Telemetry sections of [FileSystem](https://pydantic.dev/docs/ai/harness/filesystem/#telemetry), [Shell](https://pydantic.dev/docs/ai/harness/shell/#telemetry), [Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#telemetry), [Sub-agents](https://pydantic.dev/docs/ai/harness/subagents/), [Tool Output Limits](https://pydantic.dev/docs/ai/harness/tool-output-limits/), and [Repair Tool Arguments](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/#telemetry). Its own work is a retry guard that turns an exhausted retry budget into a failed tool call with steering, which shows in core's tool spans, and a `UserWarning` when it is used with a `FallbackModel`.
 
 `BenchmarkInstructions` adds no spans either: on an instrumented run its guidance appears with the other instructions.

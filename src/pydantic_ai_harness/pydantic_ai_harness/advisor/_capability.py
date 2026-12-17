@@ -13,6 +13,7 @@ from typing_extensions import TypeIs, deprecated
 from pydantic_ai import Agent
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, ModelSelection, NativeOrLocalTool, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import AbstractModel, KnownModelName, Model, ModelRequestContext, parse_model_id
@@ -472,6 +473,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
                     conversation_id=ctx.conversation_id,
                     usage=ctx.usage,
                     usage_limits=limits,
+                    capabilities=parent_instrumentation(ctx),
                 ),
                 ctx.usage_limits,
                 ctx.usage,

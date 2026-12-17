@@ -23,7 +23,7 @@ The check only runs where a banner is shown, which in practice means on a develo
 
 The request is made in a background thread with a 5 second timeout, and never delays or fails an agent run.
 
-[Pax](harness/pax.md), the coding agent for your terminal, uses the same check for the update status in its status row and **About Pax** menu when it's installed with `uv tool`, under the same limits: only after a banner has announced the check, and only when no banner or Pax made it in the last 24 hours, so one request per user cache directory per day covers both. Pax's other update lookups, including every `/update` and `pax update` install, ask PyPI (or, on its `main` update channel, GitHub) directly. With the check turned off, Pax never looks for an update on its own, and asks PyPI or GitHub only when you run `/update` or `pax update`, or open **About Pax** (**Settings > About** in the web UI).
+[Pax](harness/pax.md), the coding agent for your terminal, uses the same check for the update status in its status row and **About Pax** menu when it's installed with `uv tool`, under the same limits: only after a banner has announced the check, and only when no banner or Pax made it in the last 24 hours, so one request per user cache directory per day covers both. Pax doesn't show Pydantic AI's banner, so its own launch banner shows the same announcement on its first run. Pax's other update lookups, including every `/update` and `pax update` install, ask PyPI (or, on its `main` update channel, GitHub) directly. With the check turned off, Pax never looks for an update on its own, and asks PyPI or GitHub only when you run `/update` or `pax update`, or open **About Pax** (**Settings > About** in the web UI).
 
 ### What the request contains
 

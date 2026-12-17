@@ -13,6 +13,17 @@ uv.lock                   @DouweM @adtyavrdhn @mpfaffenberger @dsfaccini
 
 # GitHub config: workflows, actions, scripts and everything else under `.github/`
 /.github/                 @dsfaccini
+# except the API compatibility waivers, which have no owner
+/.github/api-compatibility-waivers/
+
+# Agent instructions and config, after the scopes above because the last matching pattern wins
+CLAUDE.md                 @dsfaccini
+AGENTS.md                 @dsfaccini
+agent_docs/               @dsfaccini
+/.agents/                 @dsfaccini
+/.claude/                 @dsfaccini
+/.gemini/                 @dsfaccini
+/.macroscope/             @dsfaccini
 
 # This file, after `/.github/` because the last matching pattern wins.
 # The lead maintainers review it too, so every ownership change is seen.

@@ -39,7 +39,7 @@ from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore
 
 T = TypeVar('T')
 
-_FORMAT_VERSION = f'2 pydantic-ai {pydantic_ai_version} pydantic-ai-harness {harness_version()}'
+_FORMAT_VERSION = f'3 pydantic-ai {pydantic_ai_version} pydantic-ai-harness {harness_version()}'
 """Stored with each indexed run, so an upgrade rebuilds rows tokenized and hashed by other code.
 
 Bump the leading number when the rows, the rendering or the dedup keys change without a release.

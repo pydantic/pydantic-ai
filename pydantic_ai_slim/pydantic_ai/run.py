@@ -20,6 +20,7 @@ from pydantic_graph.step import NodeStep
 
 from . import (
     _agent_graph,
+    _run_user,
     _utils,
     exceptions,
     messages as _messages,
@@ -358,6 +359,15 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         result.__dict__['_workspace'] = self._graph_run.deps.workspace
         return result
 
+    @property
+    def workspace(self) -> Workspace:
+        """The [`Workspace`][pydantic_ai.workspaces.Workspace] this run works in, chosen before its first request.
+
+        It is the workspace tools use through `ctx.workspace`, and [`result`][pydantic_ai.agent.AgentRun.result]
+        carries the same object once the run ends. A run without a workspace has a placeholder.
+        """
+        return self._graph_run.deps.workspace
+
     def all_messages(self) -> list[_messages.ModelMessage]:
         """Return all messages for the run so far.
 
@@ -540,6 +550,24 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         ],
         events_handler: EventStreamHandler[AgentDepsT] | None = None,
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
+        """Run the post-stream portion of the node lifecycle with this run's `user_id` bound, as `_run_node_with_hooks` does."""
+        try:
+            with _run_user.bind_user_id(self.ctx.state.user_id):
+                return await self._wrap_and_advance_streaming_unbound(run_context, node, step_fn, events_handler)
+        finally:
+            # See _node_error: cached tracebacks must not retain this run or bound callbacks.
+            del self, run_context, node, step_fn, events_handler
+
+    async def _wrap_and_advance_streaming_unbound(
+        self,
+        run_context: RunContext[AgentDepsT],
+        node: _agent_graph.AgentNode[AgentDepsT, Any],
+        step_fn: Callable[
+            [_agent_graph.AgentNode[AgentDepsT, Any]],
+            Awaitable[_agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]],
+        ],
+        events_handler: EventStreamHandler[AgentDepsT] | None = None,
+    ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
         """Run the post-stream portion of the node lifecycle.
 
         This is the documented `run_stream()` exception to wrap-outermost ordering:
@@ -587,6 +615,27 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         return result
 
     async def _run_node_with_hooks(
+        self,
+        node: _agent_graph.AgentNode[AgentDepsT, Any],
+        step_fn: Callable[
+            [_agent_graph.AgentNode[AgentDepsT, Any]],
+            Awaitable[_agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]],
+        ],
+        events_handler: EventStreamHandler[AgentDepsT] | None = None,
+    ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
+        """Run the node's lifecycle with this run's `user_id` as what a run started from it inherits.
+
+        Bound for the node alone rather than for the run's lifetime, so interleaved runs, or one driven from
+        another task, each start nested runs as their own user.
+        """
+        try:
+            with _run_user.bind_user_id(self.ctx.state.user_id):
+                return await self._run_node_with_hooks_unbound(node, step_fn, events_handler)
+        finally:
+            # See _node_error: cached tracebacks must not retain this run or bound callbacks.
+            del self, node, step_fn, events_handler
+
+    async def _run_node_with_hooks_unbound(
         self,
         node: _agent_graph.AgentNode[AgentDepsT, Any],
         step_fn: Callable[

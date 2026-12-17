@@ -14,7 +14,12 @@ import anyio
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    WrapRunHandler,
+    durable_operation,
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
@@ -22,12 +27,15 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
+from pydantic_ai_harness._report_delivery import enqueue_while_open
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
     stacklevel_past_positional_shim,
+    warn_argument_renamed,
 )
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
+from pydantic_ai_harness.permissions._capability import CarriedLayer, carried_layers
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
     DynamicAgentSpec,
@@ -37,11 +45,11 @@ from pydantic_ai_harness.sub_agents._control import (
 from pydantic_ai_harness.sub_agents._deferred import DeferredStateStore, InMemoryDeferredStateStore
 from pydantic_ai_harness.sub_agents._disk import AgentOverride, DiskDefinition, load_definitions
 from pydantic_ai_harness.sub_agents._models import ModelOption, as_option, model_label, validate_restriction
+from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 from pydantic_ai_harness.sub_agents._tasks import (
     RUN_OWNER,
     DelegationTask,
     DelegationTasks,
-    enqueue_while_open,
     isolated,
     run_owned,
 )
@@ -89,6 +97,14 @@ _SELF_DESCRIPTION = (
     'Use it to hand off a self-contained part of the work.'
 )
 """How the running agent is described in the prompt listing when `include_self` is on."""
+
+
+class _Unset:
+    """`SubAgents.tool_retries` when not passed: `None` is one of its values."""
+
+
+_UNSET = _Unset()
+_DEFAULT_MAX_RETRIES = 2
 
 _MERGEABLE_FIELDS = frozenset({'agents', 'models', 'include_self'})
 """The only fields a merge composes: the roster (including whether it lists the running agent),
@@ -162,6 +178,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     )
     ```
     """
+
+    telemetry_namespace = 'sub_agents'
 
     agents: Sequence[SubAgent[AgentDepsT]] = ()
     """The sub-agents to expose, each a `SubAgent` pairing an agent with its
@@ -252,7 +270,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     compose with another that does the same.
     """
 
-    tool_retries: int | None = 2
+    max_retries: int | None = _DEFAULT_MAX_RETRIES
     """Retries for the delegate tool -- how many extra attempts it gets after a
     sub-agent error before the parent run aborts. A sub-agent failure (e.g. it
     exhausts its own output retries) surfaces to the parent as a tool retry it
@@ -261,6 +279,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     not total ones. Defaults to `2` (pydantic-ai's per-tool default is `1`) so a
     repeated flaky sub-agent does not abort the parent run on its first repeat;
     set `None` to inherit the parent agent's default tool retries instead."""
+
+    tool_retries: int | None | _Unset = field(default=_UNSET, repr=False)
+    """Deprecated: renamed to `max_retries`."""
 
     contain_errors: bool = False
     """Default for `SubAgent.contain_errors`: whether an unexpected sub-agent crash
@@ -406,6 +427,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     toolset and cleared per run in `wrap_run`."""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.tool_retries, _Unset):
+            if self.max_retries != _DEFAULT_MAX_RETRIES:
+                raise TypeError('Pass `max_retries` only: `tool_retries` is its deprecated name.')
+            warn_argument_renamed('SubAgents', 'tool_retries', 'max_retries', stacklevel=4)
+            self.max_retries, self.tool_retries = self.tool_retries, _UNSET
         if self.inherit_tools:
             warnings.warn(
                 '`SubAgents(inherit_tools=True)` is deprecated and will be removed in a future release. It passes '
@@ -822,7 +848,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             shared_capabilities=self.shared_capabilities,
             event_stream_handler=self.event_stream_handler,
             tool_name=self.tool_name,
-            tool_retries=self.tool_retries,
+            tool_retries=self.max_retries,
             contain_errors=self.contain_errors,
             call_counts=self._call_counts,
             models=self._menu,
@@ -850,11 +876,21 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         spec: DynamicAgentSpec | None,
         level: int,
         managed: bool = False,
+        **overrides: TaskAuthority | list[CarriedLayer],
     ) -> RecordedDelegation:
-        """Run a delegation in a durable unit of its own, so recovery reuses its result."""
+        """Run a delegation in a durable unit of its own, so recovery reuses its result.
+
+        A `task_authority` a listener set, or the delegating run's managed layer, arrives as an override, so a
+        delegation that sets neither records the same input as before they existed, and an input recorded without
+        one replays without it.
+        """
         toolset = self._run_toolset if self._per_run else self._toolset
         assert toolset is not None, 'Only a capability with delegates offers the delegate tool.'
-        return await toolset._run_recorded(ctx, agent_name, task, model, spec, level, managed)  # pyright: ignore[reportPrivateUsage]
+        authority = overrides.get('task_authority')
+        layer = carried_layers(overrides.get('managed_layer', []))
+        return await toolset._run_recorded(  # pyright: ignore[reportPrivateUsage]
+            ctx, agent_name, task, model, spec, level, managed, authority if isinstance(authority, str) else None, layer
+        )
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

@@ -4,6 +4,7 @@ import ast
 import asyncio
 import copy
 import functools
+import hashlib
 import inspect
 import linecache
 import math
@@ -48,7 +49,7 @@ from typing import (
     get_origin,
     overload,
 )
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, unquote_plus, urlparse, urlsplit, urlunsplit
 
 import anyio
 from anyio.to_thread import run_sync
@@ -1284,7 +1285,7 @@ _MARKDOWN_FENCES_PATTERN = re.compile(r'```(?:\w+)?\r?\n(\{.*?\})\s*(?:\r?\n?```
 _MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
 
 
-def strip_markdown_fences(text: str) -> str:
+def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
     if text.startswith('{'):
         return text
 
@@ -1296,6 +1297,12 @@ def strip_markdown_fences(text: str) -> str:
         match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
         if match:
             return match.group(1)
+        # While a still-open fenced response is streaming there is no closing fence yet, so with `allow_partial`
+        # return the partial JSON so consumers can validate it incrementally. Only a single opening counts as a
+        # stream in progress: with more than one, the partial JSON would also capture text after the object, so
+        # leave such text alone.
+        if allow_partial and not _MARKDOWN_FENCE_OPENING_PATTERN.search(text, opening.end()):
+            return text[opening.end() - 1 :]
 
     return text
 
@@ -1409,29 +1416,61 @@ def is_provider_file_url(url: str) -> bool:
     `http(s)` URL on a host in `_PROVIDER_FILE_HOSTS` or a subdomain of one, compared case-insensitively in its IDNA
     form. A URL that can't be parsed, or whose host has no IDNA form or is longer than a DNS name can be, matches too.
     """
+    host = _comparable_http_host(url)
+    return host is None or _on_any_host(host, _PROVIDER_FILE_HOSTS)
+
+
+_YOUTUBE_HOSTS = ('youtube.com', 'youtu.be')
+"""Hosts whose videos `GoogleModel` sends to Google as a `file_uri` for Google to fetch.
+
+Broader than `VideoUrl.is_youtube`, which matches four exact hosts: on Google Cloud every `FileUrl` without
+`force_download` is sent as a `file_uri`, so any subdomain or spelling of these hosts is matched here.
+"""
+
+
+def is_youtube_url(url: str) -> bool:
+    """Whether `url` is an `http(s)` URL on a YouTube host or a subdomain of one, compared as `is_provider_file_url` does.
+
+    `GoogleModel` sends a YouTube video to Google as a `file_uri`, and on Google Cloud, Google fetches it with the
+    application's credentials. So a client-submitted one is kept only when the application opts in, like a provider
+    file URL. A URL `is_provider_file_url` matches because its host can't be compared isn't matched here.
+    """
+    host = _comparable_http_host(url)
+    return host is not None and _on_any_host(host, _YOUTUBE_HOSTS)
+
+
+def _comparable_http_host(url: str) -> str | None:
+    """The host of an `http(s)` URL, lower-cased in its IDNA form without a trailing dot.
+
+    `None` when there is none to compare: a URL that can't be parsed, one whose scheme isn't `http` or `https` or that
+    has no host, or one whose host has no IDNA form or is longer than a DNS name can be.
+    """
     try:
         parsed = urlparse(url)
         host = parsed.hostname
     except ValueError:
-        return True
+        return None
     if parsed.scheme.lower() not in ('http', 'https') or not host or '\\' in parsed.netloc:
-        return True
+        return None
     # Each character of a DNS name takes at most 12 characters percent-encoded (4 UTF-8 bytes), so a longer host is
     # rejected before decoding copies it.
     if len(host) > 12 * _MAX_HOST_LENGTH:
-        return True
+        return None
     host = unquote(host)
     if len(host) > _MAX_HOST_LENGTH:
         # No longer than a DNS name can be, and the IDNA codec's time grows faster than the host's length.
-        return True
+        return None
     try:
         # The IDNA form, so a host written with full-width letters or an ideographic full stop compares as the
         # host it resolves to.
         host = host.encode('idna').decode('ascii')
     except UnicodeError:
-        return True
-    host = host.rstrip('.').lower()
-    return any(host == known or host.endswith(f'.{known}') for known in _PROVIDER_FILE_HOSTS)
+        return None
+    return host.rstrip('.').lower()
+
+
+def _on_any_host(host: str, known_hosts: tuple[str, ...]) -> bool:
+    return any(host == known or host.endswith(f'.{known}') for known in known_hosts)
 
 
 def host_derived_id(url: str) -> str | None:
@@ -1622,3 +1661,41 @@ def atomic_write_bytes(path: Path, content: bytes) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+_REDACTED_QUERY_VALUE = re.compile(r'REDACTED-[0-9a-f]{8}')
+
+
+def redact_url(url: str) -> str:
+    """`url` without its user info and with every query value replaced, so it can be recorded or printed.
+
+    Each query value becomes `REDACTED-` and a short digest of its key and value, so that endpoints that differ
+    only in a query value stay distinct. A value already in the `REDACTED-<8 hex>` form is left as is, so a URL
+    read back from history isn't digested twice.
+
+    The path and a fragment are kept. A URL with neither user info nor a query is returned unchanged. One too
+    malformed to split, which may contain user info or a query, becomes `REDACTED`.
+    """
+    # This runs for every response, so most URLs are passed over without being parsed.
+    if '@' not in url and '?' not in url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # a malformed stored URL, such as an unclosed IPv6 bracket, with parts we can't tell apart
+        return 'REDACTED'
+    if '@' not in parts.netloc and not parts.query:
+        return url
+    params: list[str] = []
+    for param in parts.query.split('&'):
+        key, separator, value = param.partition('=')
+        if not separator:  # a parameter without `=` is all value
+            key, value = '', param
+        if param and not _REDACTED_QUERY_VALUE.fullmatch(value):
+            # Bytes that aren't valid UTF-8 stay apart rather than all becoming U+FFFD, and a lone surrogate
+            # doesn't make `encode` raise.
+            unquoted_key = unquote_plus(key, errors='surrogateescape')
+            unquoted_value = unquote_plus(value, errors='surrogateescape')
+            hashed = f'pydantic-ai provider_url v1\0{unquoted_key}={unquoted_value}'.encode(errors='surrogatepass')
+            value = f'REDACTED-{hashlib.sha256(hashed).hexdigest()[:8]}'
+        params.append(f'{key}{separator}{value}')
+    return urlunsplit(parts._replace(netloc=parts.netloc.rpartition('@')[2], query='&'.join(params)))

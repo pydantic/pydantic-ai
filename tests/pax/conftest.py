@@ -16,10 +16,11 @@ from rich.style import Style
 from pydantic_ai import models
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.config import Settings, credential_store
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests.pax.cli_runner import CliRunner
 
 # Keep browser-only fixtures out of ordinary test collection.
-collect_ignore: list[str] = ['browser'] if os.environ.get('CLAI2_BROWSER_TESTS') != '1' else []
+collect_ignore: list[str] = ['browser'] if os.environ.get('PAX_BROWSER_TESTS') != '1' else []
 
 
 @pytest.fixture(scope='session')
@@ -42,7 +43,7 @@ class FakeGh:
         (self.state / host).write_text(token)
 
     def next_login(self, mode: str) -> None:
-        """`ok`, `fail`, `hang` (after the code), `silent` (before it), `early`, `no-token`, or `stall-token` (then `auth token` hangs)."""
+        """`ok`, `fail`, `hang` (after the code), `stubborn` (`hang`, ignoring SIGTERM), `silent` (before it), `early`, `no-token`, `stall-token` (then `auth token` hangs), or `daemon` (`ok`, leaving a child holding the output open; its PID is in `daemon`)."""
         (self.state / 'login').write_text(mode)
 
     def hang_on_token(self) -> None:
@@ -70,6 +71,12 @@ def fake_gh(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monkey
 
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.OPEN_BROWSER', open_browser)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def no_version_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn the version check off: announcing it writes the developer's own cache and marks the worker as announced."""
+    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
 
 
 @pytest.fixture(autouse=True)
@@ -119,6 +126,12 @@ def runtime_directory(runtime_root: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
     directory = Path(mkdtemp(prefix='r-', dir=runtime_root))
     monkeypatch.setenv('XDG_RUNTIME_DIR', str(directory))
     return directory
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> SettingsStore:
+    """A session's settings database, in this test's own folder."""
+    return SettingsStore(tmp_path / 'store.db')
 
 
 @pytest.fixture(autouse=True)

@@ -11,7 +11,7 @@ from pydantic import ConfigDict, PydanticSchemaGenerationError, TypeAdapter, wit
 from temporalio import activity, workflow
 from temporalio.workflow import ActivityConfig
 
-from pydantic_ai import ModelMessage, ModelResponse, models
+from pydantic_ai import ModelMessage, ModelResponse, _run_user, models
 from pydantic_ai._context_size import mark_context_window
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context
@@ -206,8 +206,11 @@ class TemporalModel(WrapperModel):
                     agent=self._agent,
                 )
             model_for_request = self._resolve_model_id(params.model_id, run_context)
-            # An old payload carries no context, and then none is current, as before.
-            with set_current_run_context(run_context):
+            # An old payload carries no context, and then none is current, as before. Bound like
+            # `request_activity`, so the cancel goes out for the run's user (say, as the Gateway's end-user
+            # header); an old payload carries no user either.
+            user_id = None if run_context is None else run_context.user_id
+            with set_current_run_context(run_context), _run_user.bind_user_id(user_id):
                 async with managed_model_scope(
                     model_for_request, owned=not self._is_registered_model(model_for_request)
                 ) as active_model:

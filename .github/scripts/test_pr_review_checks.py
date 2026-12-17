@@ -47,6 +47,8 @@ def test_content_only_change_selects_nothing() -> None:
         'uv.lock',
         'pydantic_ai_slim/pyproject.toml',
         '.github/scripts/pydantic-ai-runner.lock',
+        '.github/aw/actions-lock.json',
+        '.github/workflows/actions.lock',
         'tests/ui_roundtrip/package-lock.json',
     ],
 )
@@ -106,7 +108,6 @@ def test_telemetry_check_owns_the_version_check() -> None:
     [
         ('pydantic_ai_slim/pydantic_ai/messages.py', 'ui'),
         ('pydantic_ai_slim/pydantic_ai/realtime/_utils.py', 'url-fetch'),
-        ('.github/scripts/agent_provider_health.py', 'telemetry'),
     ],
 )
 def test_joint_path_runs_its_check_and_the_general_check(path: str, check: str) -> None:

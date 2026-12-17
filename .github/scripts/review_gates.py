@@ -9,6 +9,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -308,7 +309,21 @@ def review_verdicts(
     resolved: set[int],
 ) -> dict[ReviewGate, Verdict]:
     """Apply the `.github/` change gate and the size-dependent review bar to a live metadata snapshot."""
-    verdicts: dict[ReviewGate, Verdict] = {'douwebot': Verdict(), 'github-dir': github_dir_change(github, pull)}
+    return {
+        'douwebot': douwebot_verdict(github, pull, reviews, comments, resolved),
+        'github-dir': github_dir_change(github, pull),
+    }
+
+
+def douwebot_verdict(
+    github: ReviewGitHub,
+    pull: ReviewPullRequest,
+    reviews: list[Review],
+    comments: list[ReviewComment],
+    resolved: set[int],
+) -> Verdict:
+    """Apply the size-dependent review bar: the size label checks, then the clean douwebot approval."""
+    verdict = Verdict()
     size = github.size(pull)
     size_labels = {label.name for label in pull.labels if label.name.startswith('size:')}
     if not size_labels:
@@ -318,21 +333,15 @@ def review_verdicts(
             if pull.head.repo.id == pull.base.repo.id
             else 'PR Bots skips fork PRs. A maintainer recreates the change as a same-repository PR.'
         )
-        verdicts['douwebot'].failures.append(f'No size label (computed `{size}`): {next_step}')
-        return verdicts
+        verdict.failures.append(f'No size label (computed `{size}`): {next_step}')
+        return verdict
     if size_labels != {size}:
-        verdicts['douwebot'].failures.append(
-            f'Expected exactly the recomputed `{size}` label; found {sorted(size_labels)!r}.'
-        )
-        return verdicts
+        verdict.failures.append(f'Expected exactly the recomputed `{size}` label; found {sorted(size_labels)!r}.')
+        return verdict
     if size == 'size: S':
-        verdicts['douwebot'].summary.append(
-            'Size S: automated review enforcement is skipped; the manual merge bar still applies.'
-        )
-        return verdicts
-
-    verdicts['douwebot'] = douwebot_approval(github, pull, reviews, comments, resolved)
-    return verdicts
+        verdict.summary.append('Size S: automated review enforcement is skipped; the manual merge bar still applies.')
+        return verdict
+    return douwebot_approval(github, pull, reviews, comments, resolved)
 
 
 def is_protected(path: str) -> bool:
@@ -426,6 +435,22 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
     ]
 
 
+def _douwebot_body_failures(review: Review, marker: re.Match[str]) -> list[str]:
+    """Why the body of marked douwebot review `review` isn't a clean one, if it isn't."""
+    failures: list[str] = []
+    body = review.body[: marker.start()]
+    if (engine := marker[3]) in REVIEW_ENGINES:
+        attributions = (REVIEW_ENGINES[engine], *EARLIER_REVIEW_ATTRIBUTIONS.get(engine, ()))
+        suffix = next((f'\n\n{text}' for text in attributions if body.endswith(f'\n\n{text}')), None)
+        if suffix:
+            body = body[: -len(suffix)]
+        else:
+            failures.append('Douwebot review engine attribution is missing.')
+    if body not in REVIEW_BODIES.values() or (review.state == 'APPROVED' and body != APPROVAL_BODY):
+        failures.append('Douwebot has discussion findings on this head.')
+    return failures
+
+
 def douwebot_approval(
     github: ReviewGitHub,
     pull: ReviewPullRequest,
@@ -439,7 +464,8 @@ def douwebot_approval(
     marker head, or `original_commit_id` when the parent is unavailable or unmarked.
 
     An optional inline finding on a verified approval stops blocking once its review thread
-    is resolved, given by the thread root ids in `resolved`. Every other finding blocks.
+    is resolved, given by the thread root ids in `resolved`. The body findings of a review a maintainer
+    dismissed (`DISMISSED`) are set aside. Every other finding blocks.
     """
     verdict = Verdict()
     own_reviews: list[Review] = []
@@ -450,16 +476,10 @@ def douwebot_approval(
         marker = DOUWEBOT_MARKER.search(review.body)
         if marker and marker[2] == pull.head.sha:
             marked_ids.add(review.id)
-            body = review.body[: marker.start()]
-            if (engine := marker[3]) in ('claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'):
-                attributions = (REVIEW_ENGINES[engine], *EARLIER_REVIEW_ATTRIBUTIONS.get(engine, ()))
-                suffix = next((f'\n\n{text}' for text in attributions if body.endswith(f'\n\n{text}')), None)
-                if suffix:
-                    body = body[: -len(suffix)]
-                else:
-                    verdict.failures.append('Douwebot review engine attribution is missing.')
-            if body not in REVIEW_BODIES.values() or (review.state == 'APPROVED' and body != APPROVAL_BODY):
-                verdict.failures.append('Douwebot has discussion findings on this head.')
+            # A maintainer who dismisses a review sets its body findings aside. Every other review on the head,
+            # including one a later clean run followed, still counts.
+            if review.state != 'DISMISSED':
+                verdict.failures.extend(_douwebot_body_failures(review, marker))
             if github.verified_review_run(int(marker[1]), pull.head.sha):
                 own_reviews.append(review)
 
@@ -733,13 +753,41 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[CarriedPull]:
     return carried
 
 
-def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, str], url: str) -> int:
-    """Judge the `.github/` changes of every pull request that the merge group commit carries.
+def _live_review_verdicts(
+    queued: ReviewGitHub, pull: ReviewPullRequest, number: int
+) -> tuple[Verdict, Verdict, bool, ReviewPullRequest]:
+    """The `douwebot` and `dispositions` verdicts for a queued pull request, from one consistent read of its reviews.
 
-    Each pull request is judged with the rule at admission, against the base branch the queue merges into. The other
-    review requirements are enforced before admission.
+    Also returns the pull request read they were judged on, so the `.github/` verdict can use the same snapshot.
+    """
+    for _ in range(3):
+        reviews, comments, resolved = queued.reviews(), queued.review_comments(), queued.resolved_comment_ids()
+        approval = douwebot_verdict(queued, pull, reviews, comments, resolved)
+        dispositioned, lookup_failed = _disposition_verdict(queued, pull, reviews, comments, resolved)
+        # As at admission, a review, finding or thread resolution that lands during the reads must not let the group
+        # commit pass on an old snapshot: nothing re-judges the group commit afterwards.
+        latest = queued.pull_request()
+        if (
+            latest == pull
+            and queued.reviews() == reviews
+            and queued.review_comments() == comments
+            and queued.resolved_comment_ids() == resolved
+        ):
+            return approval, dispositioned, lookup_failed, pull
+        pull = latest
+    raise GateError(f'#{number} changed repeatedly while evaluating its reviews; retry the gate.')
+
+
+def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, str], url: str) -> int:
+    """Judge every pull request that the merge group commit carries.
+
+    Each pull request is judged with the rules at admission: the `.github/` changes against the base branch the queue
+    merges into, and, for a pull request still open, the clean douwebot approval and the finding dispositions on its
+    current head, read live because a status from admission can be stale by now.
     """
     verdict = Verdict()
+    douwebot = Verdict()
+    dispositions = Verdict()
     failed = False
     try:
         queue = github.merge_queue(QUEUE_BASE)
@@ -767,6 +815,14 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
             elif pull.state != 'open':
                 verdict.failures.append(f'#{number} is closed without merging.')
             else:
+                approval, dispositioned, lookup_failed, pull = _live_review_verdicts(queued, pull, number)
+                failed = failed or lookup_failed
+                for gate_verdict, result in (
+                    (douwebot, approval),
+                    (dispositions, dispositioned),
+                ):
+                    gate_verdict.summary += [f'#{number}: {line}' for line in result.summary]
+                    gate_verdict.failures += [f'#{number}: {line}' for line in result.failures]
                 files = queued.changed_files()
                 result = github_dir_change(queued, pull, files)
                 verdict.summary += [f'#{number}: {line}' for line in result.summary]
@@ -800,10 +856,11 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                             )
     except (GateError, ValidationError, OSError) as error:
         failed = True
-        verdict.failures.append(f'{type(error).__name__}: {error}')
-    for gate in ('douwebot', 'dispositions'):
-        github.status(group, gate, 'success', 'Admission-only review gate; merge-group evaluation skipped.', url)
-    publish_verdicts(github, group, {'github-dir': verdict}, env, url)
+        for gate_verdict in (verdict, douwebot, dispositions):
+            gate_verdict.failures.append(f'{type(error).__name__}: {error}')
+    publish_verdicts(
+        github, group, {'github-dir': verdict, 'douwebot': douwebot, 'dispositions': dispositions}, env, url
+    )
     return int(failed)
 
 
@@ -950,6 +1007,23 @@ def merge_protected_files(remote: str, number: int, head_sha: str, before: str, 
                 if is_protected(path):
                     files[path] = f'{mode} {blob}'
         return files
+
+
+# Seconds to wait before each retry of a status POST: three attempts in all.
+STATUS_RETRY_DELAYS = (2.0, 5.0)
+# What `gh api` reports, lowercased, for an empty reply, a server error, a dropped connection or a timeout.
+TRANSIENT_STATUS_ERRORS = (
+    'unexpected end of json input',
+    'http 500',
+    'http 502',
+    'http 503',
+    'http 504',
+    'connection reset',
+    'eof',
+    'timeout',
+    'timed out',
+)
+_sleep = time.sleep
 
 
 class ReviewGhCli(GhCli):
@@ -1188,15 +1262,24 @@ class ReviewGhCli(GhCli):
             'description': description,
             'target_url': url,
         }
-        self._api(
-            '--method',
-            'POST',
-            '--input',
-            '-',
-            f'{self._repo}/statuses/{head}',
-            input=json.dumps(payload),
-            token=self._status_token,
-        )
+        # A status POST is idempotent, so a transient failure is safe to retry; a gate left `pending` blocks merges.
+        for delay in (*STATUS_RETRY_DELAYS, None):
+            try:
+                self._api(
+                    '--method',
+                    'POST',
+                    '--input',
+                    '-',
+                    f'{self._repo}/statuses/{head}',
+                    input=json.dumps(payload),
+                    token=self._status_token,
+                )
+            except GateError as error:
+                if delay is None or not any(marker in str(error).lower() for marker in TRANSIENT_STATUS_ERRORS):
+                    raise
+                _sleep(delay)
+            else:
+                return
 
 
 def verify_merge_group(

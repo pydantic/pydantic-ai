@@ -7,6 +7,7 @@ import httpx2
 import pytest
 from inline_snapshot import snapshot
 
+import pydantic_ai.models
 from pydantic_ai import Agent, AudioUrl, DocumentUrl, ImageUrl, VideoUrl
 from pydantic_ai.images.base import ImageGenerationInput, ImageGenerationModel
 from pydantic_ai.images.result import ImageGenerationResult
@@ -485,3 +486,29 @@ async def test_download_item_no_content_type(disable_ssrf_protection_for_vcr: No
     )
     assert downloaded_item['data_type'] == 'text/markdown'
     assert downloaded_item['data'] == IsStr()
+
+
+async def test_a_file_url_download_refuses_local_urls_unless_opted_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `FileUrl` reaches `safe_download` with `allow_local=False` unless its `force_download` asks for local."""
+    allow_local_calls: list[bool] = []
+
+    async def record(url: str, **kwargs: object) -> httpx2.Response:
+        allow_local_calls.append(kwargs['allow_local'] is True)
+        return httpx2.Response(
+            200,
+            content=b'downloaded',
+            headers={'content-type': 'text/plain'},
+            request=httpx2.Request('GET', url),
+        )
+
+    monkeypatch.setattr(pydantic_ai.models, 'safe_download', record)
+
+    with _open_request_download_budget():
+        await download_item(ImageUrl(url='http://example.com/a.txt', media_type='text/plain'), data_format='text')
+    with _open_request_download_budget():
+        await download_item(
+            ImageUrl(url='http://example.com/a.txt', media_type='text/plain', force_download='allow-local'),
+            data_format='text',
+        )
+
+    assert allow_local_calls == [False, True]

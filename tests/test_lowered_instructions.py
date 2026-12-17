@@ -14,6 +14,7 @@ import json
 import pickle
 import warnings
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 import pydantic_core
@@ -22,15 +23,27 @@ from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import Capability, CombinedCapability, Hooks, ModelFallback, PrefixTools
+from pydantic_ai.capabilities import (
+    AgentInstructions,
+    Capability,
+    CombinedCapability,
+    DynamicCapability,
+    Hooks,
+    ModelFallback,
+    PrefixTools,
+)
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
+    AgentInstructionSource,
     Authority,
     CapabilityInstructionSource,
     CapabilitySource,
     CompactionPart,
+    InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionDigest,
     InstructionId,
+    InstructionPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -41,6 +54,7 @@ from pydantic_ai.messages import (
     TextContent,
     TextPart,
     ToolCallPart,
+    ToolsetInstructionSource,
     UserPromptPart,
     sanitize_messages,
 )
@@ -300,6 +314,69 @@ async def test_a_lowered_mcp_servers_instructions_are_framed_data():
     ]
 
 
+@dataclass
+class _DelegatingCombined(CombinedCapability[None]):
+    """A container that takes `get_instructions` over, which routes its lowered children through the replacement check."""
+
+    def get_instructions(self) -> AgentInstructions[None] | None:
+        return super().get_instructions()
+
+
+async def test_a_code_configured_mcp_server_beside_a_lowered_capability_stays_in_the_instructions(tmp_path: Path):
+    """Beside a lowered workspace, under a root that takes `get_instructions` over, the application's own server keeps its instructions in the prefix, with no warning."""
+    pytest.importorskip('fastmcp.server')
+    from fastmcp import FastMCP
+
+    from pydantic_ai.capabilities import MCP, LocalWorkspace
+
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    server = FastMCP('docs-server', instructions='Always search the docs first.')
+    root = _DelegatingCombined([MCP(local=server, id='docs'), LocalWorkspace(tmp_path, authority='none')])
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE), deps_type=type(None), instructions='Be brief.', capabilities=[root]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await agent.run('hi')
+
+    assert received.instructions == snapshot(
+        [
+            """\
+Be brief.
+
+<pyai:context id="toolset:docs">
+Always search the docs first.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+"""
+        ]
+    )
+    request = result.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert [part for part in request.parts if not isinstance(part, UserPromptPart)] == snapshot(
+        [
+            InstructionBaselinePart(
+                instructions=[
+                    InstructionDigest(
+                        id=InstructionId(source=AgentInstructionSource()),
+                        content_hash='213c22ed7234eb11116e1e88f314c73cb3a019b5c87fe224b6ce5665bd9ec50e',
+                    ),
+                    InstructionPart(
+                        content='Always search the docs first.',
+                        on_change='append',
+                        id=InstructionId(source=ToolsetInstructionSource(id='docs')),
+                    ),
+                ]
+            )
+        ]
+    )
+
+
 async def test_a_capability_without_an_id_states_its_block_under_its_class():
     received = Received()
 
@@ -428,6 +505,27 @@ def test_a_stored_authority_that_is_not_a_level_is_rejected_as_before():
         with pytest.raises(ValidationError) as error:
             adapter.validate_python(stored)
         assert [detail['type'] for detail in error.value.errors()] == ['literal_error']
+
+
+def test_a_part_that_already_has_a_source_is_loaded_as_it_is():
+    """Only a stored mapping with `authority` and no `source` is translated; a part or a mapping with a source isn't.
+
+    Unit-tested: a cassette records provider requests, not how a part is built, dumped or validated.
+    """
+    part = InstructionDeltaPart(
+        id=InstructionId(CapabilityInstructionSource('mcp')),
+        content='Note.',
+        source=CapabilitySource(capability_id='mcp', authority='none'),
+    )
+    adapter = TypeAdapter(InstructionDeltaPart)
+
+    assert adapter.validate_python(part) == part
+    # A dump always carries the derived `authority` for older readers, so drop it to store a source-only mapping.
+    stored = adapter.dump_python(part)
+    del stored['authority']
+    loaded = adapter.validate_python(stored)
+    assert loaded == part
+    assert loaded.authority == 'none'
 
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
@@ -758,6 +856,37 @@ async def test_a_lowered_deferred_capability_states_its_instructions_as_framed_d
     agent = Agent(
         FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[plugin.with_authority('none')]
     )
+    result = await agent.run('Hi')
+
+    assert statements(result.all_messages()) == [
+        InstructionDeltaPart(
+            id=InstructionId(CapabilityInstructionSource('plugin')),
+            content='Plugin note.',
+            source=CapabilitySource(capability_id='plugin', authority='none'),
+        )
+    ]
+    assert last_request_texts(received.messages[-1])[-1] == (
+        '<capability_instructions>Plugin note.</capability_instructions>'
+    )
+    assert not any('Plugin note.' in (instructions or '') for instructions in received.instructions)
+
+
+@pytest.mark.parametrize('per_run_step', [False, True])
+async def test_a_lowered_dynamic_capabilitys_deferred_child_states_its_instructions_as_framed_data(per_run_step: bool):
+    received = Received()
+    responses = [ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'plugin'}, tool_call_id='load')])]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        received.messages.append(messages)
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    def plugin(ctx: RunContext[None]) -> Capability[None]:
+        # A fresh instance each call: per step, the refreshed capability must keep the lowered authority too.
+        return Capability(id='plugin', defer_loading=True, description='A plugin.', instructions='Plugin note.')
+
+    dynamic = DynamicCapability[None](plugin, per_run_step=per_run_step).with_authority('none')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[dynamic])
     result = await agent.run('Hi')
 
     assert statements(result.all_messages()) == [

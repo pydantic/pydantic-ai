@@ -61,7 +61,7 @@ The parts, from the run outward:
 
 ### Search and memory
 
-- **`ConversationSearch` reads history that `StepPersistence` stored, through a `HistorySource`** (`SnapshotHistorySource`). Over that source it writes nothing. It indexes inherited history under the run that first persisted it, and bounds each search (`max_scanned_messages`, query length and term limits) because ranking runs on the event loop (#10749, #14882). It has no `ConversationStore` source yet.
+- **`ConversationSearch` reads saved history through a `HistorySource` or a `SearchableHistorySource`.** `ConversationStoreHistorySource` is the lead source for a `ConversationStore`; `SnapshotHistorySource` serves runs recorded with `StepPersistence`. Neither writes anything. It indexes inherited history under the run that first persisted it, and bounds each search (`max_scanned_messages`, query length and term limits) because ranking runs on the event loop (#10749, #14882). `ConversationStoreHistorySource` searches a `ConversationStore` through its public reads: the head line of each record in the owner scope it was built with, writing nothing (#16586).
 - **`SqliteIndexedHistorySource` is the opt-in indexed source for `SqliteStepStore`.** A search writes `conversation_search_*` tables and triggers into the step store's database, one trigger on `runs`, so deleting a run then needs FTS5. It ranks on a worker thread.
 - **`Memory` is a separate store, keyed by a namespace that application code resolves**, never the model (`memory/README.md`). Its snapshot is recorded in history once per run in which it changed, and sent unchanged after that (#10903). Run-start context goes before the prompt with `enqueue(placement='before_prompt')` (#14269). Workspace content below `'operator'` authority never reaches instructions (#11837). Store I/O inside capability tools runs as a `durable_operation` (#9832, #12415).
 
@@ -78,7 +78,7 @@ The parts, from the run outward:
 
 What this area owes them:
 
-- A `StatePart` round-trips through every backend unchanged and in position. A store must not deduplicate equal parts or messages within one history: each position gets its own entry, even when two messages share one stored JSON row (`ConversationEntry.id` docstring). No contract test pins this per backend yet.
+- A `StatePart` round-trips through every backend unchanged and in position. A store must not deduplicate equal parts or messages within one history: each position gets its own entry, even when two messages share one stored JSON row (`ConversationEntry.id` docstring). `ConversationStoreContract` pins one entry per position for a repeated message on every backend; the `StatePart` round trip has no contract test yet (#17799).
 - Sharing one database is already the convention: the harness backends and step stores use non-clashing names, and Pax keeps both in `sessions.db`. A `CapabilityStorage` backend could join that database the same way. No API or ruling defines that yet, so a PR that adds one is a design question.
 - Where `StepPersistence` and `ConversationStore` meet: both externalize media to a `MediaStore` with `step_persistence`'s keying and externalization code, and `step_persistence` has the importer from sessions to a store (`tests/harness/step_persistence/test_conversation_store_migration.py`). Neither reads the other's tables at run time.
 
