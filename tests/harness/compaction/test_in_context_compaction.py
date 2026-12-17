@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -440,21 +441,26 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert usage.requests == 2
         await assert_nothing_reserved(usage)
 
-    @pytest.mark.parametrize('reason', ['threshold', 'model_requested'])
-    async def test_releases_the_reservation_of_a_failed_record_request(self, reason: str):
+    @pytest.mark.parametrize(
+        ('reason', 'outcome'), [('threshold', nullcontext()), ('manual', pytest.raises(ModelAPIError))]
+    )
+    async def test_releases_the_reservation_of_a_failed_record_request(
+        self, reason: str, outcome: AbstractContextManager[object]
+    ):
         usage = RunUsage()
         agent = Agent(
             FunctionModel(Recorder(record=ModelAPIError('function', 'overloaded'))),
             capabilities=[InContextCompaction()],
         )
 
-        await agent.run(
-            'next',
-            message_history=history(),
-            compact={'reason': reason},
-            usage=usage,
-            usage_limits=UsageLimits(request_limit=5),
-        )
+        with outcome:
+            await agent.run(
+                'next',
+                message_history=history(),
+                compact={'reason': reason},
+                usage=usage,
+                usage_limits=UsageLimits(request_limit=5),
+            )
 
         await assert_nothing_reserved(usage)
 
