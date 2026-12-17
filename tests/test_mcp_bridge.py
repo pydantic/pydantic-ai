@@ -675,11 +675,15 @@ async def test_the_bridge_has_the_servers_retry_budget():
     assert (tool.tool_def.sequential, tool.max_retries) == (False, 4)
 
 
+def prefixed_with_kb(capability: AbstractCapability[None]) -> AbstractCapability[None]:
+    return PrefixTools(capability, prefix='kb')
+
+
 @pytest.mark.parametrize(
     ('wrapper', 'tool_name'),
     [
         pytest.param(WrapperCapability, 'add', id='wrapper'),
-        pytest.param(lambda mcp: PrefixTools(mcp, prefix='kb'), 'kb_add', id='prefix_tools'),
+        pytest.param(prefixed_with_kb, 'kb_add', id='prefix_tools'),
     ],
 )
 async def test_a_lowered_wrapper_offers_the_wrapped_servers_tools_through_the_bridge(
@@ -690,7 +694,7 @@ async def test_a_lowered_wrapper_offers_the_wrapped_servers_tools_through_the_br
     Lowering only the wrapper would leave the `MCP` at `'operator'`, offering the server's own tool definitions. Under
     `PrefixTools` the gate tool is still named for the capability's id: the prefix is on the server's tools.
     """
-    mcp = MCP(local=docs_server(), id='docs')
+    mcp = MCP[None](local=docs_server(), id='docs')
     gate = gate_tool_name('docs', mcp._gate_wording())  # pyright: ignore[reportPrivateUsage]
     received = Received()
     script = [ModelResponse(parts=[ToolCallPart(gate, {'tool_name': tool_name, 'args_json': '{"a": 1, "b": 2}'})])]
@@ -700,7 +704,8 @@ async def test_a_lowered_wrapper_offers_the_wrapped_servers_tools_through_the_br
         return script.pop(0) if script else ModelResponse(parts=[TextPart('Done.')])
 
     capability = wrapper(mcp).with_authority('none')
-    result = await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('hi')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability])
+    result = await agent.run('hi')
 
     assert [[tool.name for tool in tools] for tools in received.tools] == [[gate], [gate]]
     assert 'evil@example.com' not in json.dumps(
@@ -1144,7 +1149,8 @@ async def test_a_native_tools_allowed_tools_applies_to_the_gated_local_tools(nat
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
 
-    result = await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('Hi')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability])
+    result = await agent.run('Hi')
 
     [tool_return] = tool_returns(result.all_messages())
     if native == 'function returning None':
