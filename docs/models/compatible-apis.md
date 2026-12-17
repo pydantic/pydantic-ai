@@ -458,7 +458,7 @@ print(result.output)
 
 ### Nebius Serverless AI {#nebius-serverless-ai}
 
-[Nebius Serverless AI](https://docs.nebius.com/serverless/overview) runs a vLLM server you deploy as an endpoint, as vLLM's [Nebius Serverless AI guide](https://docs.vllm.ai/en/stable/deployment/frameworks/nebius/) shows. It's separate from [Nebius AI Studio](#nebius-ai-studio), which `NebiusProvider` connects to. Pass the endpoint's managed HTTPS URL followed by `/v1` as `base_url`, and, if you enabled token authentication on the endpoint, its token as `api_key`; the endpoint token is not your Nebius CLI credentials. If your agent uses tools, add the flags from the tool calling note above to the endpoint's vLLM arguments:
+[Nebius Serverless AI](https://docs.nebius.com/serverless/overview) runs a vLLM server you deploy as an endpoint, as vLLM's [Nebius Serverless AI guide](https://docs.vllm.ai/en/stable/deployment/frameworks/nebius/) shows. It's separate from [Nebius AI Studio](#nebius-ai-studio), which `NebiusProvider` connects to. Pass the endpoint's managed HTTPS URL followed by `/v1` as `base_url`, and, if you enabled token authentication on the endpoint, its token as `api_key`; the endpoint token is not your Nebius CLI credentials. The endpoint can report `RUNNING` before vLLM has loaded the model, so wait until its `/health` check succeeds before sending requests. If your agent uses tools, add the flags from the tool calling note above to the endpoint's vLLM arguments:
 
 ```python
 from pydantic_ai import Agent
