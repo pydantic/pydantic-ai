@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from pydantic_ai.durable_exec._support import Recovery, Support, ran_in_foreground
+from pydantic_ai.durable_exec._support import Recovery, Support, fell_back, ran_in_foreground
 
 __all__ = ('RECOVERY', 'SUPPORT')
 
@@ -37,9 +37,10 @@ SUPPORT: Mapping[str, Support] = {
         issue=14494,
     ),
     'ModelFallback': Support(
-        'broken',
-        "the fallback model makes the call under its own `model.request` unit, which the suite can't count yet",
-        match=r'the run recorded 1 `model\.request` units',
+        'limited',
+        "the fallback model's request is a step of its own, named after that model, in place of one of the step "
+        "model's",
+        check=fell_back('model.request', 'model.request.conformance:fallback'),
         issue=15912,
     ),
     'Timers': Support(
