@@ -1677,7 +1677,8 @@ class OpaqueFilter(AbstractToolset[None]):
 
     @property
     def id(self) -> str | None:
-        return None  # pragma: no cover -- only a durable engine asks.
+        # Only a durable engine asks.
+        return None  # pragma: no cover
 
     async def __aenter__(self) -> OpaqueFilter:
         await self.inner.__aenter__()
