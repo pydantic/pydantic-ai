@@ -42,6 +42,7 @@ Docs outside the package are copied into `pydantic_ai_pax/_docs/` by the wheel's
 """
 
 _HARNESS_DOCS = (
+    'advisor',
     'announce_current_time',
     'ask_user',
     'boxd_sandbox',
@@ -81,6 +82,7 @@ _HARNESS_DOCS = (
     'planning',
     'playwright',
     'posthog',
+    'pydantic_ai_docs',
     'pylon',
     'refine_output',
     'repair_tool_arguments',
@@ -94,6 +96,7 @@ _HARNESS_DOCS = (
     'slack',
     'smart_search',
     'smol_sandbox',
+    'spend_limits',
     'sprites_sandbox',
     'step_persistence',
     'sub_agents',

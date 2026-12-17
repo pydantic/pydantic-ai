@@ -1,4 +1,4 @@
-"""`/system_prompt`: your instructions persist, follow the built-in and plugin ones, and reach the next request."""
+"""`/system-prompt`: your instructions persist, follow the built-in and plugin ones, and reach the next request."""
 
 import shlex
 import sys
@@ -106,11 +106,15 @@ async def test_saved_instructions_follow_plugin_instructions_and_reach_the_next_
         project=ProjectSettings(),
         headless=True,
     )
-    assert shell.commands.runs_during_turn('/system_prompt')
-    assert '/system_prompt: View the system prompt' in shell.commands.help([])
+    assert shell.commands.runs_during_turn('/system-prompt') and shell.commands.runs_during_turn('/system_prompt')
+    assert '/system-prompt: View the system prompt' in shell.commands.help([])
+    assert '/system_prompt: Deprecated: use /system-prompt' in shell.commands.help([])
     declared = shell.commands.get('system_prompt')
     assert declared is not None and declared.menu is not None
     assert declared.menu().source.title == 'System prompt', 'the web UI shows the same menu'
+    for name in ('/system-prompt', '/system_prompt'):
+        with pytest.raises(ValueError, match='Usage: /system-prompt'):
+            await shell.commands.execute_async(f'{name} show')
 
     async def turn(text: str) -> str:
         ended = await shell.run_turn(TurnStart(text=text), headless=True)
@@ -159,7 +163,7 @@ async def test_a_stock_agent_without_plugins_sends_them_from_its_first_request()
 
 async def test_arguments_are_refused(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
-    with pytest.raises(ValueError, match='Usage: /system_prompt'):
+    with pytest.raises(ValueError, match='Usage: /system-prompt'):
         await system_prompt_command(context, ['show'], history=lambda: ())
 
 
