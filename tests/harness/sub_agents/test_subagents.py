@@ -1482,6 +1482,51 @@ steer: decide\
         assert _delegate_returns(result) == ['W', exhausted, exhausted]
         assert starts == []
 
+    async def test_old_run_replaying_an_unmarked_retry_keeps_its_slot(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A run recorded before the upgrade replays a refusal the old unit raised unmarked, before it charged.
+
+        The slot is given back, so the run's next live delegation runs as it would have.
+        """
+        starts: list[str] = []
+
+        async def old_run(self: RunDurability, patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'
+
+        monkeypatch.setattr(RunDurability, '_patched', old_run)
+
+        def child(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            starts.append('worker')
+            return ModelResponse(parts=[TextPart('W')])
+
+        @dataclass
+        class Journal(AbstractCapability[object]):
+            def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+                return toolset.visit_and_replace(lambda leaf: Unit(leaf) if isinstance(leaf, SubAgentToolset) else leaf)
+
+        @dataclass
+        class Unit(WrapperToolset[object]):
+            async def call_tool(
+                self, name: str, tool_args: dict[str, object], ctx: RunContext[object], tool: ToolsetTool[object]
+            ) -> object:
+                if ctx.tool_call_id == 'c0':
+                    # The old unit's recorded result: a refusal raised before it charged the budget.
+                    raise ModelRetry('`working_directory` requires `SubAgents(workspace_resolver=...)`.')
+                return await super().call_tool(name, tool_args, ctx, tool)
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = (len(messages) - 1) // 2
+            if step == 2:
+                return ModelResponse(parts=[TextPart('done')])
+            args = {'agent_name': 'worker', 'task': 't'}
+            return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id=f'c{step}')])
+
+        roster = SubAgents[object](
+            agents=[SubAgent(Agent[object, str](FunctionModel(child), name='worker'), max_calls=1)]
+        )
+        result = await Agent(FunctionModel(parent), capabilities=[roster, Journal()]).run('go')
+        assert _delegate_returns(result) == ['W']
+        assert starts == ['worker']
+
     async def test_a_replayed_refusal_gives_the_max_calls_slot_back(self) -> None:
         """A durable engine replays a tool call from its recorded result without running the tool again.
 

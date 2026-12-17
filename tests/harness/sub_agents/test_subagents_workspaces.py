@@ -359,6 +359,25 @@ async def test_background_resume_keeps_directory(tmp_path: Path, controlled: boo
     assert seen == [str(selected), str(selected)]
 
 
+async def test_durable_run_without_in_flight_runs_a_background_delegation_in_the_foreground(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no in-flight registry, a durable run runs a background delegation in the foreground, as on `main`.
+
+    The workspace can't run background children, but the fallback comes first, so the call isn't refused.
+    """
+    monkeypatch.setattr(RunContext, 'in_durable_context', property(lambda self: True))
+    toolset = delegating(
+        SubAgents[object](agents=[SubAgent(Agent(TestModel(custom_output_text='done'), name='worker'))])
+    )
+    workspace = Workspace(DriveBackend(tmp_path))
+    ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), workspace=workspace, conversation_id='parent')
+    async with DelegationTasks().opened() as owner:
+        with owner.bind(), pytest.warns(UserWarning, match='runs a background delegation in the foreground'):
+            output = await toolset.delegate_task(ctx, 'worker', 'inspect', background=True)
+    assert output.endswith('(ok):\ndone')
+
+
 async def test_owner_rejects_resume_directory_change_before_mutation(tmp_path: Path) -> None:
     async def run(record: DelegationTask) -> str:
         assert record.working_directory == str(tmp_path)

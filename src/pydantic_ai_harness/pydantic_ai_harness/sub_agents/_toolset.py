@@ -493,7 +493,14 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
                 # A recorded unit returns its original result. A live unit needs the workflow's decision:
                 # its worker may have seen none of the completed calls that exhausted this budget.
                 ctx = replace_no_init(ctx, _tool_refusal=message)
-        result = await super().call_tool(name, tool_args, ctx, tool)
+        try:
+            result = await super().call_tool(name, tool_args, ctx, tool)
+        except ModelRetry:
+            # A run recorded before the upgrade replays the old unit's results, in which a refusal before the start
+            # was raised unmarked, without using a slot. Refunding every retry on that path keeps those runs' counts.
+            if charged is not None and not self.refuse_in_workflow:
+                self.counts[charged] -= 1
+            raise
         if (refusal := _refusal(result)) is None:
             return result
         if charged is not None:
@@ -1101,11 +1108,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
         if (exhausted := self._call_budget_message(ctx, agent_name, sub_agent)) is not None:
             return exhausted
+        # A durable run without an in-flight registry runs a background delegation in the foreground, which isn't
+        # refused below.
+        background, in_flight = _in_flight(ctx, background) if owner is not None else (background, None)
         # Refused before the child starts, as `_delegate_controlled` does, so the call keeps no `max_calls` slot.
         _check_backgroundable(background, workspace)
         _mark_started()
         if owner is not None:
-            background, in_flight = _in_flight(ctx, background)
 
             async def run(record: DelegationTask) -> str:
                 ended = await self._run_delegation(
