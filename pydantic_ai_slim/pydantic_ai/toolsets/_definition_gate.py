@@ -399,16 +399,16 @@ def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]
     For code that announces tools from their definitions as collected under the gate, such as a load's record of what
     it revealed: the names of gated tools only go in the catalog.
     """
-    visible: list[str] = []
+    # A dict keeps the first-seen order and dedupes in linear time, however many tools a server lists.
+    visible: dict[str, None] = {}
     for tool_def in tool_defs:
         name = tool_def.name
         namespace, owner = (None, None) if tool_def.description_authority == 'operator' else _namespace(tool_def, ctx)
         if namespace is not None:
             wording = _wording(owner)
             name = gate_tool_name(wording.namespace or namespace, wording)
-        if name not in visible:
-            visible.append(name)
-    return visible
+        visible[name] = None
+    return list(visible)
 
 
 _UI_VISIBILITY_RANK: Final[dict[ToolUIVisibility, int]] = {'public': 0, 'redacted': 1, 'private': 2}
