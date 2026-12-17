@@ -174,6 +174,7 @@ _CAPABILITY_PAGE_META = {
     'daytona-sandbox.md': ('daytona_sandbox', 'Daytona Sandbox'),
     'boxd-sandbox.md': ('boxd_sandbox', 'boxd Sandbox'),
     'bedrock-agentcore-sandbox.md': ('bedrock_agentcore_sandbox', 'Bedrock AgentCore Sandbox'),
+    'azure-container-apps-sandbox.md': ('azure_container_apps_sandbox', 'Azure Container Apps Sandbox'),
     'smol-sandbox.md': ('smol_sandbox', 'Smol Sandbox'),
     'boxlite-sandbox.md': ('boxlite_sandbox', 'BoxLite Sandbox'),
     'ssh-workspace.md': ('ssh_workspace', 'SSH Workspace'),

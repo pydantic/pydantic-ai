@@ -133,6 +133,7 @@ workspace as well fails at its start. A capability you write follows the
 | [Sprites Sandbox](harness/sprites-sandbox.md) | A persistent Fly.io Sprite | Yes | A Sprites API token |
 | [boxd Sandbox](harness/boxd-sandbox.md) | A boxd cloud machine | Yes | A boxd account |
 | [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session | Yes | An AWS account with AgentCore access |
+| [Azure Container Apps Sandbox](harness/azure-container-apps-sandbox.md) | An Azure Container Apps sandbox, a microVM in your sandbox group | Yes | An Azure sandbox group, and Python 3.13 or later |
 | [SSH Workspace](harness/ssh-workspace.md) | Another machine, over your `ssh` client | Yes, on another host, but not sandboxed there: commands run as your SSH user | SSH access |
 | [Bubblewrapped Workspace](harness/bubblewrap-sandbox.md) | Wraps another workspace and runs its commands in Linux `bwrap` | Best effort, not a security boundary | Linux with `bwrap` on that host |
 

@@ -93,7 +93,7 @@ from pydantic_ai_harness.modal_sandbox import ModalSandbox
 agent = Agent('anthropic:claude-opus-5-5', capabilities=[ModalSandbox(), Coder()])
 ```
 
-`E2BSandbox`, `RenderSandbox`, `SpritesSandbox`, `DaytonaSandbox`, `BoxdSandbox`, `BedrockAgentCoreSandbox`, `KubernetesSandbox` (a pod from a Kubernetes agent-sandbox warm pool), `SmolSandbox` and `BoxLiteSandbox` (local microVMs), `DockerContainer(image='python:3.13-slim')` (a local Docker or Podman container), and `OpenSandbox(image='python:3.13-slim')` (a sandbox on your own OpenSandbox server, on Docker or Kubernetes) work the same way. See
+`E2BSandbox`, `RenderSandbox`, `SpritesSandbox`, `DaytonaSandbox`, `BoxdSandbox`, `BedrockAgentCoreSandbox`, `AzureContainerAppsSandbox`, `KubernetesSandbox` (a pod from a Kubernetes agent-sandbox warm pool), `SmolSandbox` and `BoxLiteSandbox` (local microVMs), `DockerContainer(image='python:3.13-slim')` (a local Docker or Podman container), and `OpenSandbox(image='python:3.13-slim')` (a sandbox on your own OpenSandbox server, on Docker or Kubernetes) work the same way. See
 [Coding and Workspaces](./references/CODING-AND-WORKSPACES.md) for credentials, lifetimes, and sharing a
 workspace between runs.
 
@@ -236,7 +236,7 @@ This installs `pydantic-ai-slim` at the matching version, so no separate Pydanti
 The `anthropic` and `cli` extras pass through to Pydantic AI; for another provider add its
 `pydantic-ai-slim` extra, for example `uv add "pydantic-ai-slim[openai]"`. Capabilities
 with optional dependencies declare their own extra, for example `[coder]`, `[codemode]`, `[modal]`,
-`[ipython]`, `[e2b]`, `[sprites]`, `[daytona]`, `[boxd]`, `[bedrock-agentcore]`, `[smol]`, `[boxlite]`, `[dynamic-workflow]`, `[skills]`, `[researcher]`, `[exa]`, `[playwright]`, `[cdp-browser]`, or `[github]`.
+`[ipython]`, `[e2b]`, `[sprites]`, `[daytona]`, `[boxd]`, `[bedrock-agentcore]`, `[azure-container-apps-sandbox]`, `[smol]`, `[boxlite]`, `[dynamic-workflow]`, `[skills]`, `[researcher]`, `[exa]`, `[playwright]`, `[cdp-browser]`, or `[github]`.
 Each reference gives the exact install line.
 
 ## Imports
