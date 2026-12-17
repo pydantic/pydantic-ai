@@ -753,14 +753,15 @@ def test_unscanned_paths_exist_and_stay_outside_the_scan(sites: Mapping[str, fro
 
     One the scan sees belongs in `CLASSIFIED` instead.
     """
-    missing: list[str] = []
-    for key in UNSCANNED:
+
+    def exists(key: str) -> bool:
         path, _, scope = key.partition('::')
         package, _, rel = path.partition('/')
         visitor = _SiteCalls({}, {})
         visitor.visit(parse(SOURCE_ROOTS[package] / rel))
-        if scope not in visitor.scopes:
-            missing.append(key)
+        return scope in visitor.scopes
+
+    missing = [key for key in UNSCANNED if not exists(key)]
     assert not missing, f'{missing} no longer exist; remove their `UNSCANNED` entries.'
     seen = sorted(UNSCANNED.keys() & sites.keys())
     assert not seen, f'The scan now sees {seen}; move them from `UNSCANNED` to `CLASSIFIED`.'
