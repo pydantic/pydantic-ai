@@ -1113,7 +1113,7 @@ async def main(user_id: str):
     async with LoomAgent(org='acme', namespace='support') as loom_agent:
         toolset = loom_toolset(loom_agent, user_id=user_id)
         agent = Agent('{{ openai:medium }}', toolsets=[toolset])
-        result = await agent.run('Book my usual seat to Lisbon')
+        result = await agent.run('Which seat do I usually choose?')
         print(result.output)
 ```
 
