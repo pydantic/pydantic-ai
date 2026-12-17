@@ -32,6 +32,7 @@ from pydantic_ai_harness.step_persistence import (
     SqliteStepStore,
     StepPersistence,
 )
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness.step_persistence._histories import growing_histories
 
 
@@ -167,6 +168,7 @@ class TestSnapshotDeltas:
         if max_snapshots_per_run is None:
             assert not all(whole.values())
 
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_snapshots_from_before_a_compaction_keep_their_messages(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
         store = RecordingStore(db)
