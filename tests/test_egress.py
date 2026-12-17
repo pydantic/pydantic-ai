@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from importlib.machinery import ModuleSpec
 from pathlib import Path
+from typing import Literal
 
 import certifi
 import httpx2
@@ -56,6 +57,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models import (
+    OutgoingRequest,
+    PerRequestHeadersFunc,
     _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
     download_item,
     safe_download,
@@ -89,6 +92,8 @@ async def download_under_egress(
     allow_local: bool = False,
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
+    headers: dict[str, str] | None = None,
+    per_request_headers: PerRequestHeadersFunc | None = None,
 ) -> httpx2.Response:
     """Run `safe_download(url)` from a tool of an agent under `Egress(proxy)`, and return its response."""
     responses: list[httpx2.Response] = []
@@ -101,6 +106,8 @@ async def download_under_egress(
                 allow_local=allow_local,
                 allowed_domains=allowed_domains,
                 blocked_domains=blocked_domains,
+                headers=headers,
+                per_request_headers=per_request_headers,
             )
         )
         return 'downloaded'
@@ -261,6 +268,83 @@ class TestEgressRouting:
         (recorded,) = proxy.requests
         assert recorded.headers['proxy-authorization'] == 'Bearer tok'
         assert origin.hits == ['/hello']
+
+    async def test_a_downloads_own_headers_reach_the_origin_beside_the_proxys_credential(self) -> None:
+        """On a plain `http://` hop the proxy gets its credential beside the download's headers; the origin, only those."""
+        async with proxied_origin() as (proxy, origin):
+            response = await download_under_egress(
+                'http://origin.internal/hello',
+                proxy.url.replace('http://', 'http://puser:ppass@'),
+                headers={'Authorization': 'Bearer ORIGIN'},
+                per_request_headers=lambda request: {'X-Sig': 'sig', 'Cookie': 'session=1'},
+            )
+
+        assert response.status_code == 200
+        (recorded,) = proxy.requests
+        names = ('proxy-authorization', 'authorization', 'x-sig', 'cookie')
+        assert {name: recorded.headers.get(name) for name in names} == {
+            'proxy-authorization': 'Basic ' + base64.b64encode(b'puser:ppass').decode(),
+            'authorization': 'Bearer ORIGIN',
+            'x-sig': 'sig',
+            'cookie': 'session=1',
+        }
+        (received,) = origin.received_headers
+        assert {name: received.get(name) for name in names} == {
+            'proxy-authorization': None,
+            'authorization': 'Bearer ORIGIN',
+            'x-sig': 'sig',
+            'cookie': 'session=1',
+        }
+
+    @pytest.mark.parametrize(
+        ('source', 'name'),
+        [('headers', 'Proxy-Authorization'), ('per_request_headers', 'proxy-authorization')],
+    )
+    async def test_a_proxy_authorization_of_the_downloads_own_is_refused(
+        self, source: Literal['headers', 'per_request_headers'], name: str
+    ) -> None:
+        """It would replace the configured credential on a plain `http://` hop, so it is refused before anything is sent."""
+        own = {name: 'Basic CALLER'}
+        async with proxied_origin() as (proxy, origin):
+            with pytest.raises(UserError) as exc_info:
+                await download_under_egress(
+                    'http://origin.internal/hello',
+                    proxy.url.replace('http://', 'http://puser:ppass@'),
+                    headers=own if source == 'headers' else None,
+                    per_request_headers=(lambda request: own) if source == 'per_request_headers' else None,
+                )
+
+        assert str(exc_info.value) == "`Proxy-Authorization` is the egress proxy's; set it on `EgressProxy`."
+        assert proxy.requests == []
+        assert origin.hits == []
+
+    async def test_per_request_headers_follow_each_hop_and_lose_authorization_across_origins(self) -> None:
+        """The function is called per hop with the URL's hostname, and a redirect to another origin drops its credential."""
+        urls: list[str] = []
+
+        def sign(request: OutgoingRequest) -> dict[str, str]:
+            urls.append(request.url)
+            return {'Authorization': 'Bearer CB', 'X-Sig': 'sig'}
+
+        async with proxied_origin() as (proxy, origin):
+            proxy.origins[('other.internal', 80)] = ('127.0.0.1', origin.port)
+            origin.redirects['/start'] = 'http://other.internal/hello'
+            response = await download_under_egress(
+                'http://origin.internal/start',
+                proxy.url.replace('http://', 'http://puser:ppass@'),
+                per_request_headers=sign,
+            )
+
+        assert response.status_code == 200
+        assert urls == ['http://origin.internal/start', 'http://other.internal/hello']
+        assert [(r.target, r.headers.get('authorization'), r.headers.get('x-sig')) for r in proxy.requests] == [
+            ('http://origin.internal/start', 'Bearer CB', 'sig'),
+            ('http://other.internal/hello', None, 'sig'),
+        ]
+        assert [(h.get('authorization'), h.get('x-sig')) for h in origin.received_headers] == [
+            ('Bearer CB', 'sig'),
+            (None, 'sig'),
+        ]
 
     async def test_nothing_is_resolved_locally_under_egress(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A name only the proxy can resolve is exactly the case this covers, so no lookup happens here."""

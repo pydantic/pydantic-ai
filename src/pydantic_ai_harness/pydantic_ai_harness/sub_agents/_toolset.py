@@ -2233,6 +2233,11 @@ def _check_remote(ctx: RunContext[Any], agent_name: str, model: str | None) -> N
             f'Remote sub-agent {agent_name!r} would run without the `max_mode` and `managed_rules` of this '
             "run's `Permissions`: its worker runs its own agent, which they can't reach."
         )
+    if ctx.network.proxy is not None:
+        raise UserError(
+            f"Remote sub-agent {agent_name!r} would run outside this run's `Egress` proxy: "
+            'its worker runs its own agent.'
+        )
     if model is not None:
         raise ModelRetry(f"Sub-agent {agent_name!r} runs on its worker's model; omit `model`.")
 

@@ -51,10 +51,13 @@ from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
 from pydantic_ai_harness.sub_agents import (
     DynamicAgents,
     DynamicAgentSpec,
+    InMemoryTransport,
     ModelOption,
+    RemoteSubAgent,
     SubAgent,
     SubAgents,
     SubAgentToolset,
+    TaskControl,
 )
 from tests._egress_proxy import proxied_origin
 from tests.harness.sub_agents._sent import sent_texts
@@ -797,6 +800,30 @@ async def test_a_created_sub_agent_on_another_proxy_is_refused() -> None:
     )
     with pytest.raises(UserError, match='name different proxies'):
         await agent.run('go')
+
+
+async def test_a_remote_sub_agent_is_refused_under_egress() -> None:
+    """Its worker runs its own agent in another process, which the parent's route can't reach."""
+
+    def delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'remote', 'task': FETCH_TASK})])
+
+    agent = Agent[None, str](
+        FunctionModel(delegate),
+        deps_type=type(None),
+        capabilities=[
+            Egress('http://127.0.0.1:4750'),
+            SubAgents[None](
+                task_control=TaskControl(remote_agents=[RemoteSubAgent(name='remote')], transport=InMemoryTransport())
+            ),
+        ],
+    )
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == (
+        "Remote sub-agent 'remote' would run outside this run's `Egress` proxy: its worker runs its own agent."
+    )
 
 
 class TestRunControls:

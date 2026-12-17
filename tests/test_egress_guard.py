@@ -8,9 +8,11 @@ makes one.
 A site is the function, class body or module body that makes the call, so a new call in another function of a file
 already listed fails too. A guarded callable handed to `run_sync`, `run_in_executor`, `asyncio.to_thread` or
 `functools.partial` counts as called where it is handed over. A call on an object the scan can't name, such as a client
-the caller supplies, is outside it.
+the caller supplies, is outside it; `UNSCANNED` lists the known outbound paths of that shape, so they stay visible.
 
-Entries whose reason starts with `Direct today:` are paths a model can start that `Egress` neither routes nor refuses.
+Each entry has a kind, which `Site` defines. A `routed` or `refused` entry also pins the guarded calls its site makes,
+so a direct client added beside the routed one fails. `direct` entries are paths a model or untrusted configuration
+steers that `Egress` neither routes nor refuses, and `KNOWN_DIRECT` pins them, so a new one needs a deliberate edit.
 The HTTP client sites `safe_download` relies on being reviewed are among the sites classified here, one entry each.
 
 Not a VCR test: it reads the repository's source and makes no request.
@@ -29,6 +31,7 @@ import pytest
 REPO_ROOT = Path(__file__).parent.parent
 
 _HTTPX_CONVENIENCE_CALLS = ('get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'request', 'stream')
+_REQUESTS_CONVENIENCE_CALLS = ('get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'request')
 
 GUARDED_HTTP_CLIENTS = frozenset(
     {
@@ -50,7 +53,12 @@ GUARDED_HTTP_CLIENTS = frozenset(
         'httpcore2.SOCKSProxy',
         'urllib.request.urlopen',
         'urllib.request.urlretrieve',
+        'http.client.HTTPConnection',
+        'http.client.HTTPSConnection',
+        'requests.Session',
+        *(f'requests.{fn}' for fn in _REQUESTS_CONVENIENCE_CALLS),
         'aiohttp.ClientSession',
+        'aiohttp.request',
         'pydantic_ai._http.create_async_httpx2_client',
         'pydantic_ai.models.create_async_httpx2_client',
         'pydantic_ai.models.create_async_http_client',
@@ -72,7 +80,11 @@ def resolve_relative_module(package_parts: tuple[str, ...], level: int, module: 
 
 
 def imported_names(tree: ast.Module, package_parts: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
-    """Map every bound name to the dotted path it stands for, including relative `from ._http import ...` imports."""
+    """Map every bound name to the dotted path it stands for, including relative `from ._http import ...` imports.
+
+    A name assigned an imported name, such as `boxlite: Any = _boxlite` after `import boxlite as _boxlite`, stands for
+    what that name does.
+    """
     modules: dict[str, str] = {}
     names: dict[str, str] = {}
     for node in ast.walk(tree):
@@ -87,18 +99,29 @@ def imported_names(tree: ast.Module, package_parts: tuple[str, ...]) -> tuple[di
             )
             for alias in node.names:
                 names[alias.asname or alias.name] = f'{base}.{alias.name}'
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign | ast.AnnAssign) and node.value is not None:
+            source = dotted(node.value, modules, names)
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if source is not None:
+                names.update({target.id: source for target in targets if isinstance(target, ast.Name)})
     return modules, names
 
 
 def dotted(node: ast.AST, modules: dict[str, str], names: dict[str, str]) -> str | None:
-    """The dotted path a call's target names, following the module's imports, or `None` when it isn't a name."""
+    """The dotted path a call's target names, following the module's imports.
+
+    `None` when the target isn't a name, or its root is a name no import binds: a local `requests` isn't the module.
+    """
     attributes: list[str] = []
     while isinstance(node, ast.Attribute):
         attributes.append(node.attr)
         node = node.value
     if not isinstance(node, ast.Name):
         return None
-    root = names.get(node.id) or modules.get(node.id, node.id)
+    root = names.get(node.id) or modules.get(node.id)
+    if root is None:
+        return None
     return '.'.join([root, *reversed(attributes)])
 
 
@@ -110,27 +133,46 @@ SOURCE_ROOTS = {
 
 GUARDED = GUARDED_HTTP_CLIENTS | frozenset(
     {
-        # WebSockets and raw sockets.
+        # WebSockets, gRPC channels and raw sockets.
         'websockets.connect',
         'websockets.asyncio.client.connect',
+        'websockets.client.connect',
+        'websockets.sync.client.connect',
         'pydantic_ai.realtime._websocket.RealtimeConnect',
+        'grpc.aio.insecure_channel',
+        'grpc.aio.secure_channel',
+        'anyio.connect_tcp',
+        'anyio.connect_unix',
         'asyncio.open_connection',
+        'asyncio.open_unix_connection',
         'socket.create_connection',
         'socket.socket',
         # Processes, which make their own connections.
         'asyncio.create_subprocess_exec',
         'asyncio.create_subprocess_shell',
         'subprocess.Popen',
-        'subprocess.run',
+        'subprocess.call',
+        'subprocess.check_call',
         'subprocess.check_output',
+        'subprocess.run',
+        'os.system',
+        'os.popen',
+        *(f'os.{fn}' for fn in ('execl', 'execle', 'execlp', 'execlpe', 'execv', 'execve', 'execvp', 'execvpe')),
+        'os.posix_spawn',
+        'os.posix_spawnp',
+        'pty.spawn',
         'anyio.open_process',
         'anyio.run_process',
         'jupyter_client.manager.AsyncKernelManager',
         # Model, embedding and tokenizer SDKs.
         'anthropic.AsyncAnthropic',
+        'anthropic.AsyncAnthropicBedrock',
+        'anthropic.AsyncAnthropicFoundry',
+        'anthropic.AsyncAnthropicVertex',
         'boto3.Session',
         'cohere.AsyncClient',
         'cohere.AsyncClientV2',
+        'google.genai.Client',
         'google.genai.client.Client',
         'groq.AsyncGroq',
         'huggingface_hub.AsyncInferenceClient',
@@ -138,6 +180,7 @@ GUARDED = GUARDED_HTTP_CLIENTS | frozenset(
         'openai.AsyncAzureOpenAI',
         'openai.AsyncBedrockOpenAI',
         'openai.AsyncOpenAI',
+        'openai.OpenAI',
         'sentence_transformers.SentenceTransformer',
         'tiktoken.encoding_for_model',
         'tiktoken.get_encoding',
@@ -148,7 +191,9 @@ GUARDED = GUARDED_HTTP_CLIENTS | frozenset(
         'ddgs.ddgs.DDGS',
         'duckduckgo_search.DDGS',
         'exa_py.AsyncExa',
+        'exa_py.Exa',
         'tavily.AsyncTavilyClient',
+        'tavily.TavilyClient',
         'youdotcom.You',
         # MCP clients and transports.
         'fastmcp.Client',
@@ -156,6 +201,11 @@ GUARDED = GUARDED_HTTP_CLIENTS | frozenset(
         'fastmcp.client.transports.SSETransport',
         'fastmcp.client.transports.StdioTransport',
         'fastmcp.client.transports.StreamableHttpTransport',
+        'mcp.client.sse.sse_client',
+        'mcp.client.stdio.stdio_client',
+        # MCP SDK v1 spells it `streamablehttp_client`, and v2 `streamable_http_client`.
+        'mcp.client.streamable_http.streamablehttp_client',
+        'mcp.client.streamable_http.streamable_http_client',
         'mcp.shared._httpx_utils.create_mcp_http_client',
         # Pax's re-exports of the FastMCP client and transports, and its own stdio transport.
         'pydantic_ai_pax.mcp.client.Client',
@@ -166,6 +216,7 @@ GUARDED = GUARDED_HTTP_CLIENTS | frozenset(
         'boxd.AsyncBoxd',
         'boxlite.Boxlite.default',
         'daytona.AsyncDaytona',
+        'e2b.AsyncSandbox',
         'e2b.E2B',
         'k8s_agent_sandbox.async_sandbox_client.AsyncSandboxClient',
         'modal.App.lookup.aio',
@@ -195,7 +246,7 @@ OFFLOADING_CALLS = frozenset(
 )
 """Calls whose positional arguments are callables they run, so a guarded one among them counts as called."""
 
-Kind = Literal['routed', 'refused', 'application', 'operator', 'workload']
+Kind = Literal['routed', 'refused', 'direct', 'application', 'operator', 'workload']
 
 
 @dataclass(frozen=True)
@@ -204,6 +255,7 @@ class Site:
 
     - `routed`: takes its client or transport from the run's network, so `Egress` routes it.
     - `refused`: raises `UserError` under `Egress`.
+    - `direct`: a model or untrusted configuration steers it, and `Egress` neither routes nor refuses it.
     - `application`: traffic the application's own code configures, such as a model provider or an MCP server.
     - `operator`: framework or operator infrastructure, such as the update check, telemetry or a store.
     - `workload`: a process or sandbox that makes its own connections.
@@ -211,25 +263,29 @@ class Site:
 
     kind: Kind
     reason: str
+    calls: frozenset[str] = frozenset()
+    """For a `routed` or `refused` site, every guarded call it makes, which its kind vouches for."""
 
 
 _PROVIDER = Site('application', 'Model provider SDK client, configured by the application through the provider.')
 _REALTIME = Site('application', 'Realtime session connection to the provider endpoint the application configures.')
 _SANDBOX = Site('workload', 'Sandbox SDK client that creates or drives a sandbox, whose commands connect from there.')
 _LOCAL_GIT = Site('operator', 'Runs `git` on a local checkout for Pax.')
-_DIRECT_SEARCH = Site(
-    'application', "Direct today: a search tool's SDK client sends the model's queries to its vendor."
-)
+_DIRECT_SEARCH = Site('direct', "A search tool's SDK client sends the model's queries to its vendor.")
 
 CLASSIFIED: dict[str, Site] = {
     'pydantic_ai/_egress.py::create_proxied_client': Site(
-        'routed', "Builds `safe_download`'s client on a transport that reaches only the run's `Egress` proxy."
+        'routed',
+        "Builds `safe_download`'s client on a transport that reaches only the run's `Egress` proxy.",
+        calls=frozenset({'httpx2.AsyncHTTPTransport', 'pydantic_ai._http.create_async_httpx2_client'}),
     ),
     'pydantic_ai/_http.py::create_async_httpx2_client': Site(
         'application', 'The shared `httpx2` client factory; each site that calls it is classified on its own.'
     ),
     'pydantic_ai/_ssrf.py::safe_download': Site(
-        'routed', "Reads the proxy from the current run's network and builds a direct client only when there is none."
+        'routed',
+        "Reads the proxy from the current run's network and builds a direct client only when there is none.",
+        calls=frozenset({'pydantic_ai._http.create_async_httpx2_client'}),
     ),
     'pydantic_ai/_version_check.py::_check_for_updates': Site(
         'operator', 'The update check fetches a fixed endpoint, not a URL from a model or client.'
@@ -251,12 +307,10 @@ CLASSIFIED: dict[str, Site] = {
         'application', 'Loads the embedding model the application names, which may download it from Hugging Face.'
     ),
     'pydantic_ai/mcp.py::MCPToolset._build_client': Site(
-        'application',
-        "Direct today: `MCPToolset`'s FastMCP client reaches the server from code or a `load_mcp_toolsets` file.",
+        'direct', "`MCPToolset`'s FastMCP client reaches the server from code or a `load_mcp_toolsets` file."
     ),
     'pydantic_ai/mcp.py::_build_transport': Site(
-        'application',
-        "Direct today: builds `MCPToolset`'s HTTP transport for a server URL from code or a `load_mcp_toolsets` file.",
+        'direct', "Builds `MCPToolset`'s HTTP transport for a server URL from code or a `load_mcp_toolsets` file."
     ),
     'pydantic_ai/mcp.py::load_mcp_toolsets': Site(
         'workload', 'Starts the stdio MCP servers a config file names, as processes that make their own connections.'
@@ -322,7 +376,9 @@ CLASSIFIED: dict[str, Site] = {
         'application', 'Retrying transport the caller builds and passes to a client it configures.'
     ),
     'pydantic_ai/ui/_web/app.py::_get_cached_or_fetch': Site(
-        'operator', 'The web UI fetches its own static assets from a fixed URL and caches them.'
+        'operator',
+        'The web UI fetches its chat page from the default CDN, or from the `html_source` URL the application '
+        'passes, and caches it.',
     ),
     'pydantic_ai/workspaces/local.py::LocalWorkspaceBackend._spawn': Site(
         'workload', "Starts the local workspace's commands, such as `Shell`'s, as host processes."
@@ -331,11 +387,12 @@ CLASSIFIED: dict[str, Site] = {
         'workload', "Starts the Windows workspace's commands, such as `Shell`'s, as host processes."
     ),
     'pydantic_ai_harness/_browser_proxy.py::dial_first': Site(
-        'refused', 'Part of `PlaywrightBrowser` and `CDPBrowser`, which raise `UserError` under `Egress`.'
+        'refused',
+        'Part of `PlaywrightBrowser` and `CDPBrowser`, which raise `UserError` under `Egress`.',
+        calls=frozenset({'asyncio.open_connection'}),
     ),
     'pydantic_ai_harness/_json_api.py::JsonApiClient._request': Site(
-        'application',
-        "Direct today: `FirecrawlSearch` and `KeenableSearch` send the model's queries and page URLs to their API.",
+        'direct', "`FirecrawlSearch` and `KeenableSearch` send the model's queries and page URLs to their API."
     ),
     'pydantic_ai_harness/_monty_exec.py::build_remote_pool': Site(
         'workload', "Dials Code Mode's remote Monty pool at the URL the application configures; the code runs there."
@@ -346,13 +403,19 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai_harness/boxd_sandbox/_backend.py::_new_client': _SANDBOX,
     'pydantic_ai_harness/boxlite_sandbox/_backend.py::runtime': _SANDBOX,
     'pydantic_ai_harness/browser_use/_toolset.py::BrowserUseToolset._build_session': Site(
-        'refused', 'Part of `BrowserUse`, which raises `UserError` under `Egress`.'
+        'refused',
+        'Part of `BrowserUse`, which raises `UserError` under `Egress`.',
+        calls=frozenset({'browser_use.browser.BrowserSession'}),
     ),
     'pydantic_ai_harness/cdp_browser/_client.py::connect_devtools': Site(
-        'refused', 'Part of `CDPBrowser`, which raises `UserError` under `Egress`.'
+        'refused',
+        'Part of `CDPBrowser`, which raises `UserError` under `Egress`.',
+        calls=frozenset({'socket.socket', 'websockets.asyncio.client.connect'}),
     ),
     'pydantic_ai_harness/cdp_browser/_client.py::start_process': Site(
-        'refused', 'Part of `CDPBrowser`, which raises `UserError` under `Egress`.'
+        'refused',
+        'Part of `CDPBrowser`, which raises `UserError` under `Egress`.',
+        calls=frozenset({'anyio.open_process'}),
     ),
     'pydantic_ai_harness/conversation_store/_mongo.py::MongoConversationStore.__init__': Site(
         'operator', 'Connects the conversation store to the MongoDB URL the application configures.'
@@ -392,14 +455,17 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai_harness/opensandbox_sandbox/_backend.py::OpenSandboxBackend._find_created': _SANDBOX,
     'pydantic_ai_harness/opensandbox_sandbox/_backend.py::destroy_sandbox': _SANDBOX,
     'pydantic_ai_harness/playwright/_toolset.py::PlaywrightBrowserSession.__aenter__': Site(
-        'refused', 'Part of `PlaywrightBrowser`, which raises `UserError` under `Egress`.'
+        'refused',
+        'Part of `PlaywrightBrowser`, which raises `UserError` under `Egress`.',
+        calls=frozenset({'playwright.async_api.async_playwright'}),
     ),
     'pydantic_ai_harness/playwright/_toolset.py::_auto_install_chromium': Site(
-        'refused', 'Part of `PlaywrightBrowser`, which raises `UserError` under `Egress`.'
+        'refused',
+        'Part of `PlaywrightBrowser`, which raises `UserError` under `Egress`.',
+        calls=frozenset({'asyncio.create_subprocess_exec'}),
     ),
     'pydantic_ai_harness/pydantic_ai_docs/_toolset.py::PydanticAIDocsToolset._fetch_remote': Site(
-        'application',
-        'Direct today: `PydanticAIDocs` fetches the docs file a tool call names from their published URL.',
+        'direct', '`PydanticAIDocs` fetches the docs file a tool call names from their published URL.'
     ),
     'pydantic_ai_harness/render_sandbox/_command_runner.py::_identity': Site(
         'workload',
@@ -467,6 +533,9 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai_pax/builtin_plugins/web/server.py::WebServer.serve': Site(
         'operator', "Binds the Pax web UI's listening socket."
     ),
+    'pydantic_ai_pax/cli/cli.py::_relaunch': Site(
+        'operator', 'Replaces the Pax process with the build `/update` installed.'
+    ),
     'pydantic_ai_pax/cli/self_update.py::_run_uv': Site('operator', 'Runs `uv` to update Pax.'),
     'pydantic_ai_pax/cli/self_update.py::_start_detached': Site(
         'operator', 'Starts the Pax update in a new console on Windows.'
@@ -489,8 +558,7 @@ CLASSIFIED: dict[str, Site] = {
         'application', "The HTTP client factory for Pax's MCP servers; each transport that uses it is classified."
     ),
     'pydantic_ai_pax/mcp/runtime.py::MCPServers._build': Site(
-        'application',
-        'Direct today: connects the MCP servers from Pax settings, project files included, or starts their stdio process.',
+        'direct', 'Connects the MCP servers from Pax settings, project files included, or starts their stdio process.'
     ),
     'pydantic_ai_pax/mcp/tokens.py::OAuthSignIn._transport': Site(
         'application', 'OAuth sign-in to an MCP server from Pax settings, run by `/mcp auth`.'
@@ -528,6 +596,9 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai_pax/runtime/live_registry.py::LiveRegistry.serving': Site(
         'operator', "Serves Pax's live session registry on a local Unix socket."
     ),
+    'pydantic_ai_pax/runtime/live_registry.py::request': Site(
+        'operator', "Sends a control request to a Pax session's live registry over its local Unix socket."
+    ),
     'pydantic_ai_pax/runtime/processes.py::kill_process_tree': Site(
         'operator', 'Runs `taskkill` on Windows to stop a process tree Pax started.'
     ),
@@ -547,18 +618,61 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai_pax/ui/prompt/text_clipboard.py::run_copy': Site('operator', 'Runs the local clipboard command.'),
 }
 
+KNOWN_DIRECT = frozenset(
+    {
+        'pydantic_ai/common_tools/duckduckgo.py::duckduckgo_search_tool',
+        'pydantic_ai/common_tools/exa.py::ExaToolset.__init__',
+        'pydantic_ai/common_tools/exa.py::exa_answer_tool',
+        'pydantic_ai/common_tools/exa.py::exa_find_similar_tool',
+        'pydantic_ai/common_tools/exa.py::exa_get_contents_tool',
+        'pydantic_ai/common_tools/exa.py::exa_search_tool',
+        'pydantic_ai/common_tools/tavily.py::tavily_search_tool',
+        'pydantic_ai/mcp.py::MCPToolset._build_client',
+        'pydantic_ai/mcp.py::_build_transport',
+        'pydantic_ai_harness/_json_api.py::JsonApiClient._request',
+        'pydantic_ai_harness/exa/_toolset.py::DefaultExa.__init__',
+        'pydantic_ai_harness/exa/_toolset.py::DefaultExa.exa',
+        'pydantic_ai_harness/pydantic_ai_docs/_toolset.py::PydanticAIDocsToolset._fetch_remote',
+        'pydantic_ai_harness/youdotcom/_toolset.py::default_client',
+        'pydantic_ai_pax/mcp/runtime.py::MCPServers._build',
+    }
+)
+"""The `direct` sites: routing or refusing one under `Egress` removes it from here."""
+
+UNSCANNED: dict[str, str] = {
+    'pydantic_ai/models/openai/_responses_websocket.py::ResponsesWebSocket.connect': (
+        "Opens OpenAI's Responses WebSocket with `client.responses.connect(...)`, a call on the provider's `AsyncOpenAI` "
+        'client, which the scan can only see as a parameter.'
+    ),
+    'pydantic_ai_harness/bedrock_agentcore_sandbox/_backend.py::new_client': (
+        "Builds the AgentCore sandbox's `bedrock-agentcore` client with `(session or boto3).client(...)`, a call on an "
+        'expression rather than a name.'
+    ),
+    'pydantic_ai_harness/computer_use/_capability.py::ComputerUse': (
+        "`ComputerUse` lets the model drive the workspace's screen, so the programs on it connect from the workspace; "
+        'no Python call here opens those connections.'
+    ),
+    'pydantic_ai_harness/e2b_sandbox/_backend.py::_sandboxes': (
+        'Returns the `e2b.AsyncSandbox` class rather than calling it; its callers create, attach to and kill sandboxes '
+        'with `.create`, `.connect` and `.kill` on what it returns.'
+    ),
+}
+"""Known outbound paths the scan can't see, and why, so they stay listed until it can or they are gone."""
+
 
 class _SiteCalls(ast.NodeVisitor):
-    """Collect the guarded calls of one module, keyed by the qualified name of the scope that makes them."""
+    """Collect the qualified name of every scope in one module, and the guarded calls each makes."""
 
     def __init__(self, modules: dict[str, str], names: dict[str, str]) -> None:
         self.modules = modules
         self.names = names
         self.scope: list[str] = []
+        self.scopes: set[str] = set()
         self.calls: dict[str, set[str]] = {}
 
     def _visit_scope(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
         self.scope.append(node.name)
+        self.scopes.add('.'.join(self.scope))
         self.generic_visit(node)
         self.scope.pop()
 
@@ -615,8 +729,48 @@ def test_no_classification_is_stale(sites: Mapping[str, frozenset[str]]) -> None
     assert not stale, f'{stale} no longer make a guarded call; remove their `CLASSIFIED` entries.'
 
 
+def test_routed_and_refused_sites_make_only_their_pinned_calls(sites: Mapping[str, frozenset[str]]) -> None:
+    """A `routed` or `refused` site makes exactly the guarded calls its entry pins.
+
+    Its kind vouches for every connection the site opens, so a direct client added beside the routed one, such as
+    inside `safe_download`, fails here rather than passing under the site's classification.
+    """
+    pinned = {key: site.calls for key, site in CLASSIFIED.items() if site.kind in ('routed', 'refused')}
+    found = {key: sites.get(key, frozenset[str]()) for key in pinned}
+    assert found == pinned, (
+        'A `routed` or `refused` site makes other guarded calls than its entry pins. Route or refuse each new call, '
+        'or move it to a site of its own, then update the entry.'
+    )
+
+
+def test_direct_sites_are_the_known_ones() -> None:
+    """A new `direct` site, which `Egress` neither routes nor refuses, takes a deliberate edit to `KNOWN_DIRECT`."""
+    assert {key for key, site in CLASSIFIED.items() if site.kind == 'direct'} == KNOWN_DIRECT
+
+
+def test_unscanned_paths_exist_and_stay_outside_the_scan(sites: Mapping[str, frozenset[str]]) -> None:
+    """Each `UNSCANNED` entry names a function or class that still exists, and that the scan still can't see.
+
+    One the scan sees belongs in `CLASSIFIED` instead.
+    """
+    missing: list[str] = []
+    for key in UNSCANNED:
+        path, _, scope = key.partition('::')
+        package, _, rel = path.partition('/')
+        visitor = _SiteCalls({}, {})
+        visitor.visit(parse(SOURCE_ROOTS[package] / rel))
+        if scope not in visitor.scopes:
+            missing.append(key)
+    assert not missing, f'{missing} no longer exist; remove their `UNSCANNED` entries.'
+    seen = sorted(UNSCANNED.keys() & sites.keys())
+    assert not seen, f'The scan now sees {seen}; move them from `UNSCANNED` to `CLASSIFIED`.'
+
+
 def test_scan_resolves_imports_scopes_and_offloaded_calls(tmp_path: Path) -> None:
-    """Relative and aliased imports, nested scopes, subscripted and offloaded calls resolve to guarded names."""
+    """Relative and aliased imports, nested scopes, subscripted and offloaded calls resolve to guarded names.
+
+    So does a name assigned an import, while a name no import binds, such as a local `requests`, resolves to nothing.
+    """
     sample = tmp_path / 'sample.py'
     sample.write_text(
         'import asyncio as aio\n'
@@ -626,7 +780,13 @@ def test_scan_resolves_imports_scopes_and_offloaded_calls(tmp_path: Path) -> Non
         'from websockets.asyncio.client import connect as ws_connect\n'
         'from .._websocket import RealtimeConnect\n'
         'import socket\n'
+        'import boxlite as _boxlite\n'
+        'boxlite = _boxlite\n'
         'socket.create_connection(("example.com", 443))\n'
+        'def runtime():\n'
+        '    return boxlite.Boxlite.default()\n'
+        'def compact(requests):\n'
+        '    requests.request("GET", "https://example.com")\n'
         'class Store:\n'
         '    def __init__(self, url):\n'
         '        self.client = AsyncMongoClient[dict](url)\n'
@@ -644,6 +804,7 @@ def test_scan_resolves_imports_scopes_and_offloaded_calls(tmp_path: Path) -> Non
     )
     assert guarded_calls(parse(sample), ('pydantic_ai', 'realtime', 'sub')) == {
         '<module>': {'socket.create_connection'},
+        'runtime': {'boxlite.Boxlite.default'},
         'Store.__init__': {'pymongo.AsyncMongoClient'},
         'dial.inner': {'websockets.asyncio.client.connect'},
         'dial': {'asyncio.create_subprocess_exec', 'pydantic_ai.realtime._websocket.RealtimeConnect'},

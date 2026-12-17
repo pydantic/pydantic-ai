@@ -15,6 +15,7 @@ from pydantic import Field, TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, Choices, ModelRetry, RunContext
 from pydantic_ai.capabilities import AgentCapability, Toolset
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ToolFailed,
@@ -54,7 +55,12 @@ async def _ask(
         claim_request(ctx)
         try:
             with second_model_prompt():
-                return await agent.run(text, usage=ctx.usage, usage_limits=claimed_request_limits(ctx.usage_limits))
+                return await agent.run(
+                    text,
+                    usage=ctx.usage,
+                    usage_limits=claimed_request_limits(ctx.usage_limits),
+                    capabilities=parent_egress(ctx),
+                )
         finally:
             ctx.usage.requests -= 1  # The nested run counted its own request.
     except UserError as exc:  # Such as more options than the model takes.

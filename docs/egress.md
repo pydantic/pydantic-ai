@@ -59,11 +59,14 @@ the only place one applies. Passing either elsewhere raises
 `Egress` covers the downloads and local `WebFetch` fetches of the run it is attached to, and of the runs the framework
 builds for it: a sub-agent the model creates, a delegation to the running agent itself, an
 [`Advisor`][pydantic_ai_harness.advisor.Advisor] consult, and the agents that capabilities such as
-[`FileUnderstanding`][pydantic_ai.capabilities.FileUnderstanding] or a judge run on the run's behalf. Each gets the
-run's proxy passed in, whichever model it runs on. Its own `Egress` may name the same proxy; a different one raises
-[`UserError`][pydantic_ai.exceptions.UserError]. An agent your application supplies, as a
+[`FileUnderstanding`][pydantic_ai.capabilities.FileUnderstanding] or a judge run on the run's behalf. Their fetches go
+through the run's proxy too, whichever model they run on. A child's own `Egress` may name the same proxy; a different
+one raises [`UserError`][pydantic_ai.exceptions.UserError]. An agent your application supplies, as a
 [`SubAgent`][pydantic_ai_harness.sub_agents.SubAgent] or one a tool runs, is yours to configure: it has its own
-`Network` and connects directly unless it also has `Egress`.
+`Network` and connects directly unless it also has `Egress`. A
+[`RemoteSubAgent`][pydantic_ai_harness.sub_agents.RemoteSubAgent] raises
+[`UserError`][pydantic_ai.exceptions.UserError] under `Egress`: its worker runs its own agent in another process,
+outside the run's proxy.
 
 It covers the traffic the model initiates, or the user does through a URL the run is given, such as an image URL on a
 message. A request your application's own code makes does not go through it, such as a tool that calls an API with its
@@ -72,6 +75,10 @@ made inside the run, which is covered like the downloads above.
 
 Every run has a [`RunContext.network`][pydantic_ai.tools.RunContext.network], a [`Network`][pydantic_ai.network.Network]
 that says where its requests go. `Egress` sets the proxy on it, and the paths below read it.
+[`Agent.override(capabilities=...)`][pydantic_ai.agent.Agent.override] replaces the agent's capabilities, `Egress`
+included: list `Egress` in the override to keep the route.
+An `Egress` passed to a run may repeat the agent's proxy; one that names a different proxy raises
+[`UserError`][pydantic_ai.exceptions.UserError] instead of replacing it.
 
 | Outbound path | Routed by `Egress`? | Notes |
 | --- | --- | --- |
@@ -80,7 +87,7 @@ that says where its requests go. `Egress` sets the proxy on it, and the paths be
 | Provider-native [`WebFetch`][pydantic_ai.capabilities.WebFetch], [`WebSearch`][pydantic_ai.capabilities.WebSearch] and [`ImageGeneration`][pydantic_ai.capabilities.ImageGeneration] | No | The provider fetches on its own servers, outside your network entirely. |
 | Local search tools (`WebSearch(local=...)`, `duckduckgo_search_tool`, `tavily_search_tool`, `exa_search_tool`) and Harness HTTP API integrations (`ExaSearch`, `YouSearch`, `KeenableSearch`, `FirecrawlSearch`, `PydanticAIDocs`, `S3MediaStore`) | No | Built on third-party search SDKs or dedicated API clients; pass an `http_client` where the integration accepts one, or enforce proxy routing at the container or network boundary. |
 | [`PlaywrightBrowser`][pydantic_ai_harness.playwright.PlaywrightBrowser], [`CDPBrowser`][pydantic_ai_harness.cdp_browser.CDPBrowser] and [`BrowserUse`][pydantic_ai_harness.browser_use.BrowserUse] | No | Raise [`UserError`][pydantic_ai.exceptions.UserError] under `Egress`: at the start of the run, and again when their tools are listed, so a toolset passed to the agent directly, or a deferred `PlaywrightBrowser` or `BrowserUse`, is refused too. A deferred `CDPBrowser` fails to load when the model loads it, and no browser starts. |
-| Model providers and HTTP [`MCPToolset`][pydantic_ai.mcp.MCPToolset] servers | No | They are built before a run starts and carry prompts and credentials rather than untrusted URLs. |
+| Model providers and HTTP [`MCPToolset`][pydantic_ai.mcp.MCPToolset] servers | No | Each connects to the endpoint its configuration names. For an MCP server, that configuration can come from code, an [agent spec](agent-spec.md) or a [`load_mcp_toolsets()`][pydantic_ai.mcp.load_mcp_toolsets] file, so load those only from a source you trust. |
 | Pydantic AI's [version check](network-requests.md#the-version-check), and [Pax](harness/pax.md)'s update lookups to PyPI and GitHub | No | |
 | [Realtime](realtime/overview.md) WebSockets, local [`Shell`](harness/shell.md), stdio MCP servers, [`IPythonCodeMode`](harness/ipython-code-mode.md), and remote or VM sandboxes | No | They make their own connections; use OS, container or sandbox network policy. |
 
@@ -101,6 +108,11 @@ With a proxy, the destination is its call. Pydantic AI still applies what it kno
   remain blocked here.
 - A host that is not a canonical IP literal may hold only letters, digits, `-`, `.` and `_`, and may not be all numbers: a percent-encoded name, a space, a backslash, or `2852039166` for an IPv4 address is refused. The proxy would read the host as written, which the checks above cannot follow.
 - Credentials are still stripped from a redirect that crosses origins.
+- For an `http://` destination, the proxy reads the whole request, including the headers you pass to `safe_download`
+  or return from `per_request_headers`. Send credentials only to `https://` destinations, where the proxy sees only
+  the `CONNECT` request unless it intercepts TLS with a CA the application trusts. A `Proxy-Authorization` header
+  among them raises [`UserError`][pydantic_ai.exceptions.UserError]: set the proxy's credential on
+  [`EgressProxy`][pydantic_ai.network.EgressProxy].
 - The size limit from `max_bytes` still applies.
 
 `allow_local` no longer decides anything: private IP literals and names alike are left to the proxy, which is what

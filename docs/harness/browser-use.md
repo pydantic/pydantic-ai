@@ -249,6 +249,8 @@ domain, so add `allowed_domains` to bound where such a request can go.
 
 ## Sessions and safety
 
+Under [`Egress`](../egress.md), `BrowserUse` raises `UserError`, whether it is attached, deferred, or its toolset is passed to the agent directly: the browser's connections don't go through the run's proxy.
+
 - **One session per call** by default; cleanup is attempted in a `finally`,
   including after an exception or cancelled run. Cleanup failures and the
   30-second cleanup timeout are logged; the session is retained for another

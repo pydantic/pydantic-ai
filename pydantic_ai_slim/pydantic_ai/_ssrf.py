@@ -871,6 +871,8 @@ async def safe_download(
                 redirects occur, the body exceeds `max_bytes`, or `max_bytes` is set and the body
                 has a content encoding other than `gzip` or `x-gzip`.
         UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`.
+            Under `Egress`, also if `headers` or what `per_request_headers` returns has a `Proxy-Authorization`
+            header: set the proxy's credential on [`EgressProxy`][pydantic_ai.capabilities.EgressProxy].
         httpx2.HTTPStatusError: If the response has an error status code. When legacy
             `httpx` is installed, this also matches `httpx.HTTPStatusError` handlers.
         httpx2.RequestError: If the request fails or the response body cannot be read.
@@ -897,6 +899,7 @@ async def safe_download(
         # The direct path calls the factory exactly as it always has.
         client = create_async_httpx2_client(timeout=client_timeout)
     else:
+        _refuse_proxy_authorization(effective_headers)
         client = await create_proxied_client(client_timeout, proxy)
     async with client:
         while True:
@@ -921,6 +924,7 @@ async def safe_download(
                 cookie_scope_request.url,
                 request_headers,
                 sensitive_headers_dropped=sensitive_headers_dropped,
+                proxied=proxy is not None,
             )
 
             request = client.build_request('GET', request_url, headers=request_headers, extensions=extensions)
@@ -1031,11 +1035,13 @@ async def _add_per_request_headers(
     headers: dict[str, str],
     *,
     sensitive_headers_dropped: bool,
+    proxied: bool,
 ) -> dict[str, str]:
     """Return one request's `headers` with the ones `per_request_headers` returns for it, if it is set.
 
     Raises:
-        UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`.
+        UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`, or,
+            when `proxied`, a `Proxy-Authorization` header.
     """
     if per_request_headers is None:
         return headers
@@ -1056,6 +1062,8 @@ async def _add_per_request_headers(
         return headers
     if any(name.lower() == 'host' for name in added):
         raise UserError('`per_request_headers` cannot set `Host`: `safe_download` sets it to the host the URL names.')
+    if proxied:
+        _refuse_proxy_authorization(added)
     if sensitive_headers_dropped:
         added = _without_sensitive_headers(added)
     replaced = {name.lower() for name in added}
@@ -1100,6 +1108,19 @@ def _redirect_target(response: httpx2.Response, current_url: str, redirects_foll
         raise ValueError('Redirect response missing Location header')
 
     return resolve_redirect_url(current_url, location)
+
+
+def _refuse_proxy_authorization(headers: Mapping[str, str]) -> None:
+    """Refuse a `Proxy-Authorization` in a download's own headers while the download goes through an egress proxy.
+
+    On a plain `http://` hop the forwarded request's own headers win over the ones `EgressProxy` configures, so the
+    header would replace the proxy's credential; on an `https://` hop it would reach the origin instead.
+
+    Raises:
+        UserError: If `headers` has a `Proxy-Authorization` header, matching its name case-insensitively.
+    """
+    if any(name.lower() == 'proxy-authorization' for name in headers):
+        raise UserError("`Proxy-Authorization` is the egress proxy's; set it on `EgressProxy`.")
 
 
 def _without_sensitive_headers(headers: Mapping[str, str]) -> dict[str, str]:
