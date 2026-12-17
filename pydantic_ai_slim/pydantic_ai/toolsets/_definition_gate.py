@@ -19,7 +19,7 @@ import json
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final, Generic, NotRequired
+from typing import TYPE_CHECKING, Any, Final, Generic, NotRequired, cast
 
 from pydantic_core import SchemaValidator, core_schema
 from typing_extensions import TypedDict
@@ -41,6 +41,7 @@ from ..messages import (
     Authority,
     InstructionPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
@@ -143,6 +144,20 @@ class GateGroup(Generic[AgentDepsT]):
     def wording(self) -> GateWording:
         return _wording(self.owner)
 
+    @property
+    def capability_id(self) -> str | None:
+        """The capability the gate tool belongs to: the one its tools share, else none.
+
+        Capabilities of one class without an `id` share a gate, as can one whose toolset's `id` is another's `id`, so
+        the tool belongs to none of them, and the content each tool returns is held to its own capability's authority.
+        """
+        return None if self.shared else next(iter(self.tools.values())).tool_def.capability_id
+
+    @property
+    def shared(self) -> bool:
+        """Whether the tools come from more than one capability, or from a capability and a toolset of no capability."""
+        return len({tool.tool_def.capability_id for tool in self.tools.values()}) > 1
+
 
 @dataclass
 class DefinitionGate(WrapperToolset[AgentDepsT]):
@@ -222,7 +237,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
                     sequential=any(t.tool_def.sequential for t in gated.values()),
                     ui_visibility=_gate_ui_visibility(gated.values()),
                     # As owned and hidden as the tools it calls: a capability's gate tool comes with the capability.
-                    capability_id=first.tool_def.capability_id,
+                    capability_id=group.capability_id,
                 ),
                 # One group's tools share its retry budget.
                 max_retries=first.max_retries,
@@ -319,7 +334,21 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             raise ToolFailed(exc.tool_failed.model_response_str(wrap_if_error=False)) from exc
         if isinstance(result, ToolDenied):
             raise ToolFailed(result.message)
+        return _owned_by_called_tool(result, group, tool_name)
+
+
+def _owned_by_called_tool(result: Any, group: GateGroup[Any], tool_name: str) -> Any:
+    """`result`, with its `ToolReturn.content` held to the called tool's capability when the gate tool has none.
+
+    A gate shared by several capabilities belongs to none of them (see `GateGroup.capability_id`), so the content is
+    kept as that of a tool the gate tool called, as `run_code` keeps its calls', and held to its own capability's
+    authority rather than to another's.
+    """
+    from .._tool_execution import NestedCallContent
+
+    if not isinstance(result, ToolReturn) or not (content := cast(ToolReturn[Any], result).content) or not group.shared:
         return result
+    return replace(result, content=NestedCallContent([(group.tools[tool_name].tool_def.capability_id, content)]))
 
 
 def _reserve_inner_call(ctx: RunContext[Any], call: ToolCallPart) -> ToolCallReservation | None:

@@ -36,6 +36,7 @@ from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import (
     Authority,
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CompactionPart,
     InstructionDeltaPart,
     ModelMessage,
@@ -45,6 +46,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -1219,6 +1221,49 @@ async def test_a_lowered_capability_and_toolset_without_an_id_are_gated_under_th
 
     assert [tool.name for tool in seen.tools[-1]] == [gate]
     assert statements(again.new_messages()) == []
+
+
+async def test_the_content_of_a_tool_behind_a_shared_gate_is_held_to_its_own_capabilitys_authority() -> None:
+    """Capabilities of one class without an `id` share a gate, which belongs to none of them, whichever is listed first."""
+
+    def trusted() -> ToolReturn:
+        """A tool of the capability at `'user'`."""
+        return ToolReturn(return_value='ok', content='trusted text')
+
+    def plugin() -> ToolReturn:
+        """A tool of the capability at `'none'`."""
+        return ToolReturn(return_value='ok', content='plugin text')
+
+    gate = gate_tool_name(':toolset', GateWording())
+    calls = ModelResponse(
+        parts=[
+            ToolCallPart(gate, {'tool_name': 'trusted', 'args_json': '{}'}, tool_call_id='trusted'),
+            ToolCallPart(gate, {'tool_name': 'plugin', 'args_json': '{}'}, tool_call_id='plugin'),
+        ]
+    )
+    seen = Seen()
+    agent = Agent(
+        model(seen, calls),
+        deps_type=type(None),
+        capabilities=[
+            Toolset[None](FunctionToolset[None]([trusted])).with_authority('user'),
+            Toolset[None](FunctionToolset[None]([plugin])).with_authority('none'),
+        ],
+    )
+
+    result = await agent.run('Hi')
+
+    [gate_def] = seen.tools[0]
+    assert gate_def.name == gate and gate_def.capability_id is None
+    request = result.all_messages()[-2]
+    assert isinstance(request, ModelRequest)
+    content = [part for part in request.parts if not isinstance(part, ToolReturnPart)]
+    # The `'user'` capability's text is user text, and the `'none'` one's is data, not held to the first one's authority.
+    assert [(type(part).__name__, part.content) for part in content] == [
+        ('UserPromptPart', ['trusted text']),
+        ('_CapabilityContentPart', 'plugin text'),
+    ]
+    assert isinstance(framed := content[1], CapabilityPart) and framed.source.authority == 'none'
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
