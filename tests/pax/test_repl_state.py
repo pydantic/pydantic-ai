@@ -185,6 +185,7 @@ async def test_busy_session_resumes_as_a_fork_with_a_copy(workspace: Path) -> No
     assert source is not None
     source.parent.mkdir()
     source.write_bytes(b'state')
+    source.chmod(0o600)  # As the store's own saves leave it, whatever this machine's umask.
     # This process is alive, so a head it is recorded as running is busy.
     await store.save(
         summary=replace(session.summary, outcome='running', owner_pid=os.getpid()), messages=session.messages
