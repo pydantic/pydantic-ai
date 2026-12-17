@@ -254,7 +254,8 @@ reconnect sends them again. The same goes for a `defer_loading=True` tool that
 
 Tool updates add tools but don't withdraw any. When you load a deferred [code mode](../harness/code-mode.md)
 or [tool bridge](../harness/tool-bridge.md) capability, its wrapper takes effect and the session advertises
-its tools. The original tools stay advertised, unlike in a regular run.
+its tools. The original tools stay advertised, unlike in a regular run, but direct calls to them are
+refused as unknown tools. Use the wrapper's tools instead.
 
 Other models (Gemini Live, Eleven Realtime, and ElevenLabs Agents) keep the tools the session opened
 with, so opening a session there with a `defer_loading=True` capability that contributes tools raises
