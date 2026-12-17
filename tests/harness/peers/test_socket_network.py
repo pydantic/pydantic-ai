@@ -66,12 +66,20 @@ def sockets(directory: Path) -> list[Path]:
 
 
 def write_record(
-    directory: Path, peer_id: str, *, pid: int | None = None, instance: str = 'x', mode: int = 0o600
+    directory: Path,
+    peer_id: str,
+    *,
+    pid: int | None = None,
+    instance: str = 'x',
+    mode: int = 0o600,
+    claim: bool = False,
 ) -> Path:
     path = directory / f'{peer_id}.json'
     record = {'id': peer_id, 'handle': 'ghost', 'pid': os.getpid() if pid is None else pid, 'instance': instance}
     path.write_text(json.dumps(record))
     path.chmod(mode)
+    if claim:
+        os.link(path, directory / f'{hashlib.sha256(b"ghost").hexdigest()[:32]}.claim')
     return path
 
 
@@ -399,22 +407,23 @@ class TestStaleRegistrations:
         self, network: LocalSocketPeerNetwork, group: Path
     ) -> None:
         bind_stale(group, DEAD_ID)
-        write_record(group, DEAD_ID)
+        write_record(group, DEAD_ID, claim=True)
         async with network.join(handle='alice') as alice:
             assert await alice.peers() == []
             assert len(names(group)) == 3 and not any(name.startswith(DEAD_ID) for name in names(group))
 
     async def test_a_record_without_a_socket_is_removed(self, network: LocalSocketPeerNetwork, group: Path) -> None:
-        write_record(group, DEAD_ID)
+        write_record(group, DEAD_ID, claim=True)
         async with network.join(handle='alice') as alice:
             assert await alice.peers() == []
         assert names(group) == []
 
     async def test_a_reused_pid_loses_only_its_record(self, network: LocalSocketPeerNetwork, group: Path) -> None:
         reply = json.dumps({'op': 'hello_reply', 'instance': 'other', 'info': {'id': DEAD_ID, 'handle': 'x'}}).encode()
-        write_record(group, DEAD_ID, instance='old')
+        write_record(group, DEAD_ID, instance='old', claim=True)
         async with serve_raw(group, DEAD_ID, reply), network.join(handle='alice') as alice:
             assert await alice.peers() == []
+            assert len(names(group)) == 4
             assert not (group / f'{DEAD_ID}.json').exists()
             assert (group / f'{DEAD_ID}.sock').exists()
 
