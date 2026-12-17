@@ -1548,6 +1548,325 @@ class TestCodeMode:
         assert executed == [0, 1]
         assert result.return_value == [0, 1]
 
+    async def test_unawaited_calls_are_listed_with_their_outcomes(self) -> None:
+        """Calls the code never awaited still ran, so the result says how each one settled (#17207).
+
+        The code sees each one only as an unresolved future, so without the list the model can't tell they ran
+        and repeats their side effects. The sequential `mark` call is a barrier that settles the calls before it,
+        so which ones finished and which one was stopped is deterministic. `hang` is not behind a barrier, so the
+        code sleeps once after calling it: that yields to the event loop, which runs the step `hang`'s task was
+        already queued for before it resumes the code, and that first step records the call as started.
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
+        """
+        executed: list[str] = []
+
+        async def record(value: int) -> str:
+            """Record a value."""
+            executed.append(f'record {value}')
+            return f'recorded {value}'
+
+        async def boom() -> str:
+            """Fail."""
+            raise ValueError('boom')
+
+        def mark() -> str:
+            """Mark a point."""
+            executed.append('mark')
+            return 'marked'
+
+        async def hang() -> str:
+            """Never return."""
+            await anyio.Event().wait()
+            raise AssertionError('unreachable')  # pragma: no cover
+
+        wrapper = CodeMode[object]().get_wrapper_toolset(
+            FunctionToolset[object](tools=[Tool(record), Tool(boom), Tool(mark, sequential=True), Tool(hang)])
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+
+        result = await wrapper.call_tool(
+            'run_code',
+            {
+                'code': (
+                    'import time\n'
+                    'a = record(value=1)\n'
+                    'b = boom()\n'
+                    'c = mark()\n'
+                    'd = hang()\n'
+                    'time.sleep(0)\n'
+                    'print(a)\n'
+                    '[b, c, d]'
+                )
+            },
+            ctx,
+            tools['run_code'],
+        )
+
+        assert executed == ['record 1', 'mark']
+        assert result.return_value == snapshot(
+            {
+                'output': """\
+<coroutine external_future(0)>
+
+4 nested tool calls were not awaited, so the code got unresolved futures instead of their results, but each one started anyway:
+- record({'value': 1}) returned 'recorded 1'
+- boom({}) failed: 'boom'
+- mark({}) returned 'marked'
+- hang({}) was stopped when the code finished, before it returned, and may already have applied its change: check its effect before calling it again
+Calling one again repeats whatever it already did. Use `await` to get a result.\
+""",
+                'result': [
+                    '<coroutine external_future(1)>',
+                    '<coroutine external_future(2)>',
+                    '<coroutine external_future(3)>',
+                ],
+            }
+        )
+        assert len(result.metadata['tool_calls']) == 4
+
+    async def test_a_denied_unawaited_call_is_not_listed(self) -> None:
+        """A denied call ran nothing, so it isn't listed among the unawaited calls that started.
+
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
+        """
+
+        async def record(value: int) -> str:
+            """Record a value."""
+            return f'recorded {value}'
+
+        def needs_approval(value: int) -> str:
+            """A tool that requires approval."""
+            raise _ApprovalRequired()
+
+        def mark() -> str:
+            """Mark a point."""
+            return 'marked'
+
+        async def handler(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
+            return DeferredToolResults(
+                approvals={call.tool_call_id: ToolDenied(message='nope') for call in requests.approvals}
+            )
+
+        from pydantic_ai.capabilities import HandleDeferredToolCalls  # optional-version probe
+
+        wrapper = CodeMode[object]().get_wrapper_toolset(
+            FunctionToolset[object](tools=[Tool(record), Tool(needs_approval), Tool(mark, sequential=True)])
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper, root_capability=HandleDeferredToolCalls(handler=handler))
+        tools = await wrapper.get_tools(ctx)
+
+        result = await wrapper.call_tool(
+            'run_code',
+            # The sequential `mark()` waits for the calls started before it, so both have settled when the code ends.
+            {'code': 'a = record(value=1)\nb = needs_approval(value=2)\nc = mark()\n"done"'},
+            ctx,
+            tools['run_code'],
+        )
+
+        assert result.return_value == snapshot(
+            {
+                'output': """\
+2 nested tool calls were not awaited, so the code got unresolved futures instead of their results, but each one started anyway:
+- record({'value': 1}) returned 'recorded 1'
+- mark({}) returned 'marked'
+Calling one again repeats whatever it already did. Use `await` to get a result.\
+""",
+                'result': 'done',
+            }
+        )
+
+    async def test_a_single_unawaited_call_is_named_in_the_singular(self) -> None:
+        """The note counts one call as one call.
+
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
+        """
+
+        async def record(value: int) -> str:
+            """Record a value."""
+            return f'recorded {value}'
+
+        # A `sequential=True` tool's call runs to completion where it's made, so it has always run by the end.
+        wrapper = CodeMode[object]().get_wrapper_toolset(FunctionToolset[object](tools=[Tool(record, sequential=True)]))
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+
+        result = await wrapper.call_tool('run_code', {'code': 'a = record(value=1)\n"done"'}, ctx, tools['run_code'])
+
+        assert result.return_value == snapshot(
+            {
+                'output': """\
+1 nested tool call was not awaited, so the code got an unresolved future instead of its result, but it started anyway:
+- record({'value': 1}) returned 'recorded 1'
+Calling it again repeats whatever it already did. Use `await` to get a result.\
+""",
+                'result': 'done',
+            }
+        )
+
+    async def test_unawaited_call_that_never_started_is_not_listed(self) -> None:
+        """In `'sequential'` mode a call runs only when awaited, so one never awaited ran nothing to report.
+
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
+        """
+        executed: list[int] = []
+
+        async def record(value: int) -> int:  # pragma: no cover - never awaited, so never runs
+            """Record a value."""
+            executed.append(value)
+            return value
+
+        wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(record))
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+
+        with ToolManager.parallel_execution_mode('sequential'):
+            tools = await wrapper.get_tools(ctx)
+            result = await wrapper.call_tool(
+                'run_code', {'code': 'a = record(value=1)\nprint(a)\n"done"'}, ctx, tools['run_code']
+            )
+
+        assert executed == []
+        assert result.return_value == snapshot({'output': '<coroutine external_future(0)>\n', 'result': 'done'})
+
+    async def test_unawaited_call_runs_and_is_listed_once_a_sequential_tool_is_called(self) -> None:
+        """In `'sequential'` mode, calling a `sequential=True` tool first runs the calls started before it.
+
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
+        """
+        executed: list[str] = []
+
+        async def record(value: int) -> str:
+            """Record a value."""
+            executed.append(f'record {value}')
+            return f'recorded {value}'
+
+        def mark() -> str:
+            """Mark a point."""
+            executed.append('mark')
+            return 'marked'
+
+        wrapper = CodeMode[object]().get_wrapper_toolset(
+            FunctionToolset[object](tools=[Tool(record), Tool(mark, sequential=True)])
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+
+        with ToolManager.parallel_execution_mode('sequential'):
+            tools = await wrapper.get_tools(ctx)
+            result = await wrapper.call_tool(
+                'run_code', {'code': 'a = record(value=1)\nc = mark()\n"done"'}, ctx, tools['run_code']
+            )
+
+        assert executed == ['record 1', 'mark']
+        assert result.return_value == snapshot(
+            {
+                'output': """\
+2 nested tool calls were not awaited, so the code got unresolved futures instead of their results, but each one started anyway:
+- record({'value': 1}) returned 'recorded 1'
+- mark({}) returned 'marked'
+Calling one again repeats whatever it already did. Use `await` to get a result.\
+""",
+                'result': 'done',
+            }
+        )
+
+    async def test_issue_17207_unawaited_calls_returned_from_a_function_are_listed(self) -> None:
+        """The issue's snippet: both calls are listed with what they returned."""
+        responses = iter(
+            [
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            'run_code',
+                            {
+                                'code': (
+                                    'async def main():\n'
+                                    '    a = record(value=1)\n'
+                                    '    b = record(value=2)\n'
+                                    '    return [a, b]\n'
+                                    '\n'
+                                    'await main()'
+                                )
+                            },
+                        )
+                    ]
+                ),
+                ModelResponse(parts=[TextPart('done')]),
+            ]
+        )
+        agent = Agent(
+            FunctionModel(lambda _messages, _info: next(responses)), capabilities=[CodeMode(tools=['record'])]
+        )
+
+        # `sequential=True` runs each call to completion where it's made, so the output doesn't depend on
+        # whether a call got to start before the code ended.
+        @agent.tool_plain(sequential=True)
+        async def record(value: int) -> str:
+            """Record a value."""
+            return f'recorded {value}'
+
+        result = await agent.run('record two values')
+        [returned] = [
+            part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+        ]
+        assert returned.content == snapshot(
+            {
+                'output': """\
+2 nested tool calls were not awaited, so the code got unresolved futures instead of their results, but each one started anyway:
+- record({'value': 1}) returned 'recorded 1'
+- record({'value': 2}) returned 'recorded 2'
+Calling one again repeats whatever it already did. Use `await` to get a result.\
+""",
+                'result': ['<coroutine external_future(0)>', '<coroutine external_future(1)>'],
+            }
+        )
+
+    async def test_awaited_calls_add_nothing_to_the_result(self) -> None:
+        """A snippet that awaits every call gets the same result as before unawaited calls were listed.
+
+        This is not a VCR test: it drives the sandbox toolset directly, and there is no provider exchange to record.
+        """
+
+        async def record(value: int) -> str:
+            """Record a value."""
+            return f'recorded {value}'
+
+        def mark() -> str:
+            """Mark a point."""
+            return 'marked'
+
+        wrapper = CodeMode[object]().get_wrapper_toolset(
+            FunctionToolset[object](tools=[Tool(record), Tool(mark, sequential=True)])
+        )
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+
+        result = await wrapper.call_tool(
+            'run_code',
+            {
+                'code': (
+                    'import asyncio\n'
+                    'a = record(value=1)\n'
+                    'both = await asyncio.gather(a, record(value=2))\n'
+                    'print(both)\n'
+                    '[*both, await mark()]'
+                )
+            },
+            ctx,
+            tools['run_code'],
+        )
+
+        assert result.return_value == snapshot(
+            {'output': "['recorded 1', 'recorded 2']\n", 'result': ['recorded 1', 'recorded 2', 'marked']}
+        )
+        silent = await wrapper.call_tool('run_code', {'code': 'await record(value=3)'}, ctx, tools['run_code'])
+        assert silent.return_value == 'recorded 3'
+
     async def test_new_options_do_not_shift_positional_arguments(self) -> None:
         """`CodeModeToolset` is public advanced API, so its positional order has to stay put.
 
