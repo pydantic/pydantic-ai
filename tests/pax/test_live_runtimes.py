@@ -261,7 +261,7 @@ async def test_cli_session_id_prefixes_are_unique_across_processes(
         assert {line.split('\t')[1] for line in lines[1:]} == {expected_name}
 
 
-async def test_cli_json_status_follows_the_session_and_keeps_nothing_stale(
+async def test_cli_json_status_follows_the_session_and_clears_an_ended_wait(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """`pax sessions --json` reports each session's status, model, open wait and queue, and drops a wait once it ends."""
@@ -277,7 +277,7 @@ async def test_cli_json_status_follows_the_session_and_keeps_nothing_stale(
         assert record['version'] == 1
         [entry] = record['sessions']
         assert entry['id'] == 'a' * 32 and entry['workspace'] == str(tmp_path)
-        assert isinstance(entry['status_since'], str) and 'model' in entry
+        assert isinstance(entry['status_since'], str) and entry['model'] == host.status.model
         return {key: entry[key] for key in ('status', 'waiting_for', 'queued')}
 
     async with registry.serving(lambda callback: lambda: None):
