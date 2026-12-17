@@ -9,6 +9,7 @@ from __future__ import annotations as _annotations
 
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 import pytest
 
@@ -564,6 +565,12 @@ def test_the_opening_request_stays_ahead_of_the_newest_elements_a_long_tool_resu
 
     assert _opening_and_tail(messages, 500) == [full[0], _BETWEEN, full[-1]]
     assert full[0] not in render_history_as_data(messages, tag=ENTRY, max_chars=500, keep='tail')
+    # With room for some of it, the tool result is kept too, cut from its start.
+    opening, between, result, newest = _opening_and_tail(messages, 700)
+    assert (opening, between, newest) == (full[0], _BETWEEN, full[-1])
+    assert result.startswith(
+        '<history_entry role="tool_return" step="1" tool="fetch" call_id="c1" outcome="success" truncated="start">'
+    )
 
 
 def test_when_the_newest_element_does_not_fit_after_the_opening_it_is_cut_from_its_start() -> None:
@@ -683,3 +690,90 @@ def test_a_cap_never_keeps_a_prompt_without_the_file_descriptions_that_follow_it
             rendered = render_history_as_data(messages, tag=ENTRY, max_chars=max_chars, keep=keep)
             kept = rendered.split('\n')
             assert (prompt in kept) == (description in kept), (keep, max_chars, rendered)
+
+
+def _long_reply_between(prompt: str, answer: str) -> list[ModelMessage]:
+    return [
+        ModelRequest(parts=[UserPromptPart(prompt)]),
+        ModelResponse(parts=[TextPart('Step one. ' * 60 + 'Go ahead?')]),
+        ModelRequest(parts=[UserPromptPart(answer)]),
+    ]
+
+
+_LATER = '<history_entry role="elided" note="later conversation left out"></history_entry>'
+
+
+def _cut_overhead(end: str) -> int:
+    """The characters of a cut assistant element that aren't its text: its tags and the marker."""
+    return len(f'<history_entry role="assistant" step="1" truncated="{end}">[cut] </history_entry>')
+
+
+def test_keep_tail_fills_what_is_left_with_the_next_element_cut_from_its_start() -> None:
+    messages = _long_reply_between('Refactor the parser.', 'yes')
+    full = render_history_as_data(messages, tag=ENTRY).split('\n')
+
+    rendered = render_history_as_data(messages, tag=ENTRY, max_chars=400)
+
+    assert len(rendered) == 400
+    elided, cut, newest = rendered.split('\n')
+    assert (elided, newest) == (_EARLIER, full[-1])
+    assert cut.startswith('<history_entry role="assistant" step="1" truncated="start">[cut] ')
+    assert cut.endswith('Step one. Go ahead?</history_entry>')
+
+
+def test_keep_head_fills_what_is_left_with_the_next_element_cut_from_its_end() -> None:
+    messages = _long_reply_between('Refactor the parser.', 'yes')
+    full = render_history_as_data(messages, tag=ENTRY).split('\n')
+
+    rendered = render_history_as_data(messages, tag=ENTRY, max_chars=400, keep='head')
+
+    assert len(rendered) == 400
+    oldest, cut, elided = rendered.split('\n')
+    assert (oldest, elided) == (full[0], _LATER)
+    assert cut.startswith('<history_entry role="assistant" step="1" truncated="end">Step one. Step one.')
+    assert cut.endswith(' [cut]</history_entry>')
+
+
+def test_keep_head_and_tail_fills_only_its_tail_half() -> None:
+    messages = _long_reply_between('Refactor the parser.', 'yes')
+    full = render_history_as_data(messages, tag=ENTRY).split('\n')
+
+    rendered = render_history_as_data(messages, tag=ENTRY, max_chars=500, keep='head_and_tail')
+
+    assert len(rendered) == 500
+    oldest, elided, cut, newest = rendered.split('\n')
+    assert (oldest, elided, newest) == (full[0], _BETWEEN, full[-1])
+    assert cut.startswith('<history_entry role="assistant" step="1" truncated="start">[cut] ')
+
+
+@pytest.mark.parametrize('keep', ['tail', 'head'])
+def test_a_fill_needs_room_for_100_characters_of_text(keep: Literal['tail', 'head']) -> None:
+    messages = _long_reply_between('Refactor the parser.', 'yes')
+    full = render_history_as_data(messages, tag=ENTRY).split('\n')
+    whole, marker, end = (full[-1], _EARLIER, 'start') if keep == 'tail' else (full[0], _LATER, 'end')
+    smallest = len(whole) + len(marker) + _cut_overhead(end) + 100 + 2
+
+    filled = render_history_as_data(messages, tag=ENTRY, max_chars=smallest, keep=keep)
+    unfilled = render_history_as_data(messages, tag=ENTRY, max_chars=smallest - 1, keep=keep)
+
+    assert len(filled) == smallest
+    cut = filled.split('\n')[1]
+    assert len(cut) - _cut_overhead(end) == 100
+    assert unfilled == (f'{marker}\n{whole}' if keep == 'tail' else f'{whole}\n{marker}')
+
+
+def test_a_prompt_with_file_descriptions_is_never_cut_to_fill_what_is_left() -> None:
+    audio = BinaryContent(data=b'RIFF....WAVE', media_type='audio/wav')
+    recorded = {file_identity(audio): 'Only if compliance signs off.'}
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[UserPromptPart(['I approve under the attached terms. ' * 10, audio])],
+            metadata={'__pydantic_ai__': {'file_understanding': {'default': recorded}}},
+        ),
+        ModelRequest(parts=[UserPromptPart('Go ahead.')]),
+    ]
+    full = render_history_as_data(messages, tag=ENTRY)
+
+    rendered = render_history_as_data(messages, tag=ENTRY, max_chars=len(full) - 10)
+
+    assert rendered == f'{_EARLIER}\n{full.split(chr(10))[-1]}'

@@ -107,6 +107,8 @@ _ELISIONS: dict[_PublicKeep, str] = {
 _TRUNCATION = ' [cut]'
 _TRUNCATION_AT_START = '[cut] '
 """The marker of a body cut from its start, which goes where the text was removed, as `_TRUNCATION` does at the end."""
+_MIN_FILL_CHARS = 100
+"""The fewest characters of text an element cut to fill what is left of `max_chars` keeps, so a fill is worth reading."""
 
 
 def render_history_as_data(
@@ -141,7 +143,9 @@ def render_history_as_data(
             descriptions of its files.
         keep: What a `max_chars` cut keeps: `'tail'`, the newest elements, `'head'`, the oldest, or `'head_and_tail'`, the oldest up to half
             the budget and the newest. An element in the place of what was left out says so, in the words of where it was:
-            earlier, later, or part of the conversation.
+            earlier, later, or part of the conversation. What is left of the budget after the whole elements that fit
+            goes to the next one, cut inside its own tags with a `truncated` attribute, when it has room for at least
+            100 characters of its text: from its start for the newest, from its end for the oldest.
         include_system: Whether to include the application's system prompts and instructions it added mid-conversation.
         include: Called with each part the reader would otherwise be shown; return `False` to leave it out.
         part_max_chars: The most characters of the text of each tool return, retry and data part to include, cut after
@@ -290,37 +294,36 @@ def _finished(
 
 
 def _clamped(groups: list[list[str]], elision: str, max_chars: int, *, keep: _PublicKeep) -> str:
-    """The groups of elements within `max_chars`, whole, with `elision` where some were left out.
+    """The groups of elements within `max_chars`, with `elision` where some were left out.
 
-    A group is kept or left out whole, so a prompt is never kept without the description of a file attached to it.
+    The groups that fit are kept whole, and what is left of the budget goes to the next one, cut, as `_filled_prefix`
+    and `_filled_suffix` describe; `'head_and_tail'` fills only its tail half.
     """
     elements = ['\n'.join(group) for group in groups]
     if _joined_len(elements) <= max_chars:
         return '\n'.join(elements)
     budget = max_chars - len(elision) - 1
     if keep == 'head':
-        kept = _prefix(elements, budget)
-        # Not even one element fits whole: keep the oldest, cut to the budget, inside its own element.
-        return (
-            '\n'.join([*kept, elision])
-            if kept
-            else _truncated(groups[0][0], max_chars, from_end=False) or _marker(elision, max_chars)
-        )
+        if len(elements[0]) > budget:
+            # Not even one element fits whole: keep the oldest, cut to the budget, inside its own element.
+            return _truncated(groups[0][0], max_chars, from_end=False) or _marker(elision, max_chars)
+        return '\n'.join([*_filled_prefix(groups, budget), elision])
     head: list[str] = []
     if keep == 'head_and_tail':
         head = _prefix(elements, budget // 2)
-    tail = _suffix(elements[len(head) :], budget - _joined_len(head) - (1 if head else 0))
-    if not tail and not head:
+    room = budget - _joined_len(head) - (1 if head else 0)
+    if not head and len(elements[-1]) > room:
         # Not even one element fits whole: keep the newest, cut to the budget, inside its own element.
         return _truncated(groups[-1][-1], max_chars, from_end=True) or _marker(elision, max_chars)
-    return '\n'.join([*head, elision, *tail])
+    return '\n'.join([*head, elision, *_filled_suffix(groups[len(head) :], room)])
 
 
 def _clamped_to_opening(groups: list[list[str]], opening: range, tag: DataTag | RegisteredTag, max_chars: int) -> str:
     """The groups within `max_chars`: the `opening` ones whole, then the newest, with an elision between.
 
-    When everything after the opening fits, the newest groups before it, from earlier runs, fill what is left, after
-    an elision. With no opening, or when the opening is the newest, it's the `'tail'` cut.
+    The newest are kept as `_filled_suffix` keeps them, so a long tool result that doesn't fit whole is kept cut from
+    its start. When everything after the opening fits, the newest groups before it, from earlier runs, fill what is
+    left the same way, after an elision. With no opening, or when the opening is the newest, it's the `'tail'` cut.
     """
     elements = ['\n'.join(group) for group in groups]
     if _joined_len(elements) <= max_chars:
@@ -330,14 +333,14 @@ def _clamped_to_opening(groups: list[list[str]], opening: range, tag: DataTag | 
     # Budgeted for the longer of the two elisions, so either fits.
     elision = _elision(tag, 'head_and_tail')
     budget = max_chars - len(elision) - 1
-    earlier, pinned, later = elements[: opening.start], elements[opening.start : opening.stop], elements[opening.stop :]
+    pinned, later = elements[opening.start : opening.stop], elements[opening.stop :]
     room = budget - _joined_len(pinned) - 1
-    tail = _suffix(later, room)
+    tail = _filled_suffix(groups[opening.stop :], room)
     if not tail:
         return _opening_cut(groups, opening, tag, max_chars)
-    if len(tail) < len(later):
+    if tail != later:
         return '\n'.join([*pinned, elision, *tail])
-    before = _suffix(earlier, room - _joined_len(later) - 1)
+    before = _filled_suffix(groups[: opening.start], room - _joined_len(later) - 1)
     return '\n'.join([_elision(tag, 'tail'), *before, *pinned, *later])
 
 
@@ -345,8 +348,8 @@ def _opening_cut(groups: list[list[str]], opening: range, tag: DataTag | Registe
     """The opening and the newest group, when the two don't fit `max_chars` whole: cut as `'head_and_tail'` cuts.
 
     The opening keeps its oldest groups, up to half the budget, or the start of its first element when none fits, and
-    the newest groups fill the rest: at least the newest element, cut from its start when it doesn't fit whole. When
-    not even the start of the opening fits, the newest are kept as `'tail'` keeps them.
+    the newest groups fill the rest, as `_filled_suffix` keeps them. When not even the start of the opening fits, the
+    newest are kept as `'tail'` keeps them.
     """
     elision = _elision(tag, 'head_and_tail')
     budget = max_chars - len(elision) - 1
@@ -358,10 +361,7 @@ def _opening_cut(groups: list[list[str]], opening: range, tag: DataTag | Registe
         # Not even the start of the opening fits, so the newest are all that is kept.
         return _clamped(groups[opening.start :], _elision(tag, 'tail'), max_chars, keep='tail')
     room = budget - _joined_len(head) - 1
-    tail = _suffix(elements[len(opening) :], room)
-    if not tail and (end := _truncated(groups[-1][-1], room, from_end=True)):
-        tail = [end]
-    return '\n'.join([*head, elision, *tail])
+    return '\n'.join([*head, elision, *_filled_suffix(groups[opening.stop :], room)])
 
 
 def _marker(elision: str, max_chars: int) -> str:
@@ -398,8 +398,43 @@ def _suffix(elements: Sequence[str], budget: int) -> list[str]:
     return kept
 
 
-def _truncated(element: str, max_chars: int, *, from_end: bool) -> str:
-    """`element` cut to `max_chars` inside its own tags, which a cut mid-element can't leave half open."""
+def _filled_prefix(groups: Sequence[list[str]], budget: int) -> list[str]:
+    """The oldest groups that fit `budget` whole, then the next one cut from its end to fill the rest, as `_fill` cuts.
+
+    Only called when the oldest group fits and not all of them do.
+    """
+    kept = _prefix(['\n'.join(group) for group in groups], budget)
+    fill = _fill(groups[len(kept)], budget - _joined_len(kept) - 1, from_end=False)
+    return [*kept, fill] if fill else kept
+
+
+def _filled_suffix(groups: Sequence[list[str]], budget: int) -> list[str]:
+    """The newest groups that fit `budget` whole, after the one before them cut from its start to fill the rest.
+
+    The cut is `_fill`'s, so it is left out when there isn't room for enough of its text.
+    """
+    kept = _suffix(['\n'.join(group) for group in groups], budget)
+    rest = len(groups) - len(kept)
+    fill = _fill(groups[rest - 1], budget - _joined_len(kept) - (1 if kept else 0), from_end=True) if rest else ''
+    return [fill, *kept] if fill else kept
+
+
+def _fill(group: list[str], max_chars: int, *, from_end: bool) -> str:
+    """`group` cut to `max_chars` to fill what is left of a budget, or `''` when that's too little to be worth reading.
+
+    Only a group of one element is cut, so a prompt is never kept without the descriptions of the files attached to
+    it, nor a description without its prompt, and only with room for `_MIN_FILL_CHARS` characters of its text.
+    """
+    if len(group) > 1:
+        return ''
+    return _truncated(group[0], max_chars, from_end=from_end, min_text=_MIN_FILL_CHARS)
+
+
+def _truncated(element: str, max_chars: int, *, from_end: bool, min_text: int = 1) -> str:
+    """`element` cut to `max_chars` inside its own tags, which a cut mid-element can't leave half open.
+
+    `''` when that leaves room for fewer than `min_text` characters of its text.
+    """
     open_end = element.index('>') + 1
     close_start = element.rindex('</')
     # The attribute says which end is missing, so a reader doesn't take what is left for the whole message.
@@ -407,7 +442,7 @@ def _truncated(element: str, max_chars: int, *, from_end: bool) -> str:
     body, closing = element[open_end:close_start], element[close_start:]
     # The marker goes where the text was removed; both markers are the same length.
     room = max_chars - len(opening) - len(closing) - len(_TRUNCATION)
-    if room <= 0:
+    if room < min_text:
         return ''
     if from_end:
         return f'{opening}{_TRUNCATION_AT_START}{_cut_entity_safe(body, body[-room:])}{closing}'

@@ -116,6 +116,39 @@ async def test_naming_uses_revision_and_bounded_tail(tmp_path: Path) -> None:
     assert not SessionNamer.needed(replace(named, title_source='user', revision=1000))
 
 
+async def test_one_long_reply_does_not_leave_the_naming_tail_mostly_empty(tmp_path: Path) -> None:
+    """The long reply before a short turn fills what the turn leaves of the tail, cut from its start."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    reply = 'Here is the plan. ' * 166 + 'Shall I go ahead?'
+    summary = await store.save(
+        summary=ConversationSummary(workspace='/a', title='Fallback'),
+        messages=[
+            ModelRequest(parts=[UserPromptPart('Refactor the parser module')]),
+            ModelResponse(parts=[TextPart(reply)]),
+            ModelRequest(parts=[UserPromptPart('yes do it')]),
+            ModelResponse(parts=[TextPart('Done.')]),
+        ],
+    )
+    prompts: list[str] = []
+
+    async def generate(prompt: str) -> NamingResult:
+        prompts.append(prompt)
+        return NamingResult(name=SessionName(title='Refactor the parser'), tokens=5)
+
+    assert await SessionNamer(store=store).name(conversation_id=summary.id, client=NamingClient(generate=generate))
+    digest = prompts[0].split('Current conversation tail:\n', 1)[1]
+    elided, cut, *turn = digest.split('\n')
+
+    assert len(digest) == 2400
+    assert elided == '<naming_entry role="elided" note="earlier conversation left out"></naming_entry>'
+    assert cut.startswith('<naming_entry role="assistant" step="1" truncated="start">[cut] ')
+    assert cut.endswith('Here is the plan. Shall I go ahead?</naming_entry>')
+    assert turn == [
+        '<naming_entry role="user" step="1" authority="user">yes do it</naming_entry>',
+        '<naming_entry role="assistant" step="2">Done.</naming_entry>',
+    ]
+
+
 async def test_empty_missing_model_and_late_result(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     first = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])
