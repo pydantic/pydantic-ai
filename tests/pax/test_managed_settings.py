@@ -10,6 +10,7 @@ import sys
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from pathlib import Path
+from typing import BinaryIO
 
 import acp
 import anyio
@@ -286,56 +287,94 @@ def test_a_folder_inheriting_the_default_programdata_acl_is_locked_down() -> Non
     )
 
 
-@pytest.mark.parametrize('admin', [True, False])
 @pytest.mark.parametrize('file_acl', [LOCKED, acl(STANDARD_USER, (STANDARD_USER, FULL))])
 @pytest.mark.parametrize('folder_acl', [LOCKED, acl(STANDARD_USER, (STANDARD_USER, FULL))])
 def test_windows_reads_the_acls_of_the_file_and_its_folder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    admin: bool,
     file_acl: managed_module._WindowsAcl,  # pyright: ignore[reportPrivateUsage]
     folder_acl: managed_module._WindowsAcl,  # pyright: ignore[reportPrivateUsage]
 ) -> None:
+    """Who runs Pax does not matter: an administrator gets the same answer as anyone."""
     path = write_managed(tmp_path, {})
+    seen: list[Path] = []
+
+    def read_file(file: BinaryIO, target: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+        assert Path(file.name) == target == path
+        seen.append(target)
+        return file_acl
+
+    def read_folder(folder: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+        seen.append(folder)
+        return folder_acl
+
     monkeypatch.setattr(sys, 'platform', 'win32')
-    monkeypatch.setattr(managed_module, '_is_windows_admin', lambda: admin)
-
-    def read(target: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
-        return file_acl if target == path else folder_acl
-
-    monkeypatch.setattr(managed_module, '_windows_acl', read)
+    monkeypatch.setattr(managed_module, '_windows_file_acl', read_file)
+    monkeypatch.setattr(managed_module, '_windows_folder_acl', read_folder)
     managed = load_managed_settings(path)
     assert managed is not None
-    assert managed.locked_down is (admin or (file_acl is LOCKED and folder_acl is LOCKED))
+    assert managed.locked_down is (file_acl is LOCKED and folder_acl is LOCKED)
+    assert seen[0] == path
+    assert seen[1:] == ([path.parent] if file_acl is LOCKED else [])
 
 
+@pytest.mark.parametrize('unreadable', ['file', 'folder'])
 def test_a_windows_acl_that_cannot_be_read_is_not_locked_down(
-    tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, store: SettingsStore, monkeypatch: pytest.MonkeyPatch, unreadable: str
 ) -> None:
-    def refuse(_target: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+    def refuse_file(_file: BinaryIO, _target: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
         raise OSError(5, 'denied')
 
+    def refuse_folder(_folder: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+        raise OSError(5, 'denied')
+
+    def locked_file(_file: BinaryIO, _target: Path) -> managed_module._WindowsAcl:  # pyright: ignore[reportPrivateUsage]
+        return LOCKED
+
     monkeypatch.setattr(sys, 'platform', 'win32')
-    monkeypatch.setattr(managed_module, '_is_windows_admin', lambda: False)
-    monkeypatch.setattr(managed_module, '_windows_acl', refuse)
+    monkeypatch.setattr(managed_module, '_windows_file_acl', refuse_file if unreadable == 'file' else locked_file)
+    monkeypatch.setattr(managed_module, '_windows_folder_acl', refuse_folder)
     managed = loaded(tmp_path, {})
     assert managed.span_attributes()['pax.managed.locked_ok'] == 'false'
-    assert 'not locked down' in config_command(store, ['show'], managed=managed)
+    assert 'can be changed by an account other than Administrators, SYSTEM or TrustedInstaller' in config_command(
+        store, ['show'], managed=managed
+    )
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='reads a real Windows ACL')
 def test_the_windows_api_reads_the_owner_and_entries_of_a_real_file(tmp_path: Path) -> None:
-    path = tmp_path / 'file'
-    path.write_text('x')
-    windows_acl = managed_module._windows_acl(path)  # pyright: ignore[reportPrivateUsage]
+    path = write_managed(tmp_path.resolve(), {})
+    with path.open('rb') as file:
+        windows_acl = managed_module._windows_file_acl(file, path)  # pyright: ignore[reportPrivateUsage]
     assert windows_acl.owner.startswith('S-1-5-')
     assert windows_acl.aces
     assert all(ace.sid.startswith('S-1-') for ace in windows_acl.aces)
+    assert managed_module._windows_folder_acl(path.parent).aces  # pyright: ignore[reportPrivateUsage]
     # `System32` is owned by `TrustedInstaller`, and only privileged accounts can write it.
-    system = managed_module._windows_acl(Path(os.environ['SystemRoot']) / 'System32')  # pyright: ignore[reportPrivateUsage]
+    system = managed_module._windows_folder_acl(Path(os.environ['SystemRoot']) / 'System32')  # pyright: ignore[reportPrivateUsage]
     assert managed_module._privileged_only(system, managed_module._WRITE_RIGHTS)  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(OSError):
-        managed_module._windows_acl(tmp_path / 'missing')  # pyright: ignore[reportPrivateUsage]
+        managed_module._windows_folder_acl(tmp_path.resolve() / 'missing')  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='makes a real junction')
+def test_a_junction_to_the_managed_folder_is_not_locked_down(tmp_path: Path) -> None:
+    """The permissions of whatever a junction leads to say nothing about the file at the path Pax was given."""
+    import _winapi
+
+    real = write_managed(tmp_path.resolve(), {}).parent
+    junction = tmp_path.resolve() / 'pax'
+    _winapi.CreateJunction(str(real), str(junction))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    through = junction / 'managed-settings.json'
+    with through.open('rb') as file, pytest.raises(OSError, match='leads to'):
+        managed_module._windows_file_acl(file, through)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(OSError, match='leads to'):
+        managed_module._windows_folder_acl(junction)  # pyright: ignore[reportPrivateUsage]
+    managed = load_managed_settings(through)
+    assert managed is not None
+    assert not managed.locked_down
+    with (real / 'managed-settings.json').open('rb') as file:
+        managed_module._windows_file_acl(file, real / 'managed-settings.json')  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize(
