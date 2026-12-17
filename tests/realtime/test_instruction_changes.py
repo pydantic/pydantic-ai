@@ -625,6 +625,7 @@ async def test_tools_with_definitions_below_operator_authority_are_refused_by_a_
     """A session has no channel for a gate tool's catalog, so it refuses the tools rather than offer the gate without it.
 
     The catalog must never reach a session as instructions, and the gate tool alone doesn't say which tools it calls.
+    Not a VCR test: the refusal happens before the session connects, so there is no provider exchange to record.
     """
 
     def lookup(query: str) -> str:
