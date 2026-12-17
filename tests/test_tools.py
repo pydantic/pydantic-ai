@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import importlib.util
 import inspect
 import json
@@ -48,6 +49,7 @@ from pydantic_ai import (
     EndStrategy,
     ExternalToolset,
     FunctionToolset,
+    ImageUrl,
     InstructionBaselinePart,
     ModelMessage,
     ModelRequest,
@@ -83,6 +85,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     AgentStreamEvent,
     DeferredToolResultsEvent,
+    ForceDownloadMode,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessagesTypeAdapter,
@@ -1715,6 +1718,95 @@ def test_call_tool_without_unrequired_parameters():
         ]
     )
     assert tool_returns == snapshot([15, 17, 51, 68, None])
+
+
+class _ImageAlbum(BaseModel):
+    images: list[ImageUrl]
+
+
+@pytest.mark.parametrize('force_download', [True, 'allow-local'])
+@pytest.mark.parametrize('args_as_json', [False, True], ids=['dict-args', 'json-args'])
+def test_tool_args_file_url_force_download_is_reset(force_download: ForceDownloadMode, args_as_json: bool):
+    """The model chooses a tool's arguments, so a `FileUrl` in them gets `force_download=False`, at any depth.
+
+    `sanitize_messages` resets it the same way on client-submitted files. A file the tool itself builds keeps its own.
+    Not a VCR test: it needs model-chosen `force_download` values, as dict and JSON arguments, that a recorded
+    provider response wouldn't reliably produce.
+    """
+    file = {'url': 'https://example.com/image.png', 'force_download': force_download}
+    calls = {
+        'show': {'image': file, 'album': {'images': [file]}},
+        'show_album': {'images': [file]},
+    }
+
+    def call_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(name, json.dumps(args) if args_as_json else args, tool_call_id=name)
+                    for name, args in calls.items()
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tools))
+    received: dict[str, list[ImageUrl]] = {}
+
+    @agent.tool_plain
+    def show(image: ImageUrl, album: _ImageAlbum) -> str:
+        own = ImageUrl('https://example.com/own.png', force_download=force_download)
+        received['show'] = [image, *album.images, own]
+        return 'shown'
+
+    @agent.tool_plain
+    def show_album(album: _ImageAlbum) -> str:
+        received['show_album'] = album.images
+        return 'shown'
+
+    agent.run_sync('Hello')
+    assert received == {
+        'show': [
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/own.png', force_download=force_download),
+        ],
+        'show_album': [ImageUrl('https://example.com/image.png')],
+    }
+
+
+def test_tool_args_file_url_force_download_is_reset_on_revalidation():
+    """Durable engines revalidate a tool's arguments after they cross a boundary, by alias or by name.
+
+    A unit test, as no engine sends arguments the first validation didn't produce.
+    """
+
+    def show(image: Annotated[ImageUrl, Field(alias='picture')], caption: str) -> str:
+        return 'shown'  # pragma: no cover
+
+    function_schema = Tool(show).function_schema
+    file = {'url': 'https://example.com/image.png', 'force_download': 'allow-local'}
+    assert function_schema.revalidator is not None
+    assert function_schema.revalidate({'image': file, 'caption': 'A'}) == {
+        'image': ImageUrl('https://example.com/image.png'),
+        'caption': 'A',
+    }
+
+
+def test_tool_json_args_keep_json_validation_rules():
+    """JSON arguments are validated as JSON, so a strict field takes the string JSON spells its value as.
+
+    A unit test, pinning that resetting `force_download` doesn't validate them as Python objects.
+    """
+
+    def schedule(when: Annotated[datetime.datetime, Field(strict=True)], image: ImageUrl) -> str:
+        return 'scheduled'  # pragma: no cover
+
+    validator = Tool(schedule).function_schema.validator
+    args = '{"when": "2024-01-01T00:00:00", "image": {"url": "https://example.com/image.png", "force_download": true}}'
+    assert validator.validate_json(args) == {
+        'when': datetime.datetime(2024, 1, 1),
+        'image': ImageUrl('https://example.com/image.png'),
+    }
 
 
 def test_schema_generator():
