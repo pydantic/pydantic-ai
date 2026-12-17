@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import html
 import logging
-import re
 from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
@@ -17,7 +15,7 @@ from pydantic_ai._history_data import render_relabeled_history_as_data
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
-from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, neutralize_tags, register_tag, second_model_prompt, wrap
+from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, register_tag, second_model_prompt, wrap
 from pydantic_ai.messages import (
     CompactionPart,
     DataCapabilityPart,
@@ -883,23 +881,3 @@ _GOAL = register_tag('reminder_goal')
 _SUMMARY = register_tag('reminder_summary')
 _MESSAGE = register_tag('reminder_message')
 """The data tags of the reminder model's prompt. Registered, so no quoted text can end one or open another."""
-
-_HARNESS_TAGS = ('goal', 'message', 'generated_reminder', 'summary')
-"""The tags the deprecated `GeneratedReminder` renderings escape, which core's framing tags don't include."""
-
-_HARNESS_TAG_OPENERS = re.compile(
-    rf'<(?=\s*(?:/\s*)?(?:{"|".join(_HARNESS_TAGS)})(?=[\s/>]|$))',
-    re.IGNORECASE,
-)
-"""The `<` of an opening or closing reminder tag in every spelling, matched the way core matches its own."""
-
-
-def _quote(tag: str, body: str, **attributes: str) -> str:
-    """Quote `body` in a `<tag>` element for a deprecated `GeneratedReminder` rendering, which stays as it was.
-
-    The `<` of every opening and closing spelling of every core framing tag and of every reminder tag is neutralized as
-    `&lt;`; nothing else changes. Attribute values are HTML-escaped.
-    """
-    escaped = _HARNESS_TAG_OPENERS.sub('&lt;', neutralize_tags(body))
-    rendered_attributes = ''.join(f' {name}="{html.escape(value)}"' for name, value in attributes.items())
-    return f'<{tag}{rendered_attributes}>\n{escaped}\n</{tag}>'
