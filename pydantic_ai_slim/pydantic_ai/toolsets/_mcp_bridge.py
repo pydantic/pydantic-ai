@@ -14,7 +14,9 @@ bridge as it would any other tool. Each call goes through a nested `ToolManager`
 them, like a call from `run_code` or `ToolBridge`, so argument validation, tool hooks and their policies, approval and
 the tool-call span all see the server's tool, its name, its definition and its arguments, as they would for a native call.
 The nested manager calls the server's tool through the toolset of the manager that dispatched the bridge call, as that
-manager would call a native tool, so a wrapper outside an early fold (an approval wrapper, say) handles it too.
+manager would call a native tool, so a wrapper outside an early fold (an approval wrapper, say) handles it too. A
+wrapper outside an early fold that filters or changes the tools it lists only sees the bridge, so `check_early_folds`
+refuses it, as the fold refuses one that renames them.
 """
 
 from __future__ import annotations
@@ -45,8 +47,9 @@ from ..exceptions import (
 from ..messages import InstructionPart, ToolCallPart, ToolReturnPart
 from ..tools import ToolDefinition, ToolDenied, ToolUIVisibility
 from .abstract import AbstractToolset, ToolsetTool
-from .combined import _CombinedToolsetTool  # pyright: ignore[reportPrivateUsage]
+from .combined import CombinedToolset, _CombinedToolsetTool  # pyright: ignore[reportPrivateUsage]
 from .prefixed import PrefixedToolset
+from .renamed import RenamedToolset
 from .wrapper import WrapperToolset
 
 _BRIDGE_ARGS_VALIDATOR: Final = SchemaValidator(
@@ -195,7 +198,9 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         original = replace(tool.original, tool_def=tool.tool_def)
         return await self.wrapped.call_tool(name, tool_args, ctx, original)
 
-    def _fold(self, tools: dict[str, ToolsetTool[AgentDepsT]]) -> _BridgeTool[AgentDepsT]:
+    def _fold(
+        self, tools: dict[str, ToolsetTool[AgentDepsT]], folded_by: AbstractToolset[AgentDepsT] | None
+    ) -> _BridgeTool[AgentDepsT]:
         """The bridge tool for the server's `tools`, as the tool pass left them."""
         self._folded.tool_defs = [tool.tool_def for tool in tools.values()]
         first = next(iter(tools.values()))
@@ -217,6 +222,7 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             args_validator=_BRIDGE_ARGS_VALIDATOR,
             bridge=self,
             server_tools=tools,
+            folded_by=folded_by,
         )
 
     async def call_bridge(
@@ -337,6 +343,8 @@ class _BridgeTool(ToolsetTool[AgentDepsT]):
     bridge: MCPBridgeToolset[AgentDepsT]
     server_tools: dict[str, ToolsetTool[AgentDepsT]]
     """The server's tools as the tool pass left them, by the name the model gives in a bridge call."""
+    folded_by: AbstractToolset[AgentDepsT] | None
+    """The wrapper that folded the server's tools early (`ToolSearch`, `CodeMode`, `ToolBridge`), or `None`."""
 
 
 def _source(tool: ToolsetTool[AgentDepsT]) -> ToolsetTool[AgentDepsT]:
@@ -372,15 +380,21 @@ def bridge_tool_of(tool: ToolsetTool[AgentDepsT]) -> _BridgeTool[AgentDepsT] | N
     return source if isinstance(source, _BridgeTool) else None
 
 
-def fold_bridged_tools(tools: Mapping[str, ToolsetTool[AgentDepsT]]) -> dict[str, ToolsetTool[AgentDepsT]]:
+def fold_bridged_tools(
+    tools: Mapping[str, ToolsetTool[AgentDepsT]], *, folded_by: AbstractToolset[AgentDepsT] | None = None
+) -> dict[str, ToolsetTool[AgentDepsT]]:
     """Put one bridge tool in place of each lowered MCP server's tools that `tools` holds.
 
     Every other tool stays as it was, in its place; with no bridged tool, `tools` comes back unchanged. A bridge
     takes the place of the first of its server's tools, so the order of the tools the model sees stays stable.
+    A wrapper that folds the tools it wraps early passes itself as `folded_by`, so `check_early_folds` can tell
+    which wrappers outside it saw only the bridge.
 
     Raises:
         UserError: a bridge tool's name is already another tool's.
     """
+    if folded_by is not None and (folders := _EARLY_FOLDERS.get()) is not None:
+        folders.append(folded_by)
     servers: dict[int, tuple[MCPBridgeToolset[AgentDepsT], dict[str, ToolsetTool[AgentDepsT]]]] = {}
     for name, tool in tools.items():
         if isinstance(source := _source(tool), _BridgedTool):
@@ -389,7 +403,7 @@ def fold_bridged_tools(tools: Mapping[str, ToolsetTool[AgentDepsT]]) -> dict[str
         return _checked(dict(tools))
     bridged = {name for _, server_tools in servers.values() for name in server_tools}
     bridges = {
-        next(iter(server_tools)): bridge._fold(server_tools)  # pyright: ignore[reportPrivateUsage]
+        next(iter(server_tools)): bridge._fold(server_tools, folded_by)  # pyright: ignore[reportPrivateUsage]
         for bridge, server_tools in servers.values()
     }
     folded: dict[str, ToolsetTool[AgentDepsT]] = {}
@@ -405,14 +419,76 @@ _LISTED: ContextVar[set[str] | None] = ContextVar('pydantic_ai.mcp_bridge.listed
 """The names of the bridged tools listed while the run's tools are collected, by `recording_bridged_tools`."""
 
 
+_EARLY_FOLDERS: ContextVar[list[AbstractToolset[Any]] | None] = ContextVar(
+    'pydantic_ai.mcp_bridge.early_folders', default=None
+)
+"""The wrappers that folded the tools they wrap while the run's tools are collected, by `recording_bridged_tools`."""
+
+
 @contextmanager
 def recording_bridged_tools() -> Generator[None]:
-    """Record the names of the tools bridges list in this context, so a fold can tell if one wasn't folded."""
+    """Record the names of the tools bridges list in this context, so a fold can tell if one wasn't folded.
+
+    The wrappers that fold early are recorded too, so `check_early_folds` lets one sit outside another.
+    """
     token = _LISTED.set(set())
+    folders_token = _EARLY_FOLDERS.set([])
     try:
         yield
     finally:
+        _EARLY_FOLDERS.reset(folders_token)
         _LISTED.reset(token)
+
+
+def check_early_folds(toolset: AbstractToolset[AgentDepsT], tools: Mapping[str, ToolsetTool[AgentDepsT]]) -> None:
+    """Refuse a bridge folded early inside a wrapper of `toolset` that filters or changes the tools it lists.
+
+    Such a wrapper (`filtered`, `prepared`, `SetToolMetadata`, ...) lists the bridge, not the server's tools, so what
+    it would leave out or change of them natively still reaches the server through a bridge call.
+
+    Raises:
+        UserError: a toolset between `toolset` and the wrapper that folded a bridge in `tools` lists its own tools.
+    """
+    for tool in tools.values():
+        if (bridge_tool := bridge_tool_of(tool)) is None or (folder := bridge_tool.folded_by) is None:
+            continue
+        found, outside = _outermost_listing_wrapper(toolset, folder)
+        # A toolset that doesn't show what it wraps hides the folder, and lists its tools as it chooses.
+        if (outside := outside if found else toolset) is not None:
+            raise UserError(
+                f'{bridge_tool.bridge.label[0].upper()}{bridge_tool.bridge.label[1:]} is folded inside '
+                f'`{type(folder).__name__}`, outside of which `{type(outside).__name__}` lists the bridge, not the '
+                f"server's tools, so it can't filter or change them: {_LISTING_UNSUPPORTED}"
+            )
+
+
+def _outermost_listing_wrapper(
+    toolset: AbstractToolset[AgentDepsT], folder: AbstractToolset[AgentDepsT]
+) -> tuple[bool, AbstractToolset[AgentDepsT] | None]:
+    """Whether `folder` is in `toolset`'s tree, and the outermost toolset on the way to it that lists its own tools."""
+    if toolset is folder:
+        return True, None
+    for child in toolset._instruction_children():  # pyright: ignore[reportPrivateUsage]
+        found, outside = _outermost_listing_wrapper(child, folder)
+        if found:
+            return True, outside if _lists_what_it_wraps(toolset) else toolset
+    return False, None
+
+
+def _lists_what_it_wraps(toolset: AbstractToolset[Any]) -> bool:
+    """Whether `toolset` lists the tools it wraps without filtering or changing them, as far as a bridge is concerned."""
+    from .._agent_graph import OutputToolsFirstToolset
+    from ._deferred_capability_loader import DeferredCapabilityLoaderToolset
+
+    if any(toolset is folder for folder in _EARLY_FOLDERS.get() or ()):
+        # Another early fold, which handles the bridge it's given as it would any other tool.
+        return True
+    if isinstance(toolset, WrapperToolset):
+        # A renaming wrapper is refused by name, where the fold and the call check the names they're given.
+        return type(toolset).get_tools is WrapperToolset.get_tools or isinstance(
+            toolset, PrefixedToolset | RenamedToolset | DeferredCapabilityLoaderToolset
+        )
+    return type(toolset) in (CombinedToolset, OutputToolsFirstToolset)
 
 
 def _checked(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[str, ToolsetTool[AgentDepsT]]:
@@ -437,6 +513,13 @@ def _checked(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[str, ToolsetTool
         )
     return tools
 
+
+_LISTING_UNSUPPORTED: Final = (
+    'a toolset that filters or changes the tools it lists (such as `filtered`, `prepared` or `SetToolMetadata`) '
+    "outside `ToolSearch`, `CodeMode` or `ToolBridge` isn't supported with an MCP server lowered to `'none'` "
+    'authority, whose tools those capabilities offer as its bridge. Put the wrapper inside those capabilities, '
+    'or leave the tools out with the `MCP` `allowed_tools`.'
+)
 
 _RENAMING_UNSUPPORTED: Final = (
     'a renaming toolset (such as `prefixed` or `renamed`) outside `ToolSearch`, `CodeMode` or `ToolBridge` '

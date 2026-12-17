@@ -1517,6 +1517,99 @@ async def test_a_renaming_wrapper_outside_an_early_fold_fails_rather_than_redire
     assert requests == (0 if how == 'prefixed' else 2 if case == 'tool_search' else 1)
 
 
+@dataclass
+class OpaqueFilter(AbstractToolset[None]):
+    """A filter that isn't a `WrapperToolset`, so what it wraps can't be seen from outside."""
+
+    inner: AbstractToolset[None]
+
+    @property
+    def id(self) -> str | None:
+        return None  # pragma: no cover -- only a durable engine asks.
+
+    async def __aenter__(self) -> OpaqueFilter:
+        await self.inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *args: object) -> bool | None:
+        return await self.inner.__aexit__(*args)
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+        return OpaqueFilter(await self.inner.for_run(ctx))
+
+    async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+        return {name: tool for name, tool in (await self.inner.get_tools(ctx)).items() if name != 'delete'}
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, object], ctx: RunContext[None], tool: ToolsetTool[None]
+    ) -> object:
+        return await self.inner.call_tool(name, tool_args, ctx, tool)  # pragma: no cover -- the run fails first.
+
+
+@dataclass
+class FilterOutside(AbstractCapability[None]):
+    """Filters the run's tools from outside `ToolSearch`, `CodeMode` or `ToolBridge`, which fold the bridge inside it."""
+
+    opaque: bool = False
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        if self.opaque:
+            return OpaqueFilter(toolset)
+        return toolset.filtered(lambda ctx, tool_def: tool_def.name != 'delete')
+
+
+@pytest.mark.parametrize('opaque', [False, True])
+@pytest.mark.parametrize('case', ['tool_search', 'code_mode', 'tool_bridge'])
+async def test_a_listing_wrapper_outside_an_early_fold_fails_rather_than_missing_the_servers_tools(
+    case: str, opaque: bool
+):
+    """A wrapper outside an early fold lists the bridge, not the server's tools, so it can't filter or change them.
+
+    Natively, the filter leaves `delete` out. Here it would see only the bridge, whose catalog still holds `delete`,
+    so a bridge call could run the tool the filter excludes: the run fails before the model is offered the bridge.
+    A toolset that isn't a `WrapperToolset` hides where the fold is, so it's refused as a filter too.
+    """
+    deleted: list[str] = []
+    requests = 0
+    folder: AbstractCapability[None]
+    if case == 'tool_search':
+        folder = ToolSearch(tools=[])
+    elif case == 'code_mode':
+        folder = CodeMode(tools=[])
+    else:
+        folder = ToolBridge(tools=[])
+
+    # The run fails before the model is asked, which would otherwise call the excluded tool through the bridge.
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        nonlocal requests
+        requests += 1
+        return bridge_call('delete', '{}') if requests == 1 else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[
+            FilterOutside(opaque),
+            MCP(local=deletes_server(deleted), id='docs').with_authority('none'),
+            folder,
+        ],
+    )
+
+    outside = 'OpaqueFilter' if opaque else 'FilteredToolset'
+    with pytest.raises(
+        UserError,
+        match=rf"^The bridge of the MCP server 'docs' is folded inside `\w+`, outside of which `{outside}` lists the "
+        r"bridge, not the server's tools, so it can't filter or change them: a toolset that filters",
+    ):
+        await agent.run('hi')
+
+    assert deleted == []
+    assert requests == 0
+
+
 async def test_the_bridge_refuses_to_be_listed_inside_a_durable_unit():
     """A unit's result crosses the durable boundary as definitions, without the mark that folds them into the bridge.
 

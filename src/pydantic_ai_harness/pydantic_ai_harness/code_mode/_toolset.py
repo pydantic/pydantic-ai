@@ -1397,7 +1397,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Return the `run_code` tool plus any native (non-sandboxed) tools."""
         # A lowered MCP server's tools are placed as its bridge, so no server definition reaches `run_code`'s catalog.
-        wrapped_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx))
+        wrapped_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx), folded_by=self)
 
         placements: dict[str, _Placement] = {}
         for name, tool in wrapped_tools.items():

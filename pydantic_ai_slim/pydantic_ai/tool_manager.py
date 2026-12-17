@@ -47,7 +47,7 @@ from .messages import (
     _shape_name,  # pyright: ignore[reportPrivateUsage]
 )
 from .tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
-from .toolsets._mcp_bridge import bridge_tool_of, fold_bridged_tools, recording_bridged_tools
+from .toolsets._mcp_bridge import bridge_tool_of, check_early_folds, fold_bridged_tools, recording_bridged_tools
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .usage import RunUsage
 
@@ -623,6 +623,7 @@ class ToolManager(Generic[AgentDepsT]):
             # A lowered MCP server's tools are folded into its bridge only now, once every `prepare_tools` hook and
             # wrapper toolset has seen them as the server's own, so they're gated like any other tool.
             tools = _drop_superseded_tools(tools, await _unloaded_tool_kinds(toolset, ctx))
+            check_early_folds(toolset, tools)
             tools = fold_bridged_tools(tools)
         new_tm = self.__class__(
             toolset=toolset,
