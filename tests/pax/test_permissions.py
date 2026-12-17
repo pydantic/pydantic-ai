@@ -1468,7 +1468,7 @@ async def test_a_call_that_cannot_be_remembered_offers_no_session_approval() -> 
         action='tool',
         subject='mutate({"target": "x"})',
         reason='Asks.',
-        rememberable=False,
+        can_remember=False,
     )
 
     question = approval_question(held)

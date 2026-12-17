@@ -4235,12 +4235,12 @@ class TestNotReadOnlyTools:
 
         result = await agent.run('go')
 
-        assert [request.rememberable for request in person.asked] == [False, False]
+        assert [request.can_remember for request in person.asked] == [False, False]
         assert person.asked[0].subject == person.asked[1].subject
         assert result.output == 'sent to bob'
 
     @pytest.mark.parametrize(
-        ('tool', 'args', 'rememberable'),
+        ('tool', 'args', 'can_remember'),
         [
             pytest.param(
                 Tool(_mutate_many, name='mutate', annotations=ToolAnnotations(read_only=False)),
@@ -4263,7 +4263,7 @@ class TestNotReadOnlyTools:
         ],
     )
     async def test_only_json_arguments_can_be_remembered(
-        self, tool: Tool[None], args: dict[str, object], rememberable: bool
+        self, tool: Tool[None], args: dict[str, object], can_remember: bool
     ) -> None:
         agent = Agent[None, 'str | DeferredToolRequests'](
             _calls(('mutate', args)),
@@ -4277,7 +4277,7 @@ class TestNotReadOnlyTools:
 
         assert isinstance(output, DeferredToolRequests)
         [request] = permission_requests(output)
-        assert request.rememberable is rememberable
+        assert request.can_remember is can_remember
 
 
 _WRITE_THROUGH_MOUNT = """

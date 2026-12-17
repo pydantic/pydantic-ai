@@ -103,7 +103,7 @@ class _Asked(BaseModel):
     subject: str
     reason: str
     person_only: bool = False
-    rememberable: bool = True
+    can_remember: bool = True
     protected_matches: tuple[ProtectedMatch, ...] = ()
 
 
@@ -201,7 +201,7 @@ class PermissionRequest:
     `Permissions` sets it for a call that changes one of its `protected_paths` or runs one of its `protected_commands`.
     """
 
-    rememberable: bool = True
+    can_remember: bool = True
     """Whether an approval with `remember=True` covers the same call again.
 
     `False` for a tool call whose arguments are not JSON values, such as a dataclass: its `subject` renders them
@@ -226,7 +226,7 @@ class PermissionDecision:
     remember: bool = False
     """With `approved`, also run this tool on the same subject without asking, for the rest of the conversation.
 
-    Ignored when the request's `rememberable` is `False`.
+    Ignored when the request's `can_remember` is `False`.
     """
 
     reason: str | None = None
@@ -490,7 +490,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
                 return decision if by == 'agent' else decision._replace(verdict='deny', source='approved')
             if (
                 asked is not None
-                and asked.rememberable
+                and asked.can_remember
                 and not person_only
                 and not ctx.durability.active
                 and _remember(ctx.tool_call_metadata)
@@ -500,7 +500,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         # A protected change is approved one call at a time: no remembered approval covers it.
         if (
             asked is not None
-            and asked.rememberable
+            and asked.can_remember
             and not person_only
             and self._remembered(ctx, tool_name, asked.subject)
         ):
@@ -528,7 +528,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if not (ctx.tool_call_approved and ctx.durability.active and _remember(ctx.tool_call_metadata)):
             return result
         asked = (await self._decide(ctx, *self._modes(ctx), tool_def=tool_def, args=args)).asked
-        if asked is None or not asked.rememberable or asked.person_only or _nests_tool_return(result):
+        if asked is None or not asked.can_remember or asked.person_only or _nests_tool_return(result):
             return result
         tool_return = cast(ToolReturn[Any], result) if isinstance(result, ToolReturn) else ToolReturn[Any](result)
         existing: object = {} if tool_return.metadata is None else tool_return.metadata
@@ -581,14 +581,18 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return _Decision('ask', 'rule', _rule_asks(rule, subject), rule.reason)
         asked = self._mode_asks(person, tool_def=tool_def, args=args, command=command, allowed=rule is not None)
         if asked is not None:
-            if asked.action == 'tool' and person == 'auto' and self.review is not None:
-                asked = asked.model_copy(update={'reason': _TOOL_REVIEW_REASON})
-                return _Decision('ask', 'mode', asked, asked.reason, review=True)
-            return _Decision('ask', 'mode', asked, asked.reason)
+            return self._held_by_mode(asked, person)
         allowing = rule or managed
         if allowing is not None:
             return _Decision('allow', 'rule', reason=allowing.reason)
         return self._undecided(_stricter(person, ceiling), command)
+
+    def _held_by_mode(self, asked: _Asked, person: PermissionMode) -> _Decision:
+        """What the person's mode asks; in `'auto'`, `review` decides a tool that is not read-only first."""
+        if asked.action == 'tool' and person == 'auto' and self.review is not None:
+            asked = asked.model_copy(update={'reason': _TOOL_REVIEW_REASON})
+            return _Decision('ask', 'mode', asked, asked.reason, review=True)
+        return _Decision('ask', 'mode', asked, asked.reason)
 
     def _undecided(self, mode: PermissionMode, command: str | None) -> _Decision:
         """A call no rule or mode decides: in `'auto'`, a command `review` decides; anything else runs."""
@@ -600,15 +604,20 @@ class Permissions(AbstractCapability[AgentDepsT]):
     async def _protected(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str, bool] | None, *, posix: bool
     ) -> _Asked | None:
-        if subject is None or (matched := await self._protects(ctx, subject, posix=posix)) is None:
+        # `protected_paths` and `protected_commands` don't reach a tool call's subject.
+        if (
+            subject is None
+            or subject[0] == 'tool'
+            or (matched := await self._protects(ctx, subject, posix=posix)) is None
+        ):
             return None
-        action, text, rememberable = subject
+        action, text, can_remember = subject
         return _Asked(
             action=action,
             subject=text,
             reason=_PROTECTED_REASONS[action],
             person_only=True,
-            rememberable=rememberable,
+            can_remember=can_remember,
             protected_matches=matched,
         )
 
@@ -621,7 +630,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         naming a variable, whose value, maybe a secret, the request's metadata would otherwise hold.
         """
         action, text, _ = subject
-        if action == 'tool' or not (self.protected_paths or self.protected_commands):
+        if not (self.protected_paths or self.protected_commands):
             return None
         if action == 'command' and (
             # Too long to check in reasonable time: it counts as protected.
@@ -680,16 +689,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             # A cell can write files and run `!` shell lines, so it asks as a command does.
             command, what = code, 'IPython cell'
         if command is None:
-            if not allowed and _not_read_only(tool_def):
-                subject, rememberable = _tool_subject(tool_def, args)
-                return _Asked(
-                    action='tool',
-                    subject=subject,
-                    reason=f'{label} asks before a tool that is not read-only.',
-                    person_only=ceiling,
-                    rememberable=rememberable,
-                )
-            return None
+            return None if allowed else _tool_asks(tool_def, args, label, ceiling=ceiling)
         if mode == 'read-only' and not allowed:
             reason = f'{label} asks before every {what}.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
@@ -697,6 +697,15 @@ class Permissions(AbstractCapability[AgentDepsT]):
             reason = f'{label} asks before {what}s that delete, push, install, or reach the network.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
         return None
+
+
+def _tool_asks(tool_def: ToolDefinition, args: dict[str, Any], label: str, *, ceiling: bool) -> _Asked | None:
+    """What a mode asks about a call to a tool that is not read-only, `None` for any other tool."""
+    if not _not_read_only(tool_def):
+        return None
+    subject, can_remember = _tool_subject(tool_def, args)
+    reason = f'{label} asks before a tool that is not read-only.'
+    return _Asked(action='tool', subject=subject, reason=reason, person_only=ceiling, can_remember=can_remember)
 
 
 def _stricter(person: PermissionMode, ceiling: PermissionMode) -> PermissionMode:
@@ -751,7 +760,7 @@ def _tool_subject(tool_def: ToolDefinition, args: dict[str, Any]) -> tuple[str, 
     """A tool call as `name(args)`, arguments as JSON as Pax names such a call, and whether it can be remembered.
 
     Arguments that are not JSON values render with `str()`, which can hide a field -- a dataclass field declared
-    `repr=False`, say -- so two different calls can share a subject. Such a call is not rememberable: approving it
+    `repr=False`, say -- so two different calls can share a subject. Such a call is not remembered: approving it
     with `remember=True` does not cover the next one, which asks on its own.
     """
     try:
@@ -788,8 +797,8 @@ def _subject(
     if tool_def.tool_kind in WRITE_TOOL_KINDS and isinstance(path, str):
         return 'write', path, True
     if _not_read_only(tool_def):
-        subject, rememberable = _tool_subject(tool_def, args)
-        return 'tool', subject, rememberable
+        subject, can_remember = _tool_subject(tool_def, args)
+        return 'tool', subject, can_remember
     return None
 
 
@@ -804,7 +813,7 @@ def _rule_asks(
         return None
     source = 'A managed permission rule' if managed else 'A permission rule'
     reason = rule.reason or f'{source} asks before this {_WHAT[subject[0]]}.'
-    return _Asked(action=subject[0], subject=subject[1], reason=reason, person_only=managed, rememberable=subject[2])
+    return _Asked(action=subject[0], subject=subject[1], reason=reason, person_only=managed, can_remember=subject[2])
 
 
 _UNRECORDED = (
@@ -928,7 +937,7 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
                 subject=asked.subject,
                 reason=asked.reason,
                 person_only=asked.person_only,
-                rememberable=asked.rememberable,
+                can_remember=asked.can_remember,
                 protected_matches=asked.protected_matches,
             )
         )
