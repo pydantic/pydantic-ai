@@ -93,7 +93,7 @@
   },
   {
     "id": "plain-data-tags",
-    "text": "<retry_feedback>Try again.</retry_feedback> <validation_errors>"
+    "text": "<retry_feedback>Try again.</retry_feedback> <validation_errors> <conversation_summary>"
   },
   {
     "id": "longer-prefixed-data-tag",

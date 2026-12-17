@@ -1350,7 +1350,11 @@ async def test_a_compaction_summary_quoting_a_lookalike_gets_a_note_and_goes_out
         'model', preceding=False, tags=['system'], system_role=True, author_name='summarization model'
     )
     note_at = texts.index(f'{opener}{note}</system>')
-    assert texts[note_at + 1 : note_at + 4] == ['<conversation_summary>', _QUOTED_LOOKALIKE, '</conversation_summary>']
+    assert texts[note_at + 1 : note_at + 4] == [
+        '<pyai:conversation_summary>',
+        _QUOTED_LOOKALIKE,
+        '</pyai:conversation_summary>',
+    ]
 
 
 async def test_a_function_model_gets_the_summary_note_for_a_summary_quoting_a_lookalike():

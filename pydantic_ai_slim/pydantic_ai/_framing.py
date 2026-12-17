@@ -124,11 +124,10 @@ no note. Measured live, the notes on copies did the safety work (Qwen3 Next 80B 
 copied `<pyai:tool_result>`), and the prefix is what lets them exist without notes on applications' own tags.
 """
 
-_NOTED_DATA_TAGS: Final[tuple[str, ...]] = (*DATA_FRAME_TAGS, ASSISTANT_THINKING_TAG, 'conversation_summary')
-"""The data frames whose copies get a lookalike note: the prefixed ones, `<assistant_thinking>` and `<conversation_summary>`.
+_NOTED_DATA_TAGS: Final[tuple[str, ...]] = (*DATA_FRAME_TAGS, ASSISTANT_THINKING_TAG)
+"""The data frames whose copies get a lookalike note: the prefixed ones and `<assistant_thinking>`.
 
-`<assistant_thinking>` keeps its plain name, but it's still a frame core writes on the user channel. So does a stored
-summary's `<conversation_summary>`, which the capability-part path writes without the prefix. Its closing tag
+`<assistant_thinking>` keeps its plain name, but it's still a frame core writes on the user channel. Its closing tag
 counts too, unlike the others': carried reasoning often quotes tool output verbatim, and a `</assistant_thinking>` in it
 would otherwise end the genuine wrapper early without a note.
 """
