@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Harness 1.0 removes the 0.x deprecation shims (#12997): the `pydantic_ai_harness.current_time` module, renamed to `pydantic_ai_harness.announce_current_time` in #14447 and kept as a deprecated module path during 0.x.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15602"
+}
