@@ -500,6 +500,19 @@ def test_require_approval_is_rejected_under_a_wrapper_loaded_without_approval(wr
         Agent(FunctionModel(_model_requests_load), capabilities=[wrapper])
 
 
+def test_require_approval_group_is_rejected_under_a_wrapper_loaded_without_approval() -> None:
+    """A wrapper with its own `id` over a `'require_approval'` group would offer the group's tools from the start.
+
+    The group is registered too, but the wrapper hands out its tools and instructions. Not a VCR test: the error is
+    raised at construction, before any model request.
+    """
+    group = CombinedCapability[object]([_browser(defer_loading=False)], id='g', defer_loading='require_approval')
+    wrapper = PrefixTools[object](wrapped=group, prefix='x', id='p')
+
+    with pytest.raises(UserError, match=r"`defer_loading='require_approval'` on 'g' is inside `PrefixTools` 'p'"):
+        Agent(FunctionModel(_model_requests_load), capabilities=[wrapper])
+
+
 def test_misspelled_require_approval_is_rejected() -> None:
     """A misspelling like `'require-approval'`, with a dash, would leave the capability always on, so it's an error.
 

@@ -6380,14 +6380,14 @@ def _reject_approval_over_wrapper_toolset(capability: AbstractCapability[Any]) -
     wrapped capability's tools and instructions would be offered without it. This covers every capability in the tree
     that requires approval, including one inside a wrapper, which is not registered separately.
     """
-    registered = {id(leaf) for leaf in leaf_capabilities(capability)}
 
     def find(node: AbstractCapability[Any], stand_in: AbstractCapability[Any] | None) -> None:
-        # `stand_in` is the registered wrapper loaded in place of `node`, which isn't registered itself.
+        # `stand_in` is the registered wrapper loaded in place of `node`. A group under it is registered as well, but
+        # the wrapper still offers the group's tools and instructions, so the group is checked against it too.
         if requires_load_approval(node):
             _reject_wrapper_toolset_under_approval(node)
             _reject_approval_skipped_by_stand_in(node, stand_in)
-        if isinstance(node, WrapperCapability) and id(node.wrapped) not in registered:
+        if isinstance(node, WrapperCapability):
             find(node.wrapped, node if stand_in is None else stand_in)
 
     for leaf in leaf_capabilities(capability):
