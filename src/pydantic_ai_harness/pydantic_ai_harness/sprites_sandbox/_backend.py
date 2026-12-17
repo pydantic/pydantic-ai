@@ -558,6 +558,11 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
                     # Still pending after a failed or cancelled attempt, so the next acquisition retries it.
                     await self._make_working_dir(self._sandbox)
                 return self._sandbox
+            ref = self._ref
+            if not fetched and not self._working_dir_pending and ref is not None and ref.id == self._attached_name:
+                # This backend already attached to the Sprite: a client opened for this operation builds its handle
+                # by name without a control-plane request, so this is per-call work, not startup.
+                return await self._acquire_locked(fetched=False)
             with lifecycle_span(self, 'sprites', attach=self._pending_name is None):
                 sandbox = await self._acquire_locked(fetched=fetched)
                 if self._working_dir_pending:
