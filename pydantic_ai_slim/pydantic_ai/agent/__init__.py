@@ -3373,9 +3373,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 block in the user turn with system authority. Required: who the state comes from is the one thing the
                 framework can't tell.
             key: The key the state is stated under, shown to the model. Defaults to the function's name.
-            description: What the value is, for the model: written on a line before the value, as a
-                [`StructuredContent`][pydantic_ai.messages.StructuredContent]'s `description` is, so the model knows what
-                it's reading, such as `'The items in the user's cart.'`.
+            description: What the value is, such as `'The items in the user's cart.'`, which the model is told in
+                the application's voice with each full value. Stored as the statement's
+                [`description`][pydantic_ai.messages.StatePart.description], not in the value; a `StatePart` the
+                function returns keeps a description of its own.
             render: How to render the value as text, in place of compact JSON: a function from the value to a
                 [`StructuredContent`][pydantic_ai.messages.StructuredContent], such as one with `format='xml'`, a
                 `tag` or a `description`. A change to a value rendered this way is sent as a unified diff of its text
@@ -6313,7 +6314,7 @@ def _warn_realtime_uncalled_hooks(run_capability: AbstractCapability[Any]) -> No
     run_capability.apply(visit)
     for capability, hooks in found.values():
         if hooks:
-            name = f'`{type(capability).__name__}`' + (f' (id={capability.id!r})' if capability.id else '')
+            name = capability._realtime_name  # pyright: ignore[reportPrivateUsage]
             warnings.warn(
                 f'Capability {name} implements {", ".join(f"`{hook}`" for hook in hooks)}, which realtime '
                 'sessions never call, so it may not work as intended in this session. See '
@@ -6804,7 +6805,12 @@ def _session_loaded_capability_ids(
     ]
     _warn_lowered_instructions_not_sent(
         [
-            *(lowered_block_id(source.capability) for source in run_capability._lowered_instruction_sources()),  # pyright: ignore[reportPrivateUsage]
+            # Only the ones with instructions to leave out: an `@agent.state` function's capability has none.
+            *(
+                lowered_block_id(source.capability)
+                for source in run_capability._lowered_instruction_sources()  # pyright: ignore[reportPrivateUsage]
+                if source.capability._collect_instructions()  # pyright: ignore[reportPrivateUsage]
+            ),
             *(capability_id for capability_id, _ in loaded if capability_id not in ids),
         ]
     )

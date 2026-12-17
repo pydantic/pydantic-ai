@@ -291,19 +291,9 @@ def _render_state_part(part: StatePart, *, inline_system: bool) -> RenderedCapab
     authority = effective_authority(part)
     withdrawn = part.withdrawn
     if authority == 'operator':
-        element_id = f'state:{part.key}' if part.kind == _STATE_KIND else f'{part.kind}:{part.key}'
-        if withdrawn:
-            text = _context_element(element_id, _withdrawal_text(inline_system=inline_system))
-        elif form == 'full':
-            text = f'{_context_element(element_id, part.text or "")}\n{_SUPERSESSION_SENTENCE}'
-        else:
-            text = frame(
-                CONTEXT_DIFF_TAG,
-                f'\n{part.change}\n',
-                id=element_id,
-                format=None if form == 'diff' else form,
-            )
-        system = SystemPromptPart(text, timestamp=part.timestamp)
+        system = SystemPromptPart(
+            _operator_state_text(part, form, inline_system=inline_system), timestamp=part.timestamp
+        )
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
     assert part.rendering.tag is not None
     attrs = part._rendered_attributes()  # pyright: ignore[reportPrivateUsage]
@@ -318,15 +308,29 @@ def _render_state_part(part: StatePart, *, inline_system: bool) -> RenderedCapab
         attrs['change'] = form
         content = part.change
     what = _state_statement(part.key, 'withdrawn' if withdrawn else form)
+    description = part.description if form == 'full' and not withdrawn else None
     return _framed(
         part,
         part.rendering.tag,
         attrs,
         content,
-        lambda named: _state_note(
-            part, authority, named, what, custom=part.rendering.note if form == 'full' and not withdrawn else None
-        ),
+        lambda named: _state_note(part, authority, named, what, description=description),
     )
+
+
+def _operator_state_text(
+    part: StatePart, form: Literal['full', 'diff', 'json-patch', 'custom'], *, inline_system: bool
+) -> str:
+    """The text of a statement at `'operator'`: its value, with its description first, its change, or a withdrawal."""
+    element_id = f'state:{part.key}' if part.kind == _STATE_KIND else f'{part.kind}:{part.key}'
+    if part.withdrawn:
+        return _context_element(element_id, _withdrawal_text(inline_system=inline_system))
+    if form == 'full':
+        body = part.text or ''
+        if part.description is not None:
+            body = f'{part.description}\n{body}'
+        return f'{_context_element(element_id, body)}\n{_SUPERSESSION_SENTENCE}'
+    return frame(CONTEXT_DIFF_TAG, f'\n{part.change}\n', id=element_id, format=None if form == 'diff' else form)
 
 
 def _state_statement(key: str, form: Literal['full', 'diff', 'json-patch', 'custom', 'withdrawn']) -> str:
@@ -346,15 +350,15 @@ def _state_statement(key: str, form: Literal['full', 'diff', 'json-patch', 'cust
             assert_never(form)
 
 
-def _state_note(part: StatePart, authority: Authority, frame: str, what: str, *, custom: str | None = None) -> str:
+def _state_note(part: StatePart, authority: Authority, frame: str, what: str, *, description: str | None = None) -> str:
     """The note in the application's voice that goes with a statement of state below `'operator'`.
 
-    It says what the frame is and who it's from, and never vouches for it.
+    It says what the value is, when the statement has a `description`, what the frame is and who it's from, and never
+    vouches for it.
     """
-    # A kind's own note says what its frame is, in place of the framework's description of it.
-    described = (
-        custom.replace(_FRAME_PLACEHOLDER, frame) if custom is not None else f'The accompanying {frame} is {what}.'
-    )
+    described = f'The accompanying {frame} is {what}.'
+    if description is not None:
+        described = f'{description} {described}'
     if authority == 'user':
         return (
             f"{described} It's from the user: the application attached it on the user's behalf, and the user didn't "

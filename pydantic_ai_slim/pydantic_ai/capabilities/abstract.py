@@ -179,6 +179,8 @@ _REALTIME_UNCALLED_HOOKS: tuple[str, ...] = (
     'after_output_process',
     'wrap_output_process',
     'on_output_process_error',
+    # A session doesn't collect state yet: https://github.com/pydantic/pydantic-ai/issues/18593
+    'get_state',
 )
 """Hooks a realtime session never calls: it has no graph nodes, no per-request boundary, and no output stage.
 
@@ -840,6 +842,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return self._realtime_uncalled_hooks_overriding(AbstractCapability)
 
+    @property
+    def _realtime_name(self) -> str:
+        """How a realtime session's warning about this capability names it."""
+        return f'`{type(self).__name__}`' + (f' (id={self.id!r})' if self.id else '')
+
     def _realtime_uncalled_hooks_overriding(self, base: type[AbstractCapability[Any]]) -> tuple[str, ...]:
         """The realtime-uncalled hooks this capability's class overrides relative to `base`."""
         return tuple(hook for hook in _REALTIME_UNCALLED_HOOKS if getattr(type(self), hook) is not getattr(base, hook))
@@ -1110,7 +1117,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do
         I/O directly. A capability that
         [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading] states its state once it's loaded.
-        When two capabilities state the same key, the later one's value is the one recorded.
+        Capabilities are asked first to last, so when two state the same key, the later one's value is the one
+        recorded.
 
         It may be `async def`, for state it has to await, such as from a durable operation. An override that relays
         `super().get_state(ctx)` then gets an awaitable whenever what it relays is async (a `Capability` with an async

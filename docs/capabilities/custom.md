@@ -599,7 +599,7 @@ Put values like this in state, not in [instructions](#providing-instructions), e
 
 ### Saying what the value is
 
-Pass `description=` to tell the model what it's reading. Any value Pydantic can serialize to JSON works, and is sent as compact JSON:
+Pass `description=` to tell the model what it's reading. Your code wrote it, so it's sent in the application's voice: in the note that goes with each full value, or on the line before the value at `'operator'`. It's stored on the statement rather than in the value. A `StatePart` the function returns keeps a `description` of its own, and a `StructuredContent` from `render=` with its own `description` keeps that as part of the value. Any value Pydantic can serialize to JSON works, and is sent as compact JSON:
 
 ```python {title="agent_state_description.py"}
 from pydantic_ai import Agent, RunContext, StatePart
@@ -618,11 +618,10 @@ third = agent.run_sync('And now?', deps={'milk': 1, 'eggs': 12}, message_history
 
 current = StatePart.current(third.all_messages(), 'cart')
 assert current is not None
+print(current.description)
+#> The items in the user's cart.
 print(current.text)
-"""
-The items in the user's cart.
-{"milk":1,"eggs":12}
-"""
+#> {"milk":1,"eggs":12}
 ```
 
 1. Nothing changed, so nothing is added to the history.
@@ -883,7 +882,7 @@ A few things to keep in mind:
 - State is text: a value holding a [`BinaryContent`][pydantic_ai.messages.BinaryContent] raises `UserError`, as it would reach the model as base64 text. Send a file as user content, and state its name or URL.
 - State is never in the instructions, so a change to it never moves the cached prefix. `on_change='rewrite'` (on the part, or on `@agent.state` or `@capability.state`) moves the cache from the first statement it leaves off. A conversation the provider stores, like OpenAI's [`openai_conversation_id`](../models/openai.md#using-durable-conversations), already holds the earlier statements and still shows them to the model, so use the default `on_change='append'` there.
 - A UI that sends the whole history back with each request gets the full value each time, because [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops capability parts a client sends back. Changes need history kept on the server, for example with [conversation storage](../persistence.md).
-- A capability that [defers loading](on-demand.md) states its state once it's loaded, and the keys of one that the agent has but isn't loaded stay live until it states or withdraws them. A realtime session is sent each statement in full.
+- A capability that [defers loading](on-demand.md) states its state once it's loaded, and the keys of one that the agent has but isn't loaded stay live until it states or withdraws them. A [realtime session](../realtime/capabilities.md) doesn't collect state yet, and warns about a capability or state function that has some ([tracking issue](https://github.com/pydantic/pydantic-ai/issues/18593)); a `StatePart` a tool or hook enqueues is sent to it in full.
 - A key is shown to the model: letters, digits and `_.:/-`, by convention namespaced by its producer, such as `ui_state`, `mcp.server.tool` or a file path like `repo_context/src/AGENTS.md`. When two capabilities state the same key, the later one's value is recorded.
 - Under [durable execution](../durable_execution/overview.md), `get_state()` and state functions run in workflow code, and again on every replay, so they must be deterministic: a value that differs on replay records different statements, which diverges the workflow history or forks the engine's cache keys. Read values from `deps`, or fetch them through a [durable operation](#durable-capability-operations), and don't read a clock, use randomness or do I/O directly.
 
