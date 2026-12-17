@@ -73,8 +73,8 @@ def read_source(source: Path) -> tuple[dict[str, str], list[str]]:
         else:
             try:
                 text = path.read_text(encoding='utf-8')
-            except (OSError, UnicodeDecodeError) as error:
-                skipped.append(f'{path.name} (unreadable: {type(error).__name__})')
+            except (OSError, UnicodeDecodeError) as exc:
+                skipped.append(f'{path.name} (unreadable: {type(exc).__name__})')
                 continue
             if len(text) > MAX_CHARS:
                 skipped.append(f'{path.name} (over {MAX_CHARS:,} characters)')
