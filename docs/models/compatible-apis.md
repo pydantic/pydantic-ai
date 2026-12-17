@@ -541,6 +541,29 @@ Helmcode's model IDs, such as `glm5.3-flash` and `deepseek-v4-flash`, have no `<
 
 Helmcode [does not stream `/v1/responses`](https://helmcode.com/docs/pydantic-ai) yet, so use `OpenAIChatModel`.
 
+### Idemcore {#idemcore}
+
+[Idemcore](https://idemcore.net/) serves open-weight models through an [OpenAI-compatible Chat Completions API](https://idemcore.net/docs) at `https://api.idemcore.net/v1`. Pass your Idemcore API key (`IDEMCORE_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'idemcore',
+    base_url='https://api.idemcore.net/v1',
+    api_key='your-idemcore-api-key',
+)
+model = OpenAIChatModel('qwen3.8-27b-idna', provider=provider)
+agent = Agent(model, model_settings={'temperature': 0.0})
+...
+```
+
+Idemcore decodes greedily, so it accepts `temperature` of `0` (or none) and rejects other values. For the same input it returns the same output, bit for bit, on the same hardware setup, as the [Idemcore docs](https://idemcore.net/docs) and the [open verifier](https://github.com/idemcore/idemcore-verifier) describe. Each response can carry a signed Ed25519 receipt that can be verified offline.
+
+Idemcore's model IDs, `qwen3.8-27b-idna`, `qwen3.6-35b-a3b-idna` and `gpt-oss-120b`, have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share, as [Other endpoints](#other-endpoints) explains. `GET https://api.idemcore.net/v1/models` lists the current model IDs for your key, and [Idemcore's pricing page](https://idemcore.net/pricing) lists their prices.
+
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
 [OCI Generative AI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/home.htm) serves an [OpenAI-compatible API](https://docs.oracle.com/en-us/iaas/Content/generative-ai/openai-compatible-api.htm) at `https://inference.generativeai.<region>.oci.oraclecloud.com/openai/v1`. Create a [Generative AI API key](https://docs.oracle.com/en-us/iaas/Content/generative-ai/api-keys.htm) in the region of the model you want to use, and pass it as `api_key`:
