@@ -7942,6 +7942,7 @@ class _ActivationOperations(AbstractCapability[None]):
 
 
 def _activation_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _activation_executions.append('model request')
     if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
         return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
     return ModelResponse(parts=[TextPart('done')])
@@ -7956,6 +7957,12 @@ async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_
     """
     _activation_hook_calls.clear()
     _activation_executions.clear()
+
+    def before_model_request(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        # Flow code, so it runs on both attempts, unlike the model request task the retry takes from the cache.
+        _activation_hook_calls.append('model request')
+        return request_context
+
     agent: Agent[None, str] = Agent(
         FunctionModel(_activation_model_fn),
         name='prefect_activation_agent',
@@ -7963,6 +7970,7 @@ async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_
         capabilities=[
             _ActivationOperations('audit'),
             _ActivationOperations('ledger', defer_loading=True),
+            Hooks[None](before_model_request=before_model_request),
             PrefectDurability(),
         ],
     )
@@ -7980,9 +7988,26 @@ async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_
     assert await run_flow() == 'done'
 
     assert attempts == 2
-    points = ['audit: activate', 'ledger: activate', 'ledger: deactivate', 'audit: deactivate']
-    assert _activation_hook_calls == points * 2
-    assert _activation_executions == ['audit: set_up', 'ledger: set_up', 'ledger: tear_down', 'audit: tear_down']
+    # Both attempts, in the same order: the retry fires the hooks at the same points.
+    assert _activation_hook_calls == snapshot(
+        [
+            'audit: activate',
+            'model request',
+            'ledger: activate',
+            'model request',
+            'ledger: deactivate',
+            'audit: deactivate',
+            'audit: activate',
+            'model request',
+            'ledger: activate',
+            'model request',
+            'ledger: deactivate',
+            'audit: deactivate',
+        ]
+    )
+    assert _activation_executions == snapshot(
+        ['audit: set_up', 'model request', 'ledger: set_up', 'model request', 'ledger: tear_down', 'audit: tear_down']
+    )
 
 
 @pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
