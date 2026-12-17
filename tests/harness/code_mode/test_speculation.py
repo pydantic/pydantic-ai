@@ -204,8 +204,14 @@ class TestSpeculation:
         log = ToolLog()
         seen: dict[str, str | None] = {}
 
+        active: dict[str, bool | None] = {}
+
         async def lookup(ctx: RunContext[None], query: str) -> str:
             seen[query] = ctx.attributed_capability_id
+            active[query] = ctx.capability_active
+            if query == 'launched':
+                # Only a launch during streaming gets the stream hook's `CodeMode` context.
+                assert not log.streaming_done
             return query
 
         capability = CodeMode[None](speculate=['lookup'])
@@ -221,6 +227,7 @@ class TestSpeculation:
         assert capability.speculation_stats.launched == 1
         assert capability.speculation_stats.adopted == 1
         assert seen == {'launched': None, 'cold': None}
+        assert active == {'launched': None, 'cold': None}
 
     async def test_renamed_parameters_launch_under_their_schema_names(self):
         """A speculated call passes a keyword-named parameter to the tool under its schema name."""
