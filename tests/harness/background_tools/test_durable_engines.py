@@ -26,6 +26,7 @@ from pydantic_ai.durable_exec.conformance import EngineRun, Support
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai_harness import BackgroundTools
 from tests.capability_cases import (
@@ -109,7 +110,7 @@ with try_import() as azure_imports:
 
     # The engine's fixture, imported so pytest finds it outside its own directory.
     from ..azure_durable_task.conftest import durable_worker  # noqa: F401  # pyright: ignore[reportUnusedImport]
-    from ..azure_durable_task.worker import InMemoryWorker, registered_agent, run_agent
+    from ..azure_durable_task.worker import InMemoryWorker, completed, registered_agent, schedule_agent
 
 with try_import() as render_imports:
     from render.workflows import Workflows
@@ -253,7 +254,7 @@ def _foreground(engine: Engine) -> bool:
 def _gate_for(scenario: Scenario, engine: Engine) -> _Gate:
     # A foreground engine runs `research` before the model answers again, so the gate can't wait for that.
     # Nor can Azure's in-memory worker, which runs one activity at a time: a held call would block the whole
-    # orchestration.
+    # orchestration, so its test runs `summarize` first by reordering the worker's queue instead.
     held = scenario != 'BackgroundTools.runs_in_background'
     return _Gate(open=not held or _foreground(engine) or engine == 'azure_durable_task')
 
@@ -540,7 +541,17 @@ async def test_pgtask(scenario: Scenario, pgtask_db: PGTaskDatabase) -> None:
 def test_azure_durable_task(scenario: Scenario, durable_worker: InMemoryWorker) -> None:
     def run(agent: Agent[None, str]) -> str:
         with registered_agent(durable_worker, agent):
-            return run_agent(durable_worker, agent, 'go', deps=None).output
+            results: list[AgentRunResult[str]] = []
+            instance_id = schedule_agent(durable_worker, agent, 'go', deps=None, results=results)
+            if scenario == 'BackgroundTools.reports_in_call_order':
+                # The worker runs one activity at a time, in the order they were scheduled: move `research` behind
+                # the model's next request, so `summarize` finishes first and `research` is still running then.
+                queued = durable_worker.activity_queue
+                while [name.endswith('.call_tool') for _, name, _, _ in list(queued)[:2]] != [True, True]:
+                    assert durable_worker.step()
+                queued.append(queued.popleft())
+            completed(durable_worker, instance_id)
+            return results[0].output
 
     _check_sync(scenario, 'azure_durable_task', run, AzureDurableTaskDurability, unwrap=_azure_user_error)
 
