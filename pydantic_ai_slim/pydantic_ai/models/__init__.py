@@ -197,6 +197,7 @@ from ..messages import (
     UserPromptPart,
     VideoUrl,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
+    _is_request_compaction_part,  # pyright: ignore[reportPrivateUsage]
     _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
@@ -5060,12 +5061,7 @@ _SUMMARIZER = ModelSource(SUMMARY_AUTHOR)
 
 def _is_local_summary(part: ModelRequestPart) -> TypeGuard[CompactionPart]:
     """Whether `part` is a summary the application or a capability wrote, which no provider produced."""
-    return (
-        isinstance(part, CompactionPart)
-        and part.provider_name is None
-        and part.id is None
-        and part.provider_details is None
-    )
+    return isinstance(part, CompactionPart) and _is_request_compaction_part(part)
 
 
 def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[ModelMessage]:
