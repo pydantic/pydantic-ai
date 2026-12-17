@@ -594,14 +594,15 @@ def test_validation_schema_publishes_the_shape_the_validator_accepts() -> None:
     )
     # Matched against property and definition names, not the whole schema's text: a capability part kind another test
     # registers for the process, such as `shop.shop_state`, joins the message `$defs` and would match `_state` there.
-    published = [accepted, *validation.get('$defs', {}).values()]
+    definitions: dict[str, dict[str, Any]] = validation.get('$defs', {})
+    published = [accepted, *definitions.values()]
     assert not [
         name for name in ('_state', '_new_message_index') for node in published if name in node.get('properties', {})
     ]
     assert not [
         name
-        for name in ('_AgentRunResult', 'GraphAgentState', 'ModelRequestParameters')
-        for definition in validation.get('$defs', {})
+        for name in ('_state', '_new_message_index', '_AgentRunResult', 'GraphAgentState', 'ModelRequestParameters')
+        for definition in definitions
         if name in definition
     ]
     assert adapter.validate_python({'output': 'hi'}).output == 'hi'
