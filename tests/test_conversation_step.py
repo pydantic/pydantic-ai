@@ -7,7 +7,6 @@ provider sees, and the restart checks need scripted responses that answer the sa
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 
 import pytest
 
@@ -160,19 +159,19 @@ async def test_a_resumed_approval_sees_the_step_of_the_request_that_called_it():
 
 
 @dataclass
-class KeepLatestTurn(AbstractCapability[Any]):
+class KeepLatestTurn(AbstractCapability[object]):
     """Compacts the history into a summary and the latest request when the third request is made."""
 
     compactions: int = 0
 
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         if ctx.conversation_step == 3:
             ctx.request_compaction(reason='threshold')
         return request_context
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
         self.compactions += 1
         part = CompactionPart(content='The user asked about Paris.')
         return CompactionResult(messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='keep')
@@ -205,14 +204,14 @@ async def test_conversation_step_carries_on_past_a_compaction():
 
 
 @dataclass
-class RecordSteps(AbstractCapability[Any]):
+class RecordSteps(AbstractCapability[object]):
     steps: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]])
 
-    async def before_run(self, ctx: RunContext[Any]) -> None:
+    async def before_run(self, ctx: RunContext[object]) -> None:
         self.steps.append((ctx.run_step, ctx.conversation_step))
 
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.steps.append((ctx.run_step, ctx.conversation_step))
         return request_context

@@ -2232,7 +2232,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             usage=usage,
             output_retries_used=0,
             run_step=0,
-            conversation_step=conversation_requests(message_history or ()),
             run_id=resolved_run_id,
             conversation_id=_agent_graph.resolve_conversation_id(
                 conversation_id,
@@ -2245,6 +2244,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             conversation_unchecked=conversation_unchecked,
             conversation_deferred_tool_requests=conversation_deferred_tool_requests,
         )
+        # From the run's own copy, so the given history isn't traversed once more.
+        state.conversation_step = conversation_requests(state.message_history)
         _request_initial_compaction(state, compact)
 
         run_clock, deadline = await _run_clock_and_deadline(bootstrap_capability, resolved_run_id, timeout)
