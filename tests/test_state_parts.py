@@ -12,6 +12,7 @@ import json
 import random
 import sys
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self, assert_type, cast
@@ -43,7 +44,7 @@ from pydantic_ai.capabilities._context_state import ContextState
 from pydantic_ai.capabilities.abstract import merged_state
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
-from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.exceptions import ModelAPIError, SkipModelRequest, UserError
 from pydantic_ai.messages import (
     Authority,
     BinaryContent,
@@ -3519,6 +3520,39 @@ async def test_enqueueing_a_copy_of_a_source_less_history_statement_does_not_giv
         ('Version one.', 'none'),
         ('Version two.', 'none' if copy else 'operator'),
     ]
+
+
+async def test_asap_state_stays_on_the_skipped_request_after_a_tool_call():
+    earlier: list[ModelMessage] = []
+
+    class SkipFirst(AbstractCapability[Any]):
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            ctx.enqueue(StatePart(key='cart', content='milk', source=UserSource()), priority='asap')
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if ctx.run_step == 1:
+                earlier.extend(deepcopy(ctx.messages))
+                raise SkipModelRequest(ModelResponse(parts=[ToolCallPart('check', {})]))
+            return request_context
+
+    agent = Agent(
+        FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('ok')])), capabilities=[SkipFirst()]
+    )
+
+    @agent.tool_plain
+    def check() -> str:
+        return 'ok'
+
+    result = await agent.run('hello')
+    assert result.output == 'ok'
+    messages = result.all_messages()
+    assert len(earlier) == 2
+    assert messages[:2] == earlier
+    assert [
+        (i, part.key, part.content) for i, m in enumerate(messages) for part in m.parts if isinstance(part, StatePart)
+    ] == [(1, 'cart', 'milk')]
 
 
 async def test_state_a_hook_enqueues_before_a_message_of_its_own_is_judged_with_the_request():

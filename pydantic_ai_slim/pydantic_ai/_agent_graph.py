@@ -5263,6 +5263,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         This runs once per request step, so the history the processors write back is in place before any attempt
         compacts it. Everything that depends on which model serves the request runs per attempt, in `_prepare_attempt`.
         """
+        # A skipped step can drain the queue without reaching state reconciliation. Its requests are history now.
+        _enqueue.run_queue(run_context).take_delivered()
         persistent_messages_before_processing = len(ctx.state.message_history)
         # What the hooks are given, to tell which statements they dropped with the requests holding them.
         request_state = RequestState(request_context.messages)
