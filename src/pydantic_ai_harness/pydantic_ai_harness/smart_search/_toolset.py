@@ -7,12 +7,12 @@ from typing import Annotated, Any
 from pydantic import Field
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import ModelAPIError, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import InstructionPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 from pydantic_ai.workspaces import WorkspaceError
+from pydantic_ai_harness._standalone_toolset import recording_ctx
 from pydantic_ai_harness._workspace import raise_tool_failure, require_workspace, supports_commands
 from pydantic_ai_harness.smart_search._chunks import Chunk
 from pydantic_ai_harness.smart_search._index import MAX_CACHED_INDEXES, SnippetIndexes
@@ -58,17 +58,6 @@ class _StandaloneSmartSearch(AbstractCapability[Any]):
 
 
 _STANDALONE_SMART_SEARCH = _StandaloneSmartSearch()
-
-
-def _recording_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
-    """`ctx` as a capability's, so `ctx.instrumentation` records with it.
-
-    A `SmartSearchToolset` registered directly in `Agent(toolsets=[...])` has no owning capability, so its span is
-    recorded for a stand-in in the same namespace. A durable unit's context records without a capability already.
-    """
-    if isinstance(ctx, DurableRunContext) or ctx._calling_capability_id() is not None:  # pyright: ignore[reportPrivateUsage]
-        return ctx
-    return ctx._attributed_to(_STANDALONE_SMART_SEARCH)  # pyright: ignore[reportPrivateUsage]
 
 
 def validate_settings(threshold: float, concurrency: int) -> None:
@@ -153,7 +142,7 @@ class SmartSearchToolset(FunctionToolset[AgentDepsT]):
                 judged snippet counts as one request against the run's request limit.
         """
         model = self._model
-        with _recording_ctx(ctx).instrumentation.open_span(
+        with recording_ctx(ctx, _STANDALONE_SMART_SEARCH).instrumentation.open_span(
             'smart search',
             attributes={
                 'pydantic_ai.smart_search.judge_model': model
