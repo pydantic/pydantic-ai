@@ -373,6 +373,11 @@ def _nothing_backgrounded(candidates: Sequence[BackgroundCandidate]) -> str:
     return 'No foreground tasks. /tasks opens the task inspector.'
 
 
+def _invocation_key(item: RunningCall | BackgroundCallCompletion) -> object:
+    """Distinct per-invocation identity from `RunningCalls`, falling back to `(run_id, call_id)` for test stubs."""
+    return item.invocation if item.invocation is not None else (item.run_id, item.call_id)
+
+
 _ToolPriority = Literal['asap', 'when_idle']
 
 
@@ -398,17 +403,35 @@ class _DetachedToolQueue:
         self._pending: dict[str, list[BackgroundCallCompletion]] = {}
         self._receivers: dict[str, list[_ToolReceiver]] = {}
         self._in_flight: dict[str, tuple[str, BackgroundCallCompletion, _ToolReceiver]] = {}
-        self._delivered: set[tuple[str | None, str]] = set()
+        self._delivered: set[object] = set()
+        self._suppress_wake = 0
 
     def record(self, completion: BackgroundCallCompletion) -> None:
         if completion.part is None:
             return
-        if (completion.run_id, completion.call_id) in self._delivered:
+        if _invocation_key(completion) in self._delivered:
             return
         cid = completion.conversation_id or self._conversation_id()
         self._pending.setdefault(cid, []).append(completion)
         if not self._receivers.get(cid):
             self._wake_if_active(cid)
+
+    @contextmanager
+    def suppress_wake(self) -> Generator[None]:
+        self._suppress_wake += 1
+        try:
+            yield
+        finally:
+            self._suppress_wake -= 1
+
+    def take_pending(self, *, conversation_id: str) -> list[BackgroundToolResultPart]:
+        """Pop and mark delivered all pending detached tool results for `conversation_id`."""
+        parts: list[BackgroundToolResultPart] = []
+        for completion in self._pending.pop(conversation_id, []):
+            assert completion.part is not None
+            self._delivered.add(_invocation_key(completion))
+            parts.append(completion.part)
+        return parts
 
     def waiting(self, conversation_id: str) -> bool:
         return bool(self._pending.get(conversation_id))
@@ -463,7 +486,7 @@ class _DetachedToolQueue:
         acked = self._in_flight.pop(enqueue_id, None)
         if acked is not None:
             _, completion, _ = acked
-            self._delivered.add((completion.run_id, completion.call_id))
+            self._delivered.add(_invocation_key(completion))
 
     def _drain_pending(self, conversation_id: str, receiver: _ToolReceiver, *, priority: _ToolPriority) -> bool:
         queued = self._pending.pop(conversation_id, [])
@@ -492,7 +515,7 @@ class _DetachedToolQueue:
             self._pending[cid] = [*items, *self._pending.get(cid, [])]
 
     def _wake_if_active(self, conversation_id: str) -> None:
-        if conversation_id == self._conversation_id() and self._can_wake():
+        if not self._suppress_wake and conversation_id == self._conversation_id() and self._can_wake():
             self._wake()
 
 
@@ -586,11 +609,10 @@ class Tasks:
             wake=wake_session or (lambda: None),
         )
         self._tool_reports = BackgroundToolReports(queue=self._tool_queue)
-        self.calls = (
-            RunningCalls(on_complete=self._on_tool_complete, clock=clock) if calls is None and detach_tools else calls
-        )
+        self.calls = RunningCalls(on_complete=self._on_tool_complete) if calls is None and detach_tools else calls
         self._tool_records: dict[str, BackgroundToolRecord] = {}
-        self._tool_keys: dict[tuple[str | None, str], str] = {}
+        self._tool_keys: dict[object, str] = {}
+        self._first_seen: dict[object, float] = {}
         self.request_picker = request_picker
         self._pending_rows: dict[str, DelegationStartedEvent] = {}
         """Start rows held until their child names its model, by task ID."""
@@ -653,15 +675,15 @@ class Tasks:
         )
 
     def _on_tool_complete(self, completion: BackgroundCallCompletion) -> None:
-        record_id = self._tool_keys.get((completion.run_id, completion.call_id))
+        record_id = self._tool_keys.get(_invocation_key(completion))
         if record_id is not None and (record := self._tool_records.get(record_id)) is not None:
             record.status = 'finished'
-            record.outcome = record.outcome or completion.outcome
+            record.outcome = completion.outcome
             record.finished_at = record.finished_at or time.time()
         self._tool_queue.record(completion)
 
     def _record_background_tool(self, call: RunningCall) -> BackgroundToolRecord:
-        key = (call.run_id, call.call_id)
+        key = _invocation_key(call)
         if (existing_id := self._tool_keys.get(key)) is not None and existing_id in self._tool_records:
             return self._tool_records[existing_id]
         record_id, n = call.call_id, 0
@@ -689,22 +711,10 @@ class Tasks:
     def tool_records(self) -> tuple[BackgroundToolRecord, ...]:
         """Backgrounded tool calls belonging to the active conversation, oldest first."""
         cid = self.conversation_id()
-        live_keys: set[tuple[str | None, str]] = set()
         for call in self._live_tools(conversation_id=cid):
             if call.backgrounded:
-                live_keys.add((call.run_id, call.call_id))
                 self._record_background_tool(call)
-        now = time.time()
-        result: list[BackgroundToolRecord] = []
-        for record in self._tool_records.values():
-            if record.conversation_id != cid:
-                continue
-            if record.status == 'running' and (record.call.run_id, record.call.call_id) not in live_keys:
-                record.status = 'finished'
-                record.outcome = record.outcome or 'ok'
-                record.finished_at = record.finished_at or now
-            result.append(record)
-        return tuple(result)
+        return tuple(record for record in self._tool_records.values() if record.conversation_id == cid)
 
     def _tool_record(self, record_id: str) -> BackgroundToolRecord | None:
         record = self._tool_records.get(record_id)
@@ -747,21 +757,31 @@ class Tasks:
             call.backgrounded for call in self._live_tools(conversation_id=conversation_id)
         )
 
-    async def aclose_tools(self) -> None:
+    async def drain_tools(self, reason: str) -> list[BackgroundToolResultPart]:
+        """Cancel detached backgrounded tool calls for the active conversation and take all pending results."""
+        cid = self.conversation_id()
+        with self._tool_queue.suppress_wake():
+            if self.calls is not None:
+                await self.calls.aclose(conversation_id=cid, reason=reason)
+        return self._tool_queue.take_pending(conversation_id=cid)
+
+    async def aclose_tools(self, *, reason: str | None = None) -> None:
         """Cancel and drain any detached backgrounded tool calls and clear pending notices."""
-        if self.calls is not None:
-            await self.calls.aclose()
+        with self._tool_queue.suppress_wake():
+            if self.calls is not None:
+                await self.calls.aclose(reason=reason)
         self._tool_queue.clear()
 
     async def clear_tools(self, *, conversation_id: str) -> None:
         """Cancel detached backgrounded tool calls for `conversation_id` and drop their pending notices."""
-        if self.calls is not None:
-            await self.calls.aclose(conversation_id=conversation_id)
+        with self._tool_queue.suppress_wake():
+            if self.calls is not None:
+                await self.calls.aclose(conversation_id=conversation_id)
         self._tool_queue.clear(conversation_id=conversation_id)
         removed = [rid for rid, rec in self._tool_records.items() if rec.conversation_id == conversation_id]
         for rid in removed:
             rec = self._tool_records.pop(rid)
-            self._tool_keys.pop((rec.call.run_id, rec.call.call_id), None)
+            self._tool_keys.pop(_invocation_key(rec.call), None)
 
     async def observe(self, update: DelegationTaskEvent) -> None:
         """What the owner tells the router, which reaches this view when it holds the task's conversation."""
@@ -902,9 +922,17 @@ class Tasks:
         return [call for call in self._live_tools() if not call.backgrounded]
 
     def _hint_tools(self) -> list[RunningCall]:
-        """Foreground tool calls running at least `TOOL_HINT_DELAY` seconds, avoiding sub-second hint flicker."""
+        """Foreground tool calls visible for at least `TOOL_HINT_DELAY` seconds, avoiding sub-second hint flicker."""
         now = self.clock()
-        return [call for call in self._foreground_tools() if now - call.started_at >= TOOL_HINT_DELAY]
+        foreground = self._foreground_tools()
+        live_keys = {_invocation_key(call) for call in foreground}
+        for stale in [key for key in self._first_seen if key not in live_keys]:
+            del self._first_seen[stale]
+        return [
+            call
+            for call in foreground
+            if now - self._first_seen.setdefault(_invocation_key(call), now) >= TOOL_HINT_DELAY
+        ]
 
     def background_candidates(self) -> tuple[BackgroundCandidate, ...]:
         """Eligible foreground tasks and tool calls that Ctrl+B can move to the background."""
@@ -1040,8 +1068,9 @@ class Tasks:
         rows, has_tasks = self._task_rows(glyph)
         live_tools = self._live_tools()
         rows.extend(self._tool_panel_row(call, glyph=glyph) for call in live_tools if call.backgrounded)
-        if has_tasks or self._hint_tools():
-            rows.append(self._panel_hint(has_tasks=has_tasks))
+        hint_tools = self._hint_tools()
+        if has_tasks or hint_tools:
+            rows.append(self._panel_hint(has_tasks=has_tasks, hint_tools=hint_tools))
         return tuple(rows)
 
     def _panel_row(
@@ -1075,13 +1104,12 @@ class Tasks:
         clean_id = terminal_text(call.call_id[:8], keep='')
         return f'{accent}{glyph} {info}{clean_name} {muted}[{clean_id}] · background\x1b[0m'
 
-    def _panel_hint(self, *, has_tasks: bool = True) -> str:
+    def _panel_hint(self, *, has_tasks: bool = True, hint_tools: Sequence[RunningCall] = ()) -> str:
         """The panel's last row: `/tasks` inspect, and `Ctrl+B` background while a task or tool can be."""
         accent, muted = theme.sgr(theme.ACCENT), theme.sgr(theme.MUTED)
-        tools = self._hint_tools()
-        can_background = bool(tools) or any(record.backgroundable for record in self._foreground_tasks())
+        can_background = bool(hint_tools) or any(record.backgroundable for record in self._foreground_tasks())
         if not has_tasks:
-            target = f' {terminal_text(tools[0].tool_name, keep="")}' if len(tools) == 1 else ''
+            target = f' {terminal_text(hint_tools[0].tool_name, keep="")}' if len(hint_tools) == 1 else ''
             return f'{accent}Ctrl+B{muted} background{target}\x1b[0m'
         hint = f'{accent}/tasks{muted} inspect'
         if can_background:

@@ -52,6 +52,7 @@ from pydantic_ai.messages import (
     CompactionReason,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     TextPart,
     UserContent,
@@ -78,6 +79,7 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
+    SavedConversation,
     SessionConflict,
     SqliteSessionStore,
     ensure_inactive,
@@ -1440,6 +1442,10 @@ class StockAgent(Agent[DepsT, OutputT]):
         )
 
 
+SESSION_CLOSED_TOOL_REASON = 'Tool call was cancelled because the session closed.'
+"""Reason recorded for detached Ctrl+B tool calls still running when a session closes or switches away."""
+
+
 class Session(Generic[DepsT, OutputT]):
     """Run prompts to completion, retaining successful and interrupted turns in memory.
 
@@ -1464,6 +1470,8 @@ class Session(Generic[DepsT, OutputT]):
         self.shell_jobs: ShellJobWatcher | None = None
         self.running_calls: Callable[[], RunningCalls | None] = lambda: None
         self.tool_reports: Callable[[], AbstractCapability[object] | None] = lambda: None
+        self.resolve_background_tools: Callable[[str], Awaitable[Sequence[ModelRequestPart]]] | None = None
+        """Cancel/drain unresolved detached tool calls for the active conversation, returning parts to persist."""
         self.peer_input = PeerInput[DepsT]()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
@@ -1799,6 +1807,7 @@ class Session(Generic[DepsT, OutputT]):
                     await self._checkpoint.store.delete(conversation_id)
             if conversation_id is not None and (store := self._write_diff_store(conversation_id)) is not None:
                 await to_thread.run_sync(store.delete)
+            await self.flush_background_tools()
             cleared = len(self._messages)
             self._messages = []
             self._checkpoint.reset()
@@ -1841,16 +1850,15 @@ class Session(Generic[DepsT, OutputT]):
         count = len(self._messages) if message_count is None else message_count
         if not (0 <= count <= len(self._messages)):
             raise ValueError(f'Fork point {count} is out of range for {len(self._messages)} messages.')
+        truncated = count < len(self._messages)
         self._running = True
         try:
             if conversation_id is not None:
                 await self._ensure_unused(conversation_id)
             await self._flush_unsaved_turn()
+            await self.flush_background_tools()
             source = self.summary
-            copied = list(self._messages[:count])
-            if self._checkpoint.requests is not None:
-                copied = interrupted_history(copied)
-            truncated = count < len(self._messages)
+            copied = self._fork_messages(count, truncated=truncated)
             title = (
                 source.title
                 if not title_suffix or source.title.endswith(title_suffix)
@@ -1889,6 +1897,10 @@ class Session(Generic[DepsT, OutputT]):
             await self.on_resumed()
         return self.summary
 
+    def _fork_messages(self, count: int, *, truncated: bool) -> list[ModelMessage]:
+        copied = list(self._messages[:count] if truncated else self._messages)
+        return interrupted_history(copied) if self._checkpoint.requests is not None else copied
+
     async def _copy_repl(self, source: str, target: str) -> None:
         """Give the fork `target` its own copy of the `run_code` REPL `source` saved."""
         if self.repl_states is not None:
@@ -1916,6 +1928,16 @@ class Session(Generic[DepsT, OutputT]):
         self._messages = list(messages)
         if self.write_diffs is not None:
             self.write_diffs.retain(self._messages)
+
+    async def flush_background_tools(self, *, reason: str = SESSION_CLOSED_TOOL_REASON) -> bool:
+        """Resolve any running or undelivered detached tool calls and persist their outcomes into history."""
+        if self.resolve_background_tools is None:
+            return False
+        parts = await self.resolve_background_tools(reason)
+        if not parts or not self._messages:
+            return False
+        await self._persist_messages([*self._messages, ModelRequest(parts=list(parts))])
+        return True
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:
@@ -2064,6 +2086,17 @@ class Session(Generic[DepsT, OutputT]):
         if self._record_resumed is not None:
             self._record_resumed()
 
+    async def _prepare_restore(self, conversation_id: str, *, allow_other_directory: bool) -> SavedConversation:
+        if self.conversations is None:
+            raise ValueError('Session persistence is not configured')
+        await self._flush_unsaved_turn()
+        saved = await self.conversations.get(conversation_id=conversation_id)
+        if not allow_other_directory:
+            self.check_workspace(saved.summary.workspace)
+        if await self.flush_background_tools() and conversation_id == self.summary.id:
+            saved = await self.conversations.get(conversation_id=conversation_id)
+        return saved
+
     async def _restore(
         self,
         conversation_id: str,
@@ -2083,12 +2116,8 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('Cannot resume during a running conversation')
         self._running = True
         try:
-            if self.conversations is None:
-                raise ValueError('Session persistence is not configured')
-            await self._flush_unsaved_turn()
-            saved = await self.conversations.get(conversation_id=conversation_id)
-            if not allow_other_directory:
-                self.check_workspace(saved.summary.workspace)
+            saved = await self._prepare_restore(conversation_id, allow_other_directory=allow_other_directory)
+            assert self.conversations is not None
             # Forking a fork again for a stale mark would pile up copies.
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
             messages, warning, pending = await self._restore_messages(

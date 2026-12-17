@@ -642,13 +642,14 @@ call to the background without restarting it; combine `tools=[]` and `model_faci
 `calls=...` for host- or user-driven backgrounding only (no model instructions, automatic backgrounding,
 or `run_in_background` schema arguments; `tools` still governs automatic backgrounding independently when
 non-empty). `calls.live(conversation_id=...)` returns `RunningCall` snapshots (`call_id`, `tool_name`,
-`backgrounded`, `run_id`, `started_at`) scoped by `(run_id, call_id)` across concurrent runs,
-`calls.background(call)` returns `True` only on the first accepted request, and `calls.cancel(call)`
-cancels a live foreground or backgrounded call (`False` for stale, foreign-handle, finished, or
-ineligible calls). Pass `RunningCalls(on_complete=...)` to detach backgrounded calls from the originating
-run (`on_end='detach'`) so the turn can end while the call keeps running; `on_complete` receives a
-`BackgroundCallCompletion` when it settles, and `await calls.aclose()` cancels and drains any remaining
-detached calls.
+`backgrounded`, `run_id`) with a per-invocation `invocation` identity across concurrent runs and
+reused call IDs, `calls.background(call)` returns `True` only on the first accepted request, and
+`calls.cancel(call)` cancels a live foreground or backgrounded call (`False` for stale, foreign-handle,
+finished, or ineligible calls). Pass `RunningCalls(on_complete=...)` to detach backgrounded calls from
+the originating run (`on_end='detach'`) so the turn can end while the call keeps running; `on_complete`
+receives a `BackgroundCallCompletion` when it settles (including a failed `BackgroundToolResultPart`
+when cancelled), and `await calls.aclose(conversation_id=..., reason=...)` cancels and drains any
+remaining detached calls.
 
 Gotchas:
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import threading
 import warnings
@@ -4173,39 +4174,9 @@ class TestRunningCalls:
             for td in step_tools
         )
 
-        # `RunningCalls(clock=...)` stamps `RunningCall.started_at` using the supplied monotonic clock.
-        tick = [42.5]
-        clocked_calls = RunningCalls(clock=lambda: tick[0])
-        clk_started = asyncio.Event()
-        clk_release = asyncio.Event()
-
-        def clk_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if any(
-                isinstance(part, ToolReturnPart)
-                for msg in messages
-                if isinstance(msg, ModelRequest)
-                for part in msg.parts
-            ):
-                return ModelResponse(parts=[TextPart(content='done')])
-            return ModelResponse(parts=[ToolCallPart(tool_name='clk_tool', args='{}', tool_call_id='clk_1')])
-
-        clk_agent = Agent(
-            FunctionModel(clk_model),
-            capabilities=[BackgroundTools(tools=[], model_facing=False, calls=clocked_calls)],
-        )
-
-        @clk_agent.tool_plain
-        async def clk_tool() -> str:
-            clk_started.set()
-            await clk_release.wait()
-            return 'ok'
-
-        clk_run = asyncio.create_task(clk_agent.run('go'))
-        await asyncio.wait_for(clk_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        [clk_snap] = clocked_calls.live()
-        assert clk_snap.started_at == 42.5
-        clk_release.set()
-        assert (await asyncio.wait_for(clk_run, timeout=READINESS_WAIT_TIMEOUT)).output == 'done'
+        # `RunningCalls` does not expose a `clock` parameter and `RunningCall` has no `started_at` attribute.
+        assert 'clock' not in inspect.signature(RunningCalls.__init__).parameters
+        assert not hasattr(RunningCall('c1', 't', False), 'started_at')
 
     async def test_adopted_call_telemetry_span_success_and_failure(self, instrumented: Instrumented) -> None:
         # 1. Success after adoption opens `background_tools execute <tool>` under the run span and links to execute_tool.
@@ -4459,6 +4430,8 @@ class TestRunningCalls:
             assert completion.run_id == 'run-det'
             assert completion.conversation_id == 'conv-a'
             assert completion.outcome == 'ok'
+            assert completion.invocation is snap.invocation
+            assert completion.invocation is not None
             assert completion.part is not None
             assert completion.part.outcome is None
             assert 'detached-result' in str(completion.part.content)
@@ -4560,11 +4533,17 @@ class TestRunningCalls:
             assert cleaned_up == ['hang_a']
             assert len(calls.live(conversation_id='conv-2')) == 1
             assert completions[-1].outcome == 'cancelled'
-            assert completions[-1].part is None
+            assert completions[-1].part is not None
+            assert completions[-1].part.outcome == 'failed'
+            assert 'cancelled' in str(completions[-1].part.content)
 
-            await calls.aclose()
+            await calls.aclose(reason='Tool call was cancelled because the session closed.')
             assert cleaned_up == ['hang_a', 'hang_b']
             assert calls.live() == ()
+            assert completions[-1].outcome == 'cancelled'
+            assert completions[-1].part is not None
+            assert completions[-1].part.outcome == 'failed'
+            assert 'cancelled because the session closed' in str(completions[-1].part.content)
             # Idempotent when nothing remains.
             await calls.aclose()
 
@@ -4617,7 +4596,9 @@ class TestRunningCalls:
             result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
             assert result.output == 'done'
             await calls.aclose()
-            assert all(c.outcome == 'cancelled' and c.part is None for c in completions)
+            assert all(
+                c.outcome == 'cancelled' and c.part is not None and c.part.outcome == 'failed' for c in completions
+            )
             assert len(completions) == 2
 
     async def test_running_calls_cancel_foreground_in_run_detached_and_stale(self) -> None:
@@ -4729,4 +4710,60 @@ class TestRunningCalls:
             assert det_calls.live() == ()
             assert len(completions) == 1
             assert completions[0].outcome == 'cancelled'
-            assert completions[0].part is None
+            assert completions[0].invocation is dt_snap.invocation
+            assert completions[0].part is not None
+            assert completions[0].part.outcome == 'failed'
+            assert 'cancelled' in str(completions[0].part.content)
+
+    async def test_detached_reused_call_id_in_same_run_gets_distinct_invocations(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        settled = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            settled.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        started = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+        step = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='work', args='{"idx": 0}', tool_call_id='dup')])
+            if step == 2:
+                return ModelResponse(parts=[ToolCallPart(tool_name='work', args='{"idx": 1}', tool_call_id='dup')])
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=[], calls=calls)])
+
+        @agent.tool_plain
+        async def work(idx: int) -> str:
+            started[idx].set()
+            await release[idx].wait()
+            return f'val-{idx}'
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', run_id='same-run', conversation_id='c-dup'))
+            await asyncio.wait_for(started[0].wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap_0] = calls.live()
+            assert calls.background(snap_0) is True
+
+            await asyncio.wait_for(started[1].wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap_1] = [c for c in calls.live() if not c.backgrounded]
+            assert snap_0.invocation is not None and snap_1.invocation is not None
+            assert snap_0.invocation is not snap_1.invocation
+            assert calls.background(snap_1) is True
+
+            assert (await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)).output == 'done'
+            release[0].set()
+            release[1].set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while len(completions) < 2:
+                    await settled.wait()
+                    settled.clear()
+
+        assert {c.invocation for c in completions} == {snap_0.invocation, snap_1.invocation}
+        assert {str(c.part.content) for c in completions if c.part is not None} == {'val-0', 'val-1'}

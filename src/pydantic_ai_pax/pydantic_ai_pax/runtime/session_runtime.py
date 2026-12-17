@@ -150,6 +150,7 @@ from pydantic_ai_pax.runtime.prompt_overrides import (
 )
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import (
+    SESSION_CLOSED_TOOL_REASON,
     Session,
     StockAgent,
     agent_capabilities,
@@ -689,6 +690,7 @@ def create_shell(
     if not headless:
         shell.session.running_calls = lambda: shell.tasks.calls if shell.can_wake else None
         shell.session.tool_reports = shell.tasks.tool_reports
+        shell.session.resolve_background_tools = shell.tasks.drain_tools
     _go_live(shell, transcript=transcript, headless=headless, settings_for=settings_for)
     return shell
 
@@ -1316,6 +1318,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.tasks.join()
         self.process.live.add(self)
 
+    async def _close_tools(self) -> None:
+        """Persist any running or undelivered detached tool outcomes into history, then close the handle."""
+        await self.session.flush_background_tools()
+        await self.tasks.aclose_tools(reason=SESSION_CLOSED_TOOL_REASON)
+
     async def close(self, reason: SessionEndReason) -> None:
         """Name the input this drops, end this session's plugins, and leave the process's live sessions.
 
@@ -1347,7 +1354,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 try:
                     try:
                         await cancel_and_drain(*self._selections)
-                        await self.tasks.aclose_tools()
+                        await self._close_tools()
                         await self.session.save_unsaved_turn()
                     finally:
                         await self.session.close_models()
@@ -1886,7 +1893,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.session.delegations = None
             self.session.shell_jobs = None
             with CancelScope(shield=True):
-                await self.tasks.aclose_tools()
+                await self._close_tools()
             await self.forks.close()
             if self.terminal is not None:
                 self.terminal.ended(self, reason)

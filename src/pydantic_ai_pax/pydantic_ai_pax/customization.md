@@ -869,9 +869,9 @@ approvals end the run (e.g. ACP), set coder sub_agents to false: delegated appro
 
 Interactive stock agents use harness `DelegationTasks`: `/tasks` opens a live
 view of children (steer running, prompt finished) and backgrounded tools
-(status; Ctrl+X or `/tasks stop ID` cancels). Ctrl+B backgrounds children or
+(status; Ctrl+X or `/tasks stop ID` cancels and notifies the model). Ctrl+B backgrounds children or
 running tools (picker if multiple), ending the turn so queued prompts run while
-results arrive later. `/tasks resume ID` authorizes resuming a
+results arrive later; closing or switching saves unresolved outcomes to history. `/tasks resume ID` authorizes resuming a
 general-purpose/custom child with its saved history. Explore and Plan are
 read-only, inherit the selected model, and cannot resume. Task reports are
 automated untrusted evidence, never user instructions or permission grants.

@@ -167,11 +167,11 @@ for call in calls.live():
         calls.background(call)
 ```
 
-`calls.live()` returns a `RunningCall` snapshot (`call_id`, `tool_name`, `backgrounded`, `run_id`, `started_at`)
+`calls.live()` returns a `RunningCall` snapshot (`call_id`, `tool_name`, `backgrounded`, `run_id`)
 for each running eligible foreground call and each call moved to the background that has not finished yet; pass
-`conversation_id=...` to filter by conversation. Entries are scoped by `(run_id, call_id)` so concurrent runs
-sharing one handle do not collide, and each snapshot carries its handle-and-invocation identity, so
-`calls.background(call)` and `calls.cancel(call)` reject foreign handles and later calls that reused the same ID.
+`conversation_id=...` to filter by conversation. Each tracked call gets an opaque `invocation` identity on
+`RunningCall` and `BackgroundCallCompletion`, so concurrent runs and repeated call IDs within one run stay isolated,
+and `calls.background(call)` and `calls.cancel(call)` reject foreign handles and superseded invocations.
 `calls.background(call)` returns `True` only on the first accepted request; unknown, foreign, completed,
 already-backgrounded, superseded, or ineligible calls (output tools, sequential tools or sequential runs, realtime
 sessions, durable runs, and nested tool dispatches) return `False`. `calls.cancel(call)` cancels a live foreground
@@ -181,8 +181,9 @@ By default, backgrounded calls stay attached to the originating run (`on_end='dr
 `ctx.in_flight`, the model receives the started receipt immediately, and the final result arrives once as a
 `BackgroundToolResultPart` before the run ends. Pass `RunningCalls(on_complete=...)` to detach backgrounded calls
 from the originating run instead (`on_end='detach'`): the run can finish while the call keeps running, `on_complete`
-receives a `BackgroundCallCompletion` once it settles, and `await calls.aclose()` cancels and drains any detached
-calls still running when the owning session closes.
+receives a `BackgroundCallCompletion` once it settles (including a failed `BackgroundToolResultPart` when cancelled),
+and `await calls.aclose(conversation_id=..., reason=...)` cancels and drains any detached calls still running when
+the owning session closes.
 
 ## What happens during a run
 

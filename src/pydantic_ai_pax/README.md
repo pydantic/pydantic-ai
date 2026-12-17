@@ -286,7 +286,9 @@ Press <kbd>Ctrl</kbd>+<kbd>B</kbd> during a turn to move a slow foreground tool 
 foreground delegated tasks; a picker opens when more than one qualifies) to the background
 without restarting it. The turn finishes so queued prompts run right away, and the result is
 delivered automatically when the call completes (waking an idle session). Open `/tasks` to
-check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> or `/tasks stop ID`.
+check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> or `/tasks stop ID`
+(which notifies the model). Closing or switching conversations cancels still-running calls and
+writes unresolved or undelivered tool outcomes into saved history so resumed sessions see them.
 
 ### Questions from the model
 

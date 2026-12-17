@@ -3453,17 +3453,19 @@ you cancel waits for your next prompt.
 - **Ctrl+B** moves a running foreground tool call (such as a slow shell command)
   or foreground delegated children of the main run to the background without
   restarting them, letting the current turn finish so queued prompts run right
-  away while the backgrounded call keeps running. When the call finishes, its
-  result is delivered automatically as a follow-up message (waking an idle
-  session just like delegated tasks and watched shell jobs). Closing the session
-  cancels any backgrounded tool calls that are still running. When only
-  delegated tasks qualify, Ctrl+B backgrounds them directly; when a single tool
-  call qualifies, it backgrounds that call directly; when multiple eligible
-  tasks or tool calls are running, Ctrl+B opens a picker to move one or all of
-  them. The foreground-tool hint appears once a call has been running for 1.5
-  seconds so fast calls do not flicker the panel (Ctrl+B itself works
-  immediately). In tmux, send Ctrl+B through to the application or change the
-  tmux prefix.
+  away while the backgrounded call keeps running. When the call finishes (or is
+  cancelled via `/tasks`), its result is delivered automatically as a follow-up
+  message (waking an idle session just like delegated tasks and watched shell
+  jobs). Closing the session, or clearing, forking, or switching conversations,
+  cancels any backgrounded tool calls still running and writes their cancelled
+  outcomes and any undelivered results into the saved history so a resumed
+  conversation sees them resolved. When only delegated tasks qualify, Ctrl+B
+  backgrounds them directly; when a single tool call qualifies, it backgrounds
+  that call directly; when multiple eligible tasks or tool calls are running,
+  Ctrl+B opens a picker to move one or all of them. The foreground-tool hint
+  appears once a call has been visible for 1.5 seconds so fast calls do not
+  flicker the panel (Ctrl+B itself works immediately). In tmux, send Ctrl+B
+  through to the application or change the tmux prefix.
 
 Task rows use the selected `/theme`: foreground and background modes, running
 activity, and failures each have their own role colour.
@@ -3584,7 +3586,8 @@ Definition files are read as data and never executed.
   so a paste is never sent until you press Enter.
 - **Ctrl+B / `/tasks background ID`** backgrounds the selected child.
 - **Ctrl+X / `/tasks stop ID`** stops that child and its descendants, leaving siblings
-  running, or cancels a running Ctrl+B backgrounded tool call. Stopping a child prevents
+  running, or cancels a running Ctrl+B backgrounded tool call (delivering a cancelled
+  result to the model's next request). Stopping a child prevents
   automatic model resume. Backgrounded tool calls also appear in `/tasks` with their
   running/finished/failed/cancelled status and elapsed time; steering, prompting, and
   resuming apply only to delegated tasks.

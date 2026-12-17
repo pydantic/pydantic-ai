@@ -2,7 +2,7 @@
 
 import asyncio
 import io
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Literal
 
@@ -15,7 +15,7 @@ from rich.console import Console
 from termflow.tui.keys import Key
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent, FunctionToolset, ToolAnnotations
+from pydantic_ai import Agent, FunctionToolset, ModelRetry, ToolAnnotations
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -54,7 +54,7 @@ from pydantic_ai_pax.runtime.tasks import (
     Tasks,
 )
 from pydantic_ai_pax.ui.menus.background_picker import BACKGROUND_ALL, build_background_menu, open_background_picker
-from pydantic_ai_pax.ui.menus.task_view import open_tasks
+from pydantic_ai_pax.ui.menus.task_view import inspector_rows, open_tasks
 from pydantic_ai_pax.ui.rendering import theme
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.menu_script import Script, pick
@@ -75,14 +75,24 @@ def _feed(monkeypatch: pytest.MonkeyPatch, *keys: str) -> io.StringIO:
 class _StubCalls(RunningCalls):
     """Controllable `RunningCalls` for testing `Tasks` and the picker without spinning up a full run."""
 
-    def __init__(self, entries: list[tuple[str, str, bool]] | None = None, *, accept: bool = True) -> None:
+    def __init__(
+        self,
+        entries: list[tuple[str, str, bool]] | None = None,
+        *,
+        accept: bool = True,
+        invocations: dict[int, object] | None = None,
+    ) -> None:
         super().__init__()
         self.entries: list[tuple[str, str, bool]] = list(entries or [])
+        self.invocations: dict[int, object] = dict(invocations or {})
         self.accept = accept
         self.requested: list[str] = []
 
     def live(self, *, conversation_id: str | None = None) -> tuple[RunningCall, ...]:
-        return tuple(RunningCall(cid, name, bg) for cid, name, bg in self.entries)
+        return tuple(
+            RunningCall(cid, name, bg, invocation=self.invocations.get(idx))
+            for idx, (cid, name, bg) in enumerate(self.entries)
+        )
 
     def background(self, call: RunningCall) -> bool:
         self.requested.append(call.call_id)
@@ -95,7 +105,12 @@ class _StubCalls(RunningCalls):
         return False
 
 
-def _tasks_with(calls: RunningCalls | None = None, *, request_picker: bool | None = None) -> tuple[Tasks, list[bool]]:
+def _tasks_with(
+    calls: RunningCalls | None = None,
+    *,
+    request_picker: bool | None = None,
+    clock: Callable[[], float] | None = None,
+) -> tuple[Tasks, list[bool]]:
     picker_calls: list[bool] = []
 
     def req() -> PickerRequest:
@@ -107,6 +122,7 @@ def _tasks_with(calls: RunningCalls | None = None, *, request_picker: bool | Non
         conversation_id=lambda: 'root',
         directory=None,
         calls=calls,
+        clock=clock if clock is not None else (lambda: 0.0),
         request_picker=None if request_picker is None else req,
     )
     return ui, picker_calls
@@ -198,18 +214,25 @@ async def test_promote_multiple_items_requests_picker_or_backgrounds_all() -> No
 
 
 def test_panel_rows_and_hint_for_foreground_and_backgrounded_tools() -> None:
+    now = [0.0]
     calls = _StubCalls([('call1234abcd', 'run_command', False)])
-    ui, _ = _tasks_with(calls)
+    ui, _ = _tasks_with(calls, clock=lambda: now[0])
 
     with theme.use(lambda: 'default'):
+        # First observation records first-seen timestamp; advancing past `TOOL_HINT_DELAY` shows the hint.
+        assert ui.rows('*') == ()
+        now[0] += TOOL_HINT_DELAY
+
         # Single foreground tool, no tasks: shows Ctrl+B hint naming the tool.
         rows = ui.rows('*')
         assert len(rows) == 1
         assert 'Ctrl+B' in rows[0] and 'run_command' in rows[0]
         assert '/tasks' not in rows[0]
 
-        # Two foreground tools, no tasks: shows generic Ctrl+B hint.
+        # Two foreground tools, no tasks: shows generic Ctrl+B hint once both pass the delay.
         calls.entries.append(('call5678efgh', 'run_code', False))
+        ui.rows('*')
+        now[0] += TOOL_HINT_DELAY
         rows2 = ui.rows('*')
         assert len(rows2) == 1
         assert 'Ctrl+B' in rows2[0] and 'background' in rows2[0]
@@ -227,36 +250,18 @@ def test_panel_rows_and_hint_for_foreground_and_backgrounded_tools() -> None:
         record.background = True
         ui.owner.records[record.id] = record
         calls.entries = [('call1234abcd', 'run_command', False)]
+        ui.rows('*')
+        now[0] += TOOL_HINT_DELAY
         rows_mixed = ui.rows('*')
         assert '/tasks' in rows_mixed[-1] and 'Ctrl+B' in rows_mixed[-1]
 
 
 def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() -> None:
-    """The live panel suppresses `Ctrl+B background <tool>` for sub-threshold calls while Ctrl+B stays immediate."""
+    """The live panel tracks first-seen per invocation using Pax's clock while Ctrl+B stays immediate."""
     now = [100.0]
-
-    class _ClockedStubCalls(RunningCalls):
-        def __init__(self) -> None:
-            super().__init__(clock=lambda: now[0])
-            self.calls = [RunningCall('call_fast_1', 'run_command', False, started_at=100.0)]
-            self.backgrounded: list[str] = []
-
-        def live(self, *, conversation_id: str | None = None) -> tuple[RunningCall, ...]:
-            return tuple(self.calls)
-
-        def background(self, call: RunningCall) -> bool:
-            self.backgrounded.append(call.call_id)
-            self.calls = [RunningCall(call.call_id, call.tool_name, True, started_at=call.started_at)]
-            return True
-
-    calls = _ClockedStubCalls()
-    ui = Tasks(
-        console=Console(file=io.StringIO()),
-        conversation_id=lambda: 'root',
-        directory=None,
-        calls=calls,
-        clock=lambda: now[0],
-    )
+    inv_1, inv_2 = object(), object()
+    calls = _StubCalls([('call_fast_1', 'run_command', False)], invocations={0: inv_1})
+    ui, _ = _tasks_with(calls, clock=lambda: now[0])
 
     with theme.use(lambda: 'default'):
         # Under `TOOL_HINT_DELAY` (1.5s): no hint row appears, preventing flicker for quick tools.
@@ -278,11 +283,14 @@ def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() -> None:
         assert len(standalone_rows) == 1
         assert 'Ctrl+B' in standalone_rows[0] and 'run_command' in standalone_rows[0]
 
-        # Pressing Ctrl+B itself works immediately even before `TOOL_HINT_DELAY` elapses.
-        now[0] = 100.1
+        # A new invocation reusing the same `call_id` starts a fresh delay timer after the old invocation clears.
+        calls.entries = [('call_fast_1', 'run_command', False)]
+        calls.invocations = {0: inv_2}
+        now[0] = 200.0
         assert ui.rows('*') == ()
+        # Pressing Ctrl+B itself works immediately even before `TOOL_HINT_DELAY` elapses.
         assert ui.promote() == 'Moved `run_command` to background.'
-        assert calls.backgrounded == ['call_fast_1']
+        assert calls.requested == ['call_fast_1']
 
 
 async def test_background_picker_menu_and_actions(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1166,8 +1174,9 @@ async def test_background_task_rejects_finished_already_backgrounded_and_non_bac
 def test_tool_call_id_and_name_control_bytes_are_escaped_in_picker_and_panel() -> None:
     dirty_id = '\x1b[31mc\n\x07d123456'
     dirty_name = 'run\x1b[2J\ncmd\t'
+    now = [0.0]
     calls = _StubCalls([(dirty_id, dirty_name, False), ('other-id', 'ok_tool', True)])
-    ui, _ = _tasks_with(calls=calls)
+    ui, _ = _tasks_with(calls=calls, clock=lambda: now[0])
 
     # Picker candidate label and detail escape control bytes and line breaks in both tool_name and call_id[:8].
     [candidate] = ui.background_candidates()
@@ -1182,6 +1191,8 @@ def test_tool_call_id_and_name_control_bytes_are_escaped_in_picker_and_panel() -
     assert 'run\\x1b[2J\\x0acmd\\x09' in candidate.label
 
     # Live panel hint escapes tool_name control bytes too.
+    ui.rows('*')
+    now[0] += TOOL_HINT_DELAY
     hint_rows = ui.rows('*')
     assert any('run\\x1b[2J\\x0acmd\\x09' in row for row in hint_rows)
     assert all('\x07' not in row and '\n' not in row for row in hint_rows)
@@ -1356,7 +1367,6 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
 ) -> None:
     """Conversation switch isolates results, delete/close cancel live tools, and queue handles edge cases."""
     started = asyncio.Event()
-    release = asyncio.Event()
     cleaned_up = asyncio.Event()
     woken_delivered = asyncio.Event()
     mode = 'finish'
@@ -1394,8 +1404,8 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
     async def slow_tool() -> str:
         started.set()
         try:
-            await release.wait()
-            return 'finished-value'
+            await asyncio.Event().wait()
+            return 'unreachable'  # pragma: no cover
         finally:
             cleaned_up.set()
 
@@ -1416,7 +1426,7 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
     shell.shown_in(None)
 
     async with shell.process, agent:
-        # 1. Start slow_tool in conv_1, background it, switch to conv_2 before it finishes.
+        # 1. Start slow_tool in conv_1, background it, switch to conv_2 via `clear()` before it finishes.
         conv_1 = shell.session.summary.id
 
         async def promote_once() -> str:
@@ -1430,35 +1440,32 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
             await asyncio.wait_for(promote_task, timeout=READINESS_WAIT_TIMEOUT) == 'Moved `slow_tool` to background.'
         )
 
+        # Switching away via `clear()` cancels conv_1's detached tool and writes the resolved outcome into conv_1.
         await shell.session.clear()
         conv_2 = shell.session.summary.id
         assert conv_2 != conv_1
-
-        # Tool finishes while viewing conv_2: queued for conv_1, NOT delivered in conv_2.
-        release.set()
-        await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            while not shell.tasks.waiting(conv_1):
-                await anyio.lowlevel.checkpoint()
-        assert shell.tasks.waiting(conv_1) is True
+        assert cleaned_up.is_set()
+        assert shell.tasks.running() is False
+        assert shell.tasks.waiting(conv_1) is False
         assert shell.tasks.waiting(conv_2) is False
         out_2 = await shell.run_turn(TurnStart(text='plain'))
         assert out_2.outcome == 'completed', out_2.error
         assert _bg_result_parts(shell.session.messages) == []
 
-        # Resume conv_1 -> wakes and automated turn delivers conv_1's pending result.
+        # Resume conv_1 -> restored history already contains the cancelled outcome, and next request sees it.
         await shell.session.resume(conv_1)
-        assert shell.tasks.waiting(conv_1) is True
-        out_auto = await shell.run_turn(TurnStart(text='', automated=True))
-        assert out_auto.outcome == 'completed', out_auto.error
-        assert woken_delivered.is_set()
-        assert len(_bg_result_parts(shell.session.messages)) == 1
         assert shell.tasks.waiting(conv_1) is False
+        resumed_parts = _bg_result_parts(shell.session.messages)
+        assert len(resumed_parts) == 1
+        assert resumed_parts[0].outcome == 'failed'
+        assert 'cancelled because the session closed' in str(resumed_parts[0].content)
+        out_next = await shell.run_turn(TurnStart(text='plain'))
+        assert out_next.outcome == 'completed', out_next.error
+        assert woken_delivered.is_set()
 
-        # 2. Delete conversation cancels live detached tool for that conversation.
+        # 2. Delete conversation cancels live detached tool for that conversation without persisting.
         mode = 'del'
         started.clear()
-        release.clear()
         cleaned_up.clear()
         promote_del = asyncio.create_task(promote_once())
         assert (await shell.run_turn(TurnStart(text='run slow'))).outcome == 'completed'
@@ -1468,10 +1475,9 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
         assert shell.tasks.running() is False
         assert shell.tasks.waiting(conv_1) is False
 
-        # 3. Session close cancels and drains still-running detached tool.
+        # 3. Session close cancels and drains still-running detached tool and persists its outcome.
         mode = 'close'
         started.clear()
-        release.clear()
         cleaned_up.clear()
         promote_close = asyncio.create_task(promote_once())
         assert (await shell.run_turn(TurnStart(text='run slow'))).outcome == 'completed'
@@ -1482,6 +1488,13 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
     await shell.close('exit')
     assert cleaned_up.is_set()
     assert shell.tasks.running() is False
+    closed_parts = _bg_result_parts(shell.session.messages)
+    assert any(
+        p.tool_call_id == 'call_close'
+        and p.outcome == 'failed'
+        and 'cancelled because the session closed' in str(p.content)
+        for p in closed_parts
+    )
 
     # 4. Direct unit coverage for `_DetachedToolQueue` & `BackgroundToolReports` edge branches.
     wakes: list[str] = []
@@ -1555,9 +1568,27 @@ async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
         assert queue.waiting('c1') is False
         queue.acknowledge('outer-enq')
     queue.clear()
-    # `wake_if_waiting` when empty is a no-op; `aclose_tools`/`clear_tools` when `calls` is None are no-ops.
+    # `wake_if_waiting` wakes when pending and is a no-op when empty; `record` for another conversation does not wake.
     ui.wake_if_waiting()
+    before_wakes = len(wakes)
+    comp_other = BackgroundCallCompletion(
+        call_id='call-other', tool_name='slow', run_id='r1', conversation_id='other', outcome='ok', part=part
+    )
+    queue.record(comp_other)
+    assert len(wakes) == before_wakes
+    with queue.suppress_wake():
+        queue.record(
+            BackgroundCallCompletion(
+                call_id='call-suppressed', tool_name='slow', run_id='r1', conversation_id='c1', outcome='ok', part=part
+            )
+        )
+    assert len(wakes) == before_wakes
+    ui.wake_if_waiting()
+    assert len(wakes) == before_wakes + 1
+    queue.clear()
+    # `aclose_tools`/`clear_tools`/`drain_tools` when `calls` is None are no-ops.
     ui_no_calls, _ = _tasks_with(None)
+    assert await ui_no_calls.drain_tools('closed') == []
     await ui_no_calls.aclose_tools()
     await ui_no_calls.clear_tools(conversation_id='c1')
 
@@ -1611,8 +1642,20 @@ async def test_tasks_command_stop_and_open_tasks_for_backgrounded_tool(tmp_path:
     started = asyncio.Event()
     cleaned_up = asyncio.Event()
     call_counter = 0
+    seen_requests: list[list[ModelMessage]] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        seen_requests.append(list(messages))
+        user_texts = [
+            str(part.content)
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        if 'after stop' in user_texts and call_counter == 1:
+            yield 'saw-cancelled'
+            return
         call_id = f'toolcall_{call_counter}'
         if any(
             isinstance(part, ToolReturnPart) and part.tool_call_id == call_id
@@ -1681,10 +1724,27 @@ async def test_tasks_command_stop_and_open_tasks_for_backgrounded_tool(tmp_path:
         stopped_msg = await shell.tasks_command(['stop', rec1.id[:8]])
         assert stopped_msg == f'Stopped tool `slow_tool` [{rec1.id[:8]}].'
         await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        cid = shell.session.summary.id
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not shell.tasks.waiting(cid):
+                await anyio.lowlevel.checkpoint()
         assert rec1.status == 'finished' and rec1.outcome == 'cancelled'
-        assert shell.tasks.waiting(shell.session.summary.id) is False
+        assert shell.tasks.waiting(cid) is True
         with pytest.raises(ValueError, match='already finished'):
             await shell.tasks_command(['stop', rec1.id[:8]])
+
+        # The cancelled call delivers a failed `BackgroundToolResultPart` on the model's next request.
+        after_stop = await shell.run_turn(TurnStart(text='after stop'))
+        assert after_stop.outcome == 'completed', after_stop.error
+        assert shell.tasks.waiting(cid) is False
+        last_req_str = str(seen_requests[-1])
+        assert '<tool_result tool_name="slow_tool"' in last_req_str
+        assert 'outcome="failed"' in last_req_str
+        assert 'cancelled' in last_req_str
+        cancelled_parts = [p for p in _bg_result_parts(shell.session.messages) if p.tool_call_id == rec1.call_id]
+        assert len(cancelled_parts) == 1
+        assert cancelled_parts[0].outcome == 'failed'
+        assert 'cancelled' in str(cancelled_parts[0].content)
 
         # 2. `/tasks` live inspector (`open_tasks`) displays the backgrounded tool and cancels it on Ctrl+X.
         rec2 = await start_and_background()
@@ -1715,10 +1775,10 @@ async def test_tasks_command_stop_and_open_tasks_for_backgrounded_tool(tmp_path:
         ui.stop_tool('same_id')
     conv[0] = 'c1'
 
-    # When a call disappears from `calls.live()` without an `on_complete` callback, `tool_records()` marks it finished.
+    # Leaving `calls.live()` before `_on_tool_complete` fires must NOT fabricate `'ok'`.
     stub_calls.entries.clear()
-    [r1_done] = ui.tool_records()
-    assert r1_done.status == 'finished' and r1_done.outcome == 'ok'
+    [r1_pending] = ui.tool_records()
+    assert r1_pending.status == 'running' and r1_pending.outcome is None
 
     # Reusing the same `call_id` on a new `run_id` allocates a suffixed record id (`same_id#1`).
     rec_dup = ui._record_background_tool(RunningCall('same_id', 'cmd_b', True, run_id='run-2'))  # pyright: ignore[reportPrivateUsage]
@@ -1743,3 +1803,343 @@ async def test_tasks_command_stop_and_open_tasks_for_backgrounded_tool(tmp_path:
             call_id='untracked', tool_name='x', run_id='r0', conversation_id='c1', outcome='cancelled', part=None
         )
     )
+
+
+async def test_reused_call_id_in_same_run_delivers_both_results_and_creates_two_records(tmp_path: Path) -> None:
+    """Two invocations reusing the same `tool_call_id` in one run both deliver and get distinct records."""
+    started = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    invocations = 0
+    step = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal step
+        step += 1
+        if step == 1:
+            yield {0: DeltaToolCall(name='slow_tool', json_args='{"label": "first"}', tool_call_id='dup')}
+            return
+        if step == 2:
+            # Release invocation 1 before ending so `after_node_run` drains and acknowledges it inside this same run.
+            release[0].set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while not shell.tasks.waiting(shell.session.summary.id):
+                    await anyio.lowlevel.checkpoint()
+            yield 'end-after-first'
+            return
+        if step == 3:
+            # Invocation 1 has now been delivered & acknowledged in this run; reuse `tool_call_id='dup'` in the same run!
+            assert 'result-first' in str(messages)
+            yield {0: DeltaToolCall(name='slow_tool', json_args='{"label": "second"}', tool_call_id='dup')}
+            return
+        if step == 4:
+            yield 'end-after-second'
+            return
+        yield 'delivered-second'
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def slow_tool(label: str) -> str:
+        nonlocal invocations
+        idx = invocations
+        invocations += 1
+        started[idx].set()
+        await release[idx].wait()
+        return f'result-{label}'
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=Settings(model=None, permissions='full', code_mode=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    shell.shown_in(None)
+    cid = shell.session.summary.id
+
+    async def promote_both() -> None:
+        await asyncio.wait_for(started[0].wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert shell.tasks.promote() == 'Moved `slow_tool` to background.'
+        await asyncio.wait_for(started[1].wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert shell.tasks.promote() == 'Moved `slow_tool` to background.'
+
+    async with shell.process, agent:
+        promoter = asyncio.create_task(promote_both())
+        outcome = await shell.run_turn(TurnStart(text='run reused'))
+        assert outcome.outcome == 'completed', outcome.error
+        await asyncio.wait_for(promoter, timeout=READINESS_WAIT_TIMEOUT)
+
+        # Release invocation 2 after the run ends and verify it is NOT treated as already delivered.
+        release[1].set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not shell.tasks.waiting(cid):
+                await anyio.lowlevel.checkpoint()
+        out2 = await shell.run_turn(TurnStart(text='', automated=True))
+        assert out2.outcome == 'completed', out2.error
+
+    await shell.close('exit')
+
+    records = shell.tasks.tool_records()
+    assert [r.id for r in records] == ['dup', 'dup#1']
+    assert [(r.status, r.outcome) for r in records] == [('finished', 'ok'), ('finished', 'ok')]
+    bg_parts = _bg_result_parts(shell.session.messages)
+    assert [str(p.content) for p in bg_parts] == ['result-first', 'result-second']
+
+
+async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector_refresh(tmp_path: Path) -> None:
+    """Inspector refresh after a tool finishes and before `on_complete` runs must never stamp `'ok'`."""
+    retry_started = asyncio.Event()
+    boom_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(
+            isinstance(part, ToolReturnPart) for msg in messages if isinstance(msg, ModelRequest) for part in msg.parts
+        ):
+            yield 'bg-started'
+            return
+        yield {
+            0: DeltaToolCall(name='retry_tool', json_args='{}', tool_call_id='call_retry'),
+            1: DeltaToolCall(name='boom_tool', json_args='{}', tool_call_id='call_boom'),
+        }
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def retry_tool() -> str:
+        retry_started.set()
+        await release.wait()
+        raise ModelRetry('try again')
+
+    @agent.tool_plain
+    async def boom_tool() -> str:
+        boom_started.set()
+        await release.wait()
+        raise RuntimeError('internal boom')
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=Settings(model=None, permissions='full', code_mode=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    shell.shown_in(None)
+    assert shell.tasks.calls is not None
+
+    async with shell.process, agent:
+
+        async def promote_all() -> None:
+            await asyncio.wait_for(
+                asyncio.gather(retry_started.wait(), boom_started.wait()), timeout=READINESS_WAIT_TIMEOUT
+            )
+            shell.tasks.background_all(shell.tasks.background_candidates())
+
+        promoter = asyncio.create_task(promote_all())
+        outcome = await shell.run_turn(TurnStart(text='run both'))
+        assert outcome.outcome == 'completed', outcome.error
+        await asyncio.wait_for(promoter, timeout=READINESS_WAIT_TIMEOUT)
+
+        # Refresh `/tasks` records at the exact instant each `scoped.task` finishes, BEFORE `_on_tool_complete` runs.
+        mid_refresh: list[list[tuple[str, str, str | None]]] = []
+        entries = list(shell.tasks.calls._registry.entries.values())  # pyright: ignore[reportPrivateUsage]
+        assert len(entries) == 2
+        for entry in entries:
+            entry.scoped.task.add_done_callback(
+                lambda _: (
+                    inspector_rows(shell.tasks),
+                    mid_refresh.append([(r.id, r.status, r.outcome) for r in shell.tasks.tool_records()]),
+                )
+            )
+
+        release.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while any(r.status == 'running' for r in shell.tasks.tool_records()):
+                await anyio.lowlevel.checkpoint()
+
+    await shell.close('exit')
+
+    # Mid-window refresh never claimed `'ok'` before `_on_tool_complete` supplied the real outcomes.
+    assert mid_refresh
+    assert all(outcome != 'ok' for snapshot in mid_refresh for _, _, outcome in snapshot)
+    by_id = {r.id: (r.status, r.outcome) for r in shell.tasks.tool_records()}
+    assert by_id == {'call_retry': ('finished', 'failed'), 'call_boom': ('finished', 'error')}
+
+
+async def test_close_and_switch_persist_pending_and_finished_detached_tool_outcomes_for_resume(tmp_path: Path) -> None:
+    """Closing, forking, or reloading persists both finished-undelivered and cancelled-on-close tool outcomes."""
+    fast_started = asyncio.Event()
+    fast_release = asyncio.Event()
+    hang_started = asyncio.Event()
+    hang_cleaned = asyncio.Event()
+    seen_after_resume: list[list[ModelMessage]] = []
+
+    def _make_agent() -> Agent[None, str]:
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            user_texts = [
+                str(part.content)
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, UserPromptPart)
+            ]
+            last_prompt = user_texts[-1] if user_texts else ''
+            seen_return_ids = {
+                part.tool_call_id
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart)
+            }
+            if last_prompt == 'check outcomes':
+                seen_after_resume.append(list(messages))
+                yield 'reviewed'
+                return
+            if last_prompt.startswith('start hang '):
+                call_id = f'c_hang_{last_prompt.removeprefix("start hang ")}'
+                if call_id in seen_return_ids:
+                    yield 'bg-started'
+                    return
+                yield {0: DeltaToolCall(name='hang_tool', json_args='{}', tool_call_id=call_id)}
+                return
+            if 'c_fast' in seen_return_ids:
+                yield 'bg-started'
+                return
+            yield {
+                0: DeltaToolCall(name='fast_tool', json_args='{}', tool_call_id='c_fast'),
+                1: DeltaToolCall(name='hang_tool', json_args='{}', tool_call_id='c_hang'),
+            }
+
+        agent = Agent(FunctionModel(stream_function=stream))
+
+        @agent.tool_plain
+        async def fast_tool() -> str:
+            fast_started.set()
+            await fast_release.wait()
+            return 'fast-done'
+
+        @agent.tool_plain
+        async def hang_tool() -> str:
+            hang_started.set()
+            try:
+                await asyncio.Event().wait()
+                return 'unreachable'  # pragma: no cover
+            finally:
+                hang_cleaned.set()
+
+        return agent
+
+    db_path = tmp_path / 'config.db'
+
+    def _make_shell(agent: Agent[None, str]) -> SessionRuntime[None, str]:
+        shell = create_shell(
+            agent,
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO(), force_terminal=False),
+            settings=Settings(model=None, permissions='full', code_mode=False),
+            store=SettingsStore(db_path),
+            builtin_plugins=(),
+            project=ProjectSettings(),
+            workspace=tmp_path,
+            load_plugins=False,
+            signals=False,
+        )
+        shell.shown_in(None)
+        return shell
+
+    # 1. Close session while one Ctrl+B tool is finished-but-undelivered and another is still running.
+    agent1 = _make_agent()
+    shell1 = _make_shell(agent1)
+    conv_1 = shell1.session.summary.id
+
+    async with shell1.process, agent1:
+
+        async def promote_both() -> None:
+            await asyncio.wait_for(
+                asyncio.gather(fast_started.wait(), hang_started.wait()), timeout=READINESS_WAIT_TIMEOUT
+            )
+            shell1.tasks.background_all(shell1.tasks.background_candidates())
+
+        promoter = asyncio.create_task(promote_both())
+        out1 = await shell1.run_turn(TurnStart(text='start both'))
+        assert out1.outcome == 'completed', out1.error
+        await asyncio.wait_for(promoter, timeout=READINESS_WAIT_TIMEOUT)
+
+        # Let `fast_tool` settle into `_pending` (finished-but-undelivered), leaving `hang_tool` still running.
+        fast_release.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not shell1.tasks.waiting(conv_1):
+                await anyio.lowlevel.checkpoint()
+
+    await shell1.close('exit')
+    assert hang_cleaned.is_set()
+
+    # 2. Resume in a fresh session: saved history already has both resolved outcomes, and the next request sees them.
+    agent2 = _make_agent()
+    shell2 = _make_shell(agent2)
+    async with shell2.process, agent2:
+        await shell2.session.resume(conv_1)
+        restored_parts = _bg_result_parts(shell2.session.messages)
+        assert [p.tool_call_id for p in restored_parts] == ['c_fast', 'c_hang']
+        assert restored_parts[0].outcome is None and 'fast-done' in str(restored_parts[0].content)
+        assert restored_parts[1].outcome == 'failed'
+        assert 'cancelled because the session closed' in str(restored_parts[1].content)
+
+        out_check = await shell2.run_turn(TurnStart(text='check outcomes'))
+        assert out_check.outcome == 'completed', out_check.error
+        req_str = str(seen_after_resume[-1])
+        assert 'fast-done' in req_str
+        assert 'cancelled because the session closed' in req_str
+
+        # 3. Reloading the same conversation ID (`resume(self.summary.id)`) and `fork()` also flush running tools.
+        hang_started.clear()
+        hang_cleaned.clear()
+
+        async def promote_hang() -> None:
+            await asyncio.wait_for(hang_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            shell2.tasks.promote()
+
+        p_reload = asyncio.create_task(promote_hang())
+        assert (await shell2.run_turn(TurnStart(text='start hang 2'))).outcome == 'completed'
+        await asyncio.wait_for(p_reload, timeout=READINESS_WAIT_TIMEOUT)
+        await shell2.session.resume(conv_1)
+        assert hang_cleaned.is_set()
+        assert any(
+            p.tool_call_id == 'c_hang_2' and 'cancelled because the session closed' in str(p.content)
+            for p in _bg_result_parts(shell2.session.messages)
+        )
+
+        hang_started.clear()
+        hang_cleaned.clear()
+        p_fork = asyncio.create_task(promote_hang())
+        assert (await shell2.run_turn(TurnStart(text='start hang 3'))).outcome == 'completed'
+        await asyncio.wait_for(p_fork, timeout=READINESS_WAIT_TIMEOUT)
+        forked_summary = await shell2.session.fork()
+        assert hang_cleaned.is_set()
+        assert forked_summary.id != conv_1
+        assert any(
+            p.tool_call_id == 'c_hang_3' and 'cancelled because the session closed' in str(p.content)
+            for p in _bg_result_parts(shell2.session.messages)
+        )
+
+        # Flushing when history was cleared in memory returns False without writing a lone request.
+        shell2.session.replace_messages([])
+        assert await shell2.session.flush_background_tools() is False
+
+    await shell2.close('exit')
