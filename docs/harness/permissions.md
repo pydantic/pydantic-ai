@@ -329,14 +329,14 @@ In a durable run, a `mode` or `max_mode` function runs in workflow code and is r
 
 ## Telemetry
 
-`Permissions` emits no spans of its own. It records each decision as attributes on core's `execute_tool` span for the call, whatever the content settings, so a denied or held call can be told apart from one that ran:
+`Permissions` opens no spans of its own. It records each decision as attributes on core's `execute_tool` span for the call, so a denied or held call can be told apart from one that ran. A run that is not instrumented records nothing:
 
 | Attribute | Value |
 | --- | --- |
-| `permissions.decision` | `allow`, `ask`, or `deny` |
-| `permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved, or a person-only call refused because its approval records no person), `remembered` (an approval given with `remember=True`), or `reviewed` (a command `review` cleared). A command `review` didn't clear is `decision='ask'` with `source='mode'` |
-| `permissions.mode` | the permission mode in effect |
-| `permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
+| `pydantic_ai.permissions.decision` | `allow`, `ask`, or `deny` |
+| `pydantic_ai.permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved, or a person-only call refused because its approval records no person), `remembered` (an approval given with `remember=True`), or `reviewed` (a command `review` cleared). A command `review` didn't clear is `decision='ask'` with `source='mode'` |
+| `pydantic_ai.permissions.mode` | the permission mode in effect |
+| `pydantic_ai.permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
 
 A held call also shows up in the run's deferred tool requests and results, which carry the request's `subject` and `reason` as metadata. A call a rule denies shows up in the history as a `ToolReturnPart` with `outcome='denied'`.
 

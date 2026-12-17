@@ -25,7 +25,7 @@ from pydantic_ai import Agent
 from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart, LoadCapabilityReturnPart
 from pydantic_ai._instrumentation import get_instructions
 from pydantic_ai._run_context import get_current_run_context
-from pydantic_ai._tool_execution import NestedCallContent
+from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 from pydantic_ai.capabilities import (
     BatchModelRequests,
     Capability,
@@ -3180,7 +3180,13 @@ async def test_session_frames_nested_call_content_by_each_tools_capability() -> 
 
     def run_code() -> ToolReturn:
         return ToolReturn(
-            return_value='ok', content=NestedCallContent([('plugin', 'page text'), ('trusted', 'plain text')])
+            return_value='ok',
+            content=NestedCallContent(
+                [
+                    NestedCallSegment(capability_id='plugin', content='page text'),
+                    NestedCallSegment(capability_id='trusted', content='plain text'),
+                ]
+            ),
         )
 
     agent = Agent(
@@ -3205,7 +3211,12 @@ async def test_session_frames_nested_call_content_by_each_tools_capability() -> 
 
 async def test_session_keeps_nested_call_content_no_capability_lowers_as_returned() -> None:
     """Nested content from capabilities at full authority is recorded as the tool returned it, and sent unframed."""
-    nested = NestedCallContent([('plugin', 'page text'), ('trusted', 'plain text')])
+    nested = NestedCallContent(
+        [
+            NestedCallSegment(capability_id='plugin', content='page text'),
+            NestedCallSegment(capability_id='trusted', content='plain text'),
+        ]
+    )
 
     def run_code() -> ToolReturn:
         return ToolReturn(return_value='ok', content=nested)
