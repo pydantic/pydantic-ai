@@ -4328,12 +4328,12 @@ async def test_bedrock_empty_list_tool_result_uses_non_empty_content_block(bedro
         ),
     ],
 )
-async def test_bedrock_mistral_tool_result_json_block_is_an_object(
+async def test_bedrock_mistral_tool_result_json_block_is_an_object_or_null(
     bedrock_provider: BedrockProvider, content: Any, outcome: Literal['success', 'retried'], expected: list[Any]
 ):
     """Converse takes only an object, or `null`, in a `toolResult` `json` block, so other values are wrapped.
 
-    A unit test because the cassette matcher ignores the request body, so a replay can't catch what is sent.
+    A unit test so each kind of value is pinned without a recording per case.
     """
     req = [
         ModelRequest(
@@ -4347,11 +4347,11 @@ async def test_bedrock_mistral_tool_result_json_block_is_an_object(
     assert bedrock_messages[0]['content'][0]['toolResult']['content'] == expected  # pyright: ignore[reportTypedDictNotRequiredAccess]
 
 
+@pytest.mark.vcr(additional_matchers=['body'])
 async def test_bedrock_mistral_tool_returning_list(allow_model_requests: None, bedrock_provider: BedrockProvider):
     """A tool returning a list reaches Mistral as a `toolResult` `json` object, which Converse accepts.
 
-    The wire shape itself is pinned by `test_bedrock_mistral_tool_result_json_block_is_an_object`, because the
-    cassette matcher ignores the request body.
+    The body is part of the match, so the replay fails when the request stops carrying the recorded object.
     """
     model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
     agent = Agent(model, model_settings={'temperature': 0.0})
@@ -4367,8 +4367,12 @@ async def test_bedrock_mistral_tool_returning_list(allow_model_requests: None, b
     )
 
 
+@pytest.mark.vcr(additional_matchers=['body'])
 async def test_bedrock_mistral_output_validation_retry(allow_model_requests: None, bedrock_provider: BedrockProvider):
-    """The validation errors of a retried output tool call reach Mistral as a `toolResult` `json` object."""
+    """The validation errors of a retried output tool call reach Mistral as a `toolResult` `json` object.
+
+    The body is part of the match, so the replay fails when the request stops carrying the recorded object.
+    """
     model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
     attempts = 0
 
