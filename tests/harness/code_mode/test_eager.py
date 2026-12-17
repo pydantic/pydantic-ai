@@ -238,6 +238,47 @@ class TestEagerCodeMode:
                 regex=r'Tool call .* was not run: its arguments are 5\d\d characters, over the 200-character limit\. .*'
             )
 
+    async def test_an_oversized_call_eager_execution_has_not_started_is_refused(self):
+        """With eager Code Mode on, an oversized `run_code` call whose code closes no statement while streaming is refused."""
+        calls: list[str] = []
+
+        async def search(query: str) -> str:
+            calls.append(query)  # pragma: no cover - the refused call never runs
+            return query  # pragma: no cover - the refused call never runs
+
+        class AnsweredByOpenAI(AbstractCapability[None]):
+            async def after_model_request(
+                self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+            ) -> ModelResponse:
+                response.provider_name = 'openai'
+                return response
+
+        # One statement, so nothing is closed until the stream ends and eager execution never starts it.
+        code = f'await search(query="{"x" * 500}")'
+
+        async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if prior_run_code_calls(messages):
+                yield 'done'
+                return
+            yield {1: DeltaToolCall(name='run_code')}
+            for chunk in stream_json_args(code, chunk_size=16):
+                yield {1: DeltaToolCall(json_args=chunk)}
+
+        clamp = ClampOversizedMessages[None](max_part_chars=200, refuse_oversized_calls_from=frozenset({'openai'}))
+        agent: Agent[None, str] = Agent(
+            FunctionModel(stream_function=stream_code),
+            deps_type=type(None),
+            capabilities=[CodeMode(eager=True), clamp, AnsweredByOpenAI()],
+        )
+        agent.tool_plain(search)
+
+        result = await agent.run('go')
+
+        assert calls == []
+        assert run_code_return_content(result.all_messages()) == IsStr(
+            regex=r'Tool call .* was not run: its arguments are 5\d\d characters, over the 200-character limit\. .*'
+        )
+
     async def test_nested_tool_hooks_apply_to_eager_fragments(self):
         seen: list[str] = []
         search_started = asyncio.Event()

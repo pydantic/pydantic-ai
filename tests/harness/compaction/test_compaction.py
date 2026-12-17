@@ -3766,10 +3766,12 @@ class TestClampOversizedMessages:
             ClampOversizedMessages(max_part_chars=10, keep_tail_chars=-1)
 
     def test_validation_refusal_needs_max_part_chars(self):
+        """Constructor validation, checked before any model request is built, so there is nothing to record."""
         with pytest.raises(ValueError, match='refuse_oversized_calls_from requires max_part_chars'):
             ClampOversizedMessages(max_part_tokens=10, refuse_oversized_calls_from=frozenset({'openai'}))
 
     async def test_refuses_an_oversized_call_from_a_listed_provider_before_it_runs(self):
+        """A scripted `FunctionModel` stands in for the provider: the refusal happens before any request is sent."""
         written: list[str] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

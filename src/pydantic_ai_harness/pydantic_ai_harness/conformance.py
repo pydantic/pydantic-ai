@@ -57,6 +57,7 @@ from .ask_user import AskUser, AskUserAnswer, AskUserRequest, AskUserResponse
 from .background_tools import BackgroundTools
 from .capability_creation import CapabilityCreation, CapabilityStore
 from .compaction import (
+    ClampOversizedMessages,
     ClearToolResults,
     CompactOnRequest,
     DeduplicateFileReads,
@@ -445,6 +446,7 @@ CALLS: Mapping[str, Calls] = {
         build=_capability_creation,
     ),
     # The threshold requests compaction before each request: the second has the call's result to clear.
+    'ClampOversizedMessages': Calls(_ECHO, build=_with_echo(lambda: ClampOversizedMessages(max_part_chars=100_000))),
     'ClearToolResults': Calls(_ECHO, build=_compacting(lambda: ClearToolResults(keep_pairs=0))),
     'CodeMode': Calls(
         # The program calls `echo` through the sandbox, which dispatches it to the host tool.

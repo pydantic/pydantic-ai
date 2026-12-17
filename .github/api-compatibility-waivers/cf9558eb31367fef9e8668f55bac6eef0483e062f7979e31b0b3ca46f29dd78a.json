@@ -1,5 +1,0 @@
-{
-  "against": "v2.82.0",
-  "reason": "`CALLS['Coder']` adds a `shell` call after the file edits, so `DurableEngineSuite` runs Coder's bundled shell tool in the same run. A third-party engine's suite that pins Coder's durable steps records one more tool call and re-pins it.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18457"
-}

@@ -1,0 +1,5 @@
+{
+  "against": "v2.82.0",
+  "reason": "Two changes to `CALLS` since v2.82.0, fingerprinted together. `CALLS['Coder']` adds a `shell` call after the file edits (#18457), so `DurableEngineSuite` runs Coder's bundled shell tool in the same run; a third-party engine's suite that pins Coder's durable steps records one more tool call and re-pins it. `CALLS['ClampOversizedMessages']` is a new entry, needed now that `ClampOversizedMessages` has a `before_tool_validate` hook; it runs the echo tool once, so a third-party engine's suite runs one more case and pins its steps.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18542"
+}

@@ -36,12 +36,7 @@ from typing import TYPE_CHECKING
 import pydantic_ai_harness
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs
-from pydantic_ai.capabilities.conformance import (
-    _ECHO,  # pyright: ignore[reportPrivateUsage]
-    Calls,
-    CapabilityBuilder,
-    _with_echo,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai.capabilities.conformance import Calls, CapabilityBuilder
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -1218,7 +1213,7 @@ CASES: dict[str, CapabilityCase] = {
     'ClampOversizedMessages': CapabilityCase(
         Anonymous('clamping twice is a no-op; several thresholds compose'),
         build=lambda _: ClampOversizedMessages(max_part_chars=100_000),
-        calls=Calls(_ECHO, build=_with_echo(lambda: ClampOversizedMessages(max_part_chars=100_000))),
+        calls=CALLS['ClampOversizedMessages'],
         durable_steps=ECHO_STEPS,
     ),
     'DelegationReports': CapabilityCase(
