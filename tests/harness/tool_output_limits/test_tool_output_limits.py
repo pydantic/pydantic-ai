@@ -21,6 +21,8 @@ from inline_snapshot import snapshot
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, FunctionToolset
+
+# Private: a hand-built `RunContext` has no public state store yet (https://github.com/pydantic/pydantic-ai/issues/18472).
 from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai.capabilities import Capability, CompactionThreshold
 from pydantic_ai.exceptions import ModelRetry, UserError
@@ -125,7 +127,8 @@ def _make_ctx(
         # The hook reads the step the run is on, so a fake context needs one; nothing here may read
         # the history, which the integration tests cover by compacting it away mid-run.
         run_step: int = 0
-        # The run's capability state, which the hook keeps its spill names in.
+        # The run's capability state, which the hook keeps its spill names in. Private until a hand-built
+        # `RunContext` has a public state store: https://github.com/pydantic/pydantic-ai/issues/18472.
         _run_state: CapabilityStateValues = dataclasses.field(default_factory=CapabilityStateValues)
 
         def tool_name_for_kind(self, kind: object) -> str | None:
