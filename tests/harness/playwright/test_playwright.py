@@ -46,7 +46,7 @@ import pydantic_ai_harness._browser_egress as egress_module
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Egress, Hooks, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -6952,3 +6952,34 @@ class TestBrowserWideRequestCheck:
 
         blocked = [e for e in session.events if e.kind == 'request_blocked']
         assert [(e.url, e.message) for e in blocked] == [('ws://127.0.0.1:9000', 'refused by the egress policy')]
+
+
+# `PlaywrightBrowser` refuses a run under `Egress`: its browser does not go through the egress proxy, so it would
+# connect directly.
+PLAYWRIGHT_EGRESS_REFUSAL = '`PlaywrightBrowser` cannot run under `Egress`'
+
+
+async def test_playwright_browser_refuses_a_run_under_egress() -> None:
+    capabilities: list[AbstractCapability[None]] = [Egress('http://127.0.0.1:4750'), PlaywrightBrowser()]
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=capabilities)
+    with pytest.raises(UserError, match=PLAYWRIGHT_EGRESS_REFUSAL):
+        await agent.run('hi')
+
+
+async def test_a_deferred_playwright_browser_refuses_under_egress() -> None:
+    """`before_run` does not run for a deferred capability, so the toolset itself refuses when its tools are listed."""
+    capabilities: list[AbstractCapability[None]] = [
+        Egress('http://127.0.0.1:4750'),
+        PlaywrightBrowser(defer_loading=True),
+    ]
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=capabilities)
+    with pytest.raises(UserError, match=PLAYWRIGHT_EGRESS_REFUSAL):
+        await agent.run('hi')
+
+
+async def test_a_playwright_browser_toolset_passed_as_toolsets_refuses_under_egress() -> None:
+    """A toolset handed to the agent directly has no capability, so no `before_run`, and the toolset refuses."""
+    toolset = PlaywrightBrowser().get_toolset()
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[Egress('http://127.0.0.1:4750')], toolsets=[toolset])
+    with pytest.raises(UserError, match=PLAYWRIGHT_EGRESS_REFUSAL):
+        await agent.run('hi')

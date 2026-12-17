@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._browser_egress import refuse_under_egress
 from pydantic_ai_harness.browser_use._model import ChatModelInput, resolve_chat_model
 from pydantic_ai_harness.browser_use._settings import BrowserAgentSettings
 from pydantic_ai_harness.browser_use._toolset import (
@@ -325,6 +326,10 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         if self.llm is None and spec.toolset_lifecycles.get('function') == 'enter-outside-durable':
             return f"without `llm`, `browse_web` needs the run's model, which the tool's {spec.durable_unit_noun} doesn't carry"
         return None
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Refuse a run under `Egress`, which this browser does not go through."""
+        refuse_under_egress(ctx, 'BrowserUse')
 
     def get_toolset(self) -> BrowserUseToolset[AgentDepsT]:
         """The toolset providing the `browse_web` tool (built once, then reused).

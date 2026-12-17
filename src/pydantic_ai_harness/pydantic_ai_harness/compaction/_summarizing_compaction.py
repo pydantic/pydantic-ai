@@ -19,6 +19,7 @@ from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -1205,6 +1206,7 @@ async def write_summary(
                     usage=usage.usage,
                     usage_limits=request_step_usage_limits(ctx),
                     event_stream_handler=summarizer.event_stream_handler,
+                    capabilities=parent_egress(ctx),
                 )
             summary = result.output
             calls += 1

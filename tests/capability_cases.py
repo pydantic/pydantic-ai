@@ -48,6 +48,8 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     CompactionThreshold,
     DynamicCapability,
+    Egress,
+    EgressProxy,
     FileUnderstanding,
     HandleDeferredToolCalls,
     ImageGeneration,
@@ -191,6 +193,9 @@ class Narrows:
     reason: str
     make: Callable[[Callable[..., AbstractCapability[None]]], tuple[AbstractCapability[None], AbstractCapability[None]]]
     """Builds two that differ, from the discovered class, without credentials or a network."""
+
+    match: str = 'disagree on'
+    """What the refusal of two that differ says."""
 
 
 Policy = Anonymous | Collides | Combines | Narrows | Rejected
@@ -623,6 +628,17 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (RaiseContentFilterError(), RaiseContentFilterError()),
             _check_content_filter,
         )
+    ),
+    'Egress': CapabilityCase(
+        Narrows(
+            'one egress route per run: two different proxies are refused rather than merged or replaced',
+            lambda cls: (
+                cls(EgressProxy('http://127.0.0.1:4750', headers={'X-First': '1'})),
+                cls('http://127.0.0.1:4751'),
+            ),
+            match='name different proxies',
+        ),
+        build=lambda _: Egress('http://127.0.0.1:4750'),
     ),
     'LocalWorkspace': CapabilityCase(
         Combines(

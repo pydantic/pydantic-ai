@@ -191,8 +191,8 @@ from opentelemetry import trace
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
-from pydantic_ai.tools import AgentDepsT
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 from pydantic_ai_harness._browser_egress import (
     BLANK_PAGE as _BLANK_PAGE,
     DEFAULT_ALLOWLIST_REACH as DEFAULT_ALLOWLIST_REACH,
@@ -202,6 +202,7 @@ from pydantic_ai_harness._browser_egress import (
     RequestKind as RequestKind,
     is_blocked_address as is_blocked_address,
     refusal_reason,
+    refuse_under_egress,
     request_kind,
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
@@ -2350,6 +2351,15 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
     produced during it (console output, responses, refused requests) are attached
     to that span as events.
     """
+
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        """List the tools, refusing a run under `Egress`, which this browser does not go through.
+
+        The capability refuses in `before_run`, which neither a deferred capability nor a toolset handed to the agent
+        directly reaches, so the toolset refuses as well.
+        """
+        refuse_under_egress(ctx, 'PlaywrightBrowser')
+        return await super().get_tools(ctx)
 
     def __init__(
         self,

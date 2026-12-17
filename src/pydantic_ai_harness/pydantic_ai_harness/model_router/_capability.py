@@ -19,7 +19,7 @@ from pydantic_ai.capabilities import (
     ModelSelector,
     durable_operation,
 )
-from pydantic_ai.capabilities._internal_agent import parent_instrumentation
+from pydantic_ai.capabilities._internal_agent import parent_egress, parent_instrumentation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import ModelSelectionContext
@@ -220,7 +220,7 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
                 message_history=messages,
                 usage=ctx.usage,
                 usage_limits=limits_before_parent_request(ctx.usage_limits),
-                capabilities=parent_instrumentation(ctx),
+                capabilities=[*parent_instrumentation(ctx), *parent_egress(ctx)],
             )
         except Exception as error:
             if not isinstance(error, UserError):

@@ -253,6 +253,8 @@ own `id` and wrap them in [PrefixTools](https://pydantic.dev/docs/ai/capabilitie
 
 ## Egress and SSRF
 
+Under [`Egress`](https://pydantic.dev/docs/ai/production/egress/), `CDPBrowser` raises `UserError` at the start of the run and when its tools are listed, and a deferred one fails to load when the model loads it, before any Chrome starts: the browser's connections don't go through the run's proxy.
+
 `CDPBrowser` takes the same egress settings as [Playwright Browser](../playwright/README.md#egress-and-ssrf), and the same
 `EgressPolicy` object. By default every public host is reachable, and private, loopback, link-local and other
 reserved addresses are refused, including `169.254.169.254`, the cloud metadata endpoint. A hostname is resolved

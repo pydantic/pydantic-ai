@@ -9,7 +9,7 @@ from inline_snapshot import snapshot
 
 # `_display` is private: the banner test resets the once-per-process banner state, as core's banner tests do.
 from pydantic_ai import Agent, AgentCapability, RunContext, _display
-from pydantic_ai.capabilities import CompactionThreshold, Instrumentation, WrapperCapability
+from pydantic_ai.capabilities import CompactionThreshold, Egress, EgressProxy, Instrumentation, WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -27,6 +27,7 @@ from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.model_router import ModelChoice, ModelRouter
+from tests._egress_proxy import current_run_proxy
 from tests.conftest import IsDatetime, IsInstance, IsStr
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import agent_run_names
@@ -214,6 +215,18 @@ class TestModelRouter:
         result = await Agent(capabilities=[router]).run('Choose')
 
         assert result.output == 'only'
+
+    async def test_the_router_run_takes_the_routed_runs_egress_route(self) -> None:
+        proxies: list[EgressProxy | None] = []
+
+        def inspect(_messages: list[ModelMessage], _info: AgentInfo) -> None:
+            proxies.append(current_run_proxy())
+
+        agent = Agent(capabilities=[Egress('http://127.0.0.1:4750'), _router(_router_model('fast', inspect=inspect))])
+        result = await agent.run('Choose')
+
+        assert result.output == 'fast'
+        assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
     async def test_combining_routers_rebuilds_the_output_schema_from_the_merged_menu(self) -> None:
         first = ModelRouter[object](

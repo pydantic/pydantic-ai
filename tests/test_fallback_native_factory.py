@@ -1,9 +1,9 @@
-"""The `XSearch` and `ImageGeneration` fallback subagents: dynamic `native=` factory resolution, and usage accounting.
+"""The `XSearch` and `ImageGeneration` fallback subagents: dynamic `native=` resolution, usage and the egress route.
 
 These are unit tests rather than VCR tests because what they assert —
 `info.model_request_parameters.native_tools`, the native-tool objects the subagent hands its model,
-and the run's `RunUsage` and `UsageLimits` bookkeeping — is internal to the run and never reaches
-the wire, so a cassette could not pin it. The end-to-end wire proof for the native-tool resolution is
+the run's `RunUsage` and `UsageLimits` bookkeeping, and the subagent run's `network` — is internal to the run and
+never reaches the wire, so a cassette could not pin it. The end-to-end wire proof for the native-tool resolution is
 `tests/test_capability_image_generation.py::TestImageGenerationCapability::test_image_generation_local_fallback`,
 which records a real OpenAI image-generation call and snapshots the outgoing `tools` payload.
 """
@@ -19,7 +19,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, BinaryImage
 from pydantic_ai._warnings import suppress_provider_field_warnings
-from pydantic_ai.capabilities import ImageGeneration, NativeOrLocalTool, XSearch
+from pydantic_ai.capabilities import Egress, EgressProxy, ImageGeneration, NativeOrLocalTool, XSearch
 from pydantic_ai.common_tools.image_generation import ImageGenerationSubagentTool
 from pydantic_ai.common_tools.x_search import XSearchSubagentTool
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
@@ -41,6 +41,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
+from ._egress_proxy import current_run_proxy
 from .capability_models import build_run_context
 
 
@@ -257,6 +258,25 @@ async def test_fallback_usage_counts_in_parent_run(case: Case, allow_model_reque
     result = await agent.run(case.prompt, deps=case.deps)
 
     assert result.usage == case.expected_usage
+
+
+@case_param
+async def test_fallback_subagent_takes_the_parent_runs_egress_route(case: Case, allow_model_requests: None):
+    """The subagent is a run of its own that the framework builds, so it is given the parent run's proxy."""
+    proxies: list[EgressProxy | None] = []
+
+    def subagent_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        proxies.append(current_run_proxy())
+        return case.make_fallback_response()
+
+    capability = case.with_deps_factory(FunctionModel(subagent_model_fn, profile=case.fallback_profile))
+    agent = Agent[str, str](
+        _outer_model(case), deps_type=str, capabilities=[Egress('http://127.0.0.1:4750'), capability]
+    )
+
+    await agent.run(case.prompt, deps=case.deps)
+
+    assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
 
 @case_param

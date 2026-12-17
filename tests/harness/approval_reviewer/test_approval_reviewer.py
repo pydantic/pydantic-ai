@@ -16,7 +16,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, AgentSpec, DeferredToolRequests, Tool
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, Egress, EgressProxy, HandleDeferredToolCalls
 from pydantic_ai.durable_exec import ExternalEventWaiter, external_event_scope
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelAPIError, UserError
 from pydantic_ai.messages import (
@@ -51,6 +51,7 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
+from tests._egress_proxy import current_run_proxy
 from tests.conftest import RequestCapture
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
 from tests.harness._recording_durability import RecordingDurability, SerializedContextDurability
@@ -314,6 +315,21 @@ class TestDecisions:
         assert reviews == [
             ApprovalReview(tool_name='danger', tool_call_id='call-1', decision='approve', answer='no', confidence=0.8)
         ]
+
+    async def test_the_review_run_takes_the_reviewed_runs_egress_route(self) -> None:
+        proxies: list[EgressProxy | None] = []
+
+        def approve(prompt: str) -> Answer:
+            proxies.append(current_run_proxy())
+            return 'no'
+
+        ran: list[str] = []
+        agent = _agent(
+            Egress('http://127.0.0.1:4750'), _reviewer(_reviewer_model(approve)), outer=_outer_model(_danger()), ran=ran
+        )
+        await agent.run('go')
+        assert ran == ['danger:1']
+        assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
     @pytest.mark.parametrize(
         ('model', 'answer'),

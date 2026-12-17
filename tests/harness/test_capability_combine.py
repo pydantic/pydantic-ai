@@ -119,7 +119,7 @@ def test_capability_combine_policy_holds(name: str) -> None:
         first, second = policy.make(capability_type)
         assert first.id is not None and first.id == second.id
         assert capability_type.combine([first, first]) is first
-        with pytest.raises(UserError, match='disagree on'):
+        with pytest.raises(UserError, match=policy.match):
             capability_type.combine([first, second])
         return
     first, second = policy.make()

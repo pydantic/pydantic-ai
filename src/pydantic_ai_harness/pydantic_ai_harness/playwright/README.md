@@ -519,6 +519,8 @@ redacted whichever tool returned them.
 
 ## Egress and SSRF
 
+Under [`Egress`](https://pydantic.dev/docs/ai/production/egress/), `PlaywrightBrowser` raises `UserError`, whether it is attached, deferred, or its toolset is passed to the agent directly: the browser's connections don't go through the run's proxy.
+
 By default the browser refuses non-globally-routable addresses, even without an
 allowlist: `169.254.169.254` (cloud metadata), `127.0.0.1`, `::1`, `localhost`
 and `*.localhost`, and the RFC 1918 private ranges. A hostname is resolved

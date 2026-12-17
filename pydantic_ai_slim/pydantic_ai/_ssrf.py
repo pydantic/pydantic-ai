@@ -20,7 +20,9 @@ from urllib.parse import unquote, urljoin, urlparse, urlunparse
 import httpx2
 import idna
 
+from ._egress import create_proxied_client
 from ._http import create_async_httpx2_client, legacy_httpx as _legacy_httpx
+from ._run_context import get_current_run_context
 from ._utils import await_maybe, run_in_executor
 from .exceptions import UserError
 
@@ -210,11 +212,19 @@ def _compatible_request_error(error: httpx2.RequestError) -> Exception:
     return _CompatibleRequestError(str(error), request=error.request)
 
 
-async def _send_request(client: httpx2.AsyncClient, request: httpx2.Request) -> httpx2.Response:
+async def _send_request(client: httpx2.AsyncClient, request: httpx2.Request, *, proxied: bool) -> httpx2.Response:
     try:
         return await client.send(request, follow_redirects=False, stream=True)
     except httpx2.RequestError as e:
+        if proxied and not isinstance(e, httpx2.ProxyError):
+            # A connection or TLS failure on the hop to the egress proxy can name the proxy's host, and the message
+            # reaches whoever is shown the run's errors. A `ProxyError` carries only the proxy's answer, such as its
+            # status line, so it keeps its message. The original stays the cause.
+            raise _CompatibleRequestError(_PROXIED_REQUEST_FAILED, request=e.request) from e
         raise _compatible_request_error(e) from e
+
+
+_PROXIED_REQUEST_FAILED = 'The request through the egress proxy failed.'
 
 
 async def _read_body(response: httpx2.Response) -> None:
@@ -851,6 +861,12 @@ async def safe_download(
     8. Keeps server-set cookies isolated by original hostname rather than the
        resolved-IP URL used for the network request
 
+    Inside an agent run under [`Egress`][pydantic_ai.capabilities.Egress], steps 3, 4 and 6 become the proxy's:
+    the request goes to the proxy with the hostname the URL names, so nothing is resolved here and a name that only
+    resolves on the proxy's network still works. The protocol, domain-list, literal cloud-metadata address,
+    redirect and `max_bytes` checks are unchanged, and `allow_local` no longer applies, since other addresses and
+    DNS resolution are the proxy's to judge.
+
     Args:
         url: The URL to download from.
         allow_local: If True, allows requests to private/internal IP addresses.
@@ -899,6 +915,8 @@ async def safe_download(
                 redirects occur, the body exceeds `max_bytes`, or `max_bytes` is set and the body
                 has a content encoding other than `gzip` or `x-gzip`.
         UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`.
+            Under `Egress`, also if `headers` or what `per_request_headers` returns has a `Proxy-Authorization`
+            header: set the proxy's credential on [`EgressProxy`][pydantic_ai.capabilities.EgressProxy].
         httpx2.HTTPStatusError: If the response has an error status code. When legacy
             `httpx` is installed, this also matches `httpx.HTTPStatusError` handlers.
         httpx2.RequestError: If the request fails or the response body cannot be read.
@@ -918,27 +936,23 @@ async def safe_download(
     sensitive_headers_dropped = False
     cookie_jars: dict[str, httpx2.Cookies] = {}
 
-    async with create_async_httpx2_client(timeout=httpx2.Timeout(timeout, connect=5)) as client:
+    client_timeout = httpx2.Timeout(timeout, connect=5)
+    run_context = get_current_run_context()
+    proxy = run_context.network.proxy if run_context is not None else None
+    if proxy is None:
+        # The direct path calls the factory exactly as it always has.
+        client = create_async_httpx2_client(timeout=client_timeout)
+    else:
+        _refuse_proxy_authorization(effective_headers)
+        client = await create_proxied_client(client_timeout, proxy)
+    async with client:
         while True:
             # Check domain restrictions on every hop, before resolving, so a rejected host
             # is rejected for that reason wherever it points
             hostname, *_ = extract_host_and_port(current_url)
             _check_domain(hostname, allowed_domains=allowed_domains, blocked_domains=blocked_domains)
 
-            # Validate and resolve the current URL
-            resolved = await validate_and_resolve_url(current_url, allow_local)
-
-            # Build URL with resolved IP
-            request_url = build_url_with_ip(resolved)
-
-            # For HTTPS, set sni_hostname so TLS uses the original hostname for SNI
-            # and certificate validation, even though we're connecting to the resolved IP.
-            # RFC 6066 section 3 restricts TLS SNI `HostName` to DNS names, and `ssl` sends none for an IP address.
-            # A zone-scoped literal such as `fe80::1%eth0` is not one to `ssl`, so it names the address without its zone.
-            extensions: dict[str, str] = {}
-            if resolved.is_https:
-                literal = _parse_ip(_decode_zone_id(resolved.hostname))
-                extensions['sni_hostname'] = resolved.hostname if literal is None else str(literal)
+            resolved, request_url, extensions = await _hop_target(current_url, allow_local, proxy is not None)
 
             request_headers = _hop_request_headers(effective_headers, resolved, max_bytes)
 
@@ -954,10 +968,11 @@ async def safe_download(
                 cookie_scope_request.url,
                 request_headers,
                 sensitive_headers_dropped=sensitive_headers_dropped,
+                proxied=proxy is not None,
             )
 
             request = client.build_request('GET', request_url, headers=request_headers, extensions=extensions)
-            response = await _send_request(client, request)
+            response = await _send_request(client, request, proxied=proxy is not None)
 
             # Store response cookies using the original hostname, then remove the
             # unsafe copies HTTPX automatically stored against the resolved IP.
@@ -986,6 +1001,60 @@ async def safe_download(
                 await response.aclose()
 
 
+async def _hop_target(current_url: str, allow_local: bool, proxied: bool) -> tuple[ResolvedUrl, str, dict[str, str]]:
+    """Work out where one hop of a download goes: the validated URL, the URL to request, and its request extensions.
+
+    Without a proxy the request goes to the address the hostname resolved to. With one, the proxy gets the hostname as
+    written: a locally resolved address would both miss a name only the proxy resolves and bypass its access list.
+    """
+    if proxied:
+        resolved = _unresolved_url(current_url)
+        return resolved, _build_url(resolved, resolved.hostname), {}
+    resolved = await validate_and_resolve_url(current_url, allow_local)
+    extensions: dict[str, str] = {}
+    # For HTTPS, set sni_hostname so TLS uses the original hostname for SNI
+    # and certificate validation, even though we're connecting to the resolved IP.
+    # RFC 6066 section 3 restricts TLS SNI `HostName` to DNS names, and `ssl` sends none for an IP address.
+    # A zone-scoped literal such as `fe80::1%eth0` is not one to `ssl`, so it names the address without its zone.
+    if resolved.is_https:
+        literal = _parse_ip(_decode_zone_id(resolved.hostname))
+        extensions['sni_hostname'] = resolved.hostname if literal is None else str(literal)
+    return resolved, build_url_with_ip(resolved), extensions
+
+
+_PLAIN_NAME = re.compile(r'[A-Za-z0-9_.-]+')
+"""The characters a host that is not an IP literal may hold when a proxy resolves it, whatever its length."""
+
+_NUMERIC_HOST = re.compile(rf'{_INET_ATON_PART}(?:\.{_INET_ATON_PART})*')
+"""Hosts made only of dot-separated `inet_aton` number parts, however many, which a proxy might read as an address."""
+
+
+def _unresolved_url(url: str) -> ResolvedUrl:
+    """Validate `url` without resolving its hostname, for a download whose proxy resolves it.
+
+    The proxy reads the host as written, so a spelling this module would not recognize as an address or a listed
+    name but a proxy might (a percent-encoded name, a space, a backslash, `2852039166` or `0xa9fea9fe` for an IPv4
+    address) is refused rather than passed on: the domain lists and the metadata check would not have seen what the
+    proxy resolves. Outside an IP literal, a host may hold only letters, digits, `-`, `.` and `_`.
+
+    Raises:
+        ValueError: If the URL is malformed, its host is spelled in a form that is not a plain name or a canonical IP
+            literal, or the host is a cloud metadata address, which is refused whatever the proxy would allow.
+    """
+    hostname, path, port, is_https = extract_host_and_port(url)
+    address = _decode_zone_id(hostname)
+    try:
+        ipaddress.ip_address(address)
+        is_ip_literal = True
+    except ValueError:
+        is_ip_literal = False
+    if not is_ip_literal and (not _PLAIN_NAME.fullmatch(hostname) or _NUMERIC_HOST.fullmatch(hostname)):
+        raise ValueError(f'Invalid URL: the host "{hostname}" is not a plain name or a canonical IP literal.')
+    if is_cloud_metadata_ip(address):
+        raise ValueError(f'Access to cloud metadata service ({hostname}) is blocked for security reasons.')
+    return ResolvedUrl(resolved_ip=hostname, hostname=hostname, port=port, is_https=is_https, path=path)
+
+
 def _cookie_scope_request(resolved: ResolvedUrl) -> httpx2.Request:
     """Build the request that keys a hop's cookies on its original hostname, not the resolved IP.
 
@@ -1010,11 +1079,13 @@ async def _add_per_request_headers(
     headers: dict[str, str],
     *,
     sensitive_headers_dropped: bool,
+    proxied: bool,
 ) -> dict[str, str]:
     """Return one request's `headers` with the ones `per_request_headers` returns for it, if it is set.
 
     Raises:
-        UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`.
+        UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`, or,
+            when `proxied`, a `Proxy-Authorization` header.
     """
     if per_request_headers is None:
         return headers
@@ -1035,6 +1106,8 @@ async def _add_per_request_headers(
         return headers
     if any(name.lower() == 'host' for name in added):
         raise UserError('`per_request_headers` cannot set `Host`: `safe_download` sets it to the host the URL names.')
+    if proxied:
+        _refuse_proxy_authorization(added)
     if sensitive_headers_dropped:
         added = _without_sensitive_headers(added)
     replaced = {name.lower() for name in added}
@@ -1079,6 +1152,19 @@ def _redirect_target(response: httpx2.Response, current_url: str, redirects_foll
         raise ValueError('Redirect response missing Location header')
 
     return resolve_redirect_url(current_url, location)
+
+
+def _refuse_proxy_authorization(headers: Mapping[str, str]) -> None:
+    """Refuse a `Proxy-Authorization` in a download's own headers while the download goes through an egress proxy.
+
+    On a plain `http://` hop the forwarded request's own headers win over the ones `EgressProxy` configures, so the
+    header would replace the proxy's credential; on an `https://` hop it would reach the origin instead.
+
+    Raises:
+        UserError: If `headers` has a `Proxy-Authorization` header, matching its name case-insensitively.
+    """
+    if any(name.lower() == 'proxy-authorization' for name in headers):
+        raise UserError("`Proxy-Authorization` is the egress proxy's; set it on `EgressProxy`.")
 
 
 def _without_sensitive_headers(headers: Mapping[str, str]) -> dict[str, str]:

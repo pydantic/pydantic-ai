@@ -17,7 +17,7 @@ from opentelemetry.trace import NoOpTracer, Tracer
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, Egress, EgressProxy
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ImageUrl,
@@ -44,6 +44,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition, ToolSelector
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
+from tests._egress_proxy import current_run_proxy
 from tests.conftest import legacy_retry_prompt_part
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
@@ -317,6 +318,19 @@ class TestDecisions:
         assert result.output == 'done'
         assert ran == ['danger:1']
         assert [(v.tool_name, v.verdict, v.answer) for v in verdicts] == [('danger', 'allow', 'no')]
+
+    async def test_the_judge_run_takes_the_judged_runs_egress_route(self) -> None:
+        proxies: list[EgressProxy | None] = []
+
+        def allow(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            proxies.append(current_run_proxy())
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        ran: list[str] = []
+        agent = _agent(_judge(FunctionModel(allow)), _outer_model(ToolCallPart('danger', {'x': 1})), ran=ran)
+        await agent.run('go', capabilities=[Egress('http://127.0.0.1:4750')])
+        assert ran == ['danger:1']
+        assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
     async def test_yes_blocks_the_call_before_the_body_runs(self) -> None:
         ran: list[str] = []

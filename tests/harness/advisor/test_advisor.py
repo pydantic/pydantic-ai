@@ -13,6 +13,8 @@ from pydantic_ai import AdvisorTool, Agent, DeferredToolRequests, RunContext, To
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    Egress,
+    EgressProxy,
     Instrumentation,
     ModelFallback,
     NativeTool,
@@ -47,6 +49,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import CacheSetting, ModelSettings
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.advisor import Advisor
+from tests._egress_proxy import current_run_proxy
 from tests.conftest import try_import
 from tests.harness.conftest import (
     CountingModel,
@@ -220,6 +223,27 @@ class TestAdvisor:
         await agent.run('Review this plan.', conversation_id='conversation-1')
 
         assert advisor_conversations == {'conversation-1'}
+
+    async def test_local_advisor_run_takes_the_executor_runs_egress_route(self) -> None:
+        proxies: list[EgressProxy | None] = []
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            proxies.append(current_run_proxy())
+            return ModelResponse(parts=[TextPart('Use a staged rollout.')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if not _has_tool_return(messages):
+                return ModelResponse(parts=[ToolCallPart('advisor', {'prompt': 'Is this safe?'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(executor),
+            capabilities=[Egress('http://127.0.0.1:4750'), Advisor(FunctionModel(advisor_model), native=False)],
+        )
+
+        await agent.run('Review this plan.')
+
+        assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
     async def test_model_instance_uses_local_advisor_and_preserves_identity(self) -> None:
         advisor_prompts: list[str] = []

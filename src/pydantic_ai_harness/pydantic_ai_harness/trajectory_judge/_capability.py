@@ -14,7 +14,7 @@ from pydantic import Field, TypeAdapter
 from pydantic_ai import Agent
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits, durable_operation
-from pydantic_ai.capabilities._internal_agent import parent_instrumentation
+from pydantic_ai.capabilities._internal_agent import parent_egress, parent_instrumentation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
@@ -435,7 +435,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                 usage=ctx.usage,
                 usage_limits=claim_offset_limits(ctx.usage_limits),
                 # The built-in judge is traced under the run's instrumentation; a caller-supplied `agent` keeps its own.
-                capabilities=parent_instrumentation(ctx) if self.agent is None else None,
+                capabilities=[*parent_instrumentation(ctx), *parent_egress(ctx)] if self.agent is None else None,
             )
         return result.output, secrets.token_hex(8)
 

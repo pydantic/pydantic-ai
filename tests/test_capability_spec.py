@@ -45,6 +45,7 @@ from pydantic_ai.capabilities import (
     Capability,
     Citations,
     CompactionThreshold,
+    Egress,
     FileUnderstanding,
     ImageGeneration,
     IncludeToolReturnSchemas,
@@ -159,6 +160,7 @@ def test_capability_types() -> None:
             'Citations': Citations,
             'CompactionThreshold': CompactionThreshold,
             'RaiseContentFilterError': RaiseContentFilterError,
+            'Egress': Egress,
             'FileUnderstanding': FileUnderstanding,
             'ImageGeneration': ImageGeneration,
             'IncludeToolReturnSchemas': IncludeToolReturnSchemas,
@@ -2536,6 +2538,13 @@ def test_model_json_schema_with_capabilities():
                     'title': 'XaiFileSearchToolSettings',
                     'type': 'object',
                 },
+                'short_spec_Egress': {
+                    'additionalProperties': False,
+                    'properties': {'Egress': {'title': 'Egress', 'type': 'string'}},
+                    'required': ['Egress'],
+                    'title': 'short_spec_Egress',
+                    'type': 'object',
+                },
                 'short_spec_FileUnderstanding': {
                     'additionalProperties': False,
                     'properties': {
@@ -2751,6 +2760,13 @@ def test_model_json_schema_with_capabilities():
                     'properties': {'CompactionThreshold': {'$ref': '#/$defs/spec_params_CompactionThreshold'}},
                     'required': ['CompactionThreshold'],
                     'title': 'spec_CompactionThreshold',
+                    'type': 'object',
+                },
+                'spec_Egress': {
+                    'additionalProperties': False,
+                    'properties': {'Egress': {'$ref': '#/$defs/spec_params_Egress'}},
+                    'required': ['Egress'],
+                    'title': 'spec_Egress',
                     'type': 'object',
                 },
                 'spec_Citations': {
@@ -3064,6 +3080,21 @@ def test_model_json_schema_with_capabilities():
                         'context_window': {'anyOf': [{'type': 'integer'}, {'type': 'null'}], 'title': 'Context Window'},
                     },
                     'title': 'spec_params_CompactionThreshold',
+                    'type': 'object',
+                },
+                'spec_params_Egress': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'proxy': {'title': 'Proxy', 'type': 'string'},
+                        'headers': {
+                            'anyOf': [{'additionalProperties': {'type': 'string'}, 'type': 'object'}, {'type': 'null'}],
+                            'title': 'Headers',
+                        },
+                        'verify': {'anyOf': [{'type': 'string'}, {'type': 'boolean'}], 'title': 'Verify'},
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                    },
+                    'required': ['proxy'],
+                    'title': 'spec_params_Egress',
                     'type': 'object',
                 },
                 'spec_params_Citations': {
@@ -3552,6 +3583,8 @@ def test_model_json_schema_with_capabilities():
                                 {'$ref': '#/$defs/spec_CompactionThreshold'},
                                 {'const': 'RaiseContentFilterError', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_RaiseContentFilterError'},
+                                {'$ref': '#/$defs/short_spec_Egress'},
+                                {'$ref': '#/$defs/spec_Egress'},
                                 {'$ref': '#/$defs/short_spec_FileUnderstanding'},
                                 {'$ref': '#/$defs/spec_FileUnderstanding'},
                                 {'const': 'ImageGeneration', 'type': 'string'},
@@ -3845,6 +3878,8 @@ def test_model_json_schema_with_capabilities():
                             {'$ref': '#/$defs/spec_CompactionThreshold'},
                             {'const': 'RaiseContentFilterError', 'type': 'string'},
                             {'$ref': '#/$defs/spec_RaiseContentFilterError'},
+                            {'$ref': '#/$defs/short_spec_Egress'},
+                            {'$ref': '#/$defs/spec_Egress'},
                             {'$ref': '#/$defs/short_spec_FileUnderstanding'},
                             {'$ref': '#/$defs/spec_FileUnderstanding'},
                             {'const': 'ImageGeneration', 'type': 'string'},

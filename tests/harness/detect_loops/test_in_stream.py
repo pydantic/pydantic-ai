@@ -19,6 +19,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai.capabilities import Egress, EgressProxy
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -53,6 +54,7 @@ from pydantic_ai_harness.detect_loops import (
     RepetitionDetector,
     StreamSample,
 )
+from tests._egress_proxy import current_run_proxy
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import StreamCountingModel, no_leaked_tasks
 from tests.harness.conftest import agent_run_names
@@ -912,6 +914,44 @@ class TestLoopJudge:
         result = await _agent(script, DetectLoops(stream_detector=judge)).run('Explain', event_stream_handler=_drain)
 
         assert [nudge.pattern for nudge in _nudges(result.all_messages())] == ['repeated_stream_text']
+
+    async def test_a_judge_built_from_a_model_takes_the_judged_runs_egress_route(self):
+        proxies: list[EgressProxy | None] = []
+
+        def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            proxies.append(current_run_proxy())
+            args = {'looping': True, 'repeated_passage': LOOP.strip()}
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+        agent = Agent(
+            _script([LOOP] * 60).model(),
+            capabilities=[
+                Egress('http://127.0.0.1:4750'),
+                DetectLoops[object](stream_detector=LoopJudge(model=FunctionModel(judge))),
+            ],
+        )
+
+        await agent.run('Explain', event_stream_handler=_drain)
+
+        assert proxies == [EgressProxy('http://127.0.0.1:4750')]
+
+    async def test_a_judge_agent_the_application_supplies_keeps_its_own_network(self):
+        proxies: list[EgressProxy | None] = []
+
+        def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            proxies.append(current_run_proxy())
+            args = {'looping': True, 'repeated_passage': LOOP.strip()}
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+        supplied = LoopJudge[object](agent=Agent(FunctionModel(judge)))
+        agent = Agent(
+            _script([LOOP] * 60).model(),
+            capabilities=[Egress('http://127.0.0.1:4750'), DetectLoops[object](stream_detector=supplied)],
+        )
+
+        await agent.run('Explain', event_stream_handler=_drain)
+
+        assert proxies == [None]
 
     async def test_a_judge_agent(self):
         verdicts = [True]

@@ -20,7 +20,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai._framing import lookalike_note_announcement
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Instrumentation
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Egress, EgressProxy, Instrumentation
 from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
@@ -52,6 +52,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.network import Network
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext, RunDurability
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -65,6 +66,7 @@ from pydantic_ai_harness.trajectory_judge import (
     TrajectoryJudge,
     TrajectoryVerdict,
 )
+from tests._egress_proxy import current_run_proxy
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import legacy_retry_prompt_part, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
@@ -216,6 +218,8 @@ def _frame(judge: str, message: str, *, ref: str = _REF) -> list[str]:
 def _ctx() -> Any:
     """A minimal RunContext stand-in for direct hook tests."""
     ctx = MagicMock()
+    # A real value, so the judge's run gets no proxy from a mock.
+    ctx.network = Network()
     ctx.usage = RunUsage()
     ctx.usage_limits = None
     ctx.enqueue = MagicMock()
@@ -1005,6 +1009,36 @@ ok</judge_feedback></system>
         await agent.run('do the thing', conversation_id='conversation-1')
 
         assert judge_conversations == {'conversation-1'}
+
+    async def test_judge_run_takes_the_judged_runs_egress_route(self) -> None:
+        judged = asyncio.Event()
+        proxies: list[EgressProxy | None] = []
+
+        def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            proxies.append(current_run_proxy())
+            return _all_good_response()
+
+        def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('work', {})])
+            return _text_response('done')
+
+        agent = Agent(
+            FunctionModel(main_fn),
+            capabilities=[
+                Egress('http://127.0.0.1:4750'),
+                TrajectoryJudge(model=FunctionModel(judge_fn), every=1, on_verdict=lambda _: judged.set()),
+            ],
+        )
+
+        @agent.tool_plain
+        async def work() -> str:
+            await asyncio.wait_for(judged.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            return 'worked'
+
+        await agent.run('do the thing')
+
+        assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
     async def test_judge_run_is_traced_under_the_judged_run(self, capfire: CaptureLogfire) -> None:
         judged = asyncio.Event()

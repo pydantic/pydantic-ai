@@ -15,6 +15,7 @@ from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
+from pydantic_ai_harness._browser_egress import refuse_under_egress
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.playwright._toolset import (
     DEFAULT_ACTION_TIMEOUT_MS,
@@ -332,6 +333,10 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
         """Two under one `id` are one browser stated twice; two that disagree raise rather than merge."""
         return one_per_id(capabilities)
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Refuse a run under `Egress`, which this browser does not go through."""
+        refuse_under_egress(ctx, 'PlaywrightBrowser')
 
     def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
         """Refuse every durable engine: a live Chromium page cannot be checkpointed across durable units or worker restarts.

@@ -905,6 +905,11 @@ navigation:
           - "persistence"
           - "core-concepts/storage"
           - "capabilities/persistence"
+      - page: "Network Egress"
+        path: "egress.md"
+        slug: "production/egress"
+        aliases:
+          - "egress"
       - page: "Network Requests"
         path: "network-requests.md"
         slug: "production/network-requests"
@@ -1607,6 +1612,11 @@ navigation:
             slug: "api/pydantic-ai/run"
             aliases:
               - "api/run"
+          - page: "network"
+            path: "api/network.md"
+            slug: "api/pydantic-ai/network"
+            aliases:
+              - "api/network"
           - page: "workspaces"
             path: "api/workspaces.md"
             slug: "api/pydantic-ai/workspaces"

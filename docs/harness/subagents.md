@@ -496,7 +496,7 @@ orchestrator = Agent(
 )
 ```
 
-A remote sub-agent runs its own agent on its worker, so the parent run's `Permissions` can't hold it. While that `Permissions` sets `max_mode` or `managed_rules`, a delegation to a remote sub-agent raises `UserError` instead of running without them.
+A remote sub-agent runs its own agent on its worker, so the parent run's `Permissions` can't hold it. While that `Permissions` sets `max_mode` or `managed_rules`, a delegation to a remote sub-agent raises `UserError` instead of running without them. For the same reason, a delegation to a remote sub-agent raises `UserError` while the parent run has [`Egress`](../egress.md), since the worker's requests don't go through the run's proxy.
 
 - **A transport is a set of mailboxes.** Implement `send`, `receive`, and optionally `release` over a WebSocket, a Redis list, or anything else that moves bytes, with `serialize_message` and `deserialize_message` at the boundary. Every message is one of the `SubAgentMessageEvent`s above. `InMemoryTransport` serves a worker in the same process.
 - **The transport is the trust boundary.** Anyone who can send to it can run the served agents, with their tools and `deps`, and read what they return. Put authentication, authorization, and network binding in your transport. A worker's output and errors reach the delegating model like a local delegate's: as tool results in the foreground, as framed reports in the background.

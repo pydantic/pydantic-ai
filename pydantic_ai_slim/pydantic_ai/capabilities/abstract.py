@@ -38,6 +38,7 @@ from pydantic_ai.messages import (
     UserContent,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.network import Network
 from pydantic_ai.tools import (
     AgentDepsT,
     AgentNativeTool,
@@ -1236,6 +1237,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Whether this capability or a wrapped capability overrides `get_workspace`."""
         return type(self).get_workspace is not AbstractCapability.get_workspace
 
+    @property
+    def _has_configure_network(self) -> bool:
+        """Whether this capability or one it holds overrides `_configure_network`."""
+        return type(self)._configure_network is not AbstractCapability._configure_network
+
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Return the run's workspace backend for `ref`, or `None` to leave it to another capability.
 
@@ -1254,6 +1260,17 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Private: durability capabilities use it to route workspace calls through durable units.
         """
         return workspace
+
+    def _configure_network(self, ctx: RunContext[AgentDepsT], network: Network) -> Network:
+        """Derive the run's [`Network`][pydantic_ai.network.Network] from `network`.
+
+        It may be called more than once for a run, so it must not have side effects.
+
+        Capabilities are applied in dispatch order (declaration order unless ordering constraints reorder them), each receiving the `Network` the previous one returned.
+
+        Private for now: [`Egress`][pydantic_ai.capabilities.Egress] uses it to route the run's fetches through a proxy.
+        """
+        return network
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """Wrap the agent's assembled toolset, or return None to leave it unchanged.

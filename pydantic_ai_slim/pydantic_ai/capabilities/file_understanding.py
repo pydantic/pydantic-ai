@@ -31,7 +31,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
 
-from ._internal_agent import parent_instrumentation
+from ._internal_agent import parent_egress, parent_instrumentation
 from .abstract import AbstractCapability
 from .durable_operation import durable_operation
 
@@ -244,7 +244,7 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
         agent: Agent[None, str] = Agent(
             self.fallback_subagent_model, output_type=str, instructions=self.instructions or _DEFAULT_INSTRUCTIONS
         )
-        result = await agent.run([item], capabilities=parent_instrumentation(ctx))
+        result = await agent.run([item], capabilities=[*parent_instrumentation(ctx), *parent_egress(ctx)])
         return result.output, result.usage
 
 

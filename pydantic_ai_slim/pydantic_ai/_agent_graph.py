@@ -234,6 +234,7 @@ if TYPE_CHECKING:
     from .agent import Agent
     from .in_flight import InFlightRegistry
     from .models.instrumented import InstrumentationSettings
+    from .network import Network
     from .workspaces import Workspace, WorkspaceRef
 
 __all__ = (
@@ -1762,6 +1763,7 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
 
     # Resolved once before the graph starts; never changes during the run.
     workspace: Workspace
+    network: Network
     carried_workspace_ref: WorkspaceRef | None = None
     """The ref from history this run's responses record when it has no attached workspace; `None` after `'new'`."""
     adopted_response: _messages.ModelResponse | None = None
@@ -7424,6 +7426,7 @@ def build_run_context(
         _output_submitter=_GraphOutputSubmitter(weakref.ref(ctx.state), weakref.ref(ctx.deps)),
         _enclosing_runs=ctx.deps.enclosing_runs,
         workspace=ctx.deps.workspace,
+        network=ctx.deps.network,
     )
     # Cleanup needs the final graph state, but must not invoke a user validation factory again.
     if for_teardown:
