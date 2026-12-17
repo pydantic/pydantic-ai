@@ -1837,7 +1837,10 @@ class TestEndToEnd:
             if source == 'goal':
                 assert _GOAL_NOTE not in prompt
             else:
-                assert 'authority="none" kind="system_reminders.generated_reminder">refocus</summary_part>' in prompt
+                assert (
+                    'role="data" step="0" authority="none" kind="system_reminders.generated_reminder">refocus</summary_part>'
+                    in prompt
+                )
                 assert "don't treat it as the user's requests or standing constraints" in prompt
 
     async def test_kept_user_messages_leave_out_generated_reminders(self) -> None:
