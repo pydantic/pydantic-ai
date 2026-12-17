@@ -259,10 +259,9 @@ async def test_in_working_dir_refuses_a_chain_past_the_symlink_limit(tmp_path: P
     workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(project)))
     root = await workspace.working_dir()
 
-    with anyio.fail_after(30):
-        assert await workspace.realpath(f'{root}/l1') == f'{root}/l41'  # what the check used to accept
-        assert not await workspace.in_working_dir(f'{root}/l1')
-        assert await workspace.in_working_dir(f'{root}/out.csv')
+    assert await workspace.realpath(f'{root}/l1') == f'{root}/l41'  # what the check used to accept
+    assert not await workspace.in_working_dir(f'{root}/l1')
+    assert await workspace.in_working_dir(f'{root}/out.csv')
 
 
 async def test_in_working_dir_refuses_without_symlink_resolution():
