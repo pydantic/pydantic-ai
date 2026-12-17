@@ -604,8 +604,9 @@ def test_every_outbound_site_is_classified(sites: Mapping[str, frozenset[str]]) 
     """A call site that opens a connection or starts a process says how it relates to `Egress`."""
     unclassified = {key: sorted(called) for key, called in sites.items() if key not in CLASSIFIED}
     assert not unclassified, (
-        f'{unclassified} open an outbound connection or start a process without a classification. Take the client '
-        "from the run's network, raise `UserError` under `Egress`, or add the site to `CLASSIFIED` with why."
+        f'{unclassified} open an outbound connection or start a process without a classification. Route a download '
+        "of a URL a model or client gives through `safe_download`, take the client from the run's network, raise "
+        '`UserError` under `Egress`, or add the site to `CLASSIFIED` with why.'
     )
 
 
@@ -648,4 +649,28 @@ def test_scan_resolves_imports_scopes_and_offloaded_calls(tmp_path: Path) -> Non
         'dial.inner': {'websockets.asyncio.client.connect'},
         'dial': {'asyncio.create_subprocess_exec', 'pydantic_ai.realtime._websocket.RealtimeConnect'},
         'offload': {'daytona.AsyncDaytona', 'tiktoken.get_encoding'},
+    }
+
+
+def test_scan_resolves_the_http_client_factory_through_package_imports(tmp_path: Path) -> None:
+    """`from .. import _http`, `from . import _http` and a module convenience call such as `httpx2.get` resolve too."""
+    samples = {
+        'parent.py': ('from .. import _http\n_http.create_async_httpx2_client()\n', ('pydantic_ai', 'tools')),
+        'sibling.py': ('from . import _http\n_http.create_async_httpx2_client()\n', ('pydantic_ai',)),
+        'direct.py': (
+            'import httpx2\nfrom .._http import create_async_httpx2_client\n'
+            "create_async_httpx2_client()\nhttpx2.get('https://example.com')\n",
+            ('pydantic_ai', 'tools'),
+        ),
+    }
+    found: dict[str, dict[str, set[str]]] = {}
+    for name, (source, package_parts) in samples.items():
+        path = tmp_path / name
+        path.write_text(source, encoding='utf-8')
+        found[name] = guarded_calls(parse(path), package_parts)
+    factory = 'pydantic_ai._http.create_async_httpx2_client'
+    assert found == {
+        'parent.py': {'<module>': {factory}},
+        'sibling.py': {'<module>': {factory}},
+        'direct.py': {'<module>': {factory, 'httpx2.get'}},
     }

@@ -90,9 +90,9 @@ def to_httpx2_proxy(proxy: EgressProxy) -> httpx2.Proxy:
             ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             ssl_context.check_hostname = False
             ssl_context.verify_mode = ssl.CERT_NONE
-        elif isinstance(proxy.verify, str):
-            ssl_context = ssl.create_default_context(cafile=proxy.verify)
         else:
+            # A CA bundle path never gets here: `prepare_egress_proxy_for_async` loads it into an `ssl.SSLContext`.
+            assert not isinstance(proxy.verify, str)
             ssl_context = httpx2.create_ssl_context(verify=True)
     proxy_url: httpx2.URL | str = (
         parsed.copy_with(username=None, password=None)

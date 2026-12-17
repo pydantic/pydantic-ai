@@ -926,6 +926,16 @@ class TestDurableEgress:
             restored = DurableRunContext.restore(dict(serialized), deps=None, agent=worker, engine_spec=self.spec)
             assert restored.network.proxy == DURABLE_RUN_PROXY
 
+    async def test_the_same_proxy_spelled_differently_runs_the_unit(self) -> None:
+        """The scheme and header names compare without case, as a proxy reads them."""
+        serialized = await self.serialized(Agent(TestModel(), capabilities=[Egress(DURABLE_RUN_PROXY)]))
+        respelled = EgressProxy(
+            'HTTPS://egress-login:run-secret@proxy.internal:8443/gateway', headers={'x-role': 'reader-token'}
+        )
+        worker = Agent(TestModel(), capabilities=[Egress(respelled)])
+        restored = DurableRunContext.restore(dict(serialized), deps=None, agent=worker, engine_spec=self.spec)
+        assert restored.network.proxy == respelled
+
     @pytest.mark.parametrize(
         'worker_proxy',
         [
@@ -942,8 +952,21 @@ class TestDurableEgress:
                 replace(DURABLE_RUN_PROXY, url='https://egress-login:worker-secret@proxy.internal:8443/gateway'),
                 id='password',
             ),
+            pytest.param(
+                replace(DURABLE_RUN_PROXY, url='https://egress-login:run-secret@proxy.internal:8443/gateway?scope=a'),
+                id='query',
+            ),
+            pytest.param(
+                replace(DURABLE_RUN_PROXY, url='http://egress-login:run-secret@proxy.internal:8443/gateway'),
+                id='scheme',
+            ),
+            pytest.param(
+                replace(DURABLE_RUN_PROXY, url='https://egress-login@proxy.internal:8443/gateway'), id='no-password'
+            ),
             pytest.param(replace(DURABLE_RUN_PROXY, headers={'X-Role': 'admin-token'}), id='header-value'),
+            pytest.param(replace(DURABLE_RUN_PROXY, headers={'X-Other': 'reader-token'}), id='header-name'),
             pytest.param(replace(DURABLE_RUN_PROXY, verify=False), id='verify'),
+            pytest.param(replace(DURABLE_RUN_PROXY, verify='other-ca-bundle'), id='ca-bundle-path'),
         ],
     )
     async def test_a_worker_whose_proxy_differs_in_any_part_refuses_the_unit(self, worker_proxy: EgressProxy) -> None:
