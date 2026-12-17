@@ -356,6 +356,34 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 Agent.instrument_all(InstrumentationSettings(use_aggregated_usage_attribute_names=False))
 ```
 
+### Capabilities and toolsets
+
+The agent run span records the run's [capabilities](capabilities/overview.md) in `pydantic_ai.capabilities` and the [toolsets](toolsets.md) its model requests used in `pydantic_ai.toolsets`, including what a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] or [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset] resolved to. Both are keyed by class, so a query can find the runs that used a class by key alone:
+
+```json
+{
+  "pydantic_ai.capabilities.Instrumentation": [{"id": "instrumentation", "defer_loading": false, "active": true}],
+  "pydantic_ai.capabilities.ToolSearch": [{"id": "tool_search", "defer_loading": false, "active": true}],
+  "pydantic_ai.capabilities.Capability": [
+    {"id": "billing", "defer_loading": true, "active": true},
+    {"id": "support", "defer_loading": true, "active": false}
+  ],
+  "pydantic_ai.capabilities.AbstractCapability": [
+    {"id": "<billing_guard:3f9a12>", "user_class": "my_app.capabilities.BillingGuard", "defer_loading": false, "active": true}
+  ]
+}
+```
+
+- The key is the Pydantic AI or [Pydantic AI Harness](harness/index.md) class the capability or toolset is or extends, under the path you import it from. A class of your own is listed under the class it extends, with its name in `user_class`.
+- `active` says whether the capability was in force on any model request or loaded by the end of the run, so you can tell a [deferred capability](capabilities/on-demand.md) the model loaded from one it never did.
+- A capability that holds others lists them in `members`, keyed the same way: a bundle such as Harness's [`Coder`](harness/coder.md) or your own [`CombinedCapability`][pydantic_ai.capabilities.CombinedCapability] subclass, a capability whose [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] replaces it with others such as Harness's [`Skills`](harness/skills.md), and a deferred group. A plain `CombinedCapability` isn't listed, only what it holds.
+- Left out: the framework's own bookkeeping, such as the toolsets holding the agent's own tools and output tools, and the unnamed private pieces Pydantic AI and Harness build a capability from. Such a piece counts toward the capability you configured, or toward nothing if added on its own. Capabilities the framework adds for you, such as `Instrumentation` and `ToolSearch`, are listed.
+- Under [durable execution](durable_execution/overview.md), a `DynamicToolset` is listed as itself, not as what it resolved to.
+- Identical toolset records are listed once, so the list's length isn't a toolset count.
+- An `id` you chose is always recorded. `user_class`, an id the run assigned, and an id taken from run content, such as a [skill](harness/skills.md)'s name, are recorded only with [`include_content`](#excluding-prompts-and-completions). An id derived from an MCP server's URL is never recorded, since a URL can carry credentials.
+
+Each model request span lists the capability ids active on that step in `pydantic_ai.active_capabilities`.
+
 ### Configuring data format
 
 Pydantic AI follows the [OpenTelemetry Semantic Conventions for Generative AI systems](https://opentelemetry.io/docs/specs/semconv/gen-ai/), specifically version 1.37.0 of the conventions. The instrumentation format can be configured using the `version` parameter of [`InstrumentationSettings`][pydantic_ai.models.instrumented.InstrumentationSettings].
@@ -488,7 +516,7 @@ Agent.instrument_all(instrumentation_settings)
 
 For privacy and security reasons, you may want to monitor your agent's behavior and performance without exposing sensitive user data or proprietary prompts in your observability platform. Pydantic AI allows you to exclude the actual content from telemetry while preserving the structural information needed for debugging and monitoring.
 
-When `include_content=False` is set, Pydantic AI will exclude sensitive content from telemetry, including user prompts and model completions, tool call arguments and responses, the file paths on [workspace spans](#workspace-spans), and any other message content. Exceptions recorded on agent run, model request, model request attempt and tool spans keep only their type, since their message and stack trace can quote that content. A failed model request's span, and the `model request attempt` span of each failed attempt a fallback or retry moved past, also records the provider's request ID as `pydantic_ai.provider.request_id` (from the `x-request-id` or `request-id` response header) with or without content: it's an opaque ID the provider's server assigned, not content, and you need it to cite a failure to the provider after the fact. Model request and agent run spans also record [`pydantic_ai.instructions`](#configuring-data-format) with or without content: it names where each instruction came from, such as an instruction function's name or a toolset or capability `id`, not its text. [Online evaluation](evals/online-evaluation.md#excluding-content) of the run follows it too: evaluation events leave out evaluators' explanations and failure messages, and evaluator spans keep only an exception's type. The setting doesn't apply to [run metadata](agent.md#run-metadata), the [`pydantic_ai.approval.answered_by`](capabilities/handle-deferred-tool-calls.md) attribute that records who approved a resumed tool call (an identity, recorded as given), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
+When `include_content=False` is set, Pydantic AI will exclude sensitive content from telemetry, including user prompts and model completions, tool call arguments and responses, the file paths on [workspace spans](#workspace-spans), and any other message content. Exceptions recorded on agent run, model request, model request attempt and tool spans keep only their type, since their message and stack trace can quote that content. A failed model request's span, and the `model request attempt` span of each failed attempt a fallback or retry moved past, also records the provider's request ID as `pydantic_ai.provider.request_id` (from the `x-request-id` or `request-id` response header) with or without content: it's an opaque ID the provider's server assigned, not content, and you need it to cite a failure to the provider after the fact. Model request and agent run spans also record [`pydantic_ai.instructions`](#configuring-data-format) with or without content: it names where each instruction came from, such as an instruction function's name or a toolset or capability `id`, not its text. It also leaves out the class names and run-assigned ids of [capabilities and toolsets of your own](#capabilities-and-toolsets). [Online evaluation](evals/online-evaluation.md#excluding-content) of the run follows it too: evaluation events leave out evaluators' explanations and failure messages, and evaluator spans keep only an exception's type. The setting doesn't apply to [run metadata](agent.md#run-metadata), the [`pydantic_ai.approval.answered_by`](capabilities/handle-deferred-tool-calls.md) attribute that records who approved a resumed tool call (an identity, recorded as given), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
 
 It doesn't cover configuration either. Request settings such as extra headers and bodies, native-tool credentials, and identifiers derived from a URL (which can carry a credential in its user info, path or query) can reach traces, frontend events and durable activity names. Keep credentials out of them, for example by setting them on the HTTP client or provider you construct.
 

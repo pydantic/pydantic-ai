@@ -280,6 +280,13 @@ def _multi_modal_content_identifier(identifier: str | bytes) -> str:
     return hashlib.sha1(identifier, usedforsecurity=False).hexdigest()[:6]
 
 
+_validating_tool_args: ContextVar[bool] = ContextVar('_validating_tool_args', default=False)
+"""Whether a function tool's arguments from the model are being validated, so a `FileUrl` in them is untrusted.
+
+Only the validators `function_schema` builds for a tool set it: see `_function_schema._ToolArgsValidator`.
+"""
+
+
 @pydantic_dataclass(repr=False, config=pydantic.ConfigDict(validate_by_name=True))
 class FileUrl(ABC):
     """Abstract base class for any URL-based file."""
@@ -356,6 +363,14 @@ class FileUrl(ABC):
         distinguish multiple files.
         """
         return self._identifier or _multi_modal_content_identifier(self.url)
+
+    @pydantic.model_validator(mode='after')
+    def _reset_tool_arg_force_download(self) -> Self:
+        # The model chose a tool's arguments, so a file in them gets the `force_download` that
+        # `sanitize_messages` gives one a client submits: other values are the application's choice only.
+        if _validating_tool_args.get():
+            return _sanitize_file_url(self, set(), set())
+        return self
 
     @pydantic.model_serializer(mode='wrap')
     def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.SerializationInfo):
