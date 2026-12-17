@@ -296,6 +296,94 @@ async def test_a_set_in_copy_state_is_recorded_and_compared_regardless_of_its_or
     assert replayed.reports == first.reports
 
 
+@dataclass(frozen=True)
+class _Tag:
+    name: str
+
+
+@dataclass
+class _Tagged(AbstractCapability[None]):
+    reports: list[set[str]] = field(default_factory=list[set[str]])
+
+    @dataclass
+    class Tags:
+        tags: frozenset[_Tag] = frozenset()
+        by_kind: dict[str, set[_Tag]] = field(default_factory=dict[str, set[_Tag]])
+
+    tagged: ClassVar[CapabilityState[Tags]] = CapabilityState(Tags, tool_access='copy')
+
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+        self.reports.append({tag.name for tag in self.tagged(ctx).tags})
+        return result
+
+
+async def test_a_set_of_dataclasses_in_copy_state_is_recorded_sorted_and_replayed():
+    """A set whose items are dataclasses dumps to a list of dicts, sorted like any other set, and replays unchanged.
+
+    Its items dump to dicts, which a Python `set` can't hold, so the dump is sorted from the value itself.
+    """
+    journal: dict[tuple[str, int], object] = {}
+
+    def build(tagged: _Tagged) -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(_sequential_calls('tag', 'tag_more')),
+            name='tagged',
+            deps_type=type(None),
+            capabilities=[tagged, JournalDurability(journal)],
+        )
+
+        @agent.tool
+        def tag(ctx: RunContext[None]) -> str:
+            tags = tagged.tagged(ctx)
+            tags.tags = frozenset({_Tag(name='b'), _Tag(name='a')})
+            tags.by_kind['letter'] = {_Tag(name='z'), _Tag(name='y')}
+            return 'tagged'
+
+        @agent.tool
+        def tag_more(ctx: RunContext[None]) -> str:
+            tags = tagged.tagged(ctx)
+            tags.tags = tags.tags | {_Tag(name='c')}
+            return 'tagged'
+
+        return agent
+
+    first = _Tagged()
+    await build(first).run('Go')
+    assert first.reports == [{'a', 'b', 'c'}]
+    keys = [key for key in journal if 'call_tool' in key[0]]
+    results = [JSON_CODEC.load(CallToolResult, journal[key]) for key in keys]
+    writes = [effects.capability_state for result in results if (effects := tool_call_side_effects(result))]
+    assert writes == snapshot(
+        [
+            {
+                '_Tagged.tagged': CapabilityStateWrite(
+                    base={'tags': [], 'by_kind': {}},
+                    value={
+                        'tags': [{'name': 'a'}, {'name': 'b'}],
+                        'by_kind': {'letter': [{'name': 'y'}, {'name': 'z'}]},
+                    },
+                )
+            },
+            {
+                '_Tagged.tagged': CapabilityStateWrite(
+                    base={
+                        'tags': [{'name': 'a'}, {'name': 'b'}],
+                        'by_kind': {'letter': [{'name': 'y'}, {'name': 'z'}]},
+                    },
+                    value={
+                        'tags': [{'name': 'a'}, {'name': 'b'}, {'name': 'c'}],
+                        'by_kind': {'letter': [{'name': 'y'}, {'name': 'z'}]},
+                    },
+                )
+            },
+        ]
+    )
+
+    replayed = _Tagged()
+    await build(replayed).run('Go')
+    assert replayed.reports == first.reports
+
+
 def test_side_effects_without_state_changes_keep_their_payload_shape():
     """Results of units that change no capability state journal as they did before the field existed."""
     assert 'capability_state' not in JSON_CODEC.dump(UnitSideEffects, UnitSideEffects())

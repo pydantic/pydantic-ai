@@ -865,6 +865,26 @@ async def test_wrappers_and_hooks_receive_the_pair() -> None:
     ]
 
 
+async def test_hooks_takes_the_pair_as_constructor_arguments() -> None:
+    log: list[str] = []
+
+    async def activate(ctx: RunContext[None]) -> None:
+        log.append('activate')
+
+    def deactivate(ctx: RunContext[None]) -> None:
+        log.append('deactivate')
+
+    agent = Agent(
+        FunctionModel(_answers(log)),
+        capabilities=[Hooks[None](activate=activate, deactivate=deactivate)],
+        deps_type=type(None),
+    )
+
+    await agent.run('hi')
+
+    assert log == ['activate', 'model request', 'deactivate']
+
+
 async def test_a_capability_loaded_from_a_per_step_dynamic_capability_activates_at_the_load() -> None:
     log: list[str] = []
     billing = _recorder('billing', log, deferred=True)
