@@ -555,7 +555,7 @@ class TestToolBridge:
             [
                 (
                     'tool_search',
-                    "Unknown tool name: 'tool_search'. Available tools: '_get_time', '_get_weather', 'load_capability'",
+                    "Unknown tool name: 'tool_search'. Available tools: '_get_time', '_get_weather', 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'tool_bridge'.",
                 ),
                 ('_get_weather', 'Sunny in Kyiv'),
                 ('tool_call', '12:00 in UTC'),

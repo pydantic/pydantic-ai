@@ -3395,7 +3395,10 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
             if isinstance(part, ToolReturnPart | RetryPromptPart) and part.tool_name != 'load_capability'
         ] == snapshot(
             [
-                ('run_code', "Unknown tool name: 'run_code'. Available tools: 'add', 'load_capability'"),
+                (
+                    'run_code',
+                    "Unknown tool name: 'run_code'. Available tools: 'add', 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'code'.",
+                ),
                 ('add', 3),
                 ('run_code', 7),
             ]
