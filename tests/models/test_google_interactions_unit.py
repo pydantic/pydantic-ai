@@ -2727,7 +2727,7 @@ def test_generation_config_without_thinking_summaries_overrides_nothing(
 ) -> None:
     """A generation config that says nothing about summaries leaves the unified setting alone."""
     assert (
-        mock_model._settings_overriding_thinking_summary(
+        mock_model._settings_overriding_thinking_summary(  # pyright: ignore[reportPrivateUsage]
             {'thinking_summary': True, 'google_interactions_generation_config': {'temperature': 0.4}}
         )
         == ()
