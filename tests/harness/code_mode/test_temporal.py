@@ -44,6 +44,7 @@ import anyio
 import pytest
 from anyio.from_thread import start_blocking_portal
 from anyio.streams.memory import MemoryObjectSendStream
+from inline_snapshot import snapshot
 from pydantic import BaseModel
 from pydantic_core import to_json
 from pydantic_monty import AsyncMontyRemote, ExternalModule, MontyRefusedError, MountDir
@@ -1950,25 +1951,29 @@ async def test_remote_turns_carry_values_as_a_live_session_does(
     [
         pytest.param(
             'none',
-            [
-                ['tool-return', 'ok'],
+            snapshot(
                 [
-                    'user-prompt',
-                    '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
-                ],
-                [
-                    'user-prompt',
+                    ['tool-return', 'ok'],
                     [
-                        {'content': '<capability_content>', 'metadata': None, 'kind': 'text-content'},
-                        {'content': 'page text', 'metadata': None, 'kind': 'text-content'},
-                        {'content': '</capability_content>', 'metadata': None, 'kind': 'text-content'},
+                        'user-prompt',
+                        '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
                     ],
-                ],
-            ],
+                    [
+                        'user-prompt',
+                        [
+                            {'content': '<capability_content>', 'metadata': None, 'kind': 'text-content'},
+                            {'content': 'page text', 'metadata': None, 'kind': 'text-content'},
+                            {'content': '</capability_content>', 'metadata': None, 'kind': 'text-content'},
+                        ],
+                    ],
+                ]
+            ),
             id='none_is_data',
         ),
-        pytest.param('user', [['tool-return', 'ok'], ['user-prompt', ['page text']]], id='user_is_plain'),
-        pytest.param('operator', [['tool-return', 'ok'], ['user-prompt', ['page text']]], id='operator_is_plain'),
+        pytest.param('user', snapshot([['tool-return', 'ok'], ['user-prompt', ['page text']]]), id='user_is_plain'),
+        pytest.param(
+            'operator', snapshot([['tool-return', 'ok'], ['user-prompt', ['page text']]]), id='operator_is_plain'
+        ),
     ],
 )
 async def test_nested_tool_content_is_framed_as_it_is_in_process(

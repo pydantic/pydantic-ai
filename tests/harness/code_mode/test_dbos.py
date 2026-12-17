@@ -24,6 +24,7 @@ from typing import Any
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 from pydantic import BaseModel
 from pydantic_core import to_json
 
@@ -492,25 +493,29 @@ def run_framing_agent(authority: str, prompt: str) -> str:
     [
         pytest.param(
             'none',
-            [
-                ['tool-return', 'ok'],
+            snapshot(
                 [
-                    'user-prompt',
-                    '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
-                ],
-                [
-                    'user-prompt',
+                    ['tool-return', 'ok'],
                     [
-                        {'content': '<capability_content>', 'metadata': None, 'kind': 'text-content'},
-                        {'content': 'page text', 'metadata': None, 'kind': 'text-content'},
-                        {'content': '</capability_content>', 'metadata': None, 'kind': 'text-content'},
+                        'user-prompt',
+                        '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
                     ],
-                ],
-            ],
+                    [
+                        'user-prompt',
+                        [
+                            {'content': '<capability_content>', 'metadata': None, 'kind': 'text-content'},
+                            {'content': 'page text', 'metadata': None, 'kind': 'text-content'},
+                            {'content': '</capability_content>', 'metadata': None, 'kind': 'text-content'},
+                        ],
+                    ],
+                ]
+            ),
             id='none_is_data',
         ),
-        pytest.param('user', [['tool-return', 'ok'], ['user-prompt', ['page text']]], id='user_is_plain'),
-        pytest.param('operator', [['tool-return', 'ok'], ['user-prompt', ['page text']]], id='operator_is_plain'),
+        pytest.param('user', snapshot([['tool-return', 'ok'], ['user-prompt', ['page text']]]), id='user_is_plain'),
+        pytest.param(
+            'operator', snapshot([['tool-return', 'ok'], ['user-prompt', ['page text']]]), id='operator_is_plain'
+        ),
     ],
 )
 def test_nested_tool_content_is_framed_as_it_is_in_process(
