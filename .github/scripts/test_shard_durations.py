@@ -34,6 +34,10 @@ BASELINES: list[tuple[str, int]] = [
     ('3.14-all-extras', 2),
     ('3.14-lowest-versions', 2),
     ('3.15-all-extras', 2),
+    ('3.11-durable-exec-locked', 2),
+    ('3.11-durable-exec-lowest', 2),
+    ('3.12-durable-exec-locked', 2),
+    ('3.12-durable-exec-lowest', 2),
 ]
 
 
@@ -124,10 +128,10 @@ def test_batch_fetch_shares_reads_and_preserves_outputs(
     for baseline in BASELINES:
         assert shard_durations.main(_fetch_args(single, [baseline])) == 0
     single_paths = Counter(api.paths)
-    assert single_paths[CURRENT_RUN_PATH] == single_paths[HISTORY_PATH] == 9
-    assert single_paths[f'repos/{REPO}/actions/runs/200/artifacts?per_page=100'] == 9
-    assert sum(path.endswith('/zip') for path in api.paths) == 20
-    assert len(api.paths) == 47
+    assert single_paths[CURRENT_RUN_PATH] == single_paths[HISTORY_PATH] == 13
+    assert single_paths[f'repos/{REPO}/actions/runs/200/artifacts?per_page=100'] == 13
+    assert sum(path.endswith('/zip') for path in api.paths) == 28
+    assert len(api.paths) == 67
 
     api.paths.clear()
     api.rate_limit_paths.clear()
@@ -141,8 +145,8 @@ def test_batch_fetch_shares_reads_and_preserves_outputs(
     batch_paths = Counter(api.paths)
     assert batch_paths[CURRENT_RUN_PATH] == batch_paths[HISTORY_PATH] == 1
     assert batch_paths[f'repos/{REPO}/actions/runs/200/artifacts?per_page=100'] == 1
-    assert sum(path.endswith('/zip') for path in api.paths) == 20
-    assert len(api.paths) == 23
+    assert sum(path.endswith('/zip') for path in api.paths) == 28
+    assert len(api.paths) == 31
     assert {path.name for path in batch.iterdir()} == {f'{name}.json' for name, _ in BASELINES}
     for name, shards in BASELINES:
         expected: dict[str, float] = {
@@ -294,7 +298,7 @@ def test_baseline_workflow_invocation_and_dependencies(
     job = jobs['test-durations-baseline']
     assert not job.get('needs')
     assert 'test-durations-baseline' not in jobs['classify'].get('needs', [])
-    for consumer in ['test-all-extras', 'test-lowest-versions']:
+    for consumer in ['test-all-extras', 'test-durable-exec', 'test-lowest-versions']:
         assert jobs[consumer]['needs'] == ['classify', 'test-durations-baseline']
     steps = {step.get('id'): step for step in job['steps']}
     # Capture the shell's actual argv without starting a Python interpreter.
@@ -466,7 +470,8 @@ def test_select_ignores_the_other_shards_modules(
     durations = tmp_path / 'durations.json'
     durations.write_text(json.dumps({'tests/test_slow.py::test': 10.0, 'tests/test_fast.py::test': 1.0}))
 
-    def find_test_modules(root: Path, exclude: Sequence[str]) -> list[str]:
+    def find_test_modules(root: Path, exclude: Sequence[str], paths: Sequence[str]) -> list[str]:
+        assert paths == ['tests']
         return ['tests/test_fast.py', 'tests/test_slow.py']
 
     monkeypatch.setattr(shard_durations, 'find_test_modules', find_test_modules)
@@ -483,3 +488,11 @@ def test_find_test_modules_lists_this_repo():
     assert 'tests/test_agent.py' in modules
     assert 'tests/conftest.py' not in modules
     assert not any(path.startswith('tests/durable_exec/') for path in modules)
+
+
+def test_find_test_modules_lists_only_the_given_paths():
+    root = Path(__file__).parents[2]
+    modules = shard_durations.find_test_modules(root, [], ['tests/durable_exec'])
+    assert 'tests/durable_exec/test_dbos.py' in modules
+    assert 'tests/durable_exec/temporal/test_durability.py' in modules
+    assert all(path.startswith('tests/durable_exec/') for path in modules)

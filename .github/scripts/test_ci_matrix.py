@@ -189,6 +189,10 @@ def _call(name: str, arguments: list[object]) -> object:
         (argument,) = arguments
         assert isinstance(argument, str)
         return json.loads(argument)
+    if name == 'format':
+        template, *values = arguments
+        assert isinstance(template, str)
+        return re.sub(r'\{(\d+)\}', lambda match: _text(values[int(match.group(1))]), template)
     raise AssertionError(f'unsupported function {name}()')
 
 
@@ -432,6 +436,32 @@ def test_durable_exec_runs_each_suite_in_its_own_leg(event_name: str):
     assert suites('harness_only') == {
         key: {'durable-exec', 'harness-temporal'} if key == ('3.15', 'locked') else {'harness-temporal'} for key in full
     }
+
+
+@pytest.mark.parametrize('event_name', ('pull_request', 'merge_group'))
+@pytest.mark.parametrize('route', ('full', 'harness_only'))
+def test_durable_exec_shards_only_the_legacy_tracer_legs(event_name: str, route: str):
+    """The 3.11 and 3.12 `durable-exec` legs run two shards; every other leg runs one, named without a shard."""
+    job = _job('test-durable-exec')
+    env = _mapping(job['env'])
+    legs = _expand('test-durable-exec', event_name, route)
+    shards: dict[tuple[str, str, str], set[object]] = {}
+    for leg in legs:
+        key = (_text(leg['suite']), _text(leg['python-version']), _text(leg['resolution']))
+        shards.setdefault(key, set()).add(leg['shard'])
+    for (suite, version, resolution), found in shards.items():
+        splits = 2 if suite == 'durable-exec' and version in ('3.11', '3.12') else 1
+        assert found == set(range(1, splits + 1)), (suite, version, resolution)
+    assert any(len(found) == 2 for found in shards.values()) is (route == 'full')
+    for leg in legs:
+        context = {**_context(event_name, route), 'matrix': leg}
+        splits = len(shards[(_text(leg['suite']), _text(leg['python-version']), _text(leg['resolution']))])
+        assert _text(_render(env['SPLITS'], context)) == str(splits)
+        suffix = f', shard {leg["shard"]}/2' if splits == 2 else ''
+        assert _render(job['name'], context) == (
+            f'test {leg["suite"]} on {leg["python-version"]} ({leg["resolution"]}{suffix})'
+        )
+    assert job['timeout-minutes'] == 15
 
 
 def test_durable_exec_suite_selects_its_tests():

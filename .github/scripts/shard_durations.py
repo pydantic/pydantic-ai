@@ -135,10 +135,10 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
     return None
 
 
-def find_test_modules(root: Path, exclude: Sequence[str]) -> list[str]:
-    """Every tracked `tests/**/test_*.py` module outside `exclude`, as a repo-relative POSIX path."""
+def find_test_modules(root: Path, exclude: Sequence[str], paths: Sequence[str] = ('tests',)) -> list[str]:
+    """Every tracked `test_*.py` module under `paths` and outside `exclude`, as a repo-relative POSIX path."""
     tracked = subprocess.run(
-        ['git', 'ls-files', '-z', 'tests'], cwd=root, check=True, capture_output=True, text=True
+        ['git', 'ls-files', '-z', '--', *paths], cwd=root, check=True, capture_output=True, text=True
     ).stdout.split('\0')
     excluded = tuple(path.rstrip('/') + '/' for path in exclude)
     return sorted(
@@ -264,6 +264,9 @@ def main(argv: list[str] | None = None) -> int:
     select_parser.add_argument('--shards', type=int, required=True)
     select_parser.add_argument('--shard', type=int, required=True, help='1-based.')
     select_parser.add_argument('--exclude', action='append', default=[], help='A directory pytest ignores anyway.')
+    select_parser.add_argument(
+        '--path', action='append', default=[], help='A directory to split; repeatable. Defaults to `tests`.'
+    )
 
     report_parser = subparsers.add_parser('report', help='Summarize new slow tests and slowdowns against a baseline.')
     report_parser.add_argument('--baseline', type=Path, required=True)
@@ -302,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == 'select':
         root = Path.cwd()
         durations = _load(args.durations)
-        weights = module_weights(find_test_modules(root, args.exclude), durations, root)
+        weights = module_weights(find_test_modules(root, args.exclude, args.path or ['tests']), durations, root)
         assigned = assign(weights, args.shards)
         unit = 's' if durations else ' bytes of source (no durations baseline)'
         for shard, paths in enumerate(assigned, start=1):
