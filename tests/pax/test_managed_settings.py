@@ -272,7 +272,18 @@ def test_only_privileged_accounts_may_own_or_write_a_locked_down_windows_file(
     windows_acl: managed_module._WindowsAcl,  # pyright: ignore[reportPrivateUsage]
     expected: bool,
 ) -> None:
-    assert managed_module._privileged_only(windows_acl) is expected  # pyright: ignore[reportPrivateUsage]
+    assert managed_module._privileged_only(windows_acl, managed_module._WRITE_RIGHTS) is expected  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_folder_inheriting_the_default_programdata_acl_is_locked_down() -> None:
+    """`Users` may add files and folders there, which does not let them replace an administrator's file."""
+    inherited = acl(ADMINS, (SYSTEM, FULL), (ADMINS, FULL), (USERS, READ), (USERS, 0x116))
+    assert managed_module._privileged_only(inherited, managed_module._REPLACE_RIGHTS)  # pyright: ignore[reportPrivateUsage]
+    assert not managed_module._privileged_only(inherited, managed_module._WRITE_RIGHTS)  # pyright: ignore[reportPrivateUsage]
+    assert not managed_module._privileged_only(  # pyright: ignore[reportPrivateUsage]
+        acl(ADMINS, (USERS, 0x40)),
+        managed_module._REPLACE_RIGHTS,  # pyright: ignore[reportPrivateUsage]
+    )
 
 
 @pytest.mark.parametrize('admin', [True, False])
@@ -322,7 +333,7 @@ def test_the_windows_api_reads_the_owner_and_entries_of_a_real_file(tmp_path: Pa
     assert all(ace.sid.startswith('S-1-') for ace in windows_acl.aces)
     # `System32` is owned by `TrustedInstaller`, and only privileged accounts can write it.
     system = managed_module._windows_acl(Path(os.environ['SystemRoot']) / 'System32')  # pyright: ignore[reportPrivateUsage]
-    assert managed_module._privileged_only(system)  # pyright: ignore[reportPrivateUsage]
+    assert managed_module._privileged_only(system, managed_module._WRITE_RIGHTS)  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(OSError):
         managed_module._windows_acl(tmp_path / 'missing')  # pyright: ignore[reportPrivateUsage]
 

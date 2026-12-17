@@ -189,7 +189,7 @@ def _locked_down(path: Path) -> bool:
     administrator, or a file and folder that only the administrators, `SYSTEM` and `TrustedInstaller` own and can write.
     """
     if sys.platform == 'win32':
-        return _is_windows_admin() or _only_privileged_can_change(path, path.parent)
+        return _is_windows_admin() or _only_privileged_can_change(path, folder=path.parent)
     if os.geteuid() == 0:
         return True
     return not (os.access(path, os.W_OK) or os.access(path.parent, os.W_OK))
@@ -221,6 +221,10 @@ _WRITE_RIGHTS: Final = (
     | 0x10000000  # generic all
     | 0x40000000  # generic write
 )
+# What lets an account replace the file from its folder, or take the folder over. Adding files and subfolders does
+# not: the default `ProgramData` ACL lets every user do that in the folders under it, and none of them can touch
+# a file an administrator owns.
+_REPLACE_RIGHTS: Final = 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x10000000
 _DENY_ACE_TYPES: Final = frozenset({1, 6, 10, 12})
 _INHERIT_ONLY: Final = 0x08
 
@@ -239,22 +243,27 @@ class _WindowsAcl:
     """`None` for a missing DACL, which lets everyone do anything."""
 
 
-def _only_privileged_can_change(*paths: Path) -> bool:
-    """Whether each path has a privileged owner, who can rewrite its ACL, and no other account with a write right."""
+def _only_privileged_can_change(path: Path, *, folder: Path) -> bool:
+    """Whether the file has a privileged owner and only privileged writers, and so does its folder for the rights that replace the file."""
     try:
-        return all(_privileged_only(_windows_acl(path)) for path in paths)
+        return _privileged_only(_windows_acl(path), _WRITE_RIGHTS) and _privileged_only(
+            _windows_acl(folder), _REPLACE_RIGHTS
+        )
     except OSError:
         return False
 
 
-def _privileged_only(acl: _WindowsAcl) -> bool:
-    """Deny entries are ignored, so an account a deny entry blocks still counts as a writer."""
+def _privileged_only(acl: _WindowsAcl, rights: int) -> bool:
+    """Whether the owner, who can rewrite the ACL, and each account with one of `rights` is privileged.
+
+    Deny entries are ignored, so an account a deny entry blocks still counts as a writer.
+    """
     if acl.owner not in _PRIVILEGED_SIDS or acl.aces is None:
         return False
-    return all(ace.sid in _PRIVILEGED_SIDS for ace in acl.aces if ace.mask & _WRITE_RIGHTS and not ace.inherit_only)
+    return all(ace.sid in _PRIVILEGED_SIDS for ace in acl.aces if ace.mask & rights and not ace.inherit_only)
 
 
-def _windows_acl(path: Path) -> _WindowsAcl:  # pragma: no cover -- Windows only
+def _windows_acl(path: Path) -> _WindowsAcl:  # pragma: lax no cover -- the Windows job runs it, but not every branch
     """Read `path`'s owner and DACL with `GetNamedSecurityInfoW`; raises `OSError` when Windows refuses."""
     import ctypes
 
