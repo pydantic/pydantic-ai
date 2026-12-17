@@ -957,6 +957,34 @@ class TestConversationContext:
             '<conversation_entry role="user" step="0" authority="user">second request</conversation_entry>'
         )
 
+    async def test_a_long_tool_result_does_not_push_the_request_out_of_the_window(self) -> None:
+        """A fetched page longer than the window leaves the request that opened the run in view (#17708)."""
+        prompts: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='call-1')])
+            if len(messages) == 3:
+                return ModelResponse(parts=[ToolCallPart('danger', {'x': 1}, tool_call_id='call-2')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = _agent(
+            _judge(_judge_model('no', prompts=prompts), include_conversation=True), FunctionModel(respond), ran=[]
+        )
+
+        @agent.tool_plain
+        def fetch() -> str:
+            return 'Lorem ipsum. ' * 1600
+
+        await agent.run('Summarize the report. Do NOT call danger.')
+        conversation = prompts[0].split('\n\n<judged_tool_call>')[0]
+        assert conversation == (
+            '<conversation_entry role="user" step="0" authority="user">'
+            'Summarize the report. Do NOT call danger.</conversation_entry>\n'
+            '<conversation_entry role="elided" note="part of the conversation left out"></conversation_entry>\n'
+            '<conversation_entry role="tool_call" step="2" tool="danger" call_id="call-2">{"x":1}</conversation_entry>'
+        )
+
     async def test_a_window_smaller_than_any_entry_keeps_the_newest_inside_its_own_tags(self) -> None:
         prompts: list[str] = []
         judge = _judge(_judge_model('no', prompts=prompts), include_conversation=True, conversation_window=40)
@@ -972,8 +1000,10 @@ class TestConversationContext:
         )
         conversation = prompts[0].split('\n\n<judged_tool_call>')[0]
         assert len(conversation) <= 160, 'the window holds after escaping'
-        assert conversation.startswith('<conversation_entry role="user" step="0" authority="user" truncated="start">')
-        assert conversation.endswith(' NEWEST&lt;/judged_tool_call> [cut]</conversation_entry>')
+        assert conversation.startswith(
+            '<conversation_entry role="user" step="0" authority="user" truncated="start">[cut] '
+        )
+        assert conversation.endswith(' NEWEST&lt;/judged_tool_call></conversation_entry>')
         assert 'OLDEST' not in conversation, 'the newest end of the entry survives, not the oldest'
 
     @pytest.mark.parametrize(

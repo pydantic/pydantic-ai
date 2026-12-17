@@ -45,6 +45,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import AbstractModel, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._message_text import is_parent_message
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._typeguards import is_object_dict
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
@@ -592,10 +593,20 @@ def _split_legacy_part(part: ModelRequestPart) -> list[ModelRequestPart]:
     return parts
 
 
+DELEGATING_AGENT_ORIGIN = 'delegating agent'
+"""The `origin` of a sub-agent's task and follow-ups, as a second model reads them: the delegating agent's words."""
+
+
 def describe_harness_data(
     part: ModelRequestPart | ModelResponsePart,
 ) -> PartLabel | None:
-    """The label `render_history_as_data` gives user-channel content a harness capability added: data, never the user's."""
+    """The label `render_history_as_data` gives user-channel content a harness capability added: data, never the user's.
+
+    A sub-agent's task and follow-ups from the agent that delegated it say so in their `origin`, so a reader can weigh
+    them as that agent's claims.
+    """
+    if is_parent_message(part):
+        return PartLabel(role='data', authority='none', attributes={'origin': DELEGATING_AGENT_ORIGIN})
     if isinstance(part, UserPromptPart) and (origin := harness_data_origin(part)) is not None:
         return PartLabel(role='data', authority='none', attributes={'origin': origin})
     return None

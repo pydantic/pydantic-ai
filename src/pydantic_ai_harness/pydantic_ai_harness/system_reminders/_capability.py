@@ -46,7 +46,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import is_parent_message, user_prompt_text
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_ignored, warn_default_changed
-from pydantic_ai_harness.compaction._shared import describe_harness_data
+from pydantic_ai_harness.compaction._shared import DELEGATING_AGENT_ORIGIN, describe_harness_data
 from pydantic_ai_harness.system_reminders._events import ReminderFiredEvent
 
 if TYPE_CHECKING:
@@ -969,8 +969,8 @@ def _original_goal(window: Sequence[ModelMessage]) -> _Goal | None:
 
 
 def _quoted_goal(goal: _Goal) -> str:
-    """Keep the delegating agent's role on a delegated task."""
-    return wrap(_GOAL, goal.text, role='delegating agent' if goal.delegated else None)
+    """Mark a delegated task with the `origin` the recent activity gives it, as the delegating agent's."""
+    return wrap(_GOAL, goal.text, origin=DELEGATING_AGENT_ORIGIN if goal.delegated else None)
 
 
 def _opening_compaction(window: Sequence[ModelMessage]) -> CompactionPart | None:
