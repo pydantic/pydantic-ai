@@ -533,6 +533,26 @@ async def test_the_application_loading_a_capability_again_makes_it_reloadable_ag
     assert _tool_returns(messages)['refund_status'] == 'A1: refunded'
 
 
+async def test_a_model_with_inline_system_prompts_is_told_about_an_unload_in_a_system_prompt() -> None:
+    """The other side of `supports_inline_system_prompts`: the note stays a system prompt instead of tagged user text."""
+    script = Script(['load_capability', 'close_case', 'refund_status'])
+    agent = Agent(
+        FunctionModel(script, profile=ModelProfile(supports_inline_system_prompts=True)), capabilities=[_refunds()]
+    )
+    _with_unloading_tool(agent)
+
+    await agent.run('Was I refunded?')
+
+    notes = [
+        part.content
+        for message in script.seen[2]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart) and 'unloaded' in part.content
+    ]
+    assert notes == ["Capability 'refunds' was unloaded; it's available again via `load_capability`."]
+
+
 async def test_the_model_is_told_about_an_unload_in_a_note_appended_to_history() -> None:
     """The unload is told to the model where it sits, whether the model can load it again or not; nothing earlier changes."""
     notes: dict[bool, str] = {}
