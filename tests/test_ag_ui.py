@@ -14725,6 +14725,46 @@ async def test_server_message_history_drops_a_client_result_for_a_load_awaiting_
     assert conversation_view(persisted) == snapshot(['user-prompt: hi', 'call load-1'])
 
 
+async def test_server_message_history_rejects_a_deferred_result_for_a_load_awaiting_approval():
+    """A `DeferredToolResults.calls` entry can't answer a pending `load_capability` call either.
+
+    The call waits on the user's approval for a `defer_loading='require_approval'` capability, and a result would
+    complete the load without it, so the request is rejected and the capability stays unloaded.
+
+    Not a VCR test: the claim is the adapter's handling of the history and the results, not a provider response.
+    """
+    tools_seen: list[list[str]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        tools_seen.append([tool.name for tool in info.function_tools])
+        yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "refunds"}', tool_call_id='load-1')}
+
+    def refund_status() -> str:
+        return 'refunded'  # pragma: no cover
+
+    refunds = Capability[None](
+        id='refunds', description='Refunds.', tools=[refund_status], defer_loading='require_approval'
+    )
+    agent = Agent(
+        FunctionModel(stream_function=stream_function),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[refunds],
+    )
+    stored = await _server_history_turn(agent, create_input(UserMessage(id='u1', content='hi')), None)
+
+    adapter = AGUIAdapter(agent, create_input(), manage_message_history='server')
+    results = DeferredToolResults(calls={'load-1': {'message': 'Loaded.'}})
+    events = [event async for event in adapter.run_stream(message_history=stored, deferred_tool_results=results)]
+
+    assert tools_seen == [['load_capability']]
+    assert [event.message for event in events if isinstance(event, RunErrorEvent)] == snapshot(
+        [
+            "The request answers 1 tool call(s) that the stored conversation is not waiting on: 'load-1'. An approval, denial or deferred tool result can only answer a tool call that is still waiting for that kind of answer at the end of the stored conversation. If the conversation changed since the client loaded it, reload it from the server."
+        ]
+    )
+
+
 async def test_server_message_history_regenerate_after_reload_with_settings_delta():
     """A reload through `dump_messages` followed by a resend of the user message still replaces the turn.
 

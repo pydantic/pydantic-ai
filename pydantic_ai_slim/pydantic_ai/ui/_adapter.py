@@ -799,12 +799,16 @@ def _reject_answers_for_calls_not_pending(
 
     `waiting_on` is the stored conversation's deferred tool requests, when a conversation store says what
     each pending call is waiting for: an approval or denial then has to answer a call waiting on one, and
-    a result a call waiting on a result.
+    a result a call waiting on a result. A result never answers a pending `load_capability` call.
     """
     approvable = answerable = turn.pending
     if waiting_on is not None:
         approvable = turn.pending & {call.tool_call_id for call in waiting_on.approvals}
         answerable = turn.pending & {call.tool_call_id for call in waiting_on.calls}
+    # Only the server's loader completes a load, as in `_take_new_turn`.
+    answerable = answerable - {
+        call.tool_call_id for call in pending_tool_calls(turn.history) if call.tool_name == LOAD_CAPABILITY_TOOL_NAME
+    }
     if not_pending := [
         *(tool_call_id for tool_call_id in deferred_tool_results.approvals if tool_call_id not in approvable),
         *(tool_call_id for tool_call_id in deferred_tool_results.calls if tool_call_id not in answerable),
