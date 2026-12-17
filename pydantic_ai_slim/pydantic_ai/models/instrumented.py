@@ -126,12 +126,15 @@ def _capability_part_identity(
     whether by a capability's ceiling or a workspace file's authority. What can quote content is recorded only with
     it: a workspace path, or a model source's author label, which capability code sets and can name a person or a
     peer agent. A capability id in `withheld_ids` is redacted: an MCP server's id derived from its URL, or one a trace
-    records only with content.
+    records only with content. So, without content, is an id the framework assigned to an unnamed capability, which a
+    part from an earlier run in the history can carry.
     """
     return {
         'part_kind': 'capability',
         'kind': part.kind,
-        'capability_id': None if part.capability_id is None else _redacted(part.capability_id, withheld_ids),
+        'capability_id': None
+        if part.capability_id is None
+        else _redacted(part.capability_id, withheld_ids, include_content=include_content),
         'source': _capability_part_source_identity(
             part.source, include_content=include_content, withheld_ids=withheld_ids
         ),
@@ -145,7 +148,7 @@ def _capability_part_source_identity(
     identity: dict[str, str] = {'source_kind': source.source_kind, 'authority': source.authority}
     match source:
         case CapabilitySource():
-            identity['capability_id'] = _redacted(source.capability_id, withheld_ids)
+            identity['capability_id'] = _redacted(source.capability_id, withheld_ids, include_content=include_content)
         case ToolResultSource():
             identity['tool_name'] = source.tool_name
             if source.tool_call_id is not None:
@@ -161,9 +164,13 @@ def _capability_part_source_identity(
     return identity
 
 
-def _redacted(capability_id: str, withheld_ids: frozenset[str]) -> str:
-    """`capability_id`, or `[REDACTED]` when it's one of the ids a trace withholds."""
-    return '[REDACTED]' if capability_id in withheld_ids else capability_id
+def _redacted(capability_id: str, withheld_ids: frozenset[str], *, include_content: bool) -> str:
+    """`capability_id`, or `[REDACTED]` when it's one of the ids a trace withholds.
+
+    The framework's ids for unnamed capabilities are shaped `<class_name:random>`, so they're told apart by shape.
+    """
+    withheld = capability_id in withheld_ids or (not include_content and capability_id.startswith('<'))
+    return '[REDACTED]' if withheld else capability_id
 
 
 @dataclass(init=False)

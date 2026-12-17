@@ -3277,6 +3277,13 @@ class _PagePart(DataCapabilityPart, namespace='test_instrumented', name='page', 
                         'source': {'source_kind': 'capability', 'authority': 'none', 'capability_id': '[REDACTED]'},
                         'authority': 'none',
                     },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
+                        'capability_id': '[REDACTED]',
+                        'source': {'source_kind': 'imported', 'authority': 'none', 'harness': 'claude-code'},
+                        'authority': 'none',
+                    },
                 ]
             ),
             id='without-content',
@@ -3332,6 +3339,13 @@ class _PagePart(DataCapabilityPart, namespace='test_instrumented', name='page', 
                         'source': {'source_kind': 'capability', 'authority': 'none', 'capability_id': '[REDACTED]'},
                         'authority': 'none',
                     },
+                    {
+                        'part_kind': 'capability',
+                        'kind': 'test_instrumented.page',
+                        'capability_id': '<pager:1a2b3c>',
+                        'source': {'source_kind': 'imported', 'authority': 'none', 'harness': 'claude-code'},
+                        'authority': 'none',
+                    },
                 ]
             ),
             id='with-content',
@@ -3362,6 +3376,8 @@ async def test_a_capability_part_records_who_it_came_from(
             source=CapabilitySource('mcp:example.com', authority='none'),
             capability_id='mcp:example.com',
         ),
+        # From an unnamed capability in an earlier run, under the id that run assigned it.
+        _PagePart(content='From before.', source=ImportedSource('claude-code'), capability_id='<pager:1a2b3c>'),
     ]
     messages: list[ModelMessage] = [ModelRequest(parts=parts)]
     otel_messages = InstrumentationSettings(include_content=include_content, version=6).messages_to_otel_messages(
