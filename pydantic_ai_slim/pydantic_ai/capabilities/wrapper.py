@@ -365,9 +365,14 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # which stands in for the wrapped capability's; the wrapped tree's other lowered capabilities, such as a
         # container's children, which the relay leaves out, each state their own. One that took `get_instructions` over
         # decides what they say instead, but not what their toolsets say, which is still stated.
-        if not wrappers_relay and self._authority_ceiling is None and self._effective_authority != 'operator':
-            # Before it relayed them, a wrapper below operator authority stated only its own block, so a run recorded
-            # then left out what the wrapped tree's lowered capabilities say, and replays that way.
+        if (
+            not wrappers_relay
+            and self._authority_ceiling is None
+            and (self.defer_loading is True or self._effective_authority != 'operator')
+        ):
+            # Before it relayed them, a wrapper below operator authority stated only its own block, and a deferred one
+            # nothing, not even once loaded, so a run recorded then left out what the wrapped tree's lowered
+            # capabilities say, and replays that way.
             return super()._lowered_instruction_sources()
         sources = [
             source
