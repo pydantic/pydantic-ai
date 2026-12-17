@@ -12,8 +12,8 @@ from dataclasses import dataclass
 
 import pytest
 
+from pydantic_ai._file_descriptions import file_identity
 from pydantic_ai._history_data import PartLabel, render_relabeled_history_as_data
-from pydantic_ai.capabilities.file_understanding import file_identity
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, register_tag, render_history_as_data
 from pydantic_ai.messages import (

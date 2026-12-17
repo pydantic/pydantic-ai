@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Literal, get_args
 
 from ._capability_parts import effective_authority
+from ._file_descriptions import file_identity, recorded_file_descriptions
 from ._framing import DataTag, RegisteredTag, neutralize_json_tags, neutralize_tags, refuse_framework_tag, wrap as _wrap
 from .exceptions import UserError
 from .messages import (
@@ -430,18 +431,10 @@ def _file_kind(item: _File) -> str:
     return item.kind.removesuffix('-url')
 
 
-def _file_identity(item: _File) -> str:
-    from .capabilities.file_understanding import file_identity
-
-    return file_identity(item)
-
-
 def _file_descriptions(messages: Sequence[ModelMessage]) -> dict[str, str]:
     """What `FileUnderstanding` recorded in `messages` for each file, by its identity."""
     if not any(_files(part) for message in messages for part in message.parts if isinstance(part, UserPromptPart)):
         return {}
-    from .capabilities.file_understanding import recorded_file_descriptions
-
     return recorded_file_descriptions(messages)
 
 
@@ -465,7 +458,7 @@ def _file_elements(
             part_max_chars,
         )
         for item in _files(part)
-        if (description := descriptions.get(_file_identity(item))) is not None
+        if (description := descriptions.get(file_identity(item))) is not None
     ]
 
 
@@ -487,7 +480,7 @@ def _describe(
     plain: dict[str, str | None] = {}
     match part:
         case UserPromptPart() if (text := _text(part.content)) or _files(part):
-            omitted = [_file_kind(item) for item in _files(part) if _file_identity(item) not in descriptions]
+            omitted = [_file_kind(item) for item in _files(part) if file_identity(item) not in descriptions]
             base: dict[str, str | None] = {'authority': effective_authority(part)}
             return 'user', text, {**base, 'omitted': ', '.join(omitted)} if omitted else base
         case SpeechPart() if part.transcript:
