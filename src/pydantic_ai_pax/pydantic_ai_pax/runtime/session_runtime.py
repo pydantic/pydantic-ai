@@ -38,6 +38,7 @@ from pydantic_ai._context_size import context_tokens
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -1073,6 +1074,14 @@ def _refresh_status_cost(status: Status, messages: Sequence[ModelMessage], sessi
 
 _DROPPED_SHOWN = 20
 
+_FAILED_TURNS_BEFORE_HOLDING_WAKES = 3
+"""Turns failing in a row after which wake-ups wait for a prompt; a `UserError` holds them after one."""
+
+_WAKES_HELD = (
+    'Automatic wake-ups are paused after this error, so it does not repeat. '
+    'What woke this turn waits for your next prompt.'
+)
+
 
 def _clear_screen(console: Console, transcript: TranscriptBuffer | None) -> None:
     """Clear the screen and forget `transcript`, or a resize or the exit printout would show the old output again.
@@ -1200,6 +1209,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
     _wake_requested: bool = field(default=False, init=False, repr=False)
     """Whether a plugin requested an automated wake-up turn via `wake()`."""
+    _failed_turns: int = field(default=0, init=False, repr=False)
+    """Turns that failed in a row, since the last one that completed."""
+    _wakes_held: bool = field(default=False, init=False, repr=False)
+    """Whether wake-ups wait for the next prompt, as failing turns would fail the same way again.
+
+    A wake-up a failed run leaves, like a timer's it did not deliver, wakes the session again straight away.
+    """
     turning: bool = field(default=False, init=False)
     """Whether a turn runs: from its `TurnStart` until its run ends, before plugins hear `TurnEnd`."""
     _handling: bool = field(default=False, init=False, repr=False)
@@ -2173,6 +2189,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Run an automated turn for a waiting task report, shell job, or plugin wake-up; `'exit'` ends the session."""
         wake_requested = self._wake_requested
         self._wake_requested = False
+        if self._wakes_held:
+            return None
         if not (
             wake_requested
             or self.tasks.waiting(self.session.summary.id)
@@ -2394,6 +2412,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             _report_muted('Interrupted. Type what to do instead.', self.console)
         elif ended is not None and ended.outcome == 'completed':
             _report_muted(f'Done in {format_duration(time.monotonic() - started)}', self.console)
+        self._count_failure(ended)
         if not completed and (cancelled := self.forks.cancel_running()):
             self.console.print(
                 f'Cancelled {cancelled} running fork(s) with the turn.',
@@ -2402,6 +2421,23 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print()
         await self.interrupts.run(self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')))
         return self.interrupts.exit_requested
+
+    def _count_failure(self, ended: TurnEnd | None) -> None:
+        """Hold wake-ups once turns keep failing, so a failure that will repeat doesn't start turn after turn."""
+        if ended is None:
+            return
+        if ended.outcome == 'completed':
+            self._failed_turns = 0
+            self._wakes_held = False
+            return
+        if ended.outcome != 'failed':
+            return
+        self._failed_turns += 1
+        if self._wakes_held:
+            return
+        if isinstance(ended.error, UserError) or self._failed_turns >= _FAILED_TURNS_BEFORE_HOLDING_WAKES:
+            self._wakes_held = True
+            _report_muted(_WAKES_HELD, self.console)
 
     async def run_turn(
         self, start: TurnStart, *, images: Sequence[BinaryContent] = (), headless: bool = False, automated: bool = False

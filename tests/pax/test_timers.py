@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 
@@ -13,7 +14,18 @@ import pytest
 from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
 
-from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RunContext,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelSource
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -29,6 +41,7 @@ from pydantic_ai_pax.plugins import (
     PluginHost,
     SessionEnd,
     SessionStart,
+    TurnEnd,
     load_plugin,
 )
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -466,6 +479,134 @@ async def test_user_prompt_clears_stale_wake_request(tmp_path: Path) -> None:
     assert len(received_wakeups) == 1
     assert received_wakeups[0].content == 'Background check'
     assert received_wakeups[0].source == ModelSource('timers')
+
+
+async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> None:
+    """A wake-up turn failing with a `UserError` starts no other: the wake-up waits for the next prompt.
+
+    The timer's wake-up goes back to pending when its run fails, which wakes the session again; once
+    that run failed the same way, every turn after it did too, thousands of times a minute.
+    """
+    clock = FakeClock()
+    attempts = 0
+    fixed = False
+    failed = anyio.Event()
+    answered = anyio.Event()
+
+    @dataclass
+    class FailingCompaction(AbstractCapability[None]):
+        """Fails to compact until `fixed`, as `NativeCompaction` did on a history the model could not be sent."""
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            ctx.request_compaction(reason='threshold')
+
+        async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+            nonlocal attempts
+            attempts += 1
+            if not fixed:
+                failed.set()
+                raise UserError('This history can never be sent.')
+            return None
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        answered.set()
+        return ModelResponse(parts=[TextPart('Checked.')])
+
+    agent = Agent(_streaming_model(respond), capabilities=[FailingCompaction()])
+    output = StringIO()
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers'),),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    shell.shown_in(None)
+    await shell.loader.load_all()
+    plugin = _timers_plugin(shell)
+    plugin.timers.clock = clock
+    plugin.timers.sleep = clock.sleep
+    conversation_id = shell.session.summary.id
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            plugin.timers.schedule(prompt='Morning check', delay_seconds=10, conversation_id=conversation_id)
+            await clock.advance(10)
+            await failed.wait()
+            await _wait_until_idle(shell)
+            # Enough for several more turns, had the failed one woken the session again.
+            for _ in range(3000):
+                await anyio.lowlevel.checkpoint()
+            assert attempts == 1
+            assert plugin.timers.waiting(conversation_id=conversation_id)
+            assert 'Automatic wake-ups are paused' in output.getvalue()
+            # The next prompt carries the wake-up that waited.
+            nonlocal fixed
+            fixed = True
+            shell.send_input('carry on')
+            await answered.wait()
+            await _wait_until_idle(shell)
+            shell.send_input('/exit')
+
+    reason = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(drive)
+        reason = await shell.loop()
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert attempts == 2
+    assert not plugin.timers.waiting(conversation_id=conversation_id)
+    # The run of the prompt that followed is sent it, as the run that failed did not take it.
+    messages = shell.session.messages
+    prompted = next(
+        index
+        for index, message in enumerate(messages)
+        if isinstance(message, ModelRequest)
+        and any(isinstance(part, UserPromptPart) and part.content == 'carry on' for part in message.parts)
+    )
+    assert [
+        part.content
+        for message in messages[prompted:]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, TimerFiredPart)
+    ] == ['Morning check']
+
+
+async def test_wake_ups_are_held_after_repeated_failures_until_a_turn_completes(tmp_path: Path) -> None:
+    """An error that may not repeat holds wake-ups only from the third failure in a row; a completed turn frees them."""
+    output = StringIO()
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    failed = TurnEnd(text='', outcome='failed', error=RuntimeError('overloaded'))
+    held: list[bool] = []
+    # An interrupted turn, with no `TurnEnd`, and a cancelled one neither count nor reset the failures.
+    for ended in (failed, None, TurnEnd(text='', outcome='cancelled'), failed, failed, failed):
+        shell._count_failure(ended)  # pyright: ignore[reportPrivateUsage]
+        held.append(shell._wakes_held)  # pyright: ignore[reportPrivateUsage]
+    assert held == [False, False, False, False, True, True]
+    assert output.getvalue().count('Automatic wake-ups are paused') == 1
+    shell._count_failure(TurnEnd(text='', outcome='completed'))  # pyright: ignore[reportPrivateUsage]
+    assert not shell._wakes_held  # pyright: ignore[reportPrivateUsage]
+    await shell.close('exit')
 
 
 async def started_timers(wakes: list[bool]) -> TimersPlugin[None]:

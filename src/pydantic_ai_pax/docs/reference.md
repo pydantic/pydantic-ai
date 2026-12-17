@@ -2259,7 +2259,9 @@ turn that arrives unprompted and costs tokens, notifying the model to read the o
 its normal tools (`check_command` or the job's log file). Watches and pending notices stay
 keyed by conversation across `/new` and `/resume` in the same process; restarting Pax or
 running `/reload` drops in-memory watches, after which the model inspects surviving jobs
-itself.
+itself. Once a turn fails with a `UserError`, or three turns in a row fail, Pax starts no automated
+turns, for a finished command, a timer or a task's report, until a turn completes: the next one would
+most likely fail the same way. What would have woken it waits for your next prompt.
 A nonzero exit is red. The row shows the path of the command's log when the command keeps
 running or its output was cut. A call of any tool that fails or is refused gets a red row with
 the first line of the reason; a file change you refuse says `refused` and why, and a call whose
