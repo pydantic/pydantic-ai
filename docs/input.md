@@ -284,6 +284,8 @@ ImageUrl(url='https://example.com/receipt-123', media_type='image/png', force_do
 
 When Pydantic AI downloads a file, it refuses a URL whose host is, or resolves to, a private address. `force_download='allow-local'` allows private addresses, but cloud metadata addresses stay blocked.
 
+Under [`Egress`](egress.md), a download goes to the configured egress proxy with the hostname the URL named, and nothing is resolved here: private addresses are the proxy's to refuse, so `force_download='allow-local'` has no effect, literal cloud metadata IPs stay blocked here, and an unreachable or refusing proxy fails the download without a direct fallback.
+
 The private-address block covers the special-purpose ranges that IANA's [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml) and [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml) registries list as not globally reachable, such as the loopback, private-use and link-local ranges, plus the multicast ranges. The IPv6 forms that embed an IPv4 address are decoded instead, and an address in one is blocked when the IPv4 address it embeds is. The forms are IPv4-mapped, IPv4-compatible, 6to4, ISATAP, and NAT64 under the well-known prefix `64:ff9b::/96` or the local-use prefix `64:ff9b:1::/48`.
 
 A network-specific NAT64 prefix that a network operator chooses from its own global address space is outside these ranges. If your network translates such a prefix, restrict the private destinations it can reach with an egress control at the network level, such as a firewall rule on the translator.
@@ -291,6 +293,8 @@ A network-specific NAT64 prefix that a network operator chooses from its own glo
 ### Downloading a URL in your own code {#safe-download}
 
 [`safe_download`][pydantic_ai.models.safe_download] is the function Pydantic AI downloads file URLs with. Use it when your own code fetches a URL your application doesn't control, such as one a user entered or a model passed to a tool. It accepts `http://` and `https://` URLs, applies the checks under [Blocked addresses](#blocked-addresses) to the URL and to every redirect, and returns an `httpx2.Response` with the body already read.
+
+Called inside a run under [`Egress`](egress.md), it sends the request through the run's proxy, and `allow_local` has no effect, as [Blocked addresses](#blocked-addresses) describes.
 
 ```py {title="safe_download.py"}
 from pydantic_ai.models import safe_download
