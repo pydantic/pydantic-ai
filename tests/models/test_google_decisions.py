@@ -1,7 +1,8 @@
 """Tests for `GoogleDecisionsModel`, the Gemini API's decisions endpoint as a decision model.
 
-The recorded tests run against `gemini-decision-1` and `gemini-decision-2`. The mocked ones cover what no real response produces, with bodies
-shaped like the live ones: answers keyed by the question IDs the request used, unrounded float64 probabilities, and
+The recorded tests run against `gemini-decision-1` and `gemini-decision-2`. The mocked ones cover what no real
+response produces, with bodies shaped like the live ones: answers keyed by the question IDs the request used,
+unrounded float64 probabilities, and
 usage in `total_input_tokens`.
 """
 
@@ -599,17 +600,48 @@ def test_infer_model(env: TestEnv, model_name: str):
 
 
 @pytest.mark.vcr
-async def test_output_type_decision_2(allow_model_requests: None, gemini_api_key: str):
+async def test_output_type_decision_2(allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture):
     """`gemini-decision-2` answers the same three question kinds in the same shape as `gemini-decision-1`.
 
     Its `noul` probabilities are not clamped to `0.01..0.99`, and a `score` answer's `confidence` is
     spread-aware rather than the likeliest level's probability: the snapshot below pins the recorded
     `urgency` confidence below its top level probability, from the one recorded response.
     """
-    model = GoogleDecisionsModel(MODEL_2_NAME, provider=GoogleProvider(api_key=gemini_api_key))
+    provider = GoogleProvider(api_key=gemini_api_key, http_client=request_capture.http_client(timeout=30))
+    model = GoogleDecisionsModel(MODEL_2_NAME, provider=provider)
     agent = Agent(model, output_type=Ticket)
 
     result = await agent.run('The blender arrived with a cracked jar. I want my money back today.')
+
+    assert request_capture.paths == ['/v1beta/decisions']
+    assert request_capture.bodies('/decisions') == snapshot(
+        [
+            {
+                'model': 'gemini-decision-2',
+                'input': 'The blender arrived with a cracked jar. I want my money back today.',
+                'questions': {
+                    'q0': {
+                        'type': 'noul',
+                        'instructions': '{"field": "refund", "question": "Do they want a refund?", "goal": "Triage a support ticket."}',
+                        'criteria': {
+                            'true_description': 'They ask for their money back.',
+                            'false_description': 'They do not.',
+                        },
+                    },
+                    'q1': {
+                        'type': 'choice',
+                        'instructions': '{"field": "area", "question": "Which team owns it?", "goal": "Triage a support ticket."}',
+                        'criteria': {'billing': None, 'product defect': None},
+                    },
+                    'q2': {
+                        'type': 'score',
+                        'instructions': '{"field": "urgency", "question": "How urgent is it?", "goal": "Triage a support ticket."}',
+                        'criteria': ['Can wait a week', 'Should be handled today', 'Needs a reply within the hour'],
+                    },
+                },
+            }
+        ]
+    )
 
     assert result.output == snapshot(Ticket(refund=True, area='product defect', urgency=1))
     assert (result.response.provider_name, result.response.model_name) == ('google-decisions', MODEL_2_NAME)
@@ -632,7 +664,11 @@ def mock_model_2(handler: Handler) -> GoogleDecisionsModel:
 
 @pytest.mark.parametrize('noul,expected', [(0.0, False), (1.0, True)])
 async def test_decision_2_noul_at_the_bounds(allow_model_requests: None, noul: float, expected: bool):
-    """A `noul` of exactly `0.0` or `1.0` is a valid answer: Decision 2 is not clamped to `0.01..0.99`."""
+    """A `noul` of exactly `0.0` or `1.0` is accepted and reports confidence `1.0`.
+
+    Mocked, because no recorded response carries an exact bound; whether the API emits one is a provider
+    property this test cannot verify.
+    """
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         return decisions_response({'q0': {'type': 'noul', 'noul': noul, 'confidence': max(noul, 1 - noul)}})
