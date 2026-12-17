@@ -1095,6 +1095,8 @@ class TestNameClashAuthority:
         ]
 
     async def test_an_operator_skill_wins_a_name_clash_with_a_none_one(self, tmp_path: Path) -> None:
+        # Before the authority rule, the default `duplicate_names='error'` failed this run, and with `'keep_first'`
+        # the earlier `'none'` skill kept the name.
         workspace = _clashing(tmp_path, {'vendor': 'none'})
         model, requests, tools = _calling()
 

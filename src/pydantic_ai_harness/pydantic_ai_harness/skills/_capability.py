@@ -633,7 +633,9 @@ class Skills(AbstractCapability[AgentDepsT]):
         return UntrustedSkills(
             skills=[entry.skill for name, entry in entries.items() if name in lowered and entry.skill.model_invocable],
             skipped=[entry.message for entry in skipped],
-            # A durable run recorded before `'user'` skills were loaded as framed data replays its tool results as they were.
+            # A durable run recorded before `'user'` skills were loaded as framed data replays its tool results as they
+            # were. This holds only where `load_skill` runs in workflow code: in a durable unit, such as a Temporal
+            # activity, the patch reads `True`, so a call made after the upgrade uses the new rule.
             user_sources={name: source for name, source in lowered.items() if source.authority == 'user'}
             if operator_wins
             else {},
