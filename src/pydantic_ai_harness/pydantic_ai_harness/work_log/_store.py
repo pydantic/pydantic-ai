@@ -22,7 +22,7 @@ from typing import Generic, Literal, Protocol, TypeVar
 
 import anyio
 import anyio.to_thread
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceError
@@ -283,34 +283,28 @@ class _LogDirectory:
     """`path` with symlinks resolved, to check entry paths against."""
     seqs: dict[str, int] | None = None
     """`seq` by key digest, listed from the directory on the first append."""
-    unchecked: set[str] = field(default_factory=set[str])
-    """Digests of entries not listed as holding content: empty, or of a size the listing doesn't give.
-
-    A crash between creating an entry file and writing it leaves it empty, and an empty entry is not written.
-    """
+    unverified: set[str] = field(default_factory=set[str])
+    """Digests of the listed entries this store hasn't read since: a crash may have cut their write short."""
 
 
-async def _list_seqs(workspace: Workspace, directory: _LogDirectory) -> dict[str, int]:
-    """`seq` by key digest of the entries in `directory`, noting in `directory.unchecked` those not listed with content."""
-    seqs: dict[str, int] = {}
-    for entry in await workspace.list_dir(directory.path):
-        if (match := _ENTRY_FILE.fullmatch(entry.name)) is None:
-            continue
-        seqs[match[2]] = int(match[1])
-        if not entry.size:
-            directory.unchecked.add(match[2])
-    return seqs
+def _parse_entry(content: bytes) -> WorkLogEntry | None:
+    """The entry `content` holds, `None` if it isn't complete JSON, as a crash during its write leaves it."""
+    try:
+        return _ENTRY.validate_json(content)
+    except ValidationError as error:
+        if [detail['type'] for detail in error.errors()] == ['json_invalid']:
+            return None
+        raise
 
 
 async def _written_seq(workspace: Workspace, directory: _LogDirectory, seqs: dict[str, int], digest: str) -> int | None:
-    """The `seq` of the entry written under `digest`, `None` if there is none or its file is empty."""
+    """The `seq` of the entry written under `digest`, `None` if there is none or a crash cut its write short."""
     seq = seqs.get(digest)
-    if seq is None or digest not in directory.unchecked:
+    if seq is None or digest not in directory.unverified:
         return seq
-    # A size `stat` doesn't give either leaves the entry counted as written, so it is never overwritten.
-    if (await workspace.stat(posixpath.join(directory.path, f'{seq:08d}-{digest}.json'))).size == 0:
+    if _parse_entry(await workspace.read_bytes(posixpath.join(directory.path, f'{seq:08d}-{digest}.json'))) is None:
         return None
-    directory.unchecked.discard(digest)
+    directory.unverified.discard(digest)
     return seq
 
 
@@ -324,9 +318,9 @@ class WorkspaceWorkLogStore:
     each entry file is created `0600`, and a `.pydantic-ai-harness` owned by another user is refused, with
     `PermissionError` or, when `work-log` or `.gitignore` cannot be created in it, `WorkspaceError`. The store also
     refuses it when reading. The `Workspace` protocol has no append, so each entry is its own file, named after its
-    `seq` and its key's digest: idempotency is checked from file names, and from sizes for an entry that may be
-    empty. An entry file left empty, as a crash between creating and writing it can leave it, counts as not written:
-    `read` skips it, and the next append of its key writes it again under the same `seq`.
+    `seq` and its key's digest: idempotency is checked from file names. An entry file a crash left empty or cut
+    short counts as not written: `read` skips it, and the next append of its key writes it again under the same
+    `seq`, so the first append of a key already on disk reads its entry once.
 
     The store caches only file names and keys, never entries, for the 256 most recently used logs
     per workspace: `read` loads the files it returns, so a search reads every entry file, one round
@@ -389,7 +383,12 @@ class WorkspaceWorkLogStore:
             directory = await self._directory(workspace, log_id)
             seqs = directory.seqs
             if seqs is None:
-                seqs = directory.seqs = await _list_seqs(workspace, directory)
+                seqs = directory.seqs = {
+                    match[2]: int(match[1])
+                    for entry in await workspace.list_dir(directory.path)
+                    if (match := _ENTRY_FILE.fullmatch(entry.name)) is not None
+                }
+                directory.unverified = set(seqs)
             if (seq := await _written_seq(workspace, directory, seqs, digest)) is None:
                 seq = seqs.get(digest) or len(seqs) + 1
                 name = f'{seq:08d}-{digest}.json'
@@ -402,7 +401,7 @@ class WorkspaceWorkLogStore:
                 await restrict_metadata_dir(workspace, file=(WORK_LOG_DIR, file_name(log_id), name))
                 await workspace.write_bytes(path, _ENTRY.dump_json(WorkLogEntry(**record, seq=seq)))
                 seqs[digest] = seq
-                directory.unchecked.discard(digest)
+                directory.unverified.discard(digest)
             return seq
 
     async def read(
@@ -428,9 +427,9 @@ class WorkspaceWorkLogStore:
             name = posixpath.basename(path)
             if await workspace.realpath(path) != posixpath.join(directory.real_path, name):
                 raise WorkspaceError(f'`{self.locate(log_id)}{name}` in the workspace is a symlink, so it is not used.')
-            # An empty entry was cut short by a crash before its write, so it was never written.
-            if content := await workspace.read_bytes(path):
-                entries.append(_ENTRY.validate_json(content))
+            # An entry a crash cut short was never fully written.
+            if (entry := _parse_entry(await workspace.read_bytes(path))) is not None:
+                entries.append(entry)
         return entries
 
     async def _directory(self, workspace: Workspace, log_id: str) -> _LogDirectory:

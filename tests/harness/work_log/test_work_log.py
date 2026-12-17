@@ -14,7 +14,7 @@ from pathlib import Path
 import anyio
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import pydantic_ai_harness.work_log
 from pydantic_ai import Agent, RunContext, ToolOutput, ToolReturn
@@ -59,7 +59,6 @@ from pydantic_ai_harness.work_log import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.conftest import IsStr
 
-from ...workspace_fakes import RunOnlyWorkspaceBackend
 from .._recording_durability import RecordingDurability
 
 _CONVERSATION = 'conv'
@@ -131,6 +130,11 @@ def _returned(messages: Sequence[ModelMessage], tool_call_id: str) -> object:
 def _name(log_id: str) -> str:
     """The name a persistent store keeps `log_id`'s log under."""
     return hashlib.sha256(log_id.encode()).hexdigest()
+
+
+def _entry_name(seq: int, key: str) -> str:
+    """The file name a workspace store keeps the entry for `key` under."""
+    return f'{seq:08d}-{hashlib.sha256(key.encode()).hexdigest()[:16]}.json'
 
 
 async def _call_tools(
@@ -1531,19 +1535,16 @@ class TestWorkLogStores:
         assert [entry['key'] for entry in await cold.read(workspace, 'log', 1, 2)] == ['k1']
         assert await cold.append(workspace, 'log', _record('k3')) == 3
 
-    @pytest.mark.parametrize('shell', [False, True], ids=['native', 'shell'])
-    async def test_workspace_store_rewrites_an_entry_a_crash_left_empty(self, tmp_path: Path, shell: bool) -> None:
-        """A crash between truncating an entry file and writing it leaves it empty (#17604).
-
-        Over the shell-derived file operations a directory listing gives no sizes, so the store checks the entry itself.
-        """
-        backend = LocalWorkspaceBackend(tmp_path)
-        workspace = Workspace(RunOnlyWorkspaceBackend(backend) if shell else backend)
+    @pytest.mark.parametrize('kept', [0, 0.5], ids=['empty', 'truncated'])
+    async def test_workspace_store_rewrites_an_entry_a_crash_cut_short(self, tmp_path: Path, kept: float) -> None:
+        """A crash while an entry file is written leaves it empty or cut short (#17604)."""
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
         store = WorkspaceWorkLogStore()
         for key in ('k1', 'k2'):
             await store.append(workspace, 'log', _record(key))
-        directory = tmp_path / '.pydantic-ai-harness' / 'work-log' / _name('log')
-        (directory / f'00000002-{hashlib.sha256(b"k2").hexdigest()[:16]}.json').write_bytes(b'')
+        entry = tmp_path / '.pydantic-ai-harness' / 'work-log' / _name('log') / _entry_name(2, 'k2')
+        content = entry.read_bytes()
+        entry.write_bytes(content[: int(len(content) * kept)])
 
         cold = WorkspaceWorkLogStore()
         assert [entry['key'] for entry in await cold.read(workspace, 'log')] == ['k1']
@@ -1554,6 +1555,15 @@ class TestWorkLogStores:
             ('k1', 'result'),
             ('k2', 'retried'),
         ]
+
+    async def test_workspace_store_still_refuses_a_complete_entry_that_is_not_valid(self, tmp_path: Path) -> None:
+        """Only an entry that isn't complete JSON counts as cut short: one of the wrong shape still raises."""
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        await WorkspaceWorkLogStore().append(workspace, 'log', _record('k1'))
+        (tmp_path / '.pydantic-ai-harness' / 'work-log' / _name('log') / _entry_name(1, 'k1')).write_bytes(b'{}')
+
+        with pytest.raises(ValidationError):
+            await WorkspaceWorkLogStore().read(workspace, 'log')
 
     async def test_workspace_store_forget_drops_cached_names_and_keeps_the_entries(self, tmp_path: Path) -> None:
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
