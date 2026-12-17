@@ -26,7 +26,7 @@ from pydantic_ai import (
     ToolOutput,
     _deferred_capabilities,
 )
-from pydantic_ai._capability_loads import keep_revocations_after_processing
+from pydantic_ai._capability_loads import keep_loaded_state, keep_revocations_after_processing
 from pydantic_ai._deferred_capabilities import (
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -73,6 +73,7 @@ from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionTools
 from .capability_models import make_text_response
 from .conftest import IsDatetime
 from .continuation_utils import ScriptedContinuationModel, scripted_response
+from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 _REFUNDS_BLOCK = InstructionId(source=CapabilityInstructionSource(id='refunds'))
 _WITHDRAWN = InstructionDeltaPart(id=_REFUNDS_BLOCK, content=None)
@@ -2229,6 +2230,106 @@ async def test_a_revocation_survives_a_compaction_that_drops_its_record() -> Non
     assert all('refund_status' in tools for tools in resumed.tools)
     assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
     assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}
+
+
+@dataclass
+class _CompactKeepingTheLoad(AbstractCapability[object]):
+    """Asks for compaction on the run's first request, and summarizes the first turn's prompt only.
+
+    It keeps the rest, the model's load of `refunds` included, but strips each revocation's record.
+    """
+
+    compacted: list[ModelMessage] = field(default_factory=lambda: [])
+
+    async def before_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step == 1:
+            ctx.request_compaction(reason='threshold')
+        return request_context
+
+    async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='Summary.')
+        kept = _without_revocation_parts(list(request.messages[1:]))
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *kept], part=part, handler='summarize')
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_revocation_a_compaction_drops_is_recorded_after_the_load_it_kept() -> None:
+    """A compaction that keeps the load and drops only the revocation gets the revocation back after that load.
+
+    Recorded ahead of the load, the history would read revoked and then loaded, so the model could use the capability.
+    """
+    agent = Script(['load_capability', 'close_for_good']).agent()
+    _with_unloading_tool(agent)
+    history = (await agent.run('Was I refunded?')).all_messages()
+
+    resumed = Script(['load_capability', 'refund_status'], skip=3)
+    second = await resumed.agent(_CompactKeepingTheLoad()).run('Again?', message_history=history)
+
+    returns = _tool_returns(second.new_messages())
+    assert returns['load_capability'] == (
+        "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again."
+    )
+    assert returns['refund_status'] == _REFUSED_FOR_GOOD
+    assert resumed.catalogs == [[]] * 3
+    messages = second.all_messages()
+    assert any(isinstance(part, CompactionPart) for part in messages[0].parts)
+    assert parse_loaded_capabilities(messages) == set()
+    assert code_unloaded_capability_ids(messages) == {'refunds': False}
+    assert _records(messages) == [_REVOKE]
+    loaded_at = next(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, LoadCapabilityReturnPart) for part in message.parts)
+    )
+    assert messages[loaded_at + 1].parts == [_REVOKE]
+    # Recorded once, by the compaction, so the model is told of it in the same place on every request after it.
+    told_at = {
+        next(
+            (index, position)
+            for index, message in enumerate(request)
+            for position, part in enumerate(message.parts)
+            if isinstance(part, UserPromptPart)
+            and "Capability 'refunds' was unloaded and is no longer available." in str(part.content)
+        )
+        for request in resumed.seen
+    }
+    assert told_at == {(loaded_at, 3)}
+
+
+def test_a_compaction_that_keeps_the_load_gets_the_revocation_back_after_it() -> None:
+    """Compaction records a lost revocation after the last load of the capability it kept, not ahead of it.
+
+    Not a VCR test: it pins the position over a hand-built compacted history, which a recorded provider run can't be
+    made to produce.
+    """
+    load = CapabilityLoadDeltaPart(loaded=['refunds'])
+    revoke = CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)
+    prompt = ModelRequest(parts=[UserPromptPart('Again?')])
+    original: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Was I refunded?')]),
+        make_text_response('ok'),
+        ModelRequest(parts=[load]),
+        make_text_response('loaded'),
+        ModelRequest(parts=[revoke]),
+        make_text_response('closed'),
+        prompt,
+    ]
+    summary = ModelRequest(parts=[CompactionPart(content='Summary.')])
+    compacted: list[ModelMessage] = [summary, *original[2:4], original[5], prompt]
+
+    kept = keep_loaded_state(original, compacted, kept_from=1, deferred_ids={'refunds'})
+
+    assert [message.parts for message in kept] == [
+        summary.parts,
+        [load],
+        [revoke],
+        *(message.parts for message in compacted[2:]),
+    ]
+    assert code_unloaded_capability_ids(kept) == {'refunds': False}
+    assert parse_loaded_capabilities(kept) == set()
+    assert keep_loaded_state(original, kept, kept_from=1, deferred_ids={'refunds'}) == kept
 
 
 async def test_a_client_load_does_not_end_a_revocation_in_the_server_history() -> None:

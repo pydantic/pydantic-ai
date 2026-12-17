@@ -242,19 +242,20 @@ def keep_capability_revocations(
     index: int,
     deferred_ids: Collection[str] | None,
 ) -> list[ModelMessage]:
-    """Record again at *index* each revocation *compacted* lost from *original*.
+    """Record again at *index*, or after the last load of its capability *compacted* kept, each revocation it lost.
 
     A revocation is an application's unload with `reloadable=False`, which only the application can end, so it
     outlives the history that recorded it: a compaction that drops its record must not let the model load the
     capability again. Each is recorded again as a `CapabilityLoadDeltaPart(unloaded=[...], reloadable=False)` of its
     own, with the `_prepared_tools` its latest unload recorded, for a capability in *deferred_ids* (`None` keeps
-    every one). A no-op when nothing was lost, including on its
-    own result.
+    every one). A compaction can keep a load and drop the revocation that ended it, so the record goes after that
+    load if it's past *index*: ahead of it, the history would read as revoked and then loaded again. A no-op when
+    nothing was lost, including on its own result.
     """
     revocations = _lost_revocations(original, compacted, deferred_ids=deferred_ids)
     if not revocations:
         return compacted
-    return [*compacted[:index], ModelRequest(parts=[*revocations]), *compacted[index:]]
+    return _record_revocations(compacted, revocations, index=index)
 
 
 def _lost_revocations(
@@ -288,24 +289,33 @@ def keep_revocations_after_processing(
     A processor that trims or rewrites the history is the application's choice, but a revocation must outlive it like
     it outlives a compaction, or the model could load the capability again. The record goes right after the message
     holding the latest compaction part, or else at the start, and in any case after the last load of a revoked
-    capability the processor kept, so the history doesn't read as loading it again after the revocation. Unlike
-    compaction's records, it doesn't skip the requests after a provider's compaction in a response: the processor runs
-    on every request, and the record would go ahead of the new prompt while that is the last message and after it once
-    the model answered, moving the cached prefix. Sending the history merges it into the request after it, tool
-    results first, so it doesn't come between a tool call in that response and its result. When that load is in the request being
-    sent, which stays last, the record joins that request, after the load. A no-op when nothing was dropped,
-    including on its own result, so a processor that keeps dropping it gets it back in the same place on every
-    request.
+    capability the processor kept, as `keep_capability_revocations` places it. Unlike compaction's records, it doesn't
+    skip the requests after a provider's compaction in a response: the processor runs on every request, and the
+    record would go ahead of the new prompt while that is the last message and after it once the model answered,
+    moving the cached prefix. Sending the history merges it into the request after it, tool results first, so it
+    doesn't come between a tool call in that response and its result. A no-op when nothing was dropped, including on
+    its own result, so a processor that keeps dropping it gets it back in the same place on every request.
     """
     revocations = _lost_revocations(original, processed, deferred_ids=deferred_ids)
     if not revocations:
         return processed
-    revoked = {capability_id for part in revocations for capability_id in part.unloaded}
     compaction = latest_compaction_index(processed)
-    index = max(0 if compaction is None else compaction + 1, _after_last_load(processed, revoked))
-    if index == len(processed) and processed and isinstance(last := processed[-1], ModelRequest):
-        return [*processed[:-1], replace(last, parts=[*last.parts, *revocations])]
-    return [*processed[:index], ModelRequest(parts=[*revocations]), *processed[index:]]
+    return _record_revocations(processed, revocations, index=0 if compaction is None else compaction + 1)
+
+
+def _record_revocations(
+    messages: list[ModelMessage], revocations: list[CapabilityLoadDeltaPart], *, index: int
+) -> list[ModelMessage]:
+    """*messages* with *revocations* recorded at *index*, or later, after the last load of a revoked capability.
+
+    When that load is in the last message, the request being sent, which stays last, the records join it after the
+    load.
+    """
+    revoked = {capability_id for part in revocations for capability_id in part.unloaded}
+    index = max(index, _after_last_load(messages, revoked))
+    if index == len(messages) and messages and isinstance(last := messages[-1], ModelRequest):
+        return [*messages[:-1], replace(last, parts=[*last.parts, *revocations])]
+    return [*messages[:index], ModelRequest(parts=[*revocations]), *messages[index:]]
 
 
 def _after_last_load(messages: Sequence[ModelMessage], capability_ids: set[str]) -> int:
