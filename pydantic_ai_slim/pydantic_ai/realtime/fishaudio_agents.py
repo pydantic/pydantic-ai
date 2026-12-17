@@ -15,10 +15,11 @@ and Pydantic AI takes ownership of as much of the conversation as Fish Audio all
 - Client tools are workspace entities attached to the agent's published version and cannot be declared
   inline per session. By default the preflight *errors on mismatch* between the session's
   [`ToolDefinition`][pydantic_ai.tools.ToolDefinition]s and the live version's client tools; the opt-in
-  `fishaudio_agents_tool_sync='sync'` setting reconciles workspace tools (updating only Pydantic AI-owned
-  fields so provider-side settings like timeouts and mocks are preserved), verifies that the agent's draft
-  has no unrelated unpublished edits (`config_hash` check), and atomically publishes a new live version
-  using `expected_config_hash`.
+  `fishaudio_agents_tool_sync='sync'` setting reconciles workspace tools (keeping matching attached tools
+  unchanged, adopting a matching unattached client tool or creating a new tool where Fish Audio defaults
+  apply to provider-side settings such as `timeout_seconds`), verifies that the agent's draft has no
+  unrelated unpublished edits (`config_hash` check), and atomically re-points `tools.tool_ids` and
+  publishes a new live version using `expected_config_hash`.
 - Turn-taking, knowledge bases, and server-side webhook/MCP/system tools stay owned by
   the Fish Audio agent configuration (audio recording defaults to the agent's configuration and can be
   overridden per session via `fishaudio_agents_record_audio`).
@@ -1709,7 +1710,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             payload = owned_payloads[tool.name]
             existing_id = attached_client_ids.get(tool.name)
             if existing_id is not None:
-                remote = live_resolved.get(existing_id) or await self._fetch_tool_detail(existing_id)
+                remote = live_resolved.get(existing_id)
                 if remote is not None and not _tool_mismatches([tool], [remote]):
                     target_tool_ids.append(existing_id)
                     continue

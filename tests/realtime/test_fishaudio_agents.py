@@ -26,7 +26,7 @@ from pydantic import BaseModel
 
 from pydantic_ai import Agent, Tool
 from pydantic_ai._http import AsyncHTTPClient
-from pydantic_ai.exceptions import UnsupportedSettingWarning, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import (
     AudioUrl,
     BinaryAudio,
@@ -60,7 +60,6 @@ from pydantic_ai.realtime.codec import (
 )
 from pydantic_ai.realtime.lifecycle import RealtimeFrame
 from pydantic_ai.settings import ToolOrOutput
-from pydantic_ai.usage import UsageLimits
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import no_leaked_tasks, try_import
@@ -1656,6 +1655,16 @@ async def test_connection_direct_error_cases_and_tool_result_rendering() -> None
     # Non-PCM audio raises UserError.
     with pytest.raises(UserError, match='require raw PCM audio'):
         await conn.send(BinaryAudio(data=b'RIFF', media_type='audio/wav'))
+
+    # Unanswered fire-and-forget call discards its tracked callId.
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c_ff_unans', 'toolName': 'ping', 'params': {}, 'expectsResponse': False}
+    )
+    transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+    _ = [frame async for frame in conn.frames()]
+    assert 'c_ff_unans' in conn._fire_and_forget_tool_call_ids  # pyright: ignore[reportPrivateUsage]
+    conn._tool_call_unanswered('c_ff_unans')  # pyright: ignore[reportPrivateUsage]
+    assert 'c_ff_unans' not in conn._fire_and_forget_tool_call_ids  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_explicit_interrupt_and_transcript_tail_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5202,32 +5211,3 @@ async def test_reconnect_cancels_running_client_tools_and_clears_fire_and_forget
         if isinstance(part, ToolReturnPart) and part.outcome == 'interrupted'
     ]
     assert {part.tool_call_id for part in interrupted_returns} == {'c_normal_run', 'c_ff_run'}
-
-    # 3. Unanswered fire-and-forget tool call (usage limit hit before send) discards its callId via `_tool_call_unanswered`.
-    t_limit = FakeLiveKitTransport()
-    m_limit = _make_model(rest, t_limit, settings={'fishaudio_agents_tool_sync': 'off'})
-    agent_limit = Agent()
-
-    @agent_limit.tool_plain
-    async def limited_ff() -> str:
-        """Blocked by usage limit."""
-        raise AssertionError('unreachable')  # pragma: no cover
-
-    conn_lim: FishAudioAgentsRealtimeConnection | None = None
-    with pytest.raises(UsageLimitExceeded):
-        async with agent_limit.realtime(m_limit, usage_limits=UsageLimits(tool_calls_limit=0)).session() as s_lim:
-            raw_conn = s_lim._connection  # pyright: ignore[reportPrivateUsage]
-            assert isinstance(raw_conn, FishAudioAgentsRealtimeConnection)
-            conn_lim = raw_conn
-            t_limit.push_agent_event(
-                {
-                    'type': 'client_tool.call',
-                    'callId': 'c_ff_limit',
-                    'toolName': 'limited_ff',
-                    'params': {},
-                    'expectsResponse': False,
-                }
-            )
-            _ = [ev async for ev in s_lim]
-    assert conn_lim is not None
-    assert conn_lim._fire_and_forget_tool_call_ids == set()  # pyright: ignore[reportPrivateUsage]

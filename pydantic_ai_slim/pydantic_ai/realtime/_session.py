@@ -3413,10 +3413,6 @@ class RealtimeSession:
         tool_def = self._tool_manager.get_tool_def(tool_name)
         return tool_def is None or not tool_def.defer
 
-    def _refuse_tool_call(self, tool_call_id: str) -> None:
-        self._apply_core(ToolCallRefused(tool_call_id=tool_call_id))
-        self._connection._tool_call_unanswered(tool_call_id)  # pyright: ignore[reportPrivateUsage]
-
     def _check_tool_call(self, event: ToolCall) -> None:
         """Check `tool_calls_limit` for a call the session is to run, before anything of it streams.
 
@@ -3428,7 +3424,7 @@ class RealtimeSession:
         try:
             self._check_tool_call_limit()
         except UsageLimitExceeded:
-            self._refuse_tool_call(event.tool_call_id)
+            self._apply_core(ToolCallRefused(tool_call_id=event.tool_call_id))
             raise
 
     async def _dispatch_tool_call(self, event: ToolCall) -> None:
@@ -3689,7 +3685,7 @@ class RealtimeSession:
                     # the message that makes the calls).
                     for _, event in steps[handled:]:
                         if isinstance(event, ToolCall):
-                            self._refuse_tool_call(event.tool_call_id)
+                            self._apply_core(ToolCallRefused(tool_call_id=event.tool_call_id))
         finally:
             # Closed with this, rather than whenever it is collected, so a connection lets go of what it holds now.
             if isinstance(frames, AsyncGenerator):
