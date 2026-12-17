@@ -21,10 +21,11 @@ from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, replace
 
 from pydantic_ai._deferred_capabilities import LoadExchanges, code_unloaded_capability_ids, code_unloaded_prepared_tools
-from pydantic_ai._instructions import restated_lowered_instructions
+from pydantic_ai._instructions import loaded_instruction_id, restated_lowered_instructions
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CompactionPart,
+    InstructionDeltaPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessage,
@@ -242,15 +243,17 @@ def keep_capability_revocations(
     index: int,
     deferred_ids: Collection[str] | None,
 ) -> list[ModelMessage]:
-    """Record again at *index*, or after the last load of its capability *compacted* kept, each revocation it lost.
+    """Record again at *index*, or after the last load or withdrawal of its capability *compacted* kept, each revocation it lost.
 
     A revocation is an application's unload with `reloadable=False`, which only the application can end, so it
     outlives the history that recorded it: a compaction that drops its record must not let the model load the
     capability again. Each is recorded again as a `CapabilityLoadDeltaPart(unloaded=[...], reloadable=False)` of its
     own, with the `_prepared_tools` its latest unload recorded, for a capability in *deferred_ids* (`None` keeps
     every one). A compaction can keep a load and drop the revocation that ended it, so the record goes after that
-    load if it's past *index*: ahead of it, the history would read as revoked and then loaded again. A no-op when
-    nothing was lost, including on its own result.
+    load if it's past *index*: ahead of it, the history would read as revoked and then loaded again. It also goes
+    after the withdrawal of the capability's instructions its unload recorded, which the original record came after:
+    ahead of it, the instructions would read as out of scope already, so the withdrawal wouldn't be rendered and the
+    model would read them as still in effect. A no-op when nothing was lost, including on its own result.
     """
     revocations = _lost_revocations(original, compacted, deferred_ids=deferred_ids)
     if not revocations:
@@ -289,7 +292,7 @@ def keep_revocations_after_processing(
     A processor that trims or rewrites the history is the application's choice, but a revocation must outlive it like
     it outlives a compaction, or the model could load the capability again. The record goes right after the message
     holding the latest compaction part, or else at the start, and in any case after the last load of a revoked
-    capability the processor kept, as `keep_capability_revocations` places it. Unlike compaction's records, it doesn't
+    capability the processor kept, or the withdrawal of its instructions, as `keep_capability_revocations` places it. Unlike compaction's records, it doesn't
     skip the requests after a provider's compaction in a response: the processor runs on every request, and the
     record would go ahead of the new prompt while that is the last message and after it once the model answered,
     moving the cached prefix. Sending the history merges it into the request after it, tool results first, so it
@@ -306,32 +309,38 @@ def keep_revocations_after_processing(
 def _record_revocations(
     messages: list[ModelMessage], revocations: list[CapabilityLoadDeltaPart], *, index: int
 ) -> list[ModelMessage]:
-    """*messages* with *revocations* recorded at *index*, or later, after the last load of a revoked capability.
+    """*messages* with *revocations* recorded at *index*, or later, after the last load or withdrawal of a revoked capability.
 
-    When that load is in the last message, the request being sent, which stays last, the records join it after the
-    load.
+    When that load or withdrawal is in the last message, the request being sent, which stays last, the records join
+    it after it.
     """
     revoked = {capability_id for part in revocations for capability_id in part.unloaded}
-    index = max(index, _after_last_load(messages, revoked))
+    index = max(index, _after_last_anchor(messages, revoked))
     if index == len(messages) and messages and isinstance(last := messages[-1], ModelRequest):
         return [*messages[:-1], replace(last, parts=[*last.parts, *revocations])]
     return [*messages[:index], ModelRequest(parts=[*revocations]), *messages[index:]]
 
 
-def _after_last_load(messages: Sequence[ModelMessage], capability_ids: set[str]) -> int:
-    """The index right after the last message recording a load of one of *capability_ids*, or `0` when none does.
+def _after_last_anchor(messages: Sequence[ModelMessage], capability_ids: set[str]) -> int:
+    """The index right after the last message recording a load or withdrawal of one of *capability_ids*, or `0`.
 
     A load is a `load_capability` return for a call naming one, or a `CapabilityLoadDeltaPart` loading one, counted
-    whether or not it loaded anything then: once a revocation goes ahead of it, it would.
+    whether or not it loaded anything then: once a revocation goes ahead of it, it would. A withdrawal is the
+    `InstructionDeltaPart` withdrawing one's instructions, which its unload recorded ahead of the revocation: after
+    a revocation, the instructions are out of scope already, and the withdrawal isn't rendered, so the model would
+    read them as still in effect.
     """
     calls: dict[str, str] = {}
+    blocks = {loaded_instruction_id(capability_id) for capability_id in capability_ids}
     after = 0
     for index, message in enumerate(messages):
         for part in message.parts:
             if isinstance(part, LoadCapabilityCallPart) and part.capability_id is not None:
                 calls[part.tool_call_id] = part.capability_id
-            elif (isinstance(part, LoadCapabilityReturnPart) and calls.get(part.tool_call_id) in capability_ids) or (
-                isinstance(part, CapabilityLoadDeltaPart) and not capability_ids.isdisjoint(part.loaded)
+            elif (
+                (isinstance(part, LoadCapabilityReturnPart) and calls.get(part.tool_call_id) in capability_ids)
+                or (isinstance(part, CapabilityLoadDeltaPart) and not capability_ids.isdisjoint(part.loaded))
+                or (isinstance(part, InstructionDeltaPart) and part.content is None and part.id in blocks)
             ):
                 after = index + 1
     return after

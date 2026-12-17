@@ -188,6 +188,31 @@ def _records(messages: list[ModelMessage]) -> list[CapabilityLoadDeltaPart]:
     return [part for message in messages for part in message.parts if isinstance(part, CapabilityLoadDeltaPart)]
 
 
+def _tells_of_the_withdrawal_then_the_revocation(messages: list[ModelMessage]) -> bool:
+    """Whether *messages*, as a request sent them, tell the model `refunds`'s instructions were withdrawn, then revoked."""
+    texts = [str(part.content) for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+    withdrawn = [
+        index
+        for index, text in enumerate(texts)
+        if f'"{_REFUNDS_BLOCK}"' in text and 'This context has been withdrawn' in text
+    ]
+    revoked = [
+        index
+        for index, text in enumerate(texts)
+        if "Capability 'refunds' was unloaded and is no longer available." in text
+    ]
+    return len(withdrawn) == len(revoked) == 1 and withdrawn[0] < revoked[0]
+
+
+def _after_the_load_or_withdrawal(messages: list[ModelMessage]) -> int:
+    """The index right after the last message holding the model's load of `refunds` or the withdrawal of its block."""
+    return 1 + max(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, LoadCapabilityReturnPart) or part == _WITHDRAWN for part in message.parts)
+    )
+
+
 async def _loaded_history() -> list[ModelMessage]:
     """The history of a run in which the model loaded `refunds` and used its tool."""
     result = await Script(['load_capability', 'refund_status']).agent().run('Was I refunded?')
@@ -1039,12 +1064,31 @@ async def test_a_revocation_a_history_processor_drops_is_recorded_after_the_load
     assert parse_loaded_capabilities(messages) == set()
     assert code_unloaded_capability_ids(messages) == {'refunds': False}
     assert _records(messages) == [_REVOKE]
-    loaded_at = next(
-        index
-        for index, message in enumerate(messages)
-        if any(isinstance(part, LoadCapabilityReturnPart) for part in message.parts)
+    assert messages[_after_the_load_or_withdrawal(messages)].parts == [_REVOKE]
+
+
+async def test_a_revocation_a_history_processor_strips_is_recorded_after_the_withdrawal_of_the_instructions() -> None:
+    """The revocation goes back after the withdrawal of the capability's instructions, not between the load and it.
+
+    Ahead of the withdrawal, the model would be told of the revocation before the unload, and the instructions would
+    read as out of scope already, so the withdrawal might not be rendered and the model could read them as in effect.
+    """
+    first = Script(['load_capability', 'close_for_good'])
+    agent = first.agent()
+    _with_unloading_tool(agent)
+    history = (await agent.run('Was I refunded?')).all_messages()
+    assert history[4].parts[1:3] == [_WITHDRAWN, _REVOKE]
+
+    resumed = Script(['load_capability', 'refund_status', 'refund_status'], skip=3)
+    second = await resumed.agent(ProcessHistory[object](processor=_without_revocation_parts)).run(
+        'Again?', message_history=history
     )
-    assert messages[loaded_at + 1].parts == [_REVOKE]
+
+    assert [_tells_of_the_withdrawal_then_the_revocation(seen) for seen in resumed.seen] == [True] * 4
+    messages = second.all_messages()
+    assert code_unloaded_capability_ids(messages) == {'refunds': False}
+    assert _records(messages) == [_REVOKE]
+    assert messages[5].parts == [_REVOKE]
 
 
 async def test_a_revocation_a_history_processor_drops_after_a_providers_compaction_keeps_its_place() -> None:
@@ -2278,16 +2322,16 @@ async def test_a_revocation_a_compaction_drops_is_recorded_after_the_load_it_kep
     assert parse_loaded_capabilities(messages) == set()
     assert code_unloaded_capability_ids(messages) == {'refunds': False}
     assert _records(messages) == [_REVOKE]
-    loaded_at = next(
-        index
-        for index, message in enumerate(messages)
-        if any(isinstance(part, LoadCapabilityReturnPart) for part in message.parts)
-    )
-    assert messages[loaded_at + 1].parts == [_REVOKE]
-    # Recorded once, by the compaction, so the model is told of it in the same place on every request after it.
+    # The withdrawal of the capability's instructions the compaction kept is still rendered after it, ahead of the
+    # revocation.
+    assert [_tells_of_the_withdrawal_then_the_revocation(seen) for seen in resumed.seen] == [True] * 3
+    recorded_at = _after_the_load_or_withdrawal(messages)
+    assert messages[recorded_at].parts == [_REVOKE]
+    # Recorded once, by the compaction, so the model is told of it in the same place on every request after it: sending
+    # the history merges the record into the request holding the withdrawal, last.
     told_at = {
         next(
-            (index, position)
+            (index, position == len(message.parts) - 1)
             for index, message in enumerate(request)
             for position, part in enumerate(message.parts)
             if isinstance(part, UserPromptPart)
@@ -2295,7 +2339,7 @@ async def test_a_revocation_a_compaction_drops_is_recorded_after_the_load_it_kep
         )
         for request in resumed.seen
     }
-    assert told_at == {(loaded_at, 3)}
+    assert told_at == {(recorded_at - 1, True)}
 
 
 def test_a_compaction_that_keeps_the_load_gets_the_revocation_back_after_it() -> None:
