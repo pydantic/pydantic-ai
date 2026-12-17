@@ -37,7 +37,7 @@ from ._utils import (
 from .messages import (
     ToolReturn,
     _keeps_set_file_fields,  # pyright: ignore[reportPrivateUsage]
-    _validating_tool_args,  # pyright: ignore[reportPrivateUsage]
+    _validating_model_args,  # pyright: ignore[reportPrivateUsage]
 )
 
 if TYPE_CHECKING:
@@ -314,7 +314,7 @@ def function_schema(
     docstring_format: DocstringFormat = 'auto',
     require_parameter_descriptions: bool = False,
     attribute_docstrings: bool = True,
-    tool_args: bool = False,
+    from_model: bool = True,
 ) -> FunctionSchema:
     """Build a Pydantic validator and JSON schema from a tool function.
 
@@ -326,8 +326,9 @@ def function_schema(
         require_parameter_descriptions: Whether to require descriptions for all tool function parameters.
         schema_generator: The JSON schema generator class to use.
         attribute_docstrings: Whether a field's attribute docstring becomes its description in the JSON schema.
-        tool_args: Whether the arguments are a function tool's, which the model chooses. Their validators then
-            reset the `force_download` of each `FileUrl` in them, at any depth, as `sanitize_messages` does.
+        from_model: Whether the model chooses the arguments, as it does a tool's or an output function's. Their
+            validators then reset the `force_download` of each `FileUrl` in them, at any depth, as
+            `sanitize_messages` does.
 
     Returns:
         A `FunctionSchema` instance.
@@ -384,11 +385,11 @@ def function_schema(
     schema = gen_schema.clean_schema(schema)
     parameter_fields, definitions = _cleaned_fields(schema)
     schema_validator = _schema_validator(
-        schema, function, core_config, config_wrapper.plugin_settings, tool_args=tool_args
+        schema, function, core_config, config_wrapper.plugin_settings, from_model=from_model
     )
     json_schema = schema_generator().generate(schema)
     revalidator = _by_name_revalidator(
-        schema, function, core_config, config_wrapper.plugin_settings, tool_args=tool_args
+        schema, function, core_config, config_wrapper.plugin_settings, from_model=from_model
     )
     arguments = _ArgumentSchemas.of(schema, single_arg_name)
     json_parameter_serializers, json_kwargs_serializer = _argument_serializers(
@@ -495,11 +496,11 @@ def _schema_validator(
     core_config: core_schema.CoreConfig,
     plugin_settings: dict[str, object] | None,
     *,
-    tool_args: bool,
+    from_model: bool,
 ) -> SchemaValidator:
     """A validator for `function`'s arguments `schema`, which installed pydantic plugins observe.
 
-    For `tool_args`, it is a `_ToolArgsValidator`.
+    For arguments `from_model`, it is a `_ModelArgsValidator`.
     """
     # noinspection PyUnresolvedReferences
     validator = create_schema_validator(
@@ -513,18 +514,18 @@ def _schema_validator(
     )
     # PluggableSchemaValidator is api compatible with SchemaValidator
     schema_validator = cast(SchemaValidator, validator)
-    if not tool_args:
+    if not from_model:
         return schema_validator
-    # `_ToolArgsValidator` is only compatible with `SchemaValidatorProt`, its `validate_python` and `validate_json`,
-    # which are all that tool validation calls.
-    return cast(SchemaValidator, _ToolArgsValidator(schema_validator))
+    # `_ModelArgsValidator` is only compatible with `SchemaValidatorProt`, its `validate_python` and `validate_json`,
+    # which are all that tool and output validation call.
+    return cast(SchemaValidator, _ModelArgsValidator(schema_validator))
 
 
 @dataclass(frozen=True)
-class _ToolArgsValidator:
-    """A function tool's arguments validator, which validates with `_validating_tool_args` set.
+class _ModelArgsValidator:
+    """A validator of arguments the model chose, which validates with `_validating_model_args` set.
 
-    So each `FileUrl` in the arguments, which the model chose, has its `force_download` reset. A `ContextVar` set
+    So each `FileUrl` in the arguments has its `force_download` reset. A `ContextVar` set
     around the call rather than a schema of our own: a model or dataclass in the arguments validates with the
     validator its class already built, which no change to the arguments schema reaches, and a wrap validator around
     the arguments would read JSON arguments with Python's rules, which strict fields reject.
@@ -533,18 +534,18 @@ class _ToolArgsValidator:
     validator: SchemaValidator
 
     def validate_python(self, input: Any, **kwargs: Any) -> Any:
-        token = _validating_tool_args.set(True)
+        token = _validating_model_args.set(True)
         try:
             return self.validator.validate_python(input, **kwargs)
         finally:
-            _validating_tool_args.reset(token)
+            _validating_model_args.reset(token)
 
     def validate_json(self, input: str | bytes | bytearray, **kwargs: Any) -> Any:
-        token = _validating_tool_args.set(True)
+        token = _validating_model_args.set(True)
         try:
             return self.validator.validate_json(input, **kwargs)
         finally:
-            _validating_tool_args.reset(token)
+            _validating_model_args.reset(token)
 
 
 def _by_name_revalidator(
@@ -553,13 +554,13 @@ def _by_name_revalidator(
     core_config: core_schema.CoreConfig,
     plugin_settings: dict[str, object] | None,
     *,
-    tool_args: bool,
+    from_model: bool,
 ) -> SchemaValidator | None:
     """Build `FunctionSchema.revalidator` from the validated arguments' `schema`."""
     by_name_schema = _read_arguments_by_name(schema)
     if by_name_schema is None:
         return None
-    return _schema_validator(by_name_schema, function, core_config, plugin_settings, tool_args=tool_args)
+    return _schema_validator(by_name_schema, function, core_config, plugin_settings, from_model=from_model)
 
 
 def _read_arguments_by_name(schema: core_schema.CoreSchema) -> core_schema.CoreSchema | None:

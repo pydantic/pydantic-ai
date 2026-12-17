@@ -1774,6 +1774,23 @@ def test_tool_args_file_url_force_download_is_reset(force_download: ForceDownloa
     }
 
 
+def test_output_function_args_file_url_force_download_is_reset():
+    """An output function's arguments come from the model too, so a `FileUrl` in them gets `force_download=False`.
+
+    Not a VCR test, for the same reason as `test_tool_args_file_url_force_download_is_reset`.
+    """
+    file = {'url': 'https://example.com/image.png', 'force_download': 'allow-local'}
+
+    def call_output_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'images': [file]})])
+
+    def album_output(album: _ImageAlbum) -> list[ImageUrl]:
+        return album.images
+
+    agent = Agent(FunctionModel(call_output_tool), output_type=album_output)
+    assert agent.run_sync('Hello').output == [ImageUrl('https://example.com/image.png')]
+
+
 def test_tool_args_file_url_force_download_is_reset_on_revalidation():
     """Durable engines revalidate a tool's arguments after they cross a boundary, by alias or by name.
 
