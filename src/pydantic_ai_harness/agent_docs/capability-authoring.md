@@ -105,8 +105,8 @@ tool) rather than guessing -- a name is a public commitment once shipped.
 
 When a class or module is renamed, keep the old name working for at least one
 release: a renamed module keeps a shim package at its old path, and a renamed
-class keeps a module-level `__getattr__` alias, both emitting
-`HarnessDeprecationWarning` via the helpers in `src/pydantic_ai_harness/pydantic_ai_harness/_warn.py`.
+class keeps a module-level `__getattr__` alias, both emitting the
+`HarnessDeprecationWarning` defined in `src/pydantic_ai_harness/pydantic_ai_harness/_warn.py`.
 
 A root export shipped in a published release is a backward-compatibility commitment: do not move, rename, or break it.
 
@@ -442,9 +442,9 @@ Content:
 - Record structured content as JSON, never as a Python `repr` or `str()` of a dict: tool arguments as
   `call.args_as_json_str()`, other values through `pydantic_core.to_json`.
 - `content=` and `attributes=` are built even when nothing is recorded, so pass plain values. When
-  building a content value costs something or can raise, such as `str()` of an object a guard returned
-  or a serialized message, build it only `if ctx.trace_include_content` and pass `None` otherwise:
-  `content={'pydantic_ai.guardrail.replacement': str(replacement)} if ctx.trace_include_content else None`. Don't
+  building a content value costs something or can raise, such as serializing an object a guard returned
+  or a message, build it only `if ctx.trace_include_content` and pass `None` otherwise:
+  `content={'pydantic_ai.guardrail.arguments': to_json(args, fallback=str).decode()} if ctx.trace_include_content else None`. Don't
   test `span.is_recording()` for this: `record_decision` gives you no span, and a span records when the
   run is traced without content too.
 

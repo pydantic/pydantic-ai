@@ -53,6 +53,7 @@ from pydantic_ai_pax.runtime.permissions import (
     PROTECTED,
     PROTECTED_REASONS,
     PlainRequest,
+    approval_action,
     approval_handler,
     approval_question,
     approval_reason,
@@ -753,6 +754,14 @@ async def test_the_web_answerer_leaves_a_plain_managed_ask_to_the_person() -> No
     requests = DeferredToolRequests(approvals=[call], metadata={'c1': {'permissions': {'person_only': True}}})
     assert await ask_call_approvals(requests, approve) is None
     assert asked == []
+
+
+def test_a_plain_managed_ask_is_titled_as_a_tool_call() -> None:
+    """The web UI card names the tool, as it does a `require_tool_approval` hold, not "Allow a command?"."""
+    call = ToolCallPart('lookup', {'term': 'a'}, tool_call_id='c1')
+    requests = DeferredToolRequests(approvals=[call], metadata={'c1': {'permissions': {'person_only': True}}})
+    [request] = plain_requests(requests)
+    assert approval_action(request) == 'tool'
 
 
 async def test_a_denied_plain_ask_tells_the_model(tmp_path: Path) -> None:

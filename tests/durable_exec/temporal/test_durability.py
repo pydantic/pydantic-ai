@@ -19,6 +19,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -79,6 +80,7 @@ from pydantic_ai import (
     WebSearchUserLocation,
     XSearchTool,
 )
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai._ssrf import DownloadTooLargeError
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import WrapperAgent
@@ -98,12 +100,19 @@ from pydantic_ai.capabilities import (
     RetryOnModelErrors,
     SelectModel,
     SetToolMetadata,
+    Thinking,
     Toolset,
     WrapperCapability,
     XSearch,
     durable_operation,
 )
-from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    AgentNode,
+    CapabilityOrdering,
+    NodeResult,
+    WrapRunHandler,
+)
 from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.durable_exec._operation import (
     EventStreamHandlerParams,
@@ -171,7 +180,7 @@ from pydantic_ai.toolsets.abstract import AbstractToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceBackend, WorkspaceRef, WrapperWorkspace
-from pydantic_graph import GraphBuilder, StepContext
+from pydantic_graph import End, GraphBuilder, StepContext
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import FALLBACK_REWINDS, TOOLS_CHANGE_MID_RUN
 
@@ -3713,6 +3722,84 @@ async def test_durability_deadline_survives_replay(client: Client):
         (None, deadline),
         (None, deadline),
     ]
+
+
+# --- Each step of each run sees its own run's context ---
+
+
+_step_run_marker: ContextVar[str | None] = ContextVar('_step_run_marker', default=None)
+_step_scope_seen: list[tuple[str, str | None, bool]] = []
+
+
+@dataclass
+class _MarkRunInWrapRun(AbstractCapability[str]):
+    """Sets a context variable in `wrap_run`, and records what each node hook sees of it and of the run context."""
+
+    async def wrap_run(self, ctx: RunContext[str], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        _step_run_marker.set(ctx.deps)
+        return await handler()
+
+    async def before_node_run(self, ctx: RunContext[str], *, node: AgentNode[str]) -> AgentNode[str]:
+        current = get_current_run_context()
+        _step_scope_seen.append(
+            (ctx.deps, _step_run_marker.get(), current is not None and current.run_id == ctx.run_id)
+        )
+        return node
+
+
+async def _count_step(ctx: RunContext[str]) -> str:
+    return ctx.deps
+
+
+_step_scope_agent = Agent(
+    TestModel(call_tools=['_count_step']),
+    name='durability_step_scope',
+    deps_type=str,
+    toolsets=[FunctionToolset(tools=[_count_step], id='step_scope')],
+    capabilities=[_MarkRunInWrapRun(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class StepScopeWorkflow:
+    @workflow.run
+    async def run(self) -> tuple[list[tuple[str, str | None, bool]], list[str]]:
+        # The hooks run in the workflow, so each replay records what they see afresh.
+        _step_scope_seen.clear()
+        async with (
+            _step_scope_agent.iter('a', deps='A') as run_a,
+            _step_scope_agent.iter('b', deps='B') as run_b,
+        ):
+            runs = [run_a, run_b]
+            nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
+            while not all(isinstance(node, End) for node in nodes):
+                for index, agent_run in enumerate(runs):
+                    node = nodes[index]
+                    nodes[index] = node if isinstance(node, End) else await agent_run.next(node)
+        assert run_a.result is not None and run_b.result is not None
+        return list(_step_scope_seen), [run_a.result.output, run_b.result.output]
+
+
+async def test_durability_each_step_sees_its_own_run_with_two_runs_advanced_and_no_workflow_cache(client: Client):
+    """Two runs opened with `iter()` in one workflow and advanced in turn, with workflow caching off.
+
+    The worker evicts the workflow after each activity and replays it from history, so a step can end in another
+    `Context` than it began in. Each node hook of each run still sees its own run's context and the value its own
+    `wrap_run` set.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[StepScopeWorkflow],
+        plugins=[AgentPlugin(_step_scope_agent)],
+        max_cached_workflows=0,
+    ):
+        seen, outputs = await client.execute_workflow(
+            StepScopeWorkflow.run, id=f'step-scope-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+    assert len(outputs) == 2
+    # (deps, value its `wrap_run` set, whether its own run context is current) at every node hook of both runs.
+    assert {tuple(entry) for entry in seen} == {('A', 'A', True), ('B', 'B', True)}
 
 
 _selection_seen: list[tuple[int, str | None, str | None, str | None]] = []
@@ -11215,6 +11302,42 @@ async def test_temporal_workspace_restores_ref_and_replays_without_side_effects(
     assert before_replay == after_replay
 
 
+async def test_temporal_workspace_spans_are_recorded_once_in_the_activity(
+    client_with_logfire: Client, capfire: CaptureLogfire
+):
+    """A workspace call from a tool is traced in the tool's activity, and replaying the workflow traces nothing again."""
+    _workspace_probe_backends.clear()
+
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[WorkspaceProbeWorkflow],
+        plugins=[AgentPlugin(_workspace_probe_agent)],
+    ):
+        handle = await client_with_logfire.start_workflow(
+            WorkspaceProbeWorkflow.run,
+            id=f'{WorkspaceProbeWorkflow.__name__}-spans-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        await handle.result()
+        history = await handle.fetch_history()
+
+    def workspace_spans() -> list[tuple[str, str]]:
+        """Each workspace span's name and its parent's."""
+        spans = capfire.exporter.exported_spans_as_dict()
+        names = {span['context']['span_id']: span['name'] for span in spans}
+        return [
+            (span['name'], names[span['parent']['span_id']]) for span in spans if span['name'].startswith('workspace ')
+        ]
+
+    recorded = workspace_spans()
+    activity = 'RunActivity:agent__workspace_probe_agent__toolset__<agent>__call_tool'
+    assert recorded == [('workspace run', activity), ('workspace run', activity)]
+    replay = await Replayer(workflows=[WorkspaceProbeWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert workspace_spans() == recorded
+
+
 @workflow.defn
 class DecideDurableAgentWorkflow:
     @workflow.run
@@ -11270,6 +11393,56 @@ async def test_durability_decide_span_in_activity(
     # Without content an answer keeps its numbers, which a yes/no's answer is all of.
     assert attributes['pydantic_ai.decision.answers'] == '{"ship":{"type":"noul","noul":0.9}}'
     assert ('instructions' in attributes['pydantic_ai.decision.questions']) is include_content
+
+
+@dataclass
+class _ReplacedDesk(AbstractCapability[Any]):
+    """A capability whose `for_run` replaces it with a group, as Harness `Skills` does."""
+
+    async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        # A member with no toolset: Temporal refuses a toolset added at run time.
+        return CombinedCapability([Thinking()])
+
+
+replaced_desk_durable_agent = Agent(
+    TestModel(),
+    name='durability_replaced_desk_agent',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG), _ReplacedDesk(id='support')],
+)
+
+
+@workflow.defn
+class ReplacedDeskWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await replaced_desk_durable_agent.run(prompt)).output
+
+
+async def test_durability_run_span_records_a_capability_its_for_run_replaced(
+    allow_model_requests: None, client_with_logfire: Client, capfire: CaptureLogfire
+):
+    """The workflow's run span records the configured capability with the id the user gave it and what it became."""
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[ReplacedDeskWorkflow],
+        plugins=[AgentPlugin(replaced_desk_durable_agent)],
+    ):
+        await client_with_logfire.execute_workflow(
+            ReplacedDeskWorkflow.run, args=['Hello'], id=ReplacedDeskWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+
+    [run_span] = [
+        span
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['name'] == 'invoke_agent durability_replaced_desk_agent'
+    ]
+    capabilities = json.loads(run_span['attributes']['pydantic_ai.capabilities'])
+    [desk] = capabilities['pydantic_ai.capabilities.AbstractCapability']
+    assert desk['id'] == 'support'
+    assert desk['members'] == {
+        'pydantic_ai.capabilities.Thinking': [{'id': 'thinking', 'defer_loading': False, 'active': True}]
+    }
 
 
 _content_flags_seen: list[bool] = []
@@ -11570,7 +11743,7 @@ async def test_delta_event_handler_activity_breaks_replay_of_earlier_histories(
     """A delta event takes a handler activity of its own, so a history recorded without it fails replay with `TMPRL1100`.
 
     Pins the activity sequence these events produce today: changing it breaks replay of in-flight workflows the
-    same way again, which `docs/durable_execution/temporal.md` documents for the upgrades that introduced them.
+    same way again, which `docs/harness/temporal.md` documents for the upgrades that introduced them.
 
     The earlier history is recorded with the event left out of handler dispatch, which is the activity sequence
     the releases before it recorded, since they didn't emit it. Unsandboxed, so the patched dispatch is the one the
