@@ -170,7 +170,7 @@ from ..tools import (
 )
 from ..toolsets import AbstractToolset, AgentToolset
 from ..toolsets._deferred_capability_loader import capability_load_window, resolve_loaded_capability_instructions
-from ..toolsets._definition_gate import DefinitionGate, gate_catalogs
+from ..toolsets._definition_gate import DefinitionGate, gate_catalogs, unloaded_gate_names
 from ..toolsets._dynamic import (
     DynamicToolset,
     ToolsetFunc,
@@ -6077,11 +6077,15 @@ async def _reject_realtime_gated_tools(
     A standard run offers them through a gate tool and states their catalog as framed data in history. A session has
     no channel for that data, and the catalog must never reach it as instructions, so the gate tool would go out
     without the catalog that says which tools it calls. Rejected up front rather than advertising a tool the model
-    can't use.
+    can't use. That includes the tools of a deferred capability not yet loaded, which a model that takes new tools
+    mid-session (see `_realtime_deferred_capability_ids`) would otherwise be told it loaded without getting any of:
+    one the history loaded is listed here already.
     """
     # TODO(#14458): send the catalogs to a realtime session as framed data, and offer the gate tools.
-    if catalogs := await gate_catalogs(toolset, run_context):
-        namespaces = ', '.join(repr(group.name) for group, _, _ in catalogs)
+    names = [group.name for group, _, _ in await gate_catalogs(toolset, run_context)]
+    names += await unloaded_gate_names(toolset, run_context)
+    if names:
+        namespaces = ', '.join(repr(name) for name in names)
         raise exceptions.UserError(
             f'The tools of {namespaces} have definitions written below operator authority, which a realtime session '
             "can't offer: a standard run states their catalog as framed data in the message history, which a session "

@@ -380,6 +380,29 @@ async def gate_catalogs(
     return [] if gate is None else await gate.catalogs(ctx)
 
 
+async def unloaded_gate_names(toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT]) -> list[str]:
+    """The gate names of the deferred capabilities in `toolset` not yet loaded whose tools would get a gate tool.
+
+    Their tools aren't listed until the load, so `gate_catalogs` doesn't see them: see
+    `CapabilityOwnedToolset._unloaded_tools_get_gate` for what is known before it.
+    """
+    from ._capability_owned import CapabilityOwnedToolset, resolve_capability_id
+
+    owned: list[CapabilityOwnedToolset[AgentDepsT]] = []
+
+    def collect(candidate: AbstractToolset[AgentDepsT]) -> None:
+        if isinstance(candidate, CapabilityOwnedToolset):
+            owned.append(candidate)
+
+    toolset.apply(collect)
+    names: list[str] = []
+    for owned_toolset in owned:
+        if await owned_toolset._unloaded_tools_get_gate(ctx):  # pyright: ignore[reportPrivateUsage]
+            capability_id = resolve_capability_id(ctx, owned_toolset.capability)
+            names.append(GateGroup(capability_id, ctx.capabilities.get(capability_id), {}).name)
+    return names
+
+
 def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]) -> list[str]:
     """The names the model sees for `tool_defs`: a definition that gets a gate is its gate tool's, once per gate.
 
