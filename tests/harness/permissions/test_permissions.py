@@ -3717,7 +3717,7 @@ async def _decisions(
     person: _Person | None = None,
     review: Callable[[RunContext[None], ToolCallPart], Awaitable[bool]] | None = None,
 ) -> list[dict[str, object]]:
-    """Run `calls` with core instrumentation on, and return the `pydantic_ai.permissions.*` attributes of each tool span."""
+    """Run `calls` with instrumentation on, and return the `pydantic_ai.permissions.*` attributes of each tool span."""
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))

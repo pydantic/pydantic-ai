@@ -1045,15 +1045,26 @@ async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> No
     await agent.run('go')
 
     attrs = [
-        {key: value for key, value in (span.attributes or {}).items() if key.startswith('pydantic_ai.plan_mode.')}
+        (
+            span.name,
+            {key: value for key, value in (span.attributes or {}).items() if key.startswith('pydantic_ai.plan_mode.')},
+        )
         for span in exporter.get_finished_spans()
     ]
-    recorded = [item for item in attrs if item]
-    assert recorded == [
-        {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'write'},
-        {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'command'},
-        {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'delegate'},
-        {'pydantic_ai.plan_mode.decision': 'approve', 'pydantic_ai.plan_mode.action': 'exit'},
+    assert [(name, item) for name, item in attrs if item] == [
+        (
+            'execute_tool write_file',
+            {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'write'},
+        ),
+        ('execute_tool shell', {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'command'}),
+        (
+            'execute_tool delegate_task',
+            {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'delegate'},
+        ),
+        (
+            f'execute_tool {EXIT_PLAN_MODE_TOOL_NAME}',
+            {'pydantic_ai.plan_mode.decision': 'approve', 'pydantic_ai.plan_mode.action': 'exit'},
+        ),
     ]
 
 
