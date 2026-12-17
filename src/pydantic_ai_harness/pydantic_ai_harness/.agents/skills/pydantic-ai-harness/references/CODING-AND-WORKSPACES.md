@@ -46,7 +46,7 @@ except UserError as e:
   `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec) or a sandbox capability, or pass
   `workspace=` to `run()`. `working_dir=` with any other workspace fails the run at its start, whatever the order.
 - Set the directory with `working_dir=` or **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
-  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` warn and are **ignored**.
+  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` are removed.
 - `LocalWorkspace` needs a POSIX host and is not a sandbox.
   Commands inherit only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`; pass the rest with
   `LocalWorkspace('.', env={'GH_TOKEN': ...})`. Never pass `os.environ` (leaks LLM API keys to the
