@@ -289,7 +289,10 @@ def test_a_hello_from_an_older_build_reads_as_nothing_queued() -> None:
 async def test_cli_json_status_follows_the_session_and_clears_an_ended_wait(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """`pax sessions --json` reports each session's status, model, open wait and queue, and drops a wait once it ends."""
+    """`pax sessions --json` reports each session's status, model, open wait and queue, and drops a wait once it ends.
+
+    Not a VCR test: it makes no model request; it drives the live registry and the CLI in-process.
+    """
     queued = [0]
     host = PluginHost[None](name='peer', console=Console(file=io.StringIO()), settings={}, directory=lambda: tmp_path)
     session = LiveRuntime(live_id='a' * 32, host=host, running=lambda: True, queued=lambda: queued[0])
