@@ -118,10 +118,10 @@ def test_promote_single_tool_and_delegate_exclusion() -> None:
     # Pressing Ctrl+B again once already backgrounded finds nothing left in foreground.
     assert ui.promote() == 'No foreground tasks. /tasks opens the task inspector.'
 
-    # A single foreground tool that raced with completion returns the idle notice.
-    raced_calls = _StubCalls([('c2', 'run_command', False)], accept=False)
+    # A single foreground tool that raced with completion reports that tool already finished (with control bytes escaped).
+    raced_calls = _StubCalls([('c2', 'run_\x1b[31mcommand', False)], accept=False)
     ui_raced, _ = _tasks_with(raced_calls)
-    assert ui_raced.promote() == 'No foreground tasks. /tasks opens the task inspector.'
+    assert ui_raced.promote() == r'`run_\x1b[31mcommand` already finished.'
 
     # Non-backgroundable foreground task + single foreground tool -> backgrounds that single tool directly.
     calls3 = _StubCalls([('c3', 'run_command', False)])
@@ -306,7 +306,9 @@ async def test_background_picker_menu_and_actions(monkeypatch: pytest.MonkeyPatc
     assert ui_all.background_candidate(stale_task) == 'No foreground tasks. /tasks opens the task inspector.'
     assert ui_all.background_candidate(stale_gen_task) == 'No foreground tasks. /tasks opens the task inspector.'
     assert running_record.background is False
-    assert ui_all.background_candidate(stale_tool) == 'No foreground tasks. /tasks opens the task inspector.'
+    assert ui_all.background_candidate(stale_tool) == '`run_command` already finished.'
+    assert ui_all.background_all([stale_tool]) == '`run_command` already finished.'
+    assert ui_all.background_all([stale_tool, stale_tool]) == 'Foreground tool calls already finished.'
     assert ui_all.background_all([stale_task, stale_gen_task, stale_tool]) == (
         'No foreground tasks. /tasks opens the task inspector.'
     )
@@ -978,7 +980,8 @@ async def test_picker_does_not_promote_replacement_when_call_id_is_reused(
         [live_dup] = calls.live()
         assert isinstance(live_dup.run_id, str)
         assert live_dup == RunningCall('dup', 'dup_tool', False, run_id=live_dup.run_id)
-        assert 'No foreground tasks' in message
+        expected = '`dup_tool` already finished.' if choose == 'reused' else 'Foreground tool calls already finished.'
+        assert message == expected
 
         replacement_release.set()
         result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)

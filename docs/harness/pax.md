@@ -164,7 +164,9 @@ F4 (configurable in `/input`) then `m` switches new busy prompts between **after
 **next checkpoint**, after current tool work and before the next feasible model
 request. With older queued entries or a saved edit, choose **Steer/promote** at the
 next checkpoint or **Keep queue position** for after-turn delivery. Nothing silently
-falls back; commands keep their own routing. Held edits say
+falls back; commands keep their own routing. After an interrupted turn, consecutive
+plain queued prompts go into one turn as separate user parts, stopping at a command,
+`!` line, `$MODEL`/`+EFFORT` override, held edit, or hook cancellation. Held edits say
 **Editing - won't send while you edit it** and do not count as pending.
 See [Prompt area](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#prompt-area)
 for queue ordering, Save/requeue, and Stop editing.

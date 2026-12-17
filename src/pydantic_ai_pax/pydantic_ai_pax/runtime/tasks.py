@@ -337,6 +337,14 @@ class BackgroundCandidate:
     call: RunningCall | None = None
 
 
+def _nothing_backgrounded(candidates: Sequence[BackgroundCandidate]) -> str:
+    if candidates and all(candidate.kind == 'tool' for candidate in candidates):
+        if len(candidates) == 1:
+            return f'`{terminal_text(candidates[0].name, keep="")}` already finished.'
+        return 'Foreground tool calls already finished.'
+    return 'No foreground tasks. /tasks opens the task inspector.'
+
+
 class Tasks:
     """One session's view of the process's tasks, and the `TaskCatalog` plugins reach as `host.tasks`.
 
@@ -637,7 +645,7 @@ class Tasks:
             return message
         if self.calls is not None and candidate.call is not None and self.calls.background(candidate.call):
             return f'Moved `{candidate.name}` to background.'
-        return 'No foreground tasks. /tasks opens the task inspector.'
+        return f'`{terminal_text(candidate.name, keep="")}` already finished.'
 
     def background_all(self, candidates: Sequence[BackgroundCandidate]) -> str:
         """Move all `candidates` to the background and report what moved."""
@@ -657,7 +665,7 @@ class Tasks:
         if moved_tools:
             names = ', '.join(f'`{name}`' for name in moved_tools)
             return f'Moved {names} to background.'
-        return 'No foreground tasks. /tasks opens the task inspector.'
+        return _nothing_backgrounded(candidates)
 
     def _promote_tasks(self, running: Sequence[DelegationTask]) -> str:
         if not running:
@@ -677,9 +685,10 @@ class Tasks:
             return self._promote_tasks(running)
         if not any(record.backgroundable for record in running) and len(tools) == 1:
             call = tools[0]
+            clean_name = terminal_text(call.tool_name, keep='')
             if self.calls is not None and self.calls.background(call):
-                return f'Moved `{terminal_text(call.tool_name, keep="")}` to background.'
-            return 'No foreground tasks. /tasks opens the task inspector.'
+                return f'Moved `{clean_name}` to background.'
+            return f'`{clean_name}` already finished.'
         if self.request_picker is not None:
             status = self.request_picker()
             if status == 'opened':

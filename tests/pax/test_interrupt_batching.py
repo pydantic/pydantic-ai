@@ -807,6 +807,9 @@ class _TurnHookPlugin(Plugin[_TurnHookSettings]):
             return
         if self.settings.action == 'cancel':
             event.cancel('blocked by policy')
+        elif self.settings.action == 'cancel_once':
+            if _TURN_HOOK_STARTS.count(self.settings.target) == 1:
+                event.cancel('blocked once')
         elif self.settings.action == 'error':
             raise RuntimeError('hook failed')
         elif self.settings.action == 'blank':
@@ -1314,3 +1317,117 @@ async def test_batched_second_entry_hook_stop_preserves_second_and_third_in_orde
             ('default', ['first']),
             ('default', ['third']),
         ]
+
+
+async def test_batched_turn_start_end_contract_for_n_entries_and_cancelled_extra(tmp_path: Path) -> None:
+    # 1. Batch of 3 plain prompts fires 3 TurnStart events and 1 TurnEnd whose text joins all 3 with '\n'.
+    _TURN_HOOK_STARTS.clear()
+    _TURN_HOOK_ENDS.clear()
+    first_streaming = anyio.Event()
+    batch_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+
+    async def stream_batch(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield 'batched'
+        batch_done.set()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream_batch)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'batch.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='turn-hook',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': 'observe', 'target': ''},
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=False,
+    )
+    await shell.loader.load_all()
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'one', 'two', 'three')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await batch_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert seen_requests == [['start'], ['one', 'two', 'three']]
+    assert _TURN_HOOK_STARTS == ['start', 'one', 'two', 'three']
+    assert _TURN_HOOK_ENDS == [('cancelled', 'start'), ('completed', 'one\ntwo\nthree')]
+
+    # 2. A cancelled extra entry gets a TurnStart with no TurnEnd in turn 1, stays queued, then re-fires TurnStart later.
+    _TURN_HOOK_STARTS.clear()
+    _TURN_HOOK_ENDS.clear()
+    first_streaming2 = anyio.Event()
+    all_done2 = anyio.Event()
+    seen_requests2: list[list[object]] = []
+
+    async def stream_cancel_once(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests2.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests2) == 1:
+            yield 'first '
+            first_streaming2.set()
+            await anyio.sleep_forever()
+        yield f'reply {len(seen_requests2)}'
+        if len(seen_requests2) == 4:
+            all_done2.set()
+
+    shell2 = create_shell(
+        Agent(FunctionModel(stream_function=stream_cancel_once)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'cancel_once.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='turn-hook',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': 'cancel_once', 'target': 'two'},
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=False,
+    )
+    await shell2.loader.load_all()
+    async with _bound_editor(shell2) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell2.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming2.wait()
+            _queue(live, 'one', 'two', 'three')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_done2.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell2.close('eof')
+
+    assert seen_requests2 == [['start'], ['one'], ['two'], ['three']]
+    assert _TURN_HOOK_STARTS == ['start', 'one', 'two', 'two', 'three']
+    assert _TURN_HOOK_ENDS == [
+        ('cancelled', 'start'),
+        ('completed', 'one'),
+        ('completed', 'two'),
+        ('completed', 'three'),
+    ]

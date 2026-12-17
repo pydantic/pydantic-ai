@@ -9,7 +9,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
-from weakref import WeakKeyDictionary
 
 import anyio
 import anyio.lowlevel
@@ -404,7 +403,7 @@ class RunningCall:
     tool_name: str
     backgrounded: bool
     run_id: str | None = None
-    _token: object = field(default=None, init=False, repr=False, compare=False)
+    _token: object = field(default=None, repr=False, compare=False, kw_only=True)
 
 
 @dataclass
@@ -416,7 +415,7 @@ class _TrackedCall:
     tool_name: str
     scoped: ScopedTask[Any]
     token: object = field(default_factory=object)
-    request: asyncio.Event = field(default_factory=asyncio.Event)  # noqa: TID251
+    request: anyio.Event = field(default_factory=anyio.Event)
     backgrounded: bool = False
 
     @property
@@ -424,14 +423,13 @@ class _TrackedCall:
         return (self.run_id, self.call_id)
 
     def snapshot(self) -> RunningCall:
-        call = RunningCall(
+        return RunningCall(
             call_id=self.call_id,
             tool_name=self.tool_name,
             backgrounded=self.backgrounded,
             run_id=self.run_id,
+            _token=self.token,
         )
-        object.__setattr__(call, '_token', self.token)
-        return call
 
 
 class _CallRegistry:
@@ -457,7 +455,8 @@ class _CallRegistry:
             del self.entries[entry.key]
 
 
-_CALL_REGISTRIES: WeakKeyDictionary[RunningCalls, _CallRegistry] = WeakKeyDictionary()
+def _registry(calls: RunningCalls) -> _CallRegistry:
+    return calls._registry  # pyright: ignore[reportPrivateUsage]
 
 
 def _track_call(
@@ -467,11 +466,11 @@ def _track_call(
     handler: WrapToolExecuteHandler,
     args: dict[str, Any],
 ) -> _TrackedCall | None:
-    return _CALL_REGISTRIES[calls].track(run_id, call, handler, args)
+    return _registry(calls).track(run_id, call, handler, args)
 
 
 def _untrack_call(calls: RunningCalls, entry: _TrackedCall) -> None:
-    _CALL_REGISTRIES[calls].discard(entry)
+    _registry(calls).discard(entry)
 
 
 class RunningCalls:
@@ -480,24 +479,25 @@ class RunningCalls:
     Pass an instance to `BackgroundTools(calls=...)` so external code, such as a terminal shortcut,
     can promote a running call to a background task without cancelling or restarting it. Entries are
     scoped by `(run_id, call_id)` so concurrent runs sharing one handle stay isolated.
+
+    Not thread-safe: `live()` and `background()` must be called from the event loop thread running the agent.
     """
 
     def __init__(self) -> None:
-        _CALL_REGISTRIES[self] = _CallRegistry()
+        self._registry = _CallRegistry()
 
     def live(self) -> tuple[RunningCall, ...]:
         """Return a snapshot of each currently running eligible call."""
-        registry = _CALL_REGISTRIES[self]
-        return tuple(entry.snapshot() for entry in registry.entries.values() if not entry.scoped.task.done())
+        return tuple(entry.snapshot() for entry in self._registry.entries.values() if not entry.scoped.task.done())
 
     def background(self, call: RunningCall) -> bool:
         """Request that `call` move to the background; return `True` only on the first accepted request.
 
-        Returns `False` if `call` is unknown, from another `RunningCalls` handle, already backgrounded,
-        finished, or from a superseded invocation.
+        Must be called from the event loop thread running the agent (not thread-safe). Returns `False` if
+        `call` is unknown, from another `RunningCalls` handle, already backgrounded, finished, or from a
+        superseded invocation.
         """
-        registry = _CALL_REGISTRIES[self]
-        entry = registry.entries.get((call.run_id, call.call_id))
+        entry = self._registry.entries.get((call.run_id, call.call_id))
         if (
             entry is None or entry.backgrounded or entry.scoped.task.done() or entry.token is not call._token  # pyright: ignore[reportPrivateUsage]
         ):
@@ -619,6 +619,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         default_factory=dict[str, _TrackedCall], init=False, repr=False, compare=False
     )
     """Adopted foreground calls by their work ID, so teardown cancels any whose registry task never started."""
+    _cancelled_adopted: list[asyncio.Task[Any]] = field(
+        default_factory=list[asyncio.Task[Any]], init=False, repr=False, compare=False
+    )
+    """Adopted tasks cancelled in `_release` whose async cleanup still needs to be drained."""
     _completed: list[_Completion] = field(default_factory=list[_Completion], init=False, repr=False, compare=False)
     """Finished calls in completion order, not delivered yet: `after_node_run` takes them at the node boundary."""
     _failed: bool = field(default=False, init=False, repr=False, compare=False)
@@ -845,12 +849,16 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             if self.calls is not None:  # pragma: no branch
                 _untrack_call(self.calls, adopted)
             adopted.scoped.task.cancel()
+            self._cancelled_adopted.append(adopted.scoped.task)
 
-    def _release_settled(self, ctx: RunContext[AgentDepsT], *, all_adopted: bool = False) -> None:
-        """Release the reservations of calls whose work has settled, including a task cancelled before it ran."""
+    async def _release_settled(self, ctx: RunContext[AgentDepsT], *, all_adopted: bool = False) -> None:
+        """Release reservations of settled work and await cleanup of any cancelled adopted tasks."""
         for work_id, work in [*self._works.items()]:
             if work.state != 'running' or (all_adopted and work_id in self._adopted):
                 self._release(ctx, work_id)
+        if self._cancelled_adopted:
+            tasks, self._cancelled_adopted = self._cancelled_adopted, []
+            await cancel_and_drain(*tasks)
 
     def _background_run(
         self,
@@ -940,7 +948,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 self._requeue_in_dispatch_order(ctx)
                 # No later node will settle them, so a retry that exhausts its budget ends the run here.
                 self._settle(ctx)
-            self._release_settled(ctx)
+            await self._release_settled(ctx)
             return result
         self._deliver_completed(ctx)
         if self._started and isinstance(result, End):
@@ -954,21 +962,21 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 # end-of-run drain turns its follow-up into another model request.
                 await self._wait(ctx, until='first')
                 self._deliver_completed(ctx)
-        self._release_settled(ctx)
+        await self._release_settled(ctx)
         return result
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         try:
             return await handler()
         finally:
-            self._release_settled(ctx, all_adopted=True)
+            await self._release_settled(ctx, all_adopted=True)
 
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
-        self._release_settled(ctx, all_adopted=True)
+        await self._release_settled(ctx, all_adopted=True)
         return result
 
     async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
-        self._release_settled(ctx, all_adopted=True)
+        await self._release_settled(ctx, all_adopted=True)
         raise error
 
     async def _wait(self, ctx: RunContext[AgentDepsT], *, until: Literal['first', 'all']) -> bool:
@@ -1010,7 +1018,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     async def before_node_run(
         self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
     ) -> AgentNode[AgentDepsT]:
-        self._release_settled(ctx)
+        await self._release_settled(ctx)
         self._settle(ctx)
         # Keep only the results a pause could still take back, so a long run doesn't hold every delivered one.
         still_queued = {message.enqueue_id for message in ctx.pending_messages or ()}

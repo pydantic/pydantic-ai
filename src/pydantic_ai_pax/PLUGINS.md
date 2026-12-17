@@ -3455,6 +3455,9 @@ How to write a plugin, everything it can declare, and how to test it: see
 [Writing Pax plugins](docs/writing-plugins.md). Defining a plugin class checks it: a `scope`
 other than `'session'` or `'process'` raises `ValueError`, and a `Plugin[...]` settings argument
 that is not a pydantic `BaseModel` raises `TypeError`. Every moment's event but `TurnStart` is frozen.
+For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus each batched
+follow-up) and `on_turn_end` fires once with `TurnEnd.text` set to the accepted entries joined by
+`\n`; a cancelled extra entry stays queued and fires its own `TurnStart` again later.
 
 ## OpenAI- and Anthropic-compatible servers
 

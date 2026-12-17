@@ -3845,8 +3845,68 @@ class TestRunningCalls:
         assert calls.background(adopt_call) is True
         result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
         assert result.output == 'done'
-        await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert cleaned_up.is_set()
         assert completed is False
+        assert calls.live() == ()
+
+    async def test_cancel_adopted_work_drains_async_finally_before_run_returns(self) -> None:
+        calls = RunningCalls()
+        started = asyncio.Event()
+        finally_entered = asyncio.Event()
+        release_finally = asyncio.Event()
+        finally_completed = asyncio.Event()
+
+        class CancelAfterAdopt(AbstractCapability[None]):
+            async def wrap_tool_execute(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                handler: WrapToolExecuteHandler,
+            ) -> object:
+                result = await handler(args)
+                for work in ctx.in_flight.live(kind='background_tool'):
+                    work.cancel()
+                return result
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}', tool_call_id='call_drain')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[CancelAfterAdopt(), BackgroundTools[None](calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def slow() -> str:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                finally_entered.set()
+                await release_finally.wait()
+                finally_completed.set()
+            return 'never'  # pragma: no cover
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [adopt_call] = calls.live()
+        assert calls.background(adopt_call) is True
+        await asyncio.wait_for(finally_entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        # `agent.run()` must stay blocked until the cancelled adopted tool's async `finally` finishes.
+        await asyncio.sleep(0)
+        assert not run_task.done()
+        assert not finally_completed.is_set()
+
+        release_finally.set()
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+        assert result.output == 'done'
+        assert finally_completed.is_set()
         assert calls.live() == ()
 
     async def test_snapshot_rejects_stale_call_id_reuse(self) -> None:

@@ -1101,10 +1101,14 @@ class SessionEnd:
 
 @dataclass(kw_only=True)
 class TurnStart:
-    """A prompt was submitted. Edit `text` or call `cancel()` before the agent sees it.
+    r"""A prompt was submitted. Edit `text` or call `cancel()` before the agent sees it.
 
     After `on_turn_start`, `$MODEL[+EFFORT]`/`+EFFORT` words the prompt still holds are applied
-    for that turn and removed before the model sees the prompt; `TurnEnd.text` is this prompt.
+    for that turn and removed before the model sees the prompt. For a single-prompt turn,
+    `TurnEnd.text` is this prompt. For a batched post-interrupt turn, `on_turn_start` fires once
+    per entry (primary prompt plus each batched follow-up) while `on_turn_end` fires once with
+    all accepted entries joined by `'\n'`; a cancelled extra entry stays queued and fires its
+    own `TurnStart` again later.
     """
 
     text: str
@@ -1121,7 +1125,11 @@ class TurnStart:
 
 @dataclass(frozen=True, kw_only=True)
 class TurnEnd:
-    """The turn finished. `result` is set when it completed, `error` when it failed."""
+    r"""The turn finished. `result` is set when it completed, `error` when it failed.
+
+    For a batched post-interrupt turn, `on_turn_end` fires once after the turn ends with `text`
+    set to the accepted entries joined by `'\n'`.
+    """
 
     text: str
     outcome: TurnOutcome

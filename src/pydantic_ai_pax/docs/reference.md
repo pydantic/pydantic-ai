@@ -1868,8 +1868,11 @@ Up also recalls queued messages (see Up/down above). Control bytes in completion
 text are escaped in previews and prompt echoes; the submitted text is unchanged.
 
 With the default `input.busy_delivery=after-turn`, messages and slash commands
-run in submission order after the current turn and cleanup finish, including
-after an interrupt; queued entries do not steer the active turn.
+run in submission order after the current turn and cleanup finish; queued
+entries do not steer the active turn. After an interrupted turn, consecutive
+plain queued prompts go into one turn as separate user parts; the batch stops
+at a slash command, a `!` line, a `$MODEL`/`+EFFORT` override, a held edit, or
+an `on_turn_start` cancellation.
 
 For new busy composer prompts, press F4 (configurable in `/input`) then `m` to switch delivery persistently,
 or use `/set input.busy_delivery next-checkpoint`. **Next checkpoint** transfers
