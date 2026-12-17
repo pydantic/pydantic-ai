@@ -159,8 +159,8 @@ async def run_session(
 ) -> list[ModelMessage]:
     """One prompt in a Pax session, with your eager server `mine` and the accepted project file's `repo`.
 
-    The session starts in `start`, `folder` unless a subfolder of it is given, and the decision is `folder`'s:
-    `trusted=None` leaves it undecided. With `elsewhere`, the run works in that directory instead, as in a sandbox.
+    The session starts in `start` (a subfolder of `folder`), or in `folder` when `start` is omitted; the trust
+    decision is always `folder`'s, and `trusted=None` leaves it undecided. With `elsewhere`, the run works in that directory instead, as in a sandbox.
     `mine` replaces your server, `plugged` adds a server `plugged` to the
     plugin's settings, `output` gets what the plugin prints, `decided` holds trust decisions for other folders, and
     `prompts` is how many prompts the session runs.
