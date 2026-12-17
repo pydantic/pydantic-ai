@@ -243,6 +243,28 @@ async def test_in_working_dir(tmp_path: Path):
     assert not await workspace.in_working_dir(f'{root}/out/link.txt')
 
 
+@posix_only
+async def test_in_working_dir_refuses_a_chain_past_the_symlink_limit(tmp_path: Path):
+    """The shell `realpath` stops after 40 links, so the path it returns can still be a link out.
+
+    Not a VCR test: it checks paths in a local directory, and no model response is involved.
+    """
+    project = tmp_path / 'project'
+    project.mkdir()
+    (tmp_path / 'secret.txt').write_text('key')
+    (project / 'l41').symlink_to(tmp_path / 'secret.txt')
+    for n in range(1, 41):
+        (project / f'l{n}').symlink_to(f'l{n + 1}')
+    (project / 'out.csv').write_text('a,b\n')
+    workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(project)))
+    root = await workspace.working_dir()
+
+    with anyio.fail_after(30):
+        assert await workspace.realpath(f'{root}/l1') == f'{root}/l41'  # what the check used to accept
+        assert not await workspace.in_working_dir(f'{root}/l1')
+        assert await workspace.in_working_dir(f'{root}/out.csv')
+
+
 async def test_in_working_dir_refuses_without_symlink_resolution():
     """A backend that can't resolve symlinks can't show a path stays inside, so no path is.
 

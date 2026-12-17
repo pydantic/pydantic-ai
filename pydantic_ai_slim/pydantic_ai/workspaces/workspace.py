@@ -1088,7 +1088,10 @@ class Workspace(WorkspaceBackend):
         if not is_within(resolved, working_dir, sep=self.paths.sep):
             return None
         target = await self.realpath(resolved)
-        return target if is_within(target, working_dir, sep=self.paths.sep) else None
+        if not is_within(target, working_dir, sep=self.paths.sep):
+            return None
+        # Past the symlink limit, `realpath` keeps the rest as written, so the target can still be a link out.
+        return target if await self.realpath(target) == target else None
 
     async def write_text(self, path: str, content: str, *, encoding: str = 'utf-8') -> None:
         """Write text to a file."""
