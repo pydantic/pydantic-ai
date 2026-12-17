@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -33,7 +34,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import InContextCompaction, pin
 from pydantic_ai_harness.memory import MemorySnapshotPart
 from tests._inline_snapshot import snapshot
@@ -388,6 +389,41 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         with pytest.raises(UsageLimitExceeded, match='request_limit of 0'):
             await agent.run('next', message_history=history(), compact=True, usage_limits=UsageLimits(request_limit=1))
         assert recorder.compactions == []
+
+    async def test_reserves_the_record_request_against_a_shared_request_limit(self):
+        usage = RunUsage()
+        limits = UsageLimits(request_limit=2)
+        sent: list[str] = []
+        record_in_flight = asyncio.Event()
+        release = asyncio.Event()
+
+        async def compacting(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            last = messages[-1].parts[-1]
+            if isinstance(last, UserPromptPart) and '<compaction>' in str(last.content):
+                sent.append('record')
+                record_in_flight.set()
+                await release.wait()
+                return ModelResponse(parts=[TextPart('<summary>Searched.</summary>')])
+            sent.append('parent')
+            return ModelResponse(parts=[TextPart('done')])
+
+        def other(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('other')  # pragma: no cover
+            return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+        compacting_agent = Agent(FunctionModel(compacting), capabilities=[InContextCompaction()])
+        task = asyncio.create_task(
+            compacting_agent.run('Book it.', message_history=history(), compact=True, usage=usage, usage_limits=limits)
+        )
+        await record_in_flight.wait()
+
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 2'):
+            await Agent(FunctionModel(other)).run('hi', usage=usage, usage_limits=limits)
+        release.set()
+        await task
+
+        assert sent == ['record', 'parent']
+        assert usage.requests == 2
 
     async def test_declines_when_the_turn_holds_a_provider_compaction(self):
         recorder = Recorder()
