@@ -1183,7 +1183,7 @@ elements below is still added.
 
 The messages fill the template as a transcript rendered by
 [`render_history_as_data`](https://pydantic.dev/docs/ai/capabilities/custom/#handing-a-conversation-to-another-model),
-with one `<transcript_entry>` element per part (user prompt, system prompt, response text, tool
+with one `<part>` element per part (user prompt, system prompt, response text, tool
 call, tool return), tagged with its `role` and `step`, for tool calls and returns the `tool` and
 `call_id`, and, where it speaks for someone, its `authority`. The summarizer's `instructions` are
 followed by `HISTORY_AS_DATA_NOTE`, which tells it how to read those elements. Retry feedback (the

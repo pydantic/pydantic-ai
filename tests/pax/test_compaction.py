@@ -187,9 +187,9 @@ async def test_compact_sends_the_history_and_focus_to_the_summariser(focus: str)
     notice = await plugin.commands.execute_async(f'/compact {focus}')
     prompt = summary_prompt(requests)
     assert (
-        '<transcript_entry role="user" step="0" authority="user">hello there</transcript_entry>\n'
-        f'<transcript_entry role="assistant" step="1">{REPLY}</transcript_entry>\n'
-        '<transcript_entry role="user" step="1" authority="user">and again</transcript_entry>'
+        '<part role="user" step="0" authority="user">hello there</part>\n'
+        f'<part role="assistant" step="1">{REPLY}</part>\n'
+        '<part role="user" step="1" authority="user">and again</part>'
     ) in prompt
     if focus:
         assert prompt.endswith(f'Give particular weight to: {focus}')
