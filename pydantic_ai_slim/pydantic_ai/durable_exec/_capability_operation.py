@@ -7,7 +7,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, Concatenate, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints, overload
 from weakref import WeakKeyDictionary
 
 from pydantic_ai._enqueue import RecordedSideEffects
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
 ResultT = TypeVar('ResultT')
+CapabilityT = TypeVar('CapabilityT', bound=AbstractCapability[Any])
 P = ParamSpec('P')
 A = TypeVar('A', bound=Awaitable[Any])
 
@@ -471,7 +472,7 @@ class _DurableOperationMarker:
     _: KW_ONLY
     function: Callable[..., Awaitable[Any]]
     base_hook: bool = False
-    when: Callable[[Any], bool] | None = None
+    when: Callable[[AbstractCapability[Any]], bool] | None = None
 
 
 Marker = _DurableOperationMarker
@@ -613,9 +614,17 @@ def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
     return ctx is not None and durable_operation_dispatch(ctx, capability, marker.name) is not None
 
 
+@overload
+def durable_operation(name: str, *, when: None = None) -> Callable[[Callable[P, A]], Callable[P, A]]: ...
+
+
+@overload
 def durable_operation(
-    name: str, *, when: Callable[[Any], bool] | None = None
-) -> Callable[[Callable[P, A]], Callable[P, A]]:
+    name: str, *, when: Callable[[CapabilityT], bool]
+) -> Callable[[Callable[Concatenate[CapabilityT, P], A]], Callable[Concatenate[CapabilityT, P], A]]: ...
+
+
+def durable_operation(name: str, *, when: Callable[[Any], bool] | None = None) -> Callable[..., Any]:
     """Declare an async capability method as a durable operation.
 
     The method keeps its original signature. During a run with a durability capability, calls
@@ -668,7 +677,11 @@ def durable_operation(
                 )
                 return target
             raise TypeError('`durable_operation` can only decorate async methods')
-        marker = Marker(name=name, function=cast(Callable[..., Awaitable[Any]], target), when=when)
+        marker = Marker(
+            name=name,
+            function=cast(Callable[..., Awaitable[Any]], target),
+            when=when,
+        )
 
         @wraps(target)
         async def decorated(self: AbstractCapability[Any], *args: Any, **kwargs: Any) -> Any:

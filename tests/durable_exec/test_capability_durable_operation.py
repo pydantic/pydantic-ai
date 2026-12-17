@@ -4709,7 +4709,10 @@ async def test_disabled_operation_on_same_id_replacement_runs_inline() -> None:
         def __init__(self, enabled: bool):
             self.enabled = enabled
 
-        @durable_operation('work', when=lambda self: self.enabled)
+        def is_enabled(self) -> bool:
+            return self.enabled
+
+        @durable_operation('work', when=is_enabled)
         async def work(self, ctx: RunContext[Any]) -> bool:
             return self.enabled
 
@@ -4721,3 +4724,7 @@ async def test_disabled_operation_on_same_id_replacement_runs_inline() -> None:
     durability = RecordingDurability.from_agent(agent)
     assert durability is not None
     assert not any('__capability__' in name for name, _ in durability.calls)
+
+    disabled = Agent(TestModel(), name='disabled', capabilities=[Switch(False), RecordingDurability()])
+    with pytest.raises(UserError, match='did not bind'):
+        await disabled.run('go', capabilities=[Switch(True)])

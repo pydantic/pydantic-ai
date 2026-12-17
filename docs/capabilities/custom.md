@@ -1590,6 +1590,39 @@ class Summaries(AbstractCapability):
 agent = Agent(TestModel(), capabilities=[Summaries()])
 ```
 
+Use `when=` to register an operation only for instances that need it. The synchronous predicate must depend only on stable configuration. When it returns `False`, calls run inline.
+
+```python
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.models.test import TestModel
+
+
+class Greeting(AbstractCapability):
+    id = 'greeting'
+
+    def __init__(self, *, timestamped: bool):
+        self.timestamped = timestamped
+
+    def needs_clock(self) -> bool:
+        return self.timestamped
+
+    @durable_operation(name='greet', when=needs_clock)
+    async def greet(self, ctx: RunContext) -> str:
+        from datetime import UTC, datetime
+
+        return f'Hello at {datetime.now(UTC)}' if self.timestamped else 'Hello'
+
+    async def before_run(self, ctx: RunContext) -> None:
+        assert (await self.greet(ctx)).startswith('Hello')
+
+
+agent = Agent(TestModel(), capabilities=[Greeting(timestamped=False)])
+agent.run_sync('Hi')
+```
+
+A per-run replacement with the same `id` can disable a registered operation and run it inline. Enabling an operation that wasn't registered raises `UserError` in a durable run.
+
 Mark each operation method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names and must remain stable, while the Python method can be freely renamed. When a durability capability is bound, calling the method during a run dispatches it through that engine. Without durability, the same call awaits the original method directly. Only the capabilities the run holds dispatch: one that another capability keeps in a field, like a compaction strategy, runs its operations directly, even when it shares its `id` with a capability the run holds. A [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] that keeps the `id` of the capability it wraps, as it does by default, stands in for it: the wrapped capability's operations dispatch as the wrapper, with the wrapper's authority, so a wrapper lowered with `with_authority('none')` stays lowered inside the durable unit. A wrapper given an `id` of its own, or one that declares durable operations of its own, runs the wrapped capability's operations directly; dispatching them in the second case is tracked in [#17048](https://github.com/pydantic/pydantic-ai/issues/17048).
 
 Inside a durable container, a capability added by `run(capabilities=...)` or `override(capabilities=...)` with unbound operations raises a `UserError`. Attach it when constructing the agent. On [Prefect](../harness/prefect.md), [AWS Lambda](../harness/aws-lambda.md), [Absurd](../harness/absurd.md) and [pgtask](../harness/pgtask.md), a replacement can reuse the agent's bound operations if it keeps the same `id` and operation implementations. The wrapper rules above still apply. Engines that register units up front reject per-run capabilities with durable operations even under the same `id`.
@@ -1714,8 +1747,6 @@ A run inside the durable workflow or flow asks the capabilities it adds too: tho
 Prefer this over raising from a hook. A `for_agent` that looks for a durability capability among its siblings can't see a deprecated wrapper agent such as `TemporalAgent`, and can't tell whether a run that adds the capability is inside the workflow. A `before_run` refusal never runs for an [on-demand capability](on-demand.md) the model loads mid-run, while `durable_unsupported_reason` was asked when the agent was built.
 
 ### Running a nested capability's operations
-
-Use `@durable_operation("summarize", when=needs_summary)` when only some instances need a durable operation. The synchronous predicate receives the capability and must depend only on stable configuration. If false, the method runs inline without registration.
 
 A capability that holds another capability, such as a tiered compactor holding a summarizer, may need to record the nested work itself. Check whether the child [declares durable operations][pydantic_ai.durable_exec.declares_durable_operations] and whether the parent [has operations bound for this run][pydantic_ai.durable_exec.has_bound_durable_operations]. If a fallback changed the request model, use [`ctx.for_model_request()`][pydantic_ai.tools.RunContext.for_model_request] with the effective settings so the worker uses the same model.
 
