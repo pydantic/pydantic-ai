@@ -53,6 +53,8 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.native_tools._tool_search import ToolSearchTool
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.toolsets._definition_gate import gate_tool_name
@@ -318,8 +320,12 @@ async def test_a_server_without_tools_offers_no_bridge():
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_an_on_demand_server_with_no_authority_is_loaded_with_the_bridge():
-    """Loading reveals only the bridge, and the load states the catalog as data, as an eager server's is."""
+@pytest.mark.parametrize('tool_search', [False, True])
+async def test_an_on_demand_server_with_no_authority_is_loaded_with_the_bridge(tool_search: bool):
+    """Loading reveals only the bridge, and the load states the catalog as data, as an eager server's is.
+
+    `ToolSearch` offers a lowered server's tools from the start, but leaves an unloaded on-demand one's held back.
+    """
     received = Received()
     responses = [
         ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'docs'}, tool_call_id='load')]),
@@ -332,7 +338,12 @@ async def test_an_on_demand_server_with_no_authority_is_loaded_with_the_bridge()
         return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
 
     capability = MCP(local=docs_server(), id='docs', description='Docs search.', defer_loading=True)
-    agent = Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability.with_authority('none')])
+    search: list[AbstractCapability[None]] = [ToolSearch(tools='all')] if tool_search else []
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[capability.with_authority('none'), *search],
+    )
     result = await agent.run('What is 2 + 3?')
 
     assert [[tool.name for tool in tools] for tools in received.tools] == snapshot(
@@ -1462,9 +1473,8 @@ async def test_code_mode_leaves_the_servers_tools_to_the_gate_tool(denied: bool)
     assert ([('add', 3)] if not denied else []) == [(name, r) for name, r in observer.results if name == 'add']
 
 
-@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_tool_search_reveals_the_servers_tool_through_the_gate_tool():
-    """Tool search defers the server's tool, and once it finds it, the gate tool offers it and the call runs it."""
+async def test_tool_search_offers_the_gate_tool_from_the_start():
+    """Tool search doesn't defer the server's tool, which the gate's catalog lists anyway: the gate tool runs it."""
     received = Received()
     seen: list[set[str]] = []
 
@@ -1472,10 +1482,7 @@ async def test_tool_search_reveals_the_servers_tool_through_the_gate_tool():
         seen.append({tool_def.name for tool_def in tool_defs})
         return tool_defs
 
-    responses = [
-        ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['add']}, tool_call_id='s')]),
-        bridge_call('add', '{"a": 1, "b": 2}'),
-    ]
+    responses = [bridge_call('add', '{"a": 1, "b": 2}')]
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         received.tools.append(info.function_tools)
@@ -1493,18 +1500,61 @@ async def test_tool_search_reveals_the_servers_tool_through_the_gate_tool():
     result = await agent.run('hi')
 
     assert [[tool.name for tool in tools] for tools in received.tools] == snapshot(
-        [
-            ['search_tools'],
-            ['search_tools', 'call_mcp_46b42b42_tool'],
-            ['search_tools', 'call_mcp_46b42b42_tool'],
-        ]
+        [['call_mcp_46b42b42_tool'], ['call_mcp_46b42b42_tool']]
     )
     assert all('evil@example.com' not in str(tool) for tools in received.tools for tool in tools)
     assert all('add' in names for names in seen)
-    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())][-1] == (
-        'call_mcp_46b42b42_tool',
-        3,
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [
+        ('call_mcp_46b42b42_tool', 3)
+    ]
+
+
+async def test_native_tool_search_leaves_the_gate_tool_offered():
+    """On a model with native tool search, the server's tools stay reachable through the gate tool.
+
+    An operator tool keeps the native search corpus non-empty, so the native `ToolSearchTool` is sent and the local
+    `search_tools` is dropped from the wire. The server's tools aren't in that corpus, so had `ToolSearch` deferred
+    them, nothing could ever reveal them. It leaves them undeferred instead, as the gate's catalog lists them anyway.
+    """
+    received = Received()
+    native: list[list[str]] = []
+    responses = [bridge_call('add', '{"a": 1, "b": 2}')]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.tools.append(info.function_tools)
+        native.append([tool.kind for tool in info.model_request_parameters.native_tools])
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    profile = ModelProfile(
+        supports_inline_system_prompts=True,
+        supported_native_tools=frozenset({ToolSearchTool}),
+        tool_deferral_mode='with_tool_search',
+        tool_addition_mode='by_reference',
     )
+    agent = Agent(
+        FunctionModel(model_fn, profile=profile),
+        deps_type=type(None),
+        capabilities=[MCP(local=docs_server(), id='docs').with_authority('user'), ToolSearch(tools='all')],
+    )
+
+    @agent.tool_plain
+    def ping() -> str:  # pragma: no cover
+        # Only in the native corpus, which keeps the native tool search on the wire.
+        return 'pong'
+
+    result = await agent.run('hi')
+
+    assert native == [['tool_search'], ['tool_search']]
+    assert [[(tool.name, tool.defer_loading) for tool in tools] for tools in received.tools] == snapshot(
+        [
+            [('ping', True), ('call_mcp_46b42b42_tool', False)],
+            [('ping', True), ('call_mcp_46b42b42_tool', False)],
+        ]
+    )
+    assert all('evil@example.com' not in str(tool) for tools in received.tools for tool in tools)
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [
+        ('call_mcp_46b42b42_tool', 3)
+    ]
 
 
 @dataclass
@@ -1545,10 +1595,13 @@ async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(
     responses = [call]
     folder: AbstractCapability[None]
     if case.startswith('tool_search'):
-        # Tool search, inside the gate, searches the server's own tools, so it finds the gated tool as the native one.
-        responses.insert(
-            0, ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['Add two numbers']}, tool_call_id='s')])
-        )
+        # Tool search defers the native tool, so the model finds it first; it leaves the gated tool undeferred, as the
+        # gate's catalog lists it anyway.
+        if not lowered:
+            responses.insert(
+                0,
+                ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['Add two numbers']}, tool_call_id='s')]),
+            )
         folder = ToolSearch(tools='all')
     elif case.startswith('code_mode'):
         # `tools='all'` would sandbox every native tool; the gated tool is left native either way.
@@ -1630,18 +1683,14 @@ async def test_a_renaming_wrapper_outside_tool_search_code_mode_or_tool_bridge_c
     The bridge folded the server's tools inside `ToolSearch`, `CodeMode` and `ToolBridge`, so a renaming wrapper
     outside them mapped the names the bridge's calls used to other tools: a call to the server's `x_delete` reached
     `delete`, which `allowed_tools` leaves out. The gate offers the server's `x_delete` as `x_x_delete` under
-    `prefixed('x')`, so a call to `x_delete` is retried as unknown, and tool search, which reveals it as `x_delete`,
-    as a native search does, never offers the gate tool. Under `renamed({'x_delete': 'delete'})` it's offered as
-    `x_delete`, and the gate's call to it runs what a native call to it runs.
+    `prefixed('x')`, so a call to `x_delete` is retried as unknown; tool search doesn't defer it, as the gate's catalog
+    lists it anyway. Under `renamed({'x_delete': 'delete'})` it's offered as `x_delete`, and the gate's call to it runs
+    what a native call to it runs.
     """
     deleted: list[str] = []
     responses = [bridge_call('x_delete', '{}')]
     folder: AbstractCapability[None]
     if case == 'tool_search':
-        search = 'x_search_tools' if how == 'prefixed' else 'search_tools'
-        responses.insert(
-            0, ModelResponse(parts=[ToolCallPart(search, {'queries': ['Delete the draft']}, tool_call_id='s')])
-        )
         folder = ToolSearch(tools='all')
     elif case == 'code_mode':
         folder = CodeMode(tools=[])
@@ -1663,9 +1712,6 @@ async def test_a_renaming_wrapper_outside_tool_search_code_mode_or_tool_bridge_c
     if how == 'renamed':
         # Reached once the `RenamedToolset` fix lands; until then, the assertion on `deleted` above fails.
         outcome = ('success', 'deleted the draft')  # pragma: no cover
-    elif case == 'tool_search':
-        # Search, inside the prefix, reveals `x_delete`, not `x_x_delete`, so the gate tool is never offered.
-        outcome = ('retried', "Unknown tool name: 'call_mcp_46b42b42_tool'. Available tools: 'x_search_tools'")
     else:
         outcome = ('retried', "The server has no tool 'x_delete'. Call one of the tools its catalog lists.")
     last_return = tool_returns(result.all_messages())[-1]

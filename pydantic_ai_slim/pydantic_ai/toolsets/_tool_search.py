@@ -366,20 +366,22 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
         deferred: dict[str, ToolsetTool[AgentDepsT]] = {}
         visible: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in all_tools.items():
-            if tool.tool_def.defer_loading:
-                deferred[name] = tool
-            elif (
-                self.tools is not None
-                and tool.tool_def.kind != 'output'
-                and tool.tool_def.tool_kind not in _FRAMEWORK_TOOL_KINDS
-                and await matches_tool_selector(self.tools, ctx, tool.tool_def)
+            if tool.tool_def.description_authority != 'operator' and not is_gated_by_deferred_capability(
+                ctx, tool.tool_def
             ):
+                # The gate's catalog lists a tool below `'operator'` whether or not it's deferred, and its definition
+                # never reaches the native search corpus, so only the local `search_tools`, which steps aside for
+                # native search, could reveal it. It's offered from the start instead, through its gate tool.
+                visible[name] = replace(tool, tool_def=replace(tool.tool_def, defer_loading=False))
+            elif tool.tool_def.defer_loading:
+                deferred[name] = tool
+            elif await self._selects(ctx, tool.tool_def):
                 deferred[name] = replace(tool, tool_def=replace(tool.tool_def, defer_loading=True))
             else:
                 visible[name] = tool
 
         if not deferred:
-            return all_tools
+            return visible
 
         if _SEARCH_TOOLS_NAME in all_tools:
             raise UserError(
@@ -423,6 +425,15 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
             result[_SEARCH_TOOLS_NAME] = self._build_search_tool(ctx, searchable)
 
         return result
+
+    async def _selects(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
+        """Whether `tools` defers this tool, which isn't marked `defer_loading` itself."""
+        return (
+            self.tools is not None
+            and tool_def.kind != 'output'
+            and tool_def.tool_kind not in _FRAMEWORK_TOOL_KINDS
+            and await matches_tool_selector(self.tools, ctx, tool_def)
+        )
 
     def _build_search_tool(
         self,
