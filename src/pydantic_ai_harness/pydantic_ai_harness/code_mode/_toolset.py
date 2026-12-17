@@ -246,6 +246,66 @@ def _in_temporal_agent_workflow(ctx: RunContext[object]) -> bool:
     return not ctx.durability.active and in_temporal_workflow()
 
 
+def _replaying_engine(ctx: RunContext[object]) -> tuple[str, str] | None:
+    """The name of the engine replaying this code and what it calls that code, or `None` where nothing replays it.
+
+    There an elapsed-time limit could make a replay diverge, so `CodeMode` drops it: this is the one gate for both
+    dropping the limit and warning that it's dropped. Read from `ctx.durability`, which names the engine for messages,
+    and the name keys the once-per-engine warning.
+    """
+    durability = ctx.durability
+    # The `is not None` checks only narrow the types: `replays_code`, `name` and `container_noun` read the same
+    # engine spec, so when it replays code both nouns are set.
+    if (
+        _in_replayed_durable_code(ctx)
+        and (name := durability.name) is not None
+        and (container := durability.container_noun) is not None
+    ):
+        return name, container
+    if _in_temporal_agent_workflow(ctx):
+        # The deprecated `TemporalAgent` attaches no durability capability, but the limit is dropped all the same.
+        return _TEMPORAL_AGENT_ENGINE
+    return None
+
+
+_TEMPORAL_AGENT_ENGINE: tuple[str, str] = ('Temporal', 'workflow')
+"""`TEMPORAL_ENGINE_SPEC`'s engine name and container noun, for the deprecated `TemporalAgent`.
+
+Spelled out so this module doesn't import Temporal's package, which needs `temporalio`; a Temporal test checks they
+match the spec.
+"""
+
+
+warned_duration_ignored: set[str] = set()
+"""The engines whose ignored `max_duration_seconds` this process has already warned about."""
+
+
+def _warn_duration_ignored(
+    configured: CodeModeResourceLimits | Literal['unlimited'] | None, engine: str, container: str
+) -> None:
+    """Warn, once per engine per process, that an explicit `max_duration_seconds` is dropped in replayed code.
+
+    Once per engine rather than per `CodeMode` or per run: the run copies the toolset, so an instance
+    can't remember it warned, and a long-running worker would otherwise repeat the same line on every run.
+    A `None` value asks for no limit, so there is nothing to ignore.
+    """
+    if (
+        not isinstance(configured, dict)
+        or configured.get('max_duration_seconds') is None
+        or engine in warned_duration_ignored
+    ):
+        return
+    warnings.warn(
+        f'`max_duration_seconds` is ignored under {engine}: Code Mode runs in {container} code there, which is '
+        'replayed, so a time limit could make a replay diverge. Put long-running work in a tool configured to run '
+        f'as a durable unit outside the {container}.',
+        category=UserWarning,
+        stacklevel=2,
+    )
+    # After the warning: one promoted to an error must not make the next run skip it and drop the limit unannounced.
+    warned_duration_ignored.add(engine)
+
+
 def _blocks_thread_wakeups(ctx: RunContext[object]) -> bool:
     """Whether the durable container's event loop can't be woken from another thread, as the engine spec declares.
 
@@ -1784,6 +1844,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             )
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
+        if (engine := _replaying_engine(ctx)) is not None:
+            _warn_duration_ignored(self.resource_limits, *engine)
         session = await run_state.get_session(
             type_check=type_check, type_check_stubs=type_check_stubs, limits=limits, use_portal=blocks_thread_wakeups
         )
@@ -1925,9 +1987,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # calls a live session through the portal.
         blocks_thread_wakeups = _blocks_thread_wakeups(ctx)
         configured = _resolve_resource_limits(self.resource_limits)
-        limits = replay_safe_limits(
-            configured, replayed=_in_replayed_durable_code(ctx) or _in_temporal_agent_workflow(ctx)
-        )
+        limits = replay_safe_limits(configured, replayed=_replaying_engine(ctx) is not None)
         reraise = _durable_run_ending_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, use_portal=blocks_thread_wakeups):
             # The type checker would reject the names the restored state defines.
