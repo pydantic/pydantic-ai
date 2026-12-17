@@ -544,7 +544,6 @@ async def test_openai_responses_web_search_results_background_retrieve(allow_mod
                     {
                         'type': 'text_result',
                         'url': 'https://example.com',
-                        'title': None,
                         'snippet': 'Pydantic validates data.',
                     }
                 ],

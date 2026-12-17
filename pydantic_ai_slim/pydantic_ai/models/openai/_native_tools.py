@@ -270,7 +270,9 @@ def map_web_search_tool_call(
             result['sources'] = sources
 
     if item.results is not None:
-        result['results'] = [r.model_dump(mode='json') for r in item.results]
+        # `exclude_unset` keeps only the fields the API returned, so optional fields it never sent don't persist
+        # as `null`s in message history or drift with each SDK release that adds one.
+        result['results'] = [r.model_dump(mode='json', exclude_unset=True) for r in item.results]
 
     return (
         NativeToolCallPart(
