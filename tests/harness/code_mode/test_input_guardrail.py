@@ -19,7 +19,7 @@ import pytest
 from pydantic_monty import ExternalModule, MountDir, OsFunction
 
 from pydantic_ai import Agent, ModelRequestContext, ModelRetry, RunContext, ToolOutput
-from pydantic_ai.capabilities import AgentCapability, Hooks
+from pydantic_ai.capabilities import AgentCapability, Hooks, WrapModelRequestHandler
 from pydantic_ai.exceptions import SkipModelRequest, UsageLimitExceeded
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -92,7 +92,6 @@ def watch_verdict_wait(monkeypatch: pytest.MonkeyPatch, waiting: asyncio.Event) 
     for module in (
         'pydantic_ai_harness._code_tools',
         'pydantic_ai_harness.code_mode._eager',
-        'pydantic_ai_harness.code_mode._speculation',
         'pydantic_ai_harness.code_mode._toolset',
     ):
         monkeypatch.setattr(f'{module}.input_guardrails_allow', allow)
@@ -121,8 +120,8 @@ class GuardedRun:
     def watch_verdict_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Count a call as started once it waits for the input guardrails' verdict, before `ping` runs.
 
-        Eager execution waits before feeding the snippet, a speculative launch before running its call,
-        and a nested tool or module call before dispatching it.
+        Eager execution waits before feeding the snippet, and a nested tool or module call, speculative
+        or not, before dispatching it.
         """
         watch_verdict_wait(monkeypatch, self.call_started)
 
@@ -392,6 +391,7 @@ class TestCodeModeInputGuardrail:
     async def test_launches_held_for_a_parallel_guard_across_a_retried_first_request(
         self, blocks: bool, monkeypatch: pytest.MonkeyPatch
     ):
+        """A launch starts while the guard decides; `run_nested_call`'s own check holds its call until the verdict."""
         run = GuardedRun()
         run.watch_verdict_wait(monkeypatch)
         code_mode = CodeMode[None](speculate=['ping'])
@@ -584,6 +584,16 @@ class TestCodeModeInputGuardrail:
 
         hooks = Hooks[None]()
 
+        @hooks.on.model_request
+        async def finish_snippet_first(
+            ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            # The block ends the run, which closes the REPL: keep the request open until the snippet has finished.
+            try:
+                return await handler(request_context)
+            finally:
+                await asyncio.wait(snippet)
+
         @hooks.on.event
         async def run_snippet(ctx: RunContext[None], event: AgentStreamEvent) -> AgentStreamEvent:
             toolset = CodeModeToolset[None].from_run_context(ctx)
@@ -617,9 +627,10 @@ class TestCodeModeInputGuardrail:
             deps_type=type(None),
             output_type=[ToolOutput(submit, name='submit'), str],
             capabilities=[
+                # First, so its request hook waits outside the guard's.
+                hooks,
                 CodeMode[None](allow_final_output=True, external_modules={'hosted': hosted}),
                 InputGuardrail[None](guard=guard, parallel=True),
-                hooks,
             ],
         )
         agent.tool_plain(ping)
@@ -627,5 +638,6 @@ class TestCodeModeInputGuardrail:
         result = await agent.run('go')
 
         assert result.output == 'blocked'
-        retry = await snippet[0]
+        assert snippet[0].done()
+        retry = snippet[0].result()
         assert f'{refusal}: an input guardrail did not allow the prompt.' in str(retry)
