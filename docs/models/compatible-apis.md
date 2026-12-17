@@ -456,6 +456,26 @@ print(result.output)
 !!! note "Multiple system messages are merged by default"
     Some vLLM chat templates reject multiple leading system messages, so `VLLMProvider` merges them by default. To opt out, pass an [`OpenAIModelProfile`][pydantic_ai.profiles.openai.OpenAIModelProfile] with `openai_chat_supports_multiple_system_messages=True`. See [Models that accept only one leading system message](#models-that-accept-only-one-leading-system-message).
 
+### Nebius Serverless AI {#nebius-serverless-ai}
+
+[Nebius Serverless AI](https://docs.nebius.com/serverless/overview) runs a vLLM server you deploy as an endpoint, as vLLM's [Nebius Serverless AI guide](https://docs.vllm.ai/en/stable/deployment/frameworks/nebius/) shows. It's separate from [Nebius AI Studio](#nebius-ai-studio), which `NebiusProvider` connects to. Pass the endpoint's managed HTTPS URL followed by `/v1` as `base_url`, and, if you enabled token authentication on the endpoint, its token as `api_key`; the endpoint token is not your Nebius CLI credentials. If your agent uses tools, add the flags from the tool calling note above to the endpoint's vLLM arguments:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.vllm import VLLMProvider
+
+model = OpenAIChatModel(
+    'Qwen/Qwen3-0.6B',  # the model your endpoint serves
+    provider=VLLMProvider(
+        base_url='https://<endpoint-url>/v1',
+        api_key='your-endpoint-token',
+    ),
+)
+agent = Agent(model)
+...
+```
+
 ## Other endpoints
 
 For an OpenAI-compatible service or server that Pydantic AI has no provider for, use [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] with a name for the service, its `base_url` and, if it needs one, its `api_key`. Use [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] for a Chat Completions endpoint, or [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] if the service implements the Responses API:
