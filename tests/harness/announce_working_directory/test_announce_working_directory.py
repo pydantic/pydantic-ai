@@ -128,6 +128,8 @@ class TestAnnounceWorkingDirectory:
         'capabilities',
         [
             pytest.param(lambda: [AnnounceWorkingDirectory[None]()], id='own-tools'),
+            pytest.param(lambda: [Shell[None]()], id='shell'),
+            pytest.param(lambda: [FileSystem[None]()], id='file-system'),
             pytest.param(lambda: [Shell[None](), FileSystem[None](), AnnounceWorkingDirectory[None]()], id='all'),
         ],
     )
