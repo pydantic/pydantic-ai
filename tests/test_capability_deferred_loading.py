@@ -4797,8 +4797,9 @@ async def test_lowered_catalog_text_is_data_not_operator_instructions(level: Lit
 async def test_lowered_catalog_entries_with_ids_that_map_to_the_same_safe_text_stay_distinct():
     """Lowered ids that only differ in characters a block id can't hold, or past its length, each keep their entry.
 
-    So does an id spelled like another id's hashed block id. Not a VCR test: the claim is about the request a
-    `FunctionModel` receives, which a recorded provider response can't show.
+    So does an id spelled like another id's hashed block id. An entry keyed by a hash names no capability, since the
+    hash can't be turned back into the id. Not a VCR test: the claim is about the request a `FunctionModel` receives,
+    which a recorded provider response can't show.
     """
     hashed_lookalike = f'vendor_plugin-{hashlib.sha256(b"vendor plugin").hexdigest()[:12]}'
     ids = ['vendor_plugin', 'vendor plugin', hashed_lookalike, 'v' * 70 + 'a', 'v' * 70 + 'b']
@@ -4812,10 +4813,16 @@ async def test_lowered_catalog_entries_with_ids_that_map_to_the_same_safe_text_s
         Capability[object](id=capability_id, defer_loading=True, description=f'Entry {i}.').with_authority('none')
         for i, capability_id in enumerate(ids)
     ]
-    await Agent(FunctionModel(respond), capabilities=plugins).run('hi')
+    result = await Agent(FunctionModel(respond), capabilities=plugins).run('hi')
 
     for i, capability_id in enumerate(ids):
         assert f'{capability_id}: Entry {i}.' in seen[0]
+    assert [
+        part.source.capability_id
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart) and isinstance(part.source, CapabilitySource)
+    ] == ['vendor_plugin', '', hashed_lookalike, '', '']
 
 
 async def test_a_hook_loading_a_group_keeps_its_redactions_of_a_lowered_catalog_entry():
