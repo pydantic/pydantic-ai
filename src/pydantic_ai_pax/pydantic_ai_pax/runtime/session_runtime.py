@@ -1209,6 +1209,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
     _wake_requested: bool = field(default=False, init=False, repr=False)
     """Whether a plugin requested an automated wake-up turn via `wake()`."""
+    _peer_wake_requested: bool = field(default=False, init=False, repr=False)
+    """Whether a peer message told its sender a turn started, which wakes the session even while wake-ups are held."""
     _failed_turns: int = field(default=0, init=False, repr=False)
     """Turns that failed in a row, since the last one that completed."""
     _wakes_held: bool = field(default=False, init=False, repr=False)
@@ -1764,6 +1766,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         running = self.turning
         self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
         if not running:
+            self._peer_wake_requested = True
             self.wake()
         self.live_session.changed()
         return 'started' if not running else 'steered' if steer else 'queued'
@@ -2189,7 +2192,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Run an automated turn for a waiting task report, shell job, or plugin wake-up; `'exit'` ends the session."""
         wake_requested = self._wake_requested
         self._wake_requested = False
-        if self._wakes_held:
+        peer_wake_requested = self._peer_wake_requested
+        self._peer_wake_requested = False
+        # A new peer message is new input, which may not fail the same way; its sender was told it started.
+        if self._wakes_held and not peer_wake_requested:
             return None
         if not (
             wake_requested
@@ -2384,6 +2390,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # Any pending plugin wake-up is drained by this turn's capabilities; clear the flag so a queued
         # user prompt cannot leave a stale wake behind to trigger a second unsolicited automated turn.
         self._wake_requested = False
+        self._peer_wake_requested = False
         automated = text is None
         start = TurnStart(text=text or '', automated=automated)
         ended: TurnEnd | None = None

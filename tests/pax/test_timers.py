@@ -29,6 +29,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelSource
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_harness.timers import TimerFiredPart
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.timers import TimersPlugin, TimersSettings
@@ -41,7 +42,6 @@ from pydantic_ai_pax.plugins import (
     PluginHost,
     SessionEnd,
     SessionStart,
-    TurnEnd,
     load_plugin,
 )
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -512,7 +512,7 @@ async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> Non
         answered.set()
         return ModelResponse(parts=[TextPart('Checked.')])
 
-    agent = Agent(_streaming_model(respond), capabilities=[FailingCompaction()])
+    agent = Agent(_streaming_model(respond), deps_type=type(None), capabilities=[FailingCompaction()])
     output = StringIO()
     shell = create_shell(
         agent,
@@ -580,11 +580,9 @@ async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> Non
     ] == ['Morning check']
 
 
-async def test_wake_ups_are_held_after_repeated_failures_until_a_turn_completes(tmp_path: Path) -> None:
-    """An error that may not repeat holds wake-ups only from the third failure in a row; a completed turn frees them."""
-    output = StringIO()
+async def _failing_shell(tmp_path: Path, agent: Agent[None, str], output: StringIO) -> SessionRuntime[None, str]:
     shell = create_shell(
-        Agent(TestModel()),
+        agent,
         deps=None,
         plugins=(),
         usage_limits=None,
@@ -596,17 +594,119 @@ async def test_wake_ups_are_held_after_repeated_failures_until_a_turn_completes(
         workspace=tmp_path,
         signals=False,
     )
-    failed = TurnEnd(text='', outcome='failed', error=RuntimeError('overloaded'))
-    held: list[bool] = []
-    # An interrupted turn, with no `TurnEnd`, and a cancelled one neither count nor reset the failures.
-    for ended in (failed, None, TurnEnd(text='', outcome='cancelled'), failed, failed, failed):
-        shell._count_failure(ended)  # pyright: ignore[reportPrivateUsage]
-        held.append(shell._wakes_held)  # pyright: ignore[reportPrivateUsage]
-    assert held == [False, False, False, False, True, True]
-    assert output.getvalue().count('Automatic wake-ups are paused') == 1
-    shell._count_failure(TurnEnd(text='', outcome='completed'))  # pyright: ignore[reportPrivateUsage]
-    assert not shell._wakes_held  # pyright: ignore[reportPrivateUsage]
-    await shell.close('exit')
+    shell.shown_in(None)
+    await shell.loader.load_all()
+    return shell
+
+
+async def test_wake_ups_are_held_after_repeated_failures_until_a_turn_completes(tmp_path: Path) -> None:
+    """An error that may not repeat holds wake-ups only from the third failure in a row; a completed turn frees them.
+
+    Not a VCR test: `FunctionModel` answers, and what is pinned is which turns the shell starts.
+    """
+    failing = True
+    requests = 0
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        if failing:
+            raise RuntimeError('overloaded')
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    output = StringIO()
+    shell = await _failing_shell(tmp_path, Agent(_streaming_model(respond), deps_type=type(None)), output)
+
+    def paused() -> int:
+        return output.getvalue().count('Automatic wake-ups are paused')
+
+    async def prompt(text: str) -> None:
+        before = requests
+        shell.send_input(text)
+        while requests == before:
+            await anyio.lowlevel.checkpoint()
+        await _wait_until_idle(shell)
+
+    async def drive() -> None:
+        nonlocal failing
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await prompt('one')
+            await prompt('two')
+            assert paused() == 0
+            await prompt('three')
+            assert paused() == 1
+            # A plugin's wake-up now starts no turn.
+            assert shell.wake()
+            for _ in range(3000):
+                await anyio.lowlevel.checkpoint()
+            assert requests == 3
+            failing = False
+            await prompt('fixed')
+            # The completed turn reset the count: two failures no longer hold wake-ups, the third does again.
+            failing = True
+            await prompt('four')
+            await prompt('five')
+            assert paused() == 1
+            await prompt('six')
+            assert paused() == 2
+            shell.send_input('/exit')
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(drive)
+        reason = await shell.loop()
+
+    assert reason == 'exit'
+    await shell.close(reason)
+
+
+async def test_a_peer_message_starts_a_turn_while_wake_ups_are_held(tmp_path: Path) -> None:
+    """A peer message is new input: its sender is told its turn started, and it does, though failures hold wake-ups.
+
+    Not a VCR test: `FunctionModel` answers, and what is pinned is which turns the shell starts.
+    """
+    failing = True
+    seen: list[list[ModelMessage]] = []
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        if failing:
+            raise UserError('This history can never be sent.')
+        return ModelResponse(parts=[TextPart('Read.')])
+
+    output = StringIO()
+    agent = Agent(_streaming_model(respond), deps_type=type(None), instructions='Be brief.')
+    shell = await _failing_shell(tmp_path, agent, output)
+
+    async def send(text: str) -> None:
+        before = len(seen)
+        assert shell.send_message(text, sender='bob') == 'started'
+        while len(seen) == before:
+            await anyio.lowlevel.checkpoint()
+        await _wait_until_idle(shell)
+
+    async def drive() -> None:
+        nonlocal failing
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await send('first')
+            assert 'Automatic wake-ups are paused' in output.getvalue()
+            failing = False
+            await send('second')
+            shell.send_input('/exit')
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(drive)
+        reason = await shell.loop()
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert len(seen) == 2
+    assert ('bob', 'second') in [
+        (part.sender, part.content)
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, PeerMessagePart)
+    ]
 
 
 async def started_timers(wakes: list[bool]) -> TimersPlugin[None]:
