@@ -4,6 +4,11 @@ How each capability records telemetry on `main`. Part of
 [#9366](https://github.com/pydantic/pydantic-ai/issues/9366). Update a row when
 its capability's telemetry changes.
 
+This file is a status snapshot, not a rule. The rules are in
+`capability-authoring.md` "Telemetry". The open questions at the end are
+undecided: do not act on them, for example by moving a capability or renaming
+its keys, until a maintainer answers them.
+
 ## The contract
 
 From `capability-authoring.md` "Telemetry" and `review-checklist.md`; nothing new.
@@ -94,7 +99,7 @@ Each documents its spans accurately except where noted.
 | `ReportToolErrors` | Rewrites a failed result | `execute_tool` span |
 | `StepPersistence` | Checkpoint writes | Run spans, `SnapshotSavedEvent` |
 | `ConversationSearch`, `Peers`, `Timers`, `ToolBridge`, `WarnOnCacheBusts`, `WorkLog` | none | Tool or model request spans |
-| Sandboxes, workspaces, `LocalStack` | Sandbox start | `pydantic_ai.workspace.*` on the run span |
+| Sandboxes, workspaces, `LocalStack` | Sandbox start | `workspace {operation}` spans, which also cover a sandbox backend creating its environment on its first call; `pydantic_ai.workspace.*` on the run span |
 | Durable engines | Replay | Core spans, engine history |
 | Service integrations, ACP adapter | Remote calls | Tool spans |
 
@@ -113,7 +118,7 @@ No `## Telemetry` requirement applies to `docs/capabilities/`. Apart from `Instr
 1. **Key renames.** Moving a (b) capability renames its keys to `pydantic_ai.<namespace>.*`. Old span names stay for dashboards; are key renames fine before V1 GA?
 2. **Shared helpers.** Does each caller of `judge_span` and `record_flagged` record under its own namespace (as #17186 proposes), or does the helper get one?
 3. **Internal models off the run's instrumentation.** The `ToolCallJudge`, `ApprovalReviewer`, `DetectLoops` and `RelevanceCompaction` judges are uninstrumented on purpose; the `ToolOutputLimits` summarizer is uninstrumented with no reason given. Should they follow #15569?
-4. **Setup outside tool calls.** `ComputerUse` display setup, sandbox start, and `Skills`/`RepoContext` run-start reads have no span. Does #11598 cover the workspace part?
+4. **Setup outside tool calls.** `ComputerUse` display setup (it runs through the backend's own `run_command`, not a `Workspace` method) and `Skills`/`RepoContext` run-start reads have no span. `Workspace` calls made inside a run open `workspace {operation}` spans (#11598); calls made outside a run record nothing. Should setup that skips `Workspace` methods, or runs outside a run, get a span?
 5. **Events instead of spans.** Can typed events and callbacks stand in for spans? No rule says.
 6. **Instruction loading and steering.** Visible only in `chat` messages, so only with content on. Do they need a content-free decision?
 7. **Log level.** Decision spans have none, so level-based sampling drops them (#17716).
