@@ -166,7 +166,7 @@ class TestEagerCodeMode:
         }
 
     @pytest.mark.parametrize('eager', [True, False])
-    async def test_an_oversized_call_eager_execution_started_is_run_whole(self, eager: bool):
+    async def test_an_oversized_call_is_refused_unless_eager_execution_started(self, eager: bool):
         """A provider-limited oversized `run_code` call is refused before it runs, unless eager execution started it."""
         calls: list[str] = []
         search_started = asyncio.Event()

@@ -295,11 +295,8 @@ def _started_eagerly(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
     """Whether eager `CodeMode` execution already began running `call` while its arguments streamed."""
     # Not imported: `code_mode` needs the optional `pydantic-monty`, and without it loaded no eager toolset exists.
     eager = sys.modules.get('pydantic_ai_harness.code_mode._eager')
-    tools = ctx.tool_manager.tools if ctx.tool_manager is not None else None
-    tool = tools.get(call.tool_name) if eager is not None and tools else None
-    if eager is None or tool is None:
+    if eager is None:
         return False
     eager_toolset: type[EagerCodeModeToolset[Any]] = eager.EagerCodeModeToolset
-    # `CodeMode` provides `run_code` from its own toolset, as `CodeModeToolset.from_run_context` relies on.
-    toolset = tool.toolset
-    return isinstance(toolset, eager_toolset) and toolset.execution.started(call.tool_call_id)
+    toolset = eager_toolset.from_run_context(ctx)
+    return toolset is not None and toolset.execution.started(call.tool_call_id)
