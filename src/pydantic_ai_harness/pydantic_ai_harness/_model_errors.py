@@ -32,7 +32,7 @@ from pydantic_ai.durable_exec._utils import (
     resolved_output_mode,
     streamed_before_failing,
 )
-from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, ModelRequestRejectedError
+from pydantic_ai.exceptions import ModelAPIError, ModelRequestRejectedError
 from pydantic_ai.messages import ModelResponse
 
 __all__ = (
@@ -56,10 +56,8 @@ def fails_every_attempt(error: BaseException) -> bool:
 
     That's an error [`is_non_retryable`][pydantic_ai.durable_exec.is_non_retryable] counts, or a rejected request,
     which Temporal and Hatchet don't retry by default either: a request the provider rejected, like a 400, is
-    rejected again. A `FallbackExceptionGroup` counts only when every error in it does.
+    rejected again.
     """
-    if isinstance(error, FallbackExceptionGroup):
-        return all(fails_every_attempt(member) for member in error.exceptions)
     return is_non_retryable(error) or isinstance(error, ModelRequestRejectedError)
 
 

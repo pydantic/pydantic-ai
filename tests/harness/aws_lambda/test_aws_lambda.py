@@ -19,10 +19,10 @@ from aws_durable_execution_sdk_python import (
 )
 from aws_durable_execution_sdk_python.config import Duration, StepConfig, StepSemantics
 from aws_durable_execution_sdk_python.exceptions import (
+    DurableExecutionsError,
     ExecutionError,
     NonDeterministicExecutionError,
     SerDesError,
-    StepError,
     SuspendExecution,
 )
 from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
@@ -74,7 +74,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
@@ -824,18 +823,6 @@ class TestModelErrorsAcrossSteps:
         # The SDK's default strategy retries five times, and then the step fails with the server error.
         assert ctx.retry_decisions == [('a__model.request', attempt, attempt < 6) for attempt in range(1, 7)]
 
-    def test_fallback_group_of_rejections_is_not_retried(self) -> None:
-        def reject(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            raise ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary')
-
-        agent = Agent(
-            FallbackModel(FunctionModel(reject), FunctionModel(reject)), name='a', capabilities=[AWSLambdaDurability()]
-        )
-        ctx = FakeDurableContext(sdk_failures=True)
-        with pytest.raises(StepError):
-            run_durable(lambda: agent.run('go'), context=ctx)
-        assert ctx.retry_decisions == [('a__model.request', 1, False)]
-
     @pytest.mark.parametrize(
         'error',
         [
@@ -852,9 +839,9 @@ class TestModelErrorsAcrossSteps:
             name='a',
             capabilities=[AWSLambdaDurability(step_config={'retry_strategy': RetryPresets.none()})],
         )
-        with pytest.raises(StepError) as raised:
+        with pytest.raises(DurableExecutionsError) as raised:
             run_durable(lambda: agent.run('go'), context=FakeDurableContext(sdk_failures=True))
-        assert raised.value.message == str(error)
+        assert str(raised.value) == str(error)
 
     def test_what_the_stream_produced_crosses_with_the_error(self) -> None:
         partial = ModelResponse(parts=[TextPart('partial')], model_name='primary')

@@ -136,7 +136,10 @@ class RenderBoundOperation(
             result = await context.run(registered.task, request)
         except Exception as error:
             # A failed model task's message holds the `ModelErrorCrossing` it raised.
-            if (model_error := model_error_in(error)) is not None:
+            if (
+                isinstance(self._operation.operation_id, MODEL_OPERATION_IDS)
+                and (model_error := model_error_in(error)) is not None
+            ):
                 raise model_error from error
             raise
         outcome = read_outcome(result)

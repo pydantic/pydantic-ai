@@ -182,8 +182,11 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
                 _JSON.validate_python(self.operation.parameter_transport.dump(params)), config
             )
         except task.TaskFailedError as failed:
-            # The activity raised a `ModelErrorCrossing`, whose message the failure keeps.
-            if (model_error := model_error_in(failed)) is not None:
+            # A model activity raised a `ModelErrorCrossing`, whose message the failure keeps.
+            if (
+                isinstance(self.operation.operation_id, MODEL_OPERATION_IDS)
+                and (model_error := model_error_in(failed)) is not None
+            ):
                 raise model_error from failed
             raise
         if recorded.error is not None:
