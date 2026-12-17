@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
     InstructionId,
     InstructionPart,
     ModelResponse,
+    ToolCallPart,
     ToolReturn,
 )
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
@@ -462,12 +463,17 @@ def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) ->
 
 
 def _call_names_another_capability(ctx: RunContext[Any], capability_id: str) -> bool:
-    """Whether the call being executed, in the response being executed, names a capability other than `capability_id`."""
+    """Whether the call being executed, in the response being executed, names a capability other than `capability_id`.
+
+    Matched by name and call id, not by `LoadCapabilityCallPart`: a response a hook supplied or rewrote, or a call
+    restored from history, can hold the call as a plain `ToolCallPart`.
+    """
     response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
     return response is not None and any(
-        isinstance(part, LoadCapabilityCallPart)
+        isinstance(part, ToolCallPart)
+        and part.tool_name == LOAD_CAPABILITY_TOOL_NAME
         and part.tool_call_id == ctx.tool_call_id
-        and part.capability_id != capability_id
+        and part.args_as_dict().get('id') != capability_id
         for part in response.parts
     )
 

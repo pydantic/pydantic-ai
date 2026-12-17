@@ -1133,10 +1133,10 @@ class TestBuildSchemaTypes:
         KeyedThinking.__module__ = 'bare_callable_thinking'
         KeyedThinking.__annotations__ = {'key': 'Callable[[str], str]'}
         keyed = dataclass(kw_only=True)(KeyedThinking)
-        generated_init = keyed.__init__
+        generated_init: Callable[..., None] = keyed.__init__
 
         @functools.wraps(generated_init)
-        def decorated_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        def decorated_init(self: object, *args: object, **kwargs: object) -> None:
             generated_init(self, *args, **kwargs)
 
         keyed.__init__ = decorated_init

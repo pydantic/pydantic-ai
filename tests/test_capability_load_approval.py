@@ -191,6 +191,36 @@ async def test_approval_override_to_another_id_does_not_load_the_requested_capab
     assert 'open_page' not in tools[0]
 
 
+async def test_approval_override_is_refused_when_the_call_is_a_plain_tool_call_part() -> None:
+    """A load call held as a plain `ToolCallPart`, as in a restored or hook-rewritten history, still gets the check."""
+    reader = Capability[object](id='reader', description='Reads.', instructions='Read.', defer_loading=True)
+    agent = Agent(
+        FunctionModel(_model_requests_load),
+        capabilities=[_browser(), reader],
+        output_type=[str, DeferredToolRequests],
+    )
+    paused = await agent.run('Browse.')
+    assert isinstance(paused.output, DeferredToolRequests)
+    history = paused.all_messages()
+    response = history[-1]
+    assert isinstance(response, ModelResponse)
+    [load_call] = response.parts
+    assert isinstance(load_call, ToolCallPart)
+    response.parts = [ToolCallPart(load_call.tool_name, load_call.args_as_dict(), tool_call_id=load_call.tool_call_id)]
+
+    with agent.override(model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]))):
+        result = await agent.run(
+            message_history=history,
+            deferred_tool_results=paused.output.build_results(
+                approvals={'load-browser': ToolApproved(override_args={'id': 'reader'})}
+            ),
+        )
+
+    returns = [part.content for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)]
+    assert len(returns) == 1 and 'approved for' in str(returns[0])
+    assert parse_loaded_capabilities(result.all_messages()) == set()
+
+
 async def test_load_from_code_is_not_gated() -> None:
     hooks = Hooks[object]()
 
