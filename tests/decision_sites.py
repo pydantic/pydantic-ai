@@ -59,6 +59,7 @@ _MATCHING_METHODS = frozenset(
         'rpartition',
         'removeprefix',
         'removesuffix',
+        'replace',
     }
 )
 _REGEX_FUNCTIONS = frozenset({'compile', 'search', 'match', 'fullmatch', 'findall', 'finditer', 'split', 'sub', 'subn'})

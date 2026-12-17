@@ -1,10 +1,10 @@
 """A capability decides what text may do from the record, never from the text.
 
-The record is a part's source, and the authority it reaches the model with is
-`effective_authority(part)`. A capability that instead reads `.authority`
-off a source, or looks for a frame tag such as `<pyai:tool_result>` or `<system>` in text, decides from something
-the text or a lower-authority author can shape. The scan in `tests/decision_sites.py` parses every capability module
-in core, the Harness and Pax's plugins, and finds each of those two kinds of site; `DECISION_SITES` lists them with the reason each is safe. A new site fails
+The record is a part's source, and the authority it reaches the model with is `effective_authority(part)`. A
+capability that instead reads `.authority` off a source, or looks for a frame tag such as `<pyai:tool_result>` or
+`<system>` in text, decides from something the text or a lower-authority author can shape. The scan in
+`tests/decision_sites.py` parses core's `capabilities/`, the Harness and Pax's `builtin_plugins/`, and finds each of
+those two kinds of site; `DECISION_SITES` lists them with the reason each is safe. A new site fails
 `test_every_decision_site_is_classified` until it is listed with a reason, which a reviewer checks (#14489).
 
 These are unit tests: the scan reads the library's source, so no provider request and no VCR cassette is involved.
@@ -156,6 +156,7 @@ def test_a_capability_that_reads_authority_off_a_source_is_a_site():
             {('m.py', 'f', FRAME_MATCH)},
         ),
         ("import re as regex\ndef f(text):\n    return regex.sub('<system>', '', text)", {('m.py', 'f', FRAME_MATCH)}),
+        ("def f(text):\n    return text.replace('<system>', '')", {('m.py', 'f', FRAME_MATCH)}),
         (
             "def f(text):\n    match text:\n        case '<system>':\n            return 1\n    return 0",
             {('m.py', 'f', FRAME_MATCH)},
