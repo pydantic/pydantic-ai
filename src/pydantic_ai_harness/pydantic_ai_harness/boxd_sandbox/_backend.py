@@ -657,7 +657,8 @@ class BoxdSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
                 ref = self._ref
                 # Dropping the client also clears `_ready`, so a ready machine always has one.
                 assert ref is not None and client is not None
-            await self._make_pending_working_dir(client, ref.id)
+                # A ready machine whose directory failed or was cancelled earlier retries it here.
+                await self._make_pending_working_dir(client, ref.id)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return client, ref.id
 

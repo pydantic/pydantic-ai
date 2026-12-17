@@ -632,11 +632,13 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
                     self._sandbox = sandbox
                     if self._resolved_working_dir is None:
                         self._resolved_working_dir = await self._enter_working_dir(sandbox)
-            elif self._sandbox_timeout is not None:
-                # The server only has an expiry time, so each operation moves it a full timeout away.
-                await self._renew(sandbox)
-            if self._resolved_working_dir is None:
-                self._resolved_working_dir = await self._enter_working_dir(sandbox)
+            else:
+                if self._sandbox_timeout is not None:
+                    # The server only has an expiry time, so each operation moves it a full timeout away.
+                    await self._renew(sandbox)
+                if self._resolved_working_dir is None:
+                    # A sandbox whose working directory failed earlier retries it here.
+                    self._resolved_working_dir = await self._enter_working_dir(sandbox)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return sandbox
 

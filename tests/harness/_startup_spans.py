@@ -15,7 +15,7 @@ from tests.conftest import Instrumented
 class StartupSpanCases:
     """Mixed into a backend's fake conformance class, next to `WorkspaceBackendSuite`.
 
-    The suite supplies `fresh_backend`, and `attach_backend` where the backend can reconnect to a `ref`.
+    The suite supplies `fresh_backend` and `attach_backend`.
     """
 
     attaching_is_traced: ClassVar[bool] = True
@@ -24,7 +24,7 @@ class StartupSpanCases:
     async def test_startup_is_a_span_under_the_call_that_needed_it(
         self,
         fresh_backend: Callable[[], WorkspaceBackend],
-        attach_backend: Callable[[WorkspaceRef], WorkspaceBackend] | None,
+        attach_backend: Callable[[WorkspaceRef], WorkspaceBackend],
         instrumented: Instrumented,
     ) -> None:
         """The call's span holds the sandbox's startup as a child, so the child's duration is what startup cost.
@@ -44,10 +44,9 @@ class StartupSpanCases:
         ref = created.ref
         assert ref is not None
         expected = [('workspace create', 'workspace run', ref.provider, ref.id)]
-        if attach_backend is not None:
-            await agent.run('go', workspace=attach_backend(ref))
-            if self.attaching_is_traced:
-                expected.append(('workspace attach', 'workspace run', ref.provider, ref.id))
+        await agent.run('go', workspace=attach_backend(ref))
+        if self.attaching_is_traced:
+            expected.append(('workspace attach', 'workspace run', ref.provider, ref.id))
 
         spans = sorted(exporter.get_finished_spans(), key=lambda span: span.start_time or 0)
         names = {span.context.span_id: span.name for span in spans if span.context is not None}
