@@ -1427,7 +1427,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             return None
         tool = tool_manager.tools.get(RUN_CODE_TOOL_NAME)
         if tool is None:
-            # Only a caller outside `CodeMode`'s own hooks gets here, such as `ClampOversizedMessages`.
+            # Only a caller outside `CodeMode`'s own hooks gets here, such as a capability on an agent without it.
             return None
         return tool.toolset if isinstance(tool.toolset, cls) else None
 

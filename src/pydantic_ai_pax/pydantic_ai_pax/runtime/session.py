@@ -49,11 +49,12 @@ from pydantic_ai.capabilities import (
     DynamicCapability,
     LocalWorkspace,
     ModelFallback,
+    RawToolArgs,
     ResolveModelId,
     WindowsWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     Authority,
     BinaryContent,
@@ -63,6 +64,7 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     TextPart,
+    ToolCallPart,
     UserContent,
     UserPromptPart,
 )
@@ -70,12 +72,13 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
 from pydantic_ai_harness.background_tools import BackgroundTools, RunningCalls
+from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from pydantic_ai_harness.compaction import ClampOversizedMessages
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
@@ -349,10 +352,25 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     """
 
     max_part_chars: int | None = 1_048_576
-    refuse_oversized_calls_from: frozenset[str] = field(default_factory=lambda: frozenset({'openai', 'openai-codex'}))
     """OpenAI documents no such limit; both its APIs answer a longer tool-call argument with a 400, as reported in
     #18336: "string too long. Expected a string with maximum length 1048576", code `string_above_max_length`, on
     `input[N].arguments` (Responses) and `messages[N].tool_calls[0].function.arguments` (Chat Completions)."""
+
+    async def before_tool_validate(
+        self, ctx: RunContext[DepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+    ) -> RawToolArgs:
+        """Refuse a new OpenAI or Codex tool call whose arguments are over `max_part_chars`, before it runs."""
+        limit = self.max_part_chars
+        if limit is None:
+            return args
+        size = len(call.args_as_json_str())
+        # Size first: few calls are over the limit, so the scan of the response for the call stays rare.
+        if size <= limit or not _from_openai(ctx.messages, call) or _started_eagerly(ctx, call):
+            return args
+        raise ModelRetry(
+            f'Tool call {call.tool_call_id} was not run: its arguments are {size:,} characters, over the '
+            f'{limit:,}-character limit. Split the work into smaller calls, each under the limit.'
+        )
 
     def get_ordering(self) -> CapabilityOrdering:
         """Outermost, so compaction and every other hook sees the clamped history."""
@@ -411,6 +429,29 @@ class _SplitBatchedPrompt(AbstractCapability[DepsT]):
         last = matching[-1]
         parts[last : last + 1] = replacement
         return replace(node, request=replace(node.request, parts=parts))
+
+
+_REFUSED_PROVIDERS = frozenset({'openai', 'openai-codex'})
+"""The providers whose oversized tool calls `ClampOversizedParts` refuses: the ones that reject them with a 400."""
+
+
+def _from_openai(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool:
+    """Whether `call` is in the latest model response, and that response came from OpenAI or Codex.
+
+    A call made inside `run_code` is in no response, so it is never refused.
+    """
+    response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
+    return (
+        response is not None
+        and response.provider_name in _REFUSED_PROVIDERS
+        and any(part is call for part in response.parts)
+    )
+
+
+def _started_eagerly(ctx: RunContext[DepsT], call: ToolCallPart) -> bool:
+    """Whether eager code mode already began running `call` while it streamed, so refusing it would be false."""
+    toolset = EagerCodeModeToolset[DepsT].from_run_context(ctx)
+    return toolset is not None and toolset.execution.started(call.tool_call_id)
 
 
 @dataclass
