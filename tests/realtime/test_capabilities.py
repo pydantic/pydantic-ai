@@ -3151,7 +3151,7 @@ async def _tool_content_in_run_and_session(
 
 
 def fetch_from_plugin() -> ToolReturn:
-    """An operator tool that returns the content of a tool the `plugin` capability contributes, as `run_code` would."""
+    """An operator tool that returns content attributed to the `plugin` capability, as `run_code` would a nested call's."""
     return ToolReturn(return_value='ok', content=NestedCallContent([('plugin', 'page text')]))
 
 
@@ -3188,7 +3188,7 @@ async def test_session_refuses_a_lowered_capabilitys_tools() -> None:
 
 @pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
 async def test_session_frames_a_capabilitys_tool_content_like_a_run() -> None:
-    """Content from a tool a capability contributes at `'none'` is recorded and sent as that capability's data, as a run does."""
+    """Content attributed to a capability at `'none'` is recorded and sent as that capability's data, as a run does."""
     run_parts, session_parts, sent = await _tool_content_in_run_and_session(
         _plugin_at_none_and_reader(), 'fetch_from_plugin'
     )
