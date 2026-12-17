@@ -14,6 +14,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 import anyio.lowlevel
 import pytest
@@ -1531,8 +1532,13 @@ def _search_mango(messages: list[ModelMessage], info: AgentInfo) -> ModelRespons
 
 
 def _search_results(durability: RecordingDurability) -> list[object]:
-    """What the engine journaled for each `search` operation."""
-    return [result for name, result in durability.results if name.endswith('__capability__conversation_search.search')]
+    """The value the engine journaled for each `search` operation, without its usage delta."""
+    values: list[object] = []
+    for name, result in durability.results:
+        if name.endswith('__capability__conversation_search.search'):
+            assert isinstance(result, dict)
+            values.append(cast(dict[str, object], result)['value'])
+    return values
 
 
 class _YieldingSource(_StubSource):
@@ -1654,7 +1660,9 @@ class TestSearchBounds:
             name='searcher',
             capabilities=[
                 ConversationSearch(_UnreadableSource({'r1': [_user('mango answer')]}), scope='all'),
-                RecordingDurability(journal={'searcher__capability__conversation_search.search': stopped}),
+                RecordingDurability(
+                    journal={'searcher__capability__conversation_search.search': {'value': stopped, 'usage_delta': {}}}
+                ),
             ],
         )
 
