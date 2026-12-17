@@ -1230,17 +1230,26 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         text is `None` when it cannot be shown: a file the workspace refuses to
         read is announced as headers alone, marked as cut, and written unguarded,
         while an `expected_hash` it cannot check propagates the error; past
-        `MAX_DIFF_SOURCE_CHARS` it would not be diffed.
+        `MAX_DIFF_SOURCE_CHARS` it would not be diffed. A file past
+        `_MAX_READ_FILE_BYTES` is not read: it is announced and written the same way
+        as one the workspace refuses to read, and an `expected_hash` for it is refused.
         """
         if not exists:
             return '', _ABSENT_HASH
         try:
-            raw = await scope.workspace.read_bytes(resolved)
+            raw = await self._read_guarded(scope, resolved)
         except WorkspaceReadOnlyError:
             raise
         except PermissionError:
             if expected_hash is not None:
                 raise
+            return None, None
+        if raw is None:
+            if expected_hash is not None:
+                raise ValueError(
+                    f'Conflict: file {path!r} is over {_MAX_READ_FILE_BYTES} bytes, too large to check '
+                    '`expected_hash` against. Omit `expected_hash` for this file.'
+                )
             return None, None
         current_hash = bytes_hash(raw)
         if expected_hash is not None:
@@ -1253,12 +1262,26 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
 
         A file that appeared where none was announced fails against `_ABSENT_HASH`;
         a file that vanished meanwhile is written as a create, as with no guard at all.
+        A file now past `_MAX_READ_FILE_BYTES` can't hold content that was hashed, so it fails unread.
         """
         try:
-            current = bytes_hash(await scope.workspace.read_bytes(resolved))
+            raw = await self._read_guarded(scope, resolved)
         except FileNotFoundError:
             return
-        check_expected_hash(path, current, guard)
+        if raw is None:
+            raise ValueError(f'Conflict: file {path!r} has changed and is now over {_MAX_READ_FILE_BYTES} bytes.')
+        check_expected_hash(path, bytes_hash(raw), guard)
+
+    async def _read_guarded(self, scope: _Scope, resolved: str) -> bytes | None:
+        """The file's content to hash for a change, or `None` past `_MAX_READ_FILE_BYTES`, without reading it.
+
+        `read_file` and `file_info` never report a hash past that size, so a model can't hold one to check, and
+        reading a file that large would hold all of it in memory and pull it across from a remote workspace.
+        """
+        entry = await scope.workspace.stat(resolved)
+        if entry.size is not None and entry.size > _MAX_READ_FILE_BYTES:
+            return None
+        return await scope.workspace.read_bytes(resolved)
 
     @_recoverable
     async def _write_file(

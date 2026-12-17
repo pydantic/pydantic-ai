@@ -67,6 +67,7 @@ async def _run_and_collect(
     denied_patterns: list[str] | None = None,
     listeners: Sequence[AbstractCapability[None]] = (),
     max_results: int = 1000,
+    workspace: LocalWorkspaceBackend | None = None,
 ) -> list[AgentStreamEvent]:
     events: list[AgentStreamEvent] = []
 
@@ -84,7 +85,7 @@ async def _run_and_collect(
         id='file_system',
     )
     agent = Agent(_tool_model(tool_name, json_args), deps_type=type(None), capabilities=[capability, *listeners])
-    await agent.run('go', event_stream_handler=handler, workspace=LocalWorkspaceBackend(root))
+    await agent.run('go', event_stream_handler=handler, workspace=workspace or LocalWorkspaceBackend(root))
     return events
 
 
@@ -135,6 +136,18 @@ class Listener(AbstractCapability[None]):
         self.requests.append(event)
         if self.cancel:
             event.cancel(self.reason)
+
+
+class ReadRecordingWorkspace(LocalWorkspaceBackend):
+    """A local workspace that records every path whose bytes are read, as a remote one would pull them across."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.reads: list[str] = []
+
+    async def read_bytes(self, path: str) -> bytes:
+        self.reads.append(path)
+        return await super().read_bytes(path)
 
 
 @dataclass(kw_only=True)
@@ -905,6 +918,70 @@ class TestFileChangeRequests:
         assert 'Permission denied' in _retry_reason(events)
         target.chmod(0o644)
         assert target.read_text() == 'old\n'
+
+    async def test_target_past_the_read_cap_is_not_read(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A file too large for `read_file` is replaced without being read: announced as headers alone, unguarded."""
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_READ_FILE_BYTES', 10)
+        (tmp_path / 'huge.bin').write_text('x' * 11)
+        workspace = ReadRecordingWorkspace(tmp_path)
+        listener = Listener()
+
+        events = await _run_and_collect(
+            tmp_path,
+            'write_file',
+            '{"path":"huge.bin","content":"new\\n"}',
+            listeners=[listener],
+            workspace=workspace,
+        )
+
+        (request,) = listener.requests
+        assert (request.diff, request.truncated) == ('--- a/huge.bin\n+++ b/huge.bin', True)
+        assert workspace.reads == []
+        assert (tmp_path / 'huge.bin').read_text() == 'new\n'
+        assert any(isinstance(event, FileWrittenEvent) for event in events)
+
+    async def test_expected_hash_past_the_read_cap_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No tool reports a hash past the cap, so an `expected_hash` for such a file is refused before announcement."""
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_READ_FILE_BYTES', 10)
+        (tmp_path / 'huge.bin').write_text('x' * 11)
+        workspace = ReadRecordingWorkspace(tmp_path)
+        listener = Listener()
+
+        events = await _run_and_collect(
+            tmp_path,
+            'write_file',
+            json.dumps({'path': 'huge.bin', 'content': 'new\n', 'expected_hash': _hash('x' * 11)}),
+            listeners=[listener],
+            workspace=workspace,
+        )
+
+        assert listener.requests == []
+        assert 'too large to check `expected_hash`' in _retry_reason(events)
+        assert workspace.reads == []
+        assert (tmp_path / 'huge.bin').read_text() == 'x' * 11
+
+    async def test_target_grown_past_the_read_cap_while_announced_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A file that grew past the cap during the announcement has changed; the guard refuses it without reading it."""
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_READ_FILE_BYTES', 10)
+        target = tmp_path / 'target.txt'
+        target.write_text('old\n')
+        workspace = ReadRecordingWorkspace(tmp_path)
+
+        events = await _run_and_collect(
+            tmp_path,
+            'write_file',
+            '{"path":"target.txt","content":"new\\n"}',
+            listeners=[MeddlingListener(act=lambda: target.write_text('x' * 11))],
+            workspace=workspace,
+        )
+
+        assert 'has changed and is now over 10 bytes' in _retry_reason(events)
+        assert len(workspace.reads) == 1
+        assert target.read_text() == 'x' * 11
 
     @pytest.mark.parametrize(
         ('tool_name', 'json_args'),
