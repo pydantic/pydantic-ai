@@ -492,6 +492,7 @@ def test_openai_gpt_5_4():
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
@@ -576,6 +577,7 @@ def test_openai_gpt_5_6():
             'default_cache_retention': timedelta(seconds=1800),
             'supports_cache': True,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': ('30m', '12h'),
             'openai_responses_supports_prompt_cache_diagnostics': True,
             'openai_chat_supports_allowed_tools': True,
@@ -641,6 +643,7 @@ def test_openai_gpt_6_astra():
             'default_cache_retention': timedelta(seconds=1800),
             'supports_cache': True,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': ('30m', '12h'),
             'openai_responses_supports_prompt_cache_diagnostics': True,
             'openai_chat_supports_allowed_tools': True,
@@ -757,6 +760,20 @@ def test_gpt_6_1_sol_sealed_system_blocks_on_every_route():
     assert openrouter_sol_profile is not None and openrouter_sol_profile.get('supports_inline_system_prompts') is True
 
 
+@pytest.mark.skipif(not openai_imports() or not bedrock_imports(), reason='openai or bedrock not installed')
+def test_routes_that_opt_into_the_native_role_keep_gpt_oss_off_it():
+    """OpenAI, Azure and Bedrock Mantle opt OpenAI models into the native role only where the model's profile allows it."""
+    routes = {
+        'openai': OpenAIProvider.model_profile('gpt-oss-120b'),
+        'azure': AzureProvider.model_profile('gpt-oss-120b'),
+        'bedrock-mantle': BedrockMantleProvider.model_profile('openai.gpt-oss-120b'),
+    }
+    assert {
+        route: profile.get('supports_inline_system_prompts', False) if profile else None
+        for route, profile in routes.items()
+    } == snapshot({'openai': False, 'azure': False, 'bedrock-mantle': False})
+
+
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_openai_gpt_6_1_terra():
     """Terra retains GPT-6 Luna's capabilities, including disabling reasoning and Responses-only max effort."""
@@ -794,14 +811,18 @@ def test_openai_gpt_6_2(model_name: str):
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_openai_gpt_6_3_astra():
-    """GPT-6.3 Astra resolves GPT-6.2 Astra's profile except `reasoning.mode`, which it rejects."""
+    """GPT-6.3 Astra resolves GPT-6.2 Astra's profile except `reasoning.mode`, which it rejects, and audio input on Responses."""
 
     profile = OpenAIProvider.model_profile('gpt-6.3-astra')
     assert profile is not None
     assert profile.get('openai_responses_stable_instructions_as_input') is True
     assert profile.get('openai_responses_supports_reasoning_mode') is False
     assert _normalize(profile) == _normalize(
-        {**(OpenAIProvider.model_profile('gpt-6.2-astra') or {}), 'openai_responses_supports_reasoning_mode': False}
+        {
+            **(OpenAIProvider.model_profile('gpt-6.2-astra') or {}),
+            'openai_responses_supports_reasoning_mode': False,
+            'openai_responses_supports_audio_input': True,
+        }
     )
 
 
@@ -954,6 +975,7 @@ def test_openai_gpt_4o():
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
@@ -992,6 +1014,7 @@ def test_openai_o3_mini():
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
@@ -1044,6 +1067,7 @@ def test_openai_codex_gpt_5_6():
             'openai_unsupported_model_settings': ('max_tokens', 'temperature', 'top_p'),
             'default_cache_retention': timedelta(seconds=1800),
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'supports_cache': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
@@ -1361,6 +1385,7 @@ def test_gateway_gpt_oss_inline_defs():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
             'ignore_streamed_leading_whitespace': True,
             'may_tokenize_special_tokens_in_content': True,
@@ -2640,7 +2665,6 @@ def test_github_copilot_openai_gpt_5_4():
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'supports_image_output': True,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'openai_supports_encrypted_reasoning_content': True,
             'openai_supports_reasoning': True,
@@ -2928,7 +2952,6 @@ def test_azure_openai_gpt_5():
             'supports_json_object_output': True,
             'supports_image_output': True,
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
@@ -2938,6 +2961,7 @@ def test_azure_openai_gpt_5():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_phase': True,
+            'supports_inline_system_prompts': True,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
             'delegates_unprompted': True,
@@ -2947,6 +2971,31 @@ def test_azure_openai_gpt_5():
             'openai_chat_supports_document_input': False,
             'openai_responses_supports_websocket': False,
             'may_tokenize_special_tokens_in_content': False,
+        }
+    )
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_azure_openai_gpt_oss():
+    """Azure OpenAI — gpt-oss keeps the `<system>` rendering its own profile asks for, as on every host."""
+    profile = AzureProvider.model_profile('gpt-oss-120b')
+    assert profile is not None
+    assert profile.get('supports_inline_system_prompts') is False
+    assert _normalize(profile) == snapshot(
+        {
+            'json_schema_transformer': _GptOssJsonSchemaTransformer,
+            'supports_json_schema_output': True,
+            'supports_json_object_output': True,
+            'supported_native_tools': frozenset(
+                {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
+            ),
+            'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
+            'supports_forced_tool_choice': False,
+            'ignore_streamed_leading_whitespace': True,
+            'openai_chat_supports_document_input': False,
+            'openai_responses_supports_websocket': False,
+            'may_tokenize_special_tokens_in_content': True,
         }
     )
 
@@ -3146,6 +3195,7 @@ def test_groq_gpt_oss():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'openai_chat_supports_multiple_system_messages': False,
             'default_framing_announcement': 'always',
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
@@ -3288,6 +3338,7 @@ def test_ollama_gpt_oss():
             'json_schema_transformer': _GptOssJsonSchemaTransformer,
             'ignore_streamed_leading_whitespace': True,
             'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
@@ -3517,7 +3568,6 @@ def test_litellm_openai_gpt():
             'supports_json_object_output': True,
             'supports_image_output': True,
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
@@ -3724,7 +3774,6 @@ def test_litellm_mistral_small_latest():
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
-            'supports_inline_system_prompts': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
@@ -3810,8 +3859,7 @@ def test_fireworks_gemma():
 def test_gemma_4_thinking_across_routes():
     """Gemma 4's thinking flags on the Gemini API, the hosts issue #12067 names, Together and Fireworks.
 
-    The routes that map the Google family take its flags; Cerebras, Vercel and SambaNova don't map it and stay
-    unchanged.
+    The routes that map the Google family take its flags; Cerebras and SambaNova don't map it and stay unchanged.
     """
     profiles = {
         'google': GoogleProvider.model_profile('gemma-4-31b-it'),
@@ -3903,7 +3951,13 @@ def test_gemma_4_thinking_across_routes():
                 'google_supports_strict_tool_definition': False,
             },
             'cerebras': {'supports_thinking': False, 'thinking_always_enabled': False},
-            'vercel': {},
+            'vercel': {
+                'supports_thinking': True,
+                'thinking_always_enabled': False,
+                'google_supports_thinking_level': True,
+                'google_thinking_levels': frozenset({'HIGH', 'MINIMAL'}),
+                'google_supports_strict_tool_definition': False,
+            },
             'sambanova': {},
         }
     )
@@ -3984,6 +4038,7 @@ def test_together_qwen():
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
                     'default_framing_announcement': 'always',
+                    'openai_chat_supports_multiple_system_messages': False,
                     'supports_forced_tool_choice': False,
                     'ignore_streamed_leading_whitespace': True,
                     'may_tokenize_special_tokens_in_content': True,
@@ -4001,6 +4056,7 @@ def test_together_qwen():
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
                     'default_framing_announcement': 'always',
+                    'openai_chat_supports_multiple_system_messages': False,
                     'supports_forced_tool_choice': False,
                     'ignore_streamed_leading_whitespace': True,
                     'may_tokenize_special_tokens_in_content': True,
@@ -4015,7 +4071,6 @@ def test_together_qwen():
                     'supports_json_schema_output': True,
                     'supports_json_object_output': True,
                     'supports_image_output': True,
-                    'supports_inline_system_prompts': True,
                     'supports_thinking': True,
                     'openai_supports_encrypted_reasoning_content': True,
                     'openai_supports_reasoning': True,
@@ -4122,7 +4177,6 @@ def test_together_qwen():
                     'json_schema_transformer': OpenAIJsonSchemaTransformer,
                     'supports_json_schema_output': True,
                     'supports_json_object_output': True,
-                    'supports_inline_system_prompts': True,
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
@@ -4139,7 +4193,6 @@ def test_together_qwen():
                     'json_schema_transformer': OpenAIJsonSchemaTransformer,
                     'supports_json_schema_output': True,
                     'supports_json_object_output': True,
-                    'supports_inline_system_prompts': True,
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
@@ -4154,7 +4207,6 @@ def test_together_qwen():
                     'json_schema_transformer': OpenAIJsonSchemaTransformer,
                     'supports_json_schema_output': True,
                     'supports_json_object_output': True,
-                    'supports_inline_system_prompts': True,
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
@@ -4204,6 +4256,7 @@ def test_openai_compatible_groq_route_keeps_json_mode_unset():
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
                     'default_framing_announcement': 'always',
+                    'openai_chat_supports_multiple_system_messages': False,
                     'supports_forced_tool_choice': False,
                     'ignore_streamed_leading_whitespace': True,
                     'may_tokenize_special_tokens_in_content': True,
@@ -4680,6 +4733,7 @@ def test_openai_provider_muse_route():
             'supports_cache': False,
             'supported_cache_retentions': (),
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'openai_responses_supports_max_reasoning_effort': False,
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
@@ -4733,7 +4787,6 @@ def test_github_openai_bare_name():
             'supports_json_object_output': True,
             'supports_image_output': True,
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
@@ -4864,7 +4917,6 @@ def test_vercel_openai_gpt():
             'supports_json_object_output': True,
             'supports_image_output': True,
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
@@ -5189,6 +5241,7 @@ def test_otari_gpt_oss_on_groq():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
             'ignore_streamed_leading_whitespace': True,
             'may_tokenize_special_tokens_in_content': True,
@@ -5257,6 +5310,7 @@ def test_stav_gpt_oss():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
             'ignore_streamed_leading_whitespace': True,
             'may_tokenize_special_tokens_in_content': True,
@@ -5273,7 +5327,6 @@ def test_stav_openai():
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'supports_image_output': True,
-            'supports_inline_system_prompts': True,
             'supports_thinking': True,
             'thinking_always_enabled': True,
             'openai_supports_encrypted_reasoning_content': True,
@@ -5408,7 +5461,7 @@ def test_crusoe_zai():
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_crusoe_harmony():
-    """Crusoe accepts a native mid-conversation `system` message, but gpt-oss's own profile opts out of it."""
+    """gpt-oss on Crusoe keeps the `<system>` rendering its own profile asks for, as on every host."""
     profile = CrusoeProvider.model_profile('openai/gpt-oss-120b')
     assert profile is not None
     assert profile.get('supports_inline_system_prompts') is False
@@ -5421,6 +5474,7 @@ def test_crusoe_harmony():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
             'ignore_streamed_leading_whitespace': True,
             'may_tokenize_special_tokens_in_content': True,

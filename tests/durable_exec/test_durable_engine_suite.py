@@ -27,6 +27,7 @@ from pydantic_ai.durable_exec import (
     JournalOperationNamer,
     OperationConfigRole,
 )
+from pydantic_ai.durable_exec._support import fell_back
 from pydantic_ai.durable_exec.conformance import (
     ANSWER,
     PROMPT,
@@ -304,6 +305,55 @@ async def test_the_first_run_must_answer_once_and_record_the_pinned_units(tmp_pa
         'the run recorded 1 `model` units, not one per call, one per follow-up and one to answer',
         "the calls record ('other',), not ('tool',). A recorded name is what a run from an earlier release recovers "
         'by: change it only with a compatibility note',
+    ]
+
+
+async def test_a_limited_cell_owns_its_model_request_count(tmp_path: Path) -> None:
+    """A `limited` cell's run may record fewer model request units than the suite counts: its `check` asserts them.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    def expected_units(self: DurableEngineSuite, name: str) -> tuple[str, ...]:
+        return ('fallback', 'tool')
+
+    def model_request_unit(self: DurableEngineSuite, name: str) -> str:
+        return 'model'
+
+    cell = Support('limited', 'the fallback replaces a request', check=fell_back('model', 'fallback'), issue=1)
+    suite = _suite(
+        {'case': cell}, cases={'case': _script()}, model_request_unit=model_request_unit, expected_units=expected_units
+    )
+    fallback = EngineRun('', ANSWER, ['fallback', 'tool', 'model'])
+    await _judge(suite, _Engine([fallback, fallback, fallback]), {}, {}, {}, directory=tmp_path)
+    twice = EngineRun('', ANSWER, ['fallback', 'tool', 'model', 'model'])
+    with pytest.raises(AssertionError, match='the run recorded 2 `model` and 1 `fallback` units'):
+        await _judge(suite, _Engine([twice, twice, twice]), {}, {}, {}, directory=tmp_path)
+
+
+async def test_a_unit_named_after_the_model_request_unit_counts_as_a_model_request(tmp_path: Path) -> None:
+    """A unit that starts with the model request unit and a `:` is a model request, such as a fallback model's.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+
+    def expected_units(self: DurableEngineSuite, name: str) -> tuple[str, ...]:
+        return ('tool',)
+
+    def model_request_unit(self: DurableEngineSuite, name: str) -> str:
+        return 'model'
+
+    pinned = {'model_request_unit': model_request_unit, 'expected_units': expected_units}
+    fallback = EngineRun('', ANSWER, ['model: step', 'tool', 'model: fallback'])
+    engine = _Engine([fallback, fallback, fallback])
+    assert await _breaks(engine, {}, {}, {}, directory=tmp_path, overrides=pinned) == []
+    # Only a `:` after the name makes it a model request: a unit that merely shares the prefix is one of the case's.
+    lookalike = EngineRun('', ANSWER, ['model', 'tool', 'model', 'models'])
+    assert await _breaks(
+        _Engine([lookalike, lookalike, lookalike]), {}, {}, {}, directory=tmp_path, overrides=pinned
+    ) == [
+        "the calls record ('tool', 'models'), not ('tool',). A recorded name is what a run from an earlier release "
+        'recovers by: change it only with a compatibility note',
     ]
 
 
@@ -742,3 +792,14 @@ async def test_each_nested_request_on_the_suite_model_is_counted_under_its_own_k
     script = _works(ask)
     pinned = {'expected_requests': expected_requests}
     assert await _breaks(engine, {}, {}, {}, directory=tmp_path, script=script, overrides=pinned) == []
+
+
+async def test_concurrent_units_cell_fails_a_recovery_that_answers_differently() -> None:
+    """The concurrent-units cell also breaks when the recovered run doesn't return what the run did.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    engine = _Engine([EngineRun('', ANSWER), EngineRun('', 'other')])
+    with pytest.raises(AssertionError, match="recovery returned 'other', not 'done'"):
+        await _suite().test_concurrent_units_keep_their_results(engine)
+    await _suite().test_concurrent_units_keep_their_results(_Engine([EngineRun('', ANSWER), EngineRun('', ANSWER)]))

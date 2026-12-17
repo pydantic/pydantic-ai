@@ -9,12 +9,15 @@ from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-import anyio
-
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    WrapRunHandler,
+    durable_operation,
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
@@ -22,12 +25,10 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
-from pydantic_ai_harness._warn import (
-    HarnessDeprecationWarning,
-    positional_args_deprecated,
-    stacklevel_past_positional_shim,
-)
+from pydantic_ai_harness._report_delivery import enqueue_while_open
+from pydantic_ai_harness._warn import warn_argument_renamed
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
+from pydantic_ai_harness.permissions._capability import CarriedLayer, carried_layers
 from pydantic_ai_harness.sub_agents._control import (
     DynamicAgents,
     DynamicAgentSpec,
@@ -37,11 +38,11 @@ from pydantic_ai_harness.sub_agents._control import (
 from pydantic_ai_harness.sub_agents._deferred import DeferredStateStore, InMemoryDeferredStateStore
 from pydantic_ai_harness.sub_agents._disk import AgentOverride, DiskDefinition, load_definitions
 from pydantic_ai_harness.sub_agents._models import ModelOption, as_option, model_label, validate_restriction
+from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 from pydantic_ai_harness.sub_agents._tasks import (
     RUN_OWNER,
     DelegationTask,
     DelegationTasks,
-    enqueue_while_open,
     isolated,
     run_owned,
 )
@@ -90,6 +91,14 @@ _SELF_DESCRIPTION = (
 )
 """How the running agent is described in the prompt listing when `include_self` is on."""
 
+
+class _Unset:
+    """`SubAgents.tool_retries` when not passed: `None` is one of its values."""
+
+
+_UNSET = _Unset()
+_DEFAULT_MAX_RETRIES = 2
+
 _MERGEABLE_FIELDS = frozenset({'agents', 'models', 'include_self'})
 """The only fields a merge composes: the roster (including whether it lists the running agent),
 and the model options that roster may pick from.
@@ -119,22 +128,6 @@ def _durably_unsupported(capability: SubAgents[Any], spec: DurabilityEngineSpec)
     return [name for name, is_set in found.items() if is_set]
 
 
-@positional_args_deprecated(
-    'agents',
-    'models',
-    'agent_folders',
-    'agent_overrides',
-    'tool_resolver',
-    'forward_usage',
-    'inherit_tools',
-    'shared_capabilities',
-    'event_stream_handler',
-    'tool_name',
-    'tool_retries',
-    'contain_errors',
-    'include_self',
-    'max_depth',
-)
 @dataclass
 class SubAgents(AbstractCapability[AgentDepsT]):
     """Let an agent delegate self-contained tasks to named sub-agents.
@@ -225,15 +218,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     """If `True`, the parent run's `usage` is shared with each sub-agent run, so
     token usage aggregates and usage limits apply across the whole agent tree."""
 
-    inherit_tools: bool = False
-    """Deprecated: setting it to `True` emits a `HarnessDeprecationWarning`.
-
-    If `True`, the parent agent's own tools (registered via `tools=` or `toolsets=`,
-    not those contributed by capabilities) are exposed to each sub-agent run, minus
-    the delegate tool. Bind required tools directly to explicit sub-agents, use
-    `include_self=True` to delegate to an agent with all of the parent's tools and
-    capabilities, or use `tool_resolver` to give disk agents tools."""
-
     shared_capabilities: Sequence[AgentCapability[AgentDepsT]] = ()
     """Capabilities applied to every sub-agent run, in addition to whatever each
     sub-agent already has."""
@@ -254,7 +238,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     compose with another that does the same.
     """
 
-    tool_retries: int | None = 2
+    max_retries: int | None = _DEFAULT_MAX_RETRIES
     """Retries for the delegate tool -- how many extra attempts it gets after a
     sub-agent error before the parent run aborts. A sub-agent failure (e.g. it
     exhausts its own output retries) surfaces to the parent as a tool retry it
@@ -263,6 +247,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     not total ones. Defaults to `2` (pydantic-ai's per-tool default is `1`) so a
     repeated flaky sub-agent does not abort the parent run on its first repeat;
     set `None` to inherit the parent agent's default tool retries instead."""
+
+    tool_retries: int | None | _Unset = field(default=_UNSET, repr=False)
+    """Deprecated: renamed to `max_retries`."""
 
     contain_errors: bool = False
     """Default for `SubAgent.contain_errors`: whether an unexpected sub-agent crash
@@ -322,8 +309,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     over, so this capability has to be bound to the `Agent` itself; passing it to `run()`
     raises a `UserError` when the run starts.
 
-    `inherit_tools` does not apply to `self`, whose tools are already the parent's. The
-    delegate can delegate in turn, up to `max_depth`."""
+    The delegate can delegate in turn, up to `max_depth`."""
 
     max_depth: int = DEFAULT_MAX_DEPTH
     """How many levels a delegation tree may have, counting the top-level run as the first.
@@ -349,10 +335,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     )
     """Disk delegates built so far, shared with every per-run copy. A definition is built once, so
     runs over unchanged files reuse the same agents and `tool_resolver` is not asked again."""
-
-    _warned_host_folders: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
-    """Whether the no-longer-read host folder warning was given, shared with every per-run copy so it
-    is given once per instance rather than once per run."""
 
     _run_toolset: SubAgentToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """This run's delegate toolset, on a per-run copy only. Built once per run, so every step of the
@@ -408,15 +390,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     toolset and cleared per run in `wrap_run`."""
 
     def __post_init__(self) -> None:
-        if self.inherit_tools:
-            warnings.warn(
-                '`SubAgents(inherit_tools=True)` is deprecated and will be removed in a future release. It passes '
-                "only the parent's own tools, not those of its capabilities. Bind required tools directly to "
-                'explicit sub-agents, use `include_self=True` to delegate to a fresh run of the agent with all '
-                'of its tools and capabilities, or use `tool_resolver` to give disk-loaded agents tools.',
-                category=HarnessDeprecationWarning,
-                stacklevel=stacklevel_past_positional_shim(3),
-            )
+        if not isinstance(self.tool_retries, _Unset):
+            if self.max_retries != _DEFAULT_MAX_RETRIES:
+                raise TypeError('Pass `max_retries` only: `tool_retries` is its deprecated name.')
+            warn_argument_renamed('SubAgents', 'tool_retries', 'max_retries', stacklevel=4)
+            self.max_retries, self.tool_retries = self.tool_retries, _UNSET
         self._workspace = secondary_workspace(self.workspace, 'SubAgents')
         if self.deferred_state_store is not None:
             self._deferred_state_store = self.deferred_state_store
@@ -554,14 +532,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         if workspace is None:
             if isinstance(folders, str) and not ctx.workspace.attached:
                 # Convention discovery: a run with no workspace has no project to look in.
-                await self._warn_host_folder_ignored(folders, [await anyio.Path.cwd(), await anyio.Path.home()])
                 return
             require_workspace(ctx.workspace, 'SubAgents', ctx.messages)
             workspace = ctx.workspace
-            home = await anyio.Path.home()
-            if isinstance(folders, str) and str(home) != await workspace.working_dir():
-                # Earlier releases also read the home folder, which the run's workspace does not reach.
-                await self._warn_host_folder_ignored(folders, [home])
         definitions, lowered = await load_definitions(
             workspace, folders if isinstance(folders, str) else [_folder_path(folder) for folder in folders]
         )
@@ -576,25 +549,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             return
         self._build_roster(self._disk_agents(definitions))
         self._run_toolset = self._make_toolset()
-
-    async def _warn_host_folder_ignored(self, name: str, roots: Sequence[anyio.Path]) -> None:
-        """Earlier releases read this folder under `roots` on this machine; say so once rather than drop it silently."""
-        if self._warned_host_folders:
-            return
-        for root in roots:
-            for hidden in ('.agents', '.claude'):
-                folder = root / hidden / name
-                if await folder.is_dir():
-                    self._warned_host_folders.add(str(folder))
-                    warnings.warn(
-                        f'`SubAgents` did not load the agent definitions in `{folder}`: definitions are now read '
-                        'through a workspace only. Pass '
-                        f'`SubAgents(workspace=LocalWorkspaceBackend({str(root)!r}))` to keep loading them, or '
-                        '`agent_folders=None` to turn discovery off.',
-                        category=HarnessDeprecationWarning,
-                        stacklevel=2,
-                    )
-                    return
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         """Run the parent agent, then drop this run's delegation counts so they don't accumulate.
@@ -820,11 +774,10 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         return SubAgentToolset(
             agents=self._by_name,
             forward_usage=self.forward_usage,
-            inherit_tools=self.inherit_tools,
             shared_capabilities=self.shared_capabilities,
             event_stream_handler=self.event_stream_handler,
             tool_name=self.tool_name,
-            tool_retries=self.tool_retries,
+            tool_retries=self.max_retries,
             contain_errors=self.contain_errors,
             call_counts=self._call_counts,
             models=self._menu,
@@ -852,11 +805,21 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         spec: DynamicAgentSpec | None,
         level: int,
         managed: bool = False,
+        **overrides: TaskAuthority | list[CarriedLayer],
     ) -> RecordedDelegation:
-        """Run a delegation in a durable unit of its own, so recovery reuses its result."""
+        """Run a delegation in a durable unit of its own, so recovery reuses its result.
+
+        A `task_authority` a listener set, or the delegating run's managed layer, arrives as an override, so a
+        delegation that sets neither records the same input as before they existed, and an input recorded without
+        one replays without it.
+        """
         toolset = self._run_toolset if self._per_run else self._toolset
         assert toolset is not None, 'Only a capability with delegates offers the delegate tool.'
-        return await toolset._run_recorded(ctx, agent_name, task, model, spec, level, managed)  # pyright: ignore[reportPrivateUsage]
+        authority = overrides.get('task_authority')
+        layer = carried_layers(overrides.get('managed_layer', []))
+        return await toolset._run_recorded(  # pyright: ignore[reportPrivateUsage]
+            ctx, agent_name, task, model, spec, level, managed, authority if isinstance(authority, str) else None, layer
+        )
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

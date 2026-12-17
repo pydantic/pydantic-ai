@@ -861,7 +861,12 @@ def test_only_tag_jobs_of_ci_run_setup_uv_without_the_retry():
         for name, job in _workflow(path)['jobs'].items()
         if 'astral-sh/setup-uv@' in json.dumps(job)
     }
-    assert direct == {('ci.yml', 'release-build'), ('ci.yml', 'gh-aw-engine-pin')}
+    # `harness-localstack-integration` holds a secret, so it runs no local action from the PR checkout.
+    assert direct == {
+        ('ci.yml', 'release-build'),
+        ('ci.yml', 'gh-aw-engine-pin'),
+        ('ci.yml', 'harness-localstack-integration'),
+    }
 
 
 def _services(job: object) -> dict[str, dict[str, object]]:

@@ -53,6 +53,8 @@ from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu
 
+pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
+
 FANCY = """
 from pydantic import BaseModel
 from pydantic_ai_pax.plugins import Plugin, PluginHost
@@ -638,7 +640,7 @@ async def test_repo_context_global_files_setting_is_tagged_for_older_builds(
         commands=Commands(),
         session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
-    await older.load('repo_context')
+    await older.load('repo_context', reason='enabled')
     entry = next(entry for entry in older.entries() if entry.name == 'repo_context')
     assert entry.loaded is not None
     assert (

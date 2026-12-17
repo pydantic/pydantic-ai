@@ -51,7 +51,7 @@ from pydantic_ai.exceptions import CallDeferred, PydanticAIDeprecationWarning, U
 from pydantic_ai.external_events import (
     ExternalEventError,
     ExternalEventWaiter,
-    _announce_wait,  # pyright: ignore[reportPrivateUsage]
+    _before_park,  # pyright: ignore[reportPrivateUsage]
     _OperationAsk,  # pyright: ignore[reportPrivateUsage]
     _pending_events,  # pyright: ignore[reportPrivateUsage]
     external_event_scope,
@@ -129,7 +129,7 @@ class RecordingWaiter(ExternalEventWaiter):
         # The tests using this waiter hand the token on, so `ask` never answers here.
         assert await ask('token-1') is None
         if self.announce:
-            await _announce_wait('token-1')
+            await _before_park('token-1')
         if isinstance(self.outcome, ExternalEventError):
             raise self.outcome
         return self.outcome
@@ -1085,6 +1085,48 @@ async def test_the_wait_is_named_after_name() -> None:
     assert deleted == ['a.txt']
 
 
+@pytest.mark.parametrize('has_waiter', [True, False])
+async def test_a_durable_run_waits_through_the_waiter_its_engine_returns(has_waiter: bool) -> None:
+    """`BaseDurabilityCapability.wrap_run` installs the waiter `external_event_waiter()` returns, and `ctx.durability` reports whether there is one.
+
+    Without one, the wait is refused, as on an engine that can't record it.
+    """
+    waiter = RecordingWaiter({'approvals': {'call-1': True}})
+    reported: list[bool] = []
+
+    class WaitingDurable(_AlwaysDurable):
+        def external_event_waiter(self) -> RecordingWaiter | None:
+            return waiter if has_waiter else None
+
+    class ReportsWaits(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            reported.append(ctx.durability.waits_for_external_events)
+
+    agent = Agent(
+        FunctionModel(delete_only),
+        name='approver',
+        deps_type=type(None),
+        capabilities=[
+            HandleDeferredToolCalls[None](lambda ctx, requests, token: None),
+            ReportsWaits(),
+            WaitingDurable(),
+        ],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete(path: str) -> str:
+        return f'deleted {path}'
+
+    if has_waiter:
+        assert (await agent.run('clean up')).output == 'done'
+    else:
+        with pytest.raises(UserError, match='Immediate does not support waiting for external events yet'):
+            await agent.run('clean up')
+
+    assert reported == [has_waiter]
+    assert waiter.waits == ([('deferred_tool_calls', None)] if has_waiter else [])
+
+
 class _OperationBackend(_ImmediateBackend):
     """Runs each operation immediately, and records which ones ran."""
 
@@ -1299,7 +1341,7 @@ async def test_dispatches_as_durable_operation(durable: bool) -> None:
 
 
 async def test_a_waiter_that_does_not_announce_shows_no_wait() -> None:
-    """A third-party waiter that never calls the announce hook still works; the run just waits without the events."""
+    """A third-party waiter that never calls `_before_park` still works; the run just waits without the events."""
 
     def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
         pass

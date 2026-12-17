@@ -34,7 +34,7 @@ async def test_read_waits_for_preceding_sequential_write(native_write: bool) -> 
         if native_write:
             yield {0: DeltaToolCall(name='write', json_args='{}')}
         else:
-            code = 'write()\nawait read()'
+            code = 'await write()\nawait read()'
         yield {1: DeltaToolCall(name='run_code', json_args=json.dumps({'code': code}))}
 
     agent = Agent(

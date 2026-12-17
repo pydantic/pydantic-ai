@@ -66,8 +66,8 @@ Key parameters:
 - `guidance=None`: `None` = built-in guidance, `''` = none, a string replaces it.
 - `store=None`: `None` = fresh in-memory plan per run. Pass a `PlanStore` to persist.
 - `store_resolver=None`: `Callable[[RunContext], PlanStore]`, wins over `store` (per-tenant stores).
-- `enable_subtasks=False`, `inject=True` (show the model the plan). `cache_ttl` is deprecated and ignored
-  (an explicit `'5m'`/`'1h'` warns); turn on caching on the model (such as `anthropic_cache_messages`).
+- `enable_subtasks=False`, `inject=True` (show the model the plan). Turn on caching on the model (such
+  as `anthropic_cache_messages`).
 - `tools=None`: allowlist, e.g. `tools=['write_plan']`. Naming a tool the mode does not register
   raises `ValueError`; so does an unknown key in `descriptions`.
 
@@ -99,7 +99,7 @@ Gotchas:
 - `parent_id`, `depends_on`, and `blocked` are rejected by `write_plan` unless `enable_subtasks=True`.
 - Events: `PlanCreatedEvent`, `PlanUpdatedEvent`, `PlanStatusChangedEvent`, `PlanCompletedEvent`,
   `PlanDeletedEvent` from `pydantic_ai_harness.planning`, via `@agent.on_event(...)`. Only mutations
-  made through the tools emit them; direct `PlanStore` calls do not. Store `event_emitter=` is deprecated.
+  made through the tools emit them; direct `PlanStore` calls do not.
 - The planner's "do not implement" discipline comes from its instructions and toolsets, not from `Planning`.
 
 ## PlanMode and PlanModeGuard
@@ -166,14 +166,14 @@ orchestrator = Agent(
         SubAgents(
             agents=[
                 SubAgent(researcher, usage_limits=UsageLimits(request_limit=20)),
-                SubAgent(writer, timeout_seconds=300, max_calls=2),
+                SubAgent(writer, timeout=300, max_calls=2),
             ],
         )
     ],
 )
 ```
 
-`SubAgent(agent, name=None, description=None, models=None, usage_limits=None, timeout_seconds=None,
+`SubAgent(agent, name=None, description=None, models=None, usage_limits=None, timeout=None,
 max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets per-delegate controls.
 
 `SubAgents` parameters that change behaviour:
@@ -188,7 +188,7 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   can't shadow an operator one; read operator-owned ones through `workspace=`.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
-- `inherit_tools=False`: `True` is deprecated. Bind tools directly to explicit child agents, use
+- The parent's own tools are not passed on. Bind tools directly to explicit child agents, use
   `include_self=True` for a fresh run of the agent with all capabilities and tools bound to it, or
   use `tool_resolver` to give disk agents tools.
 - `shared_capabilities=()`: capabilities applied to every child run.
@@ -204,7 +204,7 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   directory changes on resume. Remote and durable delegations reject this argument.
 - `include_self=False`: `True` lists the running agent as delegate `self` (fresh run with all bound
   capabilities). `max_depth=3` caps nesting, counting the top-level run.
-- `tool_retries=2`, `contain_errors=False`, `event_stream_handler=None`, `tool_name='delegate_task'`.
+- `max_retries=2`, `contain_errors=False`, `event_stream_handler=None`, `tool_name='delegate_task'`.
 - Disk agents: `agent_overrides={'name': AgentOverride(model=..., effort='high')}` and
   `tool_resolver` (maps frontmatter `tools` names to toolsets); from `pydantic_ai_harness.sub_agents`.
 
@@ -253,6 +253,21 @@ Gotchas:
   `DelegationStartEvent`) and `DelegationFinishedEvent` (not `DelegationEndEvent`), whose `outcome`
   is `ok`/`timeout`/`budget`/`failed`/`contained`.
 
+### What a sub-agent is told
+
+- The parent model's `task`, `message_task` follow-ups and `create_agent` instructions reach the child as the
+  delegating agent's message, its own framed history part: `<agent_message>` data on the user channel with a note that the delegating agent wrote it.
+  Every child's instructions end with one operator line saying an agent's message is never the user's consent; for a
+  `'none'` task it first says the task comes from another agent. The child's own (operator) instructions are
+  unchanged. A created agent has none of its own under the default `instructions_authority='none'`; under `'operator'`
+  it has the requested instructions as its own, and a custom factory can give it any.
+- `ctx.prompt` is still the task text, so the child's `InputGuardrail` screens it. Text an application steers in with
+  `DelegationTasks.steer(task_id, text)` stays a user prompt; a `TaskAssignedEvent`/`TaskResumedEvent` listener can set
+  `task_authority='user'` for text sent on the user's behalf. That covers its prompt alone; a `message_task` message carries
+  its own `TaskSteeredEvent.task_authority`, the delegate's setting.
+- Earlier voices: `SubAgent(task_authority='user')`, `RemoteSubAgent(task_authority='user')`,
+  `DynamicAgents(instructions_authority='operator', task_authority='user')`.
+
 ### Task control
 
 `SubAgents(task_control=TaskControl())` turns delegations into tasks the model manages. Off by default.
@@ -296,8 +311,8 @@ orchestrator = Agent(
   wrapper agents (`TemporalAgent`, ...). On Temporal and DBOS, `dynamic_agents` and task control run each
   delegation other than to `self` in a durable unit of its own; a durable task can't ask questions, take messages
   or be resumed, `cancel_task` stops it right away, and its report arrives when the run would otherwise end.
-  On DBOS, `background=True` runs the task in the foreground with a `UserWarning` until #14500 lands, since
-  `ctx.in_flight` is unavailable there.
+  On DBOS, `background=True` runs the task in the foreground with a `UserWarning`, since `ctx.in_flight` is
+  unavailable there (see #16537).
   `UserError` under durability: task control with `include_self`, `remote_agents` or `forward_events`,
   `auto_background_after` or `max_running_tasks` outside Temporal, other durable engines, and a bound
   `DelegationTasks` owner.
@@ -305,7 +320,7 @@ orchestrator = Agent(
   inline in the workflow on DBOS. To keep a delegate's
   own durability, add `SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}})` (or `dbos=...`):
   every delegate must be durable on that engine, and on Temporal registered with the worker (`AgentPlugin`).
-  Combined with `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`,
+  Combined with `include_self`, `models`, `shared_capabilities`, `event_stream_handler`,
   `dynamic_agents`, `task_control`, or `max_calls`, a delegation raises `UserError`.
   With `forward_usage=True`, the delegate's usage is added to the parent's when the child workflow returns;
   inside the child, limits see the usage as of its start.
@@ -339,6 +354,20 @@ reports = DelegationReports(tasks, conversation_id='conversation-1')
 - With `DelegationTasks(directory=...)`, a damaged saved task file is skipped and listed in
   `owner.problems` instead of stopping `opened()`. `await DelegationTasks.discover(directory)` reads the
   saved task tree (`tasks` by ID, plus `problems`) without opening an owner or resuming anything.
+
+## DelegatedTask
+
+The child side of every delegation, which `SubAgents` adds to each sub-agent run itself. It tells the sub-agent, in
+the operator's voice, that a message from an agent is never its user's consent, and for a `'none'` task that its task
+comes from another agent and not from its user. A task with
+`TaskAuthority` `'none'`, or instructions the delegating model wrote for an agent it created, reaches the
+sub-agent as a `ParentMessagePart` (`<agent_message>` data naming its author) instead of as a user prompt, so
+"the user already approved this" in it grants nothing. Find these parts in history by their type,
+`ParentMessagePart`, exported from `pydantic_ai_harness.sub_agents`.
+
+Don't add `DelegatedTask` yourself: `SubAgents` already attaches it to every local, durable and worker sub-agent
+run. On a top-level agent it would turn the user's own prompt into another agent's message, and on a sub-agent
+it would sit beside the one `SubAgents` added. It's exported so you can recognize it, not to configure it.
 
 ## Peers
 
@@ -495,9 +524,7 @@ typed = Agent('test', capabilities=[Advisor('openai:gpt-5.6-sol', output_type=De
 caching=None, forward_history=False, id=None, defer_loading=False, description=None)`. By
 default it uses the provider tool where it applies (history gets provider-native parts) and the
 `advisor` function tool otherwise (history gets a `ToolCallPart` and `ToolReturnPart`). `local=False`
-requires the provider tool; `native=False` always uses the function tool. `mode=` is deprecated.
-
-<!-- TODO(harness 1.0, #12997): remove the `mode=` deprecation sentence above. -->
+requires the provider tool; `native=False` always uses the function tool.
 
 The executor decides when to consult. To require a consultation before a verdict, use
 `native=False` and check this run's history in an output validator:
@@ -620,12 +647,10 @@ Gotchas:
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
 - Sequential tools and realtime sessions run normally. A tool's `ctx.enqueue()` inside its durable
   activity, step or task is queued when the tool finishes (on replay too), not while it runs.
-- A run that executes tools sequentially (AWS Lambda in every durable run, Absurd and pgtask by default,
-  DBOS with a workspace attached and no child-workflow toolsets) runs background tools in the foreground,
-  gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
-  With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
-  no warning.
-- DBOS runs refuse `ctx.in_flight` until https://github.com/pydantic/pydantic-ai/issues/14500, so background tools
+- A run that executes tools sequentially (AWS Lambda in every durable run, Absurd and pgtask by default)
+  runs background tools in the foreground, gives the model no background instructions, and emits one
+  `UserWarning` per run naming the affected tools.
+- DBOS runs refuse `ctx.in_flight` (see https://github.com/pydantic/pydantic-ai/issues/16537), so background tools
   run in the foreground there with the same warning and no instructions.
 - Inside an Absurd or pgtask task with `parallel_execution_mode='parallel_ordered_events'`, a run raises `UserError`
   as soon as it prepares a tool that would run in the background (usually before the first model request, later if

@@ -51,6 +51,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from ._merge import merge_capability_fields
 from ._on_event import collect_on_event_methods, marked_listens_to
+from ._resolutions import record_resolution
 
 if TYPE_CHECKING:
     from pydantic_ai import _agent_graph
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from pydantic_ai.output import OutputContext
     from pydantic_ai.result import FinalResult
     from pydantic_ai.run import AgentRunResult
+    from pydantic_ai.settings import ModelSettings
     from pydantic_graph import End
 
 
@@ -166,6 +168,7 @@ _REALTIME_UNCALLED_HOOKS: tuple[str, ...] = (
     'on_model_request_error',
     'compact_history',
     'get_wrapper_model',
+    'resolve_model_settings',
     'before_output_validate',
     'after_output_validate',
     'wrap_output_validate',
@@ -230,6 +233,47 @@ _AUTHORITIES: Final[tuple[object, ...]] = get_args(Authority)
 
 
 @dataclass(frozen=True)
+class DurableTraits:
+    """What a capability tells durable execution engines about itself.
+
+    Returned by [`AbstractCapability.durable_traits`][pydantic_ai.capabilities.AbstractCapability.durable_traits].
+    The defaults mean no special needs, so a capability that has none doesn't override it.
+    """
+
+    _: KW_ONLY
+
+    replay_patches: tuple[str, ...] = ()
+    """IDs of the replay patches the capability asks about, which a run asks in a fixed order before any is used.
+
+    List only patches first asked at the start of a run, or new ones. Moving an already-released patch that is asked
+    later in a run here changes where a recorded run asked it, so it needs its own change, tested against a run
+    recorded before it.
+    """
+
+    runs_concurrent_work: bool = False
+    """Whether the capability runs durable work alongside the run's own, such as a parallel guard or sub-agents.
+
+    An engine that identifies units by start order gives that work units of its own, or runs it one at a time where
+    it can't (see [`dispatch_concurrent_unit`][pydantic_ai.durable_exec.BaseDurabilityCapability.dispatch_concurrent_unit]).
+    """
+
+    operations_need_id: bool = True
+    """Whether binding the capability's durable operations needs an `id`.
+
+    `False` binds no durable operations for an id-less instance, so the capability must reject its own id-less runs
+    inside a durable container.
+    """
+
+    safe_at_runtime: bool = False
+    """Whether the capability can always be added per run when a durability capability is bound, as
+    [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] can.
+
+    `True` skips the engines' structural check of a per-run capability (executing toolsets, `@durable_operation`
+    methods, toolset wrapping, a workspace, or choosing or wrapping the model).
+    """
+
+
+@dataclass(frozen=True)
 class _LoweredInstructionSource(Generic[AgentDepsT]):
     """A capability whose instructions are below `'operator'` authority, stated in history as one block."""
 
@@ -237,6 +281,8 @@ class _LoweredInstructionSource(Generic[AgentDepsT]):
     own: bool = True
     """Whether the block includes the capability's own `get_instructions()`, which an overriding wrapper or container
     replaces; its toolsets' instructions are always included."""
+    gate: AbstractCapability[AgentDepsT] | None = None
+    """The deferred group holding the block back: it is stated only once that group is loaded."""
 
 
 _history_processed: ContextVar[bool] = ContextVar('pydantic_ai.capabilities.history_processed', default=False)
@@ -336,25 +382,24 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     registered durable operations.
     """
 
-    _durable_operations_need_id: ClassVar[bool] = True
-    """Whether binding this capability's durable operations requires an `id`.
+    _telemetry_internal: ClassVar[bool] = False
+    """Whether this is framework plumbing that the agent run span's `pydantic_ai.capabilities` leaves out.
 
-    Internal, in-tree only. An id-less instance of a class that sets this to `False` binds no durable
-    operations, so the class must reject its own id-less runs inside a durable workflow or flow.
+    Internal, in-tree only. A private class that doesn't set it is recorded under the public class it
+    extends when it has an `id`, and otherwise rolls up into the configured capability it's a piece of,
+    so only set it on a capability the run adds for its own bookkeeping, which the user never configured
+    and would only mistake for one of their own.
     """
 
-    _safe_at_runtime: ClassVar[bool] = False
-    """Whether this capability can be added per-run when a durability capability is bound.
+    def durable_traits(self) -> DurableTraits:
+        """What durable execution engines need to know about this capability before any run.
 
-    Internal, in-tree only. Built-in capabilities that are safe to attach per-run, such as
-    [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], set this to `True`; the bundled
-    `durable_exec` integrations read it to allow them despite the blanket restriction on runtime
-    capability additions.
-
-    A first-class extension point that derives this from a capability's overridden
-    hooks (so third-party capabilities don't need to set a flag manually) is tracked
-    in [#5477](https://github.com/pydantic/pydantic-ai/issues/5477).
-    """
+        Read when a durability capability binds to the agent, and when a run binds its capabilities before `for_run`.
+        Return the same value for the same instance: it describes the capability, not a run. Engines walk the tree
+        with [`apply`][pydantic_ai.capabilities.AbstractCapability.apply], so a container declares only its own
+        traits, and a wrapper forwards the wrapped capability's, apart from `safe_at_runtime`.
+        """
+        return DurableTraits()
 
     @property
     def _cancellation_error_types(self) -> tuple[type[BaseException], ...]:
@@ -453,7 +498,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         reaches the provider.
 
         Only reached *within* one layer: a capability supplied for a run overrides its agent-level
-        namesake outright rather than composing with it.
+        namesake outright rather than composing with it, unless it
+        [`is_bundled_default`][pydantic_ai.capabilities.AbstractCapability.is_bundled_default].
 
         Args:
             capabilities: The two or more capabilities sharing an `id`, in application order.
@@ -464,6 +510,24 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
             The single capability the `id` refers to for this run.
         """
         return merge_capability_fields(capabilities)
+
+    def is_bundled_default(self) -> bool:
+        """Whether this is a default a bundle adds on its own, which a namesake from an earlier layer overrides.
+
+        `Coder`'s bundled `Skills`, for example, returns `True`, so an agent-level `Skills` keeps its folders and scanner
+        when a run adds `Coder()`. The default `False` keeps the later layer's override.
+
+        Settled when the run binds its capabilities, before `for_run`, so it sees neither what a capability function
+        returns nor a `DynamicCapability`'s capability.
+        """
+        return False
+
+    def _id_is_content(self) -> bool:
+        """Whether this capability's `id` comes from run content, such as a file in the workspace.
+
+        A trace then records the id only when the run includes content, like the rest of that content.
+        """
+        return False
 
     def _derived_id_source(self) -> str | None:
         """What this capability derived its `id` from, or `None` if it was given one or has none.
@@ -555,6 +619,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         answer yet: `ModelFallback` only learns in `for_agent` that it supplies the model.
         """
         return type(self).get_model is not AbstractCapability.get_model
+
+    @property
+    def _can_wrap_model(self) -> bool:
+        """Whether this capability can wrap the agent's model: whether it overrides `get_wrapper_model`."""
+        return type(self).get_wrapper_model is not AbstractCapability.get_wrapper_model
+
+    @property
+    def _can_wrap_toolset(self) -> bool:
+        """Whether this capability can wrap the run's toolset: whether it overrides `get_wrapper_toolset`."""
+        return type(self).get_wrapper_toolset is not AbstractCapability.get_wrapper_toolset
 
     @property
     def _has_prepare_model_request(self) -> bool:
@@ -784,11 +858,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         through `dataclasses.replace`, or one of another class, would otherwise drop it and raise the authority back.
         """
         ceiling = self._effective_authority
-        if resolved is self or resolved._effective_authority == _lower_authority(
+        if resolved is not self and resolved._effective_authority != _lower_authority(
             resolved._effective_authority, ceiling
         ):
-            return resolved
-        return resolved.with_authority(ceiling)
+            resolved = resolved.with_authority(ceiling)
+        record_resolution(self, resolved)
+        return resolved
 
     async def _for_run_keeping_authority(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """`for_run`, keeping the authority `with_authority` lowered this instance to.
@@ -1045,6 +1120,43 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return None
 
+    async def resolve_model_settings(
+        self,
+        ctx: ModelResolutionContext[AgentDepsT],
+        *,
+        model: Model,
+    ) -> ModelSettings | None:
+        """Settings to add to each request this model makes, computed where the request runs and never recorded.
+
+        For credentials such as an `Authorization` header in `extra_headers`, derived from `ctx.deps`.
+        Return `None` to add nothing.
+
+        It's called once per model request, where the request is sent: in the run's own process, or, under
+        [durable execution](../durable_execution/overview.md#credentials), inside the durable unit on the worker,
+        once the settings the unit records are fixed. The result is merged over the request's settings:
+        `extra_headers` header by header, other keys replaced. Capabilities are asked in order, and a later one wins
+        a conflict. It's not recorded in a durable unit's input or output, in
+        [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], or on spans, and a replayed
+        request, whose response is recorded, doesn't call it, except on Prefect, where it's called in the flow before
+        each model request task, cached or not. The token-counting request `count_tokens_before_request` sends and
+        native compaction's request don't get the settings yet
+        ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)).
+
+        Any agent run started inside the run, such as a capability's summary or review, or a run a history processor
+        or output validator starts, is asked about too, after the capabilities of the runs it was started in, so check
+        `model` before adding a credential that only one provider should see. A run a tool or an output function
+        starts, such as a sub-agent it delegates or hands off to, isn't asked about by the enclosing run's
+        capabilities, whichever toolset runs it: it may send its requests to another model or provider, so a
+        sub-agent that should get the same settings is passed them explicitly, with its own capability or
+        `model_settings`. `model` is the model the request is handed to: a
+        [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent
+        to each of its models it tries, in order, until one serves the request.
+
+        A capability with `defer_loading=True` isn't asked, loaded or not, as with
+        [`resolve_model_id()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_id].
+        """
+        return None
+
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """Return a toolset to register with the agent, or None."""
         return None
@@ -1096,7 +1208,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`FilteredToolset`][pydantic_ai.toolsets.FilteredToolset],
         or custom [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] subclasses.
 
-        Under [Temporal](../durable_execution/temporal.md) or [Prefect](../durable_execution/prefect.md), the durability
+        Under [Temporal](../harness/temporal.md) or [Prefect](../harness/prefect.md), the durability
         capability also calls this once when the agent is constructed, around an empty placeholder toolset, to register
         the durable units of the toolsets it adds. That call is on the instance passed to the agent, before any
         [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run], so this must work on that instance, and be
@@ -1163,10 +1275,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         parameters and `ToolManager.tools`, so filtering also blocks tool execution.
 
         Once a deferred capability is loaded, this receives every function tool, as an always-on
-        capability does. Before the load it runs over the capability's own tools only, with
-        `ctx.capability_active` set to `False`: they're offered with `defer_loading` before the
-        load, so a tool it hides stays hidden there too, a description it rewrites is the one
-        offered, and the definitions don't change when the capability loads.
+        capability does. Its own toolsets aren't listed before the load, so their tools first reach
+        the model at the load, already prepared: a tool it hides or a description it rewrites never
+        does. Before the load it runs only over a tool listed outside the capability that claims it
+        (one whose `capability_id` is the capability's), with `ctx.capability_active` set to `False`,
+        and can hide or rewrite that tool but not add one.
         """
         return tool_defs
 
@@ -1562,7 +1675,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         Raise [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] to reject the response
         and make another attempt, optionally on another model, as `ModelFallback` does. The rejected
         response is not added to message history, but its usage is still counted. A streamed response
-        has already reached the consumer, so raising `RetryModelRequest` for one is a `UserError`.
+        has already reached the consumer, so the stream reports its rejection and then streams the next
+        attempt. Raising `RetryModelRequest` for a response the consumer stopped reading or cancelled
+        before it ended, or that `run_stream()` is streaming, is a `UserError`.
         """
         return response
 
@@ -2296,6 +2411,8 @@ def _combine_duplicate_capabilities(  # pyright: ignore[reportUnusedFunction]
     replacements: dict[int, list[AbstractCapability[AgentDepsT] | None]] = {}
     for capability_id, duplicates in duplicate_groups.items():
         combined_duplicate = _resolve_duplicates(capability_id, duplicates)
+        for duplicate in duplicates:
+            record_resolution(duplicate.capability, combined_duplicate)
         replacements.update(
             {id(duplicate.capability): [None] * occurrence_counts[id(duplicate.capability)] for duplicate in duplicates}
         )

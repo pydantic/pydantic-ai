@@ -17,6 +17,7 @@ from pydantic_ai._instructions import (
     normalize_instructions,
     validate_instruction_id_segment,
 )
+from pydantic_ai._request_settings import merge_request_settings
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import AgentStreamEvent, Authority, ModelMessage, ModelResponse, ToolCallPart
@@ -48,6 +49,7 @@ from .abstract import (
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
+    leaf_capabilities,
 )
 from .wrapper import WrapperCapability
 
@@ -98,6 +100,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         if self.id is not None:
             validate_instruction_id_segment(self.id, kind='Capability id')
+        # The children as configured, before flattening merged nested containers in. Flattening loses a
+        # `CombinedCapability` subclass the user configured as one, like Harness `Coder`, so the agent run span reads
+        # this to record it. Set once and carried unchanged by `_rebound`: the span maps each configured child to what
+        # binding and `for_run` replaced it with (see `_resolutions`), so nothing is rebuilt on the run path.
+        # An attribute rather than a dataclass field: engines that walk a task's inputs, like Prefect, descend into
+        # dataclass fields, and these configured instances never ran the hooks that set their per-run state.
+        self._configured: Sequence[AbstractCapability[AgentDepsT]] = list(self.capabilities)
         instruction_sources: list[AbstractCapability[AgentDepsT]] = []
         for capability in self.capabilities:
             if (
@@ -336,6 +345,18 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return any(c.defer_loading is not True and c._can_supply_model for c in self._dispatch)
 
     @property
+    def _can_wrap_model(self) -> bool:
+        return type(self).get_wrapper_model is not CombinedCapability.get_wrapper_model or any(
+            c.defer_loading is not True and c._can_wrap_model for c in self._dispatch
+        )
+
+    @property
+    def _can_wrap_toolset(self) -> bool:
+        return type(self).get_wrapper_toolset is not CombinedCapability.get_wrapper_toolset or any(
+            c.defer_loading is not True and c._can_wrap_toolset for c in self._dispatch
+        )
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         return any(c.has_wrap_run_event_stream for c in self._dispatch)
 
@@ -361,7 +382,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         is set on every child as well as on the container.
         """
         lowered = super().with_authority(authority)
-        return lowered._rebound([child.with_authority(authority) for child in self.capabilities])
+        children = [child.with_authority(authority) for child in self.capabilities]
+        result = lowered._rebound(children)
+        result._configured = _configured_view(self._configured, dict(zip(map(id, self.capabilities), children)))
+        return result
 
     def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> CombinedCapability[AgentDepsT]:
         new_caps = [capability._keep_authority(capability.for_agent(agent)) for capability in self.capabilities]
@@ -370,7 +394,20 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return self._rebound(new_caps)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        return await self._resolve_children(ctx)
+
+    async def _resolve_children(
+        self, ctx: RunContext[AgentDepsT], retained: set[int] | None = None
+    ) -> AbstractCapability[AgentDepsT]:
         new_caps = await gather(*(c._for_run_keeping_authority(ctx) for c in self.capabilities))
+        # Track retained override children before rebinding flattens and sorts their replacements.
+        if retained is not None:
+            retained.update(
+                id(leaf)
+                for old, new in zip(self.capabilities, new_caps)
+                if id(old) in retained
+                for leaf in leaf_capabilities(new)
+            )
         if all(new is old for new, old in zip(new_caps, self.capabilities)):
             return self
         return self._rebound(new_caps)
@@ -451,8 +488,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             for source in capability._lowered_instruction_sources()
         ]
         if type(self).get_instructions is CombinedCapability.get_instructions:
-            return children
-        return [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+            sources = children
+        else:
+            sources = [*super()._lowered_instruction_sources(), *self._replace_lowered_instructions(children)]
+        if self.defer_loading is True:
+            # A deferred group's members stay classified as lowered, so loading the group never promotes their text to
+            # the group's authority, but each states its block only once the group is loaded.
+            return [replace(source, gate=self) for source in sources]
+        return sources
 
     def get_model_settings(self) -> ModelSettings | Callable[[RunContext[AgentDepsT]], ModelSettings] | None:
         # Collect settings in order, preserving each capability's position in the merge chain.
@@ -520,6 +563,19 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if (model := await capability.resolve_model_id(ctx, model_id=model_id)) is not None:
                 return model
         return None
+
+    async def resolve_model_settings(
+        self,
+        ctx: ModelResolutionContext[AgentDepsT],
+        *,
+        model: Model,
+    ) -> ModelSettings | None:
+        settings: ModelSettings | None = None
+        for capability in self._dispatch:
+            if capability.defer_loading is True:
+                continue
+            settings = merge_request_settings(settings, await capability.resolve_model_settings(ctx, model=model))
+        return settings
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         toolsets: list[AbstractToolset[AgentDepsT]] = []
@@ -1246,6 +1302,25 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return accumulated if any_handled else None
 
 
+def _configured_view(
+    configured: Sequence[AbstractCapability[AgentDepsT]],
+    replaced: Mapping[int, AbstractCapability[AgentDepsT]],
+) -> list[AbstractCapability[AgentDepsT]]:
+    """`configured` with each flattened child swapped for its replacement in `replaced`, nested containers included.
+
+    A nested container's copy holds the replacements as its configured children, for the agent run span to read.
+    """
+    view: list[AbstractCapability[AgentDepsT]] = []
+    for capability in configured:
+        if isinstance(capability, CombinedCapability) and id(capability) not in replaced:
+            copied = replace_no_init(capability)
+            copied._configured = _configured_view(capability._configured, replaced)  # pyright: ignore[reportPrivateUsage]
+            view.append(copied)
+        else:
+            view.append(replaced.get(id(capability), capability))
+    return view
+
+
 def _take_decision(
     capability: AbstractCapability[AgentDepsT],
     pending: dict[int, list[AbstractCapability[AgentDepsT] | None]],
@@ -1470,11 +1545,12 @@ def _ctx_for_active_cap(
 async def _prepare_unloaded_capability_tools(
     capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
 ) -> list[ToolDefinition]:
-    """Run an unloaded deferred capability's `prepare_tools` over its own tools.
+    """Run an unloaded deferred capability's `prepare_tools` over the tools listed before the load that claim it.
 
-    They're already offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once loaded: a
-    tool it hides isn't offered, a description it rewrites is the one sent, and the definitions don't move the cache
-    prefix when it loads. It sees only its own tools, inactive: it governs the others only once it's loaded.
+    Its own toolsets aren't listed until it's active, so these are tools listed outside it whose `capability_id` is
+    the capability's. They're offered with `defer_loading`, so its `prepare_tools` shapes them now as it will once
+    loaded: a tool it hides isn't offered and a description it rewrites is the one sent. It sees only those tools,
+    inactive: it governs the others only once it's loaded.
     """
     own_position = next((i for i, d in enumerate(tool_defs) if d.capability_id == capability.id), None)
     if own_position is None:

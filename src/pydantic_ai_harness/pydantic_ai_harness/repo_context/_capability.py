@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from fnmatch import fnmatchcase
@@ -21,13 +20,12 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     TextContent,
-    ToolCallPart,
     UserPromptPart,
     WorkspaceSource,
     post_compaction_window,
 )
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -36,12 +34,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     lowest_authority_under,
 )
-from pydantic_ai_harness._warn import (
-    SET_WORKING_DIR_ON_THE_WORKSPACE,
-    HarnessDeprecationWarning,
-    positional_args_deprecated,
-    warn_argument_ignored,
-)
+from pydantic_ai_harness._warn import NO_TOOLS, tools_from_flag
 from pydantic_ai_harness._workspace import in_working_dir, innermost_backend, require_workspace, workspace_path
 from pydantic_ai_harness.file_system import DirectoryListedEvent, FileEditedEvent, FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
@@ -134,32 +127,6 @@ class ContextFilePathPart(
     """The directory the file applies to, which the traversal surfaced. Never sent to the model."""
 
 
-_DEFAULT_TRAVERSAL_TOOL_NAMES = frozenset({'list_directory', 'read_file'})
-_DEFAULT_TRAVERSAL_PATH_ARG = 'path'
-_TRAVERSAL_DEPRECATION = (
-    '`RepoContext.traversal_tool_names` and `RepoContext.traversal_path_arg` are deprecated. '
-    'Traversal detection now reacts to `FileReadEvent`, `DirectoryListedEvent` and `FileWrittenEvent`. '
-    'Hosts can emit these events by importing them from `pydantic_ai_harness.file_system`. '
-    'The customized tool-sniffing fallback remains active for this configuration.'
-)
-
-
-@positional_args_deprecated(
-    'workspace_dir',
-    'home_dir',
-    'filenames',
-    'autoload_instructions',
-    'expose_inventory_tool',
-    'inventory_tool_name',
-    'nested_traversal',
-    'nested_inject',
-    'traversal_tool_names',
-    'traversal_path_arg',
-    'asset_roots',
-    'walk_up',
-    'root_markers',
-    'nested_max_chars',
-)
 @dataclass
 class RepoContext(AbstractCapability[AgentDepsT]):
     """Discover and load a repo's accumulated coding-assistant context engineering.
@@ -172,7 +139,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     1. Instruction autoload (`autoload_instructions`, on by default): load the
        working directory's instruction file, one per directory: the first of
        `filenames` (`AGENTS.md`, then `CLAUDE.md`) that exists. `walk_up` adds the
-       ancestors up to the repository root (`'repo_root'`) or the filesystem root
+       ancestors up to the repository root (`'repo_root'`, the default) or the filesystem root
        (`'all'`); files are deduped by content, broadest first. These are read once at run start
        and injected as system instructions via `get_instructions`, so they stay in
        the cached prefix, stable within a run; a change between runs of a
@@ -182,7 +149,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
        to read with its file tools, and an ancestor's file, which those tools can't
        reach, is sent as repository data, a `ContextFilePart`.
 
-    2. Asset inventory (`expose_inventory_tool`, off by default): a tool that
+    2. Asset inventory (`tools=['inventory_agent_context']`, off by default): a tool that
        reports where the repo's coding-assistant assets live (`.claude`/`.agents`/`.codex`/
        `.grok` and their `skills/`, `agents/`, `settings.json`). It locates
        assets; it does not parse them. It steps aside for `FileSystem`'s
@@ -209,25 +176,26 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     agent = Agent(
         'anthropic:claude-sonnet-4-6',
-        capabilities=[LocalWorkspace('.'), RepoContext(walk_up='repo_root')],
+        capabilities=[LocalWorkspace('.'), RepoContext()],
     )
     ```
     """
 
     _: KW_ONLY
-    workspace_dir: Path | None = None
-    """Deprecated and ignored: the walk-up and asset scan are anchored at the workspace's working directory.
-
-    Set the working directory on the workspace instead, e.g. `LocalWorkspace('./repo')`.
-    """
-
     home_dir: str | Path | None = None
     """The shallowest workspace directory to stop the walk-up at, inclusive, as a workspace path.
 
     A relative path resolves against the working directory. Symlinks in it are followed, as they are in the
-    working directory, so a linked spelling stops the walk-up at the directory it leads to. Setting it walks
-    up to it even with `walk_up=None`, and with `walk_up='all'` it stops the walk there. It cannot be
-    combined with `walk_up='repo_root'`.
+    working directory, so a linked spelling stops the walk-up at the directory it leads to. When set, it
+    replaces `walk_up`'s stopping point: the walk-up goes to it whatever `walk_up` says.
+    """
+
+    exclude_files: Sequence[str | Path] = ()
+    """Workspace files the walk-up and nested traversal skip, so the next of `filenames` in their directory loads instead.
+
+    For a user-global file that is also a directory's instruction file, such as `~/.claude/CLAUDE.md` with
+    `.claude/CLAUDE.md` in `filenames`, which the application loads or leaves out itself. Paths resolve as
+    `home_dir` does, and a file matches after symlinks are followed.
     """
 
     filenames: Sequence[str] = ('AGENTS.md', 'CLAUDE.md')
@@ -255,8 +223,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     [authority][pydantic_ai.workspaces.Workspace.authority_of] level.
     """
 
-    expose_inventory_tool: bool = False
-    """Strategy 2: expose the asset-inventory tool."""
+    tools: Sequence[str] = NO_TOOLS
+    """Optional tools to register: the asset-inventory tool, by its `inventory_tool_name`, is Strategy 2."""
+
+    expose_inventory_tool: bool | None = None
+    """Deprecated: name `'inventory_agent_context'` in `tools` instead."""
 
     inventory_tool_name: str = 'inventory_agent_context'
     """Name of the inventory tool exposed to the model."""
@@ -270,21 +241,15 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     nested_inject: Literal['pointer', 'contents'] = 'contents'
     """For Strategy 3: inline the file `contents`, or append a one-line `pointer` the model can follow."""
 
-    traversal_tool_names: frozenset[str] = _DEFAULT_TRAVERSAL_TOOL_NAMES
-    """Deprecated tool names used by the compatibility traversal detector."""
-
-    traversal_path_arg: str = _DEFAULT_TRAVERSAL_PATH_ARG
-    """Deprecated path argument used by the compatibility traversal detector."""
-
     asset_roots: Sequence[str] = ('.claude', '.agents', '.codex', '.grok')
     """Root directories the inventory tool scans, relative to the working directory."""
 
-    walk_up: Literal['repo_root', 'all'] | None = None
+    walk_up: Literal['repo_root', 'all'] | None = 'repo_root'
     """How far above the working directory Strategy 1 looks for instruction files.
 
-    `None` (the default) scans only the working directory, unless `home_dir` is set. `'repo_root'`
-    walks up to the nearest directory holding one of `root_markers`, as Codex does, and scans only the
-    working directory when there is none. `'all'` walks every ancestor up to the filesystem root (or
+    `'repo_root'` (the default) walks up to the nearest directory holding one of `root_markers`, as Codex
+    does, and scans only the working directory when there is none. `None` scans only the working directory,
+    unless `home_dir` is set. `'all'` walks every ancestor up to the filesystem root (or
     `home_dir`), as Claude Code does.
     """
 
@@ -353,6 +318,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _latest_compaction: CompactionPart | None = field(default=None, init=False, repr=False, compare=False)
     """The latest compaction in history when `_pending_dirs` was last checked; a new one clears them."""
 
+    _excluded_files: frozenset[Path] = field(default=frozenset[Path](), init=False, repr=False, compare=False)
+    """`exclude_files` with symlinks resolved, for this run."""
+
     _cached_working_dir: Path | None = field(default=None, init=False, repr=False, compare=False)
     """The workspace's working directory for this run."""
 
@@ -362,8 +330,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _loaded_file_labels: tuple[str, ...] | None = field(default=None, init=False, repr=False, compare=False)
     """Labels of files autoloaded during `before_run` (excluding the unloaded working-dir file), for inventory."""
 
-    _sniff_traversal_tools: bool = field(default=False, init=False, repr=False, compare=False)
-
     def __post_init__(self) -> None:
         if isinstance(self.root_markers, str):
             raise UserError(f'`RepoContext.root_markers` takes a sequence of names, e.g. `({self.root_markers!r},)`.')
@@ -371,6 +337,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             raise UserError(
                 f'`RepoContext.nested_exclude` takes a sequence of patterns, e.g. `({self.nested_exclude!r},)`.'
             )
+        if isinstance(self.exclude_files, (str, Path)):
+            raise UserError(f'`RepoContext.exclude_files` takes a sequence of paths, e.g. `({self.exclude_files!r},)`.')
         if isinstance(self.extra_sources, (str, Path, ContextSource)):
             raise UserError(
                 f'`RepoContext.extra_sources` takes a sequence of paths or `ContextSource`s, '
@@ -379,24 +347,19 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         self.extra_sources = tuple(coerce_context_source(source) for source in self.extra_sources)
         if self.nested_max_chars is not None and self.nested_max_chars < 0:
             raise UserError('`RepoContext.nested_max_chars` must not be negative.')
-        if self.home_dir is not None and self.walk_up == 'repo_root':
-            raise UserError(
-                "`RepoContext` takes either `home_dir` or `walk_up='repo_root'` to stop the walk-up, not both."
-            )
-        if self.workspace_dir is not None:
-            warn_argument_ignored('RepoContext', 'workspace_dir', SET_WORKING_DIR_ON_THE_WORKSPACE)
-        self._sniff_traversal_tools = (
-            self.traversal_tool_names != _DEFAULT_TRAVERSAL_TOOL_NAMES
-            or self.traversal_path_arg != _DEFAULT_TRAVERSAL_PATH_ARG
+        self.tools = tools_from_flag(
+            'RepoContext',
+            'expose_inventory_tool',
+            self.expose_inventory_tool,
+            self.tools,
+            default=NO_TOOLS,
+            tool=self.inventory_tool_name,
+            available=(self.inventory_tool_name,),
         )
-        if self._sniff_traversal_tools:
-            warnings.warn(_TRAVERSAL_DEPRECATION, HarnessDeprecationWarning, stacklevel=2)
+        self.expose_inventory_tool = None
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> RepoContext[AgentDepsT]:
-        """Return a fresh per-run instance with isolated traversal/cache state.
-
-        The copy skips `__post_init__`, so deprecated arguments warned about at construction are not warned again.
-        """
+        """Return a fresh per-run instance with isolated traversal/cache state."""
         run = replace_no_init(self)
         run._context_files = None
         run._unloaded_file = None
@@ -420,6 +383,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         workspace = ctx.workspace
+        self._excluded_files = await self._resolve_excluded_files(workspace)
         if self.nested_traversal and not self._lowered:
             # With any file below `'operator'` where nested traversal reads, the precedence sentence mustn't rank its
             # files over the operator's.
@@ -460,7 +424,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # nothing to add there. A file that appears in `working_dir` later in the run is still surfaced.
         if self.nested_traversal:
             self._loaded_dirs.update(loaded_extra_dirs)
-            if await dir_context_file_path(workspace, working_dir, self.filenames) is not None:
+            if await dir_context_file_path(workspace, working_dir, self.filenames, self._excluded_files) is not None:
                 self._loaded_dirs.add(str(working_dir))
 
     async def _discover_autoload(
@@ -494,8 +458,12 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             resolved_extras=resolved_extras,
             autoload_symlink_roots=symlink_roots,
             authority_of=authority_of,
+            exclude_files=await self._resolve_excluded_files(workspace),
         )
         return discovered, loaded_extra_dirs, autoload_view
+
+    async def _resolve_excluded_files(self, workspace: Workspace) -> frozenset[Path]:
+        return frozenset([Path(await workspace.realpath(workspace_path(Path(path)))) for path in self.exclude_files])
 
     def _live_loaded_files(self, ctx: RunContext[AgentDepsT]) -> list[str] | None:
         if ctx.root_capability is None:
@@ -555,7 +523,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     def _static_instructions(self) -> list[str]:
         parts: list[str] = []
-        if self.expose_inventory_tool:
+        if self.inventory_tool_name in self.tools:
             parts.append(self._inventory_hint())
         if self.nested_traversal and not self._lowered:
             # In operator voice, it would rank repository files nested deeper over the operator's own.
@@ -599,7 +567,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """The asset-inventory toolset, or `None` when the tool is disabled."""
-        if not self.expose_inventory_tool:
+        if self.inventory_tool_name not in self.tools:
             return None
         if self._toolset is None:
             toolset = RepoContextToolset[AgentDepsT](
@@ -612,30 +580,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 toolset.tools[self.inventory_tool_name].prepare = step_aside_for_read_file
             self._toolset = toolset
         return self._toolset
-
-    async def after_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-        result: Any,
-    ) -> Any:
-        """Support customized legacy traversal tool and argument names."""
-        if (
-            not self.nested_traversal
-            or not self._sniff_traversal_tools
-            or call.tool_name not in self.traversal_tool_names
-        ):
-            return result
-        raw_path = args.get(self.traversal_path_arg)
-        if not isinstance(raw_path, str):
-            return result
-        # The deprecated sniffer can name a directory outside the working directory on purpose, so only the
-        # directories between it and the working directory are confined.
-        await self._enqueue_context(ctx, await self._resolve_directory(ctx.workspace, raw_path), confine_target=False)
-        return result
 
     @on_event(FileReadEvent, DirectoryListedEvent, FileWrittenEvent)
     async def _on_file_traversal(
@@ -661,7 +605,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         directory: Path,
         *,
-        confine_target: bool = True,
         written_file: Path | None = None,
     ) -> None:
         """Surface the instruction file of `directory` and of each directory between it and the working directory.
@@ -678,16 +621,14 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 continue
             # The tool authorized the file or directory it touched, not every directory in its lexical path: a
             # symlinked directory there can take one of them, or the file's own parent, outside the project. So
-            # each must resolve inside the working directory too. The deprecated sniffer may name a directory
-            # outside the working directory on purpose; only that one is exempt.
-            if confine_target or current != directory or current.is_relative_to(working_dir):
-                if real_working_dir is None:
-                    real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
-                verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir)
-                if verdict == 'stop':
-                    break
-                if verdict == 'skip':
-                    continue
+            # each must resolve inside the working directory too.
+            if real_working_dir is None:
+                real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
+            verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir)
+            if verdict == 'stop':
+                break
+            if verdict == 'skip':
+                continue
             # Only the target directory can hold the file just written, so the others skip `_same_file`'s `realpath`s.
             await self._enqueue_directory(
                 ctx, current, in_history, written_file=written_file if current == directory else None
@@ -718,10 +659,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return 'stop' if self._nested_excluded(real, real_working_dir) else 'surface'
 
     def _nested_excluded(self, directory: Path, working_dir: Path) -> bool:
-        try:
-            parts = directory.relative_to(working_dir).parts
-        except ValueError:
-            return False
+        parts = directory.relative_to(working_dir).parts
         return any(fnmatchcase(part, pattern) for part in parts for pattern in self.nested_exclude)
 
     async def _enqueue_directory(
@@ -733,11 +671,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         written_file: Path | None = None,
     ) -> None:
         key = str(directory)
-        context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames)
-        # `_enqueue_context` skipped it if it was already surfaced, but parallel traversals can probe the same
-        # directory concurrently, so check again after the await.
-        if self._surfaced(key, in_history):
-            return
+        context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames, self._excluded_files)
         self._checked_dirs.add(key)
         if context_file is None:
             return
@@ -801,16 +735,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if written_file.name not in self.filenames:
             return False
         return await workspace.realpath(str(written_file)) == await workspace.realpath(str(context_file))
-
-    async def _resolve_directory(self, workspace: Workspace, raw_path: str) -> Path:
-        working_dir = await self._working_dir(workspace)
-        text = await workspace.resolve(raw_path, base=working_dir.as_posix())
-        candidate = Path(text)
-        try:
-            entry = await workspace.stat(text)
-        except (FileNotFoundError, NotADirectoryError):
-            return candidate
-        return candidate.parent if not entry.is_dir else candidate
 
     async def _note(
         self, workspace: Workspace, context_file: ContextFile, directory: str, *, content: str | None

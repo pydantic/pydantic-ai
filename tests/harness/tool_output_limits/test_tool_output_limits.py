@@ -123,6 +123,7 @@ def _make_ctx(
         # The hook reads the step the run is on, so a fake context needs one; nothing here may read
         # the history, which the integration tests cover by compacting it away mid-run.
         run_step: int = 0
+        instrumentation: _UntracedInstrumentation = dataclasses.field(default_factory=_UntracedInstrumentation)
 
         def tool_name_for_kind(self, kind: object) -> str | None:
             return None
@@ -131,6 +132,15 @@ def _make_ctx(
     if model is not None:
         ctx.model = model
     return ctx
+
+
+class _UntracedInstrumentation:
+    """`ctx.instrumentation` of an untraced run: no tool call span records, so the capability records nothing."""
+
+    _is_recording_tool_call = False
+
+    def annotate_tool_call(self, attributes: object, *, content: object = None) -> None:
+        """Nothing to annotate without a recording span."""
 
 
 def _fixed_model(text: str) -> FunctionModel:
@@ -586,7 +596,7 @@ class TestPassthrough:
 
     async def test_tool_filter_skips_unmatched(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(
-            bands=[Band(over=1, action=Truncate(max_chars=2))], tool_filter=['other']
+            bands=[Band(over=1, action=Truncate(max_chars=2))], tools=['other']
         )
         out = await _run(cap, 'x' * 100)
         assert out == 'x' * 100
@@ -594,7 +604,7 @@ class TestPassthrough:
     async def test_callable_filter(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(
             bands=[Band(over=1, action=Truncate(max_chars=150))],
-            tool_filter=lambda ctx, td: td.name == 'big_tool',
+            tools=lambda ctx, td: td.name == 'big_tool',
         )
         out = await _run(cap, 'x' * 300)
         assert isinstance(out, str) and 'truncated' in out

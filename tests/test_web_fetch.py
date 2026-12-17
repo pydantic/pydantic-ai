@@ -19,16 +19,20 @@ import httpx2
 import pytest
 from markdownify import MarkdownConverter, markdownify
 
+from pydantic_ai import Agent
 from pydantic_ai._utils import run_in_executor, using_thread_executor
 from pydantic_ai.common_tools.web_fetch import (
     _HTML_CONVERSION_LIMITER,  # pyright: ignore[reportPrivateUsage]
     _MAX_HTML_CONVERSION_COST,  # pyright: ignore[reportPrivateUsage]
     _MAX_HTML_TEXT_SCAN_COST,  # pyright: ignore[reportPrivateUsage]
+    OutgoingRequest,
     WebFetchLocalTool,
     _convert_html,  # pyright: ignore[reportPrivateUsage]
     web_fetch_tool,
 )
 from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 _CPU_SECONDS_BUDGET = 60
@@ -449,6 +453,7 @@ class TestWebFetchLocalTool:
             allowed_domains=None,
             blocked_domains=None,
             max_bytes=50 * 1024 * 1024,
+            per_request_headers=None,
         )
 
     async def test_safe_download_error_raises_model_retry(self):
@@ -487,17 +492,31 @@ class TestWebFetchLocalTool:
         with pytest.raises(ModelRetry, match='Failed to fetch'):
             await tool('not-a-url')
 
-    async def test_idna_invalid_hostname_raises_model_retry(self, monkeypatch: pytest.MonkeyPatch):
-        """A hostname httpx2's IDNA parser rejects raises ModelRetry, not `httpx2.InvalidURL`.
+    async def test_idna_invalid_hostname_raises_model_retry(self):
+        """A hostname with no IDNA form raises ModelRetry, not a `UnicodeError` or `httpx2.InvalidURL`.
 
-        The SSRF check resolves the hostname before httpx2 parses it, and the resolver's IDNA
-        encoding accepts it. Resolution is stubbed with a public address, so the test reaches
-        httpx2's rejection without the runner's DNS, which can fail and raise first.
+        `safe_download` encodes a Unicode host before it is resolved or handed to httpx2, so a host
+        whose label is too long to encode is refused there.
+        """
+        # An over-long label of "\u00df" (U+00DF), spelled as an escape so a tool normalizing this file cannot change it.
+        url = 'https://' + '\u00df' * 64 + '.example/'
+
+        tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
+        with pytest.raises(ModelRetry, match='not a valid internationalized domain name') as exc_info:
+            await tool(url)
+
+        assert isinstance(exc_info.value.__cause__, ValueError)
+
+    async def test_host_httpx2_rejects_raises_model_retry(self, monkeypatch: pytest.MonkeyPatch):
+        """A hostname httpx2 rejects raises ModelRetry, not `httpx2.InvalidURL`.
+
+        The SSRF check resolves the hostname before httpx2 parses it, and the resolver accepts it.
+        Resolution is stubbed with a public address, so the test reaches httpx2's rejection without
+        the runner's DNS, which can fail and raise first. The host is ASCII, so `safe_download` passes
+        it to httpx2 without IDNA-encoding it.
         """
         monkeypatch.setattr('pydantic_ai._ssrf.resolve_hostname', AsyncMock(return_value=['93.184.215.14']))
-        # A fullwidth "e" (U+FF45), spelled as an escape so the hostname survives any normalization
-        # a tool might apply to this file, and so a reader can tell it apart from a plain "e".
-        url = 'https://\uff45xample.com/'
+        url = 'https://a\x7fb.example/'
 
         tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
         with pytest.raises(ModelRetry, match='Failed to fetch') as exc_info:
@@ -1930,3 +1949,105 @@ class TestWebFetchToolFactory:
             max_content_length=10_000, timeout=60, allow_local_urls=True, max_download_bytes=1_000_000
         )
         assert tool.name == 'web_fetch'
+
+    @pytest.mark.parametrize('source', ['headers', 'per_request_headers'])
+    async def test_fetch_error_text_redacts_rejected_header_values(self, monkeypatch: pytest.MonkeyPatch, source: str):
+        """The HTTP client's rejection of a header value doesn't put the value in the fetch error text.
+
+        Connection errors redact the same text. The transport raises the message h11 gives for a value with a newline.
+
+        Not a VCR test: a cassette can't replay a raised transport error, so the transport is a mock.
+        """
+
+        def reject_header_value(request: httpx2.Request) -> httpx2.Response:
+            raise httpx2.LocalProtocolError("Illegal header value b'token-1\\n'", request=request)
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(reject_header_value))
+
+        def create_http_client(*, timeout: httpx2.Timeout) -> httpx2.AsyncClient:
+            return client
+
+        monkeypatch.setattr('pydantic_ai._ssrf.create_async_httpx2_client', create_http_client)
+
+        tool = WebFetchLocalTool(
+            max_content_length=None,
+            allow_local_urls=False,
+            timeout=30,
+            headers={'X-Token': 'token-1\n'} if source == 'headers' else None,
+            per_request_headers=(lambda request: {'X-Token': 'token-1\n'}) if source == 'per_request_headers' else None,
+        )
+        with pytest.raises(ModelRetry) as exc_info:
+            await tool('https://93.184.215.14/')
+
+        assert exc_info.value.message == "Failed to fetch https://93.184.215.14/: Illegal header value '[redacted]'"
+
+    async def test_per_request_headers_value_error_becomes_model_retry(self, monkeypatch: pytest.MonkeyPatch):
+        """A `ValueError` or httpx error from the function reaches the model as a `ModelRetry`; other exceptions leave the tool.
+
+        Not a VCR test: the error is raised locally before any response exists, so there is no exchange to record.
+        """
+        monkeypatch.setattr('pydantic_ai._ssrf.resolve_hostname', AsyncMock(return_value=['93.184.215.14']))
+
+        def sign_with_bad_key(request: OutgoingRequest) -> dict[str, str]:
+            raise ValueError('no signing key')
+
+        def sign_with_broken_key(request: OutgoingRequest) -> dict[str, str]:
+            raise KeyError('key')
+
+        tool = WebFetchLocalTool(
+            max_content_length=None, allow_local_urls=False, timeout=30, per_request_headers=sign_with_bad_key
+        )
+        with pytest.raises(ModelRetry, match=r'Failed to fetch https://example\.com/: no signing key'):
+            await tool('https://example.com/')
+
+        tool = WebFetchLocalTool(
+            max_content_length=None, allow_local_urls=False, timeout=30, per_request_headers=sign_with_broken_key
+        )
+        with pytest.raises(KeyError):
+            await tool('https://example.com/')
+
+        def sign_with_unreachable_service(request: OutgoingRequest) -> dict[str, str]:
+            raise httpx2.ConnectError('key service unreachable')
+
+        tool = WebFetchLocalTool(
+            max_content_length=None,
+            allow_local_urls=False,
+            timeout=30,
+            per_request_headers=sign_with_unreachable_service,
+        )
+        with pytest.raises(ModelRetry, match=r'Failed to fetch https://example\.com/: key service unreachable'):
+            await tool('https://example.com/')
+
+    async def test_per_request_headers_reach_the_request(self, monkeypatch: pytest.MonkeyPatch):
+        """`web_fetch_tool(per_request_headers=...)` adds the headers the function computes to the request it sends.
+
+        Served through the real `safe_download` with a mock transport, so the assertion is on the wire request.
+
+        Not a VCR test: it asserts the request the library builds, and no provider exchange is involved.
+        """
+        monkeypatch.setattr('pydantic_ai._ssrf.resolve_hostname', AsyncMock(return_value=['93.184.215.14']))
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            return httpx2.Response(200, text='ok', headers={'content-type': 'text/plain'}, request=request)
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle_request))
+
+        def create_http_client(*, timeout: httpx2.Timeout) -> httpx2.AsyncClient:
+            return client
+
+        monkeypatch.setattr('pydantic_ai._ssrf.create_async_httpx2_client', create_http_client)
+
+        def sign(request: OutgoingRequest) -> dict[str, str]:
+            return {'Signature': f'sig1=:{request.headers["Host"]}:'}
+
+        def fetch_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('web_fetch', {'url': 'https://example.com/page'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(fetch_then_answer), tools=[web_fetch_tool(per_request_headers=sign)])
+        await agent.run('Fetch the page.')
+
+        assert [(r.headers['host'], r.headers['signature']) for r in sent] == [('example.com', 'sig1=:example.com:')]

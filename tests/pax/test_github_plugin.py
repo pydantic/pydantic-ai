@@ -21,8 +21,8 @@ from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import SavedKey
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.gh_cli import GhToken
-from pydantic_ai_pax.plugins import PluginHost, SessionStart
-from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
+from pydantic_ai_pax.plugins import PluginError, PluginHost, SessionStart
+from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import CUSTOM, FieldRow
@@ -151,6 +151,32 @@ async def test_without_a_terminal_enable_warns_and_says_where_to_configure(tmp_p
         'Enabled github.\nConfigure GitHub from a terminal: /plugins configure github'
     )
     assert 'GitHub has no token: the GitHub CLI is not signed in to github.com.' in shell.output.getvalue()
+    [entry] = shell.loader.entries()
+    assert entry.loaded is not None
+    assert await entry.loaded.commands.execute_async('/github') == (
+        f'GitHub has no token: the GitHub CLI is not signed in to github.com. {SETUP}'
+    )
+
+
+async def test_status_names_the_saved_key(tmp_path: Path) -> None:
+    api_keys.save_key(name='GITHUB_TOKEN', value='saved')
+    shell = Shell(tmp_path, {'login': 'key', 'token': {'name': 'GITHUB_TOKEN'}}, terminal=False)
+    await shell.loader.enable('github')
+    [entry] = shell.loader.entries()
+    assert entry.loaded is not None
+    assert await entry.loaded.commands.execute_async('/github status') == 'GitHub uses GITHUB_TOKEN from /keys.'
+
+
+async def test_status_names_the_gh_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def gh_token(hostname: str) -> str:
+        return 'gho_token'
+
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.gh_token', gh_token)
+    shell = Shell(tmp_path, terminal=False)
+    await shell.loader.enable('github')
+    [entry] = shell.loader.entries()
+    assert entry.loaded is not None
+    assert await entry.loaded.commands.execute_async('/github') == 'GitHub uses the GitHub CLI login for github.com.'
 
 
 async def test_declares_its_rows_and_the_sign_in_and_host_actions(tmp_path: Path) -> None:

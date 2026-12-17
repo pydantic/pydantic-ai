@@ -90,6 +90,7 @@ class Selections(Plugin):
         ('\\[x](y) z', 'y z', '', 'y) z'),
         ('[[ab]( cd]( ef', 'ab cd ef', '', 'ab]( cd]( ef'),
         ('See [the docs][1] first', 'the docs first', '', 'the docs][1] first'),
+        ('[a [b][c]](https://example.com) example', 'a b example', '', 'a [b][c]](https://example.com) example'),
         ('See [docs](first) first now', 'first now', 'See docs ', 'first now'),
         ('a [b](c) d [e](f) b', 'b', 'a b d e ', 'b'),
         ('a [b](c d', 'c', '', 'c'),
@@ -443,6 +444,33 @@ async def test_closing_the_session_refuses_new_selections_and_stops_queued_ones(
         await shell.close('exit')
     shell.select(lambda: [(second, 0, 3)])
     assert Once.heard == ['one'], 'the queued second event never ran, and the one after close was refused'
+
+
+async def test_a_session_rejoined_after_a_failed_reload_takes_selections_again(tmp_path: Path) -> None:
+    Selections.heard.clear()
+    Selections.selected = anyio.Event()
+    answer = TextPart('words')
+    shell = create_shell(
+        Agent(TestModel()),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[plugin(Selections)],
+        project=ProjectSettings(),
+        headless=True,
+    )
+    await shell.loader.load_all()
+    shell.session.replace_messages([ModelResponse(parts=[answer])])
+    await shell.close('exit')
+    shell.join()
+    await shell.loader.load_all()
+    shell.select(lambda: [(answer, 0, 3)])
+    await anyio.wait_all_tasks_blocked()
+    assert [event.text for event in Selections.heard] == ['wor']
+    await shell.close('exit')
 
 
 class Stubborn(Plugin):

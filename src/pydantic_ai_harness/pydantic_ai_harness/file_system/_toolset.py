@@ -36,7 +36,6 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness._events import event_ctx
-from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored, warn_argument_renamed
 from pydantic_ai_harness._workspace import raise_tool_failure, supports_commands, workspace_path
 from pydantic_ai_harness.file_system._access import AccessPatterns
 from pydantic_ai_harness.file_system._changes import Change, count_lines, skip_lines, split_lines
@@ -182,8 +181,11 @@ _NOT_A_REGULAR_FILE = 'not a regular file'
 
 _NOT_A_REGULAR_FILE_REASON = 'The path is not a regular file (a FIFO, socket, or device); use a regular file.'
 
-_SOCKET_OPEN_ERRNOS = frozenset({errno.ENXIO, errno.EOPNOTSUPP})
-"""How opening a socket to read it fails before core checks the file type: `ENXIO` on Linux, `EOPNOTSUPP` on macOS.
+_SPECIAL_FILE_READ_ERRNOS = frozenset({errno.ENXIO, errno.EOPNOTSUPP, errno.EINVAL})
+"""How reading a special file fails before core checks its type.
+
+Opening a socket gives `ENXIO` on Linux and `EOPNOTSUPP` on macOS; a kernel file such as
+`/proc/self/clear_refs` gives `EINVAL`.
 
 Only reads of the target catch these: elsewhere the same errno can mean an unsupported operation.
 """
@@ -689,20 +691,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         id: str | None = None,
         content_hashes: bool = True,
         tools: Sequence[str] = DEFAULT_TOOL_NAMES,
-        protected_patterns: Sequence[str] | None = None,
-        cwd: Path | None = None,
         max_retries: int | None = None,
         max_image_side: int | None = None,
         max_media_bytes: int = MAX_MEDIA_BYTES,
     ) -> None:
         super().__init__(id=id, max_retries=max_retries)
-        if cwd is not None:
-            warn_argument_ignored('FileSystemToolset', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE, stacklevel=3)
-        if protected_patterns is not None:
-            if read_only_patterns is not None:
-                raise TypeError('Pass `read_only_patterns` only: `protected_patterns` is its deprecated name.')
-            warn_argument_renamed('FileSystemToolset', 'protected_patterns', 'read_only_patterns')
-            read_only_patterns = protected_patterns
         # A workspace path, absolute or relative to the workspace's working directory, resolved
         # against the workspace a call acts on; `None` bounds calls by the working directory itself.
         self._root_spelling = root_spelling(root_dir)
@@ -937,11 +930,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         )
 
     async def _read_target(self, scope: _Scope, resolved: str) -> bytes:
-        """The bytes of the file a tool call names, refusing a socket the way core refuses a FIFO."""
+        """The bytes of the file a tool call names, refusing a socket or kernel file the way core refuses a FIFO."""
         try:
             return await scope.workspace.read_bytes(resolved)
         except OSError as exc:
-            if exc.errno in _SOCKET_OPEN_ERRNOS:
+            if exc.errno in _SPECIAL_FILE_READ_ERRNOS:
                 raise ModelRetry(_NOT_A_REGULAR_FILE_REASON) from exc
             raise
 
