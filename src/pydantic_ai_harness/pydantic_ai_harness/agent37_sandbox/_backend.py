@@ -45,6 +45,8 @@ if TYPE_CHECKING:
 
 PROVIDER = 'agent37'
 logger = logging.getLogger(__name__)
+# https://www.agent37.com/docs/agents-api/instances/object#statuses
+# Exec can wake a sleeper. A stopping instance needs an explicit start once it stops.
 _READY = frozenset({'running', 'sleeping'})
 _PENDING = frozenset({'provisioning', 'starting', 'restarting', 'updating', 'waking'})
 
@@ -59,6 +61,7 @@ class CreateOptions:
     auto_delete_seconds: int | None = None
 
     def __post_init__(self) -> None:
+        # Agent37 create request fields: https://www.agent37.com/docs/agents-api/instances/create#request-body
         if self.idle_timeout_seconds is not None and (
             not self.auto_sleep
             or type(self.idle_timeout_seconds) is not int
@@ -72,6 +75,7 @@ class CreateOptions:
 
     def body(self) -> dict[str, object]:
         """The base template runs shell commands without a managed budget or instance environment."""
+        # https://www.agent37.com/docs/agents-api/templates#system-catalog
         body: dict[str, object] = {'template': 'agent37-base', 'auto_sleep': self.auto_sleep}
         if self.metadata is not None:
             body['metadata'] = dict(self.metadata)

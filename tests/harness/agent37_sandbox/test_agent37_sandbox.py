@@ -350,7 +350,7 @@ class TestAgent37Sandbox:
             await sandbox.destroy(REF)
             assert wire.instance is None
 
-    @pytest.mark.parametrize('status', ['failed', 'stopped'])
+    @pytest.mark.parametrize('status', ['failed', 'stopping', 'stopped', 'deleting'])
     async def test_unavailable_instance_preserves_ref(self, status: str) -> None:
         wire = Agent37Wire()
         wire.create_response = httpx2.Response(201, json={'id': REF.id, 'status': status})
@@ -361,10 +361,20 @@ class TestAgent37Sandbox:
             assert backend.ref == REF
             assert not wire.commands()
 
-    @pytest.mark.parametrize('ready', [True, False])
-    async def test_create_response_during_provisioning(self, monkeypatch: pytest.MonkeyPatch, ready: bool) -> None:
+    @pytest.mark.parametrize(
+        ('status', 'ready'),
+        [
+            ('provisioning', True),
+            ('provisioning', False),
+            ('starting', True),
+            ('restarting', True),
+            ('updating', True),
+            ('waking', True),
+        ],
+    )
+    async def test_wait_for_instance_readiness(self, monkeypatch: pytest.MonkeyPatch, status: str, ready: bool) -> None:
         wire = Agent37Wire()
-        wire.create_response = httpx2.Response(200, json={'id': REF.id, 'status': 'provisioning'})
+        wire.create_response = httpx2.Response(200, json={'id': REF.id, 'status': status})
         clock = Clock()
         clock.install(monkeypatch)
 
@@ -533,8 +543,20 @@ class TestAgent37Sandbox:
             Agent37Sandbox(working_dir='relative')
         with pytest.raises(ValueError, match='idle_timeout_seconds'):
             Agent37Sandbox(idle_timeout_seconds=300)
-        with pytest.raises(ValueError, match='auto_delete_seconds'):
-            Agent37Sandbox(auto_delete_seconds=200)
         assert Agent37Sandbox.from_spec(working_dir=CWD, metadata={'owner': True}) == Agent37Sandbox(
             working_dir=CWD, metadata={'owner': True}
         )
+
+    @pytest.mark.parametrize('seconds', [299, 259201])
+    def test_reject_idle_timeout_outside_agent37_range(self, seconds: int) -> None:
+        with pytest.raises(ValueError, match='idle_timeout_seconds'):
+            Agent37Sandbox(auto_sleep=True, idle_timeout_seconds=seconds)
+
+    @pytest.mark.parametrize('seconds', [3599, 31536001])
+    def test_reject_auto_delete_outside_agent37_range(self, seconds: int) -> None:
+        with pytest.raises(ValueError, match='auto_delete_seconds'):
+            Agent37Sandbox(auto_delete_seconds=seconds)
+
+    @pytest.mark.parametrize(('idle_timeout', 'auto_delete'), [(300, 3600), (259200, 31536000)])
+    def test_accept_agent37_timeout_boundaries(self, idle_timeout: int, auto_delete: int) -> None:
+        Agent37Sandbox(auto_sleep=True, idle_timeout_seconds=idle_timeout, auto_delete_seconds=auto_delete)
