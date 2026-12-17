@@ -15,6 +15,7 @@ from pydantic_ai._instructions import (
     validate_instruction_name,
 )
 from pydantic_ai._run_context import AgentDepsT, RunContext
+from pydantic_ai._utils import await_maybe
 from pydantic_ai.capabilities._context_state import (
     ContextState,
     StateDecorator,
@@ -26,6 +27,7 @@ from pydantic_ai.capabilities.abstract import (
     CapabilityDescription,
     _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
+    merged_state,
 )
 from pydantic_ai.messages import (
     Authority,
@@ -590,27 +592,22 @@ class Capability(AbstractCapability[AgentDepsT]):
 
         return decorator
 
-    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
         """The state the functions registered with [`state`][pydantic_ai.capabilities.Capability.state] generate, by key.
 
         Each function is called with `ctx`, and its value rendered with its `render=`. A function that returns `None`
         maps its key to `None`, which withdraws it. A subclass or a wrapper that overrides `get_state()` can call this
-        to state these keys with its own.
-
-        Raises:
-            UserError: If a state function is async: only a run can await one, so `get_state()` can't call it.
+        to state these keys with its own. It's an awaitable of that mapping when any of the functions is async.
         """
-        state: dict[str, Any] = {}
-        for function in self._state.values():
-            state.update(function.get_state(ctx) or {})
-        return state or None
+        return merged_state([function.get_state(ctx) for function in self._state.values()])
 
     async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
         if not self._states_now(ctx):
             return []
         if type(self).get_state is not Capability.get_state:
             # A subclass that overrides `get_state` decides what this capability says, as a wrapper's override does.
-            return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, self._state_authority)]
+            state = await await_maybe(self.get_state(_state_context(ctx, self)))
+            return [_StateSource(self, state or {}, self._state_authority)]
         # Stated as this capability's, so the history names it as their producer, at no more than its authority.
         attributed = _state_context(ctx, self)
         sources: list[_StateSource[AgentDepsT]] = []

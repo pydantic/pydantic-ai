@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
@@ -82,24 +82,23 @@ class ContextState(AbstractCapability[AgentDepsT]):
     on_change: Literal['append', 'rewrite'] = 'append'
     """How the history keeps a changed value: see [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change]."""
 
-    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | Awaitable[Mapping[str, Any]]:
         value = self.value(ctx)
-        if inspect.iscoroutine(value):
-            value.close()
-            raise UserError(
-                f'The state function for the key {self.key!r} is async, which only a run can await: '
-                '`get_state()` can only call a sync one.'
-            )
+        if inspect.isawaitable(value):
+            return self._stated_later(value)
         return self._stated(value)
 
     async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
         # Never gated by `_states_now`: `@agent.state` is its only builder, and it doesn't defer loading.
         state = await self._resolve(_state_context(ctx, self))
-        return [_StateSource(self, state or {}, self._effective_authority)]
+        return [_StateSource(self, state, self._effective_authority)]
 
-    async def _resolve(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
+    async def _resolve(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any]:
         """What `get_state` returns, with an async `value` awaited."""
-        return self._stated(await _utils.await_maybe(self.value(ctx)))
+        return await _utils.await_maybe(self.get_state(ctx))
+
+    async def _stated_later(self, value: Awaitable[Any]) -> Mapping[str, Any]:
+        return self._stated(await value)
 
     def _stated(self, value: Any) -> Mapping[str, Any]:
         if value is None:

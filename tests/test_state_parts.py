@@ -29,6 +29,7 @@ from pydantic_ai._state_parts import (
     project_state,
     statement_content,
 )
+from pydantic_ai._utils import await_maybe
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -1151,8 +1152,8 @@ async def test_get_state_through_combined_and_wrapper_capabilities_keeps_the_low
     # A wrapper that took `get_state` over decides what it says, at its own authority.
     @dataclass
     class Overriding(WrapperCapability[Any]):
-        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
-            return {'own': 1, **(super().get_state(ctx) or {})}
+        async def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'own': 1, **(await await_maybe(super().get_state(ctx)) or {})}
 
     received = Received()
     agent = Agent(
@@ -1195,8 +1196,8 @@ async def test_what_get_state_enqueues_under_a_lowered_wrapper_is_held_to_the_wr
 
     @dataclass
     class Overriding(WrapperCapability[Any]):
-        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
-            return super().get_state(ctx)
+        async def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return await await_maybe(super().get_state(ctx))
 
     for capability in (
         WrapperCapability(wrapped=Enqueuing(id='enqueuing')).with_authority('none'),
@@ -1854,10 +1855,10 @@ async def test_a_deferred_capability_or_group_is_not_asked_for_its_state_until_i
 
     @dataclass
     class Stated(AbstractCapability[Any]):
-        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+        async def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
             calls.append(len(ctx.messages))
             # The default states nothing, so a subclass can build on it.
-            return {'doc': 'The document.', **(super().get_state(ctx) or {})}
+            return {'doc': 'The document.', **(await await_maybe(super().get_state(ctx)) or {})}
 
     def document(ctx: RunContext[Any]) -> str:
         calls.append(len(ctx.messages))
@@ -2497,8 +2498,8 @@ async def test_a_combined_capability_that_overrides_get_state_says_what_it_state
 
     @dataclass
     class Overriding(CombinedCapability[Any]):
-        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
-            return {'own': 'Its own.', **(super().get_state(ctx) or {})}
+        async def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'own': 'Its own.', **(await await_maybe(super().get_state(ctx)) or {})}
 
     received = Received()
     agent = Agent(
@@ -2523,8 +2524,8 @@ async def test_a_combined_capability_that_overrides_get_state_says_what_it_state
     # An outer override that relays its children's state keeps what a nested override says.
     @dataclass
     class Inner(CombinedCapability[Any]):
-        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
-            return {'inner': 'Inner.', **(super().get_state(ctx) or {})}
+        async def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'inner': 'Inner.', **(await await_maybe(super().get_state(ctx)) or {})}
 
     received = Received()
     agent = Agent(
@@ -2832,17 +2833,29 @@ async def test_an_override_of_get_state_around_a_capability_relays_its_state_fun
 
     @dataclass
     class Filtering(WrapperCapability[Deps]):
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
-            return {key: value for key, value in (super().get_state(ctx) or {}).items() if key != 'secret'}
+        async def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+            return {
+                key: value
+                for key, value in (await await_maybe(super().get_state(ctx)) or {}).items()
+                if key != 'secret'
+            }
 
     class Subclass(Capability[Deps]):
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
-            return {key: value for key, value in (super().get_state(ctx) or {}).items() if key != 'secret'}
+        async def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+            return {
+                key: value
+                for key, value in (await await_maybe(super().get_state(ctx)) or {}).items()
+                if key != 'secret'
+            }
 
     @dataclass
     class Relaying(CombinedCapability[Deps]):
-        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
-            return {key: value for key, value in (super().get_state(ctx) or {}).items() if key != 'secret'}
+        async def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+            return {
+                key: value
+                for key, value in (await await_maybe(super().get_state(ctx)) or {}).items()
+                if key != 'secret'
+            }
 
     for relaying in (Filtering(wrapped=capability), with_state(Subclass(id='shop')), Relaying([capability])):
         received = Received()
@@ -2858,24 +2871,42 @@ async def test_an_override_of_get_state_around_a_capability_relays_its_state_fun
         assert not any('hidden' in text for text in received.texts(0) + received.texts(1))
 
 
-async def test_get_state_of_a_capability_with_an_async_state_function_raises():
+async def test_get_state_may_be_async_and_an_override_relays_an_async_state_function():
     capability = Capability[Any](id='shop')
 
     @capability.state(authority='user')
-    async def cart() -> str:  # pragma: no cover
+    async def cart() -> str:
         return 'milk'
+
+    @capability.state(authority='user')
+    def page() -> str:
+        return 'checkout'
 
     @dataclass
     class Relaying(WrapperCapability[Any]):
-        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
-            return super().get_state(ctx)
+        async def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'own': 'Its own.', **(await await_maybe(super().get_state(ctx)) or {})}
 
-    agent = Agent(recording_model(Received()), capabilities=[Relaying(wrapped=capability)])
-    with pytest.raises(
-        UserError,
-        match=r"The state function for the key 'cart' is async, which only a run can await: `get_state\(\)` can only call a sync one\.",
-    ):
-        await agent.run('Hi')
+    @dataclass
+    class Fetching(AbstractCapability[Any]):
+        async def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'weather': 'clear'}
+
+    received = Received()
+    agent = Agent(recording_model(received), capabilities=[Relaying(wrapped=capability), Fetching()])
+    result = await agent.run('Hi')
+    # An async `get_state`, and an override that awaits what its async state function states, are both stated.
+    assert [(part.key, part.content) for part in records(result.all_messages())] == [
+        ('own', 'Its own.'),
+        ('cart', 'milk'),
+        ('page', 'checkout'),
+        ('weather', 'clear'),
+    ]
+    # Sync state functions alone keep `get_state` sync, so a sync override can still relay them.
+    ctx = RunContext(deps=None, model=FunctionModel(lambda m, i: ModelResponse(parts=[])), usage=RunUsage())
+    sync = Capability[Any]()
+    sync.state(authority='user')(page)
+    assert sync.get_state(ctx) == {'page': 'checkout'}
 
 
 async def test_the_keys_of_a_capability_that_is_not_loaded_stay_live_and_those_of_one_the_agent_lacks_are_withdrawn():
@@ -2919,16 +2950,16 @@ async def test_the_keys_of_a_capability_that_is_not_loaded_stay_live_and_those_o
     assert not any('document' in text for text in received.texts(0))
 
 
-def test_context_state_get_state_calls_a_sync_value_but_not_an_async_one():
-    async def value(ctx: RunContext[Any]) -> str:  # pragma: no cover
+async def test_context_state_get_state_calls_a_sync_value_and_returns_an_awaitable_for_an_async_one():
+    async def value(ctx: RunContext[Any]) -> str:
         return 'milk'
 
     ctx = RunContext(deps=None, model=FunctionModel(lambda m, i: ModelResponse(parts=[])), usage=RunUsage())
     assert ContextState(key='cart', value=lambda ctx: 'milk', authority='user').get_state(ctx) == {'cart': 'milk'}
 
-    state = ContextState(key='cart', value=value, authority='user')
-    with pytest.raises(UserError, match="The state function for the key 'cart' is async"):
-        state.get_state(ctx)
+    state = ContextState(key='cart', value=value, authority='user').get_state(ctx)
+    assert inspect.isawaitable(state)
+    assert await state == {'cart': 'milk'}
 
 
 # --- The wire ----------------------------------------------------------------------------------------------------

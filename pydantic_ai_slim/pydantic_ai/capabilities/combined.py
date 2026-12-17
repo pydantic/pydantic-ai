@@ -18,7 +18,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
-from pydantic_ai._utils import aclose_all, gather, replace_no_init
+from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -59,6 +59,7 @@ from .abstract import (
     _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
+    merged_state,
 )
 from .wrapper import WrapperCapability
 
@@ -440,13 +441,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         ]
         return instructions or None
 
-    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
-        merged: dict[str, Any] = {}
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
         # The composition view, as `_collect_state` walks, so a nested container that took `get_state` over is asked.
-        for capability in self._ordered_instruction_sources():
-            if capability._states_now(ctx):
-                merged.update(capability.get_state(_state_context(ctx, capability)) or {})
-        return merged or None
+        return merged_state(
+            [
+                capability.get_state(_state_context(ctx, capability))
+                for capability in self._ordered_instruction_sources()
+                if capability._states_now(ctx)
+            ]
+        )
 
     async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
         if not self._states_now(ctx):
@@ -455,7 +458,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             # A subclass that overrides `get_state` decides what this container says, as one that overrides
             # `get_instructions` does. What it says can be its children's state, so it's stated at no more authority
             # than any child has, as a wrapper's is.
-            return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, self._state_authority)]
+            state = await await_maybe(self.get_state(_state_context(ctx, self)))
+            return [_StateSource(self, state or {}, self._state_authority)]
         # The composition view, which keeps a nested container that took `get_state` over.
         return [
             source

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import warnings
 from abc import ABC
 from collections import Counter
@@ -313,6 +314,32 @@ class _StateSource(Generic[AgentDepsT]):
     on_change: Literal['append', 'rewrite'] | None = None
     """How the history keeps a changed value, when it isn't the capability's own `_state_on_change`, as for a
     `@capability.state` function's."""
+
+
+def merged_state(
+    states: Sequence[Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]],
+) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
+    """`states` merged in order, later keys winning: sync if every one is, otherwise an awaitable of the merge.
+
+    So a container or a `Capability` relaying sync state stays sync for an override that calls `super().get_state()`.
+    """
+    resolved: list[Mapping[str, Any] | None] = []
+    for state in states:
+        if inspect.isawaitable(state):
+
+            async def merged() -> Mapping[str, Any] | None:
+                return _merge([await _utils.await_maybe(state) for state in states])
+
+            return merged()
+        resolved.append(state)
+    return _merge(resolved)
+
+
+def _merge(states: Sequence[Mapping[str, Any] | None]) -> Mapping[str, Any] | None:
+    merged: dict[str, Any] = {}
+    for state in states:
+        merged.update(state or {})
+    return merged or None
 
 
 def _state_context(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> RunContext[AgentDepsT]:
@@ -989,7 +1016,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return None
 
-    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
         """Generate the current value of each piece of state the model should see, by key, or None.
 
         This state is generated: computed from the run context when each model request is made, such as by looking
@@ -1022,6 +1049,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         I/O directly. A capability that
         [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading] states its state once it's loaded.
         When two capabilities state the same key, the later one's value is the one recorded.
+
+        It may be `async def`, for state it has to await, such as from a durable operation. An override that relays
+        `super().get_state(ctx)` then gets an awaitable whenever what it relays is async (a `Capability` with an async
+        `@capability.state` function, say), so it should be `async def` too and await the result when it's awaitable.
         """
         return None
 
@@ -1033,7 +1064,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         if type(self).get_state is AbstractCapability.get_state or not self._states_now(ctx):
             return []
-        return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, self._effective_authority)]
+        state = await _utils.await_maybe(self.get_state(_state_context(ctx, self)))
+        return [_StateSource(self, state or {}, self._effective_authority)]
 
     def _states_now(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether this capability's tree may state its state this request: it doesn't defer loading, or it's loaded.

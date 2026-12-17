@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, normalize_instructions
-from pydantic_ai._utils import aclose_all, replace_no_init
+from pydantic_ai._utils import aclose_all, await_maybe, replace_no_init
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -347,7 +347,7 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self.wrapped.get_instructions()
 
-    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
         return self.wrapped.get_state(_state_context(ctx, self.wrapped))
 
     async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
@@ -359,7 +359,8 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         if type(self).get_state is not WrapperCapability.get_state:
             # What it says can be the wrapped tree's state, so it's stated at no more authority than any capability in
             # that tree has, as a container's override is.
-            return [_StateSource(self, self.get_state(_state_context(ctx, self)) or {}, self._state_authority)]
+            state = await await_maybe(self.get_state(_state_context(ctx, self)))
+            return [_StateSource(self, state or {}, self._state_authority)]
         return [
             replace(source, authority=_lower_authority(source.authority, self._effective_authority))
             for source in await self.wrapped._collect_state(_state_context(ctx, self))
