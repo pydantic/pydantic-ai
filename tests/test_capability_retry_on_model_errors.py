@@ -150,7 +150,7 @@ async def test_gives_up_after_max_attempts():
 
 
 @pytest.mark.parametrize('custom_sleep', [False, True], ids=['default sleep', 'custom sleep'])
-async def test_wait_after_the_last_graph_attempt(
+async def test_only_skips_default_sleep_at_the_graph_attempt_limit(
     monkeypatch: pytest.MonkeyPatch, stock_sleeps: list[float], custom_sleep: bool
 ):
     monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 3)

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio  # noqa: F401  # AnyIO looks up asyncio in the sandbox's sys.modules.
+# AnyIO looks up asyncio in the sandbox's sys.modules.
+import asyncio  # pyright: ignore[reportUnusedImport]  # noqa: F401
 from contextlib import nullcontext
 from datetime import timedelta
 
