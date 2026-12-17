@@ -1072,10 +1072,10 @@ CASES: dict[str, CapabilityCase] = {
             # The bundled `Skills` asks its replay patch, which DBOS records as a step, before its workspace calls.
             # `shell`'s count varies with how long its command runs, as its output is polled beside it: see the DBOS
             # cell, linked to #18452.
-            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', *_workspace_steps(57)),
+            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', *_workspace_steps(58)),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
-                *('capability__workspace__call',) * 30,
+                *('capability__workspace__call',) * 31,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 4,
                 'toolset__shell__call_tool',
@@ -1468,9 +1468,9 @@ CASES: dict[str, CapabilityCase] = {
         build=_workspace(FileSystem),
         calls=CALLS['FileSystem'],
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(17),
+            dbos=_workspace_steps(18),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
-            temporal=(*('capability__workspace__call',) * 14, 'toolset__file_system__call_tool'),
+            temporal=(*('capability__workspace__call',) * 15, 'toolset__file_system__call_tool'),
             prefect=(
                 'Capability: workspace.call',
                 'Call Tool: write_file',
