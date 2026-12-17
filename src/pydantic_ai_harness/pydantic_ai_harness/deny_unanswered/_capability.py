@@ -36,7 +36,7 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
     so the run finishes instead of pausing on `DeferredToolRequests`. Any other deferred call
     stays deferred for its own handler. Without this capability nothing changes.
 
-    Records an `unanswered calls denied` decision naming the calls it denied and answered.
+    Records a `deny_unanswered answered deferred calls` decision naming the calls it denied and answered.
     """
 
     telemetry_namespace = 'deny_unanswered'
@@ -72,7 +72,7 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
         if not approvals and not questions:
             return None
         ctx.instrumentation.record_decision(
-            'unanswered calls denied',
+            'deny_unanswered answered deferred calls',
             attributes={
                 'pydantic_ai.deny_unanswered.denied_tool_call_ids': list(approvals),
                 'pydantic_ai.deny_unanswered.answered_tool_call_ids': questions,

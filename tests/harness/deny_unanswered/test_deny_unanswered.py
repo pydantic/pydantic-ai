@@ -70,7 +70,9 @@ class TestDenyUnanswered:
         )
         await question_agent.run('go')
 
-        decisions = [span for span in exporter.get_finished_spans() if span.name == 'unanswered calls denied']
+        decisions = [
+            span for span in exporter.get_finished_spans() if span.name == 'deny_unanswered answered deferred calls'
+        ]
         assert [dict(span.attributes or {}) for span in decisions] == snapshot(
             [
                 {

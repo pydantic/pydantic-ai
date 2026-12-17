@@ -71,7 +71,7 @@ Two kinds of delegation do not receive the parent run's capabilities, so nothing
 
 ## Telemetry
 
-When it denies or answers anything, `DenyUnanswered` records one `unanswered calls denied` decision (a span that ends at once) per batch of deferred calls, with these attributes:
+When it denies or answers anything, `DenyUnanswered` records one `deny_unanswered answered deferred calls` decision (a span that ends at once) per batch of deferred calls, with these attributes:
 
 - `pydantic_ai.deny_unanswered.denied_tool_call_ids`: the tool call ids of the approvals it denied.
 - `pydantic_ai.deny_unanswered.answered_tool_call_ids`: the tool call ids of the `AskUser` questions it answered with `question_message`.

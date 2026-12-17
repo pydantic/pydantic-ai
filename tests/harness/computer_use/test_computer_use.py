@@ -313,7 +313,8 @@ class _LazyDisplayBackend(FilesystemOnlyWorkspaceBackend, SupportsDisplay):
 
 
 class TestDisplayStartSpan:
-    async def test_the_first_display_use_traces_the_start(self, instrumented: Instrumented) -> None:
+    @pytest.mark.parametrize('native', [True, False], ids=['while-tools-are-prepared', 'in-the-tool-call'])
+    async def test_the_first_display_use_traces_the_start(self, instrumented: Instrumented, native: bool) -> None:
         starts: list[None] = []
 
         async def start() -> bool:
@@ -322,7 +323,8 @@ class TestDisplayStartSpan:
 
         instrumentation, exporter = instrumented(False)
         agent = Agent(
-            _scripted([{'type': 'screenshot'}], [{'type': 'screenshot'}]), capabilities=[ComputerUse(), instrumentation]
+            _scripted([{'type': 'screenshot'}], [{'type': 'screenshot'}]),
+            capabilities=[ComputerUse(native=native), instrumentation],
         )
         await agent.run('Go.', workspace=_LazyDisplayBackend(ScreenProvider().backend(None), start))
 
@@ -336,6 +338,28 @@ class TestDisplayStartSpan:
             }
         )
         assert span.status.status_code.name == 'UNSET'
+
+    async def test_a_restart_during_a_call_is_traced(self, instrumented: Instrumented) -> None:
+        """An action that loses the display makes the closing screenshot restart it, inside the call."""
+        starts: list[None] = []
+
+        async def start() -> bool:
+            starts.append(None)
+            return len(starts) > 1
+
+        class LosingScreen(ScreenBackend):
+            async def act(self, action: DisplayAction) -> None:
+                raise WorkspaceError('the display was lost')
+
+        instrumentation, exporter = instrumented(False)
+        agent = Agent(_scripted([{'type': 'click', 'x': 1, 'y': 1}]), capabilities=[ComputerUse(), instrumentation])
+        await agent.run('Go.', workspace=_LazyDisplayBackend(LosingScreen(ScreenProvider(), None), start))
+
+        spans = [span for span in exporter.get_finished_spans() if span.name == 'computer_use display start']
+        assert [(span.attributes or {}).get('pydantic_ai.computer_use.display_restarted') for span in spans] == [
+            False,
+            True,
+        ]
 
     async def test_a_failed_start_marks_its_span(self, instrumented: Instrumented) -> None:
         async def start() -> bool:
