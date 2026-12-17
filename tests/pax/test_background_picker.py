@@ -1401,13 +1401,26 @@ async def test_detached_tool_reports_public_edge_cases(monkeypatch: pytest.Monke
     assert [p.tool_call_id for p in bg_result_parts(nested_res.all_messages())] == ['call-q1']
     assert ui.waiting('c1') is False
 
-    # 5. Clearing an unrelated conversation keeps an active run's in-flight completion; clearing the active
-    #    conversation dequeues it before the model sees it.
+    # 5. Clearing an unrelated conversation keeps an active run's in-flight completion, which still reaches the model;
+    #    clearing the active conversation dequeues it before the model sees it.
+    await _finish_detached('call-keep')
+    assert ui.waiting('c1') is True
+
+    async def _clear_other_during_run(ctx: RunContext[None]) -> None:
+        await ui.clear_tools(conversation_id='other')
+
+    keeping_agent = Agent(
+        FunctionModel(stream_function=_ok_stream),
+        capabilities=[ui.tool_reports(), Hooks(before_run=_clear_other_during_run)],
+    )
+    kept_res = await keeping_agent.run('hi', conversation_id='c1')
+    assert [p.tool_call_id for p in bg_result_parts(kept_res.all_messages())] == ['call-keep']
+    assert ui.waiting('c1') is False
+
     await _finish_detached('call-clear')
     assert ui.waiting('c1') is True
 
     async def _clear_during_run(ctx: RunContext[None]) -> None:
-        await ui.clear_tools(conversation_id='other')
         await ui.clear_tools(conversation_id='c1')
 
     clearing_agent = Agent(
