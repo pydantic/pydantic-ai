@@ -314,6 +314,15 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 'to keep spills on this machine.'
             )
 
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> ToolOutputLimits[AgentDepsT]:
+        """Return a copy, so each registration of one instance records its spill names on its own.
+
+        The spill names are per-run capability state, which is kept per instance: without a copy for each
+        registration, two registrations of one instance would share their spill names. A shallow copy rather than
+        `replace`, which would rebuild the toolset that `get_toolset` builds once for durable execution.
+        """
+        return replace_no_init(self)
+
     @property
     def _spills_to_run_workspace(self) -> bool:
         """Whether spills are files in the run's workspace, which the run's file tools can read.
