@@ -1435,7 +1435,8 @@ steer: decide\
 
         monkeypatch.setattr(RunDurability, '_patched', old_run)
 
-        def child(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover - refused first
+        # Refused before it starts.
+        def child(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
             starts.append('worker')
             return ModelResponse(parts=[TextPart('W')])
 
