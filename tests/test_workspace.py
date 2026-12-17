@@ -1093,6 +1093,18 @@ async def test_load_text_refuses_without_reading(authority_root: Path) -> None:
         await ws.load_text('missing.md')
 
 
+async def test_an_authority_of_override_without_configured_roots_still_works(authority_root: Path) -> None:
+    class OldStyle(WrapperWorkspace):
+        # An override written before `configured_roots` existed.
+        async def authority_of(self, path: str) -> Authority:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return 'user'
+
+    (authority_root / 'AGENTS.md').write_text('ours')
+    loaded = await OldStyle(Workspace(LocalWorkspaceBackend(authority_root))).load_text('AGENTS.md')
+    assert isinstance(loaded, LoadedText)
+    assert loaded.source.authority == 'user'
+
+
 @posix_only
 async def test_load_text_takes_configured_roots(authority_root: Path) -> None:
     root = authority_root
