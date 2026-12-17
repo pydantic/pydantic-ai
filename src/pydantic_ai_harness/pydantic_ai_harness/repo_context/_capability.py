@@ -28,7 +28,6 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import (
-    AuthorityWorkspace,
     SupportsCommands,
     SupportsRealpath,
     Workspace,
@@ -393,7 +392,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             self._loaded_file_labels = ()
             return
         working_dir = await self._working_dir(workspace)
-        discovered, loaded_extra_dirs, autoload_view = await self._discover_autoload(workspace, working_dir)
+        discovered, loaded_extra_dirs, autoload_roots = await self._discover_autoload(workspace, working_dir)
         self._context_files = []
         loaded_labels: list[str] = []
         for item in discovered:
@@ -411,9 +410,10 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                     ContextFilePart(
                         content=context_file_part_content(context_file),
                         source=await WorkspaceSource.from_workspace(
-                            autoload_view,
+                            workspace,
                             context_file.path.as_posix(),
                             label=item.label if item.source != 'walk_up' else None,
+                            configured_roots=autoload_roots,
                         ),
                         path=item.label,
                         directory=str(context_file.directory),
@@ -429,7 +429,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     async def _discover_autoload(
         self, workspace: Workspace, working_dir: Path
-    ) -> tuple[list[LoadedContextFile], set[str], Workspace]:
+    ) -> tuple[list[LoadedContextFile], set[str], list[str]]:
         top: Path | None = None
         if self.home_dir is not None:
             # The working directory has its symlinks resolved, so `home_dir` needs them resolved too to contain it.
@@ -445,10 +445,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         extra_paths = [
             extra.source_path for extra in resolved_extras if not extra.source_path.is_relative_to(working_dir)
         ]
-        autoload_view = _autoload_view(workspace, working_dir, top, symlink_roots, extra_paths)
+        autoload_roots = _autoload_roots(working_dir, top, symlink_roots, extra_paths)
 
         async def authority_of(path: Path) -> Authority:
-            return await autoload_view.authority_of(path.as_posix())
+            source = await WorkspaceSource.from_workspace(workspace, path.as_posix(), configured_roots=autoload_roots)
+            return source.authority
 
         discovered, loaded_extra_dirs = await discover_autoload_files(
             workspace,
@@ -460,7 +461,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             authority_of=authority_of,
             exclude_files=await self._resolve_excluded_files(workspace),
         )
-        return discovered, loaded_extra_dirs, autoload_view
+        return discovered, loaded_extra_dirs, autoload_roots
 
     async def _resolve_excluded_files(self, workspace: Workspace) -> frozenset[Path]:
         return frozenset([Path(await workspace.realpath(workspace_path(Path(path)))) for path in self.exclude_files])
@@ -804,29 +805,23 @@ async def _resolve_symlink_roots(workspace: Workspace, roots: Sequence[str | Pat
     return [Path(await workspace.realpath(workspace_path(Path(root)))) for root in roots]
 
 
-def _autoload_view(
-    workspace: Workspace,
+def _autoload_roots(
     working_dir: Path,
     top: Path | None,
     symlink_roots: Sequence[Path],
     extra_paths: Sequence[Path] = (),
-) -> Workspace:
-    """`workspace` as autoload reads it, with walk-up ancestors, authorized link roots, and extra sources inside it.
+) -> list[str]:
+    """The directories outside the working directory autoload reads: walk-up ancestors, authorized link roots, extras.
 
-    `authority_of` puts a path outside the working directory at `'none'` unless a `path_authority` entry covers it.
-    Autoload reads an ancestor's file, a link's target in an authorized root, or an extra source outside the working
-    directory at the level of the entry covering it, if any, and otherwise at the workspace's own level, so a plain
-    workspace loads them as before, and one lowered with `authority='none'` lowers them too. Naming those paths at
-    `'operator'` in a wrapper does that: the wrapper never raises a level, so every path keeps the lowest level any
-    of the workspace's own layers gives it.
+    Passed as `configured_roots` to [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of], they get the level
+    of the entry covering them, if any, and otherwise the workspace's own, so a plain workspace loads them as before,
+    and one lowered with `authority='none'` lowers them too.
     """
     paths = [root.as_posix() for root in symlink_roots]
     if top is not None and top != working_dir and working_dir.is_relative_to(top):
         paths.append(top.as_posix())
     paths.extend(path.as_posix() for path in extra_paths)
-    if not paths:
-        return workspace
-    return AuthorityWorkspace(workspace, authority='operator', path_authority=dict.fromkeys(paths, 'operator'))
+    return paths
 
 
 def _sync_and_enqueue_data_parts(

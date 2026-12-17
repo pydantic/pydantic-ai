@@ -19,7 +19,6 @@ from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.workspaces import (
-    AuthorityWorkspace,
     SupportsCommands,
     SupportsRealpath,
     Workspace,
@@ -745,12 +744,10 @@ async def _lowered(entries: dict[str, _Entry]) -> frozenset[str]:
 async def _skill_authority(workspace: Workspace, skill_file: str) -> Authority:
     """The level of the skill whose `SKILL.md` is `skill_file`, with its directory counted as part of `workspace`.
 
-    `authority_of` puts a path outside the working directory at `'none'` unless a `path_authority` entry covers it,
-    but a library is configured by the operator, and a skill directory in it may link elsewhere, such as to skills
-    shared between projects. Naming the skill's directory at `'operator'` in a wrapper gives it the level of the entry
-    covering it, if any, and otherwise the workspace's own; its link target gets no more than the link's location.
-    The wrapper never raises a level, so a plain workspace offers its skills as before and a lowered one lowers them.
+    A library is configured by the operator, and a skill directory in it may be outside the working directory or link
+    elsewhere, such as to skills shared between projects. As a configured root, the skill's directory gets the level
+    of the entry covering it, if any, and otherwise the workspace's own; its link target gets no more than the link's
+    location. A plain workspace keeps its skills at `'operator'`; a lowered one lowers them.
     """
     directory = workspace.paths.dirname(await workspace.resolve(skill_file))
-    view = AuthorityWorkspace(workspace, authority='operator', path_authority={directory: 'operator'})
-    return await view.authority_of(skill_file)
+    return await workspace.authority_of(skill_file, configured_roots=[directory])
