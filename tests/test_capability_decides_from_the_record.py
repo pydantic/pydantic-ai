@@ -126,6 +126,20 @@ def test_a_capability_that_reads_authority_off_a_source_is_a_site():
         ("def f(text):\n    return '<pyai:tool_result' in text", {('m.py', 'f', FRAME_MATCH)}),
         ("def f(text):\n    return text.startswith('<system>')", {('m.py', 'f', FRAME_MATCH)}),
         ("def f(text):\n    return re.search(r'<\\s*system', text)", {('m.py', 'f', FRAME_MATCH)}),
+        (
+            'from pydantic_ai._framing import TOOL_RESULT_TAG\n_TAGS = (TOOL_RESULT_TAG,)\n'
+            'def f(text):\n    return any(tag in text for tag in _TAGS)',
+            {('m.py', 'f', FRAME_MATCH)},
+        ),
+        (
+            'def f(text):\n    opening, closing = frame_tags(TOOL_RESULT_TAG)\n    return text.startswith(opening)',
+            {('m.py', 'f', FRAME_MATCH)},
+        ),
+        (
+            'from pydantic_ai._framing import resembles_frame as has_frame\ndef f(text):\n    return has_frame(text)',
+            {('m.py', 'f', FRAME_MATCH)},
+        ),
+        ("class C:\n    def f(self):\n        return getattr(self, 'authority')", set[Site]()),
         ('def f(text):\n    return resembles_frame(text)', {('m.py', 'f', FRAME_MATCH)}),
         (
             'from pydantic_ai._framing import TOOL_RESULT_TAG\ndef f(text):\n    return TOOL_RESULT_TAG in text',

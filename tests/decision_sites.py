@@ -93,6 +93,9 @@ class _ModuleNames:
         self.re_functions: set[str] = set()
         self.framing_modules: set[str] = set()
         """Local names bound to one of core's framing modules, so an uppercase attribute read off one is a tag."""
+        self.detectors: set[str] = set(_FRAME_DETECTORS)
+        """Core's frame detectors under the names this module calls them by, aliases included."""
+        bindings: list[tuple[list[ast.expr], ast.expr]] = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 self.re_modules.update(alias.asname or alias.name for alias in node.names if alias.name == 're')
@@ -114,20 +117,35 @@ class _ModuleNames:
                 )
             if isinstance(node, ast.ImportFrom) and node.module in _FRAMING_MODULES:
                 self.tags.update(alias.asname or alias.name for alias in node.names if alias.name.isupper())
+                self.detectors.update(
+                    alias.asname or alias.name for alias in node.names if alias.name in _FRAME_DETECTORS
+                )
             if isinstance(node, ast.Assign):
-                targets, value = node.targets, node.value
-            elif isinstance(node, ast.AnnAssign):
-                targets, value = [node.target], node.value
-            else:
-                continue
-            if _is_tag_value(value):
-                self.tags.update(target.id for target in targets if isinstance(target, ast.Name))
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) and self._holds_tags(node.iter):
-                self.tags.update(sub.id for sub in ast.walk(node.target) if isinstance(sub, ast.Name))
+                bindings.append((node.targets, node.value))
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                bindings.append(([node.target], node.value))
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                bindings.append(([node.target], node.iter))
+        # Repeated until nothing changes, so a name bound from another tag name counts wherever either is bound.
+        while True:
+            found = {
+                sub.id
+                for targets, value in bindings
+                if self._holds_tags(value)
+                for target in targets
+                # Every name a target binds, so `opening, closing = frame_tags(...)` makes both tags.
+                for sub in ast.walk(target)
+                if isinstance(sub, ast.Name)
+            }
+            if found <= self.tags:
+                break
+            self.tags |= found
 
     def _holds_tags(self, node: ast.expr) -> bool:
-        return _is_tag_value(node) or (isinstance(node, ast.Name) and node.id in self.tags)
+        """A tag value, a name holding a tag, or a collection with one of those in it."""
+        if _is_tag_value(node) or (isinstance(node, ast.Name) and node.id in self.tags):
+            return True
+        return isinstance(node, (ast.Tuple, ast.List, ast.Set)) and any(self._holds_tags(elt) for elt in node.elts)
 
 
 class _Visitor(SiteVisitor):
@@ -196,11 +214,15 @@ class _Visitor(SiteVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         name = call_name(node.func)
-        if name == 'getattr' and any(_is_authority(arg) for arg in node.args[1:2]):
+        if (
+            name == 'getattr'
+            and any(_is_authority(arg) for arg in node.args[1:2])
+            and not (isinstance(node.args[0], ast.Name) and node.args[0].id == 'self')
+        ):
             self.add(AUTHORITY_READ, node)
         arguments = [*node.args, *(keyword.value for keyword in node.keywords)]
         if (
-            name in _FRAME_DETECTORS
+            name in self.names.detectors
             or (isinstance(node.func, ast.Attribute) and name in _MATCHING_METHODS and self._mentions_tag(node))
             or (self._is_regex_call(node.func) and any(self._mentions_tag(arg) for arg in arguments))
         ):
