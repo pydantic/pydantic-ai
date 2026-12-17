@@ -3863,3 +3863,36 @@ class TestDurableReplayPatch:
             'go', workspace=workspace, message_history=first.all_messages()
         )
         assert notes(second.new_messages()) == []
+
+    async def test_run_recorded_before_the_patch_keeps_a_configured_nested_exclude(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the default `nested_exclude` replays as the earlier default: a configured one applies as it is."""
+
+        async def _unpatched(self: RunDurability, patch_id: str) -> bool:
+            return False
+
+        monkeypatch.setattr(RunDurability, '_patched', _unpatched)
+        for directory in ('node_modules', 'generated'):
+            _write(tmp_path / directory / 'AGENTS.md', directory)
+            _write(tmp_path / directory / 'x.py', 'x')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages):
+                yield 'done'
+            else:
+                yield {
+                    index: DeltaToolCall(
+                        name='read_file', json_args=f'{{"path":"{path}"}}', tool_call_id=f'read{index}'
+                    )
+                    for index, path in enumerate(('node_modules/x.py', 'generated/x.py'))
+                }
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[FileSystem(), RepoContext(autoload_instructions=False, nested_exclude=('generated',))],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        # `node_modules` was in the earlier default, so only the configured `generated` is left out.
+        assert _repo_notes(result.all_messages()) == snapshot(
+            ['<context_file path="node_modules/AGENTS.md">node_modules</context_file>']
+        )
