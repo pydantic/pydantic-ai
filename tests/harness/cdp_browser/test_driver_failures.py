@@ -630,11 +630,13 @@ class TestDriveTelemetry:
         await agent.run('go')
         [span] = [s for s in exporter.get_finished_spans() if s.name == 'cdp_browser.drive']
         attributes = dict(span.attributes or {})
-        assert attributes.pop('cdp_browser.drive.goal', None) == ('Click Go' if include_content else None)
+        assert attributes.pop('pydantic_ai.cdp_browser.drive.goal', None) == ('Click Go' if include_content else None)
         assert attributes == {
-            'cdp_browser.drive.status': 'done',
-            'cdp_browser.drive.steps': 1,
-            'cdp_browser.drive.max_steps': 15,
+            'pydantic_ai.capability.id': 'cdp_browser',
+            'pydantic_ai.capability.namespace': 'cdp_browser',
+            'pydantic_ai.cdp_browser.drive.status': 'done',
+            'pydantic_ai.cdp_browser.drive.steps': 1,
+            'pydantic_ai.cdp_browser.drive.max_steps': 15,
         }
 
     @pytest.mark.usefixtures('instrument_all_agents')
