@@ -16,7 +16,7 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPart, InstructionId, InstructionPart
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.coder._instructions import repo_context_sentences
-from pydantic_ai_harness.repo_context import ContextFilePart, ContextSource, RepoContext
+from pydantic_ai_harness.repo_context import ContextFileState, ContextSource, RepoContext
 from pydantic_ai_pax.config import CLAUDE_GLOBAL_FILE, DEFAULT_GLOBAL_INSTRUCTION_FILES, INSTRUCTION_FILENAMES
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session import supports_local_workspace
@@ -109,31 +109,25 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     async def on_turn_end(self, event: TurnEnd) -> None:
         """Note whether the turn sent the model an instruction file whose text differs from what it had sent.
 
-        A walk-up change is appended to the `RepoContext` block. A file sent as a `ContextFilePart`, as an ancestor's
-        below `'operator'` authority is, counts when its text differs from the directory's earlier one; a
-        directory's first file, and one sent again unchanged, as after a compaction, change nothing.
+        A walk-up change is appended to the `RepoContext` block. A file stated as a `ContextFileState`, as an
+        ancestor's below `'operator'` authority is, counts when its text differs from the one stated before; a file's
+        first statement, and one stated again unchanged, as after a compaction, change nothing.
         """
         if event.result is None:
             return
         messages = event.result.all_messages()
         new = event.result.new_messages()
+        earlier = messages[: len(messages) - len(new)]
         block = InstructionId(CapabilityInstructionSource('repo_context'))
-        sent = {
-            (part.directory, part.path): part.content
-            for message in messages[: len(messages) - len(new)]
-            for part in message.parts
-            if isinstance(part, ContextFilePart)
-        }
         for part in (part for message in new for part in message.parts):
             if isinstance(part, InstructionDeltaPart) and part.id == block and part.authority == 'operator':
                 self._reloaded_in = self.host.conversation.conversation_id
                 return
-            if isinstance(part, ContextFilePart):
-                key = (part.directory, part.path)
-                if sent.get(key, part.content) != part.content:
+            if isinstance(part, ContextFileState) and not part.withdrawn:
+                before = ContextFileState.current(earlier, part.key)
+                if before is not None and before.text != part.text:
                     self._reloaded_in = self.host.conversation.conversation_id
                     return
-                sent[key] = part.content
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         # A retitle keeps the conversation, and its notice with it.

@@ -235,10 +235,12 @@ ancestors' files as before. Only files at `'operator'` go in the instructions:
 - The working directory's own file below `'operator'` is named in the
   instructions, by its configured name, and the model reads it with its file
   tools, so its contents reach it as tool output.
-- An ancestor's or extra source's file below `'operator'` is sent as a
-  `ContextFilePart` with the run's first request: repository data on
-  the user channel, with a note saying who wrote it. It's sent again when its
-  text changed, and put back on the next request when a compaction drops it.
+- An ancestor's or extra source's file below `'operator'` is stated as a
+  `ContextFileState`, [state](https://pydantic.dev/docs/ai/capabilities/custom/#state)
+  keyed by the file's label (`file:../AGENTS.md` for an ancestor's): repository
+  data on the user channel, with a note saying who wrote it. It's stated again
+  when its text changed, as a diff when that's shorter, stated again in full
+  after a compaction, and withdrawn when the file is gone.
 - When the workspace or a `path_authority` entry puts any file in the working
   directory below `'operator'`, or the walk-up loads an instruction file below
   it, the instructions leave out the sentence on how nested

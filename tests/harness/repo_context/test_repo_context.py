@@ -45,6 +45,7 @@ from pydantic_ai_harness.repo_context import (
     ContextFile,
     ContextFilePart,
     ContextFilePathPart,
+    ContextFileState,
     ContextSource,
     RepoContext,
     RepoContextToolset,
@@ -1939,8 +1940,8 @@ class TestWalkUpAuthority:
         message_history: list[ModelMessage] | None = None,
         *,
         nested_traversal: bool = False,
-    ) -> tuple[str, list[ContextFilePart], AgentRunResult[str]]:
-        """The instructions the model was sent, the `ContextFilePart`s the run recorded, and the run's result."""
+    ) -> tuple[str, list[ContextFileState], AgentRunResult[str]]:
+        """The instructions the model was sent, the `ContextFileState`s the run recorded, and the run's result."""
         instructions: list[str | None] = []
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -1959,7 +1960,7 @@ class TestWalkUpAuthority:
             for message in result.new_messages()
             if isinstance(message, ModelRequest)
             for part in message.parts
-            if isinstance(part, ContextFilePart)
+            if isinstance(part, ContextFileState)
         ]
         assert instructions[0] is not None
         return instructions[0], parts, result
@@ -1981,16 +1982,16 @@ The working directory has an instruction file that is not loaded here, because i
 </pyai:context>
 A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
 """)
-        assert [(part.path, part.content, part.source.authority) for part in parts] == snapshot(
-            [('../../AGENTS.md', 'repo rules', 'none')]
+        assert [(part.key, part.content, part.source.authority) for part in parts] == snapshot(
+            [('file:../../AGENTS.md', 'repo rules', 'none')]
         )
         assert all(isinstance(part.source, WorkspaceSource) for part in parts)
         assert _repo_notes(result.new_messages()) == snapshot(
-            ['<context_file path="../../AGENTS.md">repo rules</context_file>']
+            ['<context_file key="file:../../AGENTS.md">repo rules</context_file>']
         )
 
     async def test_ancestor_data_does_not_use_up_the_nested_budget(self, tmp_path: Path) -> None:
-        # The ancestor goes out as a `ContextFilePart` too, but `nested_max_chars` is for nested files alone.
+        # The ancestor goes out as a `ContextFileState`, and `nested_max_chars` is for nested files alone.
         _write(tmp_path / 'AGENTS.md', 'R' * 40)
         working_dir = tmp_path / 'packages' / 'foo'
         _write(working_dir / 'sub' / 'AGENTS.md', 'nested rules')
@@ -2016,9 +2017,9 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             for message in result.all_messages()
             if isinstance(message, ModelRequest)
             for part in message.parts
-            if isinstance(part, ContextFilePart | ContextFilePathPart)
+            if isinstance(part, ContextFileState | ContextFilePart | ContextFilePathPart)
         ]
-        assert parts == [(ContextFilePart, 'R' * 40), (ContextFilePart, 'nested rules')]
+        assert parts == [(ContextFileState, 'R' * 40), (ContextFilePart, 'nested rules')]
 
     async def test_an_operator_workspace_can_lower_its_own_file(self, tmp_path: Path) -> None:
         # The docs case: an `'operator'` workspace whose `path_authority` lowers the working directory's own file.
@@ -2169,9 +2170,9 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             for message in result.all_messages()
             if isinstance(message, ModelRequest)
             for part in message.parts
-            if isinstance(part, ContextFilePart)
+            if isinstance(part, ContextFileState)
         ]
-        # The compaction dropped the part sent with the first request; the second request puts it back.
+        # The compaction dropped the statement sent with the first request; the second request states it again.
         assert [part.content for part in parts] == ['repo rules']
 
     async def test_a_lower_copy_does_not_drop_an_operator_file(self, tmp_path: Path) -> None:
@@ -2199,6 +2200,27 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         _write(tmp_path / 'AGENTS.md', 'repo rules')
         _, parts, _ = await self._run(tmp_path, workspace, third.all_messages())
         assert [part.content for part in parts] == ['repo rules']
+
+    async def test_an_ancestor_that_is_gone_is_withdrawn(self, tmp_path: Path) -> None:
+        working_dir = self._repo(tmp_path)
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), authority='none')
+        _, _, first = await self._run(tmp_path, workspace)
+        (tmp_path / 'AGENTS.md').unlink()
+        _, parts, second = await self._run(tmp_path, workspace, first.all_messages())
+        assert [(part.key, part.withdrawn) for part in parts] == [('file:../../AGENTS.md', True)]
+        assert ContextFileState.current(second.all_messages(), 'file:../../AGENTS.md') is None
+
+    async def test_a_changed_ancestor_is_sent_as_a_diff(self, tmp_path: Path) -> None:
+        working_dir = self._repo(tmp_path)
+        rules = '\n'.join(f'- rule {index}' for index in range(20))
+        _write(tmp_path / 'AGENTS.md', rules)
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), authority='none')
+        _, _, first = await self._run(tmp_path, workspace)
+        _write(tmp_path / 'AGENTS.md', rules.replace('- rule 7', '- rule seven'))
+        _, parts, _ = await self._run(tmp_path, workspace, first.all_messages())
+        [statement] = parts
+        assert statement.statement_type == 'delta'
+        assert statement.change is not None and '+- rule seven' in statement.change
 
 
 class TestForRunAndMisc:
@@ -2662,11 +2684,11 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         def data_parts(messages: list[ModelMessage]) -> list[tuple[str, str, str, str]]:
             return [
-                (part.path, part.source.path, part.content, part.source.authority)
+                (part.key, part.source.path, part.text or '', part.source.authority)
                 for message in messages
                 if isinstance(message, ModelRequest)
                 for part in message.parts
-                if isinstance(part, ContextFilePart) and isinstance(part.source, WorkspaceSource)
+                if isinstance(part, ContextFileState) and isinstance(part.source, WorkspaceSource)
             ]
 
         agent = Agent(FunctionModel(stream_function=stream), capabilities=[cap])
@@ -2684,7 +2706,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert data_parts(first.all_messages()) == [
             ('extra:shared/a.md', 'extra:shared/a.md', 'SHARED A1', 'none'),
             ('extra:shared/b.md', 'extra:shared/b.md', 'SHARED B1', 'none'),
-            ('../AGENTS.md', ancestor.as_posix(), 'LOWERED ANCESTOR', 'none'),
+            ('file:../AGENTS.md', ancestor.as_posix(), 'LOWERED ANCESTOR', 'none'),
         ]
 
         # Re-running with unchanged files does not duplicate any data part.
@@ -2896,11 +2918,11 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         ).run('go', workspace=untrusted)
 
         data_parts = [
-            part.content
+            part.text or ''
             for msg in result.all_messages()
             if isinstance(msg, ModelRequest)
             for part in msg.parts
-            if isinstance(part, ContextFilePart)
+            if isinstance(part, ContextFileState)
         ]
         all_text = seen_instructions[0] + '\n' + '\n'.join(data_parts)
         assert 'OPERATOR DOTFILE' in seen_instructions[0]
