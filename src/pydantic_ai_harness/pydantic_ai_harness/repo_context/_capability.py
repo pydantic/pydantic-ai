@@ -776,15 +776,16 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         raw = context_file_part_content(context_file)
         # A configured name such as `.github/copilot-instructions.md` can sit in a clone of its own inside `directory`.
         lowered = lowered or state == 'clone'
+        # A note an earlier version, or the other kind, left holds the file's text as it was sent then. It's compared
+        # before the budget, which counts that very note: an unchanged file it holds is not sent again as a pointer.
+        if self._already_noted(key, in_history, (raw, _noted_text(context_file, source, label, raw, lowered=lowered))):
+            return
         # Only text that can be inlined is checked for a look-alike frame, which normalizes all of it: a pointer, or a
         # file whose rendered note is over the budget, sends none of it.
         operator_text = (
             None if lowered or not self._fits(len(raw)) else _inline_text(context_file, source, label, self._fits)
         )
         content = raw if operator_text is None else operator_text
-        # A note an earlier version, or the other kind, left holds the file's text as it was sent then.
-        if self._already_noted(key, in_history, (raw, content)):
-            return
         self._pending_dirs.add(key)
         # The model just wrote the instruction file itself, so a note would repeat what it wrote. The directory counts
         # as surfaced for the rest of this run, or until a compaction summarizes the write away; a later run, which
@@ -1058,6 +1059,13 @@ async def _lower_source(workspace: Workspace, context_file: ContextFile) -> Work
     target = context_file.real_path or context_file.path
     by_target = await WorkspaceSource.from_workspace(workspace, target.as_posix())
     return min((by_link, by_target), key=lambda source: _AUTHORITY_RANK[source.authority])
+
+
+def _noted_text(context_file: ContextFile, source: WorkspaceSource, label: str, raw: str, *, lowered: bool) -> str:
+    """The text an earlier note holds for an unchanged file: the walk-up's rendering at `'operator'`, else `raw`."""
+    if lowered or source.authority != 'operator':
+        return raw
+    return render_context_file(context_file, label=label)
 
 
 def _inline_text(

@@ -1542,6 +1542,26 @@ OOOOOOOOOOOOOOOOOOOO
         # The first run's note is still in the window, so it counts: two of them are past 100.
         assert _repo_notes(second.new_messages()) == snapshot(['<context_file_path>two/AGENTS.md</context_file_path>'])
 
+    async def test_a_later_run_does_not_point_at_an_unchanged_file_its_history_inlined(self, tmp_path: Path) -> None:
+        """The note already in the window counts against the budget, but a file it holds unchanged isn't sent again."""
+        _write(tmp_path / 'one' / 'AGENTS.md', 'O' * 40)
+        _write(tmp_path / 'one' / 'x.py', 'x')
+        _write(tmp_path / 'one' / 'y.py', 'y')
+        first = await self._read_files(tmp_path, ['one/x.py'], nested_max_chars=100)
+        second = await self._read_files(
+            tmp_path, ['one/y.py'], nested_max_chars=100, message_history=first.all_messages()
+        )
+        assert _repo_notes(first.all_messages()) == snapshot(
+            [
+                """\
+<context-file path="one/AGENTS.md">
+OOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOO
+</context-file>\
+"""
+            ]
+        )
+        assert _repo_notes(second.new_messages()) == []
+
     async def test_a_file_pointed_at_for_the_budget_is_inlined_once_a_compaction_appears(self, tmp_path: Path) -> None:
         _write(tmp_path / 'one' / 'AGENTS.md', 'O' * 20)
         _write(tmp_path / 'two' / 'AGENTS.md', 'T' * 20)
