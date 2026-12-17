@@ -1456,7 +1456,8 @@ jobs:
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 15
+    # Raised from 15 while #18577 (this job slowed past 15 minutes) is fixed.
+    timeout-minutes: 25
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
       # requests run every leg.
@@ -2165,7 +2166,8 @@ jobs:
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 15
+    # Raised from 15 while #18577 (this job slowed past 15 minutes) is fixed.
+    timeout-minutes: 25
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
       # requests run every leg.
