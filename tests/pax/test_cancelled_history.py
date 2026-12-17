@@ -258,15 +258,15 @@ class _AnsweredBy(AbstractCapability[None]):
         return response
 
 
-@pytest.mark.parametrize('provider', ['openai', 'anthropic'])
+@pytest.mark.usefixtures('small_limit')
+@pytest.mark.parametrize('provider', ['openai', 'openai-codex', 'anthropic'])
 async def test_oversized_new_tool_call_is_refused_before_it_runs(provider: str) -> None:
-    """Not a VCR test: a 3.5 MB call would make an unwieldy cassette; `responses` records every replayed call's size.
+    """Not a VCR test: an oversized call would make an unwieldy cassette; `responses` records every replayed call's size.
 
     Pax refuses only an OpenAI or Codex call; Anthropic's runs as sent.
     """
-    limit = ClampOversizedParts[None]().max_part_chars
-    assert limit is not None
-    reported = 3_489_079
+    limit = LIMIT
+    reported = LIMIT * 3 + 1
     ran: list[int] = []
     replayed: list[int] = []
     wrapper = len('{"code":""}')
@@ -309,7 +309,7 @@ async def test_oversized_new_tool_call_is_refused_before_it_runs(provider: str) 
         if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
     ]
     # Either way, an oversized call is replayed clamped and the one at the limit in full.
-    assert replayed == snapshot([4071, 4071, 1048576])
+    assert replayed == snapshot([4067, 4067, 10000])
     if provider == 'anthropic':
         assert (ran, retried) == ([reported - wrapper, limit - wrapper], [])
         return
@@ -318,7 +318,7 @@ async def test_oversized_new_tool_call_is_refused_before_it_runs(provider: str) 
         [
             (
                 'call_1',
-                'Tool call call_1 was not run: its arguments are 3,489,079 characters, over the 1,048,576-character limit. Split the work into smaller calls, each under the limit.',
+                'Tool call call_1 was not run: its arguments are 30,001 characters, over the 10,000-character limit. Split the work into smaller calls, each under the limit.',
             )
         ]
     )
