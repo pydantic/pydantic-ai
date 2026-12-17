@@ -899,8 +899,8 @@ async def test_openai_responses_newcomer_before_a_compaction_is_added_again_afte
 
     The Responses trim drops the history before the compaction, including the `additional_tools` item
     that carried the newcomer, so the next run restores it on its first request: a new `additional_tools`
-    item after the compaction, while `tools` stays as it was. The history has no `run_id`, as one a UI
-    adapter rebuilds (#17183).
+    item after the compaction, while `tools` stays as it was. The hand-built compaction response has no
+    `run_id`, so it's restored by what the history records, not by which run produced it (#17183).
     """
     client = MockOpenAIResponses.create_mock(
         [_responses_call('unlock', 'c1'), _responses_call('later', 'c2'), _responses_text(), _responses_text()]
