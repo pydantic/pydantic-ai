@@ -451,16 +451,23 @@ _INLINE_INSTRUCTIONS = (
     "json_extract(message, '$.kind') = 'request' AND json_type(message, '$.instructions') = 'text' "
     f"AND length(CAST(json_extract(message, '$.instructions') AS BLOB)) >= {INSTRUCTIONS_THRESHOLD_BYTES}"
 )
-"""Matches the stored messages written before long instructions were stored once, which hold them inline."""
+"""Matches the stored messages written before long instructions were stored once, which hold them inline.
+
+SQL measures text in the database's encoding, so in a UTF-16 database it also matches instructions
+too short to store apart; `_compact_message` leaves those as they are.
+"""
 
 
-def _compact_message(conn: sqlite3.Connection, sha256: str, message: str) -> None:
+def _compact_message(conn: sqlite3.Connection, sha256: str, message: str) -> bool:
     """Store stored message `sha256`'s long inline `instructions` once, and point its references at the result.
 
     The message's key is the hash of its JSON, so the message without its instructions is stored
-    under a new key, every snapshot reference moves to it, and the old row is deleted.
+    under a new key, every snapshot reference moves to it, and the old row is deleted. Returns whether
+    the instructions were long enough to store apart.
     """
     (extracted,), instructions = extract_instructions([json.loads(message)])
+    if not instructions:
+        return False
     ((new_sha256, text),) = keyed_messages([extracted])
     conn.executemany(
         'INSERT OR IGNORE INTO snapshot_instructions (sha256, instructions) VALUES (?, ?)', instructions.items()
@@ -472,6 +479,7 @@ def _compact_message(conn: sqlite3.Connection, sha256: str, message: str) -> Non
     )
     conn.execute('UPDATE snapshot_message_refs SET sha256 = ? WHERE sha256 = ?', (new_sha256, sha256))
     conn.execute('DELETE FROM snapshot_messages WHERE sha256 = ?', (sha256,))
+    return True
 
 
 def _share_prefix(conn: sqlite3.Connection, seq: int, run_id: str, parent_seq: int, shared: int) -> None:
@@ -1955,8 +1963,7 @@ class SqliteStepStore:
                     inline := conn.execute(
                         f'SELECT message FROM snapshot_messages WHERE sha256 = ? AND {_INLINE_INSTRUCTIONS}', (sha256,)
                     ).fetchone()
-                ) is not None:
-                    _compact_message(conn, sha256, inline[0])
+                ) is not None and _compact_message(conn, sha256, inline[0]):
                     compacted += 1
         return compacted
 

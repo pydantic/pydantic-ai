@@ -1162,6 +1162,23 @@ class TestSqliteStoresEachMessageOnce:
         assert _count(db, 'snapshot_messages') == 0
         assert _count(db, 'snapshot_instructions') == 0
 
+    async def test_compact_keeps_instructions_short_in_utf8_but_long_in_utf16(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record.
+
+        A UTF-16 database measures text in UTF-16, so short ASCII instructions look long to SQL there.
+        """
+        db = tmp_path / 'runs.db'
+        conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        conn.execute("PRAGMA encoding = 'UTF-16'")
+        store = SqliteStepStore(connection=conn, media_store=None)
+        request = ModelRequest(parts=[UserPromptPart(content='hi')], instructions='x' * 600)
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=[request]))
+        with closing(conn):
+            assert await store.compact_inline_snapshots() == 0
+            snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert snap.messages == [request]
+
     async def test_externalized_media_round_trips(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
         store = SqliteStepStore(database=db)
