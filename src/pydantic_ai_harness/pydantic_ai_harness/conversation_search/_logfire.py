@@ -54,6 +54,8 @@ MIN_SELECTING_TERM_LENGTH = 3
 MAX_LISTED_RUNS = 10_000
 _RUN_ID = "attributes->>'gen_ai.agent.call.id'"
 """The agent's run id (`ctx.run_id`), which the run span records, so it is the id compaction receipts reference."""
+_CONVERSATION_ID = "nullif(attributes->>'gen_ai.conversation.id', '')"
+"""The run's conversation id. Instrumentation records a run without one as `''`, which this reads as none."""
 
 
 class _AsyncQueryClient(Protocol):
@@ -155,7 +157,8 @@ def _dicts(value: object) -> list[dict[str, object]]:
 
 
 def _str_or_none(value: object) -> str | None:
-    return None if value is None else str(value)
+    # Instrumentation records a run without a conversation id as `''`.
+    return None if value is None or value == '' else str(value)
 
 
 def _response_part(part: dict[str, object]) -> ModelResponsePart:
@@ -443,13 +446,14 @@ class LogfireHistorySource:
         selecting = [term for term in terms if len(term) >= MIN_SELECTING_TERM_LENGTH] or terms
         held = [f'CASE WHEN strpos({text}, {_literal(term)}) > 0 THEN 1 ELSE 0 END' for term in selecting]
         hits = '(' + ' + '.join(held) + ')'
-        conversation = "coalesce(attributes->>'gen_ai.conversation.id', span_id)"
+        # A run without a conversation id is a conversation of its own, not one shared by all such runs.
+        conversation = f'coalesce({_CONVERSATION_ID}, span_id)'
         # Conversations holding more of the query's words come first, so a common word can't fill `max_runs` with
         # recent conversations and push out an older one that holds the rare words. Within a conversation, the run
         # holding the most words is read, the newest on a tie: later runs carry the earlier runs' messages again.
         sql = (
             'SELECT run_id, conversation_id, messages FROM ('
-            f"SELECT {_RUN_ID} AS run_id, attributes->>'gen_ai.conversation.id' AS conversation_id, "
+            f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
             f"attributes->'pydantic_ai.all_messages' AS messages, start_timestamp, {hits} AS hits, "
             f'row_number() OVER (PARTITION BY {conversation} ORDER BY {hits} DESC, start_timestamp DESC) AS best '
             f'FROM records WHERE {self._where(conversation_id, run_id)} AND ({hits} > 0)'
@@ -466,7 +470,7 @@ class LogfireHistorySource:
         pass `agents='all'` or a list of names to list runs outside a search.
         """
         sql = (
-            f"SELECT {_RUN_ID} AS run_id, attributes->>'gen_ai.conversation.id' AS conversation_id, "
+            f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
             "attributes->>'gen_ai.agent.name' AS agent_name, start_timestamp "
             f'FROM records WHERE {self._where(None, None)} ORDER BY start_timestamp DESC'
         )

@@ -400,6 +400,21 @@ class TestLogfireHistorySource:
             ('run-3', None, 0, 2),
         ]
 
+    async def test_runs_without_a_conversation_id_are_each_their_own_conversation(self) -> None:
+        # Instrumentation records a missing conversation id as '', so the query reads '' as none: each such run is
+        # its own partition (by span id), not one partition that keeps a single run.
+        client = FakeClient([_run(RUN, '', [_user('alpha one')]), _run(OTHER_RUN, '', [_user('alpha two')])])
+        source = LogfireHistorySource(client, service_name='svc')
+        matches = await source.search('alpha', conversation_id=None, run_id=None, limit=5, context_lines=0)
+        assert sorted((m.run_id, m.conversation_id) for m in matches) == [(RUN, None), (OTHER_RUN, None)]
+        sql = client.calls[0][0]
+        assert "PARTITION BY coalesce(nullif(attributes->>'gen_ai.conversation.id', ''), span_id)" in sql
+        assert "nullif(attributes->>'gen_ai.conversation.id', '') AS conversation_id" in sql
+        client.rows = [{'run_id': RUN, 'conversation_id': '', 'start_timestamp': '2026-12-11T10:00:00Z'}]
+        (run,) = await source.list_runs()
+        assert run.conversation_id is None
+        assert "nullif(attributes->>'gen_ai.conversation.id', '') AS conversation_id" in client.calls[1][0]
+
     async def test_stops_at_the_limit(self) -> None:
         client = FakeClient([_run('run-1', 'c1', [_user('alpha'), _user('x'), _user('y'), _user('alpha alpha')])])
         source = LogfireHistorySource(client, service_name='svc')
