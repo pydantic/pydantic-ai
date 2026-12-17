@@ -158,7 +158,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 
 | Variable | What it does |
 |---|---|
-| Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Commands the model starts, such as the agent's shell commands, do not inherit them when they come from a `.env`, or are for a provider whose key Pax withholds. |
+| Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Commands the model starts, such as the agent's shell commands, do not inherit them when they come from a `.env`, or are for a provider whose key Pax withholds; see [Environment variables](#environment-variables). |
 | `PAX_MODEL` | The model for every turn, above saved and project settings, below `-m` (falls back to `CLAI_MODEL`) |
 | `PAX_NO_SPLASH` | Any non-empty value, even `0`, skips the animated startup splash (falls back to `CLAI_NO_SPLASH`) |
 | `NO_COLOR` | Also skips the splash |
@@ -606,7 +606,11 @@ files are skipped with a diagnostic on stderr.
 
 Use `.env` for provider API keys and settings such as `PAX_MODEL` or
 `PAX_NO_SPLASH`. Existing environment variables take precedence, including empty
-values. Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to the Git and `gh` commands behind `/diffs`, `/commit`, `/push`, and `/pr`, with the repository hooks they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of the providers Pax withholds. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`. Keep `.env` files containing credentials out of version control. For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher. Names match in any case. When a `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
+values.
+
+Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to the Git and `gh` commands behind `/diffs`, `/commit`, `/push`, and `/pr`, with the repository hooks they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
+
+Keep `.env` files containing credentials out of version control. For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher. Names match in any case. When a `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
 
 - `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, and `HOMEPATH`, which the plugin folder follows
 - `LOGFIRE_*` (including `LOGFIRE_TOKEN`), `OTEL_EXPORTER_*`, `AWS_ENDPOINT_URL*`, and any name ending in `_URL`, `_API_BASE`, or `_ENDPOINT`, such as `OPENAI_BASE_URL` or `PAX_BLEEDING_URL`, which choose where telemetry, model requests and downloads go, and the credentials they carry

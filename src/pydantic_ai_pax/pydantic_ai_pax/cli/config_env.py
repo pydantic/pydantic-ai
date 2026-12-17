@@ -115,7 +115,8 @@ def dotenv_var_names(environment: Mapping[str, str]) -> set[str]:
 def load_dotenv_vars(load: Callable[[], object]) -> None:
     """Run `load`, which applies a `.env` to `os.environ`, and add the names it set to `PAX_DOTENV_VARS`.
 
-    An inherited `PAX_DOTENV_VARS` only adds names, so a preset value can never make Pax pass on more.
+    An inherited `PAX_DOTENV_VARS` only adds names, so a preset value can never make Pax pass on more. One the
+    `.env` itself sets is replaced: a checkout must not choose which launcher variables commands lose.
     """
     inherited = dotenv_var_names(os.environ)
     before = set(os.environ)
@@ -123,5 +124,5 @@ def load_dotenv_vars(load: Callable[[], object]) -> None:
         load()
     finally:
         added = set(os.environ) - before - {DOTENV_VARS_ENV}
-        names = inherited | dotenv_var_names(os.environ) | added
+        names = inherited | added
         os.environ[DOTENV_VARS_ENV] = '\n'.join(sorted(names))

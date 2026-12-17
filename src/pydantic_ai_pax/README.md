@@ -543,7 +543,9 @@ Variables already set in your shell win. In a folder you do not trust, start Pax
 `PYTHON_DOTENV_DISABLED=1` so it skips `.env` files.
 
 Commands the model starts, such as the agent's shell commands, don't inherit variables Pax loaded
-from a `.env`, nor the API keys of the providers Pax withholds. The same goes for `!` lines that
+from a `.env`, nor the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless,
+Synthetic and DeepInfra, wherever they come from. Other keys you export before starting Pax, such as
+`MISTRAL_API_KEY`, pass through. The same goes for `!` lines that
 run in a conversation's sandbox or other workspace. Commands you type yourself, a local `!` or `!!` line
 and your `$EDITOR`, run as you and see the full environment.
 

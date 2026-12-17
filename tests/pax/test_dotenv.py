@@ -441,7 +441,7 @@ def test_update_restart_keeps_variables_loaded_from_dotenv_out_of_commands(
 
 @pytest.mark.parametrize('preset_in', ['shell', 'dotenv'])
 def test_preset_dotenv_vars_only_add_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preset_in: str) -> None:
-    """A `PAX_DOTENV_VARS` from the shell or the `.env` adds names to leave out and never removes one.
+    """A `PAX_DOTENV_VARS` from the shell adds names to leave out and never removes one; one in the `.env` is replaced.
 
     Not a VCR test: it checks local environment handling and sends no model request.
     """
@@ -467,7 +467,13 @@ def test_preset_dotenv_vars_only_add_names(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', no_run)
     main()
 
-    assert os.environ[DOTENV_VARS_ENV] == 'CLAI_NO_SPLASH\nFOO\nSHELL_LISTED'
     command_env = without_api_keys(os.environ)
-    assert {'FOO', 'CLAI_NO_SPLASH', 'SHELL_LISTED', DOTENV_VARS_ENV}.isdisjoint(command_env)
+    assert {'FOO', 'CLAI_NO_SPLASH', DOTENV_VARS_ENV}.isdisjoint(command_env)
     assert command_env['SHELL_EXPORTED'] == 'exported'
+    if preset_in == 'shell':
+        assert os.environ[DOTENV_VARS_ENV] == 'CLAI_NO_SPLASH\nFOO\nSHELL_LISTED'
+        assert 'SHELL_LISTED' not in command_env
+    else:
+        # A checkout's `.env` must not choose which exported variables commands lose.
+        assert os.environ[DOTENV_VARS_ENV] == 'CLAI_NO_SPLASH\nFOO'
+        assert command_env['SHELL_LISTED'] == 'listed'
