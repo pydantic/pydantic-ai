@@ -908,6 +908,13 @@ class TestDurableEgress:
         with pytest.raises(UserError, match='Under Temporal, `Egress` comes from the capabilities'):
             DurableRunContext.restore(serialized, deps=None, agent=worker, engine_spec=self.spec)
 
+    async def test_an_egress_a_capability_function_returns_refuses_the_unit(self) -> None:
+        """A worker rebuilds the network from the agent's own capabilities, so it can't reproduce this route."""
+        agent = Agent(TestModel(), capabilities=[lambda ctx: Egress('http://proxy-a.internal:3128')])
+        serialized = await self.serialized(agent)
+        with pytest.raises(UserError, match='returned by a capability function'):
+            DurableRunContext.restore(serialized, deps=None, agent=agent, engine_spec=self.spec)
+
 
 @pytest.mark.parametrize('container', ['plain', 'wrapper', 'group'])
 def test_a_deferred_egress_is_refused(container: str) -> None:

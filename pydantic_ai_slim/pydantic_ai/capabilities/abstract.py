@@ -1134,7 +1134,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return workspace
 
     def _configure_network(self, ctx: RunContext[AgentDepsT], network: Network) -> Network:
-        """Derive the run's [`Network`][pydantic_ai.network.Network] from `network`; called once per run.
+        """Derive the run's [`Network`][pydantic_ai.network.Network] from `network`.
+
+        It may be called more than once for a run, so it must not have side effects.
 
         Capabilities are applied in dispatch order (declaration order unless ordering constraints reorder them), each receiving the `Network` the previous one returned.
 
