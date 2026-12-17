@@ -176,7 +176,7 @@ can't be reached: the outermost chain then logs a warning and sets `compaction.t
 `ClearToolResults(*, keep_pairs=3, placeholder='[tool result cleared]', exclude_tools=frozenset(), clear_tool_inputs=False, min_clear_tokens=None, min_clear_fraction=None, tokenizer=None, tools=None, keep_turns=None)`:
 blanks old tool results, keeping the newest `keep_pairs`, and writes a `CompactionPart` note: "N earlier
 tool results were cleared to save context. Call the tool again if you need its result." It returns `None`
-when nothing is cleared or the clear is under `min_clear_tokens`, and never clears the request being answered. `keep_turns=N` replaces that count: it
+when nothing is cleared or the clear is under `min_clear_tokens` or `min_clear_fraction`, and never clears the request being answered. `keep_turns=N` replaces that count: it
 keeps the results of the last N completed user turns plus the current one, which is never cleared;
 `keep_turns=0` clears every earlier turn's. Only genuine user prompts start a turn, not pinned
 messages, receipts, other harness-added prompts, or a `ToolReturn`'s `content` sent with a tool
@@ -186,12 +186,15 @@ pairs (shared across the listed tools), so `tools=['retrieve'], keep_pairs=2` ke
 toward `keep_pairs`. Setting `tools` with `exclude_tools`, or a non-default `keep_pairs` with
 `keep_turns`, raises `UserError`. `placeholder` can be a function of the `ToolReturnPart` (e.g.
 `lambda part: part.model_response_str().partition('\n')[0]` keeps the first line, so ids survive).
-It runs when a result is cleared (again on a later request when `min_clear_tokens` drops a clear
-that reclaims too little), must be deterministic so the cache prefix stays stable, skips results
+It runs when a result is cleared (again on a later request when `min_clear_tokens` or
+`min_clear_fraction` drops a clear that reclaims too little), must be deterministic so the cache prefix stays stable, skips results
 whose `metadata` isn't `None` or a `dict`, and can't be set from an agent spec (strings only).
 `min_clear_tokens` skips clears too small to be worth a cache bust. `min_clear_fraction=0.25` (which `Coder`
-sets) makes a `'threshold'` request clear only when that reclaims a quarter of the history, and otherwise
-returns `None` so a summarizer listed after it compacts instead; other reasons are unaffected. Core `search_tools` /
+sets) makes a `'threshold'` request that another capability may serve (`request.capabilities is None`, or
+`request.fallback`) clear only when that reclaims a quarter of the history, and otherwise returns `None` so
+the next compaction capability, like a summarizer, compacts instead. A threshold scoped to it alone, like
+`Coder`'s own 70% one, and other reasons clear as without it, so past `Coder`'s own threshold it still
+clears whatever is outside the newest results. Core `search_tools` /
 `load_capability` returns are never cleared.
 
 ### `DeduplicateFileReads`

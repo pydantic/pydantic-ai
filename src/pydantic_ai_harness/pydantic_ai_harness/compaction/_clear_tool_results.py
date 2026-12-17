@@ -74,10 +74,10 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
     """Replacement content for a cleared tool result, or a function that builds it from the result.
 
     A function is called when the result is cleared, and its return value is stored as the result's
-    content; an already-cleared result is not passed to it again. With `min_clear_tokens`, it's called
-    before the reclaim is measured, so a clear that reclaims too little is dropped and the function
-    is called for the same results again on a later request. It must be deterministic:
-    the same result has to produce the same text on every run, or a history cleared again from its
+    content; an already-cleared result is not passed to it again. With `min_clear_tokens` or
+    `min_clear_fraction`, it's called before the reclaim is measured, so a clear that reclaims too
+    little is dropped and the function is called for the same results again on a later request.
+    It must be deterministic: the same result has to produce the same text on every run, or a history cleared again from its
     original (a resumed or replayed run) is sent with different content and the provider's prompt
     cache misses from that point on. A result whose `metadata` is something other than `None` or a
     `dict` is not cleared with a function, because the mark that records the clear can't be stored.
@@ -97,14 +97,19 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
     """
 
     min_clear_fraction: float | None = None
-    """Past a size threshold, only clear if doing so reclaims at least this share of the history's estimated tokens.
+    """For `'threshold'` requests another capability may serve: clear only to reclaim this share of the history.
 
-    A history held at a threshold, like `CompactionThreshold`'s, crosses it again after a few requests, and each
-    time only the results that just fell outside `keep_pairs` are left to clear. Clearing those few invalidates the
-    prompt cache from the oldest of them on for little gain, request after request. With `0.25`, a clear has to bring
-    the history down to 75% of its size; otherwise the request is left to the next capability, like a summarizer.
-    Requests with another reason, like a `/compact` command or a context overflow, clear as without it. `None`
-    always clears.
+    The share is of the history's estimated tokens. A history held at a threshold, like `CompactionThreshold`'s,
+    crosses it again after a few requests, and each time only the results that just fell outside `keep_pairs` are
+    left to clear. Clearing those few invalidates the prompt cache from the oldest of them on for little gain, request
+    after request. With `0.25`, a clear has to bring the history down to 75% of its size; otherwise the request is
+    left to the next capability, like a summarizer.
+
+    It applies only where declining hands the request on: a threshold's request any capability may serve
+    ([`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities] is `None`), or one that falls back to
+    the others ([`fallback`][pydantic_ai.capabilities.CompactionRequest.fallback]). A threshold scoped to this
+    capability alone, like `Coder`'s own, and requests with another reason, like a `/compact` command or a context
+    overflow, clear as without it. `None` always clears.
     """
 
     tokenizer: Callable[[str], int] | None = None
@@ -152,7 +157,7 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         """Blank old tool results in place, with a note saying how many were cleared. A `focus` is ignored.
 
         Returns `None` when there's nothing to clear, or it would reclaim less than `min_clear_tokens`, or, for a
-        threshold's request, less than `min_clear_fraction` of the history.
+        threshold's request another capability may serve, less than `min_clear_fraction` of the history.
         """
         return await traced_compaction(
             ctx,
@@ -184,18 +189,24 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         clear_return_positions, clear_input_positions = self._positions(clearable, start)
         cleared = [*rebuild_with_cleared(older, clear_return_positions, clear_input_positions, self.placeholder), *kept]
         count = cleared_count(messages, cleared)
-        if not count:
+        if not count or self._reclaims_too_little(request, cleared):
             return None
-        min_fraction = self.min_clear_fraction if request.reason == 'threshold' else None
-        if self.min_clear_tokens is not None or min_fraction is not None:
-            before = estimate_token_count(messages, self.tokenizer)
-            reclaimed = before - estimate_token_count(cleared, self.tokenizer)
-            if self.min_clear_tokens is not None and reclaimed < self.min_clear_tokens:
-                return None
-            if min_fraction is not None and reclaimed < before * min_fraction:
-                return None
         compacted, part = with_cleared_note(cleared, count)
         return handler_result(self.strategy_id, request, compacted, part)
+
+    def _reclaims_too_little(self, request: CompactionRequest, cleared: list[ModelMessage]) -> bool:
+        """Whether *cleared* reclaims less than `min_clear_tokens`, or than `min_clear_fraction` where it applies."""
+        # Declining a threshold's request hands it on only when it's open to any capability or falls back to the
+        # others: one scoped to this capability alone would leave nothing compacting, so it clears as without it.
+        hands_over = request.reason == 'threshold' and (request.capabilities is None or request.fallback)
+        min_fraction = self.min_clear_fraction if hands_over else None
+        if self.min_clear_tokens is None and min_fraction is None:
+            return False
+        before = estimate_token_count(request.messages, self.tokenizer)
+        reclaimed = before - estimate_token_count(cleared, self.tokenizer)
+        if self.min_clear_tokens is not None and reclaimed < self.min_clear_tokens:
+            return True
+        return min_fraction is not None and reclaimed < before * min_fraction
 
     def _positions(self, pairs: list[ToolPair], start: int) -> tuple[set[PartPosition], set[PartPosition]]:
         """Where the results, and with `clear_tool_inputs` the calls, of *pairs* to clear are: after *start*."""

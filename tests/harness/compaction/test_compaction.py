@@ -3280,6 +3280,29 @@ class TestClearToolResults:
         result = await compacted(cap, messages, reason=reason)
         assert _return_contents(result) == (['[tool result cleared]'] if clears else ['tiny'])
 
+    @pytest.mark.parametrize(
+        ('fallback', 'clears'),
+        [
+            pytest.param(False, True, id='scoped-without-fallback-clears'),
+            pytest.param(True, False, id='scoped-with-fallback-declines'),
+        ],
+    )
+    async def test_min_clear_fraction_on_a_threshold_scoped_to_it(self, fallback: bool, clears: bool):
+        """A threshold scoped to it without `fallback` has no one else to compact, so a small clear still clears."""
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        model = TestModel()
+        request = CompactionRequest(
+            reason='threshold',
+            messages=[_user('x' * 4_000), *_pair('fn', 'tc1', 'tiny')],
+            conversation_request=CompactionModelRequest(
+                model=model, settings=None, parameters=ModelRequestParameters()
+            ),
+            capabilities=(cap,),
+            fallback=fallback,
+        )
+        result = await cap.compact_history(RunContext[None](deps=None, model=model, usage=RunUsage()), request)
+        assert (result is not None) == clears
+
     async def test_min_clear_fraction_clears_a_large_threshold_clear(self):
         cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
         messages: list[ModelMessage] = [_user('x' * 1_000), *_pair('fn', 'tc1', 'y ' * 2_000)]

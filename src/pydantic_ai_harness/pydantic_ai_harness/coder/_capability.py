@@ -412,8 +412,10 @@ class Coder(CombinedCapability[AgentDepsT]):
                 tool_names |= {*CONTROL_TOOL_NAMES, ASK_PARENT_TOOL_NAME}
             if delegation.dynamic_agents is not None:
                 tool_names.add(CREATE_AGENT_TOOL_NAME)
-        # Past a threshold, a clear that leaves the history over 75% of its size rewrites the cached prompt only to
-        # cross the threshold again soon: leave that request to a summarizer next to `Coder`.
+        # Past a threshold any capability may serve, a clear that leaves the history over 75% of its size rewrites the
+        # cached prompt only to cross the threshold again soon: leave that request to a summarizer next to `Coder`.
+        # At Anthropic's 1h cache-write price, reading a quarter less from cache repays a whole-prompt rewrite in about
+        # 76 requests. Coder's own 70% threshold below is for this capability alone, so there it clears as before.
         clear_tool_results = ClearToolResults[AgentDepsT](min_clear_fraction=0.25)
         capabilities += [
             # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.

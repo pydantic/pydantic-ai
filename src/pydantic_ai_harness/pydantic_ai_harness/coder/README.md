@@ -190,7 +190,7 @@ Then capabilities that shape the run without adding tools:
 
 7. A private [`CompactionThreshold`](https://pydantic.dev/docs/ai/capabilities/compaction/#compacting-past-a-size-threshold)
    at 70% of the model's context window, or of 200,000 tokens when the model's window is unknown, and
-   [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`(min_clear_fraction=0.25)`, the only capability it compacts with: a summarizer bound next to `Coder` keeps its own threshold. Past a threshold, it clears only when that frees a quarter of the history's estimated tokens; otherwise it declines, so the prompt cache isn't rewritten for a few results, and a compaction capability listed after `Coder` can serve the request.
+   [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`(min_clear_fraction=0.25)`, the only capability it compacts with: a summarizer bound next to `Coder` keeps its own threshold. Past `Coder`'s own threshold, which is for this `ClearToolResults` alone, it clears whatever is outside the newest results, as `ClearToolResults()` does. Past a threshold any capability may serve, like a `CompactionThreshold` bound next to `Coder` without a `capability`, it clears only when that frees a quarter of the history's estimated tokens; otherwise it declines, so the prompt cache isn't rewritten for a few results, and the next compaction capability, like a summarizer, serves the request.
 8. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that spills any tool result over 64,000 characters
    to a file in the run's workspace, under `.pydantic-ai-harness/tool-output/`. The model gets a marker naming the
    file and a preview of its start and end, and reads the rest with `read_file` and searches it with `grep`; the marker
@@ -455,7 +455,7 @@ the model should plan around its budget.
 | `DetectLoops` | `DetectLoops(repeated_call_threshold=None)` | `Coder(detect_loops=False)`, plus `DetectLoops(action='nudge', stream_channels=('thinking',))` from its `detect_loops` plugin | Rerunning tests after an edit repeats a call without looping, so `Coder` flags only calls whose results don't change. |
 | Strict mode | off for `Coder`'s tools | off for every tool and output tool that leaves it unset | `Coder` leaves tools bound next to it alone. |
 
-To compact like Pax, bind the chain before `Coder`. The first compaction handler to answer a request wins, and `Coder`'s own `ClearToolResults` answers whenever it has old tool results to clear, past a threshold only when that frees a quarter of the history, so a chain listed after it runs only where it declines:
+To compact like Pax, bind the chain before `Coder`. The first compaction handler to answer a request wins, and `Coder`'s own `ClearToolResults` answers whenever it has old tool results to clear (for a threshold any capability may serve, only when that frees a quarter of the history), so a chain listed after it runs only where it declines:
 
 ```python
 from pydantic_ai import Agent

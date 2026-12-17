@@ -944,9 +944,13 @@ the results that just fell outside `keep_pairs` are left to clear: clearing them
 cache from the oldest of them on, for a few hundred tokens. `min_clear_fraction` makes a threshold's
 request (reason `'threshold'`) clear only when that reclaims at least that share of the history's
 estimated tokens, so clears come in large batches; otherwise it leaves the request to the next
-capability, like a summarizer listed after it. With `min_clear_fraction=0.25`, a clear has to bring
-the history down to 75% of its size. A request with another reason, like a `/compact` command or a
-context overflow, clears as without it. `Coder` sets `0.25`.
+compaction capability, like a summarizer. With `min_clear_fraction=0.25`, a clear has to bring the
+history down to 75% of its size. It applies only where declining hands the request on: a threshold
+any capability may serve, like a `CompactionThreshold` without a `capability`, or one with
+`fallback=True`. A threshold whose `capability` is this `ClearToolResults` without `fallback`, and a
+request with another reason, like a `/compact` command or a context overflow, clear as without it.
+`Coder` sets `0.25`; its own threshold is scoped to its `ClearToolResults`, so past it `Coder` still
+clears.
 
 ## `WarnNearLimits` thresholds
 
@@ -1042,7 +1046,8 @@ can fall back. `skip_on` was removed with the `'tier_failed'` skip it selected.
 Clearing, deduplicating, clamping, and summarizing rewrite message content, invalidating the
 provider's prompt cache from the edit onward, so the next request pays a cache write.
 `ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it, and
-`min_clear_fraction` skips a threshold's clear that reclaims too small a share of the history. For
+`min_clear_fraction` leaves a threshold's clear that reclaims too small a share of the history to
+the next compaction capability. For
 `ClampOversizedMessages` the bust is unavoidable: the alternative is a failed request.
 
 `ResetCompaction` keeps the standing system prompt as it was, so the cached prefix stays valid
