@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import threading
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -25,6 +26,7 @@ from pydantic_ai import (
     AgentRunResultEvent,
     CallToolsNode,
     CancellationToken,
+    FunctionToolset,
     RequestUsage,
     RunCancelled,
     ToolAnnotations,
@@ -101,10 +103,19 @@ from pydantic_ai.tools import (
     ToolDefinition,
 )
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness import BackgroundTools, CodeMode
+from pydantic_ai_harness import (
+    BackgroundCallCompletion,
+    BackgroundTools,
+    CodeMode,
+    RunningCall,
+    RunningCalls,
+    SubAgents,
+)
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.sub_agents import SubAgent
 from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.conftest import no_leaked_tasks
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._rendering import sent_messages
 from tests.harness.conftest import Instrumented, IsDatetime, IsStr
@@ -2364,6 +2375,7 @@ The user wants you to delete X.\
         """A context with no run, like the one `agent.system_prompt_parts()` builds, has no registry but keeps them."""
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
         get_instructions = BackgroundTools[None]().get_instructions()
+        assert get_instructions is not None
         assert get_instructions(ctx) == snapshot(
             'Some tools reply that a call is running in the background. This means that exact call is pending. Do not repeat or poll it. Its result will arrive automatically in a later message. Continue only with independent work. If none remains, end your response; the run will resume when the result arrives.'
         )
@@ -3197,3 +3209,2251 @@ class TestTelemetry:
         await agent.run('go')
 
         assert _summary(_span(exporter, 'background_tools execute broken')) == expected
+
+
+class TestRunningCalls:
+    async def test_rapid_completion_returns_normal_result_and_late_request_is_false(self) -> None:
+        calls = RunningCalls()
+        invocations = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            for msg in messages:
+                if isinstance(msg, ModelRequest):
+                    for part in msg.parts:
+                        if isinstance(part, ToolReturnPart):
+                            return ModelResponse(parts=[TextPart(content=f'got:{part.content}')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='fast', args='{}', tool_call_id='call_fast')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(calls=calls)])
+
+        @agent.tool_plain
+        async def fast() -> str:
+            nonlocal invocations
+            invocations += 1
+            return 'fast-value'
+
+        result = await agent.run('go')
+
+        assert result.output == 'got:fast-value'
+        assert invocations == 1
+        assert not _ack_seen(result.all_messages())
+        assert _results(result.all_messages()) == []
+        assert calls.live() == ()
+        assert calls.background(RunningCall('call_fast', 'fast', False)) is False
+        assert calls.background(RunningCall('unknown', 'fast', False)) is False
+
+    async def test_foreground_error_and_retry_unchanged_when_completion_wins(self) -> None:
+        calls = RunningCalls()
+        attempts = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(
+                isinstance(part, ToolReturnPart) and part.content == 'ok'
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+            ):
+                return ModelResponse(parts=[TextPart(content='recovered')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='flaky', args='{}', tool_call_id='call_flaky')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(calls=calls)])
+
+        @agent.tool_plain(retries=2)
+        async def flaky() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ModelRetry('try again')
+            return 'ok'
+
+        result = await agent.run('go')
+
+        assert result.output == 'recovered'
+        assert attempts == 2
+        assert calls.live() == ()
+
+    async def test_background_request_moves_same_task_once_and_delivers_single_outcome(self) -> None:
+        calls = RunningCalls()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        ack_seen = asyncio.Event()
+        invocations = 0
+
+        agent = Agent(
+            _model_calling('slow', ack_callback=ack_seen.set, tool_call_id='call_1'),
+            capabilities=[BackgroundTools(calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def slow() -> str:
+            nonlocal invocations
+            invocations += 1
+            started.set()
+            await release.wait()
+            return 'slow-value'
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go'))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            live = calls.live()
+            [call_snapshot] = live
+            assert isinstance(call_snapshot.run_id, str)
+            assert call_snapshot == RunningCall('call_1', 'slow', False, run_id=call_snapshot.run_id)
+            assert calls.background(call_snapshot) is True
+            assert calls.live() == (RunningCall('call_1', 'slow', True, run_id=call_snapshot.run_id),)
+            # Repeated calls are idempotent and return False.
+            assert calls.background(call_snapshot) is False
+
+            await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert invocations == 1
+            assert calls.live() == (RunningCall('call_1', 'slow', True, run_id=call_snapshot.run_id),)
+
+            release.set()
+            result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result.output == 'done'
+        assert invocations == 1
+        assert _ack_seen(result.all_messages())
+        delivered = _results(result.all_messages())
+        assert len(delivered) == 1
+        assert delivered[0].tool_name == 'slow'
+        assert delivered[0].tool_call_id == 'call_1'
+        assert delivered[0].content == 'slow-value'
+        assert result.usage.tool_calls == 1
+        assert calls.live() == ()
+        assert calls.background(call_snapshot) is False
+
+    async def test_backgrounded_call_failure_follows_background_path(self) -> None:
+        calls = RunningCalls()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        ack_seen = asyncio.Event()
+
+        agent = Agent(
+            _model_calling('slow_fail', ack_callback=ack_seen.set, tool_call_id='call_f'),
+            capabilities=[BackgroundTools(calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def slow_fail() -> str:
+            started.set()
+            await release.wait()
+            raise ToolFailed('cannot continue')
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [call_f] = calls.live()
+        assert calls.background(call_f) is True
+        await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        release.set()
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        delivered = _results(result.all_messages())
+        assert len(delivered) == 1
+        assert delivered[0].outcome == 'failed'
+        assert delivered[0].content == 'cannot continue'
+        assert calls.live() == ()
+
+    async def test_backgrounded_call_retry_consumes_budget_and_succeeds_on_second_call(self) -> None:
+        calls = RunningCalls()
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        ack_seen = asyncio.Event()
+        attempts: list[tuple[int, bool]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = [
+                part
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.content == 'recovered'
+            ]
+            if returns:
+                return ModelResponse(parts=[TextPart(content='done')])
+            if _follow_up_seen(messages, '<tool_result tool_name="flaky"'):
+                return ModelResponse(parts=[ToolCallPart(tool_name='flaky', args='{}', tool_call_id='call_r2')])
+            if _ack_seen(messages):
+                ack_seen.set()
+                return ModelResponse(parts=[TextPart(content='waiting')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='flaky', args='{}', tool_call_id='call_r1')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(calls=calls)])
+
+        @agent.tool(retries=1)
+        async def flaky(ctx: RunContext[object]) -> str:
+            attempts.append((ctx.retry, ctx.last_attempt))
+            if len(attempts) == 1:
+                first_started.set()
+                await release_first.wait()
+                raise ModelRetry('try again')
+            return 'recovered'
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [call_r1] = calls.live()
+        assert calls.background(call_r1) is True
+        await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        release_first.set()
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result.output == 'done'
+        # The adopted call's `ModelRetry` charged the retry budget before the second invocation ran.
+        assert attempts == [(0, False), (1, True)]
+        delivered = _results(result.all_messages())
+        assert len(delivered) == 1
+        assert delivered[0].outcome == 'failed'
+        assert delivered[0].content == 'try again'
+        assert calls.live() == ()
+
+    async def test_cancellation_while_foreground_cancels_task_under_anyio_and_native_cancel(self) -> None:
+        # Case 1: cancellation via CancellationToken (anyio scope).
+        calls = RunningCalls()
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        token = CancellationToken()
+
+        agent = Agent(_model_calling('slow', tool_call_id='call_c1'), capabilities=[BackgroundTools(calls=calls)])
+
+        @agent.tool_plain
+        async def slow() -> str:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return 'unreachable'  # pragma: no cover
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', cancellation_token=token))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [cancel_snapshot] = calls.live()
+            assert isinstance(cancel_snapshot.run_id, str)
+            assert cancel_snapshot == RunningCall('call_c1', 'slow', False, run_id=cancel_snapshot.run_id)
+            token.cancel()
+            with pytest.raises(RunCancelled):
+                await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert cancelled.is_set()
+        assert calls.live() == ()
+
+        # Case 2: direct native Task.cancel() of the run task while foreground call awaits.
+        started_native = asyncio.Event()
+        cancelled_native = asyncio.Event()
+        agent2 = Agent(_model_calling('slow2', tool_call_id='call_c2'), capabilities=[BackgroundTools(calls=calls)])
+
+        @agent2.tool_plain
+        async def slow2() -> str:
+            started_native.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled_native.set()
+                raise
+            return 'unreachable'  # pragma: no cover
+
+        with no_leaked_tasks():
+            run_task2 = asyncio.create_task(agent2.run('go'))
+            await asyncio.wait_for(started_native.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            run_task2.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(run_task2, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert cancelled_native.is_set()
+        assert calls.live() == ()
+
+        # Case 3: outer `anyio.CancelScope` inside a wrapping capability cancels while foreground call awaits.
+        started_scope = asyncio.Event()
+        cancelled_scope = asyncio.Event()
+
+        class _CancelViaScope(AbstractCapability[None]):
+            async def wrap_tool_execute(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                handler: WrapToolExecuteHandler,
+            ) -> object:
+                async with anyio.create_task_group() as group:
+
+                    async def cancel_when_started() -> None:
+                        await asyncio.wait_for(started_scope.wait(), timeout=READINESS_WAIT_TIMEOUT)
+                        group.cancel_scope.cancel()
+
+                    group.start_soon(cancel_when_started)
+                    return await handler(args)
+
+        def scope_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts):
+                return ModelResponse(parts=[TextPart(content='stopped')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow3', args='{}', tool_call_id='call_c3')])
+
+        agent3 = Agent(
+            FunctionModel(scope_model),
+            deps_type=type(None),
+            capabilities=[_CancelViaScope(), BackgroundTools[None](calls=calls)],
+        )
+
+        @agent3.tool_plain
+        async def slow3() -> str:
+            started_scope.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled_scope.set()
+                raise
+            return 'unreachable'  # pragma: no cover
+
+        with no_leaked_tasks():
+            await agent3.run('go')
+
+        assert cancelled_scope.is_set()
+        assert calls.live() == ()
+
+    async def test_cancellation_after_backgrounding_cancels_adopted_task(self) -> None:
+        calls = RunningCalls()
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        ack_seen = asyncio.Event()
+        token = CancellationToken()
+
+        agent = Agent(
+            _model_calling('slow', ack_callback=ack_seen.set, tool_call_id='call_bg_cancel'),
+            capabilities=[BackgroundTools(calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def slow() -> str:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return 'unreachable'  # pragma: no cover
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', cancellation_token=token))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [bg_call] = calls.live()
+            assert calls.background(bg_call) is True
+            await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            token.cancel()
+            with pytest.raises(RunCancelled):
+                await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert cancelled.is_set()
+        assert calls.live() == ()
+
+    async def test_two_simultaneous_calls_with_only_one_backgrounded(self) -> None:
+        calls = RunningCalls()
+        fast_started = asyncio.Event()
+        slow_started = asyncio.Event()
+        release_fast = asyncio.Event()
+        release_slow = asyncio.Event()
+        step_returns: list[tuple[str, str]] = []
+        fast_invocations = 0
+        slow_invocations = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _follow_up_seen(messages, '<tool_result tool_name="slow"'):
+                return ModelResponse(parts=[TextPart(content='all-done')])
+            if _ack_seen(messages):
+                last = messages[-1]
+                assert isinstance(last, ModelRequest)
+                for part in last.parts:
+                    assert isinstance(part, ToolReturnPart)
+                    step_returns.append((part.tool_name, str(part.content)))
+                release_slow.set()
+                return ModelResponse(parts=[TextPart(content='waiting')])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name='fast', args='{}', tool_call_id='c_fast'),
+                    ToolCallPart(tool_name='slow', args='{}', tool_call_id='c_slow'),
+                ]
+            )
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(calls=calls)])
+
+        @agent.tool_plain
+        async def fast() -> str:
+            nonlocal fast_invocations
+            fast_invocations += 1
+            fast_started.set()
+            await release_fast.wait()
+            return 'fast-ok'
+
+        @agent.tool_plain
+        async def slow() -> str:
+            nonlocal slow_invocations
+            slow_invocations += 1
+            slow_started.set()
+            await release_slow.wait()
+            return 'slow-ok'
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(fast_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await asyncio.wait_for(slow_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        live = calls.live()
+        run_ids = {call.run_id for call in live}
+        assert len(run_ids) == 1
+        [run_id] = run_ids
+        assert isinstance(run_id, str)
+        assert set(live) == {
+            RunningCall('c_fast', 'fast', False, run_id=run_id),
+            RunningCall('c_slow', 'slow', False, run_id=run_id),
+        }
+        slow_call = next(call for call in live if call.call_id == 'c_slow')
+        assert calls.background(slow_call) is True
+        release_fast.set()
+
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result.output == 'all-done'
+        assert fast_invocations == 1
+        assert slow_invocations == 1
+        assert step_returns[0] == ('fast', 'fast-ok')
+        assert step_returns[1][0] == 'slow'
+        assert 'running in background' in step_returns[1][1]
+        delivered = _results(result.all_messages())
+        assert len(delivered) == 1
+        assert delivered[0].tool_call_id == 'c_slow'
+        assert delivered[0].content == 'slow-ok'
+        assert calls.live() == ()
+
+    async def test_queued_steering_message_handled_before_backgrounded_tool_finishes(self) -> None:
+        calls = RunningCalls()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        steering_handled_before_finish = False
+        invocations = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal steering_handled_before_finish
+            prompts = _prompt_texts(messages)
+            if _follow_up_seen(messages, '<tool_result tool_name="slow"'):
+                return ModelResponse(parts=[TextPart(content='finished-all')])
+            if any('urgent steering' in p for p in prompts):
+                steering_handled_before_finish = not release.is_set()
+                release.set()
+                return ModelResponse(parts=[TextPart(content='handled-steering')])
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='ack-only')])  # pragma: no cover
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}', tool_call_id='call_steer')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(calls=calls)])
+
+        @agent.tool_plain
+        async def slow() -> str:
+            nonlocal invocations
+            invocations += 1
+            started.set()
+            await release.wait()
+            return 'slow-final'
+
+        async def drive() -> list[ModelMessage]:
+            async with agent.iter('go') as run:
+
+                async def trigger() -> None:
+                    await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+                    [steer_call] = calls.live()
+                    assert calls.background(steer_call) is True
+                    run.enqueue('urgent steering')
+
+                async with anyio.create_task_group() as group:
+                    group.start_soon(trigger)
+                    async for _ in run:
+                        pass
+                assert run.result is not None
+                return run.result.all_messages()
+
+        messages = await drive()
+
+        assert steering_handled_before_finish is True
+        assert invocations == 1
+        delivered = _results(messages)
+        assert len(delivered) == 1
+        assert delivered[0].content == 'slow-final'
+        assert calls.live() == ()
+
+    async def test_ineligible_calls_return_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = RunningCalls()
+
+        def _try_background_live() -> bool:
+            live = calls.live()
+            return calls.background(live[0]) if live else False
+
+        # 1. Output tool: never appears in RunningCalls.
+        output_saw_live: list[tuple[RunningCall, ...]] = []
+        output_bg_result: list[bool] = []
+
+        def finish_output(ctx: RunContext[None], value: str) -> str:
+            output_saw_live.append(calls.live())
+            output_bg_result.append(_try_background_live())
+            return value
+
+        def output_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='finish_output', args='{"value": "ok"}', tool_call_id='call_out')]
+            )
+
+        out_agent = Agent(
+            FunctionModel(output_model),
+            output_type=ToolOutput(finish_output, name='finish_output'),
+            capabilities=[BackgroundTools(calls=calls)],
+        )
+        out_res = await out_agent.run('go')
+        assert out_res.output == 'ok'
+        assert output_saw_live == [()]
+        assert output_bg_result == [False]
+
+        # 2. Sequential tool: ineligible.
+        seq_saw_live: list[tuple[RunningCall, ...]] = []
+        seq_bg_result: list[bool] = []
+
+        def seq_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='seq_tool', args='{}', tool_call_id='call_seq')])
+
+        seq_agent = Agent(FunctionModel(seq_model), capabilities=[BackgroundTools(calls=calls)])
+
+        @seq_agent.tool_plain(sequential=True)
+        async def seq_tool() -> str:
+            seq_saw_live.append(calls.live())
+            seq_bg_result.append(_try_background_live())
+            return 'seq-ok'
+
+        await seq_agent.run('go')
+        assert seq_saw_live == [()]
+        assert seq_bg_result == [False]
+
+        # 3. Positive control + run-scoped sequential mode: eligible normally, ineligible in sequential mode.
+        run_seq_live: list[tuple[RunningCall, ...]] = []
+        run_seq_saw: list[bool] = []
+
+        def plain_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='plain', args='{}', tool_call_id='call_p')])
+
+        plain_agent = Agent(FunctionModel(plain_model), capabilities=[BackgroundTools(calls=calls)])
+
+        @plain_agent.tool_plain
+        async def plain() -> str:
+            run_seq_live.append(calls.live())
+            run_seq_saw.append(_try_background_live())
+            return 'ok'
+
+        # Positive control: with no guard blocking it, `plain` registers in `calls.live()` and backgrounds.
+        await plain_agent.run('go')
+        assert len(run_seq_live[-1]) == 1
+        assert run_seq_saw[-1] is True
+
+        with ToolManager.parallel_execution_mode('sequential'):
+            await plain_agent.run('go')
+        assert run_seq_live[-1] == ()
+        assert run_seq_saw[-1] is False
+
+        # 4. Realtime session: ineligible.
+        rt_saw_live: list[tuple[RunningCall, ...]] = []
+        rt_bg_result: list[bool] = []
+        connection = _BackgroundRealtimeConnection()
+        model = _BackgroundRealtimeModel(connection)
+        rt_agent = Agent(capabilities=[BackgroundTools(calls=calls)])
+
+        @rt_agent.tool_plain
+        async def structured() -> str:
+            rt_saw_live.append(calls.live())
+            rt_bg_result.append(_try_background_live())
+            return 'rt-ok'
+
+        async with rt_agent.realtime(model).session() as session:
+
+            async def consume() -> None:
+                async for _ in session:  # pragma: no branch
+                    pass
+
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(consume)
+                await asyncio.wait_for(connection.sent_event.wait(), timeout=READINESS_WAIT_TIMEOUT)
+                task_group.cancel_scope.cancel()
+
+        assert rt_saw_live == [()]
+        assert rt_bg_result == [False]
+
+        # 5. Durable context & unavailable in_flight: ineligible.
+        monkeypatch.setattr(RunContext, 'in_durable_context', property(lambda self: True))
+        await plain_agent.run('go')
+        assert run_seq_live[-1] == ()
+        assert run_seq_saw[-1] is False
+
+        monkeypatch.undo()
+
+        def unavailable(self: RunContext[object]) -> InFlightRegistry:
+            raise UserError('`ctx.in_flight` is unavailable.')
+
+        monkeypatch.setattr(RunContext, 'in_flight', property(unavailable))
+        await plain_agent.run('go')
+        assert run_seq_live[-1] == ()
+        assert run_seq_saw[-1] is False
+
+    async def test_delegated_sub_agent_with_own_running_calls_stays_isolated(self) -> None:
+        parent_calls = RunningCalls()
+        child_calls = RunningCalls()
+        leaf_started = asyncio.Event()
+        release_leaf = asyncio.Event()
+        child_ack = asyncio.Event()
+        parent_saw_in_child: list[tuple[RunningCall, ...]] = []
+
+        def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _follow_up_seen(messages, '<tool_result tool_name="leaf"'):
+                return ModelResponse(parts=[TextPart(content='child-done')])
+            if _ack_seen(messages):
+                child_ack.set()
+                return ModelResponse(parts=[TextPart(content='child-waiting')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='leaf', args='{}', tool_call_id='child_call')])
+
+        child_agent = Agent(FunctionModel(child_model), capabilities=[BackgroundTools(calls=child_calls)])
+
+        @child_agent.tool_plain
+        async def leaf() -> str:
+            parent_saw_in_child.append(parent_calls.live())
+            leaf_started.set()
+            await release_leaf.wait()
+            return 'leaf-ok'
+
+        def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts):
+                return ModelResponse(parts=[TextPart(content='parent-done')])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='delegate_task',
+                        args='{"agent_name": "worker", "task": "subtask"}',
+                        tool_call_id='parent_delegate',
+                    )
+                ]
+            )
+
+        parent_agent = Agent(
+            FunctionModel(parent_model),
+            capabilities=[
+                SubAgents(agents=[SubAgent(child_agent, name='worker', description='Worker agent')]),
+                BackgroundTools(calls=parent_calls),
+            ],
+        )
+
+        run_task = asyncio.create_task(parent_agent.run('top'))
+        await asyncio.wait_for(leaf_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [child_snap] = child_calls.live()
+        assert child_snap.call_id == 'child_call'
+        assert child_calls.background(child_snap) is True
+        await asyncio.wait_for(child_ack.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        release_leaf.set()
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result.output == 'parent-done'
+        # The child's call ran on its own `RunningCalls` and never appeared on the parent's handle.
+        assert all(call.call_id != 'child_call' for snapshot_live in parent_saw_in_child for call in snapshot_live)
+        assert parent_calls.live() == ()
+        assert child_calls.live() == ()
+
+    async def test_duplicate_call_id_across_steps_and_combine_preserve_calls(self) -> None:
+        calls = RunningCalls()
+        first_started = asyncio.Event()
+        release = asyncio.Event()
+        second_seen = False
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal second_seen
+            if _follow_up_seen(messages, '<tool_result tool_name="first"'):
+                return ModelResponse(parts=[TextPart(content='done')])
+            if any(
+                isinstance(p, ToolReturnPart) and p.content == 'second-ok'
+                for m in messages
+                if isinstance(m, ModelRequest)
+                for p in m.parts
+            ):
+                release.set()
+                return ModelResponse(parts=[TextPart(content='waiting')])
+            if _ack_seen(messages) and not second_seen:
+                second_seen = True
+                return ModelResponse(parts=[ToolCallPart(tool_name='second', args='{}', tool_call_id='dup')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='first', args='{}', tool_call_id='dup')])
+
+        # Combine two BackgroundTools instances: the `calls` handle survives.
+        agent = Agent(
+            FunctionModel(model_fn),
+            capabilities=[BackgroundTools(tools=['other']), BackgroundTools(calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def first() -> str:
+            first_started.set()
+            await release.wait()
+            return 'first-ok'
+
+        @agent.tool_plain
+        async def second() -> str:
+            return 'second-ok'
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [dup_call] = calls.live()
+        assert calls.background(dup_call) is True
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+        assert result.output == 'done'
+        assert calls.live() == ()
+
+        # Spec loading forwards arguments like `tools` and leaves `calls` unset.
+        spec_agent = Agent.from_spec(
+            {'model': 'test', 'capabilities': [{'BackgroundTools': {'tools': ['slow_fetch']}}]},
+            custom_capability_types=[BackgroundTools],
+        )
+        [spec_cap] = [cap for cap in spec_agent.root_capability.capabilities if isinstance(cap, BackgroundTools)]
+        assert spec_cap.calls is None
+        assert spec_cap.tools == ['slow_fetch']
+
+    @pytest.mark.parametrize('yield_before_cancel', [False, True])
+    async def test_cancel_adopted_work_before_first_await(self, yield_before_cancel: bool) -> None:
+        calls = RunningCalls()
+        started = asyncio.Event()
+        cleaned_up = asyncio.Event()
+        completed = False
+
+        class CancelAfterAdopt(AbstractCapability[None]):
+            async def wrap_tool_execute(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                handler: WrapToolExecuteHandler,
+            ) -> object:
+                result = await handler(args)
+                if yield_before_cancel:
+                    await asyncio.sleep(0)
+                for work in ctx.in_flight.live(kind='background_tool'):
+                    work.cancel()
+                return result
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}', tool_call_id='call_adopt_cancel')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[CancelAfterAdopt(), BackgroundTools[None](calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def slow() -> str:
+            nonlocal completed
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned_up.set()
+            completed = True  # pragma: no cover
+            return 'never'  # pragma: no cover
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [adopt_call] = calls.live()
+        assert calls.background(adopt_call) is True
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+        assert result.output == 'done'
+        assert cleaned_up.is_set()
+        assert completed is False
+        assert calls.live() == ()
+
+    async def test_cancel_adopted_work_drains_async_finally_before_run_returns(self) -> None:
+        calls = RunningCalls()
+        started = asyncio.Event()
+        finally_entered = asyncio.Event()
+        release_finally = asyncio.Event()
+        finally_completed = asyncio.Event()
+
+        class CancelAfterAdopt(AbstractCapability[None]):
+            async def wrap_tool_execute(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                handler: WrapToolExecuteHandler,
+            ) -> object:
+                result = await handler(args)
+                for work in ctx.in_flight.live(kind='background_tool'):
+                    work.cancel()
+                return result
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}', tool_call_id='call_drain')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[CancelAfterAdopt(), BackgroundTools[None](calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def slow() -> str:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                finally_entered.set()
+                await release_finally.wait()
+                finally_completed.set()
+            return 'never'  # pragma: no cover
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [adopt_call] = calls.live()
+        assert calls.background(adopt_call) is True
+        await asyncio.wait_for(finally_entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        # `agent.run()` must stay blocked until the cancelled adopted tool's async `finally` finishes.
+        await asyncio.sleep(0)
+        assert not run_task.done()
+        assert not finally_completed.is_set()
+
+        release_finally.set()
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+        assert result.output == 'done'
+        assert finally_completed.is_set()
+        assert calls.live() == ()
+
+    async def test_snapshot_rejects_stale_call_id_reuse(self) -> None:
+        calls = RunningCalls()
+        first_started = asyncio.Event()
+        first_release = asyncio.Event()
+        second_started = asyncio.Event()
+        second_release = asyncio.Event()
+        invocations = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = [
+                part.content
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+            if not returns:
+                return ModelResponse(parts=[ToolCallPart(tool_name='step', args='{}', tool_call_id='same_id')])
+            if returns == ['first']:
+                return ModelResponse(parts=[ToolCallPart(tool_name='step', args='{}', tool_call_id='same_id')])
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(calls=calls)])
+
+        @agent.tool_plain
+        async def step() -> str:
+            nonlocal invocations
+            invocations += 1
+            if invocations == 1:
+                first_started.set()
+                await first_release.wait()
+                return 'first'
+            second_started.set()
+            await second_release.wait()
+            return 'second'
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [first_call] = calls.live()
+        assert isinstance(first_call.run_id, str)
+        assert first_call == RunningCall('same_id', 'step', False, run_id=first_call.run_id)
+        first_release.set()
+        await asyncio.wait_for(second_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [second_call] = calls.live()
+        # A stale snapshot from the first invocation or a hand-built copy must not promote the replacement call.
+        assert calls.background(first_call) is False
+        assert calls.background(RunningCall('same_id', 'step', False, run_id=first_call.run_id)) is False
+        assert calls.live() == (RunningCall('same_id', 'step', False, run_id=first_call.run_id),)
+        assert calls.background(second_call) is True
+        second_release.set()
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+        assert result.output == 'done'
+        assert calls.live() == ()
+
+    async def test_foreign_running_calls_handle_snapshot_returns_false(self) -> None:
+        calls_a = RunningCalls()
+        calls_b = RunningCalls()
+        started_a = asyncio.Event()
+        started_b = asyncio.Event()
+        release_a = asyncio.Event()
+        release_b = asyncio.Event()
+
+        agent_a = Agent(_model_calling('slow', tool_call_id='shared'), capabilities=[BackgroundTools(calls=calls_a)])
+        agent_b = Agent(_model_calling('slow', tool_call_id='shared'), capabilities=[BackgroundTools(calls=calls_b)])
+
+        @agent_a.tool_plain(name='slow')
+        async def slow_a() -> str:
+            started_a.set()
+            await release_a.wait()
+            return 'a-ok'
+
+        @agent_b.tool_plain(name='slow')
+        async def slow_b() -> str:
+            started_b.set()
+            await release_b.wait()
+            return 'b-ok'
+
+        run_a = asyncio.create_task(agent_a.run('a', run_id='same-run'))
+        run_b = asyncio.create_task(agent_b.run('b', run_id='same-run'))
+        await asyncio.wait_for(asyncio.gather(started_a.wait(), started_b.wait()), timeout=READINESS_WAIT_TIMEOUT)
+
+        [snap_a] = calls_a.live()
+        [snap_b] = calls_b.live()
+        # Even with matching `(run_id, call_id)`, snapshots from another handle are rejected.
+        assert snap_a == snap_b
+        assert calls_b.background(snap_a) is False
+        assert calls_a.background(snap_b) is False
+        assert calls_a.live() == (snap_a,)
+        assert calls_b.live() == (snap_b,)
+
+        assert calls_a.background(snap_a) is True
+        assert calls_b.background(snap_b) is True
+        release_a.set()
+        release_b.set()
+        res_a, res_b = await asyncio.wait_for(asyncio.gather(run_a, run_b), timeout=READINESS_WAIT_TIMEOUT)
+        assert res_a.output == 'done'
+        assert res_b.output == 'done'
+        assert calls_a.live() == ()
+        assert calls_b.live() == ()
+
+    async def test_calls_only_mode_omits_instructions_and_auto_backgrounding(self) -> None:
+        calls = RunningCalls()
+        seen_instructions: list[str | None] = []
+        seen_tools: list[list[ToolDefinition]] = []
+        slow_started = asyncio.Event()
+        release_slow = asyncio.Event()
+        ack_seen = asyncio.Event()
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_instructions.append(info.instructions)
+            seen_tools.append(list(info.function_tools))
+            if _follow_up_seen(messages, '<tool_result tool_name="slow"'):
+                return ModelResponse(parts=[TextPart(content='all-done')])
+            if _ack_seen(messages):
+                ack_seen.set()
+                return ModelResponse(parts=[TextPart(content='waiting')])
+            returns = [
+                part.tool_name
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+            if not returns:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name='marked', args='{}', tool_call_id='c_marked'),
+                        ToolCallPart(tool_name='long_tool', args='{}', tool_call_id='c_long'),
+                        ToolCallPart(tool_name='opt_tool', args='{}', tool_call_id='c_opt'),
+                    ]
+                )
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}', tool_call_id='c_slow')])
+
+        # Combining two `model_facing=False` instances with empty selectors keeps `model_facing=False`.
+        agent = Agent(
+            FunctionModel(model_fn),
+            capabilities=[
+                BackgroundTools(tools=[], model_facing=False),
+                BackgroundTools(tools=[], model_facing=False, calls=calls),
+            ],
+        )
+
+        @agent.tool_plain(metadata={'background': True})
+        async def marked() -> str:
+            return 'marked-fg'
+
+        @agent.tool_plain(annotations=ToolAnnotations(long_running=True))
+        async def long_tool() -> str:
+            return 'long-fg'
+
+        @agent.tool_plain(metadata={'background': 'optional'})
+        async def opt_tool() -> str:
+            return 'opt-fg'
+
+        @agent.tool_plain
+        async def slow() -> str:
+            slow_started.set()
+            await release_slow.wait()
+            return 'slow-bg'
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(slow_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [slow_snap] = calls.live()
+        assert slow_snap.tool_name == 'slow'
+        assert calls.background(slow_snap) is True
+        await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        release_slow.set()
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result.output == 'all-done'
+        # `model_facing=False` adds no instructions and exposes no `run_in_background` parameter.
+        assert all(instructions is None for instructions in seen_instructions)
+        assert all(
+            'run_in_background' not in tool_def.parameters_json_schema.get('properties', {})
+            for step_tools in seen_tools
+            for tool_def in step_tools
+        )
+        fg_returns = {
+            part.tool_name: part.content
+            for msg in result.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name != 'slow'
+        }
+        assert fg_returns == {'marked': 'marked-fg', 'long_tool': 'long-fg', 'opt_tool': 'opt-fg'}
+        delivered = _results(result.all_messages())
+        assert len(delivered) == 1
+        assert delivered[0].tool_name == 'slow'
+        assert delivered[0].content == 'slow-bg'
+
+        # Default `model_facing=True` keeps instructions and optional `run_in_background` even with `tools=[]` and `calls`.
+        # Combining `model_facing=False` with `model_facing=True` also yields `model_facing=True`.
+        for cap_list in (
+            [BackgroundTools(tools=[], calls=RunningCalls())],
+            [BackgroundTools(tools=[], model_facing=False), BackgroundTools(tools=[], model_facing=True)],
+        ):
+            seen_inst: list[str | None] = []
+            seen_defs: list[list[ToolDefinition]] = []
+
+            def probe_model(
+                messages: list[ModelMessage],
+                info: AgentInfo,
+                inst_out: list[str | None] = seen_inst,
+                defs_out: list[list[ToolDefinition]] = seen_defs,
+            ) -> ModelResponse:
+                inst_out.append(info.instructions)
+                defs_out.append(list(info.function_tools))
+                return ModelResponse(parts=[TextPart(content='ok')])
+
+            probe_agent = Agent(FunctionModel(probe_model), capabilities=cap_list)
+
+            @probe_agent.tool_plain(metadata={'background': 'optional'})
+            async def opt_probe() -> str:
+                return 'probe'  # pragma: no cover
+
+            await probe_agent.run('go')
+            assert seen_inst == [IsStr()]
+            assert 'run_in_background' in seen_defs[0][0].parameters_json_schema['properties']
+
+    async def test_model_facing_false_keeps_tools_selector_from_spec_and_clock(self) -> None:
+        # `tools` still governs `'always'` backgrounding when `model_facing=False`, and `from_spec` forwards it.
+        spec_cap = BackgroundTools.from_spec(tools=['auto_bg'], model_facing=False)
+        assert spec_cap.model_facing is False
+        auto_instructions: list[str | None] = []
+        auto_defs: list[list[ToolDefinition]] = []
+        auto_release = asyncio.Event()
+
+        def auto_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            auto_instructions.append(info.instructions)
+            auto_defs.append(list(info.function_tools))
+            if _follow_up_seen(messages, '<tool_result tool_name="auto_bg"'):
+                return ModelResponse(parts=[TextPart(content='auto-done')])
+            if _ack_seen(messages):
+                auto_release.set()
+                return ModelResponse(parts=[TextPart(content='waiting')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='auto_bg', args='{}', tool_call_id='c_auto')])
+
+        auto_agent = Agent(FunctionModel(auto_model), capabilities=[spec_cap])
+
+        @auto_agent.tool_plain
+        async def auto_bg() -> str:
+            await auto_release.wait()
+            return 'auto-result'
+
+        @auto_agent.tool_plain(metadata={'background': 'optional'})
+        async def opt_hidden() -> str:
+            return 'hidden'  # pragma: no cover
+
+        auto_res = await auto_agent.run('go')
+        assert auto_res.output == 'auto-done'
+        assert all(inst is None for inst in auto_instructions)
+        assert all(
+            'run_in_background' not in td.parameters_json_schema.get('properties', {})
+            for step_tools in auto_defs
+            for td in step_tools
+        )
+
+        # `RunningCalls` does not expose a `clock` parameter and `RunningCall` has no `started_at` attribute.
+        assert 'clock' not in inspect.signature(RunningCalls.__init__).parameters
+        assert not hasattr(RunningCall('c1', 't', False), 'started_at')
+
+    async def test_adopted_call_telemetry_span_success_and_failure(self, instrumented: Instrumented) -> None:
+        # 1. Success after adoption opens `background_tools execute <tool>` under the run span and links to execute_tool.
+        instrumentation, exporter = instrumented(False)
+        calls = RunningCalls()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        ack_seen = asyncio.Event()
+
+        agent = Agent(
+            _model_calling('slow', ack_callback=ack_seen.set, tool_call_id='call_1'),
+            capabilities=[BackgroundTools(calls=calls), instrumentation],
+        )
+
+        @agent.tool_plain
+        async def slow() -> str:
+            started.set()
+            await release.wait()
+            return 'slow-ok'
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [snap] = calls.live()
+        assert calls.background(snap) is True
+        await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        release.set()
+        await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        [run_span] = [span for span in exporter.get_finished_spans() if span.parent is None]
+        placeholder = _span(exporter, 'execute_tool slow')
+        background = _span(exporter, 'background_tools execute slow')
+        assert _summary(background) == snapshot(
+            {
+                'attributes': {
+                    'gen_ai.tool.name': 'slow',
+                    'gen_ai.tool.call.id': 'call_1',
+                    'pydantic_ai.background_tools.outcome': 'success',
+                },
+                'status': 'UNSET',
+                'status_description': None,
+                'events': [],
+            }
+        )
+        assert (background.attributes or {})['pydantic_ai.capability.id'] == 'background_tools'
+        assert background.end_time is not None and placeholder.end_time is not None
+        assert background.end_time > placeholder.end_time
+        assert background.parent is not None and run_span.context is not None and placeholder.context is not None
+        assert background.parent.span_id == run_span.context.span_id
+        assert [(link.context.span_id, dict(link.attributes or {})) for link in background.links] == [
+            (placeholder.context.span_id, {'gen_ai.tool.call.id': 'call_1'})
+        ]
+
+        # 2. Failure after adoption records outcome and error on the background span without leaking content.
+        instrumentation2, exporter2 = instrumented(False)
+        calls2 = RunningCalls()
+        started2 = asyncio.Event()
+        release2 = asyncio.Event()
+        ack_seen2 = asyncio.Event()
+
+        fail_agent = Agent(
+            _model_calling('broken', ack_callback=ack_seen2.set, tool_call_id='call_2'),
+            capabilities=[BackgroundTools(calls=calls2), instrumentation2],
+        )
+
+        @fail_agent.tool_plain
+        async def broken() -> str:
+            started2.set()
+            await release2.wait()
+            raise ToolFailed('secret detail')
+
+        fail_task = asyncio.create_task(fail_agent.run('go'))
+        await asyncio.wait_for(started2.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [fail_snap] = calls2.live()
+        assert calls2.background(fail_snap) is True
+        await asyncio.wait_for(ack_seen2.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        release2.set()
+        await asyncio.wait_for(fail_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert _summary(_span(exporter2, 'background_tools execute broken')) == snapshot(
+            {
+                'attributes': {
+                    'gen_ai.tool.name': 'broken',
+                    'gen_ai.tool.call.id': 'call_2',
+                    'pydantic_ai.background_tools.outcome': 'failed',
+                    'error.type': 'pydantic_ai.exceptions.ToolFailedError',
+                },
+                'status': 'ERROR',
+                'status_description': None,
+                'events': [
+                    {
+                        'name': 'exception',
+                        'exception.type': 'pydantic_ai.exceptions.ToolFailedError',
+                        'exception.escaped': 'False',
+                    }
+                ],
+            }
+        )
+
+    async def test_concurrent_runs_share_handle_with_same_tool_call_id_independently(self) -> None:
+        calls = RunningCalls()
+        started = {'first': asyncio.Event(), 'second': asyncio.Event()}
+        release = {'first': asyncio.Event(), 'second': asyncio.Event()}
+        ack = {'first': asyncio.Event(), 'second': asyncio.Event()}
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompt = ' '.join(_prompt_texts(messages))
+            label = 'first' if 'first' in prompt else 'second'
+            if _follow_up_seen(messages, '<tool_result tool_name="work"'):
+                return ModelResponse(parts=[TextPart(content=f'{label}-bg-done')])
+            if _ack_seen(messages):
+                ack[label].set()
+                return ModelResponse(parts=[TextPart(content=f'{label}-waiting')])
+            returns = [
+                part.content
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+            if returns:
+                return ModelResponse(parts=[TextPart(content=f'{label}-fg:{returns[0]}')])
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='work', args=f'{{"label": "{label}"}}', tool_call_id='shared')]
+            )
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(calls=calls)])
+
+        @agent.tool_plain
+        async def work(label: str) -> str:
+            started[label].set()
+            await release[label].wait()
+            return f'res-{label}'
+
+        run_1 = asyncio.create_task(agent.run('first', run_id='run-1'))
+        run_2 = asyncio.create_task(agent.run('second', run_id='run-2'))
+        await asyncio.wait_for(
+            asyncio.gather(started['first'].wait(), started['second'].wait()), timeout=READINESS_WAIT_TIMEOUT
+        )
+
+        live = calls.live()
+        assert set(live) == {
+            RunningCall('shared', 'work', False, run_id='run-1'),
+            RunningCall('shared', 'work', False, run_id='run-2'),
+        }
+        snap_1 = next(c for c in live if c.run_id == 'run-1')
+        snap_2 = next(c for c in live if c.run_id == 'run-2')
+
+        # Background only run-1; run-2 stays foreground and can complete normally on its own.
+        assert calls.background(snap_1) is True
+        assert set(calls.live()) == {
+            RunningCall('shared', 'work', True, run_id='run-1'),
+            RunningCall('shared', 'work', False, run_id='run-2'),
+        }
+        await asyncio.wait_for(ack['first'].wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        # Release run-2 while run-1 is still running in the background: run-2 finishes inline.
+        release['second'].set()
+        res_2 = await asyncio.wait_for(run_2, timeout=READINESS_WAIT_TIMEOUT)
+        assert res_2.output == 'second-fg:res-second'
+        assert _results(res_2.all_messages()) == []
+        assert calls.background(snap_2) is False
+        assert calls.live() == (RunningCall('shared', 'work', True, run_id='run-1'),)
+
+        release['first'].set()
+        res_1 = await asyncio.wait_for(run_1, timeout=READINESS_WAIT_TIMEOUT)
+        assert res_1.output == 'first-bg-done'
+        delivered = _results(res_1.all_messages())
+        assert len(delivered) == 1
+        assert delivered[0].content == 'res-first'
+        assert calls.live() == ()
+
+        # Both concurrent runs can also be backgrounded independently via their own snapshots.
+        started['first'].clear()
+        started['second'].clear()
+        release['first'].clear()
+        release['second'].clear()
+        ack['first'].clear()
+        ack['second'].clear()
+        run_3 = asyncio.create_task(agent.run('first', run_id='run-3'))
+        run_4 = asyncio.create_task(agent.run('second', run_id='run-4'))
+        await asyncio.wait_for(
+            asyncio.gather(started['first'].wait(), started['second'].wait()), timeout=READINESS_WAIT_TIMEOUT
+        )
+        live_both = {c.run_id: c for c in calls.live()}
+        assert calls.background(live_both['run-3']) is True
+        assert calls.background(live_both['run-4']) is True
+        await asyncio.wait_for(
+            asyncio.gather(ack['first'].wait(), ack['second'].wait()), timeout=READINESS_WAIT_TIMEOUT
+        )
+        release['first'].set()
+        release['second'].set()
+        res_3, res_4 = await asyncio.wait_for(asyncio.gather(run_3, run_4), timeout=READINESS_WAIT_TIMEOUT)
+        assert res_3.output == 'first-bg-done'
+        assert res_4.output == 'second-bg-done'
+        assert calls.live() == ()
+
+    async def test_detached_running_calls_frees_run_and_reports_outcomes(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        completed_event = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            completed_event.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        invocations = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='turn-ended-early')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}', tool_call_id='det_1')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=[], calls=calls)])
+
+        @agent.tool_plain
+        async def slow() -> str:
+            nonlocal invocations
+            invocations += 1
+            started.set()
+            await release.wait()
+            return 'detached-result'
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', run_id='run-det', conversation_id='conv-a'))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            assert calls.live(conversation_id='conv-b') == ()
+            [snap] = calls.live(conversation_id='conv-a')
+            assert calls.background(snap) is True
+            assert calls.background(snap) is False
+
+            # The originating run ends BEFORE `release` is set, leaving the same task running.
+            result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert result.output == 'turn-ended-early'
+            assert not release.is_set()
+            assert completions == []
+            assert calls.live(conversation_id='conv-a') == (RunningCall('det_1', 'slow', True, run_id='run-det'),)
+
+            release.set()
+            await asyncio.wait_for(completed_event.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            assert invocations == 1
+            assert result.usage.tool_calls == 1
+            assert calls.live() == ()
+            assert len(completions) == 1
+            completion = completions[0]
+            assert completion.call_id == 'det_1'
+            assert completion.tool_name == 'slow'
+            assert completion.run_id == 'run-det'
+            assert completion.conversation_id == 'conv-a'
+            assert completion.outcome == 'ok'
+            assert completion.invocation is snap.invocation
+            assert completion.invocation is not None
+            assert completion.part.outcome is None
+            assert 'detached-result' in str(completion.part.content)
+
+    async def test_detached_running_calls_errors_collision_and_aclose(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        settled = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            settled.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        started: dict[str, asyncio.Event] = {k: asyncio.Event() for k in ('retry', 'boom', 'hang_a', 'hang_b')}
+        release_errors = asyncio.Event()
+        cleaned_up: list[str] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompt = ' '.join(_prompt_texts(messages))
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='ended')])
+            if prompt == 'errors':
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name='retry_tool', args='{}', tool_call_id='c_retry'),
+                        ToolCallPart(tool_name='boom_tool', args='{}', tool_call_id='c_boom'),
+                    ]
+                )
+            if prompt == 'hang-a':
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='hang_tool', args='{"name": "hang_a"}', tool_call_id='h1')]
+                )
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='hang_tool', args='{"name": "hang_b"}', tool_call_id='h2')]
+            )
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=[], calls=calls)])
+
+        @agent.tool_plain
+        async def retry_tool() -> str:
+            started['retry'].set()
+            await release_errors.wait()
+            raise ModelRetry('retry-detail')
+
+        @agent.tool_plain
+        async def boom_tool() -> str:
+            started['boom'].set()
+            await release_errors.wait()
+            raise RuntimeError('secret-should-not-leak')
+
+        @agent.tool
+        async def hang_tool(ctx: RunContext[object], name: str) -> str:
+            started[name].set()
+            try:
+                await asyncio.Event().wait()
+                return 'unreachable'  # pragma: no cover
+            finally:
+                cleaned_up.append(name)
+
+        with no_leaked_tasks():
+            # 1. Both signalled error (`ModelRetry`) and unexpected exception (`RuntimeError`) detached in one run.
+            err_run = asyncio.create_task(agent.run('errors', conversation_id='conv-err'))
+            await asyncio.wait_for(
+                asyncio.gather(started['retry'].wait(), started['boom'].wait()), timeout=READINESS_WAIT_TIMEOUT
+            )
+            for snap in calls.live(conversation_id='conv-err'):
+                assert calls.background(snap) is True
+            assert (await asyncio.wait_for(err_run, timeout=READINESS_WAIT_TIMEOUT)).output == 'ended'
+
+            release_errors.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while len(completions) < 2:
+                    await settled.wait()
+                    settled.clear()
+            by_id = {c.call_id: c for c in completions}
+            assert by_id['c_retry'].outcome == 'failed'
+            assert by_id['c_retry'].part.outcome == 'failed'
+            assert 'retry-detail' in str(by_id['c_retry'].part.content)
+            assert by_id['c_boom'].outcome == 'error'
+            assert by_id['c_boom'].part.outcome == 'failed'
+            assert 'RuntimeError' in str(by_id['c_boom'].part.content)
+            assert 'secret-should-not-leak' not in str(by_id['c_boom'].part.content)
+
+            # 2. Detached calls across two conversations + selective `aclose(conversation_id=...)` + full `aclose()`.
+            run_a = asyncio.create_task(agent.run('hang-a', conversation_id='conv-1'))
+            await asyncio.wait_for(started['hang_a'].wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap_a] = calls.live(conversation_id='conv-1')
+            assert calls.background(snap_a) is True
+            assert (await asyncio.wait_for(run_a, timeout=READINESS_WAIT_TIMEOUT)).output == 'ended'
+
+            run_b = asyncio.create_task(agent.run('hang-b', conversation_id='conv-2'))
+            await asyncio.wait_for(started['hang_b'].wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap_b] = calls.live(conversation_id='conv-2')
+            assert calls.background(snap_b) is True
+            assert (await asyncio.wait_for(run_b, timeout=READINESS_WAIT_TIMEOUT)).output == 'ended'
+
+            # Closing conv-1 cancels ONLY hang_a; hang_b keeps running until full `aclose()`.
+            await calls.aclose(conversation_id='conv-1')
+            assert cleaned_up == ['hang_a']
+            assert len(calls.live(conversation_id='conv-2')) == 1
+            assert completions[-1].outcome == 'cancelled'
+            assert completions[-1].part.outcome == 'failed'
+            assert 'cancelled' in str(completions[-1].part.content)
+
+            await calls.aclose(reason='Tool call was cancelled because the session closed.')
+            assert cleaned_up == ['hang_a', 'hang_b']
+            assert calls.live() == ()
+            assert completions[-1].outcome == 'cancelled'
+            assert completions[-1].part.outcome == 'failed'
+            assert 'cancelled because the session closed' in str(completions[-1].part.content)
+            # Idempotent when nothing remains.
+            await calls.aclose()
+
+    async def test_detached_work_id_collision_and_in_flight_cancel(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        first_settled = asyncio.Event()
+
+        def record(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            first_settled.set()
+
+        calls = RunningCalls(on_complete=record)
+        started_1 = asyncio.Event()
+        started_2 = asyncio.Event()
+        step = 0
+        captured_work: list[InFlightWork[None]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='wait_tool', args='{"n": 1}', tool_call_id='w1')])
+            if step == 2:
+                return ModelResponse(parts=[ToolCallPart(tool_name='wait_tool', args='{"n": 2}', tool_call_id='w1')])
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=[], calls=calls)])
+
+        @agent.tool
+        async def wait_tool(ctx: RunContext[object], n: int) -> str:
+            if n == 1:
+                started_1.set()
+            else:
+                captured_work.extend(ctx.in_flight.live())
+                started_2.set()
+            await asyncio.Event().wait()
+            return 'unreachable'  # pragma: no cover
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('two-steps', conversation_id='conv-dup'))
+            await asyncio.wait_for(started_1.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap_1] = calls.live()
+            assert calls.background(snap_1) is True
+
+            await asyncio.wait_for(started_2.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert [work.id for work in captured_work] == ['background_tools:w1']
+            # Background step 2 while step 1's detached `'background_tools:w1'` is live -> suffixes to `'#1'`.
+            live_fg = [c for c in calls.live() if not c.backgrounded]
+            assert len(live_fg) == 1
+            assert calls.background(live_fg[0]) is True
+            # Cancel step 1's registered in-flight work directly through its `cancel` callback (`cancel_detached`).
+            captured_work[0].cancel()
+            # Only the in-flight cancel can settle `w1` here: `aclose()` has not run, and the other call is still live.
+            await asyncio.wait_for(first_settled.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert [(c.outcome, c.part.tool_call_id) for c in completions] == [('cancelled', 'w1')]
+            assert len([c for c in calls.live() if c.backgrounded]) == 1
+
+            result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert result.output == 'done'
+            await calls.aclose()
+            assert all(c.outcome == 'cancelled' and c.part.outcome == 'failed' for c in completions)
+            assert len(completions) == 2
+
+    async def test_running_calls_cancel_foreground_in_run_detached_and_stale(self) -> None:
+        # `invocation` is a read-only property, never a public constructor parameter.
+        assert 'invocation' not in inspect.signature(RunningCall.__init__).parameters
+        assert 'invocation' not in inspect.signature(BackgroundCallCompletion.__init__).parameters
+
+        # 1. Foreground cancel: `cancel()` returns `False` for foreground/stale/foreign calls and run completes normally.
+        fg_calls = RunningCalls()
+        other_calls = RunningCalls()
+        fg_started = asyncio.Event()
+        fg_release = asyncio.Event()
+
+        def fg_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(
+                isinstance(part, ToolReturnPart) and part.content == 'fg-ok'
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+            ):
+                return ModelResponse(parts=[TextPart(content='fg-done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='wait_fg', args='{}', tool_call_id='fg_1')])
+
+        fg_agent = Agent(FunctionModel(fg_model), capabilities=[BackgroundTools(tools=[], calls=fg_calls)])
+
+        @fg_agent.tool_plain
+        async def wait_fg() -> str:
+            fg_started.set()
+            await fg_release.wait()
+            return 'fg-ok'
+
+        with no_leaked_tasks():
+            fg_run = asyncio.create_task(fg_agent.run('go'))
+            await asyncio.wait_for(fg_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [fg_snap] = fg_calls.live()
+            assert fg_snap.backgrounded is False
+            assert other_calls.cancel(fg_snap) is False
+            assert fg_calls.cancel(RunningCall('fg_1', 'wait_fg', True, run_id=fg_snap.run_id)) is False
+            assert fg_calls.cancel(fg_snap) is False
+            fg_release.set()
+            fg_res = await asyncio.wait_for(fg_run, timeout=READINESS_WAIT_TIMEOUT)
+            assert fg_res.output == 'fg-done'
+            assert fg_calls.live() == ()
+
+        # 2. In-run (`on_end='drain'`) adopted cancel: stops the call and delivers a cancelled result to the model.
+        drain_calls = RunningCalls()
+        drain_started = asyncio.Event()
+        drain_cleaned = asyncio.Event()
+        drain_ack = asyncio.Event()
+
+        drain_agent = Agent(
+            _model_calling('wait_drain', ack_callback=drain_ack.set, tool_call_id='dr_1'),
+            capabilities=[BackgroundTools(tools=[], calls=drain_calls)],
+        )
+
+        @drain_agent.tool_plain
+        async def wait_drain() -> str:
+            drain_started.set()
+            try:
+                await asyncio.Event().wait()
+                return 'unreachable'  # pragma: no cover
+            finally:
+                drain_cleaned.set()
+
+        with no_leaked_tasks():
+            drain_run = asyncio.create_task(drain_agent.run('go'))
+            await asyncio.wait_for(drain_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [dr_snap] = drain_calls.live()
+            assert drain_calls.background(dr_snap) is True
+            await asyncio.wait_for(drain_ack.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [bg_snap] = drain_calls.live()
+            assert bg_snap.backgrounded is True
+            assert drain_calls.cancel(bg_snap) is True
+            assert drain_calls.cancel(bg_snap) is False
+            res = await asyncio.wait_for(drain_run, timeout=READINESS_WAIT_TIMEOUT)
+            assert res.output == 'done'
+            [cancelled_part] = _results(res.all_messages())
+            assert cancelled_part.tool_name == 'wait_drain'
+            assert cancelled_part.tool_call_id == 'dr_1'
+            assert cancelled_part.outcome == 'failed'
+            assert 'cancelled' in str(cancelled_part.content)
+            assert drain_cleaned.is_set()
+            assert drain_calls.live() == ()
+
+        # 3. Detached (`on_complete=...`) adopted cancel: stops detached task and reports `cancelled`.
+        completions: list[BackgroundCallCompletion] = []
+        done_event = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            done_event.set()
+
+        det_calls = RunningCalls(on_complete=on_complete)
+        det_started = asyncio.Event()
+        det_cleaned = asyncio.Event()
+
+        det_agent = Agent(
+            _model_calling('wait_det', tool_call_id='dt_1'),
+            capabilities=[BackgroundTools(tools=[], calls=det_calls)],
+        )
+
+        @det_agent.tool_plain
+        async def wait_det() -> str:
+            det_started.set()
+            try:
+                await asyncio.Event().wait()
+                return 'unreachable'  # pragma: no cover
+            finally:
+                det_cleaned.set()
+
+        with no_leaked_tasks():
+            det_run = asyncio.create_task(det_agent.run('go', conversation_id='c-det'))
+            await asyncio.wait_for(det_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [dt_snap] = det_calls.live()
+            assert det_calls.background(dt_snap) is True
+            res = await asyncio.wait_for(det_run, timeout=READINESS_WAIT_TIMEOUT)
+            assert res.output == 'waiting'
+            [dt_bg_snap] = det_calls.live()
+            assert det_calls.cancel(dt_bg_snap) is True
+            await asyncio.wait_for(done_event.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert det_cleaned.is_set()
+            assert det_calls.live() == ()
+            assert len(completions) == 1
+            assert completions[0].outcome == 'cancelled'
+            assert completions[0].invocation is dt_snap.invocation
+            assert completions[0].part.outcome == 'failed'
+            assert 'cancelled' in str(completions[0].part.content)
+
+    async def test_run_level_cancel_of_promoted_drain_call_aborts_without_delivering(self) -> None:
+        """Run-level cancellation (`CancellationToken.cancel()`) on a promoted drain call still raises `RunCancelled`."""
+        calls = RunningCalls()
+        started = asyncio.Event()
+        ack = asyncio.Event()
+        cleaned = asyncio.Event()
+        token = CancellationToken()
+
+        agent = Agent(
+            _model_calling('wait_run_cancel', ack_callback=ack.set, tool_call_id='rc_1'),
+            capabilities=[BackgroundTools(tools=[], calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def wait_run_cancel() -> str:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+                return 'unreachable'  # pragma: no cover
+            finally:
+                cleaned.set()
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', cancellation_token=token))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap] = calls.live()
+            assert calls.background(snap) is True
+            await asyncio.wait_for(ack.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            token.cancel()
+            with pytest.raises(RunCancelled) as exc_info:
+                await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert _results(exc_info.value.all_messages()) == []
+            assert cleaned.is_set()
+            assert calls.live() == ()
+
+    async def test_detached_reused_call_id_in_same_run_gets_distinct_invocations(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        settled = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            settled.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        started = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+        step = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='work', args='{"idx": 0}', tool_call_id='dup')])
+            if step == 2:
+                return ModelResponse(parts=[ToolCallPart(tool_name='work', args='{"idx": 1}', tool_call_id='dup')])
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=[], calls=calls)])
+
+        @agent.tool_plain
+        async def work(idx: int) -> str:
+            started[idx].set()
+            await release[idx].wait()
+            return f'val-{idx}'
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', run_id='same-run', conversation_id='c-dup'))
+            await asyncio.wait_for(started[0].wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap_0] = calls.live()
+            assert calls.background(snap_0) is True
+
+            await asyncio.wait_for(started[1].wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap_1] = [c for c in calls.live() if not c.backgrounded]
+            assert snap_0.invocation is not None and snap_1.invocation is not None
+            assert snap_0.invocation is not snap_1.invocation
+            assert calls.background(snap_1) is True
+
+            assert (await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)).output == 'done'
+            release[0].set()
+            release[1].set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while len(completions) < 2:
+                    await settled.wait()
+                    settled.clear()
+
+        assert {c.invocation for c in completions} == {snap_0.invocation, snap_1.invocation}
+        assert {str(c.part.content) for c in completions} == {'val-0', 'val-1'}
+
+    async def test_marking_parallel_calls_ready_does_not_scan_tracked_calls(self) -> None:
+        """Marking each of N parallel calls ready is O(1): no comparison against every other tracked call."""
+        comparisons = 0
+
+        class CountingRunId(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other: object) -> bool:
+                nonlocal comparisons
+                comparisons += 1
+                return str.__eq__(self, other)
+
+        count = 60
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='fast', args='{}', tool_call_id=f'c_{i}') for i in range(count)]
+            )
+
+        agent = Agent(FunctionModel(model), capabilities=[BackgroundTools(tools=[], calls=RunningCalls())])
+
+        @agent.tool_plain
+        async def fast() -> str:
+            return 'ok'
+
+        result = await agent.run('go', run_id=CountingRunId('run-scan'))
+        assert result.output == 'done'
+        # A scan over tracked calls compares the run ID once per other call: quadratic in `count`.
+        assert comparisons < count
+
+    async def test_many_parallel_calls_do_not_scan_in_flight_live_and_reuse_stays_unique(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Starting many background calls is O(1) per start (no `ctx.in_flight.live()` scan) and keeps IDs unique."""
+        real_live = InFlightRegistry.live
+        live_calls = 0
+
+        def counting_live(registry: InFlightRegistry, *, kind: str | None = None) -> tuple[InFlightWork[object], ...]:
+            nonlocal live_calls  # pragma: no cover
+            live_calls += 1  # pragma: no cover
+            return real_live(registry, kind=kind)  # pragma: no cover
+
+        monkeypatch.setattr(InFlightRegistry, 'live', counting_live)
+
+        # 1. Dispatch many parallel background calls in one response without scanning `ctx.in_flight.live()`:
+        #    a per-start scan would count at least once per call, so a small batch proves the bound.
+        count = 60
+
+        def _delivered_count(messages: list[ModelMessage], tool_name: str) -> int:
+            needle = f'<tool_result tool_name="{tool_name}"'
+            return sum(1 for text in _prompt_texts(messages) if text.startswith(needle))
+
+        def many_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _delivered_count(messages, 'fast_bg') >= count:
+                return ModelResponse(parts=[TextPart(content='all-done')])
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='fast_bg', args='{}', tool_call_id=f'c_{i}') for i in range(count)]
+            )
+
+        many_agent = Agent(FunctionModel(many_model), capabilities=[BackgroundTools()])
+
+        @many_agent.tool_plain(metadata={'background': True})
+        async def fast_bg() -> str:
+            return 'ok'
+
+        res = await many_agent.run('many')
+        assert res.output == 'all-done'
+        assert len(_results(res.all_messages())) == count
+        assert live_calls == 0
+
+        # 2. Reused call IDs (including colliding with an already-live suffixed ID `'a#1'`) allocate unique work IDs
+        #    in O(1) without calling `ctx.in_flight.live()`.
+        release = asyncio.Event()
+        step = 0
+
+        def reuse_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name='hold_bg', args='{"label": "a1"}', tool_call_id='a#1'),
+                        ToolCallPart(tool_name='hold_bg', args='{"label": "a"}', tool_call_id='a'),
+                    ]
+                )
+            if step == 2:
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='hold_bg', args='{"label": "a2"}', tool_call_id='a')]
+                )
+            if _delivered_count(messages, 'hold_bg') == 3:
+                return ModelResponse(parts=[TextPart(content='reused-done')])
+            release.set()
+            return ModelResponse(parts=[TextPart(content='waiting')])
+
+        reuse_agent = Agent(FunctionModel(reuse_model), capabilities=[BackgroundTools()])
+        observed_work_ids: list[str] = []
+        real_start = InFlightRegistry.start
+
+        def record_start(
+            registry: InFlightRegistry,
+            fn: Callable[[], Awaitable[None]],
+            /,
+            *,
+            kind: str,
+            name: str,
+            id: str,
+            on_end: Literal['drain', 'cancel'] = 'drain',
+            durable: bool = False,
+        ) -> InFlightWork[None]:
+            observed_work_ids.append(id)
+            return real_start(registry, fn, kind=kind, name=name, id=id, on_end=on_end, durable=durable)
+
+        monkeypatch.setattr(InFlightRegistry, 'start', record_start)
+
+        @reuse_agent.tool_plain(metadata={'background': True})
+        async def hold_bg(label: str) -> str:
+            await release.wait()
+            return label
+
+        reuse_res = await reuse_agent.run('reuse')
+        assert reuse_res.output == 'reused-done'
+        assert observed_work_ids == ['a#1', 'a', 'a#2']
+        assert live_calls == 0
+
+    @pytest.mark.parametrize('cap_id', ['background_tools', 'foo', None])
+    async def test_ordinary_background_tools_keep_plain_work_ids_for_any_capability_id(
+        self, cap_id: str | None
+    ) -> None:
+        """Non-adopted calls keep plain `task_id` work IDs in `ctx.in_flight.live()` regardless of capability `id`."""
+        observed_live_ids: list[str] = []
+        release = asyncio.Event()
+        step = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='slow_bg', args='{}', tool_call_id='plain_1')])
+            if step == 2:
+                return ModelResponse(parts=[ToolCallPart(tool_name='observe_live', args='{}', tool_call_id='obs_1')])
+            if _follow_up_seen(messages, '<tool_result tool_name="slow_bg"'):
+                return ModelResponse(parts=[TextPart(content='done')])
+            release.set()
+            return ModelResponse(parts=[TextPart(content='waiting')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=['slow_bg'], id=cap_id)])
+
+        @agent.tool_plain
+        async def slow_bg() -> str:
+            await release.wait()
+            return 'bg-ok'
+
+        @agent.tool
+        async def observe_live(ctx: RunContext[object]) -> str:
+            observed_live_ids.extend(work.id for work in ctx.in_flight.live())
+            return 'observed'
+
+        res = await agent.run('go')
+        assert res.output == 'done'
+        assert observed_live_ids == ['plain_1']
+
+    async def test_multiple_background_tools_instances_namespace_work_ids_without_collision(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ordinary calls stay unprefixed while adopted calls get deterministic prefixes, so shared call IDs work."""
+        real_live = InFlightRegistry.live
+        live_calls = 0
+
+        def counting_live(registry: InFlightRegistry, *, kind: str | None = None) -> tuple[InFlightWork[object], ...]:
+            nonlocal live_calls  # pragma: no cover
+            live_calls += 1  # pragma: no cover
+            return real_live(registry, kind=kind)  # pragma: no cover
+
+        observed_work_ids: list[str] = []
+        real_start = InFlightRegistry.start
+
+        def record_start(
+            registry: InFlightRegistry,
+            fn: Callable[[], Awaitable[None]],
+            /,
+            *,
+            kind: str,
+            name: str,
+            id: str,
+            on_end: Literal['drain', 'cancel'] = 'drain',
+            durable: bool = False,
+        ) -> InFlightWork[None]:
+            observed_work_ids.append(id)
+            return real_start(registry, fn, kind=kind, name=name, id=id, on_end=on_end, durable=durable)
+
+        monkeypatch.setattr(InFlightRegistry, 'live', counting_live)
+        monkeypatch.setattr(InFlightRegistry, 'start', record_start)
+
+        multi_release = asyncio.Event()
+        pax_started = asyncio.Event()
+        custom_started = asyncio.Event()
+        pax_calls = RunningCalls()
+        custom_calls = RunningCalls()
+        multi_step = 0
+        multi_tools = ('bg_agent', 'bg_pax', 'bg_custom')
+
+        def multi_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal multi_step
+            multi_step += 1
+            if multi_step <= len(multi_tools):
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name=multi_tools[multi_step - 1], args='{}', tool_call_id='shared')]
+                )
+            delivered_now = sum(
+                1
+                for text in _prompt_texts(messages)
+                if any(text.startswith(f'<tool_result tool_name="{name}"') for name in multi_tools)
+            )
+            if delivered_now == len(multi_tools):
+                return ModelResponse(parts=[TextPart(content='multi-done')])
+            multi_release.set()
+            return ModelResponse(parts=[TextPart(content='waiting')])
+
+        multi_agent = Agent(
+            FunctionModel(multi_model),
+            capabilities=[
+                BackgroundTools(tools=['bg_agent']),
+                BackgroundTools(tools=[], model_facing=False, calls=pax_calls, id=None),
+                BackgroundTools(tools=[], model_facing=False, calls=custom_calls, id='custom'),
+            ],
+        )
+
+        @multi_agent.tool_plain
+        async def bg_agent() -> str:
+            await multi_release.wait()
+            return 'val-agent'
+
+        @multi_agent.tool_plain
+        async def bg_pax() -> str:
+            pax_started.set()
+            await multi_release.wait()
+            return 'val-pax'
+
+        @multi_agent.tool_plain
+        async def bg_custom() -> str:
+            custom_started.set()
+            await multi_release.wait()
+            return 'val-custom'
+
+        with no_leaked_tasks():
+            multi_run = asyncio.create_task(multi_agent.run('multi'))
+            await asyncio.wait_for(pax_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [pax_snap] = [c for c in pax_calls.live() if c.tool_name == 'bg_pax']
+            assert pax_calls.background(pax_snap) is True
+            await asyncio.wait_for(custom_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [custom_snap] = [c for c in custom_calls.live() if c.tool_name == 'bg_custom']
+            assert custom_calls.background(custom_snap) is True
+            multi_res = await asyncio.wait_for(multi_run, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert multi_res.output == 'multi-done'
+        assert observed_work_ids == ['shared', 'background_tools:shared', 'custom:shared']
+        receipts = [
+            str(part.content)
+            for msg in multi_res.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert len(receipts) == 3
+        assert all('(task shared)' in receipt for receipt in receipts)
+        assert all('custom:' not in receipt and 'background_tools:' not in receipt for receipt in receipts)
+        delivered = _results(multi_res.all_messages())
+        assert len(delivered) == 3
+        assert all(part.tool_call_id == 'shared' for part in delivered)
+        assert {str(part.content) for part in delivered} == {'val-agent', 'val-pax', 'val-custom'}
+        assert live_calls == 0
+
+    async def test_detached_call_fails_cleanly_when_run_entered_toolset_exits(self) -> None:
+        """A detached call whose run-entered toolset exits with the run settles via `on_complete` as `'error'`."""
+
+        class _RunScopedToolset(FunctionToolset[object]):
+            def __init__(self) -> None:
+                super().__init__()
+                self.entered = 0
+                self.exited = 0
+                self.closed = asyncio.Event()
+
+            async def __aenter__(self) -> _RunScopedToolset:
+                self.entered += 1
+                self.closed.clear()
+                return self
+
+            async def __aexit__(self, *args: object) -> bool | None:
+                self.exited += 1
+                self.closed.set()
+                return None
+
+        toolset = _RunScopedToolset()
+        started = asyncio.Event()
+
+        @toolset.tool_plain
+        async def query_resource() -> str:
+            started.set()
+            await toolset.closed.wait()
+            raise RuntimeError('run-scoped resource closed')
+
+        completions: list[BackgroundCallCompletion] = []
+        done = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            done.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        agent = Agent(
+            _model_calling('query_resource', tool_call_id='c_scoped'),
+            toolsets=[toolset],
+            capabilities=[BackgroundTools(tools=[], model_facing=False, calls=calls)],
+        )
+
+        with no_leaked_tasks():
+            # Run without an outer `async with agent:` so the run itself enters and exits `toolset`.
+            run_task = asyncio.create_task(agent.run('go', conversation_id='c-scoped'))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap] = calls.live()
+            assert calls.background(snap) is True
+
+            result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert result.output == 'waiting'
+            assert toolset.entered == 1
+            assert toolset.exited == 1
+            assert toolset.closed.is_set()
+
+            await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert calls.live() == ()
+            await calls.aclose()
+
+        assert len(completions) == 1
+        completion = completions[0]
+        assert completion.call_id == 'c_scoped'
+        assert completion.tool_name == 'query_resource'
+        assert completion.conversation_id == 'c-scoped'
+        assert completion.invocation is snap.invocation
+        assert completion.outcome == 'error'
+        assert completion.part.outcome == 'failed'
+        assert completion.part.tool_name == 'query_resource'
+        assert completion.part.tool_call_id == 'c_scoped'
+        assert completion.part.content == 'Tool failed with RuntimeError.'
+
+    async def test_call_not_listed_while_before_tool_execute_awaits_and_defers_on_approval_required(self) -> None:
+        """Calls stay invisible to `RunningCalls` until `before_tool_execute` hooks pass and the tool body runs."""
+        # Case 1: `before_tool_execute` awaits then raises `ApprovalRequired` -> never listed, defers cleanly.
+        completions: list[BackgroundCallCompletion] = []
+        calls = RunningCalls(on_complete=completions.append)
+        hook_entered = asyncio.Event()
+        hook_release = asyncio.Event()
+        tool_ran = False
+
+        class _ApprovalGate(AbstractCapability[None]):
+            async def before_tool_execute(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: dict[str, object],
+            ) -> dict[str, object]:
+                hook_entered.set()
+                await hook_release.wait()
+                raise ApprovalRequired()
+
+        agent = Agent(
+            _model_calling('guarded', tool_call_id='call_app'),
+            output_type=[str, DeferredToolRequests],
+            deps_type=type(None),
+            capabilities=[_ApprovalGate(), BackgroundTools(tools=[], calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def guarded() -> str:
+            nonlocal tool_ran  # pragma: no cover
+            tool_ran = True  # pragma: no cover
+            return 'should-not-run'  # pragma: no cover
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', conversation_id='conv-approval'))
+            await asyncio.wait_for(hook_entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert calls.live() == ()
+            assert calls.live(conversation_id='conv-approval') == ()
+            assert calls.background(RunningCall('call_app', 'guarded', False)) is False
+            hook_release.set()
+            result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['call_app']
+        assert tool_ran is False
+        assert completions == []
+        assert calls.live() == ()
+        await calls.aclose()
+
+        # Case 2: `before_tool_execute` awaits then returns normally -> listed only once the tool body starts.
+        calls2 = RunningCalls()
+        hook_entered2 = asyncio.Event()
+        hook_release2 = asyncio.Event()
+        tool_started = asyncio.Event()
+        tool_release = asyncio.Event()
+        ack_seen = asyncio.Event()
+
+        class _SlowAllowGate(AbstractCapability[None]):
+            async def before_tool_execute(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: dict[str, object],
+            ) -> dict[str, object]:
+                hook_entered2.set()
+                await hook_release2.wait()
+                return args
+
+        agent2 = Agent(
+            _model_calling('slow_ok', ack_callback=ack_seen.set, tool_call_id='call_ok'),
+            deps_type=type(None),
+            capabilities=[_SlowAllowGate(), BackgroundTools(tools=[], calls=calls2)],
+        )
+
+        @agent2.tool_plain
+        async def slow_ok() -> str:
+            tool_started.set()
+            await tool_release.wait()
+            return 'slow-ok-result'
+
+        with no_leaked_tasks():
+            run_task2 = asyncio.create_task(agent2.run('go', conversation_id='conv-allow'))
+            await asyncio.wait_for(hook_entered2.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert calls2.live() == ()
+            assert calls2.live(conversation_id='conv-allow') == ()
+            assert not tool_started.is_set()
+
+            hook_release2.set()
+            await asyncio.wait_for(tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap] = calls2.live(conversation_id='conv-allow')
+            assert snap.call_id == 'call_ok'
+            assert snap.tool_name == 'slow_ok'
+            assert snap.backgrounded is False
+            assert calls2.background(snap) is True
+            await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            tool_release.set()
+            result2 = await asyncio.wait_for(run_task2, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result2.output == 'done'
+        [delivered] = _results(result2.all_messages())
+        assert delivered.tool_call_id == 'call_ok'
+        assert delivered.content == 'slow-ok-result'
+        assert calls2.live() == ()
+
+    async def test_requires_approval_tool_not_listed_until_approved(self) -> None:
+        """A declarative `requires_approval=True` tool is never listed before approval, and works once approved."""
+        calls = RunningCalls()
+        observed_during_validate: list[tuple[RunningCall, ...]] = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+        ack_seen = asyncio.Event()
+        runs = 0
+
+        class _ValidateObserver(AbstractCapability[None]):
+            async def after_tool_validate(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: dict[str, object],
+            ) -> dict[str, object]:
+                observed_during_validate.append(calls.live())
+                return args
+
+        agent = Agent(
+            _model_calling('restricted', ack_callback=ack_seen.set, tool_call_id='call_req'),
+            output_type=[str, DeferredToolRequests],
+            deps_type=type(None),
+            capabilities=[_ValidateObserver(), BackgroundTools(tools=[], calls=calls)],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        async def restricted() -> str:
+            nonlocal runs
+            runs += 1
+            started.set()
+            await release.wait()
+            return 'approved-value'
+
+        paused = await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+        assert isinstance(paused.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in paused.output.approvals] == ['call_req']
+        assert observed_during_validate == [()]
+        assert runs == 0
+        assert calls.live() == ()
+
+        with no_leaked_tasks():
+            resumed_task = asyncio.create_task(
+                agent.run(
+                    message_history=paused.all_messages(),
+                    deferred_tool_results=DeferredToolResults(approvals={'call_req': ToolApproved()}),
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap] = calls.live()
+            assert snap.call_id == 'call_req'
+            assert snap.tool_name == 'restricted'
+            assert calls.background(snap) is True
+            await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            release.set()
+            resumed = await asyncio.wait_for(resumed_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert resumed.output == 'done'
+        assert runs == 1
+        [delivered] = _results(resumed.all_messages())
+        assert delivered.tool_call_id == 'call_req'
+        assert delivered.content == 'approved-value'
+        assert calls.live() == ()
