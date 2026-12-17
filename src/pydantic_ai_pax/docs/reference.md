@@ -99,6 +99,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
+| `pax sessions --json` | On Unix, print every live session's status as one versioned JSON record; see [Sessions](#sessions) |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
@@ -3767,6 +3768,23 @@ The listing is a convenience for one user, not a monitor. Outside `/permissions 
 to the files it reads asks first, like a change to Pax's own settings, but an agent running as
 you can still remove its own process from the listing with a command that builds their path
 when it runs.
+
+For a script or supervisor, `pax sessions --json` prints one JSON object, read from each session's
+state rather than its terminal:
+
+```json
+{"version": 1, "sessions": [{"id": "...", "name": "app", "conversation_id": "...", "title": "...",
+  "workspace": "/src/app", "model": "anthropic:claude-sonnet-4-5", "status": "waiting",
+  "waiting_for": "a tool approval", "status_since": "2026-12-17T10:02:11Z", "queued": 1}]}
+```
+
+- `status`: `idle`, `running`, or `waiting` for you, and `status_since` when it last changed.
+- `waiting_for`: what it waits on, such as `a tool approval`, `a plan approval` or `an ask_user question`;
+  `null` once the wait ends.
+- `queued`: inputs waiting for the running turn or command to end.
+
+`version` changes only when a field is removed or changes meaning; new fields keep it, so read the
+ones you know and ignore the rest. A session in an older Pax reports `queued` as `0`.
 
 Saved conversations that are not open remain available through `/resume`.
 

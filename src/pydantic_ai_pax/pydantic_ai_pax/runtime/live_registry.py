@@ -49,6 +49,24 @@ class LiveEntry:
     status: LiveStatus
     waiting_for: str | None = None
     status_since: datetime | None = None
+    queued: int = 0
+    """How many inputs wait for the running turn or command to end; 0 from a build that does not report it."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionsStatus:
+    """What `pax sessions --json` prints: every live session this user can reach, read without a terminal."""
+
+    version: Literal[1] = 1
+    """Raised only when a field is removed or changes meaning; new fields keep it."""
+    sessions: list[LiveEntry]
+
+    def dump_json(self) -> str:
+        """The record as one line of JSON."""
+        return _STATUS.dump_json(self).decode()
+
+
+_STATUS = TypeAdapter(SessionsStatus)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -419,6 +437,7 @@ class LiveRegistry:
                     status=status,
                     status_since=since,
                     waiting_for=session.waiting_for,
+                    queued=session.queued,
                 )
             )
         return Hello(op='hello_reply', instance=self.instance, sessions=entries)
