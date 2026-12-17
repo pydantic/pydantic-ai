@@ -142,6 +142,32 @@ agent = Agent(
 )
 ```
 
+### Moving a foreground call to the background
+
+Pass a [`RunningCalls`][pydantic_ai_harness.background_tools.RunningCalls] handle to `BackgroundTools(calls=...)`
+to inspect eligible foreground calls from outside the agent loop (for example, a terminal shortcut) and move one
+to the background without restarting it:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import BackgroundTools, RunningCalls
+
+calls = RunningCalls()
+agent = Agent('{{ openai:medium }}', capabilities=[BackgroundTools(calls=calls)])
+
+# While a foreground tool runs:
+for call_id, tool_name, backgrounded in calls.live():
+    if not backgrounded:
+        calls.background(call_id)
+```
+
+`calls.live()` lists each running eligible foreground call and each call moved to the background that has not
+finished yet. `calls.background(call_id)` returns `True` only on the first accepted request; unknown, completed,
+already-backgrounded, or ineligible calls (output tools, sequential tools or sequential runs, realtime sessions,
+durable runs, nested tool dispatches, and delegated sub-agent runs) return `False`. When the request wins, the
+same task is transferred to `ctx.in_flight`, the model receives the started receipt immediately, and the final
+result arrives once as a `BackgroundToolResultPart`.
+
 ## What happens during a run
 
 When a background tool is called, the model immediately receives a started message with a task ID.
@@ -322,3 +348,5 @@ agent = Agent.from_file('agent.yaml', custom_capability_types=[BackgroundTools])
 ::: pydantic_ai_harness.BackgroundTools
 
 ::: pydantic_ai_harness.background_tools.BackgroundToolResultPart
+
+::: pydantic_ai_harness.background_tools.RunningCalls
