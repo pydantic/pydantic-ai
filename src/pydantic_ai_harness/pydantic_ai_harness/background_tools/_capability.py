@@ -747,9 +747,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         if self._started and isinstance(result, End):
             if isinstance(result.data.output, PendingModelResponse):
                 # The run ends once its request is submitted, and no request would carry a later result: cancel the
-                # calls still live, so the run doesn't wait for them.
+                # calls still live, so the run doesn't wait for them, and queue the results they held back.
                 for work in [*self._works.values()]:
                     work.cancel()
+                self._deliver_completed(ctx, held=True)
             elif not ctx.pending_messages:
                 # The model is ending the run while calls are still live: wait for the next result, so that the run's
                 # end-of-run drain turns its follow-up into another model request.
@@ -767,10 +768,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         raise error
 
     async def _wait(self, ctx: RunContext[AgentDepsT], *, until: Literal['first', 'all']) -> bool:
-        """Wait until a call has finished (`'first'`) or all have (`'all'`), or one has failed, which ends the run.
+        """Wait until a result is due (`'first'`) or every call has finished (`'all'`), or one has failed.
 
-        At `'all'`, a retry past its tool's budget ends the run as soon as it arrives, without waiting for the
-        other calls. Returns whether no call failed.
+        A failure ends the run, and so does a retry past its tool's budget, as soon as it arrives, without waiting for
+        the other calls. Returns whether no call failed.
         """
         # Only the calls this capability started: other work can share their kind.
         works = [*self._works.values()]
@@ -783,10 +784,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         checked = 0
         try:
             while True:
-                if until == 'all':
-                    # Only the completions that arrived since the last check, so each one is checked once.
-                    self._raise_if_retries_exhausted(ctx, self._completed[checked:])
-                    checked = len(self._completed)
+                # Only the completions that arrived since the last check, so each one is checked once. A retry
+                # held behind an earlier call that never finishes would otherwise never end the run.
+                self._raise_if_retries_exhausted(ctx, self._completed[checked:])
+                checked = len(self._completed)
                 # A call that failed before the wait began isn't live any more, so the flag, not `works`, says one has.
                 if self._failed or (until == 'first' and self._deliverable()) or settled.all:
                     break
@@ -819,27 +820,26 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         the same order however the calls' timing goes, as a durable replay and the prompt cache need.
         """
         finished = {completion.dispatched for completion in self._completed}
-        # A call whose completion is in but whose task hasn't returned yet holds nothing back.
-        running = [
-            dispatched
-            for work_id, work in self._works.items()
-            if work.state == 'running' and (dispatched := self._dispatched[work_id]) not in finished
-        ]
+        # The first position still running in each step. A call whose completion is in but whose task hasn't
+        # returned yet holds nothing back.
+        held_from: dict[int, int] = {}
+        for work_id, work in self._works.items():
+            step, position = self._dispatched[work_id]
+            if work.state == 'running' and (step, position) not in finished:
+                held_from[step] = min(position, held_from.get(step, position))
         return sorted(
-            (
-                completion
-                for completion in self._completed
-                if not any(
-                    step == completion.dispatched[0] and (step, position) < completion.dispatched
-                    for step, position in running
-                )
-            ),
+            (c for c in self._completed if c.dispatched[1] < held_from.get(c.dispatched[0], c.dispatched[1] + 1)),
             key=lambda completion: completion.dispatched,
         )
 
-    def _deliver_completed(self, ctx: RunContext[AgentDepsT]) -> None:
-        deliverable = self._deliverable()
-        self._completed = [completion for completion in self._completed if completion not in deliverable]
+    def _deliver_completed(self, ctx: RunContext[AgentDepsT], *, held: bool = False) -> None:
+        """Queue the finished calls that are due, or with `held`, every finished call, in dispatch order."""
+        if held:
+            deliverable = sorted(self._completed, key=lambda completion: completion.dispatched)
+        else:
+            deliverable = self._deliverable()
+        delivered = {id(completion) for completion in deliverable}
+        self._completed = [completion for completion in self._completed if id(completion) not in delivered]
         for completion in deliverable:
             self._enqueue(ctx, completion)
         self._unsettled.extend(deliverable)
