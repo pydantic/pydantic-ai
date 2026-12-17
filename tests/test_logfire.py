@@ -6879,9 +6879,11 @@ def test_run_span_converts_each_message_once(capfire: CaptureLogfire, monkeypatc
     convert_request = InstrumentationSettings._request_otel_messages  # pyright: ignore[reportPrivateUsage]
     convert_response = InstrumentationSettings._response_otel_message  # pyright: ignore[reportPrivateUsage]
 
-    def counting_request(self: InstrumentationSettings, message: ModelRequest) -> list[_otel_messages.ChatMessage]:
+    def counting_request(
+        self: InstrumentationSettings, message: ModelRequest, mcp_url_ids: frozenset[str]
+    ) -> list[_otel_messages.ChatMessage]:
         converted.append(id(message))
-        return convert_request(self, message)
+        return convert_request(self, message, mcp_url_ids)
 
     def counting_response(
         self: InstrumentationSettings, message: ModelResponse, sensitive_names: set[str]
