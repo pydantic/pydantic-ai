@@ -4,6 +4,9 @@ An editor launches `pax acp` in whatever checkout is open, so that checkout's `.
 (the config-directory variables), choose where telemetry, credentials and model requests go (endpoint, proxy and
 certificate variables), or choose a program or code Pax runs (executable, Git and loader variables). The snapshot travels from
 `__main__.main()` to `cli._launch` as an argument, so a `python -m` launch shares it without module state.
+
+The module also records the names the startup `.env` set (`DOTENV_VARS`, filled by `load_dotenv_vars`), so the
+environment `runtime.git_command.without_api_keys` builds for commands can leave them out.
 """
 
 import os
