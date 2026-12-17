@@ -3769,6 +3769,49 @@ class TestClampOversizedMessages:
         with pytest.raises(ValueError, match='refuse_oversized_calls_from requires max_part_chars'):
             ClampOversizedMessages(max_part_tokens=10, refuse_oversized_calls_from=frozenset({'openai'}))
 
+    async def test_refuses_an_oversized_call_from_a_listed_provider_before_it_runs(self):
+        written: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('write', {'text': 'x' * 500}, tool_call_id='call_1')])
+
+        class AnsweredByOpenAI(AbstractCapability[None]):
+            async def after_model_request(
+                self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+            ) -> ModelResponse:
+                response.provider_name = 'openai'
+                return response
+
+        clamp = ClampOversizedMessages[None](
+            max_part_chars=200,
+            keep_head_chars=20,
+            keep_tail_chars=20,
+            refuse_oversized_calls_from=frozenset({'openai'}),
+        )
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[clamp, AnsweredByOpenAI()])
+
+        @agent.tool_plain
+        def write(text: str) -> str:
+            written.append(text)
+            return 'ok'
+
+        result = await agent.run('go')
+
+        assert written == []
+        returns = [
+            part.content
+            for message in result.all_messages()
+            for part in getattr(message, 'parts', [])
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'write'
+        ]
+        assert returns == snapshot(
+            [
+                'Tool call call_1 was not run: its arguments are 511 characters, over the 200-character limit. Split the work into smaller calls, each under the limit.'
+            ]
+        )
+
     async def test_clamps_oversized_response_text(self):
         text = 'H' * 50 + ' ' * 5_000 + 'T' * 50
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
