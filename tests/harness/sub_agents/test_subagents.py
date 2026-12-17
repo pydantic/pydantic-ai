@@ -56,8 +56,8 @@ from pydantic_ai_harness.sub_agents import (
     SubAgents,
     SubAgentToolset,
 )
+from tests._egress_proxy import proxied_origin
 from tests.harness.sub_agents._sent import sent_texts
-from tests.test_egress import proxied_origin
 
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
