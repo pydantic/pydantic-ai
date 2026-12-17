@@ -2239,6 +2239,91 @@ class TestSafeDownload:
         with pytest.raises(ValueError, match='is blocked'):
             await safe_download('http://xn--n3h.net/', blocked_domains=[entry])
 
+    @pytest.mark.parametrize(
+        ('entry', 'host'),
+        [
+            ('127.0.0.1', '127.1'),
+            ('127.0.0.1', '2130706433'),
+            ('127.0.0.1', '0x7f.0.0.1'),
+            ('127.0.0.1', '0x7f.1'),
+            ('127.0.0.1', '0177.0.0.1'),
+            ('127.0.0.1', '[::ffff:127.0.0.1]'),
+            ('127.0.0.1', '[::ffff:7f00:1]'),
+            ('::ffff:127.0.0.1', '127.0.0.1'),
+            ('2130706433', '127.0.0.1'),
+            ('::1', '[0::1]'),
+            ('::1', '[0:0:0:0:0:0:0:1]'),
+            ('::1', '[::1%25lo0]'),
+            ('::1%25lo0', '[::1]'),
+            ('127.0.0.1', '[::127.0.0.1]'),
+            ('127.0.0.1', '[2002:7f00:1::]'),
+            ('127.0.0.1', '[64:ff9b::7f00:1]'),
+            ('127.0.0.1', '[fe80::5efe:7f00:1]'),
+            ('127.0.0.1', '[::5efe:127.0.0.1]'),
+            ('127.0.0.1', f'{"0" * 70}177.0.0.1'),
+            ('::1', f'[::1%25{"0" * 300}1]'),
+        ],
+    )
+    async def test_blocked_ip_entry_covers_every_spelling_of_the_address(
+        self, entry: str, host: str, mock_dns: AsyncMock
+    ) -> None:
+        """Not a VCR test: the check refuses the host before any request is made, so there is no exchange to record."""
+        with pytest.raises(ValueError, match='is blocked'):
+            await safe_download(f'http://{host}/', allow_local=True, blocked_domains=[entry])
+
+    @pytest.mark.parametrize(
+        ('entry', 'host'),
+        [
+            ('127.0.0.1', '127.1'),
+            ('127.0.0.1', '[::ffff:127.0.0.1]'),
+            ('::1', '[0::1]'),
+            ('::1', '[::1%25lo0]'),
+            ('::1%25lo0', '[::1]'),
+            ('127.0.0.1', '[64:ff9b::7f00:1]'),
+        ],
+    )
+    async def test_allowed_ip_entry_matches_only_its_own_spelling(
+        self, entry: str, host: str, mock_dns: AsyncMock
+    ) -> None:
+        """Not a VCR test: the check refuses the host before any request is made, so there is no exchange to record."""
+        with pytest.raises(ValueError, match='is not in the allowed domains list'):
+            await safe_download(f'http://{host}/', allow_local=True, allowed_domains=[entry])
+
+    async def test_blocked_ip_entry_wins_over_an_allowed_spelling(self, mock_dns: AsyncMock) -> None:
+        """Not a VCR test: the check refuses the host before any request is made, so there is no exchange to record."""
+        with pytest.raises(ValueError, match='is blocked'):
+            await safe_download(
+                'http://127.0.0.1/', allow_local=True, allowed_domains=['127.0.0.1'], blocked_domains=['127.1']
+            )
+
+    @pytest.mark.parametrize(
+        ('entry', 'host'),
+        [
+            ('127.0.0.1', '127.0.0.2'),
+            ('127.0.0.1', '1.0.0.1'),
+            ('127.0.0.1', '[2606:4700:4700::1111]'),
+            ('::1', '[::2]'),
+            ('0x7f.example', '0x7f.example2'),
+            ('127.example.com', '127.1'),
+            ('1.2.3.4.5', '1.2.3.4.6'),
+            ('999.0.0.1', '127.0.0.1'),
+            ('example.com:443', '127.0.0.1'),
+        ],
+    )
+    async def test_blocked_ip_entry_leaves_other_hosts_alone(
+        self, entry: str, host: str, mock_dns: AsyncMock, mock_ssrf_client: MagicMock
+    ) -> None:
+        """Not a VCR test: the download goes to a mocked resolver and client, since only the domain check is at issue."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        mock_response = AsyncMock()
+        mock_response.is_redirect = False
+        mock_response.raise_for_status = lambda: None
+        mock_client = AsyncMock()
+        mock_client.get.return_value = mock_response
+        mock_ssrf_client.return_value = mock_client
+
+        await safe_download(f'http://{host}/', allow_local=True, blocked_domains=[entry])
+
     async def test_host_longer_than_a_dns_name_is_not_encoded(self, mock_dns: AsyncMock) -> None:
         """A host longer than a DNS name is compared as written and refused as a URL, without reaching the encoder."""
         # UTS 46 ignores a soft hyphen, so without the cap this host would key and dial as `example.com`.
