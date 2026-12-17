@@ -24,7 +24,7 @@ import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, SystemPromptPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend
 from pydantic_ai_harness.file_system import FileSystem
@@ -261,9 +261,17 @@ class TestNoHostAccess:
     async def test_skills_discovers_skills_in_the_workspace(self, host: _Tripwire) -> None:
         workspace = FakeWorkspace('skills', dict(_WORKSPACE_FILES))
 
-        seen = await _run(host, workspace, Skills('skills'))
+        # Loading the skill reads its body, a separate path from discovery; the body reaches the model after the load.
+        seen = await _run(host, workspace, Skills('skills'), ('load_capability', {'id': 'guide'}))
 
         instructions = seen[0][0].instructions if isinstance(seen[0][0], ModelRequest) else None
         assert instructions is not None and 'Workspace guide.' in instructions
         assert 'Host' not in instructions
+        after_load = seen[-1][-1]
+        assert isinstance(after_load, ModelRequest)
+        loaded = ''.join(
+            str(part.content) for part in after_load.parts if isinstance(part, SystemPromptPart | UserPromptPart)
+        )
+        assert 'Workspace directions.' in loaded
+        assert 'Host' not in loaded
         assert host.trips == []
