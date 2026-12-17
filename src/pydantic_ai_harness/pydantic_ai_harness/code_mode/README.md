@@ -170,7 +170,7 @@ and is then callable only from `run_code`.
 The catalog text is each sandboxed tool's name, description, and schema as its toolset defines them,
 and the instructions give it the application's authority. A tool whose definition was written below
 `'operator'`, such as one from an
-[`MCP`](https://ai.pydantic.dev/capabilities/mcp/#lowering-an-untrusted-server) capability or any
+[`MCP`](https://pydantic.dev/docs/ai/capabilities/mcp/#lowering-an-untrusted-server) capability or any
 other capability lowered with `with_authority()`, stays native and out of the catalog: the agent
 offers it through its capability's gate tool, which sends its catalog as data, so `run_code` can't
 call it. An MCP server or another capability at the default `'operator'` authority still has its

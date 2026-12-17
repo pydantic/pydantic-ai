@@ -440,15 +440,17 @@ async def test_a_wrapper_toolsets_metadata_reaches_a_gated_tool_before_its_deny_
     assert deny.seen == [DOCS_GATE, 'lookup']
 
 
-@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_a_tool_search_revealed_gated_tool_joins_the_catalog() -> None:
-    """The catalog is built from the tools a step really offers, so a tool `ToolSearch` reveals appears in it."""
+async def test_tool_search_leaves_a_deferred_gated_tool_in_the_catalog() -> None:
+    """`ToolSearch` doesn't hold back a tool below `'operator'`, even one marked `defer_loading`.
+
+    The gate's catalog lists it whether or not it's deferred, and its definition never reaches a native search corpus,
+    so only the local `search_tools`, which steps aside for native search, could reveal it.
+    """
     toolset = FunctionToolset[None](id='docs')
     toolset.add_function(lookup, defer_loading=True)
     seen = Seen()
-    search = ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['look']}, tool_call_id='search')])
     agent = Agent(
-        model(seen, search),
+        model(seen, gate_call('lookup', '{"query": "x"}')),
         deps_type=type(None),
         toolsets=[DefinitionAuthorityToolset(toolset, authority='user')],
         capabilities=[ToolSearch()],
@@ -456,19 +458,17 @@ async def test_a_tool_search_revealed_gated_tool_joins_the_catalog() -> None:
 
     result = await agent.run('Hi')
 
-    # Not in any catalog before the search, and stated once the search revealed it.
-    assert [tool.name for tool in seen.tools[0]] == ['search_tools']
-    assert [tool.name for tool in seen.tools[-1]] == ['search_tools', DOCS_GATE]
-    # What the search revealed is named as the model sees it, the gate tool.
-    [revealed] = [
+    # Offered and stated in the catalog from the first request, with nothing left to search for.
+    assert [[tool.name for tool in tools] for tools in seen.tools] == [[DOCS_GATE], [DOCS_GATE]]
+    assert [statement.content for statement in statements(result.all_messages())] == [IsStr(regex='.*lookup.*')]
+    assert not [
         part
         for message in result.all_messages()
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, ToolAvailabilityDeltaPart)
     ]
-    assert revealed.tools_added == [DOCS_GATE]
-    assert [statement.content for statement in statements(result.all_messages())] == [IsStr(regex='.*lookup.*')]
+    assert [part.content for part in tool_returns(result.all_messages())] == ['found x']
 
 
 async def test_the_gate_maps_an_inner_tool_to_the_tool_the_model_sees() -> None:
