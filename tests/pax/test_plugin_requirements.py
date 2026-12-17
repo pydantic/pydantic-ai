@@ -22,6 +22,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.app import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
+from pydantic_ai_pax.builtin_plugins.ask_user_menu import AskUserPlugin
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.builtin_plugins.logfire import LogfirePlugin
@@ -739,6 +740,7 @@ def test_plugin_class_requires_passes_tags_through_from_host() -> None:
 def test_builtin_plugins_declare_supported_requires() -> None:
     for plugin_cls in (
         AoePlugin,
+        AskUserPlugin,
         CoderPlugin,
         CompactionPlugin,
         LogfirePlugin,

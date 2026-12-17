@@ -366,7 +366,10 @@ async def test_plugin_asks_nothing_without_a_terminal() -> None:
 
 
 async def test_an_unattended_session_offers_no_questions_but_still_asks_approvals() -> None:
-    """With `questions` off, as in a session nobody watches, the model can't ask, and held calls still reach you."""
+    """With `questions` off, as in a session nobody watches, the model can't ask, and held calls still reach you.
+
+    Not a VCR test: the model has to call a tool the plugin did not offer, which no recorded exchange does.
+    """
     console = Console(file=io.StringIO(), force_terminal=True)
     host: PluginHost[None] = PluginHost(name='ask_user', console=console, settings={'questions': False})
     capabilities = load_plugin(AskUserPlugin, host).capabilities
