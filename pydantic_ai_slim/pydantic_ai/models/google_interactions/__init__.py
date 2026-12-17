@@ -345,6 +345,16 @@ class GoogleInteractionsModel(Model[Client]):
                 overrides.append('google_interactions_generation_config')
         return tuple(overrides)
 
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        overrides: list[str] = []
+        if 'google_interactions_thinking_summaries' in model_settings:
+            overrides.append('google_interactions_thinking_summaries')
+        if 'google_interactions_generation_config' in model_settings:
+            config = _GENERATION_CONFIG.validate_python(model_settings['google_interactions_generation_config'])
+            if 'thinking_summaries' in config:
+                overrides.append('google_interactions_generation_config')
+        return tuple(overrides)
+
     async def request(
         self,
         messages: list[ModelMessage],
@@ -587,7 +597,7 @@ class GoogleInteractionsModel(Model[Client]):
             if key in settings:
                 native_key = 'max_output_tokens' if key == 'max_tokens' else key
                 config.update(_GENERATION_CONFIG.validate_python({native_key: settings.get(key)}))
-        config.update(self._thinking_config(params.thinking))
+        config.update(self._thinking_config(params.thinking, settings.get('thinking_summary')))
         if 'google_interactions_thinking_level' in settings:
             config['thinking_level'] = _THINKING_LEVEL.validate_python(settings['google_interactions_thinking_level'])
         if 'google_interactions_thinking_summaries' in settings:
@@ -617,11 +627,14 @@ class GoogleInteractionsModel(Model[Client]):
         else:
             return modes[choice]
 
-    def _thinking_config(self, thinking: ThinkingEffort | bool | None) -> gi.GenerationConfigParam:
+    def _thinking_config(
+        self, thinking: ThinkingEffort | bool | None, thinking_summary: bool | None = None
+    ) -> gi.GenerationConfigParam:
         config: gi.GenerationConfigParam = {}
         if thinking is None:
             return config
-        config['thinking_summaries'] = 'none' if thinking is False else 'auto'
+        # `thinking=False` disables summaries on its own; otherwise only an explicit `False` turns them off.
+        config['thinking_summaries'] = 'none' if thinking is False or thinking_summary is False else 'auto'
         if thinking is not True and self.profile.get('google_supports_thinking_level', True):
             effort = 'minimal' if thinking is False else thinking
             level = _google_common.resolve_google_thinking_level(effort, self.profile)
