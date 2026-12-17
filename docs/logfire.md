@@ -640,7 +640,7 @@ The span goes on the run that made the call, even when several runs share one wo
 | `pydantic_ai.workspace.provider`, `pydantic_ai.workspace.id` | The workspace the call reached, as on the agent run span. Recorded with `include_content=False` too |
 | `process.command_args` | On `workspace run` given a list: the list, as the tool or hook gave it. Only with `include_content=True` |
 | `process.command_line` | On `workspace run` given a string, as with `shell=True`: the string, as given. Only with `include_content=True` |
-| `process.exit.code` | On `workspace run`. A non-zero exit leaves the status unset. The command's `env` is never recorded, and neither is the command a wrapper such as a sandbox runs in its place, which can carry `env` values as arguments |
+| `process.exit.code` | On `workspace run`. A non-zero exit leaves the status unset. The command's `env` is never recorded, and neither is the command a wrapper such as a sandbox runs in its place, which can carry `env` values as arguments. With content on, an error the call raises is recorded with its message, as the backend wrote it |
 | `file.path` | On file calls, the source for `move` and `copy`, resolved against the working directory. Only with `include_content=True` |
 | `file.size` | On `read_bytes` and `write_bytes` |
 

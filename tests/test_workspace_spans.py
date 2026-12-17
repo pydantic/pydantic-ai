@@ -7,8 +7,9 @@ provider response can show, so the runs use `TestModel`.
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -17,12 +18,14 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
+    CommandResult,
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
     UnavailableWorkspace,
     Workspace,
     WorkspaceReadOnlyError,
     WorkspaceUnavailableError,
+    WrapperWorkspace,
 )
 
 from .conftest import Instrumented, try_import
@@ -215,6 +218,55 @@ async def test_a_failed_call_is_an_error_without_its_message(tmp_path: Path, ins
         assert span.status.description is None
         for event in span.events:
             assert 'exception.message' not in (event.attributes or {})
+
+
+class _NiceRun:
+    """A mixin that brings in a `run` override: it runs the command under `nice`."""
+
+    async def run(self, command: Sequence[str], **kwargs: Any) -> CommandResult:
+        return await cast(WrapperWorkspace, self).wrapped.run(['nice', *command], **kwargs)
+
+
+def _passed_through(method: Callable[..., Any]) -> Callable[..., Any]:
+    """A decorator that wraps an async override in a plain function, as a logging or retry decorator can."""
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        return method(*args, **kwargs)
+
+    return call
+
+
+class _MixedInWorkspace(_NiceRun, WrapperWorkspace):
+    @_passed_through
+    async def exists(self, path: str) -> bool:
+        return await self.wrapped.exists(path)
+
+    async def read_bytes(self, path: str = 'status') -> bytes:
+        return await self.wrapped.read_bytes(path)
+
+
+async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Path, instrumented: Instrumented) -> None:
+    """Overrides a mixin brings in, or a plain decorator wraps, are traced too, and a default argument records none."""
+    (tmp_path / 'status').write_text('ok')
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['use']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def use(ctx: RunContext[object]) -> str:
+        workspace = cast(_MixedInWorkspace, ctx.workspace)
+        await workspace.run(['true'])
+        await workspace.exists('status')
+        return (await workspace.read_bytes()).decode()
+
+    await agent.run('go', workspace=_MixedInWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    assert workspace_spans(exporter, tmp_path) == snapshot(
+        [
+            {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('true',), 'process.exit.code': 0},
+            {'name': 'workspace exists', 'status': 'UNSET', 'file.path': '<root>/status'},
+            {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 2},
+        ]
+    )
 
 
 class _UnreachableWorkingDir(LocalWorkspaceBackend):

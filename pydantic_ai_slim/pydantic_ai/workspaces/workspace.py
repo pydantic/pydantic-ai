@@ -4,11 +4,11 @@ from __future__ import annotations as _annotations
 
 import base64
 import functools
-import inspect
 import ntpath
 import posixpath
 import shlex
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from contextvars import ContextVar
@@ -64,6 +64,9 @@ class _PendingPath:
 # Set while a traced call with a relative path runs, so `Workspace.resolve` records the full path the call resolved:
 # on its span whatever the call's outcome, with no backend call made only for telemetry.
 _PENDING_PATH: ContextVar[_PendingPath | None] = ContextVar('_PENDING_PATH', default=None)
+
+# The operations `_traced` made, so `Workspace.__init_subclass__` wraps only the overrides it hasn't.
+_TRACED_METHODS: weakref.WeakSet[Callable[..., Any]] = weakref.WeakSet()
 
 
 def _note_resolved(path: str, resolved: str) -> None:
@@ -126,21 +129,6 @@ def _call_content(
     return {}, path
 
 
-async def _record_unresolved_path(workspace: Workspace, operation: str, pending: _PendingPath | None) -> None:
-    """Record the full path of a relative one the call didn't `resolve` itself, once the backend has answered it.
-
-    That's `realpath`, which joins it unnormalized, or a wrapper that passed on another path. Resolving asks the
-    backend for its working directory, which can start a sandbox: done only after the call reached the backend.
-    """
-    if pending is not None and not pending.recorded:
-        with suppress(Exception):  # Telemetry never changes the call's outcome.
-            if operation == 'realpath':
-                full_path = workspace.paths.join(await workspace.working_dir(), pending.path)
-            else:
-                full_path = await workspace.resolve(pending.path)
-            pending.span.set_attribute('file.path', full_path)
-
-
 def _record_result(span: Span, result: object) -> None:
     if isinstance(result, CommandResult):
         span.set_attribute('process.exit.code', result.exit_code)
@@ -157,9 +145,13 @@ async def _call_in_span(
     kwargs: Mapping[str, Any],
 ) -> _R:
     """Make `call`, a call to `operation` with `args` and `kwargs`, inside its `workspace {operation}` span."""
-    content, relative_path = (
-        _call_content(workspace, operation, args, kwargs) if core_span_records_content(run) else ({}, None)
-    )
+    content: dict[str, AttributeValue] = {}
+    relative_path: str | None = None
+    if core_span_records_content(run):
+        # An argument it can't read, such as one an override's default fills in, records nothing: telemetry never
+        # fails the call.
+        with suppress(Exception):
+            content, relative_path = _call_content(workspace, operation, args, kwargs)
     token = _IN_TRACED_CALL.set(True)
     try:
         with open_core_span(run, f'workspace {operation}', content=content) as span:
@@ -169,14 +161,12 @@ async def _call_in_span(
                 span.set_attribute('file.size', len(data))
             try:
                 result = await call()
-                await _record_unresolved_path(workspace, operation, pending)
                 _record_result(span, result)
                 return result
             except FileNotFoundError as error:
                 # A missing file is an answer, often to a probe for a file that may not exist, not a failure: it
                 # leaves the status unset, like a non-zero exit code. Raised once the span ends.
                 span.set_attribute('error.type', 'FileNotFoundError')
-                await _record_unresolved_path(workspace, operation, pending)
                 missing = error
             finally:
                 _PENDING_PATH.reset(pending_token)
@@ -215,6 +205,7 @@ def _traced(
                 self, operation, run, functools.partial(method, self, *args, **kwargs), args, kwargs
             )
 
+        _TRACED_METHODS.add(traced)
         return traced
 
     return decorate
@@ -604,10 +595,11 @@ class Workspace(WorkspaceBackend):
         # A subclass that overrides an operation, such as a wrapper that calls `self.wrapped` instead of `super()`,
         # still opens the call's one span, so what it calls in turn nests under it instead of showing as calls of
         # their own.
+        # Checked on the class as resolved, so an override a mixin brings in, or one a decorator wrapped, is covered.
         for operation in _TRACED_OPERATIONS:
-            method = cls.__dict__.get(operation)
-            if inspect.iscoroutinefunction(method):
-                setattr(cls, operation, _traced(operation)(method))
+            method = getattr(cls, operation, None)
+            if callable(method) and method not in _TRACED_METHODS:
+                setattr(cls, operation, _traced(operation)(cast(Any, method)))
 
     @property
     def backend(self) -> WorkspaceBackend:
@@ -1237,7 +1229,9 @@ class Workspace(WorkspaceBackend):
         paths = self.paths
         if not self._is_absolute(path):
             # Joined, not normalized: `link/..` must climb from the link's target, not cancel out.
-            path = paths.join(await self.working_dir(), path)
+            joined = paths.join(await self.working_dir(), path)
+            _note_resolved(path, joined)
+            path = joined
         backend = self._backend
         if isinstance(backend, SupportsRealpath):
             return await backend.realpath(path)
