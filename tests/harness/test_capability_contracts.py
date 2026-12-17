@@ -50,6 +50,8 @@ from pydantic_ai.messages import (
     ModelSource,
     OperatorSource,
     OperatorText,
+    RetryFeedbackPart,
+    RetryInfo,
     RunInstructionSource,
     SystemPromptPart,
     TextPart,
@@ -732,6 +734,16 @@ def test_effective_authority_reads_an_instruction_delta_from_its_source() -> Non
     assert effective_authority(delta) == 'user'
 
 
+def test_effective_authority_reads_retry_feedback_from_its_source() -> None:
+    """Not a VCR test: the helper reads a part's fields, with no provider request.
+
+    `'no_output'` feedback with the agent loop's own text is the framework's, and any other text quotes the model.
+    """
+    fixed = RetryFeedbackPart(content='Please return text.', retry=RetryInfo(cause='no_output'))
+    other = RetryFeedbackPart(content='Answer in French.', retry=RetryInfo(cause='no_output'))
+    assert (effective_authority(fixed), effective_authority(other)) == ('operator', 'none')
+
+
 @pytest.mark.parametrize('name', _cases(DECLARES_STREAMS))
 def test_a_capability_declares_its_streams(name: str) -> None:
     """Not a VCR test: reads the cases table, with no provider request."""
@@ -792,13 +804,8 @@ def effective_authority(part: ModelRequestPart) -> Authority:
     if isinstance(part, CapabilityPart):
         asked: Authority = 'operator' if part.rendering.voice == 'instruction' else 'none'
         return min(asked, part.source.authority, key=AUTHORITY_RANK.__getitem__)
-    if isinstance(part, InstructionDeltaPart):
-        return part.source.authority
-    if isinstance(part, (SystemPromptPart, InstructionBaselinePart, ModelSettingsDeltaPart)):
-        return 'operator'
-    if isinstance(part, UserPromptPart):
-        return 'user'
-    return 'none'
+    # Every other kind states where its content came from, which is what gives it its authority.
+    return part.source.authority
 
 
 @cache
@@ -828,8 +835,8 @@ async def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMes
 
     What the run contributes itself is left out: its prompt, the model's responses, and the `echo` tool `with_echo`
     adds, the case's stand-in rather than a stream of the capability beside it, unless the capability changed how
-    the model sees its definition. `echo` says the case's calls use that stand-in. Every other part either maps to a channel or is `unclaimed`, so a part type no
-    stream covers fails C7 instead of going unseen.
+    the model sees its definition. `echo` says the case's calls use that stand-in. Every other part either maps to a
+    channel or is `unclaimed`, so a part type no stream covers fails C7 instead of going unseen.
     """
     sent = _Sent(set(), set())
     rendered = await _rendered_capability_text(messages)

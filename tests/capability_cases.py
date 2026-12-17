@@ -1052,11 +1052,11 @@ _PENDING_STREAMS = tuple(
     ProcessEventStream ProcessHistory PromptInjectionDefender PruneToolResults PydanticAIDocs Pylon
     RaiseContentFilterError ReinjectSystemPrompt RelevanceCompaction RenderSandbox RepairToolArguments RepoContext
     ReportContextUsage ReportStaleFiles ReportToolErrors RequireVerification Researcher ResetCompaction
-    ResolveModelId RetryOnModelErrors SelectModel Shell ShellJobReports Skills Slack SlidingWindowCompaction SmartSearch SmolSandbox
-    SpendLimits SpritesSandbox StackOne StepPersistence StreamGuardrail SubAgents SummarizingCompaction Thinking
-    TieredCompaction ToolBridge Timers ToolBudgets ToolCallJudge ToolGuardrail ToolOutputLimits ToolSearch Toolset
-    TrajectoryJudge UseThreadExecutor WarnNearLimits WarnOnCacheBusts WebFetch WebSearch WorkLog WrapUpAtLimits
-    WrapperCapability XSearch YouResearch YouSearch
+    ResolveModelId RetryOnModelErrors SelectModel Shell ShellJobReports Skills Slack SlidingWindowCompaction
+    SmartSearch SmolSandbox SpendLimits SpritesSandbox StackOne StepPersistence StreamGuardrail SubAgents
+    SummarizingCompaction Thinking TieredCompaction Timers ToolBridge ToolBudgets ToolCallJudge ToolGuardrail
+    ToolOutputLimits ToolSearch Toolset TrajectoryJudge UseThreadExecutor WarnNearLimits WarnOnCacheBusts WebFetch
+    WebSearch WorkLog WrapUpAtLimits WrapperCapability XSearch YouResearch YouSearch
     """.split()
 )
 """The cases whose `streams` are still to be declared: a PR that declares one removes it from here."""
