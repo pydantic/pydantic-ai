@@ -673,23 +673,55 @@ def test_another_frame_in_a_structured_tool_result_cannot_be_opened_or_closed() 
     assert not re.search(r'<\s*\\*/?\s*(?:history_call|system)', rendered), rendered
 
 
-def test_a_cap_never_keeps_a_prompt_without_the_file_descriptions_that_follow_it() -> None:
+def _with_described_audio(prompt: str, *, then: list[ModelMessage]) -> list[ModelMessage]:
+    """A prompt with an audio file whose description `FileUnderstanding` recorded, before `then`."""
     audio = BinaryContent(data=b'RIFF....WAVE', media_type='audio/wav')
-    recorded = {file_identity(audio): 'Only if compliance signs off.'}
-    messages: list[ModelMessage] = [
+    recorded = {file_identity(audio): 'Only if compliance signs off. ' * 4}
+    return [
         ModelRequest(
-            parts=[UserPromptPart(['I approve under the attached terms', audio])],
+            parts=[UserPromptPart([prompt, audio])],
             metadata={'__pydantic_ai__': {'file_understanding': {'default': recorded}}},
         ),
-        ModelRequest(parts=[UserPromptPart('Go ahead.')]),
+        *then,
     ]
-    prompt, description, *_ = render_history_as_data(messages, tag=ENTRY).split('\n')
 
-    for keep in ('head', 'head_and_tail', 'tail'):
-        for max_chars in range(len(prompt), len(prompt) + len(description) + 200):
-            rendered = render_history_as_data(messages, tag=ENTRY, max_chars=max_chars, keep=keep)
-            kept = rendered.split('\n')
-            assert (prompt in kept) == (description in kept), (keep, max_chars, rendered)
+
+@pytest.mark.parametrize(
+    'messages',
+    [
+        pytest.param(
+            _with_described_audio(
+                'I approve under the attached terms', then=[ModelRequest(parts=[UserPromptPart('Go ahead.')])]
+            ),
+            id='oldest',
+        ),
+        pytest.param(
+            [
+                ModelRequest(parts=[UserPromptPart('Review the contract.')]),
+                ModelResponse(parts=[TextPart('Send the terms.')]),
+                *_with_described_audio('I approve under the attached terms', then=[]),
+            ],
+            id='newest',
+        ),
+    ],
+)
+@pytest.mark.parametrize('keep', ['head', 'head_and_tail', 'tail', 'opening_and_tail'])
+def test_a_cap_never_keeps_a_file_description_without_its_prompt_or_a_prompt_that_hides_its_files(
+    messages: list[ModelMessage], keep: Literal['head', 'head_and_tail', 'tail', 'opening_and_tail']
+) -> None:
+    full = render_history_as_data(messages, tag=ENTRY).split('\n')
+    index = next(i for i, line in enumerate(full) if 'kind="file"' in line)
+    prompt, description = full[index - 1], full[index]
+
+    for max_chars in range(20, len('\n'.join(full)) + 1):
+        kept = render_relabeled_history_as_data(messages, tag=ENTRY, describe=None, max_chars=max_chars, keep=keep)
+        lines = kept.split('\n')
+        assert len(kept) <= max_chars
+        assert (prompt in lines) == (description in lines), (max_chars, kept)
+        assert 'kind="file"' not in kept or description in lines, (max_chars, kept)
+        # A prompt kept without its description says it had a file the reader isn't shown.
+        alone = [line for line in lines if 'I approve' in line and line != prompt]
+        assert all('omitted="audio"' in line for line in alone), (max_chars, kept)
 
 
 def _long_reply_between(prompt: str, answer: str) -> list[ModelMessage]:
@@ -762,18 +794,14 @@ def test_a_fill_needs_room_for_100_characters_of_text(keep: Literal['tail', 'hea
     assert unfilled == (f'{marker}\n{whole}' if keep == 'tail' else f'{whole}\n{marker}')
 
 
-def test_a_prompt_with_file_descriptions_is_never_cut_to_fill_what_is_left() -> None:
-    audio = BinaryContent(data=b'RIFF....WAVE', media_type='audio/wav')
-    recorded = {file_identity(audio): 'Only if compliance signs off.'}
-    messages: list[ModelMessage] = [
-        ModelRequest(
-            parts=[UserPromptPart(['I approve under the attached terms. ' * 10, audio])],
-            metadata={'__pydantic_ai__': {'file_understanding': {'default': recorded}}},
-        ),
-        ModelRequest(parts=[UserPromptPart('Go ahead.')]),
-    ]
+def test_a_prompt_whose_file_descriptions_do_not_fit_fills_what_is_left_naming_its_files() -> None:
+    messages = _with_described_audio(
+        'I approve under the attached terms. ' * 10, then=[ModelRequest(parts=[UserPromptPart('Go ahead.')])]
+    )
+    prompt, _, newest = render_history_as_data(messages, tag=ENTRY).split('\n')
     full = render_history_as_data(messages, tag=ENTRY)
 
     rendered = render_history_as_data(messages, tag=ENTRY, max_chars=len(full) - 10)
 
-    assert rendered == f'{_EARLIER}\n{full.split(chr(10))[-1]}'
+    alone = prompt.replace('authority="user">', 'authority="user" omitted="audio">')
+    assert rendered == f'{_EARLIER}\n{alone}\n{newest}'

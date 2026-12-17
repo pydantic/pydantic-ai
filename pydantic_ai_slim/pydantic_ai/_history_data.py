@@ -139,8 +139,8 @@ def render_history_as_data(
         messages: The conversation.
         tag: The tag of each element, one you registered with [`register_tag`][pydantic_ai.framing.register_tag].
         max_chars: The most characters to return, or `None` for all. Elements are cut after they are escaped, so the cap
-            bounds what the reader receives, and a cut never leaves half an element, nor a prompt without the
-            descriptions of its files.
+            bounds what the reader receives, and a cut never leaves half an element, nor the description of a file
+            without its prompt. A prompt kept without the descriptions of its files names them in `omitted`.
         keep: What a `max_chars` cut keeps: `'tail'`, the newest elements, `'head'`, the oldest, or `'head_and_tail'`, the oldest up to half
             the budget and the newest. An element in the place of what was left out says so, in the words of where it was:
             earlier, later, or part of the conversation. What is left of the budget after the whole elements that fit
@@ -198,7 +198,7 @@ def render_relabeled_history_as_data(
     )
     groups = [group for _, group in owned]
     if max_chars is None:
-        return '\n'.join(element for group in groups for element in group)
+        return '\n'.join(group.text for group in groups)
     if keep == 'opening_and_tail':
         opening = _opening_request(messages)
         pinned = [index for index, (owner, _) in enumerate(owned) if owner in opening]
@@ -211,6 +211,19 @@ def _elision(tag: DataTag | RegisteredTag, keep: _PublicKeep) -> str:
     return _wrap(tag, '', role='elided', note=_ELISIONS[keep])
 
 
+@dataclass(frozen=True)
+class _Group:
+    """A part's element and those of the file descriptions that follow it, which a cap keeps or leaves out together."""
+
+    elements: list[str]
+    alone: str
+    """The part's element on its own, for a cut with room for only part of it: its `omitted` names every file it has."""
+
+    @property
+    def text(self) -> str:
+        return '\n'.join(self.elements)
+
+
 def _elements(
     messages: Sequence[ModelMessage],
     tag: DataTag | RegisteredTag,
@@ -219,12 +232,12 @@ def _elements(
     include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None,
     part_max_chars: int | None,
     describe: PartDescriber | None,
-) -> list[tuple[int, list[str]]]:
-    """Each part's element, grouped with those of the file descriptions that follow it, which a cap keeps or drops together.
+) -> list[tuple[int, _Group]]:
+    """Each part's group: its element and those of the file descriptions that follow it.
 
     Each group comes with the index of the message its part is in.
     """
-    groups: list[tuple[int, list[str]]] = []
+    groups: list[tuple[int, _Group]] = []
     descriptions = _file_descriptions(messages)
     step = 0
     for index, message in enumerate(messages):
@@ -232,8 +245,14 @@ def _elements(
             step += 1
         for part in message.parts:
             element = _element(part, tag, step, include_system, include, part_max_chars, describe, descriptions)
-            if element is not None:
-                groups.append((index, [element, *_file_elements(part, tag, step, part_max_chars, descriptions)]))
+            if element is None:
+                continue
+            files = _file_elements(part, tag, step, part_max_chars, descriptions)
+            alone = element
+            if files:
+                # Rendered as if no file had a description, so a cut that keeps only the prompt says what it doesn't show.
+                alone = _element(part, tag, step, include_system, include, part_max_chars, describe, {}) or element
+            groups.append((index, _Group([element, *files], alone)))
     return groups
 
 
@@ -293,39 +312,40 @@ def _finished(
     return _wrap(tag, text, role=role, step=str(step), **attributes)
 
 
-def _clamped(groups: list[list[str]], elision: str, max_chars: int, *, keep: _PublicKeep) -> str:
+def _clamped(groups: Sequence[_Group], elision: str, max_chars: int, *, keep: _PublicKeep) -> str:
     """The groups of elements within `max_chars`, with `elision` where some were left out.
 
     The groups that fit are kept whole, and what is left of the budget goes to the next one, cut, as `_filled_prefix`
-    and `_filled_suffix` describe; `'head_and_tail'` fills only its tail half.
+    and `_filled_suffix` describe; `'head_and_tail'` fills only its tail half. When not even the oldest (`'head'`) or
+    the newest group fits, only its part is kept, as `_alone` keeps it.
     """
-    elements = ['\n'.join(group) for group in groups]
+    elements = [group.text for group in groups]
     if _joined_len(elements) <= max_chars:
         return '\n'.join(elements)
     budget = max_chars - len(elision) - 1
     if keep == 'head':
         if len(elements[0]) > budget:
-            # Not even one element fits whole: keep the oldest, cut to the budget, inside its own element.
-            return _truncated(groups[0][0], max_chars, from_end=False) or _marker(elision, max_chars)
+            # Not even one group fits whole: keep the oldest's part, cut to the budget inside its own element if need be.
+            return _alone(groups[0], max_chars, from_end=False) or _marker(elision, max_chars)
         return '\n'.join([*_filled_prefix(groups, budget), elision])
     head: list[str] = []
     if keep == 'head_and_tail':
         head = _prefix(elements, budget // 2)
     room = budget - _joined_len(head) - (1 if head else 0)
     if not head and len(elements[-1]) > room:
-        # Not even one element fits whole: keep the newest, cut to the budget, inside its own element.
-        return _truncated(groups[-1][-1], max_chars, from_end=True) or _marker(elision, max_chars)
+        # Not even one group fits whole: keep the newest's part, cut to the budget inside its own element if need be.
+        return _alone(groups[-1], max_chars, from_end=True) or _marker(elision, max_chars)
     return '\n'.join([*head, elision, *_filled_suffix(groups[len(head) :], room)])
 
 
-def _clamped_to_opening(groups: list[list[str]], opening: range, tag: DataTag | RegisteredTag, max_chars: int) -> str:
+def _clamped_to_opening(groups: Sequence[_Group], opening: range, tag: DataTag | RegisteredTag, max_chars: int) -> str:
     """The groups within `max_chars`: the `opening` ones whole, then the newest, with an elision between.
 
     The newest are kept as `_filled_suffix` keeps them, so a long tool result that doesn't fit whole is kept cut from
     its start. When everything after the opening fits, the newest groups before it, from earlier runs, fill what is
     left the same way, after an elision. With no opening, or when the opening is the newest, it's the `'tail'` cut.
     """
-    elements = ['\n'.join(group) for group in groups]
+    elements = [group.text for group in groups]
     if _joined_len(elements) <= max_chars:
         return '\n'.join(elements)
     if not opening or opening.stop == len(groups):
@@ -344,7 +364,7 @@ def _clamped_to_opening(groups: list[list[str]], opening: range, tag: DataTag | 
     return '\n'.join([_elision(tag, 'tail'), *before, *pinned, *later])
 
 
-def _opening_cut(groups: list[list[str]], opening: range, tag: DataTag | RegisteredTag, max_chars: int) -> str:
+def _opening_cut(groups: Sequence[_Group], opening: range, tag: DataTag | RegisteredTag, max_chars: int) -> str:
     """The opening and the newest group, when the two don't fit `max_chars` whole: cut as `'head_and_tail'` cuts.
 
     The opening keeps its oldest groups, up to half the budget, or the start of its first element when none fits, and
@@ -353,9 +373,9 @@ def _opening_cut(groups: list[list[str]], opening: range, tag: DataTag | Registe
     """
     elision = _elision(tag, 'head_and_tail')
     budget = max_chars - len(elision) - 1
-    elements = ['\n'.join(group) for group in groups[opening.start :]]
+    elements = [group.text for group in groups[opening.start :]]
     head = _prefix(elements[: len(opening)], budget // 2)
-    if not head and (start := _truncated(groups[opening.start][0], budget // 2, from_end=False)):
+    if not head and (start := _alone(groups[opening.start], budget // 2, from_end=False)):
         head = [start]
     if not head:
         # Not even the start of the opening fits, so the newest are all that is kept.
@@ -398,36 +418,39 @@ def _suffix(elements: Sequence[str], budget: int) -> list[str]:
     return kept
 
 
-def _filled_prefix(groups: Sequence[list[str]], budget: int) -> list[str]:
-    """The oldest groups that fit `budget` whole, then the next one cut from its end to fill the rest, as `_fill` cuts.
+def _filled_prefix(groups: Sequence[_Group], budget: int) -> list[str]:
+    """The oldest groups that fit `budget` whole, then the next one's part, as `_alone` keeps it, to fill the rest.
 
-    Only called when the oldest group fits and not all of them do.
+    It's cut from its end, and left out when there isn't room for `_MIN_FILL_CHARS` characters of its text. Only
+    called when the oldest group fits and not all of them do.
     """
-    kept = _prefix(['\n'.join(group) for group in groups], budget)
-    fill = _fill(groups[len(kept)], budget - _joined_len(kept) - 1, from_end=False)
+    kept = _prefix([group.text for group in groups], budget)
+    fill = _alone(groups[len(kept)], budget - _joined_len(kept) - 1, from_end=False, min_text=_MIN_FILL_CHARS)
     return [*kept, fill] if fill else kept
 
 
-def _filled_suffix(groups: Sequence[list[str]], budget: int) -> list[str]:
-    """The newest groups that fit `budget` whole, after the one before them cut from its start to fill the rest.
+def _filled_suffix(groups: Sequence[_Group], budget: int) -> list[str]:
+    """The newest groups that fit `budget` whole, after the part of the one before them, as `_alone` keeps it.
 
-    The cut is `_fill`'s, so it is left out when there isn't room for enough of its text.
+    It's cut from its start, and left out when there isn't room for `_MIN_FILL_CHARS` characters of its text.
     """
-    kept = _suffix(['\n'.join(group) for group in groups], budget)
+    kept = _suffix([group.text for group in groups], budget)
     rest = len(groups) - len(kept)
-    fill = _fill(groups[rest - 1], budget - _joined_len(kept) - (1 if kept else 0), from_end=True) if rest else ''
+    room = budget - _joined_len(kept) - (1 if kept else 0)
+    fill = _alone(groups[rest - 1], room, from_end=True, min_text=_MIN_FILL_CHARS) if rest else ''
     return [fill, *kept] if fill else kept
 
 
-def _fill(group: list[str], max_chars: int, *, from_end: bool) -> str:
-    """`group` cut to `max_chars` to fill what is left of a budget, or `''` when that's too little to be worth reading.
+def _alone(group: _Group, max_chars: int, *, from_end: bool, min_text: int = 1) -> str:
+    """The part's element of `group` without its file descriptions, whole if it fits `max_chars`, else cut to it.
 
-    Only a group of one element is cut, so a prompt is never kept without the descriptions of the files attached to
-    it, nor a description without its prompt, and only with room for `_MIN_FILL_CHARS` characters of its text.
+    Its `omitted` names the files it doesn't show, so a prompt never reads as all the user sent, and a description is
+    never kept without its prompt. `''` when a cut leaves room for fewer than `min_text` characters of its text.
     """
-    if len(group) > 1:
-        return ''
-    return _truncated(group[0], max_chars, from_end=from_end, min_text=_MIN_FILL_CHARS)
+    if len(group.elements) > 1 and len(group.alone) <= max_chars:
+        # Only a group with descriptions has a shorter part to keep whole; any other is here because it didn't fit.
+        return group.alone
+    return _truncated(group.alone, max_chars, from_end=from_end, min_text=min_text)
 
 
 def _truncated(element: str, max_chars: int, *, from_end: bool, min_text: int = 1) -> str:
