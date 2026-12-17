@@ -22,6 +22,7 @@ from pydantic_ai import (
     InstructionId,
     RetryModelRequest,
     RunContext,
+    Tool,
     ToolOutput,
     _deferred_capabilities,
 )
@@ -66,7 +67,7 @@ from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
-from pydantic_ai.toolsets import ExternalToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionToolset, ToolsetTool, WrapperToolset
 
 from .capability_models import make_text_response
 from .conftest import IsDatetime
@@ -1586,12 +1587,24 @@ async def test_unload_from_before_run_while_continuing_a_suspended_response_rais
         await Agent(model, capabilities=[_refunds(), _revoking_hooks()]).run(message_history=history)
 
 
-async def test_a_revoked_external_tool_is_not_handed_to_the_application_by_a_streamed_run() -> None:
-    """A streamed run doesn't return a call to an external tool of a capability the application revoked."""
+@pytest.mark.parametrize('kind', ['external', 'unapproved'])
+async def test_a_revoked_external_tool_is_not_handed_to_the_application_by_a_streamed_run(kind: str) -> None:
+    """A streamed run doesn't return a call to an external or approval tool of a capability the application revoked."""
+    if kind == 'external':
+        toolset: AbstractToolset[object] = ExternalToolset([ToolDefinition(name='ship_order', kind='external')])
+    else:
+        function_toolset = FunctionToolset[object]()
+
+        # Never called: the call is refused.
+        @function_toolset.tool_plain(requires_approval=True)
+        def ship_order() -> str:  # pragma: no cover
+            return 'shipped'
+
+        toolset = function_toolset
     external = Capability[object](
         id='external',
         description='External tools.',
-        toolsets=[ExternalToolset([ToolDefinition(name='ship_order', kind='external')])],
+        toolsets=[toolset],
         defer_loading=True,
     )
     hooks = Hooks[object]()
@@ -1649,6 +1662,29 @@ async def test_a_streamed_call_to_a_never_loaded_capabilitys_approval_tool_is_re
             "that is not loaded yet, call `load_capability` for it first. Not loaded: 'refunds'."
         )
     }
+
+
+async def test_a_streamed_call_to_an_undiscovered_approval_tool_is_still_handed_to_the_application() -> None:
+    """Only calls to an unloaded capability's tools are kept from the application; an undiscovered tool's call isn't."""
+
+    # Never called: the run pauses for approval.
+    def refund(order_id: str) -> str:  # pragma: no cover
+        return f'{order_id}: refunded'
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='refund', json_args='{"order_id": "A1"}', tool_call_id='refund')}
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_fn),
+        tools=[Tool(refund, requires_approval=True, defer_loading=True)],
+        output_type=[str, DeferredToolRequests],
+    )
+    async with agent.run_stream('Refund it.') as stream:
+        output = await stream.get_output()
+
+    assert output == DeferredToolRequests(
+        approvals=[ToolCallPart('refund', '{"order_id": "A1"}', tool_call_id='refund')]
+    )
 
 
 async def test_unload_from_before_run_names_only_the_tools_the_model_was_given() -> None:
