@@ -27,13 +27,13 @@ agent = Agent(
 ```mermaid
 flowchart TB
     accTitle: Report Stale Files: name files that changed since the model saw them
-    accDescr: FileSystem tools emit read and write events, and ReportStaleFiles records each file's content hash. The user, another agent, or a build step changes or deletes a file in the workspace. Before the next model request, ReportStaleFiles reads the recorded files through the workspace. A file whose hash no longer matches, or that was deleted, is named in a StaleFilesPart sent to the model with the request.
+    accDescr: FileSystem tools emit read and write events, and ReportStaleFiles records each file's content hash. The user, another agent, or a build step changes or deletes a file in the workspace. Before the next model request, ReportStaleFiles reads the recorded files through the workspace. The files whose hash no longer matches, or that were deleted, are stated as a StaleFilesState, which the model is sent when the set of stale files changes.
     fs["FileSystem tools<br/>read and write files"]
     rec["ReportStaleFiles()<br/>records content hashes"]:::capability
     other["user, another agent,<br/>or a build step"]:::external
     ws[("workspace")]:::external
     check["ReportStaleFiles()<br/>re-reads recorded files<br/>before each request"]:::capability
-    part["StaleFilesPart names<br/>changed and deleted files"]
+    part["StaleFilesState states<br/>changed and deleted files"]
     model["model"]:::external
     fs -->|"FileReadEvent,<br/>FileWrittenEvent"| rec
     other -->|"changes or<br/>deletes a file"| ws
@@ -46,17 +46,17 @@ flowchart TB
 ```
 
 - It records the content hash of every file a [`FileSystem`](filesystem.md) tool reads or writes, from the `FileReadEvent` and `FileWrittenEvent` it emits. A file tool of your own takes part by emitting the same events. The model's own writes and edits refresh the record, so they are not reported.
-- Before each model request, it reads the recorded files through the run's [workspace](../workspace.md) (`ctx.workspace`), so it works the same on a local directory, a remote sandbox, or a filesystem-only workspace. A file whose bytes no longer match its record is named in a request-scoped `StaleFilesPart`, a [capability part](../capabilities/custom.md#capability-parts):
+- Before each model request, it reads the recorded files through the run's [workspace](../workspace.md) (`ctx.workspace`), so it works the same on a local directory, a remote sandbox, or a filesystem-only workspace. The files whose bytes no longer match their record are stated as a `StaleFilesState`, a [statement of state](../capabilities/custom.md#state):
 
     ```text
     These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. Read them again before relying on them or editing them:
     - `src/config.py`
     ```
 
-- A changed file is named on every request until the model reads it again. A deleted file is named once, then forgotten. A file that can't be read for another reason, such as a permission error or a workspace failure, is skipped and checked again on the next request. A file whose size the workspace doesn't report is not read, and one that grew past `max_checked_bytes` between its `stat` and its read is forgotten until the model reads it again. A file replaced by a directory counts as deleted.
+- The model is told when the set of stale files changes, not on every request: an unchanged set adds nothing to the history, and a change is sent as a diff when that's shorter. A changed or deleted file stays stale until the model reads or writes it again, or it's back to the content the model saw, and the statement is withdrawn once no file is stale. A file that can't be read for another reason, such as a permission error or a workspace failure, keeps how it was last found and is checked again on the next request. A file whose size the workspace doesn't report is not read, and one that grew past `max_checked_bytes` between its `stat` and its read is forgotten until the model reads it again. A file replaced by a directory counts as deleted. After a [compaction](../message-history.md#compact-when-the-context-window-fills), the current set is stated again.
 - Paths are named the way the file tools take them: relative to the workspace's working directory, or absolute when outside it. The most recently read or written file comes first.
-- The notice is request-scoped: the model sees it for the request it is sent with, and it stays in the message history without moving the cached prefix (see [request-scoped system prompts](../message-history.md#request-scoped-system-prompts)).
-- The paths are named by whoever can write to the workspace, so the notice has the [authority](../workspace.md#workspace-authority) of the workspace's files: in the application's voice by default, and framed as data for a workspace with less, such as `LocalWorkspace('.', authority='none')`. A path that looks like a framework frame, such as one holding `<system>`, is counted rather than named. Find notices in history with `isinstance(part, StaleFilesPart)`; its `changed` and `deleted` fields hold the paths.
+- The statement stays in the message history, so it never moves the cached prefix.
+- The paths are named by whoever can write to the workspace, so the statement has the [authority](../workspace.md#workspace-authority) of the workspace's files: in the application's voice by default, and framed as data for a workspace with less, such as `LocalWorkspace('.', authority='none')`. A path that looks like a framework frame, such as one holding `<system>`, is counted rather than named. Read the current set with `StaleFilesState.current(messages, 'stale_files')`: its `content.value` holds every changed and deleted path, as `{'changed': [...], 'deleted': [...]}`. Histories from before this change hold `StaleFilesPart` notices, which still load; the class is deprecated.
 
 ## Options
 
@@ -77,12 +77,14 @@ Every check reads each recorded file in full, which detects a rewrite that keeps
 
 ## Telemetry
 
-`ReportStaleFiles` emits no spans of its own. Each notice is part of the request it is sent with, so it appears in the model request span that Pydantic AI's [instrumentation](../capabilities/instrumentation.md) records.
+`ReportStaleFiles` emits no spans of its own. Each statement is part of the request it is sent with, so it appears in the model request span that Pydantic AI's [instrumentation](../capabilities/instrumentation.md) records.
 
 ## API reference
 
 - [`pydantic_ai_harness.report_stale_files` source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/report_stale_files/)
 
 ::: pydantic_ai_harness.ReportStaleFiles
+
+::: pydantic_ai_harness.report_stale_files.StaleFilesState
 
 ::: pydantic_ai_harness.report_stale_files.StaleFilesPart

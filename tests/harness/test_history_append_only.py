@@ -49,7 +49,7 @@ from pydantic_ai_harness import (
 )
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, read_peer_message
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
-from pydantic_ai_harness.report_stale_files import StaleFilesPart
+from pydantic_ai_harness.report_stale_files import StaleFilesState
 from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobWatcher
 from pydantic_ai_harness.sub_agents import (
     DelegationReports,
@@ -491,14 +491,6 @@ ALLOWED: dict[str, Allowed] = {
         records=('request-scoped system prompt',),
         providers=('openai-responses', 'openai-chat'),
     ),
-    'ReportStaleFiles': Allowed(
-        'Request-scoped stale-file notice: sent for one request, then left out. Anthropic clears it natively with '
-        '`clear_at`; elsewhere it is a request-only tail',
-        (('messages', 'system-prompt'),),
-        tail=True,
-        records=('request-scoped system prompt',),
-        providers=('openai-responses', 'openai-chat'),
-    ),
     'SystemReminders': Allowed(
         f'Request-scoped system prompt ({_PULLS}9712): sent for one request, then left out. Anthropic clears it '
         'natively with `clear_at`; elsewhere it is a request-only tail',
@@ -657,7 +649,7 @@ def _stale_files(
             part
             for message in result.history
             for part in getattr(message, 'parts', ())
-            if isinstance(part, StaleFilesPart)
+            if isinstance(part, StaleFilesState)
         ]
         assert parts, 'expected a stale-file notice in the second run'
 

@@ -1692,7 +1692,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
         ),
     ),
-    'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
+    'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would state the same key')),
     'ResetCompaction': CapabilityCase(
         Combines(
             'two would each clear the history, the second clearing what the first just kept',
