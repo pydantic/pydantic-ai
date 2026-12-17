@@ -18,7 +18,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -204,6 +204,7 @@ try:
         WorkflowInterceptorClassInput,
         WorkflowOutboundInterceptor,
     )
+    from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
     from temporalio.workflow import (
         ActivityCancellationType,
         ActivityConfig,
@@ -239,6 +240,7 @@ try:
         MainRecordedWrappedHookWorkflow,
         main_recorded_wrapped_hook_agent,
     )
+    from .terminal_retry_workflow import TerminalRetryWorkflow, finish_terminal_retry
 
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporal not installed', allow_module_level=True)
@@ -1650,34 +1652,6 @@ async def test_durability_retry_waits_on_a_durable_timer(client: Client):
     assert len([e for e in history.events if e.HasField('timer_started_event_attributes')]) == 1
 
 
-async def _terminal_retry_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    raise ModelOverloadedError('unavailable', 'overloaded', retry_after=0.01)
-
-
-terminal_retry_agent = Agent(FunctionModel(_terminal_retry_model_fn), capabilities=[RetryOnModelErrors(max_attempts=3)])
-
-
-@activity.defn
-async def _finish_terminal_retry(message: str) -> str:
-    return message
-
-
-@workflow.defn(sandboxed=False)
-class TerminalRetryWorkflow:
-    @workflow.run
-    async def run(self, custom_sleep: bool) -> str:
-        with Agent.using_sleep(workflow.sleep) if custom_sleep else nullcontext():
-            try:
-                await terminal_retry_agent.run('hello')
-            except UserError as exc:
-                message = str(exc)
-            else:
-                raise AssertionError('expected the model attempt limit')
-        return await workflow.execute_activity(
-            _finish_terminal_retry, message, start_to_close_timeout=timedelta(seconds=5)
-        )
-
-
 @pytest.mark.parametrize('custom_sleep', [False, True], ids=['default sleep', 'custom sleep'])
 async def test_terminal_retry_timer_replays(client: Client, monkeypatch: pytest.MonkeyPatch, custom_sleep: bool):
     monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 2)
@@ -1693,7 +1667,8 @@ async def test_terminal_retry_timer_replays(client: Client, monkeypatch: pytest.
             client,
             task_queue=TASK_QUEUE,
             workflows=[TerminalRetryWorkflow],
-            activities=[_finish_terminal_retry],
+            activities=[finish_terminal_retry],
+            workflow_runner=UnsandboxedWorkflowRunner(),
         ):
             handle = await client.start_workflow(
                 TerminalRetryWorkflow.run, custom_sleep, id=f'terminal-retry-{uuid.uuid4()}', task_queue=TASK_QUEUE
@@ -1702,7 +1677,12 @@ async def test_terminal_retry_timer_replays(client: Client, monkeypatch: pytest.
             history = await handle.fetch_history()
 
     assert sum(event.HasField('timer_started_event_attributes') for event in history.events) == 2
-    replay = await Replayer(workflows=[TerminalRetryWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    restrictions = replace(SandboxRestrictions.default, disable_lazy_sys_module_passthrough=True)
+    replay = await Replayer(
+        workflows=[TerminalRetryWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=restrictions),
+    ).replay_workflow(history)
     assert replay.replay_failure is None
 
 

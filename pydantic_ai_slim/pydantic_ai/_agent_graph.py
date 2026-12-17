@@ -334,8 +334,9 @@ async def _agent_graph_sleep(delay: float, *, skip_default: bool = False) -> Non
         await sleep_func(delay)
         return
     if skip_default:
-        # A Temporal workflow records even the default sleep as a timer on its event loop.
-        if 'temporalio.workflow' not in sys.modules:
+        # A Temporal workflow records even the default sleep as a timer. The sandbox can expose
+        # workflow on the package without listing the submodule in sys.modules.
+        if not hasattr(sys.modules.get('temporalio'), 'workflow'):
             return
         from temporalio import workflow
 
