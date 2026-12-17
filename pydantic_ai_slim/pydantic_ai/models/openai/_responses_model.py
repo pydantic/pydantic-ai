@@ -937,6 +937,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
         if server_computer_calls is None:
             previous_response_id, new_messages, server_computer_calls = None, messages, {}
+        native_tool_frame_announced = self._server_stored_native_tool_frame(messages, new_messages)
         messages = new_messages
         # The endpoint doesn't take `configuration_update` items: the compacted window carries no effort change.
         # Removed after resolving the response to continue, which matches the history as stored.
@@ -956,6 +957,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             previous_response_id=previous_response_id,
             standing_prompt_retained=False,
             server_computer_calls=server_computer_calls,
+            native_tool_frame_announced=native_tool_frame_announced,
         )
         if instructions_override is not None:
             instructions = instructions_override
@@ -1694,6 +1696,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if previous_response_id or conversation_id
             else set[str]()
         )
+        native_tool_frame_announced = self._server_stored_native_tool_frame(messages, new_messages)
         messages = new_messages
         if not sends_effort_changes:
             messages = _without_model_settings_deltas(messages)
@@ -1705,6 +1708,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             previous_response_id=previous_response_id,
             server_computer_calls=server_computer_calls,
             server_tool_search_call_ids=server_tool_search_call_ids,
+            native_tool_frame_announced=native_tool_frame_announced,
         )
         reasoning = self._translate_thinking(model_settings, effort_request_parameters)
 
@@ -2863,6 +2867,23 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                         held.add(call_id)
         return held
 
+    def _server_stored_native_tool_frame(self, messages: list[ModelMessage], new_messages: list[ModelMessage]) -> bool:
+        """Whether the server holds a native tool frame, and so its announcement, from before `new_messages`.
+
+        A request that continues a stored response or a conversation that has one then doesn't announce the frames
+        again, so the input the server holds has the one announcement a replay of the same history has. A frame before
+        the latest compaction doesn't count: the request that sends the window after it, which `_map_messages` trims
+        the same way, announces the frames afresh.
+        """
+        window = self._trim_before_compaction(messages)
+        return any(
+            isinstance(part, (NativeToolCallPart, NativeToolReturnPart))
+            and anthropic_web_search_frame(part) is not None
+            for message in window[: max(0, len(window) - len(new_messages))]
+            if isinstance(message, ModelResponse)
+            for part in message.parts
+        )
+
     def _server_stored_computer_calls(
         self,
         messages: list[ModelMessage],
@@ -3043,6 +3064,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         previous_response_id: str | None = None,
         server_computer_calls: dict[str, ToolCallPart] | None = None,
         server_tool_search_call_ids: Set[str] = frozenset(),
+        native_tool_frame_announced: bool = False,
     ) -> tuple[str | Omit, list[responses.ResponseInputItemParam]]:
         """Maps a `pydantic_ai.Message` to a `openai.types.responses.ResponseInputParam` i.e. the OpenAI Responses API input format.
 
@@ -3081,7 +3103,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             sends_native_computer=self._native_computer_name(model_request_parameters) is not None,
             native_tool_frame_announcement=(
                 NATIVE_TOOL_FRAME_ANNOUNCEMENT
-                if self._framing_announcement(model_request_parameters) != 'never'
+                if not native_tool_frame_announced and self._framing_announcement(model_request_parameters) != 'never'
                 else None
             ),
         )

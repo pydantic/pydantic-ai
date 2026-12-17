@@ -12,6 +12,7 @@ import pytest
 
 from pydantic_ai import (
     Agent,
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -269,6 +270,80 @@ async def test_anthropic_web_search_frames_announcement_never(allow_model_reques
     assert [item['role'] for item in get_mock_responses_kwargs(mock_client)[0]['input']] == snapshot(
         ['user', 'assistant', 'assistant', 'assistant', 'user']
     )
+
+
+@pytest.mark.parametrize(
+    'compacted, expected_roles',
+    [
+        pytest.param(False, snapshot(['user', 'assistant', 'assistant', 'assistant', 'user']), id='announced'),
+        pytest.param(
+            True, snapshot(['user', 'system', 'assistant', 'assistant', 'assistant', 'user']), id='compacted-away'
+        ),
+    ],
+)
+async def test_anthropic_web_search_frames_announced_once_across_a_chain(
+    allow_model_requests: None, compacted: bool, expected_roles: list[str]
+):
+    """A request that continues a stored response that announced the frames doesn't announce them again.
+
+    The stored conversation then has the one announcement a replay of the same history has, also when a compaction
+    replaced the earlier frame and its announcement. Mocked because it checks the input of a request that continues a
+    stored response with an earlier frame, which a recording adds nothing to.
+    """
+    mock_client = MockOpenAIResponses.create_mock(
+        [response_message([text_message('Noted.')]), response_message([text_message('Both.')])]
+    )
+    agent = Agent(
+        OpenAIResponsesModel('gpt-6-astra', provider=OpenAIProvider(openai_client=mock_client)),
+        model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
+    )
+    first = await agent.run(
+        'And?',
+        message_history=[
+            ModelRequest(parts=[UserPromptPart('Search.')]),
+            anthropic_search_response('q1', [], tool_call_id='srvtoolu_1'),
+            *(
+                [
+                    ModelResponse(
+                        parts=[
+                            CompactionPart(
+                                content='summary',
+                                provider_name='openai',
+                                provider_details={'encrypted_content': 'encrypted'},
+                            )
+                        ],
+                        provider_name='openai',
+                        provider_response_id='resp_compact',
+                        provider_details={'compaction': True},
+                    )
+                ]
+                if compacted
+                else []
+            ),
+        ],
+    )
+    history = [
+        *first.all_messages(),
+        ModelRequest(parts=[UserPromptPart('Search again.')]),
+        anthropic_search_response('q2', [], tool_call_id='srvtoolu_2'),
+    ]
+    await agent.run('What did you find?', message_history=history)
+
+    first_input, chained = get_mock_responses_kwargs(mock_client)
+    assert chained.get('previous_response_id') == '123'
+    assert [item['role'] for item in chained['input']] == expected_roles
+    chained_announcements = [
+        item for item in [*first_input['input'], *chained['input']] if item.get('role') == 'system'
+    ]
+
+    replay_client = MockOpenAIResponses.create_mock(response_message([text_message('Both.')]))
+    await Agent(OpenAIResponsesModel('gpt-6-astra', provider=OpenAIProvider(openai_client=replay_client))).run(
+        'What did you find?', message_history=history
+    )
+    replay_announcements = [
+        item for item in get_mock_responses_kwargs(replay_client)[0]['input'] if item.get('role') == 'system'
+    ]
+    assert len(chained_announcements) == len(replay_announcements) == 1
 
 
 async def test_other_native_tool_parts_still_left_out(allow_model_requests: None):
