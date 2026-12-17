@@ -2063,6 +2063,20 @@ class TestSafeDownload:
         if httpx is not None:
             assert isinstance(exc_info.value, httpx.RequestError)
 
+    @pytest.mark.parametrize('total_timeout', [300, None])
+    async def test_early_timeout_error_keeps_its_type(
+        self, monkeypatch: pytest.MonkeyPatch, total_timeout: float | None
+    ) -> None:
+        """A `TimeoutError` from inside the download before the deadline passes is not relabelled."""
+
+        async def raise_timeout(*_args: object, **_kwargs: object) -> httpx2.Response:
+            raise TimeoutError('inner timeout')
+
+        monkeypatch.setattr('pydantic_ai._ssrf._download_following_redirects', raise_timeout)
+
+        with pytest.raises(TimeoutError, match='inner timeout'):
+            await safe_download('https://example.com/file.txt', total_timeout=total_timeout)
+
     async def test_total_timeout_covers_redirect_hop(self, serve_requests: Callable[[RequestHandler], None]) -> None:
         """The deadline runs across a redirect into the body it lands on, not per hop."""
         started, release = anyio.Event(), anyio.Event()
