@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import struct
 import threading
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import replace
 
 import anyio
@@ -71,11 +71,13 @@ from pydantic_ai_harness.computer_use import (
     SupportsDisplay,
     UnsupportedActionError,
 )
+from pydantic_ai_harness.computer_use._display import LazyDisplay
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
+from tests.harness.conftest import Instrumented
 
-from ...workspace_fakes import InMemoryProvider, ProviderBackend, WorkspaceCapability
+from ...workspace_fakes import FilesystemOnlyWorkspaceBackend, InMemoryProvider, ProviderBackend, WorkspaceCapability
 from .display_fakes import (
     FAKE_DISPLAY_SIZE,
     FAKE_SCREENSHOT,
@@ -296,6 +298,58 @@ class _RestartingScreenBackend(ProviderBackend, SupportsDisplay):
     @property
     def display(self) -> _RestartingDisplay:
         return self._display
+
+
+class _LazyDisplayBackend(FilesystemOnlyWorkspaceBackend, SupportsDisplay):
+    """A screen backend whose display starts on first use through `start`, as a sandbox's does."""
+
+    def __init__(self, inner: ScreenBackend, start: Callable[[], Awaitable[bool]]) -> None:
+        super().__init__(inner)
+        self._display = LazyDisplay(inner, start)
+
+    @property
+    def display(self) -> LazyDisplay:
+        return self._display
+
+
+class TestDisplayStartSpan:
+    async def test_the_first_display_use_traces_the_start(self, instrumented: Instrumented) -> None:
+        starts: list[None] = []
+
+        async def start() -> bool:
+            starts.append(None)
+            return False
+
+        instrumentation, exporter = instrumented(False)
+        agent = Agent(
+            _scripted([{'type': 'screenshot'}], [{'type': 'screenshot'}]), capabilities=[ComputerUse(), instrumentation]
+        )
+        await agent.run('Go.', workspace=_LazyDisplayBackend(ScreenProvider().backend(None), start))
+
+        assert len(starts) == 1
+        (span,) = [span for span in exporter.get_finished_spans() if span.name == 'computer_use display start']
+        assert dict(span.attributes or {}) == snapshot(
+            {
+                'pydantic_ai.capability.id': 'computer_use',
+                'pydantic_ai.capability.namespace': 'computer_use',
+                'pydantic_ai.computer_use.display_restarted': False,
+            }
+        )
+        assert span.status.status_code.name == 'UNSET'
+
+    async def test_a_failed_start_marks_its_span(self, instrumented: Instrumented) -> None:
+        async def start() -> bool:
+            raise WorkspaceUnavailableError('there is no apt-get to install Xvfb with')
+
+        instrumentation, exporter = instrumented(False)
+        agent = Agent(_scripted([{'type': 'screenshot'}]), capabilities=[ComputerUse(), instrumentation])
+        with pytest.raises(WorkspaceUnavailableError):
+            await agent.run('Go.', workspace=_LazyDisplayBackend(ScreenProvider().backend(None), start))
+
+        spans = [span for span in exporter.get_finished_spans() if span.name == 'computer_use display start']
+        assert [
+            (span.status.status_code.name, (span.attributes or {}).get('error.type')) for span in spans
+        ] == snapshot([('ERROR', 'pydantic_ai.workspaces.protocol.WorkspaceUnavailableError')])
 
 
 class TestComputerUse:

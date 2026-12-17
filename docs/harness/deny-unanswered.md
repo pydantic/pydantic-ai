@@ -71,7 +71,12 @@ Two kinds of delegation do not receive the parent run's capabilities, so nothing
 
 ## Telemetry
 
-Emits nothing into telemetry.
+When it denies or answers anything, `DenyUnanswered` records one `unanswered calls denied` decision (a span that ends at once) per batch of deferred calls, with these attributes:
+
+- `pydantic_ai.deny_unanswered.denied_tool_call_ids`: the tool call ids of the approvals it denied.
+- `pydantic_ai.deny_unanswered.answered_tool_call_ids`: the tool call ids of the `AskUser` questions it answered with `question_message`.
+
+It records no content: `message` and `question_message` are not recorded. Core also records each denied approval as a `pydantic_ai.approval.decision` event with `pydantic_ai.approval.approved=false`, as it does for any denial; the decision above is what says `DenyUnanswered` made it, and the only record of an answered question.
 
 ## API reference
 

@@ -196,10 +196,10 @@ For the `zoom` and `cursor_position` actions, also implement
 
 ## Telemetry
 
-`ComputerUse` emits no spans of its own. Core's tool-call spans record each `computer` call.
+Core's tool-call spans record each `computer` call. `ComputerUse` adds one span of its own, for starting the display.
 
 - **Events.** `ActionsPerformedEvent` and `DisplayRestartedEvent`, in the `computer_use` namespace, as listed under [Events](#events). They are sent from workflow code, so a retried durable step doesn't send them twice.
-- **Display setup.** The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes. It happens while the tool is prepared, outside any tool call, and is not traced.
+- **`computer_use display start`** (span). The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes, usually while the tool is prepared, outside any tool call. The span covers that start, and a restart after the display was lost, on a sandbox backend's display. `pydantic_ai.computer_use.display_restarted` is `true` when the start replaced a display that ran before, so the windows open on it are gone. A failed start marks the span as an error, with `error.type` set to the exception's class. It records no content. A start that a shell command causes is inside that command's span instead, and a display of your own that doesn't build on the harness's display starter records nothing.
 - **Logging.** If releasing a pressed mouse button at the end of a run fails, a warning is logged through `logging`.
 
 ## API reference

@@ -47,7 +47,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool, ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceUnavailableError
-from pydantic_ai_harness.computer_use._display import SupportsRestartReporting
+from pydantic_ai_harness.computer_use._display import SupportsRestartReporting, tracing_display_start
 from pydantic_ai_harness.computer_use._events import ActionsPerformedEvent, DisplayRestartedEvent
 from pydantic_ai_harness.computer_use._png import latest_screenshot_size, png_size
 from pydantic_ai_harness.computer_use._protocol import (
@@ -402,9 +402,12 @@ def _required_display(ctx: RunContext[Any]) -> Display:
     return display
 
 
-async def _read_display_size(display: Display) -> tuple[int, int]:
+async def _read_display_size(ctx: RunContext[Any], display: Display) -> tuple[int, int]:
+    """The display's size. The first read starts the display, traced as `computer_use display start`."""
     try:
-        return await display.display_size()
+        # Starting runs Xvfb and may install packages, which can take minutes, before the first model request.
+        with tracing_display_start(lambda: ctx.instrumentation.open_span('computer_use display start')):
+            return await display.display_size()
     except WorkspaceUnavailableError:
         raise
     except WorkspaceError as e:
@@ -465,6 +468,8 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
     [`SupportsDisplay`][pydantic_ai_harness.computer_use.SupportsDisplay], as a sandbox started with a desktop does.
     The model has to accept images to see the screen. One that can't gets a note in place of each screenshot.
     """
+
+    telemetry_namespace = 'computer_use'
 
     _: KW_ONLY
 
@@ -610,13 +615,13 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         display = _required_display(ctx)
         if ctx.workspace.ref is None:
             # Reading the size creates a new environment, so this call also takes the lock for that environment's ref.
-            await _read_display_size(display)
+            await _read_display_size(ctx, display)
         # Read the size while this call holds the screen, so a call that waited sees the size the previous call left.
         async with _holding_screen(ctx, display):
             runner = _ActionRunner(display, list(call_inputs.pressed_at_start), self.settle_seconds)
             try:
                 # Also starts a display that stopped, before anything acts.
-                width, height = await _read_display_size(display)
+                width, height = await _read_display_size(ctx, display)
                 seen = call_inputs.screenshot_size
                 if seen is not None and seen != (width, height) and any(map(_action_positions, actions)):
                     # The model's positions are on a screenshot of another size, so they'd land in the wrong place.
@@ -711,7 +716,8 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
             # Once there's a screenshot, the display isn't read, so a reply that doesn't use the screen doesn't start
             # it. Whether it's read depends only on the messages, so a durable run reads it at the same steps on replay.
             return ComputerTool(display_size=latest_size, optional=True)
-        size = await self._read_display_size_durably(ctx)
+        # A native tool function gets the run's context, not this capability's, which tracing the display start needs.
+        size = await self._read_display_size_durably(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
         if isinstance(size, _FailedCall):
             if size.error_type == 'tool':
                 return None  # the call itself will report the display's error
@@ -722,7 +728,7 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
     async def _read_display_size_durably(self, ctx: RunContext[AgentDepsT]) -> tuple[int, int] | _FailedCall:
         """The display's size, as its own durable step, because the request's tools are prepared in workflow code."""
         try:
-            width, height = await _read_display_size(_required_display(ctx))
+            width, height = await _read_display_size(ctx, _required_display(ctx))
         except (ToolFailed, WorkspaceUnavailableError, UserError) as e:
             return _FailedCall.carry(e)
         return width, height
