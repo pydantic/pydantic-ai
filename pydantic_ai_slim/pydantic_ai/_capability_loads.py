@@ -26,6 +26,7 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CompactionPart,
     InstructionDeltaPart,
+    InstructionId,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessage,
@@ -318,30 +319,38 @@ def keep_revocations_after_processing(
 
 
 def _without_records_of(messages: list[ModelMessage], capability_ids: set[str]) -> list[ModelMessage]:
-    """*messages* without the records of a revocation of one of *capability_ids* that a later load ended.
+    """*messages* without the records of a revocation of one of *capability_ids* ahead of its first load or withdrawal.
 
     Those are the ones a processor moved ahead of the load they ended, which no longer revoke anything: the record
     placed after the load replaces them, or the processor would move that one too on the next step, and one more
-    record would be kept on each. A request left empty without them goes too.
+    record would be kept on each. A record after a load or withdrawal of its capability stays, as the run recorded
+    it there, even when a later load ended it: the application's earlier revocation, which the model was told of.
+    A request left empty without them goes too.
     """
+    first: dict[str, tuple[int, int]] = {}
+    for position, capability_id in _anchors(messages, capability_ids):
+        first.setdefault(capability_id, position)
 
-    def ended(part: ModelRequestPart) -> bool:
+    def moved(position: tuple[int, int], part: ModelRequestPart) -> bool:
         return (
             isinstance(part, CapabilityLoadDeltaPart)
             and not part.loaded
             and part.reloadable is False
             and len(part.unloaded) == 1
-            and part.unloaded[0] in capability_ids
+            and part.unloaded[0] in first
+            and position < first[part.unloaded[0]]
         )
 
     kept: list[ModelMessage] = []
-    for message in messages:
-        if isinstance(message, ModelRequest) and any(ended(part) for part in message.parts):
-            parts = [part for part in message.parts if not ended(part)]
-            if parts:
-                kept.append(replace(message, parts=parts))
-        else:
+    for index, message in enumerate(messages):
+        if not isinstance(message, ModelRequest):
             kept.append(message)
+            continue
+        parts = [part for position, part in enumerate(message.parts) if not moved((index, position), part)]
+        if len(parts) == len(message.parts):
+            kept.append(message)
+        elif parts:
+            kept.append(replace(message, parts=parts))
     return kept
 
 
@@ -371,20 +380,36 @@ def _after_last_anchor(messages: Sequence[ModelMessage], capability_ids: set[str
     a revocation, the instructions are out of scope already, and the withdrawal isn't rendered, so the model would
     read them as still in effect.
     """
-    calls: dict[str, str] = {}
-    blocks = {loaded_instruction_id(capability_id) for capability_id in capability_ids}
-    after = 0
+    return max((index + 1 for (index, _), _ in _anchors(messages, capability_ids)), default=0)
+
+
+def _anchors(messages: Sequence[ModelMessage], capability_ids: set[str]) -> Iterator[tuple[tuple[int, int], str]]:
+    """Each load or withdrawal of one of *capability_ids* in *messages*, as `_after_last_anchor` counts them, in order.
+
+    Yields the message index and part index of the part recording it, with the capability it loads or withdraws.
+    """
+    calls: dict[str, str | None] = {}
+    blocks = {loaded_instruction_id(capability_id): capability_id for capability_id in capability_ids}
     for index, message in enumerate(messages):
-        for part in message.parts:
-            if isinstance(part, LoadCapabilityCallPart) and part.capability_id is not None:
+        for position, part in enumerate(message.parts):
+            if isinstance(part, LoadCapabilityCallPart):
                 calls[part.tool_call_id] = part.capability_id
-            elif (
-                (isinstance(part, LoadCapabilityReturnPart) and calls.get(part.tool_call_id) in capability_ids)
-                or (isinstance(part, CapabilityLoadDeltaPart) and not capability_ids.isdisjoint(part.loaded))
-                or (isinstance(part, InstructionDeltaPart) and part.content is None and part.id in blocks)
-            ):
-                after = index + 1
-    return after
+            for capability_id in _anchored(part, calls, blocks):
+                if capability_id is not None and capability_id in capability_ids:
+                    yield (index, position), capability_id
+
+
+def _anchored(
+    part: ModelRequestPart | ModelResponsePart, calls: dict[str, str | None], blocks: dict[InstructionId, str]
+) -> Sequence[str | None]:
+    """The capabilities *part* loads or withdraws the instructions of, by the `load_capability` *calls* before it."""
+    if isinstance(part, LoadCapabilityReturnPart):
+        return [calls.get(part.tool_call_id)]
+    if isinstance(part, CapabilityLoadDeltaPart):
+        return part.loaded
+    if isinstance(part, InstructionDeltaPart) and part.content is None and part.id is not None:
+        return [blocks.get(part.id)]
+    return []
 
 
 def keep_lowered_instructions(

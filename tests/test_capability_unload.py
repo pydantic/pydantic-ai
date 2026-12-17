@@ -1149,6 +1149,69 @@ async def test_a_revocation_a_history_processor_keeps_moving_ahead_of_the_load_i
     assert all(message.parts for message in messages)
 
 
+def _without_the_last_revocation_part(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """A history processor that strips the latest revocation's record and keeps the rest, earlier records included."""
+    last = max(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, CapabilityLoadDeltaPart) and part.unloaded for part in message.parts)
+    )
+    return [*messages[:last], *_without_revocation_parts(messages[last : last + 1]), *messages[last + 1 :]]
+
+
+async def test_a_history_processor_that_strips_the_latest_revocation_keeps_the_earlier_one() -> None:
+    """Only a record ahead of the capability's first load or withdrawal is taken out: an earlier revocation stays put.
+
+    The application revoked the capability, loaded it again and revoked it again. The processor strips only the second
+    record, which is recorded again after the load it ended; the first one is where the run recorded it, after the
+    model's load and the withdrawal it went with, so the model is still told of both revocations.
+    """
+    first = Script(['load_capability', 'close_for_good', 'open_case', 'close_for_good'])
+    agent = first.agent()
+    _with_unloading_tool(agent)
+    history = (await agent.run('Was I refunded?')).all_messages()
+    assert [part.reloadable for part in _records(history) if part.unloaded] == [False, False]
+
+    resumed = Script(['load_capability', 'refund_status', 'refund_status'], skip=5)
+    second = await resumed.agent(ProcessHistory[object](processor=_without_the_last_revocation_part)).run(
+        'Again?', message_history=history
+    )
+
+    returns = _tool_returns(second.new_messages())
+    assert returns['load_capability'] == (
+        "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again."
+    )
+    assert returns['refund_status'] == _REFUSED_FOR_GOOD
+    assert resumed.catalogs == [[]] * 4
+    messages = second.all_messages()
+    assert parse_loaded_capabilities(messages) == set()
+    assert code_unloaded_capability_ids(messages) == {'refunds': False}
+    revocations = [part for part in _records(messages) if part.unloaded]
+    assert len(revocations) == 2
+    # The first record stays where the run recorded it, next to the withdrawal it followed.
+    assert history[4].parts[1:3] == [_WITHDRAWN, _REVOKE]
+    assert messages[4].parts[1:3] == [_WITHDRAWN, _REVOKE]
+    # The second is recorded again after the load from code it ended and the withdrawal that went with it.
+    reloaded_at = max(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, CapabilityLoadDeltaPart) and part.loaded for part in message.parts)
+    )
+    withdrawn_at = max(index for index, message in enumerate(messages) if _WITHDRAWN in message.parts)
+    revoked_at = [index for index, message in enumerate(messages) if _REVOKE in message.parts]
+    assert revoked_at[0] == 4 < reloaded_at < withdrawn_at < revoked_at[1]
+    assert all(
+        sum(
+            "Capability 'refunds' was unloaded and is no longer available." in str(part.content)
+            for message in seen
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        )
+        == 2
+        for seen in resumed.seen
+    )
+
+
 def test_a_revocation_a_history_processor_keeps_stripping_fills_the_request_it_emptied() -> None:
     """Recorded at the start, the revocation fills the empty request the processor left there on the step before.
 
