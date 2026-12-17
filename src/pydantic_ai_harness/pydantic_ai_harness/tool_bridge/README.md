@@ -56,6 +56,7 @@ These tools are never bridged, so they reach the model as usual:
 - Tools with a `tool_kind`, such as tool search, `load_capability` and `FileSystem`'s `read_file`, which the run and other capabilities find by kind (`ToolOutputLimits`, `Memory` and compaction among them), and tools that step aside for one with `unless_tool_kind`, so the run leaves out the same tools it would without the bridge.
 - Code-execution tools, such as Code Mode's `run_code` and Shell's `run_command`, which take a program as a string argument, so it isn't sent JSON-escaped inside `args_json`.
 - Local fallbacks for a provider-native tool (`unless_native`), so the model can drop them when the provider runs the tool natively.
+- The bridge tool of an [`MCP` server lowered to `'none'`](https://pydantic.dev/docs/ai/capabilities/mcp/#lowering-an-untrusted-server), which stays a direct tool call and is never bridged, so wrappers outside `ToolBridge`, such as an approval wrapper, handle the server's tools.
 
 Tools with `defer_loading=True` are bridged and found with `tool_search`, so [`ToolSearch`](https://pydantic.dev/docs/ai/capabilities/tool-search/) has nothing left to reveal. Deferred tools that a capability owns, such as the tools of a capability with `defer_loading=True`, stay native, so core's tool search and `load_capability` reveal them as usual. The tool names `tool_search`, `tool_describe` and `tool_call` are reserved: an agent tool with one of them raises a `UserError`.
 
