@@ -1153,19 +1153,24 @@ class TestNameClashAuthority:
         assert (f'{root}/team/review' in resolved) is not recorded_before
 
     @pytest.mark.parametrize('recorded_before', [False, True], ids=['new', 'recorded-before'])
-    async def test_a_durable_run_recorded_before_the_rule_replays_without_user_listings(
+    async def test_a_durable_run_recorded_before_the_rule_replays_without_user_parts(
         self, tmp_path: Path, recorded_before: bool
     ) -> None:
-        # The listing is a new enqueued part, which a durable engine may record as its own step.
-        _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.')
+        # The listing and the loaded skill are new enqueued parts, which a durable engine may record as their own steps.
+        _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.', body='Alpha directions.')
         durability = _PatchAnswering(patched=not recorded_before)
         workspace = LocalWorkspace(tmp_path, authority='user')
-        agent = Agent(TestModel(call_tools=[]), name='skills', capabilities=[Skills('skills'), workspace, durability])
+        model, _, _ = _recording(ToolCallPart('load_skill', {'name': 'alpha'}))
+        agent = Agent(model, name='skills', capabilities=[Skills('skills'), workspace, durability])
 
         result = await agent.run('go')
 
-        listings = [part.content for part in _parts_of(result.all_messages(), 'skills.listing')]
+        messages = result.all_messages()
+        listings = [part.content for part in _parts_of(messages, 'skills.listing')]
         assert listings == ([] if recorded_before else ['alpha: Alpha help.'])
+        assert len(_parts_of(messages, 'skills.skill')) == (0 if recorded_before else 1)
+        [returned] = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        assert ('Alpha directions.' in str(returned.content)) is recorded_before
 
     @pytest.mark.parametrize('lowered', ['.agents/skills', '.claude/skills'])
     async def test_an_operator_skill_wins_in_coders_bundled_folders(self, tmp_path: Path, lowered: str) -> None:

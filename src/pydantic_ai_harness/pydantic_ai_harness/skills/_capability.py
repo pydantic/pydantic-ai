@@ -622,14 +622,18 @@ class Skills(AbstractCapability[AgentDepsT]):
         warnings are errors. Where the run's copy isn't reachable, such as in a durable engine's activity, every
         library is read, and only the skills still below `'operator'` are offered.
         """
+        operator_wins = await _operator_wins(ctx)
         entries, skipped = await self._read(
-            ctx.workspace, only=self._run_lowered_names(ctx), operator_wins=await _operator_wins(ctx)
+            ctx.workspace, only=self._run_lowered_names(ctx), operator_wins=operator_wins
         )
         lowered = await _lowered(entries)
         return UntrustedSkills(
             skills=[entry.skill for name, entry in entries.items() if name in lowered and entry.skill.model_invocable],
             skipped=[entry.message for entry in skipped],
-            user_sources={name: source for name, source in lowered.items() if source.authority == 'user'},
+            # A durable run recorded before `'user'` skills were loaded as framed data replays its tool results as they were.
+            user_sources={name: source for name, source in lowered.items() if source.authority == 'user'}
+            if operator_wins
+            else {},
         )
 
     def _run_lowered_names(self, ctx: RunContext[AgentDepsT]) -> frozenset[str] | None:
