@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic import JsonValue
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import CompactionThreshold
@@ -38,9 +39,11 @@ def _model(api_key: str, capture: RequestCapture) -> OpenAIResponsesModel:
     return OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(api_key=api_key, http_client=capture.client))
 
 
-def _input_item(body: dict[str, Any], index: int) -> Any:
+def _input_item(body: dict[str, JsonValue], index: int) -> JsonValue:
     """The input item at *index* of a Responses request body."""
-    return body['input'][index]
+    items = body['input']
+    assert isinstance(items, list)
+    return items[index]
 
 
 def _input_shape(body: dict[str, Any]) -> list[tuple[str, bool]]:

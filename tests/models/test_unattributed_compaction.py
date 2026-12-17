@@ -1605,16 +1605,16 @@ _LOOKALIKE_NOTE_IN_LEADING_SYSTEM_BLOCK = pytest.mark.xfail(
 )
 
 
-def _sequence_marks(provider: CapturedProvider, profile: str, shape: str) -> Any:
+def _sequence_marks(provider: CapturedProvider, profile: str, shape: str) -> tuple[pytest.MarkDecorator, ...]:
     if (provider, shape) == ('xai', 'summary-with-tool-result'):
-        return _XAI_USER_BEFORE_TOOL_RESULTS
+        return (_XAI_USER_BEFORE_TOOL_RESULTS,)
     # Anthropic and OpenRouter send the lookalike note after the request's user turns instead.
     if (
         shape == 'lookalike-in-summary'
         and _has_system_role(provider, profile)
         and provider not in ('anthropic', 'openrouter')
     ):
-        return _LOOKALIKE_NOTE_IN_LEADING_SYSTEM_BLOCK
+        return (_LOOKALIKE_NOTE_IN_LEADING_SYSTEM_BLOCK,)
     return ()
 
 
