@@ -568,6 +568,28 @@ The [API key documentation](https://docs.oracle.com/en-us/iaas/Content/generativ
 !!! note "Allow API keys in an IAM policy"
     An API key works only once an IAM policy lets API keys use Generative AI. To authorize every key in a compartment, create the policy before the key. To limit the policy to one key, create the key first and use its OCID. See [Adding Key Permissions](https://docs.oracle.com/en-us/iaas/Content/generative-ai/add-api-permission.htm) for the policy statements.
 
+### Rapid-MLX {#rapid-mlx}
+
+[Rapid-MLX](https://rapidmlx.com) runs open models locally on Apple Silicon Macs and serves an [OpenAI-compatible Chat Completions API](https://rapidmlx.com/docs/openai-compatible-server) at `http://127.0.0.1:8000/v1`. Install it, start a model by its [alias](https://rapidmlx.com/models/), and pass the alias as the model name. The server checks no API key unless you start it with one:
+
+```bash
+brew install rapid-mlx
+rapid-mlx serve qwen3.5-9b-4bit
+```
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider('rapid-mlx', base_url='http://127.0.0.1:8000/v1')
+model = OpenAIChatModel('qwen3.5-9b-4bit', provider=provider)
+agent = Agent(model)
+...
+```
+
+If port 8000 is taken, the server listens on the next free port, and its startup banner prints the URL. `GET http://127.0.0.1:8000/v1/models` lists the model the server is serving. Aliases such as `qwen3.5-9b-4bit` have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share. If you start the server with `--api-key` or `RAPID_MLX_API_KEY`, pass the same key as `api_key`. The [Rapid-MLX guide for Pydantic AI](https://rapidmlx.com/docs/pydantic-ai) has a multi-turn tool example.
+
 ### WaveSpeed AI {#wavespeed-ai}
 
 [WaveSpeed AI](https://wavespeed.ai/llm) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://wavespeed.ai/docs/llm-service-quick-start) at `https://llm.wavespeed.ai/v1`. Pass your WaveSpeed API key as `api_key`:
