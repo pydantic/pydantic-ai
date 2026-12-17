@@ -71,6 +71,10 @@ async def test_denied_paths_are_hidden_and_refused(root: Path) -> None:
     assert (root / 'src' / 'new.txt').read_text() == 'new'
     await workspace.remove('src/new.txt')
     assert not (root / 'src' / 'new.txt').exists()
+    await workspace.make_dir('src/build')
+    assert (root / 'src' / 'build').is_dir()
+    with pytest.raises(FileNotFoundError):
+        await workspace.remove('src/missing.py')
     assert (root / '.env').read_text() == 'TOKEN=1'
     assert (root / 'secrets' / 'key.pem').read_text() == 'key'
 
