@@ -85,7 +85,7 @@ When combining static `PlanMode()` with compaction that drops or replaces the `M
 
 ## Telemetry
 
-`PlanMode` emits no spans or decisions of its own. When it denies a call or approves leaving plan mode, it records attributes on core's `execute_tool` span for that call. A run that is not instrumented records nothing:
+`PlanMode` opens no spans of its own. When it denies a call or approves leaving plan mode, it records attributes on core's `execute_tool` span for that call. A run that is not instrumented records nothing:
 
 | Attribute | Values |
 |---|---|

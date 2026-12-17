@@ -329,7 +329,7 @@ In a durable run, a `mode` or `max_mode` function runs in workflow code and is r
 
 ## Telemetry
 
-`Permissions` emits no spans or decisions of its own. It records each decision as attributes on core's `execute_tool` span for the call, so a denied or held call can be told apart from one that ran. A run that is not instrumented records nothing:
+`Permissions` opens no spans of its own. It records each decision as attributes on core's `execute_tool` span for the call, so a denied or held call can be told apart from one that ran. A run that is not instrumented records nothing:
 
 | Attribute | Value |
 | --- | --- |
