@@ -853,7 +853,9 @@ def _capability_operation_schema(
     # (https://github.com/pydantic/pydantic/issues/14309), and the `ModelRequestContextProjection` schema reaches every
     # message type. The arguments are the run's own values, not the model's, so their files keep `force_download`.
     if ctx_parameter is None and not annotation_replacements:
-        return function_schema(function, GenerateToolJsonSchema, attribute_docstrings=False, from_model=False)
+        return function_schema(
+            function, GenerateToolJsonSchema, attribute_docstrings=False, resets_file_url_force_download=False
+        )
 
     schema_target = _schema_target(function)
     schema_target.__annotations__ = {
@@ -884,7 +886,11 @@ def _capability_operation_schema(
     if cache_key is not None and (cached := _FRAMEWORK_TYPED_SCHEMAS.get(cache_key)) is not None:
         return replace(cached, function=schema_target)
     schema = function_schema(
-        schema_target, GenerateToolJsonSchema, takes_ctx=False, attribute_docstrings=False, from_model=False
+        schema_target,
+        GenerateToolJsonSchema,
+        takes_ctx=False,
+        attribute_docstrings=False,
+        resets_file_url_force_download=False,
     )
     if cache_key is not None:
         _FRAMEWORK_TYPED_SCHEMAS[cache_key] = schema
