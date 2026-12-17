@@ -24,9 +24,10 @@ class PathPolicyWorkspace(WrapperWorkspace):
     same names on `FileSystem`: matching ignores case for `denied_patterns` and `read_only_patterns`, a pattern
     that matches a directory covers everything below it, and a leading `**/` also matches at the root. A path is
     checked both as written and as it resolves when the call is made. A path outside the working directory is
-    checked as its absolute path without the leading `/`, so `**/.env` covers `/etc/app/.env`. `allowed_patterns`
-    doesn't keep reads inside the working directory: `**/*.py` also allows `/opt/tool/x.py`, so anchor allowed
-    patterns to directories you name, like `src/**`.
+    checked as its absolute path with `/` separators, keeping its leading `/` or drive, so only a pattern that
+    starts with `**/` or `*` can match it: `**/.env` covers `/etc/app/.env`, but `src/**` doesn't cover
+    `/src/x.py`. So `allowed_patterns` like `**/*.py` also allow `/opt/tool/x.py`, while `src/**` keeps
+    reads inside the working directory's `src`.
 
     - `denied_patterns`: listing leaves out entries whose names match,
       [`exists`][pydantic_ai.workspaces.Workspace.exists] says `False`, and every other file method raises
@@ -216,7 +217,8 @@ class PathPolicyWorkspace(WrapperWorkspace):
         if is_within(paths.normcase(location), paths.normcase(root), sep=paths.sep):
             relative = paths.relpath(location, root)
         else:
-            relative = paths.splitdrive(location)[1].lstrip(paths.sep)
+            # Kept absolute, leading `/` or drive included, so patterns for the working directory miss it.
+            relative = location
         return relative.replace(paths.sep, '/')
 
     async def _tree(self, directory: str) -> list[tuple[str, bool, str]]:

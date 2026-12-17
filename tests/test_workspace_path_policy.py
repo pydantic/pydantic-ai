@@ -64,6 +64,9 @@ async def test_denied_paths_are_hidden_and_refused(root: Path) -> None:
         await workspace.remove('secrets')
     with pytest.raises(PermissionError, match='denied by pattern'):
         await workspace.read_bytes(str(root / '.env'))
+    (root.parent / '.env').write_text('TOKEN=2')
+    with pytest.raises(PermissionError, match='denied by pattern'):
+        await workspace.read_bytes(str(root.parent / '.env'))
 
     assert await workspace.read_bytes('src/notes.txt') == b'notes'
     assert (await workspace.stat('src/notes.txt')).size == 5
@@ -97,6 +100,8 @@ async def test_a_link_to_a_denied_path_is_refused(root: Path) -> None:
 @posix_only
 async def test_only_allowed_files_are_seen(root: Path) -> None:
     workspace = _policy(root, allowed_patterns=('src/**/*.py',))
+    with pytest.raises(PermissionError, match=r"'/src/x\.py' does not match any allowed pattern"):
+        await workspace.read_bytes('/src/x.py')
 
     assert sorted(entry.name for entry in await workspace.list_dir('.')) == ['secrets', 'src', 'vendor']
     assert [entry.name for entry in await workspace.list_dir('src')] == ['pkg']
@@ -273,8 +278,10 @@ async def test_windows_paths_are_matched_with_forward_slashes_and_any_case() -> 
 
     with pytest.raises(PermissionError, match=r"'SECRETS/key\.txt' is denied"):
         await workspace.stat('SECRETS\\key.txt')
-    with pytest.raises(PermissionError, match=r"'elsewhere/src/a\.txt' does not match any allowed pattern"):
+    with pytest.raises(PermissionError, match=r"'D:/elsewhere/src/a\.txt' does not match any allowed pattern"):
         await workspace.stat('D:\\elsewhere\\src\\a.txt')
+    with pytest.raises(PermissionError, match=r"'D:/src/a\.txt' does not match any allowed pattern"):
+        await workspace.stat('D:\\src\\a.txt')
     with pytest.raises(WorkspaceReadOnlyError, match=r"'VENDOR/lib\.txt' is read-only"):
         await workspace.write_bytes('VENDOR\\lib.txt', b'x')
     assert (await workspace.stat('src\\notes.txt')).name == 'notes.txt'
