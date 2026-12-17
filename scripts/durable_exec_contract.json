@@ -5050,6 +5050,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_event_stream.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_run_context.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_spec.py::<module>",
@@ -5144,6 +5145,7 @@
         "azure_durable_task",
         "dbos",
         "durable_exec",
+        "hatchet",
         "pgtask",
         "prefect",
         "temporal"
@@ -5155,6 +5157,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/__init__.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_external_events.py::<module>",
@@ -5170,6 +5173,7 @@
         "azure_durable_task",
         "dbos",
         "durable_exec",
+        "hatchet",
         "pgtask",
         "prefect",
         "temporal"
@@ -5182,6 +5186,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/__init__.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_external_events.py::<module>",
@@ -5196,6 +5201,7 @@
         "aws_lambda",
         "azure_durable_task",
         "dbos",
+        "hatchet",
         "pgtask",
         "prefect",
         "temporal"
@@ -5205,6 +5211,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::DBOSExternalEventWaiter.wait",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_external_events.py::HatchetExternalEventWaiter.wait",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::PrefectExternalEventWaiter.wait",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::TemporalExternalEventWaiter.wait",
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_external_events.py::AbsurdExternalEventWaiter.wait",
@@ -5216,12 +5223,14 @@
     "_OperationAsk": {
       "engines": [
         "azure_durable_task",
+        "hatchet",
         "temporal"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_external_events.py::<module>"
       ]
@@ -5229,12 +5238,14 @@
     "_OperationAsk.dispatch": {
       "engines": [
         "azure_durable_task",
+        "hatchet",
         "temporal"
       ],
       "kinds": [
         "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_external_events.py::HatchetExternalEventWaiter.wait",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::TemporalExternalEventWaiter._ask",
         "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_external_events.py::AzureDurableTaskExternalEventWaiter.wait"
       ]
@@ -5242,12 +5253,14 @@
     "_before_park": {
       "engines": [
         "azure_durable_task",
+        "hatchet",
         "temporal"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/azure_durable_task/_external_events.py::<module>"
       ]
@@ -5268,6 +5281,7 @@
         "absurd",
         "azure_durable_task",
         "dbos",
+        "hatchet",
         "pgtask",
         "prefect",
         "temporal"
@@ -5277,6 +5291,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/absurd/_external_events.py::<module>",
