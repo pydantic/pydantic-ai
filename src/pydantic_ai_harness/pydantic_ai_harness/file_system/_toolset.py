@@ -1223,7 +1223,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         )
 
     async def _announced_state(
-        self, scope: _Scope, resolved: str, path: str, *, exists: bool, expected_hash: str | None
+        self, scope: _Scope, resolved: str, path: str, *, entry: FileEntry | None, expected_hash: str | None
     ) -> tuple[str | None, str | None]:
         """The text a listener is shown a write replacing, and the hash the write is then guarded with.
 
@@ -1235,26 +1235,26 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         text is `None` when it cannot be shown: a file the workspace refuses to
         read is announced as headers alone, marked as cut, and written unguarded,
         while an `expected_hash` it cannot check propagates the error; past
-        `MAX_DIFF_SOURCE_CHARS` it would not be diffed. A file past
+        `MAX_DIFF_SOURCE_CHARS` it would not be diffed. A file `entry` shows is past
         `_MAX_READ_FILE_BYTES` is not read: it is announced and written the same way
         as one the workspace refuses to read, and an `expected_hash` for it is refused.
         """
-        if not exists:
+        if entry is None:
             return '', _ABSENT_HASH
-        try:
-            raw = await self._read_guarded(scope, resolved)
-        except WorkspaceReadOnlyError:
-            raise
-        except PermissionError:
-            if expected_hash is not None:
-                raise
-            return None, None
-        if raw is None:
+        if entry.size is not None and entry.size > _MAX_READ_FILE_BYTES:
             if expected_hash is not None:
                 raise ValueError(
                     f'Conflict: file {path!r} is over {_MAX_READ_FILE_BYTES} bytes, too large to check '
                     '`expected_hash` against. Omit `expected_hash` for this file.'
                 )
+            return None, None
+        try:
+            raw = await scope.workspace.read_bytes(resolved)
+        except WorkspaceReadOnlyError:
+            raise
+        except PermissionError:
+            if expected_hash is not None:
+                raise
             return None, None
         current_hash = bytes_hash(raw)
         if expected_hash is not None:
@@ -1326,7 +1326,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             guard = expected_hash if entry is not None else None
             if ctx is not None:
                 old, guard = await self._announced_state(
-                    scope, resolved, path, exists=entry is not None, expected_hash=expected_hash
+                    scope, resolved, path, entry=entry, expected_hash=expected_hash
                 )
                 change = Change.propose(
                     **self._event_location(scope, resolved), operation='write', old=old, new=content
