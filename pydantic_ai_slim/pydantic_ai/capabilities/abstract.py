@@ -378,6 +378,11 @@ class _CapabilityAuthority:
     they make up raises `UserError`, and a `ModelRetry` they raise sends its message as the capability's own text. It
     doesn't cap its tools' return values: review or leave those out yourself.
 
+    A value that isn't an `Authority`, such as an identity provider's login URL in a field of the capability's own
+    named `authority`, counts as `'none'`: what the capability enqueues and its instructions are framed as data, and
+    its `get_toolset` tools are only offered through a gate tool. Give such a field another name to keep the
+    capability at `'operator'`.
+
     For a workspace capability, such as [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], it's also the
     default authority of the workspace's files. A file another capability reads through a workspace carries the
     workspace's authority for that file, capped again by the reader's own `authority`.
@@ -881,7 +886,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         A capability may have an `authority` of its own that means something else, such as a login URL. That says
         nothing about what it can say, so it carries no authority, rather than failing a capability that never
-        enqueues a capability part.
+        enqueues a capability part. That lowers its instructions and the tool definitions from its `get_toolset`
+        too, as for `'none'`.
         """
         authority: Authority = self.authority if self.authority in _AUTHORITIES else 'none'
         ceiling = self._authority_ceiling
