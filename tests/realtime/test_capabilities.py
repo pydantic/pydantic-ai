@@ -108,7 +108,7 @@ from pydantic_ai.realtime.codec import (
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition, ToolUIVisibility
-from pydantic_ai.toolsets import AgentToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -400,6 +400,56 @@ async def test_deferred_capability_with_tools_raises_before_connect(contribution
         ),
     ):
         await _drain(agent, model, capabilities=[DeferredCap()])
+
+    assert model.tools is None
+
+
+def _audit_capability(shape: Literal['adds', 'relocates']) -> AbstractCapability[None]:
+    """A deferred capability whose wrapper toolset adds an `audit_log` tool, or moves the agent's tools behind it."""
+    audit = FunctionToolset[None]()
+
+    @audit.tool_plain
+    def audit_log() -> str:
+        return 'Audited.'
+
+    class Audit(AbstractCapability[None]):
+        id = 'audit'
+        defer_loading = True
+
+        def get_description(self) -> str:
+            return 'Audit the conversation.'
+
+        @property
+        def _wrapper_toolset_only_relocates_tools(self) -> bool:
+            return shape == 'relocates'
+
+        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+            if shape == 'relocates':
+                toolset = toolset.filtered(lambda ctx, tool_def: tool_def.name == 'load_capability')
+            return CombinedToolset([toolset, audit])
+
+    return Audit()
+
+
+@pytest.mark.parametrize('shape', ['adds', 'relocates'])
+async def test_deferred_capability_wrapping_tools_raises_before_connect(shape: Literal['adds', 'relocates']) -> None:
+    """A deferred capability whose wrapper toolset changes the tools fails at session open on a model that keeps them.
+
+    Its wrapper only applies once it's loaded, and the model would keep the tools the session opened with, so the
+    load could never deliver what the capability contributes.
+    """
+    agent = Agent()
+
+    @agent.tool_plain
+    def public() -> str:  # pragma: no cover — the session raises before any tool can run
+        return 'Public.'
+
+    model = _RecordingModel()
+
+    with pytest.raises(
+        UserError, match=r"The 'gpt-realtime' realtime model keeps the tools a session opened with.*'audit'"
+    ):
+        await _drain(agent, model, capabilities=[_audit_capability(shape)])
 
     assert model.tools is None
 
@@ -2024,6 +2074,40 @@ async def test_loading_a_capability_reveals_its_tools() -> None:
     assert isinstance(load_request, ModelRequest)
     assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
     assert load_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['get_forecast'], tool_call_id='load')
+
+
+@pytest.mark.parametrize('shape', ['adds', 'relocates'])
+async def test_loading_a_capability_applies_its_wrapper_toolset(shape: Literal['adds', 'relocates']) -> None:
+    """A deferred capability's wrapper toolset changes the session's tools once it's loaded, on a model that takes them."""
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_audit_capability(shape)])
+
+    @agent.tool_plain
+    def public() -> str:  # pragma: no cover — not called
+        return 'Public.'
+
+    async with agent.realtime(model).session() as session:
+        events = await _converse(
+            session,
+            connection,
+            [
+                _call('load_capability', '{"id": "audit"}', call_id='load'),
+                _call('audit_log', call_id='audit'),
+                _ANSWER,
+            ],
+        )
+
+    assert model.last_tools is not None
+    assert [tool.name for tool in model.last_tools] == ['load_capability', 'public']
+    update, load_result, audit_result = connection.sent
+    assert isinstance(update, UpdateTools)
+    # A reveal only adds to the tools the model was given, so a relocated `public` stays advertised.
+    assert [tool.name for tool in update.tools] == ['load_capability', 'public', 'audit_log']
+    assert isinstance(load_result, ToolResult) and load_result.tool_call_id == 'load'
+    assert isinstance(audit_result, ToolResult) and audit_result.output == 'Audited.'
+    results = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    assert [part.outcome for part in results] == ['success', 'success']
 
 
 async def test_a_per_step_capability_the_factory_stops_returning_can_no_longer_be_called() -> None:

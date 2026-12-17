@@ -251,7 +251,9 @@ reconnect sends them again. The same goes for a `defer_loading=True` tool that
 [tool search](tools.md#tools-revealed-mid-session) finds.
 
 Other models (Gemini Live, Eleven Realtime, and ElevenLabs Agents) keep the tools the session opened
-with, so opening a session there with a `defer_loading=True` capability that contributes tools raises
+with, so opening a session there with a `defer_loading=True` capability that contributes tools, or
+that wraps the toolset (as [code mode](../harness/code-mode.md) does) and so only changes the tools
+once it's loaded, raises
 [`UserError`][pydantic_ai.exceptions.UserError] before connecting, since accepting it would silently
 provide less than requested. A capability the [seeded](history.md#seeding-a-session) history already
 loaded is exempt on every model: its tools are sent when the session opens. No model turns on a native
