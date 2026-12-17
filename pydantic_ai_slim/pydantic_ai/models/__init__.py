@@ -4596,31 +4596,26 @@ async def _download_within_request_budget(url: str, *, allow_local: bool) -> htt
         return await safe_download(url, allow_local=allow_local, max_bytes=_MAX_FILE_URL_DOWNLOAD_BYTES)
 
     async with budget.shared_lock if budget.shared_lock is not None else nullcontext():
-        return await _download_within(budget, url, allow_local=allow_local)
-
-
-async def _download_within(budget: _DownloadBudget, url: str, *, allow_local: bool) -> httpx2.Response:
-    """Download `url` within the per-file limit and what is left of `budget`."""
-    # Reserved before the download and the unused part refunded after, so downloads running at the same time can't
-    # each claim what is left. Each reservation takes up to the per-file limit, so more downloads in flight at once
-    # than the total holds per-file limits are refused however small they are: no model downloads concurrently, and
-    # a shared total downloads one at a time.
-    max_bytes = min(_MAX_FILE_URL_DOWNLOAD_BYTES, budget.remaining)
-    budget.remaining -= max_bytes
-    downloaded = 0
-    try:
-        response = await safe_download(url, allow_local=allow_local, max_bytes=max_bytes)
-        downloaded = len(response.content)
-    except _DownloadTooLargeError as e:
-        if max_bytes == _MAX_FILE_URL_DOWNLOAD_BYTES:
-            raise
-        raise ValueError(
-            f'File URL downloads for one model request exceed the total of {_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES} bytes; '
-            'pass large files as `BinaryContent` instead.'
-        ) from e
-    finally:
-        budget.remaining += max_bytes - downloaded
-    return response
+        # Reserved before the download and the unused part refunded after, so downloads running at the same time
+        # can't each claim what is left. Each reservation takes up to the per-file limit, so more downloads in flight
+        # at once than the total holds per-file limits are refused however small they are: no model downloads
+        # concurrently, and a shared total downloads one at a time.
+        max_bytes = min(_MAX_FILE_URL_DOWNLOAD_BYTES, budget.remaining)
+        budget.remaining -= max_bytes
+        downloaded = 0
+        try:
+            response = await safe_download(url, allow_local=allow_local, max_bytes=max_bytes)
+            downloaded = len(response.content)
+        except _DownloadTooLargeError as e:
+            if max_bytes == _MAX_FILE_URL_DOWNLOAD_BYTES:
+                raise
+            raise ValueError(
+                f'File URL downloads for one model request exceed the total of {_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES} bytes; '
+                'pass large files as `BinaryContent` instead.'
+            ) from e
+        finally:
+            budget.remaining += max_bytes - downloaded
+        return response
 
 
 @overload
