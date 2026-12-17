@@ -56,7 +56,7 @@ GUARDED_HTTP_CLIENTS = frozenset(
 
 # A guarded call is built from an import binding or an unimported name. For a top-level package the module
 # root is spelled out in the import or in the call itself. For a package we scan, a relative import can hide
-# the package prefix, but the last part of the guarded name is always spelled out: in the ``from ... import``
+# the package prefix, but the last part of the guarded name is always spelled out: in the `from ... import`
 # or as the call's attribute.
 _GUARDED_CLIENT_TEXT_HINTS = tuple(
     sorted(
@@ -151,7 +151,7 @@ def _dotted(node: ast.AST, modules: dict[str, str], names: dict[str, str]) -> st
 
 
 def _calls(path: Path, package_parts: tuple[str, ...], source: str | None = None) -> set[str]:
-    """Every dotted name this module calls, optionally using an already-read ``source``."""
+    """Every dotted name this module calls, optionally using an already-read `source`."""
     # Python's parser NFKC-normalizes identifiers before building the AST, so a fullwidth spelling of a guarded
     # name resolves to its ASCII form. Normalizing the whole source here would also rewrite string literals.
     tree = ast.parse(source if source is not None else path.read_text(encoding='utf-8'), filename=str(path))
@@ -166,13 +166,16 @@ def _calls(path: Path, package_parts: tuple[str, ...], source: str | None = None
 
 
 def _may_create_guarded_client(source: str) -> bool:
-    """Whether this module's text can possibly produce a call in ``GUARDED_HTTP_CLIENTS``.
+    """Whether this module's text can possibly produce a call in `GUARDED_HTTP_CLIENTS`.
 
     Every guarded call is built from an import binding or an unimported name. A top-level module root is
     spelled out in the import or in the call; a relative import can hide our package prefix, but the final
-    component of the guarded name is always spelled out in the ``from ... import`` or as the call's attribute.
+    component of the guarded name is always spelled out in the `from ... import` or as the call's attribute.
     Python also NFKC-normalizes identifiers, so a non-ASCII spelling of a watched name can resolve to a
     guarded call; normalize non-ASCII sources before giving up.
+
+    A call built dynamically (`getattr`, `importlib`, `exec`) spells out no guarded name and is outside
+    `_calls()`'s import-and-attribute resolution too, so this filter does not change whether it is found.
     """
     if any(hint in source for hint in _GUARDED_CLIENT_TEXT_HINTS):
         return True
