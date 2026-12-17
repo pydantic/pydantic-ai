@@ -285,7 +285,7 @@ class EagerCoordinator(Generic[AgentDepsT]):
     ) -> None:
         """Feed a streamed call's queued statements in program order."""
         try:
-            while call.queue and call.error is None:
+            while call.queue and call.error is None and not _cancel_requested():
                 source = call.queue.popleft()
                 feed_ctx = replace(ctx, tool_call_id=call.tool_call_id, tool_name=RUN_CODE_TOOL_NAME)
                 try:
@@ -294,6 +294,10 @@ class EagerCoordinator(Generic[AgentDepsT]):
                 except Exception as error:
                     call.error = error
                     call.queue.clear()
+            if _cancel_requested():
+                # A sequential nested tool runs in this task and can swallow its cancellation, so the pump stops
+                # here, still cancelled.
+                raise asyncio.CancelledError
         except asyncio.CancelledError:
             # Anything holding the run's registry can cancel the pump, not just `discard`. The statement it was
             # running and those queued behind it are lost, so no later pump may continue past them: `drain`
@@ -332,6 +336,12 @@ class EagerCoordinator(Generic[AgentDepsT]):
         self.run_step = None
         self.first_tool_part_index = None
         return stopped
+
+
+def _cancel_requested() -> bool:
+    """Whether the running task was cancelled, even if the code it awaited swallowed the cancellation."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 @dataclass

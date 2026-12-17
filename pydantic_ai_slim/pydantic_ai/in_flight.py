@@ -183,7 +183,7 @@ class InFlightWork(Generic[T]):
         The work settled as cancelled when the timeout passed, so nothing waits for it any more. It stops being
         abandoned once its task stops, and whatever the task returns or raises then is dropped.
         """
-        return self._abandoned_task is not None
+        return self._abandoned_task is not None and not self._abandoned_task.done()
 
     async def wait(self) -> None:
         """Wait until the work has settled: finished, failed or been cancelled. Never raises the work's error.

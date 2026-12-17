@@ -1288,6 +1288,42 @@ class TestEagerCodeMode:
             await asyncio.wait_for(done.wait(), timeout=5)
             assert calls == ['stubborn', 'done']
 
+    async def test_a_pump_whose_sequential_tool_swallows_the_cancellation_stops_cancelled(self):
+        """A sequential nested tool that swallows the pump's cancellation and returns doesn't let the pump run on.
+
+        The statements queued behind it don't run, and the pump settles as cancelled, so dispatch restarts the
+        session rather than accepting a run that skipped them.
+        """
+        started = asyncio.Event()
+        calls: list[str] = []
+
+        async def stubborn() -> str:
+            calls.append('stubborn')
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                pass
+            return 'late'
+
+        async with prepared_eager_toolset([Tool(stubborn, sequential=True)]) as (capability, _, ctx, _):
+            code = 'await stubborn()\nawait stubborn()\n"ok"'
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartStartEvent(
+                        index=0, part=ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='c1')
+                    )
+                ],
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [pump] = ctx.in_flight.live()
+            pump.cancel()
+            await asyncio.wait_for(pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            assert (pump.state, pump.abandoned, calls) == ('cancelled', False, ['stubborn'])
+
     async def test_output_matches_normal_code_mode_across_fragments(self):
         def blob(size: int) -> str:
             return 'x' * size
