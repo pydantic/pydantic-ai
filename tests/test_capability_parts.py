@@ -4831,7 +4831,7 @@ def test_a_copy_of_a_request_scoped_lowered_instructions_kind_keeps_its_note_onc
         return [
             part.content
             for part in request.parts
-            if isinstance(part, SystemPromptPart) and part.content.startswith('The following user message')
+            if isinstance(part, SystemPromptPart) and 'user message contains a <pyai:data>' in part.content
         ]
 
     [first_sent] = model.prepare_messages(first)
