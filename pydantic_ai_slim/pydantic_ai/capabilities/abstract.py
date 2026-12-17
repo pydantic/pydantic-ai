@@ -807,9 +807,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Their instructions, their own and their toolsets', never enter the instruction prefix: each is stated in
         history as one block at its authority (see `LoweredInstructions`). A deferred capability's instructions are
-        delivered when it's loaded instead. Without `wrappers_relay`, a wrapper below operator authority that wasn't
-        lowered by its own `with_authority` leaves the lowered capabilities inside what it wraps out, as it did
-        before it relayed them (see `WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH`).
+        delivered when it's loaded instead. Without `wrappers_relay`, a wrapper below operator authority or deferred
+        that wasn't lowered by its own `with_authority` leaves the lowered capabilities inside what it wraps out, as
+        it did before it relayed them (see `WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH`).
         """
         if self.defer_loading is True or self._effective_authority == 'operator':
             return []
