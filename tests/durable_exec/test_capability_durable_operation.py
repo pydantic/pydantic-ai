@@ -4313,6 +4313,9 @@ async def test_deferred_wrapper_gate_is_a_replay_patch(
 
     The run asks the patch once its capabilities are resolved. Recorded before it, the wrapper's own tools are offered
     and run before the load, and a wrapper that relocates the agent's tools does so before the load, as they did.
+
+    Not a VCR test: it observes the patch an engine is asked and the tools offered in-process, with no provider exchange
+    to record.
     """
     group = CombinedCapability([capability], id='group', description='Group.', defer_loading=True)
     agent = _wrapper_tool_agent(
@@ -4328,7 +4331,10 @@ async def test_deferred_wrapper_gate_is_a_replay_patch(
 
 
 async def test_deferred_wrapper_gate_is_asked_only_with_a_deferred_wrapper() -> None:
-    """A run without a deferred capability that can wrap the toolset records no patch marker."""
+    """A run without a deferred capability that can wrap the toolset records no patch marker.
+
+    Not a VCR test: it observes the patches an engine is asked in-process, with no provider exchange to record.
+    """
     agent = _wrapper_tool_agent(
         AddsWrapperTool(),
         CombinedCapability([AbstractCapability[None]()], id='group', description='Group.', defer_loading=True),
