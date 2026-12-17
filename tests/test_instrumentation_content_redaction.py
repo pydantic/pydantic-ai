@@ -1654,7 +1654,14 @@ async def test_no_content_reaches_telemetry_from_a_realtime_session(
         ]
     )
     history: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart(content=SECRETS[seed])]),
+        ModelRequest(
+            parts=[
+                UserPromptPart(content=SECRETS[seed]),
+                StatePart(
+                    key='ui', content=SECRETS['state'], source=UserSource(), capability_id='state-tenant.example'
+                ),
+            ]
+        ),
         ModelResponse(parts=[TextPart('earlier reply')]),
     ]
     agent = Agent(capabilities=[Instrumentation(settings=settings)])
@@ -1682,9 +1689,12 @@ async def test_no_content_reaches_telemetry_from_a_realtime_session(
             'model_settings',
             'toolset_instructions',
             'capability_instruction',
+            'state',
             seed,
         },
     )
+    # The statement's capability isn't the session's, so nothing says its id wasn't taken from an MCP server's URL.
+    assert not any('state-tenant' in _span_text(span) for span in exporter.get_finished_spans())
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -2096,8 +2106,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
         f'`test_no_content_reaches_telemetry_from_a_realtime_session`. {_TOOL_DEFINITIONS_BY_DESIGN}',
     ),
     ('realtime', 'capabilities'): Swept(
-        channels=('capability_instruction',),
-        reason="A capability's instructions, in `test_no_content_reaches_telemetry_from_a_realtime_session`.",
+        channels=('capability_instruction', 'state'),
+        reason="A capability's instructions, and a seeded statement of state, in "
+        '`test_no_content_reaches_telemetry_from_a_realtime_session`.',
     ),
     ('realtime', 'user_id'): NotExported(
         _probe_realtime_user_id,

@@ -541,6 +541,45 @@ async def test_seeded_state_from_a_capability_the_session_lacks_is_masked() -> N
     )
 
 
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+async def test_seeded_state_from_the_sessions_own_url_derived_mcp_capability_is_masked() -> None:
+    """A seeded statement whose id the session's own MCP capability took from its server's URL is masked in both spans."""
+    server = FastMCP('test')
+
+    @server.tool
+    def ping() -> str:
+        return 'pong'
+
+    settings, exporter = _settings(include_content=False)
+    capability = MCP('https://state-tenant.example/mcp', native=False, local=server)
+    assert capability.id == 'state-tenant.example'
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Check the status.'),
+                StatePart(key='status', content='ok', source=OperatorSource(), capability_id=capability.id),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    agent: Agent[None, str] = Agent(capabilities=[capability, Instrumentation(settings=settings)])
+    async with agent.realtime(
+        _Model(_Connection([OutputTranscript(text='done', is_final=True), ResponseDone()])), message_history=history
+    ).session() as session:
+        _ = [e async for e in session]
+
+    exported = {
+        span.name: str(span.attributes[key])
+        for span in exporter.get_finished_spans()
+        if span.attributes
+        for key in ('gen_ai.input.messages', 'pydantic_ai.all_messages')
+        if key in span.attributes
+    }
+    assert set(exported) == {'chat gpt-realtime', 'invoke_agent agent'}
+    for attribute in exported.values():
+        assert 'state-tenant' not in attribute and '[REDACTED]' in attribute
+
+
 async def test_nested_agent_run_nests_under_session_span() -> None:
     settings, exporter = _settings()
     sub = Agent(TestModel())

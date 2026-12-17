@@ -214,17 +214,8 @@ class SessionInstrumentation:
         # `logfire.json_schema` entry marks the attribute as a JSON array so the Logfire UI
         # deserializes and renders it as a conversation rather than as a string.
         if messages:
-            mcp_url_ids = (
-                frozenset(model_request_telemetry_url_ids(self.model_request_parameters))
-                if self.model_request_parameters is not None
-                else frozenset[str]()
-            )
             attributes['pydantic_ai.all_messages'] = safe_to_json(
-                settings.messages_to_otel_messages(
-                    messages,
-                    mcp_url_ids=mcp_telemetry_history_ids(messages, mcp_url_ids)
-                    | unowned_state_capability_ids(messages, capability_ids),
-                )
+                settings.messages_to_otel_messages(messages, mcp_url_ids=self._withheld_ids(messages, capability_ids))
             ).decode()
             if new_message_index is not None:
                 attributes['pydantic_ai.new_message_index'] = new_message_index
@@ -309,6 +300,18 @@ class SessionInstrumentation:
             kind=SpanKind.CLIENT,
         )
 
+    def _withheld_ids(self, messages: list[ModelMessage], capability_ids: Iterable[str]) -> frozenset[str]:
+        """The ids the session's spans withhold from `messages`.
+
+        Those are the session's URL-derived MCP ids, the MCP names in `messages`, whose provenance is lost, and the ids
+        of state statements from capabilities not in `capability_ids` (see `unowned_state_capability_ids`).
+        """
+        parameters = self.model_request_parameters
+        mcp_url_ids = (
+            frozenset(model_request_telemetry_url_ids(parameters)) if parameters is not None else frozenset[str]()
+        )
+        return mcp_telemetry_history_ids(messages, mcp_url_ids) | unowned_state_capability_ids(messages, capability_ids)
+
     def end_chat_span(
         self,
         response_id: str,
@@ -337,7 +340,7 @@ class SessionInstrumentation:
                 response,
                 span,
                 self.model_request_parameters,
-                withheld_ids=unowned_state_capability_ids(input_messages, capability_ids),
+                withheld_ids=self._withheld_ids(input_messages, capability_ids),
             )
             span.set_attributes(
                 response_attributes(response, response.model_name or self.model_name, price_calculation)
