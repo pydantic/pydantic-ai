@@ -262,7 +262,7 @@ class _AnsweredBy(AbstractCapability[None]):
 async def test_oversized_new_tool_call_is_refused_before_it_runs(provider: str) -> None:
     """Not a VCR test: a 3.5 MB call would make an unwieldy cassette; `responses` records every replayed call's size.
 
-    Only OpenAI rejects a string over the limit, so only its call is refused; Anthropic's runs as sent.
+    Pax refuses only an OpenAI or Codex call; Anthropic's runs as sent.
     """
     limit = ClampOversizedParts[None]().max_part_chars
     assert limit is not None
