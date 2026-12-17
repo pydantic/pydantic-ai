@@ -202,8 +202,14 @@ class Skills(AbstractCapability[AgentDepsT]):
     _lowered_names: frozenset[str] | None = field(default=None, init=False, repr=False, compare=False)
     """The skills below `'operator'` authority this run's copy offers, as `for_run` found them; `None` outside a run."""
 
+    _user_skills: tuple[tuple[str, str, WorkspaceSource], ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
+    """Each skill at `'user'` authority this run's copy lists, as its name, listing content and source."""
+
     _listings: KeptParts[SkillListingPart] | None = field(default=None, init=False, repr=False, compare=False)
-    """The listing of each skill at `'user'` authority this run's copy offers, kept in the conversation."""
+    """The listings of `_user_skills`, kept in the conversation. Built at the run's first request rather than in
+    `for_run`, so the parts' timestamps come from a durable engine's clock."""
 
     _runs: WeakValueDictionary[str, Skills[AgentDepsT]] = field(init=False, repr=False, compare=False)
     """Each live run's copy by run ID, shared with the copies, so the shared toolset finds the run's lowered names."""
@@ -516,16 +522,23 @@ class Skills(AbstractCapability[AgentDepsT]):
             if self.is_bundled_default() and not ctx.workspace.attached:
                 return CombinedCapability([])  # Leave workspace validation to Coder.
             require_workspace(ctx.workspace, 'Skills', ctx.messages)
-        entries, skipped = await self._read(ctx.workspace, operator_wins=await _operator_wins(ctx))
+        operator_wins = await _operator_wins(ctx)
+        entries, skipped = await self._read(ctx.workspace, operator_wins=operator_wins)
         self._report_skipped(ctx, entries, skipped)
-        return self._offer(entries, await _lowered(entries), ctx.run_id)
+        return self._offer(entries, await _lowered(entries), ctx.run_id, list_user_skills=operator_wins)
 
     def _offer(
-        self, entries: dict[str, _Entry], lowered: Mapping[str, WorkspaceSource], run_id: str | None
+        self,
+        entries: dict[str, _Entry],
+        lowered: Mapping[str, WorkspaceSource],
+        run_id: str | None,
+        *,
+        list_user_skills: bool,
     ) -> AbstractCapability[AgentDepsT]:
         """One deferred capability per `'operator'` skill, plus this capability's run copy for the `lowered` ones.
 
-        The run copy lists the skills at `'user'` authority in the conversation.
+        With `list_user_skills`, the run copy lists the skills at `'user'` authority in the conversation. A durable
+        run recorded before that listing replays without it, so its recorded steps still match.
         """
         invocable = [entry for entry in entries.values() if entry.skill.model_invocable]
         trusted = [entry for entry in invocable if entry.skill.name not in lowered]
@@ -538,18 +551,12 @@ class Skills(AbstractCapability[AgentDepsT]):
         run = replace_no_init(self)
         run._offers_untrusted = True
         run._lowered_names = frozenset(entry.skill.name for entry in invocable if entry.skill.name in lowered)
-        run._listings = KeptParts(
-            [
-                SkillListingPart(
-                    content=f'{entry.skill.name}: {catalog_description(entry.skill)}',
-                    source=source,
-                    skill=entry.skill.name,
-                )
+        if list_user_skills:
+            run._user_skills = tuple(
+                (entry.skill.name, f'{entry.skill.name}: {catalog_description(entry.skill)}', source)
                 for entry in invocable
                 if (source := lowered.get(entry.skill.name)) is not None and source.authority == 'user'
-            ],
-            key=lambda part: part.skill,
-        )
+            )
         if run_id is not None:
             self._runs[run_id] = run
         # Its own id, the one its toolset has: a wrapper such as `PrefixTools` carries this capability's id, and
@@ -594,8 +601,16 @@ class Skills(AbstractCapability[AgentDepsT]):
 
         A conversation lists a skill once, again when its listing changed, and again after a compaction dropped it.
         """
-        # `for_run` returns this capability only as the run's copy, with its listings, so no other copy gets this hook.
-        assert self._listings is not None, 'only the copy `for_run` makes takes part in a run'
+        # `for_run` returns this capability only as the run's copy, so no other copy gets this hook.
+        assert self._offers_untrusted, 'only the copy `for_run` makes takes part in a run'
+        if self._listings is None:
+            self._listings = KeptParts(
+                [
+                    SkillListingPart(content=content, source=source, skill=name)
+                    for name, content, source in self._user_skills
+                ],
+                key=lambda part: part.skill,
+            )
         self._listings.enqueue_missing(ctx)
         return request_context
 

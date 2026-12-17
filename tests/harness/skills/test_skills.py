@@ -9,7 +9,7 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
 import anyio.to_thread
 import pytest
@@ -26,12 +26,11 @@ from pydantic_ai.durable_exec import WorkspaceCall
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     CompactionPart,
+    DataCapabilityPart,
     InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
-    ModelRequestPart,
     ModelResponse,
-    ModelResponsePart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -52,7 +51,6 @@ from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.skills import DuplicateNames, Skills, SkippedSkill
-from pydantic_ai_harness.skills._parts import SkillListingPart, SkillPart
 from tests.harness._authority import untrusted
 from tests.harness._bundled_skills import shrink_bundled_skills_budget
 from tests.harness._recording_durability import RecordingDurability
@@ -872,11 +870,14 @@ def _recording(*calls: ToolCallPart) -> tuple[FunctionModel, list[ModelRequest],
     return FunctionModel(respond), requests, tool_defs
 
 
-_PartT = TypeVar('_PartT', bound=ModelRequestPart | ModelResponsePart)
-
-
-def _parts_of(messages: Sequence[ModelMessage], kind: type[_PartT]) -> list[_PartT]:
-    return [part for message in messages for part in message.parts if isinstance(part, kind)]
+def _parts_of(messages: Sequence[ModelMessage], kind: str) -> list[DataCapabilityPart[str]]:
+    """The data parts of the public `kind`, such as `'skills.listing'`, in `messages`."""
+    return [
+        part
+        for message in messages
+        for part in message.parts
+        if isinstance(part, DataCapabilityPart) and part.kind == kind
+    ]
 
 
 class TestUserLevelSkills:
@@ -934,12 +935,12 @@ class TestUserLevelSkills:
         )
         assert result_at < skill_at
         messages = result.all_messages()
-        listing = _parts_of(messages, SkillListingPart)
-        loaded = _parts_of(messages, SkillPart)
+        listing = _parts_of(messages, 'skills.listing')
+        loaded = _parts_of(messages, 'skills.skill')
         [entry] = listing
         assert isinstance(entry.source, WorkspaceSource)
-        assert (entry.skill, entry.source.authority, entry.source.path) == ('alpha', 'user', 'SKILL.md')
-        assert [(part.skill, part.source.authority) for part in loaded] == [('alpha', 'user')]
+        assert (entry.content, entry.source.authority, entry.source.path) == ('alpha: Alpha help.', 'user', 'SKILL.md')
+        assert [part.source.authority for part in loaded] == ['user']
         assert all(isinstance(part.source, WorkspaceSource) for part in loaded)
 
     async def test_a_user_skill_is_listed_once_per_conversation(self, tmp_path: Path) -> None:
@@ -950,12 +951,12 @@ class TestUserLevelSkills:
 
         first = await agent.run('go')
         second = await agent.run('again', message_history=first.all_messages())
-        assert len(_parts_of(second.all_messages(), SkillListingPart)) == 1
+        assert len(_parts_of(second.all_messages(), 'skills.listing')) == 1
 
         # A changed description is listed again, appended rather than rewriting the earlier listing.
         (tmp_path / 'skills' / 'alpha' / 'SKILL.md').write_text('---\ndescription: New help.\n---\n\nBody.\n')
         third = await agent.run('more', message_history=second.all_messages())
-        assert [part.content for part in _parts_of(third.all_messages(), SkillListingPart)] == [
+        assert [part.content for part in _parts_of(third.all_messages(), 'skills.listing')] == [
             'alpha: Alpha help.',
             'alpha: New help.',
         ]
@@ -971,9 +972,9 @@ class TestUserLevelSkills:
         second = await agent.run('again', message_history=compacted)
 
         # The summary replaces the listing the model saw, so it's listed again, after the summary.
-        listings = _parts_of(second.all_messages(), SkillListingPart)
+        listings = _parts_of(second.all_messages(), 'skills.listing')
         assert [part.content for part in listings] == ['alpha: Alpha help.', 'alpha: Alpha help.']
-        assert _parts_of(post_compaction_window(second.all_messages()), SkillListingPart) == listings[1:]
+        assert _parts_of(post_compaction_window(second.all_messages()), 'skills.listing') == listings[1:]
 
     async def test_each_skill_takes_its_own_tier(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'skills', 'own', description='Own help.', body='Own directions.')
@@ -1009,7 +1010,7 @@ class TestUserLevelSkills:
             '<skill_listing>mine: Mine help.</skill_listing>',
             f'<skill>\n{_loaded(library, "mine", "Mine directions.")}\n</skill>',
         ]
-        assert [part.skill for part in _parts_of(result.all_messages(), SkillListingPart)] == ['mine']
+        assert [part.content for part in _parts_of(result.all_messages(), 'skills.listing')] == ['mine: Mine help.']
 
     async def test_a_none_workspace_lists_nothing_in_the_conversation(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.')
@@ -1018,8 +1019,8 @@ class TestUserLevelSkills:
         result = await Agent(model, capabilities=[Skills('skills')]).run('go', workspace=untrusted(tmp_path))
 
         assert _framed(requests) == []
-        assert _parts_of(result.all_messages(), SkillListingPart) == []
-        assert _parts_of(result.all_messages(), SkillPart) == []
+        assert _parts_of(result.all_messages(), 'skills.listing') == []
+        assert _parts_of(result.all_messages(), 'skills.skill') == []
         assert _tool_results(requests) == [_loaded(tmp_path.resolve() / 'skills', 'alpha')]
 
     async def test_operator_skills_render_as_before(self, tmp_path: Path) -> None:
@@ -1033,7 +1034,7 @@ class TestUserLevelSkills:
         assert requests[0].instructions == _catalog('- alpha: Alpha help.')
         assert sorted({tool.name for tool in tool_defs}) == ['load_capability']
         assert _framed(requests) == []
-        assert _parts_of(result.all_messages(), SkillListingPart) == []
+        assert _parts_of(result.all_messages(), 'skills.listing') == []
         statements = [
             part.content for part in requests[-1].parts if isinstance(part, SystemPromptPart | UserPromptPart)
         ]
@@ -1150,6 +1151,21 @@ class TestNameClashAuthority:
             if isinstance(call, WorkspaceCall) and call.method == 'realpath'
         ]
         assert (f'{root}/team/review' in resolved) is not recorded_before
+
+    @pytest.mark.parametrize('recorded_before', [False, True], ids=['new', 'recorded-before'])
+    async def test_a_durable_run_recorded_before_the_rule_replays_without_user_listings(
+        self, tmp_path: Path, recorded_before: bool
+    ) -> None:
+        # The listing is a new enqueued part, which a durable engine may record as its own step.
+        _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.')
+        durability = _PatchAnswering(patched=not recorded_before)
+        workspace = LocalWorkspace(tmp_path, authority='user')
+        agent = Agent(TestModel(call_tools=[]), name='skills', capabilities=[Skills('skills'), workspace, durability])
+
+        result = await agent.run('go')
+
+        listings = [part.content for part in _parts_of(result.all_messages(), 'skills.listing')]
+        assert listings == ([] if recorded_before else ['alpha: Alpha help.'])
 
     @pytest.mark.parametrize('lowered', ['.agents/skills', '.claude/skills'])
     async def test_an_operator_skill_wins_in_coders_bundled_folders(self, tmp_path: Path, lowered: str) -> None:

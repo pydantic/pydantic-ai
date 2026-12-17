@@ -6,7 +6,7 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
 import pytest
 from inline_snapshot import snapshot
@@ -16,11 +16,10 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ProcessHistory, on_event
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    DataCapabilityPart,
     ModelMessage,
     ModelRequest,
-    ModelRequestPart,
     ModelResponse,
-    ModelResponsePart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -50,7 +49,6 @@ from pydantic_ai_harness.sub_agents import (
     TaskControl,
 )
 from pydantic_ai_harness.sub_agents._disk import ParsedAgent, parse_agent_markdown
-from pydantic_ai_harness.sub_agents._parts import SubAgentDefinitionPart, SubAgentListingPart
 from tests.harness.conftest import Instrumented
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS
 from tests.harness.sub_agents.test_task_control import call, scripted, text as reply
@@ -783,11 +781,14 @@ def _delegating(seen: _Seen, agent_name: str | None) -> tuple[FunctionModel, Fun
     return FunctionModel(parent), FunctionModel(child)
 
 
-_PartT = TypeVar('_PartT', bound=ModelRequestPart | ModelResponsePart)
-
-
-def _parts_of(messages: Sequence[ModelMessage], kind: type[_PartT]) -> list[_PartT]:
-    return [part for message in messages for part in message.parts if isinstance(part, kind)]
+def _parts_of(messages: Sequence[ModelMessage], kind: str) -> list[DataCapabilityPart[str]]:
+    """The data parts of the public `kind`, such as `'sub_agents.listing'`, in `messages`."""
+    return [
+        part
+        for message in messages
+        for part in message.parts
+        if isinstance(part, DataCapabilityPart) and part.kind == kind
+    ]
 
 
 _RESEARCHER = '---\nname: researcher\ndescription: Researches topics.\n---\nYou research. Cite sources.'
@@ -852,8 +853,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             '<agent_message>Look up X.</agent_message>',
             '<agent_definition>You research. Cite sources.</agent_definition>',
         ]
-        [listing] = _parts_of(result.all_messages(), SubAgentListingPart)
-        assert (listing.agent_name, listing.source.authority) == ('researcher', 'user')
+        [listing] = _parts_of(result.all_messages(), 'sub_agents.listing')
+        assert (listing.content, listing.source.authority) == ('researcher: Researches topics.', 'user')
         assert isinstance(listing.source, WorkspaceSource)
 
     async def test_user_definition_precedes_a_plain_user_task(self, tmp_path: Path) -> None:
@@ -886,10 +887,11 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             and any(isinstance(part, UserPromptPart) and part.content == 'Look up X.' for part in message.parts)
         ]
         # The model gets the definition as its own part, or already framed into a user part when the run renders it.
+        definitions = _parts_of([request], 'sub_agents.definition')
         definition = next(
             index
             for index, part in enumerate(request.parts)
-            if isinstance(part, SubAgentDefinitionPart)
+            if part in definitions
             or any('<agent_definition>' in text for text in _framed([ModelRequest(parts=[part])]))
         )
         task = next(
@@ -972,7 +974,7 @@ Available sub-agents:
 A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
 """)
         assert _framed(seen.parent[-1]) == []
-        assert _parts_of(result.all_messages(), SubAgentListingPart) == []
+        assert _parts_of(result.all_messages(), 'sub_agents.listing') == []
         [child_request] = seen.child[0]
         assert isinstance(child_request, ModelRequest)
         assert child_request.instructions == f'You research. Cite sources.\n\n{AGENT_TASK_INSTRUCTIONS}'
@@ -1045,7 +1047,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         second = await agent.run('again', message_history=first.all_messages())
 
         # Without a description, it's listed by name alone.
-        assert [part.content for part in _parts_of(second.all_messages(), SubAgentListingPart)] == ['helper']
+        assert [part.content for part in _parts_of(second.all_messages(), 'sub_agents.listing')] == ['helper']
 
 
 class TestUserDefinitionTelemetry:
