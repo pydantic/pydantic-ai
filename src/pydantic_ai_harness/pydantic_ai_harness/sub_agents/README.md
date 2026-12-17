@@ -66,10 +66,8 @@ A delegate's name, used by the parent model and in the prompt listing, is the ag
 - **The workspace is inherited**, unless `workspace_resolver` selects another directory. Parent read-only restrictions still apply.
 - **Usage is shared by default.** Each sub-agent run gets the parent's `usage`, so token usage aggregates and a parent `usage_limits` applies across the whole agent tree. Set `forward_usage=False` to give each sub-agent run its own accounting.
 - **The parent's tools are not passed on.** A sub-agent runs with its own tools. To delegate to an agent with all of the parent's tools and capabilities, use `include_self=True` (see below).
-- **Capabilities can be shared.** `shared_capabilities` apply to every sub-agent run, for example a common guardrail, memory, or planning capability, without rebuilding each `Agent`.
+- **Capabilities can be shared.** `shared_capabilities` apply to every sub-agent run, for example a common guardrail, memory, or planning capability, without rebuilding each `Agent`. The managed layer of the parent run's [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/#limits-from-outside-the-run), its `max_mode` and `managed_rules`, reaches every sub-agent run without being shared, durable ones included. While it applies, a delegation to a remote sub-agent is refused, since it can't be held to it.
 - **Sub-agent events can be streamed.** An `event_stream_handler` is forwarded to each sub-agent run, so its model-streaming and tool events reach the caller. The handler receives the sub-agent's own `RunContext`.
-
-`inherit_tools=True` is deprecated and emits a `HarnessDeprecationWarning`. It adds the parent agent's own tools (from `tools=` or `toolsets=`, minus the delegate tool) to each sub-agent run, but not the tools from the parent's capabilities. Instead, bind the tools an explicit sub-agent needs to its `Agent`, use `include_self=True`, or give disk-loaded agents tools with a `tool_resolver`.
 
 ## What a sub-agent is told
 
@@ -103,8 +101,8 @@ agent = Agent(
 - **Only what is bound to the `Agent` carries over.** Capabilities, toolsets, instructions, and model settings passed to the parent's `run()` do not reach the delegate. Passing `SubAgents(include_self=True)` itself to `run()` raises a `UserError` when the run starts, since the delegate would come up without it.
 - **Delegation depth is capped.** The delegate has `delegate_task` too, so `max_depth` (default `3`, counting the top-level run) bounds the tree: the top-level run delegates, its delegates delegate once more, and a run at the limit gets neither `delegate_task` nor the sub-agent listing. The limit applies to every delegation through `SubAgents`, including explicit rosters.
 - **Delegates inherit everything, including what may not suit a sub-task.** An `AskUser` capability bound to the agent can prompt the user from inside a delegation. The delegate returns the agent's own `output_type`, rendered with `str()`; a run that ends with [`DeferredToolRequests`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/) or [`PendingModelResponse`](https://pydantic.dev/docs/ai/core-concepts/batch/#ending-a-run-while-it-waits) returns a steering message instead (see [Failure handling](#failure-handling)), unless `forward_deferred_calls=True` passes its deferred tool calls to the caller (see [Approving a delegate's tool calls](#approving-a-delegates-tool-calls)).
-- The deprecated `inherit_tools` does not apply to `self`, whose tools are already the parent's. The name `self` is reserved: an explicit delegate with that name is an error, and a disk definition with that name is skipped with a warning.
-- **On Temporal, `agent_folders` is not supported.** Disk-loaded sub-agents add a toolset at run time, which Temporal refuses, so leave `agent_folders` unset. With `include_self=True`, `delegate_task` runs in the workflow so delegations to `self` record the child's model requests and tools as activities (register any `Model` instance from `models` with `TemporalDurability(models=...)`), and delegations to other agents run in the `delegate` capability activity (which carries the parent run's model across). Without `include_self`, delegations run in a tool activity, or in a child workflow when you opt in (see [Delegates as child workflows](#delegates-as-child-workflows)); neither has the parent run's model, so a delegate needs a model of its own (or, in an activity, a `models` option); see [delegation on Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#harness-workspace-capabilities).
+- The name `self` is reserved: an explicit delegate with that name is an error, and a disk definition with that name is skipped with a warning.
+- **On Temporal, `agent_folders` is not supported.** Disk-loaded sub-agents add a toolset at run time, which Temporal refuses, so leave `agent_folders` unset. With `include_self=True`, `delegate_task` runs in the workflow so delegations to `self` record the child's model requests and tools as activities (register any `Model` instance from `models` with `TemporalDurability(models=...)`), and delegations to other agents run in the `delegate` capability activity (which carries the parent run's model across). Without `include_self`, delegations run in a tool activity, or in a child workflow when you opt in (see [Delegates as child workflows](#delegates-as-child-workflows)); neither has the parent run's model, so a delegate needs a model of its own (or, in an activity, a `models` option); see [delegation on Temporal](https://pydantic.dev/docs/ai/harness/temporal/#harness-workspace-capabilities).
 
 ## Per-delegate run controls
 
@@ -287,10 +285,10 @@ The next run resumes the sub-agent from its own history with those answers, so t
 
 | Event | Dispatch | When | Payload |
 |---|---|---|---|
-| `DelegationStartedEvent` | stream | a delegation passed every check and the child run is about to start | `agent_name`, `task`, `truncated`, `model` (the menu key, or `None`), `inherits_tools` |
+| `DelegationStartedEvent` | stream | a delegation passed every check and the child run is about to start | `agent_name`, `task`, `truncated`, `model` (the menu key, or `None`) |
 | `DelegationFinishedEvent` | stream | the delegation settled into what the parent receives | `agent_name`, `outcome`, `output`, `truncated`, `usage`, `duration_ms` |
 
-Both are notifications. A start and its end share the `tool_call_id` core stamps on every event, which pairs them when the model delegates in parallel. `duration_seconds` is the deprecated name of `duration_ms`: it still reads, in seconds and with a warning, and a payload saved under it still loads.
+Both are notifications. A start and its end share the `tool_call_id` core stamps on every event, which pairs them when the model delegates in parallel. A payload saved under the earlier `duration_seconds` key, in seconds, still loads.
 
 `outcome` follows [Failure handling](#failure-handling):
 
@@ -420,7 +418,7 @@ These events and `AgentCreatedEvent` are not cut at `MAX_EVENT_TEXT_CHARS`: each
 
 Events a listener can change are dispatched immediately, so its decisions take effect. A vetoed message is not sent, and the model is told why. With a bound `DelegationTasks`, `DelegationStartedEvent` and `DelegationFinishedEvent` go to its observer only (see [Managed delegation sessions](#managed-delegation-sessions)); with the run's own owner, they go to the run.
 
-Earlier releases used different class and attribute names. The old names still import from the deprecated `pydantic_ai_harness.subagents` path (or read as properties) with a `HarnessDeprecationWarning`, and each event's `kind` is unchanged:
+Earlier releases used different class and attribute names; each event's `kind` is unchanged:
 
 | Old name | Current name |
 |---|---|
@@ -485,6 +483,8 @@ orchestrator = Agent(
 )
 ```
 
+A remote sub-agent runs its own agent on its worker, so the parent run's `Permissions` can't hold it. While that `Permissions` sets `max_mode` or `managed_rules`, a delegation to a remote sub-agent raises `UserError` instead of running without them.
+
 - **A transport is a set of mailboxes.** Implement `send`, `receive`, and optionally `release` over a WebSocket, a Redis list, or anything else that moves bytes, with `serialize_message` and `deserialize_message` at the boundary. Every message is one of the `SubAgentMessageEvent`s above. `InMemoryTransport` serves a worker in the same process.
 - **The transport is the trust boundary.** Anyone who can send to it can run the served agents, with their tools and `deps`, and read what they return. Put authentication, authorization, and network binding in your transport. A worker's output and errors reach the delegating model like a local delegate's: as tool results in the foreground, as framed reports in the background.
 - **A transport reports a lost worker.** A worker that stops sends `TaskFailedEvent` for its running tasks. If one dies without doing so, the delegating run waits for its report until the run is cancelled, unless `receive` raises when the worker is gone. The protocol has no heartbeats.
@@ -545,6 +545,7 @@ async def converse():
 
 - `opened()` cancels and drains workers on exit. If a child hasn't released its resources within ten seconds, `opened()` raises `RuntimeError`, or only logs it when an error is already closing the owner, so that error isn't masked. Keep workspace and plugin resources alive outside that scope.
 - A task still running when its process exited loads as cancelled when the owner next opens; if it was waiting for an answer, its output names the question, so the parent can resume it with the answer.
+- `directory` is on the machine running the agent, not in the workspace. Without it, tasks are kept in memory only.
 - A running task records the process running it. An owner opening the same `directory` in another process while that process still runs leaves the task out of `records` and never saves over it; once that process is gone, the next owner to open loads it as cancelled. As with saved sessions, this is a check on the local machine, not a lock: don't share `directory` between hosts.
 - Detached execution is refused for run-owned non-local workspaces; foreground delegation still works.
 - The owner's `max_depth=4` counts the main run and allows three child layers. An explicitly set non-default `SubAgents.max_depth` takes precedence; plain `SubAgents` keeps its own default.
@@ -610,7 +611,7 @@ How a managed child (`task_control`, `forward_usage=True`) is held to the parent
 
 ### Delegates as child workflows
 
-Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal and inline in the parent workflow on DBOS, so a delegate's own durability does nothing. To keep it, run the delegate tool as a child workflow ([Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#child-workflows), [DBOS](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/#child-workflows)) with [`SetToolMetadata`](https://pydantic.dev/docs/ai/api/pydantic-ai/capabilities/#pydantic_ai.capabilities.SetToolMetadata):
+Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal and inline in the parent workflow on DBOS, so a delegate's own durability does nothing. To keep it, run the delegate tool as a child workflow ([Temporal](https://pydantic.dev/docs/ai/harness/temporal/#child-workflows), [DBOS](https://pydantic.dev/docs/ai/harness/dbos/#child-workflows)) with [`SetToolMetadata`](https://pydantic.dev/docs/ai/api/pydantic-ai/capabilities/#pydantic_ai.capabilities.SetToolMetadata):
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -635,8 +636,8 @@ On DBOS, use `DBOSDurability()` and `SetToolMetadata(tools=['delegate_task'], db
 
 - Every delegate must be durable on the parent's engine: the tool body runs as workflow code.
 - On Temporal, register each delegate with the worker too, for example with an `AgentPlugin`.
-- `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`, `dynamic_agents`, `task_control`, and a delegate's `max_calls` rely on parent-run state the child workflow doesn't receive, so a delegation with any of them raises a `UserError`.
-- With `forward_usage=True`, the default, the delegate's usage is added to the parent run's usage when the child workflow returns ([Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#usage-and-usage-limits), [DBOS](https://pydantic.dev/docs/ai/capabilities/durable_execution/dbos/#usage-and-usage-limits)). Inside the child, limits see the usage as of its start.
+- `include_self`, `models`, `shared_capabilities`, `event_stream_handler`, `dynamic_agents`, `task_control`, and a delegate's `max_calls` rely on parent-run state the child workflow doesn't receive, so a delegation with any of them raises a `UserError`. The `max_mode` and `managed_rules` of the run's `Permissions` are carried into the child workflow with the call, so the delegate and its own delegates are held to them.
+- With `forward_usage=True`, the default, the delegate's usage is added to the parent run's usage when the child workflow returns ([Temporal](https://pydantic.dev/docs/ai/harness/temporal/#usage-and-usage-limits), [DBOS](https://pydantic.dev/docs/ai/harness/dbos/#usage-and-usage-limits)). Inside the child, limits see the usage as of its start.
 - The delegation depth isn't carried into the child workflow, so if a delegate's own `SubAgents` also opts in, `max_depth` counts again from each child workflow and no longer bounds the tree.
 
 ## Loading sub-agents from disk
@@ -662,8 +663,6 @@ A definition file below `'operator'` [authority](https://pydantic.dev/docs/ai/co
 - A folder-name `str` (`'agents'` is the conventional layout) loads from `.agents/<name>/`, `.claude/<name>/`, and `.codex/<name>/` under the workspace's working directory, in that order, so a workspace that uses `.agents/` for something else (such as skills) still loads agents from the others. A run without a workspace skips them.
 - A sequence of workspace paths, absolute or relative to the working directory, loads from exactly those folders, in order. A run without a workspace fails at its start.
 - `None`, the default, disables disk loading.
-
-Convention discovery warns once when it skips a `.agents/` or `.claude/` folder in the current or home directory that the workspace does not reach, naming the folder and the `workspace=` that reads it.
 
 ### Definition format
 
@@ -719,7 +718,7 @@ SubAgents(
 
 With `effort` unset, the disk agent adds no thinking setting, so the inherited model's defaults apply. An explicit value, including `False` or `'minimal'`, is passed unchanged through Pydantic AI's `ModelSettings.thinking`.
 
-`MINIMUM_EFFORT_FLOOR` and `clamp_effort(level, floor=...)` still import from the deprecated `pydantic_ai_harness.subagents` path, with a `HarnessDeprecationWarning`, but `SubAgents` no longer uses them. Pass `AgentOverride(effort=...)` for an explicit level, or apply an application-specific floor outside the capability.
+Pass `AgentOverride(effort=...)` for an explicit level, or apply an application-specific floor outside the capability.
 
 ### Tools
 

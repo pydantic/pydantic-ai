@@ -25,7 +25,6 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart
 from pydantic_ai_harness._run_capability import find_run_capability
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list_or_tuple
-from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_ignored
 from pydantic_ai_harness.planning._store import InMemoryPlanStore, PlanStore
 from pydantic_ai_harness.planning._toolset import (
     PLAN_ORIGIN,
@@ -78,9 +77,6 @@ class PlanReminderPart(DataCapabilityPart[str], namespace='planning', name='plan
     """
 
 
-@positional_args_deprecated(
-    'guidance', 'cache_ttl', 'store', 'store_resolver', 'enable_subtasks', 'inject', 'tools', 'descriptions'
-)
 @dataclass
 class Planning(AbstractCapability[AgentDepsT]):
     """Structured task planning, with the current plan kept in front of the model.
@@ -116,12 +112,6 @@ class Planning(AbstractCapability[AgentDepsT]):
     - `None` (the default): use the built-in guidance.
     - `''`: no guidance at all.
     - any other string: use it instead of the built-in guidance.
-    """
-
-    cache_ttl: Literal['5m', '1h'] | None = None
-    """Deprecated, and has no effect; configure caching on the model instead.
-
-    Use a model setting such as `anthropic_cache_messages`. Set to `'5m'` or `'1h'`, it warns that it's ignored.
     """
 
     store: PlanStore | None = None
@@ -165,15 +155,6 @@ class Planning(AbstractCapability[AgentDepsT]):
 
     _toolset: PlanningToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `planning` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
-
-    def __post_init__(self) -> None:
-        if self.cache_ttl is not None:
-            warn_argument_ignored(
-                'Planning',
-                'cache_ttl',
-                '`Planning` no longer places a cache breakpoint of its own: configure caching on the model instead '
-                '(such as `anthropic_cache_messages`).',
-            )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Planning[AgentDepsT]:
         """Return a clone with this run's store resolved and cached (per-run isolation)."""
@@ -329,7 +310,6 @@ class Planning(AbstractCapability[AgentDepsT]):
         enable_subtasks: bool = False,
         inject: bool = True,
         guidance: str | None = None,
-        cache_ttl: Literal['5m', '1h'] | None = None,
         tools: list[str] | None = None,
         id: str | None = 'planning',
         description: str | None = None,
@@ -354,7 +334,6 @@ class Planning(AbstractCapability[AgentDepsT]):
             enable_subtasks=enable_subtasks,
             inject=inject,
             guidance=guidance,
-            cache_ttl=cache_ttl,
             tools=tools,
             id=id,
             description=description,
