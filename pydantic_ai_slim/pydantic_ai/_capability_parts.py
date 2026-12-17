@@ -306,7 +306,7 @@ def _note(part: CapabilityPart, authority: Authority, frame: str) -> str | None:
 
 
 SUMMARY_AUTHOR: Final = 'summarization model'
-"""The `ModelSource.author` of a local compaction summary: its note doesn't say a model wrote it, only that it isn't the user's."""
+"""The `ModelSource.author` of a local compaction summary, whose note says it is not from the user or the application."""
 
 
 def _attribution(source: CapabilityPartSource, author: str) -> str:
