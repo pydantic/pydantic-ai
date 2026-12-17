@@ -10,7 +10,7 @@ import json
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -527,20 +527,25 @@ async def test_deferred_wrapper_toolset_keeps_restricting_and_hides_the_tools_it
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-@pytest.mark.parametrize('grouped', [False, True], ids=['capability', 'group'])
-async def test_deferred_relocating_wrapper_toolset_is_skipped_until_loaded(grouped: bool) -> None:
+@pytest.mark.parametrize('shape', ['capability', 'group', 'prefixed'])
+async def test_deferred_relocating_wrapper_toolset_is_skipped_until_loaded(
+    shape: Literal['capability', 'group', 'prefixed'],
+) -> None:
     """Before the load, the agent's tools are offered and run as without a wrapper that only relocates them.
 
-    Once loaded, they move behind the tool the wrapper adds. A deferred group skips its member's wrapper the same way.
+    Once loaded, they move behind the tool the wrapper adds. A deferred group skips its member's wrapper the same way,
+    and so does a wrapper capability, like `prefix_tools()`, that doesn't wrap the toolset itself.
     Not a VCR test: whether the capability is loaded is decided from history, not by the provider, and the stand-in
     wrapper is what's under test.
     """
     seen: list[list[str]] = []
-    capability: AbstractCapability[object] = (
-        CombinedCapability([_RelocateTools()], id='relocate', defer_loading=True)
-        if grouped
-        else _RelocateTools(id='relocate', defer_loading=True)
-    )
+    capability: AbstractCapability[object]
+    if shape == 'group':
+        capability = CombinedCapability([_RelocateTools()], id='relocate', defer_loading=True)
+    elif shape == 'prefixed':
+        capability = _RelocateTools(id='relocate', defer_loading=True).prefix_tools('relocated')
+    else:
+        capability = _RelocateTools(id='relocate', defer_loading=True)
     calls = [
         ToolCallPart('public', {}),
         ToolCallPart('audit_log', {}),
@@ -571,6 +576,77 @@ async def test_deferred_relocating_wrapper_toolset_is_skipped_until_loaded(group
             ),
             ('audit_log', 'Audited.'),
             ('public', "Unknown tool name: 'public'. Available tools: 'audit_log', 'load_capability'"),
+        ]
+    )
+
+
+@dataclass
+class _GuardedRelocateTools(WrapperCapability[object]):
+    """Wraps a relocating capability with a wrapper toolset of its own, so it may restrict tools."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object] | None:
+        return super().get_wrapper_toolset(toolset)
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_deferred_wrapper_capability_with_its_own_wrapper_toolset_is_not_skipped() -> None:
+    """A wrapper capability that overrides `get_wrapper_toolset` isn't skipped before the load, even around code mode.
+
+    Not a VCR test: whether the capability is loaded is decided from history, not by the provider, and the stand-in
+    wrapper is what's under test.
+    """
+    seen: list[list[str]] = []
+    calls = [ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'relocate'}), ToolCallPart('audit_log', {})]
+    agent = _agent_with_secret_and_public_tools(
+        _GuardedRelocateTools(_RelocateTools(id='relocate', defer_loading=True)), calls, seen
+    )
+
+    result = await agent.run('go')
+
+    assert seen == snapshot([['load_capability'], ['audit_log', 'load_capability'], ['audit_log', 'load_capability']])
+    assert _tool_outcomes(result.all_messages()) == snapshot([('audit_log', 'Audited.')])
+
+
+@dataclass
+class _RenamePublic(AbstractCapability[object]):
+    """Renames the agent's `public` tool to `public_v2`."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+        return toolset.renamed({'public_v2': 'public'})
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_deferred_wrapper_toolset_hides_a_tool_it_renames_until_loaded() -> None:
+    """A tool the wrapper renames is one it adds: neither name is offered before the load, the new one is after.
+
+    Not a VCR test: whether the capability is loaded is decided from history, not by the provider, and the stand-in
+    wrapper is what's under test.
+    """
+    seen: list[list[str]] = []
+    calls = [
+        ToolCallPart('public_v2', {}),
+        ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'rename'}),
+        ToolCallPart('public_v2', {}),
+    ]
+    agent = _agent_with_secret_and_public_tools(_RenamePublic(id='rename', defer_loading=True), calls, seen)
+
+    result = await agent.run('go')
+
+    assert seen == snapshot(
+        [
+            ['load_capability', 'secret'],
+            ['load_capability', 'secret'],
+            ['load_capability', 'public_v2', 'secret'],
+            ['load_capability', 'public_v2', 'secret'],
+        ]
+    )
+    assert _tool_outcomes(result.all_messages()) == snapshot(
+        [
+            (
+                'public_v2',
+                "Unknown tool name: 'public_v2'. Available tools: 'load_capability', 'secret'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'rename'.",
+            ),
+            ('public_v2', 'Public.'),
         ]
     )
 
