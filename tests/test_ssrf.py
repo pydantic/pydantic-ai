@@ -415,6 +415,9 @@ class TestIsCloudMetadataIp:
             'fd00:ec2::23',  # AWS EKS Pod Identity Agent IPv6
             'fd20:ce::254',  # GCP IPv6 (IPv6-only instances)
             'fd00:42::42',  # Scaleway IPv6
+            'fd00:c1::a9fe:a9fe',  # Oracle Cloud IPv6-only VNICs
+            'fd00:a9fe:a9fe::1',  # Akamai (Linode) IPv6
+            'fe80::a9fe:a9fe',  # OpenStack IPv6
         ],
     )
     def test_cloud_metadata_ips_detected(self, ip: str) -> None:
@@ -524,6 +527,9 @@ class TestIsCloudMetadataIp:
             'fd00:ec2::23%251',  # AWS EKS Pod Identity Agent IPv6
             'fd20:ce::254%251',  # GCP IPv6 (IPv6-only instances)
             'fd00:42::42%251',  # Scaleway IPv6
+            'fd00:c1::a9fe:a9fe%251',  # Oracle Cloud IPv6-only VNICs
+            'fd00:a9fe:a9fe::1%251',  # Akamai (Linode) IPv6
+            'fe80::a9fe:a9fe%251',  # OpenStack IPv6
             'fd00:ec2::254%1',  # any zone index works, no reconnaissance needed
             'fd00:ec2::254%eth0',  # named zones parse too, even where they do not route
             '::ffff:169.254.169.254%1',  # zone on a transition form
@@ -809,6 +815,9 @@ class TestValidateAndResolveUrl:
             'http://[fd00:ec2::23%251]/latest/meta-data/',
             'http://[fd20:ce::254%251]/computeMetadata/v1/',
             'http://[fd00:42::42%251]/conf',
+            'http://[fd00:c1::a9fe:a9fe%251]/opc/v2/instance/',
+            'http://[fd00:a9fe:a9fe::1%251]/v1/instance',
+            'http://[fe80::a9fe:a9fe%251]/openstack/latest/meta_data.json',
             'http://[fd00:ec2::254%1]/latest/meta-data/',
         ],
     )
