@@ -268,7 +268,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
     the 8,192-token input of small local decision models.
 
     The recent conversation is rendered one element per part, and each element's tag and attributes take
-    about 20 to 30 tokens of this budget, so below about 100 the judge sees little of the conversation's text.
+    about 15 to 25 tokens of this budget, so below about 100 the judge sees little of the conversation's text.
     """
 
     judge_concurrency: int = 8

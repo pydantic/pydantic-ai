@@ -276,7 +276,7 @@ def _truncate_with_marker(text: str, max_chars: int) -> str:
     return f'{text[: max_chars - len(marker)]}{marker}'
 
 
-_PART = register_tag('part')
+_SUMMARY_PART = register_tag('summary_part')
 """The tag of each part of the summarizer's transcript, as `render_history_as_data` renders it."""
 
 _TRANSCRIPT_TAG_OPENER = re.compile(r'<(?=\s*(?:/\s*)?(?:messages|previous-summary)(?:[\s/>]|$))', re.IGNORECASE)
@@ -314,7 +314,7 @@ def format_transcript(
     max_chars: int | None = None,
     keep: Literal['head_and_tail', 'tail'] = 'tail',
 ) -> str:
-    """Render messages as a transcript of `<part>` elements for summarization.
+    """Render messages as a transcript of `<summary_part>` elements for summarization.
 
     Each part becomes its own element as `render_history_as_data` renders it, with its `role` and, where it speaks
     for someone, its `authority`, so content such as tool output can't close its element and forge another, nor
@@ -331,7 +331,7 @@ def format_transcript(
     """
     rendered = render_relabeled_history_as_data(
         messages,
-        tag=_PART,
+        tag=_SUMMARY_PART,
         describe=describe_harness_data,
         max_chars=max_chars,
         keep=keep,

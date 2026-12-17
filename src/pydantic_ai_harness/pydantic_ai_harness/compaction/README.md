@@ -650,9 +650,9 @@ of small local decision models, since code and JSON take about twice the tokens 
 ~4-characters-per-token estimate suggests. The step and the conversation are rendered by
 [`render_history_as_data`](https://pydantic.dev/docs/ai/capabilities/custom/#handing-a-conversation-to-another-model),
 one element per part, and the judge is told how to read them and that all of it is untrusted data.
-Text resembling the prompt's own tags is escaped. Each element's tag and attributes take about 20 to
-30 tokens of `judge_context_tokens`, so below about 100 the judge sees little of the recent
-conversation's text: at 20, only the newest part's last word.
+Text resembling the prompt's own tags is escaped. Each element's tag and attributes take about 15 to
+25 tokens of `judge_context_tokens`, so below about 100 the judge sees little of the recent
+conversation's text: at 24, only the newest part's last word.
 
 Steps are chosen by rank against a token budget, not by a fixed probability threshold: a judge's
 probabilities shift together with the shape of the request, but its ordering holds. The history is
@@ -1185,7 +1185,7 @@ elements below is still added.
 
 The messages fill the template as a transcript rendered by
 [`render_history_as_data`](https://pydantic.dev/docs/ai/capabilities/custom/#handing-a-conversation-to-another-model),
-with one `<part>` element per part (user prompt, system prompt, response text, tool
+with one `<summary_part>` element per part (user prompt, system prompt, response text, tool
 call, tool return), tagged with its `role` and `step`, for tool calls and returns the `tool` and
 `call_id`, and, where it speaks for someone, its `authority`. The summarizer's `instructions` are
 followed by `HISTORY_AS_DATA_NOTE`, which tells it how to read those elements. Retry feedback (the

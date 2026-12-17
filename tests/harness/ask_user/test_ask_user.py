@@ -1410,7 +1410,7 @@ class TestAnswerNotes:
         )
         (prompt,) = prompts
         assert 'Keep version 16' in prompt
-        assert '<part role="user"' in prompt
+        assert '<summary_part role="user"' in prompt
         assert 'role="data"' not in prompt
         retained_note = any(
             'Keep version 16' in str(part.content)

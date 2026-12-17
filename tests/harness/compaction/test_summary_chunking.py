@@ -272,12 +272,12 @@ class TestSummarizingCompaction:
 
         await agent.run('next', message_history=history)
 
-        assert len(summarizer.prompts) == snapshot(6)
+        assert len(summarizer.prompts) == snapshot(7)
         for index in range(40):
             [prompt] = [prompt for prompt in summarizer.prompts if f'tool="tool_{index}"' in prompt]
             assert prompt.count(f'tool="tool_{index}"') == 2
-            assert re.search(rf'<part role="tool_call" step="\d+" tool="tool_{index}"', prompt)
-            assert re.search(rf'<part role="tool_return" step="\d+" tool="tool_{index}"', prompt)
+            assert re.search(rf'<summary_part role="tool_call" step="\d+" tool="tool_{index}"', prompt)
+            assert re.search(rf'<summary_part role="tool_return" step="\d+" tool="tool_{index}"', prompt)
 
     async def test_the_summary_budget_is_left_free_in_every_request(self) -> None:
         """The summarizer's `max_tokens` is reserved for the summary, so a larger one makes smaller chunks."""
@@ -327,7 +327,7 @@ class TestSummarizingCompaction:
         for index in range(3):
             # Each return is summarized, cut with the truncation marker rather than dropped.
             [prompt] = [prompt for prompt in summarizer.prompts if f'tool="tool_{index}"' in prompt]
-            assert re.search(rf'tool="tool_{index}" [^>]*>y+ \[cut\]</part>', prompt)
+            assert re.search(rf'tool="tool_{index}" [^>]*>y+ \[cut\]</summary_part>', prompt)
         assert _summary(result.all_messages()) == f'summary {len(summarizer.prompts)}'
 
     async def test_a_history_that_fits_is_summarized_in_one_unchanged_request(self) -> None:
@@ -417,7 +417,7 @@ class TestSummarizingCompaction:
         assert len(summarizer.prompts) == snapshot(3)
         assert all(tokens <= _TINY_WINDOW for tokens in summarizer.request_tokens)
         [prompt] = [prompt for prompt in summarizer.prompts if 'tool="tool_0"' in prompt]
-        assert re.search(r'tool="tool_0" [^>]*>y+ \[cut\]</part>', prompt)
+        assert re.search(r'tool="tool_0" [^>]*>y+ \[cut\]</summary_part>', prompt)
         assert _summary(result.all_messages()) == f'summary {len(summarizer.prompts)}'
 
     async def test_a_summary_never_takes_more_than_32_requests(self) -> None:
