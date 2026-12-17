@@ -448,7 +448,8 @@ workspace's working directory, whatever `run_command` has tracked. Commands and 
 workspace calls that start and poll them are not replay-safe.
 
 Each `shell` call emits progress events in the `shell` namespace, so a UI can
-show output as it arrives without parsing the tool result:
+show output as it arrives without parsing the tool result. Under DBOS, a foreground call emits its output once the
+command ends or the wait does (see [Telemetry](#telemetry)):
 
 | Event | Dispatch | Payload |
 |---|---|---|
