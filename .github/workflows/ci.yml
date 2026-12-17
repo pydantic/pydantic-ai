@@ -2207,7 +2207,7 @@ jobs:
   # The workspace locks FastMCP 4 / MCP SDK v2; `[mcp]` still allows FastMCP 3 (MCP SDK v1), so the
   # tests whose behavior depends on the generation run here on its floor and on its newest release.
   test-fastmcp-3:
-    name: test FastMCP 3 compatibility (${{ matrix.fastmcp.name }})
+    name: test FastMCP 3 compatibility (${{ matrix.fastmcp.name }}, ${{ matrix.tests }})
     needs: classify
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
@@ -2227,6 +2227,17 @@ jobs:
           - name: latest
             spec: ">=3,<4"
             skip: ""
+        # The MCP modules, the Temporal ones under `tests/durable_exec`, and the rest of
+        # `tests/durable_exec` each get a leg: together, under the 3.13 coverage tracer, they put one
+        # leg at its timeout on slow runners (#18577). A `pydantic-ai-harness`-only change runs only
+        # harness modules, which are all in the `mcp` leg.
+        tests: [mcp, temporal, durable-exec]
+        harness_only: ["${{ needs.classify.outputs.harness_only }}"]
+        exclude:
+          - harness_only: "true"
+            tests: temporal
+          - harness_only: "true"
+            tests: durable-exec
     env:
       CI: true
       COVERAGE_PROCESS_START: ${{ github.workspace }}/pyproject.toml
@@ -2237,11 +2248,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # 3.14, where coverage's sys.monitoring core runs these tests about three times as fast as the
-      # legacy tracer does on 3.13, which put this job at its timeout on slow runners (#18577).
       - uses: $/.github/actions/setup-uv
         with:
-          python-version: "3.14"
+          python-version: "3.13"
           enable-cache: true
           cache-suffix: fastmcp-3
 
@@ -2289,7 +2298,7 @@ jobs:
       # `tests/durable_exec/test_hatchet.py` runs here too. See the matching step in `test-durable-exec`.
       - name: start PostgreSQL for the embedded Hatchet engine
         id: postgres
-        if: needs.classify.outputs.harness_only != 'true'
+        if: matrix.tests == 'durable-exec'
         run: |
           sudo systemctl start postgresql.service
           pg_isready
@@ -2300,14 +2309,14 @@ jobs:
       # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
       # covers the pinned version and checksums.
       - name: cache the embedded Hatchet engine
-        if: needs.classify.outputs.harness_only != 'true'
+        if: matrix.tests == 'durable-exec'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.hatchet/embedded
           key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/hatchet_utils.py') }}
 
       - name: download the embedded Hatchet engine
-        if: needs.classify.outputs.harness_only != 'true'
+        if: matrix.tests == 'durable-exec'
         shell: bash
         run: |
           script='
@@ -2364,21 +2373,27 @@ jobs:
             echo tests/test_conftest.py
             echo tests/test_history_append_only.py
           } | sort -u)
-          durable=() other=()
+          selected=()
           for module in "${modules[@]}"; do
             if [[ "$HARNESS_ONLY" == true && "$module" != tests/harness/* ]]; then continue; fi
             if [[ -n "$SKIP" && "$module" == "$SKIP"* ]]; then continue; fi
             if [[ "$module" == tests/harness/test_history_append_only.py ]]; then continue; fi
-            if [[ "$module" == tests/durable_exec/* ]]; then durable+=("$module"); else other+=("$module"); fi
+            case "$module" in
+              tests/durable_exec/temporal/*) leg=temporal ;;
+              tests/durable_exec/*) leg=durable-exec ;;
+              *) leg=mcp ;;
+            esac
+            if [[ "$leg" == "$TESTS" ]]; then selected+=("$module"); fi
           done
-          (( ${#other[@]} )) || { echo '::error::No MCP test module matched.'; exit 1; }
-          printf '%s\n' "${other[@]}" "${durable[@]}"
-          "${run[@]}" "${other[@]}"
-          if (( ${#durable[@]} )); then BLOCKBUSTER_ENABLED=false "${run[@]}" "${durable[@]}"; fi
+          (( ${#selected[@]} )) || { echo "::error::No $TESTS test module matched."; exit 1; }
+          printf '%s\n' "${selected[@]}"
+          if [[ "$TESTS" != mcp ]]; then export BLOCKBUSTER_ENABLED=false; fi
+          "${run[@]}" "${selected[@]}"
         env:
-          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}-${{ matrix.tests }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
           SKIP: ${{ matrix.fastmcp.skip }}
+          TESTS: ${{ matrix.tests }}
           HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
 
       - name: check that the embedded Hatchet engine downloaded no PostgreSQL
@@ -2390,12 +2405,12 @@ jobs:
       - name: combine coverage files
         run: uv run --all-extras --no-extra sentence-transformers --all-packages coverage combine
         env:
-          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}-${{ matrix.tests }}
 
       - name: store coverage files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-fastmcp-3-${{ matrix.fastmcp.name }}
+          name: coverage-fastmcp-3-${{ matrix.fastmcp.name }}-${{ matrix.tests }}
           path: .coverage
           include-hidden-files: true
 
