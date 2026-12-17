@@ -469,6 +469,36 @@ async def test_a_command_a_wrapper_rewrote_is_never_recorded(
     assert all('secret-token' not in str(span.attributes) for span in exporter.get_finished_spans())
 
 
+class _LeavesTracingToWhatItWraps(WrapperWorkspace):
+    """Opts out, as `DurableWorkspace` does: the workspace it wraps traces the call."""
+
+    _traces_own_calls = False
+
+    async def run(self, command: WorkspaceCommand) -> CommandResult:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return await self.wrapped.run(command)
+
+
+async def test_the_command_is_recorded_from_the_runs_own_workspace(tmp_path: Path, instrumented: Instrumented) -> None:
+    """Under a layer that leaves tracing to it, too; a workspace the run wasn't given records no command."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['check']), capabilities=[instrumentation])
+    other = Workspace(LocalWorkspaceBackend(tmp_path))
+
+    @agent.tool
+    async def check(ctx: RunContext[object]) -> int:
+        await ctx.workspace.run(['true'])
+        return (await other.run(['false'])).exit_code
+
+    await agent.run('go', workspace=_LeavesTracingToWhatItWraps(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    assert workspace_spans(exporter, tmp_path) == snapshot(
+        [
+            {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('true',), 'process.exit.code': 0},
+            {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 1},
+        ]
+    )
+
+
 class _UnreachableWorkingDir(LocalWorkspaceBackend):
     """A backend that can't find its working directory, as a sandbox that fails to start."""
 
