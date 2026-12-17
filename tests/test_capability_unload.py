@@ -1046,6 +1046,35 @@ async def test_a_revocation_a_history_processor_drops_is_recorded_after_the_load
     assert messages[loaded_at + 1].parts == [_REVOKE]
 
 
+async def test_a_revocation_a_history_processor_drops_after_a_providers_compaction_keeps_its_place() -> None:
+    """After a compaction in a response, the revocation is recorded right after it on every request of the run.
+
+    Ahead of the new prompt on the first request and after it on the next, it would move what the cached prefix holds.
+    """
+    first = Script(['load_capability', 'close_for_good'])
+    agent = first.agent()
+    _with_unloading_tool(agent)
+    history = [
+        *(await agent.run('Was I refunded?')).all_messages(),
+        ModelResponse(parts=[CompactionPart(content='S.')]),
+    ]
+
+    resumed = Script(['refund_status'], skip=4)
+    second = await resumed.agent(ProcessHistory[object](processor=_without_revocation_parts)).run(
+        'Again?', message_history=history
+    )
+
+    assert _tool_returns(second.new_messages())['refund_status'] == _REFUSED_FOR_GOOD
+    first_request, second_request = (
+        [[(type(part), getattr(part, 'content', None)) for part in message.parts] for message in seen]
+        for seen in resumed.seen
+    )
+    # The notes rendered for the model are stamped when the request is made, so only what they say is compared.
+    assert second_request[: len(first_request)] == first_request
+    compaction_at = len(history) - 1
+    assert second.all_messages()[compaction_at + 1].parts == [_REVOKE]
+
+
 def test_a_revocation_a_history_processor_drops_joins_the_last_request_when_the_load_is_in_it() -> None:
     """When the load the processor kept is in the request being sent, the revocation joins that request, after the load.
 

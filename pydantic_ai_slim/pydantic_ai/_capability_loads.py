@@ -286,9 +286,13 @@ def keep_revocations_after_processing(
     """Record again each revocation a history processor dropped from *original*, as compaction does.
 
     A processor that trims or rewrites the history is the application's choice, but a revocation must outlive it like
-    it outlives a compaction, or the model could load the capability again. The record goes after the latest
-    compaction part, or else at the start, and in any case after the last load of a revoked capability the processor
-    kept, so the history doesn't read as loading it again after the revocation. When that load is in the request being
+    it outlives a compaction, or the model could load the capability again. The record goes right after the message
+    holding the latest compaction part, or else at the start, and in any case after the last load of a revoked
+    capability the processor kept, so the history doesn't read as loading it again after the revocation. Unlike
+    compaction's records, it doesn't skip the requests after a provider's compaction in a response: the processor runs
+    on every request, and the record would go ahead of the new prompt while that is the last message and after it once
+    the model answered, moving the cached prefix. Sending the history merges it into the request after it, tool
+    results first, so it doesn't come between a tool call in that response and its result. When that load is in the request being
     sent, which stays last, the record joins that request, after the load. A no-op when nothing was dropped,
     including on its own result, so a processor that keeps dropping it gets it back in the same place on every
     request.
@@ -297,7 +301,8 @@ def keep_revocations_after_processing(
     if not revocations:
         return processed
     revoked = {capability_id for part in revocations for capability_id in part.unloaded}
-    index = max(_insert_index(processed, kept_from=0), _after_last_load(processed, revoked))
+    compaction = latest_compaction_index(processed)
+    index = max(0 if compaction is None else compaction + 1, _after_last_load(processed, revoked))
     if index == len(processed) and processed and isinstance(last := processed[-1], ModelRequest):
         return [*processed[:-1], replace(last, parts=[*last.parts, *revocations])]
     return [*processed[:index], ModelRequest(parts=[*revocations]), *processed[index:]]
