@@ -829,6 +829,17 @@ def recorded_capability_ids(
     ]
 
 
+def withheld_capability_ids(
+    capabilities: Mapping[str, AbstractCapability[Any]], *, include_content: bool
+) -> frozenset[str]:
+    """The ids of a run's capabilities a trace may not record, other than URL-derived ones."""
+    return frozenset(
+        capability_id
+        for capability_id, capability in capabilities.items()
+        if not _may_record_id(capability, capability_id, frozenset(), include_content=include_content)
+    )
+
+
 def _may_record_id(
     capability: AbstractCapability[Any], capability_id: str, url_ids: Set[str], *, include_content: bool
 ) -> bool:
@@ -1638,6 +1649,7 @@ def open_model_request_span(
     message_json_cache: MessageJsonCache | None = None,
     defer_request_attributes: bool = False,
     run_metadata: Mapping[str, Any] | None = None,
+    withheld_ids: frozenset[str] = frozenset(),
 ) -> Generator[tuple[_FinishModelRequestSpan, ModelRequestContext]]:
     """Open a `chat <model>` CLIENT span; yield `(finish, prepared_request_context)`.
 
@@ -1654,6 +1666,7 @@ def open_model_request_span(
     With `defer_request_attributes=True`, the span opens immediately and the agent graph populates
     request attributes at the model-call boundary after request hooks have finished.
     `run_metadata` is the run's metadata, from which `settings.span_metadata_keys` are recorded.
+    `withheld_ids` are capability ids the input messages may not record, as `withheld_capability_ids` gives them.
     """
     # TODO Missing attributes:
     #  - error.type: unclear if we should do something here or just always rely on span exceptions
@@ -1750,6 +1763,7 @@ def open_model_request_span(
                     span,
                     prepared_parameters,
                     message_json_cache=message_json_cache,
+                    withheld_ids=withheld_ids,
                 )
 
                 attributes_to_set = response_attributes(accounted_response, response_model, price_calculation)

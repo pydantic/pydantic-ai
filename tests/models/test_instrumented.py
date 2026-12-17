@@ -3374,12 +3374,12 @@ async def test_a_capability_part_records_who_it_came_from(
 def test_a_capability_part_records_the_capability_that_enqueued_it_on_the_run_span(capfire: CaptureLogfire):
     """The stored history on the run span carries each part's identity, recorded without content.
 
-    Not a VCR test: what's checked is the run span, which doesn't depend on the model's response.
+    A capability without an id of its own has one the run assigned from its class name, which is withheld without
+    content. Not a VCR test: what's checked is the run span, which doesn't depend on the model's response.
     """
 
+    @dataclass
     class Reminds(AbstractCapability[object]):
-        id = 'reminds'
-
         async def before_model_request(
             self, ctx: RunContext[object], request_context: ModelRequestContext
         ) -> ModelRequestContext:
@@ -3388,7 +3388,11 @@ def test_a_capability_part_records_the_capability_that_enqueued_it_on_the_run_sp
 
     agent = Agent(
         TestModel(),
-        capabilities=[Reminds(), Instrumentation(settings=InstrumentationSettings(include_content=False))],
+        capabilities=[
+            Reminds(id='reminds'),
+            Reminds(),
+            Instrumentation(settings=InstrumentationSettings(include_content=False)),
+        ],
     )
     agent.run_sync('Hello')
     [run_span] = [
@@ -3410,34 +3414,48 @@ def test_a_capability_part_records_the_capability_that_enqueued_it_on_the_run_sp
                 'capability_id': 'reminds',
                 'source': {'source_kind': 'operator', 'authority': 'operator'},
                 'authority': 'operator',
-            }
+            },
+            {
+                'part_kind': 'capability',
+                'kind': 'test_instrumented.reminder',
+                'capability_id': '[REDACTED]',
+                'source': {'source_kind': 'operator', 'authority': 'operator'},
+                'authority': 'operator',
+            },
         ]
     )
 
 
 @pytest.mark.parametrize('cached', [False, True])
-def test_a_request_span_redacts_a_capability_parts_url_derived_mcp_id(cached: bool, capfire: CaptureLogfire):
-    """A capability part still in the history a request sends names the MCP server by the id the request knows of.
+@pytest.mark.parametrize('marked_in_history', [False, True])
+def test_a_request_span_redacts_a_capability_parts_url_derived_mcp_id(
+    cached: bool, marked_in_history: bool, capfire: CaptureLogfire
+):
+    """A capability part still in the history a request sends names the MCP server by its URL-derived id.
 
-    Nothing in the history marks that id as derived from a URL, so the request's known ids are what redact it, in the
-    per-message JSON cache an agent run uses as well as without one. Not a VCR test: an agent run only fills the cache
-    after the request knows its ids, so the stale fragment is seeded directly.
+    The id is known to be URL-derived either from the request or from a native MCP call elsewhere in the history,
+    and is redacted in the per-message JSON cache an agent run uses as well as without one. Not a VCR test: an agent
+    run only fills the cache after the request knows its ids, so the stale fragment is seeded directly.
     """
     settings = InstrumentationSettings(include_content=False)
     part = _PagePart(content='Via a server.', source=CapabilitySource('mcp:example.com', authority='none'))
-    parameters = ModelRequestParameters(_telemetry_mcp_url_ids={'mcp:example.com'})
     messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+    if marked_in_history:
+        parameters = ModelRequestParameters()
+        messages.insert(0, ModelResponse(parts=[NativeToolCallPart('mcp_server:mcp:example.com', {})]))
+    else:
+        parameters = ModelRequestParameters(_telemetry_mcp_url_ids={'mcp:example.com'})
     cache: MessageJsonCache | None = None
     if cached:
         cache = {}
         # A fragment cached before the request knew the id is rebuilt rather than reused.
-        settings._input_messages_json(messages, cache)  # pyright: ignore[reportPrivateUsage]
+        settings._input_messages_json(messages[-1:], cache)  # pyright: ignore[reportPrivateUsage]
     with settings.tracer.start_as_current_span('chat') as span:
         settings.handle_messages(
             messages, ModelResponse(parts=[TextPart('ok')]), span, parameters, message_json_cache=cache
         )
     [chat] = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
-    [message] = chat['attributes']['gen_ai.input.messages']
+    message = chat['attributes']['gen_ai.input.messages'][-1]
     assert message['parts'][0]['pydantic_ai.part']['source'] == {
         'source_kind': 'capability',
         'authority': 'none',

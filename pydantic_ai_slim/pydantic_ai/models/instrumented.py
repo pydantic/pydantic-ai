@@ -125,7 +125,8 @@ def _capability_part_identity(
     Ids and enums only, so it's recorded without content. The source's own authority says why a part was lowered,
     whether by a capability's ceiling or a workspace file's authority. What can quote content is recorded only with
     it: a workspace path, or a model source's author label, which capability code sets and can name a person or a
-    peer agent. The id of an MCP server derived from its URL is redacted.
+    peer agent. A capability id in `url_ids` is redacted: an MCP server's id derived from its URL, or one a trace
+    records only with content.
     """
     return {
         'part_kind': 'capability',
@@ -159,7 +160,7 @@ def _capability_part_source_identity(
 
 
 def _redacted(capability_id: str, url_ids: frozenset[str]) -> str:
-    """`capability_id`, or `[REDACTED]` when it's the id of an MCP server derived from its URL."""
+    """`capability_id`, or `[REDACTED]` when it's one of the ids a trace withholds."""
     return '[REDACTED]' if capability_id in url_ids else capability_id
 
 
@@ -460,16 +461,16 @@ class InstrumentationSettings:
         in the input history are evicted, so the cache (and the `parts` lists it keeps alive) stays
         bounded by the current history even when a history processor prunes or rebuilds messages.
         Without a cache (one-off requests), the whole history is serialized in a single call.
-        Historical MCP names lack their original request provenance, so each cached fragment
-        withholds those names without rescanning every part on subsequent requests. `known_url_ids` are the
-        URL-derived MCP ids the request knows of, which a capability part names without a marker in the history.
+        Historical MCP names lack their original request provenance, so they're withheld wherever the history
+        names them. `known_url_ids` are the ids the request knows to withhold, which a capability part names without
+        a marker in the history. A cached fragment is rebuilt when the ids to withhold grow.
         """
         current_request_start = _current_request_start(input_messages)
         if not self.include_message_history:
             input_messages = input_messages[current_request_start:]
             current_request_start = 0
+        history_ids = mcp_telemetry_history_ids(input_messages, known_url_ids)
         if message_json_cache is None:
-            history_ids = mcp_telemetry_history_ids(input_messages, known_url_ids)
             return safe_to_json(
                 self._span_input_messages(
                     input_messages, mcp_url_ids=history_ids, current_request_start=current_request_start
@@ -487,9 +488,8 @@ class InstrumentationSettings:
                 entry is None
                 or entry.parts is not message.parts
                 or (entry.request_scoped and entry.answered != answered)
-                or not known_url_ids <= entry.mcp_url_ids
+                or not history_ids <= entry.mcp_url_ids
             ):
-                history_ids = mcp_telemetry_history_ids([message], known_url_ids)
                 request_scoped = _holds_request_scoped_prompt(message)
                 answered = answered and request_scoped
                 entry = CachedMessageJson(
@@ -515,6 +515,7 @@ class InstrumentationSettings:
         parameters: ModelRequestParameters | None = None,
         *,
         message_json_cache: MessageJsonCache | None = None,
+        withheld_ids: frozenset[str] = frozenset(),
     ):
         mcp_url_ids: frozenset[str] = (
             frozenset(model_request_telemetry_url_ids(parameters)) if parameters is not None else frozenset[str]()
@@ -533,7 +534,7 @@ class InstrumentationSettings:
 
         attributes: dict[str, AttributeValue] = {
             'gen_ai.input.messages': self._input_messages_json(
-                input_messages, message_json_cache, mcp_url_ids
+                input_messages, message_json_cache, mcp_url_ids | withheld_ids
             ).decode(),
             'gen_ai.output.messages': safe_to_json([output_message]).decode(),
             **system_instructions_attributes,
