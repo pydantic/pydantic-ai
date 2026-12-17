@@ -1187,6 +1187,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'OpenSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='opensandbox'),
     'DockerContainer': CapabilityCase(Anonymous(_SANDBOX)),
+    'Agent37Sandbox': CapabilityCase(Anonymous(_SANDBOX)),
     'E2BSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='e2b'),
     'KubernetesSandbox': CapabilityCase(
         Anonymous(_SANDBOX),
