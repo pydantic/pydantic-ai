@@ -194,16 +194,21 @@ def _read_private(path: Path) -> bytes:
     A missing directory or file raises `FileNotFoundError`.
     """
     check_private_dir(path.parent, 'REPL state directory', 'read the REPL state from it')
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    # `O_NONBLOCK` so a FIFO planted in the directory is refused below instead of blocking the open.
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
     with os.fdopen(descriptor, 'rb') as stream:
-        st = os.fstat(descriptor)
-        geteuid = getattr(os, 'geteuid', None)
-        # Off POSIX (Windows) there is no owner to compare, and the mode bits only say whether the file is read-only.
-        if not stat.S_ISREG(st.st_mode) or (
-            geteuid is not None and (st.st_uid != geteuid() or stat.S_IMODE(st.st_mode) & 0o022)
-        ):
-            raise PermissionError(f'REPL state {str(path)!r} was not written by this store; refusing to load it.')
+        _check_written_by_store(os.fstat(descriptor), path, 'load')
         return stream.read()
+
+
+def _check_written_by_store(st: os.stat_result, path: Path, action: str) -> None:
+    """Refuse a state file that is not a regular file this user owns and no one else can write."""
+    geteuid = getattr(os, 'geteuid', None)
+    # Off POSIX (Windows) there is no owner to compare, and the mode bits only say whether the file is read-only.
+    if not stat.S_ISREG(st.st_mode) or (
+        geteuid is not None and (st.st_uid != geteuid() or stat.S_IMODE(st.st_mode) & 0o022)
+    ):
+        raise PermissionError(f'REPL state {str(path)!r} was not written by this store; refusing to {action} it.')
 
 
 def _private_dir_exists(directory: Path, purpose: str) -> bool:
@@ -225,8 +230,14 @@ def _link(source: Path, target: Path) -> None:
         return
     # Cleared even when `source` has no REPL, so a file left under `target` cannot reach the fork.
     target.unlink(missing_ok=True)
-    if source.exists():
-        os.link(source, target)
+    try:
+        st = os.lstat(source)
+    except FileNotFoundError:
+        return
+    # Checked as `load` checks it, since the link under `target` would pass `load`'s checks whatever `source` was.
+    _check_written_by_store(st, source, 'copy')
+    # Link `source` itself, not what a symlink swapped in meanwhile points at, where the platform lets us choose.
+    os.link(source, target, follow_symlinks=os.link not in os.supports_follow_symlinks)
 
 
 def _write_atomically(path: Path, state: bytes) -> None:

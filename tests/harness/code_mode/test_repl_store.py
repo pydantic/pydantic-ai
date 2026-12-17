@@ -577,7 +577,7 @@ class TestFileReplStore:
         store = FileReplStore(tmp_path / 'states')
         await store.save(context('c1'), b'state')
 
-        def no_links(source: Path, target: Path) -> None:
+        def no_links(source: Path, target: Path, *, follow_symlinks: bool = True) -> None:
             raise OSError('hard links are not supported')
 
         monkeypatch.setattr(os, 'link', no_links)
@@ -699,5 +699,24 @@ class TestFileReplStore:
 
         with caplog.at_level(logging.WARNING):
             assert await store.load(context('c1')) is None
+            await store.copy(source='c1', target='c2')
 
         assert 'Could not read the saved REPL state' in caplog.text
+        assert 'refusing to copy it' in caplog.text
+        assert not (states / 'c2.bin').exists()
+        assert elsewhere.read_bytes() == b'planted'
+
+    @pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='needs FIFOs')
+    async def test_a_fifo_is_refused_without_blocking(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        states = tmp_path / 'states'
+        states.mkdir(mode=0o700)
+        os.mkfifo(states / 'c1.bin', 0o600)
+        store = FileReplStore(states)
+
+        with caplog.at_level(logging.WARNING), anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            assert await store.load(context('c1')) is None
+            await store.copy(source='c1', target='c2')
+
+        assert 'refusing to load it' in caplog.text
+        assert 'refusing to copy it' in caplog.text
+        assert not (states / 'c2.bin').exists()
