@@ -409,7 +409,7 @@ async def test_an_ask_that_is_not_a_durable_operation_is_refused() -> None:
     async def plain(token: str) -> None:
         raise NotImplementedError
 
-    def unused() -> NoReturn:
+    def unused() -> NoReturn:  # pragma: no cover
         pytest.fail('the wait is refused before it reads the durable task')
 
     waiter = HatchetExternalEventWaiter(unused, unused)
