@@ -161,6 +161,10 @@ def test_a_capability_that_reads_authority_off_a_source_is_a_site():
             {('m.py', 'f', FRAME_MATCH)},
         ),
         (
+            'from pydantic_ai import _framing\nTAG = _framing.TOOL_RESULT_TAG\ndef f(text):\n    return TAG in text',
+            {('m.py', 'f', FRAME_MATCH)},
+        ),
+        (
             'import pydantic_ai.framing as fr\ndef f(text):\n    return text.startswith(fr.SYSTEM_TAG)',
             {('m.py', 'f', FRAME_MATCH)},
         ),

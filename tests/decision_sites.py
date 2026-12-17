@@ -142,8 +142,10 @@ class _ModuleNames:
             self.tags |= found
 
     def _holds_tags(self, node: ast.expr) -> bool:
-        """A tag value, a name holding a tag, or a collection with one of those in it."""
+        """A tag value, a name holding a tag, a tag read off a framing module, or a collection with one of those in it."""
         if _is_tag_value(node) or (isinstance(node, ast.Name) and node.id in self.tags):
+            return True
+        if isinstance(node, ast.Attribute) and node.attr.isupper() and call_name(node.value) in self.framing_modules:
             return True
         return isinstance(node, (ast.Tuple, ast.List, ast.Set)) and any(self._holds_tags(elt) for elt in node.elts)
 
