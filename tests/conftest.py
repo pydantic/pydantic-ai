@@ -614,10 +614,6 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     # Pax looks for its config and state folders, and moves one under the old `pydantic-clai2` name, once per
     # process for each, on the first `config_dir()` or `state_dir()` call, which may be in async code.
     ('os.stat', 'pydantic_ai_pax/paths.py', 'pax_dir'),
-    # Resolving the instruction files and folders Pax keeps at `'operator'` follows a link to where it leads, a single
-    # `readlink` for a path that is one, once per prompt: the sync `global_files_authority` and
-    # `personal_files_authority` are called from setup code that has no loop-free place to do it.
-    ('os.readlink', 'pydantic_ai_pax/runtime/session.py', ('global_files_authority', '_reaches_into')),
     # Spawning a Monty worker pool locates the worker binary, once per pool.
     ('os.stat', 'pydantic_monty/_binary.py', 'find_monty_binary'),
     # Inside a Temporal workflow, Code Mode reaches Monty through a blocking portal, the only way to reach it

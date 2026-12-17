@@ -3,9 +3,10 @@
 import os
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 from pathlib import Path
 
-from anyio import CancelScope
+from anyio import CancelScope, to_thread
 from pydantic import JsonValue
 from rich.console import Console
 
@@ -116,8 +117,8 @@ async def open_stock_agent_plugins(
                 for declaration in declarations:
                     await loader.load(declaration.id, reason='startup')
                 bound: list[AgentCapability[None]] = [*loader.run_capabilities(), *capabilities, NON_STRICT_SCHEMAS]
-                path_authority = global_files_authority(
-                    active_global_file_paths(loader.loaded_plugins()), working_dir=root
+                path_authority = await to_thread.run_sync(
+                    partial(global_files_authority, active_global_file_paths(loader.loaded_plugins()), working_dir=root)
                 )
                 # A fallback: a `pax acp --stock` session supplies its folder through a per-run capability function.
                 if (local := local_workspace(bound, root, path_authority=path_authority, defer=True)) is not None:

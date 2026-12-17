@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import unicodedata
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
@@ -308,14 +309,22 @@ class CoderSettings(BaseModel):
 
 def _personal_folders(settings: CoderSettings, *, home: Path) -> list[str]:
     """The skill and agent folders under `home`, which are yours whatever the folder you work in."""
-    skills = [_expand_home(value, home=home) for value in settings.skill_folders if value.startswith('~/')]
-    agents = [_expand_home(value, home=home) for value in settings.agent_folders if value.startswith('~/')] + [
+    skills = [_expand_home(value, home=home) for value in settings.skill_folders if _below_home(value, home=home)]
+    agents = [_expand_home(value, home=home) for value in settings.agent_folders if _below_home(value, home=home)] + [
         (home / f'{prefix}/{value}').as_posix()
         for value in settings.agent_folders
         if is_folder_name(value)
         for prefix in ('.agents', '.claude', '.codex')
     ]
     return list(dict.fromkeys([*skills, *agents]))
+
+
+def _below_home(value: str, *, home: Path) -> bool:
+    """Whether `value` is a `~/` folder inside `home`: not `home` itself (`~/`), nor outside it (`~/../shared`)."""
+    if not value.startswith('~/'):
+        return False
+    folder = Path(os.path.normpath(home / value[2:]))
+    return folder != home and folder.is_relative_to(home)
 
 
 def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:

@@ -1029,11 +1029,8 @@ def personal_files_authority(
     # any of them, or a link that leads into one, is theirs, since its own rule would otherwise lose to the longer one for
     # the file. Your home folder is yours, even when it is the repository (a dotfiles checkout) or the scope.
     home = Path.home().resolve()
-    own = [
-        path
-        for path in paths
-        if folder == home or not any(_reaches_into(path, root) for root in folders if root != home)
-    ]
+    others = [root for root in folders if root != home]
+    own = [path for path in paths if folder == home or not _inside_any(path, others)]
     return {**dict.fromkeys(own, 'operator'), **{str(path): authority for path in folders}}
 
 

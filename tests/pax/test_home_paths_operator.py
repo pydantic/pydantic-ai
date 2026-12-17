@@ -232,10 +232,13 @@ async def test_a_trusted_folder_is_unchanged(repo: Path) -> None:
 
 
 def test_operator_paths_are_the_home_skill_folders_agent_folders_and_instruction_files(home: Path) -> None:
-    """Unit-tested: a run shows the level of one path at a time, not the whole list `operator_paths` builds, in order."""
+    """Unit-tested: a run shows the level of one path at a time, not the whole list `operator_paths` builds, in order.
+
+    `~/` (home itself) and `~/../shared` (outside home) are not your own folders, so they are left out.
+    """
     settings = CoderSettings(
-        skill_folders=['.agents/skills', '~/.claude/skills', '/opt/skills'],
-        agent_folders=['reviewers', '~/my-agents', 'elsewhere/agents'],
+        skill_folders=['.agents/skills', '~/.claude/skills', '/opt/skills', '~/'],
+        agent_folders=['reviewers', '~/my-agents', 'elsewhere/agents', '~/../shared'],
     )
 
     assert operator_paths(settings, home=home) == [
