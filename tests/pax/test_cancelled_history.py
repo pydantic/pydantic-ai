@@ -325,7 +325,7 @@ async def test_oversized_new_tool_call_is_refused_before_it_runs(provider: str) 
 
 
 async def test_an_oversized_call_from_run_code_still_runs() -> None:
-    """A call made inside `run_code` is in no model response, so nothing replays it to OpenAI."""
+    """Not a VCR test: a call made inside `run_code` is in no model response, so no recorded exchange carries it."""
     clamp = ClampOversizedParts[None](max_part_chars=10)
     args = {'content': 'x' * 20}
     sent = ToolCallPart('write_file', args, tool_call_id='call_1')
