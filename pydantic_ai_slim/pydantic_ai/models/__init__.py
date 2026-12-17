@@ -261,7 +261,7 @@ _MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES = 500 * 1024 * 1024
 
 @dataclass
 class _DownloadBudget:
-    """The bytes left for the file URLs one model request downloads."""
+    """The bytes left for the file URLs downloaded within one total: one model request's, or a shared one."""
 
     remaining: int
     shared_lock: anyio.Lock | None = None

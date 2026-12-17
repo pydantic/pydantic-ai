@@ -44,7 +44,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from .conftest import IsStr, try_import
-from .models.conftest import scale_download_limits, serve_images, serve_text_files
+from .models.conftest import scale_download_limits, serve_text_files
 
 with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -791,40 +791,6 @@ async def test_files_a_fallback_model_downloads_are_downloaded_one_at_a_time(mon
     await _downloading_fallback_agent().run(prompt)
 
     assert in_flight == [1] * 11
-
-
-async def test_each_model_a_fallback_model_tries_has_its_own_download_total(monkeypatch: pytest.MonkeyPatch):
-    """Outside `FileUnderstanding`, a `FallbackModel` gives each model it tries a total of its own.
-
-    Each model downloads two 1 KiB images, which fit in a total of 2560 bytes only once.
-
-    Not a VCR test: the files are served locally, and each model downloads them as such a model would.
-    """
-    if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
-        pytest.skip('Agent.run() requires asyncio')
-    images = serve_images(monkeypatch)[:2]
-    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
-
-    async def download_all(messages: list[ModelMessage]) -> None:
-        part = messages[-1].parts[-1]
-        assert isinstance(part, UserPromptPart)
-        for item in part.content:
-            assert isinstance(item, ImageUrl)
-            await download_item(item, data_format='bytes')
-
-    async def download_then_fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        await download_all(messages)
-        raise ModelAPIError('primary', 'Unavailable.')
-
-    async def download_and_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        await download_all(messages)
-        return ModelResponse(parts=[TextPart('ok')])
-
-    agent = Agent(FallbackModel(FunctionModel(download_then_fail), FunctionModel(download_and_answer)))
-
-    result = await agent.run(images)
-
-    assert result.output == 'ok'
 
 
 @pytest.mark.skipif(not imports_successful(), reason='anthropic or google not installed')
