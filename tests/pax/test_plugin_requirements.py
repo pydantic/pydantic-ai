@@ -652,7 +652,10 @@ async def test_repo_context_global_files_setting_is_tagged_for_older_builds(
 async def test_ask_user_unattended_settings_are_tagged_for_older_builds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A build that predates the settings drops them and keeps asking, instead of rejecting the declaration."""
+    """A build that predates the settings drops them and keeps asking, instead of rejecting the declaration.
+
+    Not a VCR test: this is local settings storage and plugin loading, with no provider exchange to record.
+    """
     harness = Harness(tmp_path)
     await harness.loader.command(
         [
