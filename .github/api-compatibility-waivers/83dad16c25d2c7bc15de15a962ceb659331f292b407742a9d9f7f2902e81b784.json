@@ -1,0 +1,5 @@
+{
+  "against": "v2.82.0",
+  "reason": "Harness 1.0 removes the 0.x deprecation shims (#12997): `Coder.from_spec` took `*args` only to pass the deprecated, ignored `Coder(workspace)` on, which this PR removes from `Coder.__init__`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15602"
+}

@@ -1527,6 +1527,8 @@ class Session(Generic[DepsT, OutputT]):
         """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, MontyCellPart]] = []
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
+        self.typed_prompt: str | Sequence[UserContent] | None = None
+        """What the user typed for the running prompt and steered it with, nothing Pax added; `None` outside one."""
         self.on_context_usage: Callable[[int], None] | None = None
         self.on_usage: Callable[[Sequence[ModelMessage]], None] | None = None
         """Told the conversation so far, history included, after each model response of a streamed run."""
@@ -2438,6 +2440,8 @@ class Session(Generic[DepsT, OutputT]):
         # A blank text beside images is left out: some providers reject an empty text block.
         content: Sequence[UserContent] = [*([text] if text or not images else []), *images]
         request = ModelRequest(parts=[UserPromptPart(content if images else text)], metadata={STEERING: True})
+        typed = self.typed_prompt
+        self.typed_prompt = [*([typed] if isinstance(typed, str) else typed or ()), *content]
         if self._run_context is None:
             self._pending_steering.append(request)
         else:
@@ -2731,6 +2735,7 @@ class Session(Generic[DepsT, OutputT]):
     ) -> AgentRunResult[OutputT]:
         # Set synchronously, as `prompt` awaits this at once: an await here would open a window where a second
         # prompt, `clear()` or `fork()` also sees no turn running and starts beside this one.
+        self.typed_prompt = [*([text] if text else []), *images] if images else text
         self._running = self._in_turn = True
         try:
             if model is not None:
@@ -2763,6 +2768,7 @@ class Session(Generic[DepsT, OutputT]):
             self._run_context = self._last_context = None
             self._pending_steering.clear()
             self._running = False
+            self.typed_prompt = None
             await self._end_turn_models()
             # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
             release_freed_memory_soon()
