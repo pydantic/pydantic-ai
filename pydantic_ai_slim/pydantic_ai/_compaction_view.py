@@ -20,6 +20,7 @@ edits applied to what it kept.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, TypeAlias, TypeVar
@@ -173,10 +174,11 @@ def _substituted_parts(original: ModelMessage, version: ModelMessage) -> dict[in
 def _part_substitutes(originals: Sequence[T], shown: Sequence[T]) -> dict[int, T]:
     """The originals that `shown` has a one-for-one substitute for, by the substitute's `id`."""
     aligned = _align(originals, shown)
+    counts = Counter(aligned)
     return {
         id(part): originals[item.start]
         for part, item in zip(shown, aligned)
-        if item.kind == 'substitute' and item.end - item.start == 1 and aligned.count(item) == 1
+        if item.kind == 'substitute' and item.end - item.start == 1 and counts[item] == 1
     }
 
 
