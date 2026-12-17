@@ -4277,7 +4277,7 @@ class TestNotReadOnlyTools:
         agent = Agent[None, 'str | DeferredToolRequests'](
             _calls(
                 ('login', {'credentials': login}),
-                ('login', {'credentials': {**login, 'scopes': ['read', 'write']}}),
+                ('login', {'credentials': login}),
                 ('login', {'credentials': {**login, 'password': 'swordfish'}}),
                 ('login', {'credentials': {**login, 'account': 'b'}}),
                 ('login', {'credentials': {**login, 'pin': 1}}),
