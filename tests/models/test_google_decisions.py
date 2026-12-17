@@ -603,7 +603,8 @@ async def test_output_type_decision_2(allow_model_requests: None, gemini_api_key
     """`gemini-decision-2` answers the same three question kinds in the same shape as `gemini-decision-1`.
 
     Its `noul` probabilities are not clamped to `0.01..0.99`, and a `score` answer's `confidence` is
-    spread-aware rather than the likeliest level's probability, so no snapshot here assumes either.
+    spread-aware rather than the likeliest level's probability: the snapshot below pins the recorded
+    `urgency` confidence below its top level probability, from the one recorded response.
     """
     model = GoogleDecisionsModel(MODEL_2_NAME, provider=GoogleProvider(api_key=gemini_api_key))
     agent = Agent(model, output_type=Ticket)
@@ -612,11 +613,14 @@ async def test_output_type_decision_2(allow_model_requests: None, gemini_api_key
 
     assert result.output == snapshot(Ticket(refund=True, area='product defect', urgency=1))
     assert (result.response.provider_name, result.response.model_name) == ('google-decisions', MODEL_2_NAME)
-    assert result.response.provider_details is not None
-    assert result.response.provider_details['probabilities'] == snapshot(
+    assert result.response.provider_details == snapshot(
         {
-            'area': {'billing': 0.2354790401006013, 'product defect': 0.7645209598993988},
-            'urgency': {'0': 0.08800985963503222, '1': 0.6394734720678669, '2': 0.272516668297101},
+            'confidence': {'refund': 0.986666, 'area': 0.7645209598993988, 'urgency': 0.5555290249552334},
+            'probabilities': {
+                'area': {'billing': 0.2354790401006013, 'product defect': 0.7645209598993988},
+                'urgency': {'0': 0.08800985963503222, '1': 0.6394734720678669, '2': 0.272516668297101},
+            },
+            'scores': {'urgency': 1.1845068086620687},
         }
     )
 
@@ -638,32 +642,6 @@ async def test_decision_2_noul_at_the_bounds(allow_model_requests: None, noul: f
     result = await agent.run('Water is wet.')
 
     assert result.output is expected
-
-
-async def test_decision_2_score_confidence_is_not_the_top_probability(allow_model_requests: None):
-    """A spread-aware `score` confidence below the likeliest level's probability is accepted and reported as sent."""
-
-    def respond(request: httpx2.Request) -> httpx2.Response:
-        return decisions_response(
-            {
-                'q0': {
-                    'type': 'score',
-                    'score': 1.5910881703098938,
-                    'confidence': 0.4872359947163558,
-                    'probabilities': {'0': 0.03589785461416161, '1': 0.3371161204617833, '2': 0.6269860249240552},
-                    'legend': {'0': 'low', '1': 'medium', '2': 'high'},
-                }
-            }
-        )
-
-    agent = Agent(mock_model_2(respond), output_type=Urgency, instructions='How urgent is it?')
-
-    result = await agent.run('Charged twice, want it fixed today.')
-
-    assert result.output == 2
-    assert result.response.provider_details is not None
-    assert result.response.provider_details['confidence'] == {'response': 0.4872359947163558}
-    assert result.response.provider_details['scores'] == {'response': 1.5910881703098938}
 
 
 @pytest.mark.parametrize('provider', ['google', 'google-decisions'])
