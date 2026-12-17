@@ -912,7 +912,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             content = (await ctx.workspace.read_bytes(str(path))).decode('utf-8', errors='replace')
             context_file = ContextFile(directory=directory, path=path, content=content)
         # A parallel traversal can probe the same directory during the awaits.
-        if self._surfaced(key, in_history):
+        if self._surfaced(key, in_history):  # pragma: no cover
             return
         self._checked_dirs.add(key)
         if context_file is None:

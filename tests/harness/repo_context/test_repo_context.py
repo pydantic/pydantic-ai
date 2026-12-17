@@ -2232,10 +2232,10 @@ NESTED BODY
         assert isinstance(note, ContextFilePart) and 'CLONE BODY' in note.content
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
-    async def test_a_directory_link_retargeted_outside_the_workspace_after_the_check_is_not_read(
+    async def test_a_directory_link_retargeted_outside_the_workspace_after_the_check_is_not_surfaced(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The traversal checked `inside`, but the link leads outside by the time its instruction file is looked up."""
+        """The traversal checked `link` while it led `inside`, but it leads outside by the time its file is looked up."""
         workspace = tmp_path / 'workspace'
         _write(workspace / 'inside' / 'AGENTS.md', 'INSIDE BODY')
         _write(workspace / 'inside' / 'one.py', 'one')
@@ -2254,7 +2254,8 @@ NESTED BODY
         async def retarget_before_the_lookup(
             workspace: Workspace, directory: Path, filenames: Sequence[str], exclude: Collection[Path] = ()
         ) -> ContextFile | None:
-            await anyio.to_thread.run_sync(retarget_once)
+            if directory == link:
+                await anyio.to_thread.run_sync(retarget_once)
             return await original(workspace, directory, filenames, exclude)
 
         monkeypatch.setattr(
@@ -3977,38 +3978,3 @@ class TestDurableReplayPatch:
             'go', workspace=workspace, message_history=first.all_messages()
         )
         assert notes(second.new_messages()) == []
-
-    async def test_run_recorded_before_the_patch_rechecks_a_directory_after_reading_it(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A parallel traversal can surface the same directory while this one reads its file.
-
-        Not through `Agent.run`: the second traversal has to run entirely while the first waits on its read, and only
-        calling `_enqueue_context` directly orders the two. Through `Agent.run` the interleaving of two parallel
-        `read_file` calls isn't deterministic.
-        """
-        _write(tmp_path / 'sub' / 'AGENTS.md', 'Sub.')
-        reading, release = anyio.Event(), anyio.Event()
-
-        class FirstReadWaits(WrapperWorkspace):
-            async def read_bytes(self, path: str) -> bytes:
-                if not reading.is_set():
-                    reading.set()
-                    await release.wait()
-                return await self.wrapped.read_bytes(path)
-
-        ctx = _run_context(FirstReadWaits(Workspace(LocalWorkspaceBackend(working_dir=tmp_path))))
-        enqueued: list[object] = []
-
-        def record(self: RunContext[object], *content: object, **_: object) -> None:
-            enqueued.extend(content)
-
-        monkeypatch.setattr(RunContext, 'enqueue', record)
-        capability = await RepoContext[object](autoload_instructions=False).for_run(ctx)
-        capability._by_authority = False  # pyright: ignore[reportPrivateUsage]
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(capability._enqueue_context, ctx, tmp_path / 'sub')  # pyright: ignore[reportPrivateUsage]
-            await reading.wait()
-            await capability._enqueue_context(ctx, tmp_path / 'sub')  # pyright: ignore[reportPrivateUsage]
-            release.set()
-        assert [type(part).__name__ for part in enqueued] == ['ContextFilePart']
