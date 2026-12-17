@@ -9,12 +9,12 @@ The server's tools stay first-class: `MCPBridgeToolset` lists them as the server
 go through the same tool pass as every other tool, where each capability's `prepare_tools` sees them beside the
 agent's other tools and its wrapper toolsets (such as `SetToolMetadata`) change their definitions. Only then does
 `fold_bridged_tools` put the bridge in their place: the run's `ToolManager` does that for the step's tools, and a
-wrapper that transforms the tools it wraps (`CodeMode`, `ToolSearch`, `ToolBridge`) does it first, so it sees the
-bridge, never the server's definitions. `CodeMode` and `ToolBridge` keep the bridge a direct tool call, since the
-calls they make themselves go through the toolset they wrap, without the wrappers outside them. Each call goes through a nested `ToolManager` over the tools as that pass left
-them, like a call from `run_code` or `ToolBridge`, so argument validation, tool hooks and their policies, approval and
-the tool-call span all see the server's tool, its name, its definition and its arguments, as they would for a native call.
-The nested manager calls the server's tool through the toolset of the manager that dispatched the bridge call, as that
+wrapper that transforms the tools it wraps (`CodeMode`, `IPythonCodeMode`, `ToolSearch`, `ToolBridge`) does it
+first, so it sees the bridge, never the server's definitions. The code modes and `ToolBridge` keep the bridge a
+direct tool call, since the calls they make themselves go through the toolset they wrap, without the wrappers outside
+them. Each call goes through a nested `ToolManager` over the tools as that pass left them, like a call from
+`run_code` or `ToolBridge`, so argument validation, tool hooks and their policies, approval and the tool-call span all
+see the server's tool, its name, its definition and its arguments, as they would for a native call. The nested manager calls the server's tool through the toolset of the manager that dispatched the bridge call, as that
 manager would call a native tool, so a wrapper outside an early fold (an approval wrapper, say) handles it too. A
 wrapper outside an early fold that filters or changes the tools it lists only sees the bridge, so `check_early_folds`
 refuses it, as the fold refuses one that renames them.
@@ -242,7 +242,7 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         """Run the bridge call `tool_args` names: one of the server's tools behind `tool`, which `toolset` offers.
 
         The server call goes through `toolset`, as a native call would, not through the toolset that listed the
-        server's tools: a wrapper that folds the bridge early (`ToolSearch`, `CodeMode`, `ToolBridge`) listed them from
+        server's tools: a wrapper that folds the bridge early (`ToolSearch`, a code mode, `ToolBridge`) listed them from
         the toolset it wraps, which the wrappers outside it (an approval wrapper, say) aren't part of.
         """
         bridge_tool = bridge_tool_of(tool)
@@ -351,7 +351,7 @@ class _BridgeTool(ToolsetTool[AgentDepsT]):
     server_tools: dict[str, ToolsetTool[AgentDepsT]]
     """The server's tools as the tool pass left them, by the name the model gives in a bridge call."""
     folded_by: AbstractToolset[AgentDepsT] | None
-    """The wrapper that folded the server's tools early (`ToolSearch`, `CodeMode`, `ToolBridge`), or `None`."""
+    """The wrapper that folded the server's tools early (`ToolSearch`, a code mode, `ToolBridge`), or `None`."""
 
 
 def _source(tool: ToolsetTool[AgentDepsT]) -> ToolsetTool[AgentDepsT]:
@@ -523,15 +523,16 @@ def _checked(tools: dict[str, ToolsetTool[AgentDepsT]]) -> dict[str, ToolsetTool
 
 _LISTING_UNSUPPORTED: Final = (
     'a toolset that filters or changes the tools it lists (such as `filtered`, `prepared` or `SetToolMetadata`) '
-    "outside `ToolSearch`, `CodeMode` or `ToolBridge` isn't supported with an MCP server lowered to `'none'` "
-    'authority, whose tools those capabilities offer as its bridge. Put the wrapper inside those capabilities, '
-    'or leave the tools out with the `MCP` `allowed_tools`.'
+    "outside `ToolSearch`, `CodeMode`, `IPythonCodeMode` or `ToolBridge` isn't supported with an MCP server lowered "
+    "to `'none'` authority, whose tools those capabilities offer as its bridge. Put the wrapper inside those "
+    'capabilities, or leave the tools out with the `MCP` `allowed_tools`.'
 )
 
 _RENAMING_UNSUPPORTED: Final = (
-    'a renaming toolset (such as `prefixed` or `renamed`) outside `ToolSearch`, `CodeMode` or `ToolBridge` '
-    "isn't supported with an MCP server lowered to `'none'` authority, whose bridge calls name the server's tools "
-    'as they were inside it. Rename the tools inside those capabilities, or use the `MCP` `tool_prefix`.'
+    'a renaming toolset (such as `prefixed` or `renamed`) outside `ToolSearch`, `CodeMode`, `IPythonCodeMode` or '
+    "`ToolBridge` isn't supported with an MCP server lowered to `'none'` authority, whose bridge calls name the "
+    "server's tools as they were inside it. Rename the tools inside those capabilities, or use the `MCP` "
+    '`tool_prefix`.'
 )
 
 

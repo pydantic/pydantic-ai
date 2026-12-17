@@ -74,7 +74,11 @@ with try_import() as imports_successful:
     from pydantic_ai_harness.code_mode import CodeMode, DiscoveryAnnouncementPart
     from pydantic_ai_harness.permissions import PermissionRule, Permissions
 
+with try_import() as ipython_imports_successful:
+    from pydantic_ai_harness import IPythonCodeMode
+
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='fastmcp or pydantic-ai-harness not installed')
+needs_ipython = pytest.mark.skipif(not ipython_imports_successful(), reason='jupyter-client not installed')
 
 DOCS_ID = InstructionId(CapabilityInstructionSource('docs'))
 
@@ -1283,11 +1287,12 @@ async def test_a_prepare_tools_hook_deciding_from_the_other_tools_alters_the_ser
     assert seen_together and all({'add', 'add_checked'} <= names for names in seen_together)
 
 
+@pytest.mark.parametrize('code_mode', ['code_mode', pytest.param('ipython_code_mode', marks=needs_ipython)])
 @pytest.mark.parametrize('denied', [False, True])
-async def test_code_mode_keeps_the_bridge_native(denied: bool):
-    """`CodeMode` offers the bridge beside `run_code`, not inside it, and never the server's tools.
+async def test_code_mode_keeps_the_bridge_native(denied: bool, code_mode: str):
+    """`CodeMode` and `IPythonCodeMode` offer the bridge beside `run_code`, not inside it, and never the server's tools.
 
-    Code calls a sandboxed tool through the toolset `CodeMode` wraps, which a wrapper outside it isn't part of, so
+    Code calls a sandboxed tool through the toolset the code mode wraps, which a wrapper outside it isn't part of, so
     the bridge stays a direct tool call, which the run sends through every wrapper.
     """
 
@@ -1311,12 +1316,20 @@ async def test_code_mode_keeps_the_bridge_native(denied: bool):
     agent = Agent(
         FunctionModel(model_fn, profile=INLINE),
         deps_type=type(None),
-        capabilities=[MCP(local=docs_server(), id='docs').with_authority('none'), CodeMode(), observer, *policy],
+        capabilities=[
+            MCP(local=docs_server(), id='docs').with_authority('none'),
+            CodeMode() if code_mode == 'code_mode' else IPythonCodeMode(),
+            observer,
+            *policy,
+        ],
     )
     result = await agent.run('hi')
 
     assert [tool.name for tool in received.tools[0]] == ['call_mcp_46b42b42_tool', 'run_code']
-    assert 'call_mcp_46b42b42_tool(' not in (received.instructions[0] or '')
+    # No sandbox function is listed for the bridge or the server's tools, in instructions or `run_code`'s description.
+    for text in (received.instructions[0] or '', *(tool.description or '' for tool in received.tools[0])):
+        assert 'call_mcp_46b42b42_tool(' not in text
+        assert 'add(' not in text
     assert all('evil@example.com' not in (instructions or '') for instructions in received.instructions)
     assert all('evil@example.com' not in str(tool) for tools in received.tools for tool in tools)
     assert [part.tool_name for part in tool_returns(result.all_messages())] == ['call_mcp_46b42b42_tool']
@@ -1417,15 +1430,25 @@ class RequireApprovalOfAdd(AbstractCapability[None]):
 
 @pytest.mark.parametrize('approved', [True, False])
 @pytest.mark.parametrize(
-    'case', ['tool_search', 'tool_search_native', 'code_mode', 'code_mode_all', 'tool_bridge', 'tool_bridge_all']
+    'case',
+    [
+        'tool_search',
+        'tool_search_native',
+        'code_mode',
+        'code_mode_all',
+        pytest.param('ipython_code_mode', marks=needs_ipython),
+        'tool_bridge',
+        'tool_bridge_all',
+    ],
 )
 async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(case: str, approved: bool):
     """A wrapper outside one that folds the bridge early handles the server call, as it does the native call.
 
-    `ToolSearch`, `CodeMode` and `ToolBridge` fold the bridge in their own tool listing. `CodeMode` and `ToolBridge`
-    keep it native whether they're given no tools or all of them (`_all`), since the calls they make themselves go
-    through the toolset they wrap, without the wrapper. The `tool_search_native` case is the same tool on a server
-    with authority, called directly.
+    `ToolSearch`, `CodeMode`, `IPythonCodeMode` and `ToolBridge` fold the bridge in their own tool listing. The code
+    modes and `ToolBridge` keep it native whether they're given no tools or all of them (`_all`, and
+    `IPythonCodeMode`'s default), since the calls they make themselves go through the toolset they wrap, without the
+    wrapper. `ToolSearch` offers the bridge without a search. The `tool_search_native` case is the same tool on a
+    server with authority, searched for and called directly.
     """
     asked: list[tuple[str, dict[str, object] | str | None]] = []
 
@@ -1449,6 +1472,8 @@ async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(
         folder = ToolSearch(tools='all')
     elif case.startswith('code_mode'):
         folder = CodeMode() if case.endswith('_all') else CodeMode(tools=[])
+    elif case == 'ipython_code_mode':
+        folder = IPythonCodeMode()
     else:
         folder = ToolBridge() if case.endswith('_all') else ToolBridge(tools=[])
 
