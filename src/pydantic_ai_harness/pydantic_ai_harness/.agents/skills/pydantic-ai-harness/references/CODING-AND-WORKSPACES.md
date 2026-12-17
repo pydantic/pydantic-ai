@@ -790,8 +790,8 @@ workspace, by someone else (a user, another agent, a build step). It records eac
 workspace's authority), on every request until the model reads the file again (a deleted file once). The model's
 own writes and edits refresh the record, and its own deletes, moves and copies (`FileDeletedEvent`,
 `FileMovedEvent`, `FileCopiedEvent`) are not reported back. A moved or copied file whose event has no
-`content_hash` stays untracked until the model reads it again. Records are per conversation and workspace, in memory on the instance, so
-a continued run hears about changes made between runs.
+`content_hash` stays untracked until the model reads it again. Records are per conversation and workspace, in
+memory on the instance, so a continued run hears about changes made between runs.
 
 ```python
 from pydantic_ai_harness import FileSystem, ReportStaleFiles
