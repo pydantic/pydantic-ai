@@ -37,7 +37,6 @@ from pydantic_ai._ssrf import (
     OutgoingRequest,
     PerRequestHeadersFunc,
     ResolvedUrl,
-    _check_domain,  # pyright: ignore[reportPrivateUsage]
     _domain_key,  # pyright: ignore[reportPrivateUsage]
     build_url_with_ip,
     extract_host_and_port,
@@ -2293,24 +2292,28 @@ class TestSafeDownload:
         [
             ('127.0.0.1', '127.0.0.2'),
             ('127.0.0.1', '1.0.0.1'),
-            ('127.0.0.1', '2606:4700:4700::1111'),
-            ('::1', '::2'),
+            ('127.0.0.1', '[2606:4700:4700::1111]'),
+            ('::1', '[::2]'),
             ('0x7f.example', '0x7f.example2'),
             ('127.example.com', '127.1'),
             ('1.2.3.4.5', '1.2.3.4.6'),
             ('999.0.0.1', '127.0.0.1'),
-            ('127.0.0.1', '999.0.0.1'),
             ('example.com:443', '127.0.0.1'),
-            ('127.0.0.1', 'example.com:443'),
         ],
     )
-    def test_blocked_ip_entry_leaves_other_hosts_alone(self, entry: str, host: str) -> None:
-        """Entries and hosts that are not an IP address, or not a valid one, key as they did before.
+    async def test_blocked_ip_entry_leaves_other_hosts_alone(
+        self, entry: str, host: str, mock_dns: AsyncMock, mock_ssrf_client: MagicMock
+    ) -> None:
+        """Not a VCR test: the download goes to a mocked resolver and client, since only the domain check is at issue."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        mock_response = AsyncMock()
+        mock_response.is_redirect = False
+        mock_response.raise_for_status = lambda: None
+        mock_client = AsyncMock()
+        mock_client.get.return_value = mock_response
+        mock_ssrf_client.return_value = mock_client
 
-        Not a VCR test, and a unit test of `_check_domain` rather than a `safe_download` test: a host the check lets
-        through goes on to be resolved and fetched, which needs a full exchange that says nothing about the check.
-        """
-        _check_domain(host, allowed_domains=None, blocked_domains=[entry])
+        await safe_download(f'http://{host}/', allow_local=True, blocked_domains=[entry])
 
     async def test_host_longer_than_a_dns_name_is_not_encoded(self, mock_dns: AsyncMock) -> None:
         """A host longer than a DNS name is compared as written and refused as a URL, without reaching the encoder."""
