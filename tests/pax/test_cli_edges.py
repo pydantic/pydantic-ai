@@ -203,7 +203,7 @@ def test_sessions_compact_stores_old_checkpoints_once(
     option = ['--database', str(tmp_path / 'custom' / 'config.db')] if database_at else []
     command = ['sessions', 'compact', *option] if database_at == 'after' else [*option, 'sessions', 'compact']
     database = (tmp_path / 'custom' if database_at else config_dir()) / 'sessions.db'
-    assert run_cli(*command).stdout == 'No step checkpoints to compact.\n'
+    assert run_cli(*command).stdout == 'Nothing to compact.\n'
     asyncio.run(SqliteStepStore(database=database).latest_snapshot(run_id='r1'))
     with closing(sqlite3.connect(database)) as conn, conn:
         # A checkpoint as Pax saved it before 0.58, with its history inline.
@@ -215,7 +215,7 @@ def test_sessions_compact_stores_old_checkpoints_once(
     result = run_cli(*command)
     assert result.returncode == 0
     assert result.stdout == (
-        'Stored rows compacted: 1. To return the freed space to the disk, close every Pax '
+        'Compacted 1 stored checkpoints or messages. To return the freed space to the disk, close every Pax '
         f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
     )
     with closing(sqlite3.connect(database)) as conn:

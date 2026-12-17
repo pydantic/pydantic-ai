@@ -229,10 +229,10 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
             raise
         raise SystemExit(f'{database} stayed locked by another Pax; run it again to compact the rest.') from exc
     if not compacted:
-        print('No step checkpoints to compact.')
+        print('Nothing to compact.')
         return
     print(
-        f'Stored rows compacted: {compacted}. To return the freed space to the disk, close every Pax '
+        f'Compacted {compacted} stored checkpoints or messages. To return the freed space to the disk, close every Pax '
         f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}."
     )
 
