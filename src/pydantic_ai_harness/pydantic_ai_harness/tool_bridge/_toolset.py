@@ -10,7 +10,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import ToolDefinition
-from pydantic_ai._tool_execution import NestedCallContent
+from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 from pydantic_ai.capabilities import ToolSearchFunc, keywords_search
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -272,6 +272,6 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
         if isinstance(result, ToolReturn) and result.content and lowers:
             # Held to the bridged tool's capability's authority, as if the model had called the tool itself. Content
             # from a tool no capability below `'operator'` contributes stays as the tool returned it.
-            content = NestedCallContent([(capability_id, result.content)])
+            content = NestedCallContent([NestedCallSegment(capability_id=capability_id, content=result.content)])
             return replace(result, content=content)  # pyright: ignore[reportUnknownVariableType,reportUnknownArgumentType]
         return result  # pyright: ignore[reportUnknownVariableType]
