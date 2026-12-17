@@ -38,6 +38,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
     DynamicCapability,
+    Hooks,
     PrepareTools,
     ProcessEventStream,
     durable_operation,
@@ -1186,6 +1187,130 @@ async def test_activations_a_suspension_interrupts_are_not_rolled_back() -> None
     with pytest.raises(_Suspended, match='listing waits'):
         await loads.run('go')
     assert log == ['billing: activate']
+
+
+@dataclass
+class _OnDeactivate(AbstractCapability[None]):
+    callback: Callable[[RunContext[None]], Awaitable[None]]
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        await self.callback(ctx)
+
+
+@pytest.mark.parametrize('dispatch', ['capabilities', 'hooks'])
+async def test_an_on_deactivate_that_suspends_stops_the_deactivations_after_it_until_the_run_resumes(
+    dispatch: Literal['capabilities', 'hooks'],
+) -> None:
+    """A suspension from `on_deactivate` reaches the engine unwrapped, and nothing deactivates past it until the resume.
+
+    Also when an earlier `on_deactivate` failed, which would otherwise be raised with it as an `ExceptionGroup` the
+    engine doesn't recognize as a suspension. Both for separate capabilities and for the callbacks of one `Hooks`.
+
+    Not a VCR test: the suspension comes from a stand-in durable engine, and the resumed run takes its model requests
+    from a journal of the run's durable units, which no recorded provider exchange can reproduce.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    suspend = [True]
+
+    async def run(log: list[str]) -> str:
+        async def fail(ctx: RunContext[None]) -> None:
+            log.append('fail')
+            raise ValueError('flushing failed')
+
+        async def sleep(ctx: RunContext[None]) -> None:
+            log.append('sleep')
+            if suspend[0]:
+                suspend[0] = False
+                raise _Suspended('sleeping until the timer fires')
+
+        async def note(ctx: RunContext[None]) -> None:
+            log.append('note')
+
+        # Deactivated in this order: `fail`, `sleep`, `note`, then the lock.
+        if dispatch == 'capabilities':
+            deactivating: list[AbstractCapability[None]] = [
+                _OnDeactivate(note),
+                _OnDeactivate(sleep),
+                _OnDeactivate(fail),
+            ]
+        else:
+            hooks = Hooks[None]()
+            for callback in (fail, sleep, note):
+                hooks.on.deactivate(callback)
+            deactivating = [hooks]
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+            name='suspends',
+            capabilities=[_Lock(log), *deactivating, _SuspendingReplayingJournalDurability(journal)],
+            deps_type=type(None),
+        )
+        return (await agent.run('go')).output
+
+    suspended: list[str] = []
+    with pytest.raises(_Suspended, match='sleeping until the timer fires'):
+        await run(suspended)
+    recorded_at_suspension = list(journal)
+    resumed: list[str] = []
+    with pytest.raises(ValueError, match='flushing failed'):
+        await run(resumed)
+
+    # Neither `note` nor the lock's release ran, or recorded anything, past the suspension point.
+    assert suspended == ['activate', 'acquire', 'fail', 'sleep']
+    assert [name for name, _ in recorded_at_suspension] == snapshot(
+        ['suspends__capability__lock.acquire', 'suspends__model.request']
+    )
+    # The resumed run deactivates each once, at its end.
+    assert resumed == ['activate', 'fail', 'sleep', 'note', 'deactivate', 'release']
+    assert [name for name, _ in journal][len(recorded_at_suspension) :] == snapshot(
+        ['suspends__capability__lock.release']
+    )
+
+
+async def test_a_failed_load_whose_rollback_suspends_passes_the_suspension_on_and_exits_its_toolsets() -> None:
+    """A suspension from `on_deactivate` while a failed load rolls back isn't turned into a failed load.
+
+    Not a VCR test: the suspension comes from a stand-in durable engine, which no recorded provider exchange can
+    produce.
+    """
+    log: list[str] = []
+
+    class FailsRelisting(FunctionToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            if 'billing: activate' in log:
+                raise RuntimeError('listing failed')
+            return await super().get_tools(ctx)
+
+        async def __aexit__(self, *args: Any) -> bool | None:
+            log.append('billing: toolset exit')
+            return await super().__aexit__(*args)
+
+    toolset = FailsRelisting(id='billing_tools')
+
+    @toolset.tool_plain
+    def lookup() -> str:
+        return 'looked up'  # pragma: no cover
+
+    @dataclass
+    class Billing(AbstractCapability[None]):
+        def get_toolset(self) -> FunctionToolset[None]:
+            return toolset
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            log.append('billing: activate')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            log.append('billing: deactivate')
+            raise _Suspended('releasing waits')
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])),
+        name='suspends_in_rollback',
+        capabilities=[Billing(id='billing', description='Bills.', defer_loading=True), SleepingJournalDurability()],
+        deps_type=type(None),
+    )
+    with pytest.raises(_Suspended, match='releasing waits'):
+        await agent.run('go')
+    assert log == ['billing: activate', 'billing: deactivate', 'billing: toolset exit']
 
 
 async def _ignore_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:

@@ -1598,7 +1598,8 @@ async def _deactivate_in_order(
 ) -> list[Exception]:
     """Deactivate `capabilities` in the order given, dropping each from the run's activation record first.
 
-    Returns what their `on_deactivate` raised, rather than raising it, so that none of them is skipped.
+    Returns what their `on_deactivate` raised, rather than raising it, so that none of them is skipped. The error a
+    durable engine suspends the run with is raised at once, unwrapped, as `suspends_run` says.
     """
     errors: list[Exception] = []
     for capability in list(capabilities):
@@ -1608,6 +1609,8 @@ async def _deactivate_in_order(
         try:
             await capability.on_deactivate(_ctx_for_cap(capability, ctx))
         except Exception as error:
+            if suspends_run(ctx, error):
+                raise
             errors.append(error)
         finally:
             # After `on_deactivate`, which can still read it to release what the activation held.
