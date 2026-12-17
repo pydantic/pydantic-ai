@@ -1205,6 +1205,61 @@ async def test_an_unlowered_wrapper_over_a_deferred_container_states_its_lowered
     assert not any('note.' in (instructions or '') for instructions in received.instructions)
 
 
+async def test_a_run_recorded_before_the_relay_leaves_a_lowered_deferred_wrappers_tree_out_once_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A deferred wrapper lowered by its own `with_authority` also once stated none of its tree's lowered blocks."""
+    recorded_before = _RecordedBeforeTheRelay(monkeypatch)
+    received = Received()
+    responses = [ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'}, tool_call_id='load')])]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        received.messages.append(messages)
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[WrapperCapability[None](_deferred_children()).with_authority('user')],
+    )
+    await agent.run('Hi')
+
+    assert set(recorded_before.asked) == {WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH}
+    assert statements(received.messages[0]) == []
+    assert not any('Second note.' in text for text in last_request_texts(received.messages[-1]))
+    assert not any('Second note.' in (instructions or '') for instructions in received.instructions)
+
+
+async def test_a_run_recorded_before_the_relay_leaves_a_deferred_containers_lowered_child_out_once_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A deferred wrapper once stated none of the wrapped tree's lowered blocks, even once loaded, and replays that way."""
+    recorded_before = _RecordedBeforeTheRelay(monkeypatch)
+    received = Received()
+    responses = [ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'}, tool_call_id='load')])]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        received.messages.append(messages)
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[WrapperCapability[None](_deferred_children())],
+    )
+    result = await agent.run('Hi')
+
+    assert set(recorded_before.asked) == {WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH}
+    assert statements(received.messages[0]) == []
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('w')), 'First note.', 'operator'),
+    ]
+    assert not any('Second note.' in text for text in last_request_texts(received.messages[-1]))
+    assert not any('note.' in (instructions or '') for instructions in received.instructions)
+
+
 async def test_an_operator_container_that_writes_its_own_instructions_warns_it_replaces_a_lowered_childs():
     received = Received()
 
