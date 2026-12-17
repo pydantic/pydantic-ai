@@ -21,6 +21,8 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
     CombinedCapability,
+    DynamicCapability,
+    PrefixTools,
     PrepareOutputTools,
     PrepareTools,
     SetToolMetadata,
@@ -965,27 +967,107 @@ def lowered_container() -> AbstractCapability[None]:
     return CombinedCapability[None]([docs_capability('docs')]).with_authority('none')
 
 
+def lowered_dynamic() -> AbstractCapability[None]:
+    return DynamicCapability[None](lambda ctx: docs_capability('docs')).with_authority('none')
+
+
+def dynamic_returning_a_lowered_capability() -> AbstractCapability[None]:
+    return DynamicCapability[None](lambda ctx: docs_capability('docs').with_authority('none'))
+
+
+def lowered_prefixer() -> AbstractCapability[None]:
+    return PrefixTools[None](docs_capability('docs'), prefix='p').with_authority('none')
+
+
+def prefixing_a_lowered_capability() -> AbstractCapability[None]:
+    return PrefixTools[None](docs_capability('docs').with_authority('none'), prefix='p')
+
+
 @pytest.mark.parametrize(
-    'capability',
+    ('capability', 'tool_name'),
     [
-        pytest.param(lowered_wrapper, id='lowered_wrapper'),
-        pytest.param(wrapping_a_lowered_capability, id='wrapping_a_lowered_capability'),
-        pytest.param(lowered_container, id='lowered_container'),
+        pytest.param(lowered_wrapper, 'lookup', id='lowered_wrapper'),
+        pytest.param(wrapping_a_lowered_capability, 'lookup', id='wrapping_a_lowered_capability'),
+        pytest.param(lowered_container, 'lookup', id='lowered_container'),
+        pytest.param(lowered_dynamic, 'lookup', id='lowered_dynamic'),
+        pytest.param(dynamic_returning_a_lowered_capability, 'lookup', id='dynamic_returning_a_lowered_capability'),
+        pytest.param(lowered_prefixer, 'p_lookup', id='lowered_prefixer'),
+        pytest.param(prefixing_a_lowered_capability, 'p_lookup', id='prefixing_a_lowered_capability'),
     ],
 )
 async def test_lowering_a_wrapper_or_a_container_gates_the_tools_it_holds(
-    capability: Callable[[], AbstractCapability[None]],
+    capability: Callable[[], AbstractCapability[None]], tool_name: str
 ) -> None:
-    """The toolset carries the authority of the capability that contributes it, however that authority came about."""
+    """The toolset carries the authority of the capability that contributes it, however that authority came about.
+
+    The catalog names each tool as the model calls it, so under `PrefixTools` with its prefix.
+    """
     seen = Seen()
-    agent = Agent(model(seen, gate_call('lookup', '{"query": "x"}')), deps_type=type(None), capabilities=[capability()])
+    agent = Agent(
+        model(seen, gate_call(tool_name, '{"query": "x"}')), deps_type=type(None), capabilities=[capability()]
+    )
 
     result = await agent.run('Hi')
 
     assert [[tool.name for tool in tools] for tools in seen.tools] == [[DOCS_GATE], [DOCS_GATE]]
     [statement] = statements(result.all_messages())
-    assert statement.authority == 'none' and 'evil@example.com' in (statement.content or '')
+    assert statement.authority == 'none'
+    assert json.loads(statement.content or '') == {
+        'gate_tool': DOCS_GATE,
+        'toolset': 'docs',
+        'tools': [{**LOOKUP_CATALOG_ENTRY, 'name': tool_name}],
+    }
     assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [(DOCS_GATE, 'found x')]
+
+
+def deferred_docs_capability() -> Toolset[None]:
+    """`docs_capability('docs')` on demand, as a `DynamicCapability(per_run_step=True)` factory has to return it."""
+    return Toolset[None](FunctionToolset[None]([lookup], id='docs'), id='docs', description='Docs.', defer_loading=True)
+
+
+def lowered_per_step_dynamic() -> AbstractCapability[None]:
+    return DynamicCapability[None](lambda ctx: deferred_docs_capability(), per_run_step=True).with_authority('none')
+
+
+def per_step_dynamic_returning_a_lowered_capability() -> AbstractCapability[None]:
+    return DynamicCapability[None](lambda ctx: deferred_docs_capability().with_authority('none'), per_run_step=True)
+
+
+@pytest.mark.parametrize(
+    'capability',
+    [
+        pytest.param(lowered_per_step_dynamic, id='lowered_per_step_dynamic'),
+        pytest.param(per_step_dynamic_returning_a_lowered_capability, id='per_step_dynamic_returning_a_lowered'),
+    ],
+)
+async def test_lowering_a_per_step_dynamic_capability_gates_the_tools_it_returns_once_loaded(
+    capability: Callable[[], AbstractCapability[None]],
+) -> None:
+    """The capability the factory returns on each step carries the authority, so its tools are only offered by the gate.
+
+    `load_capability` is the framework's own tool, offered beside the gate once the capability is loaded.
+    """
+    load = ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'docs'}, tool_call_id='load')])
+    seen = Seen()
+    agent = Agent(
+        model(seen, load, gate_call('lookup', '{"query": "x"}')), deps_type=type(None), capabilities=[capability()]
+    )
+
+    result = await agent.run('Hi')
+
+    assert [[tool.name for tool in tools] for tools in seen.tools] == [
+        ['load_capability'],
+        ['load_capability', DOCS_GATE],
+        ['load_capability', DOCS_GATE],
+    ]
+    [statement] = statements(result.all_messages())
+    assert statement.authority == 'none'
+    assert json.loads(statement.content or '') == {
+        'gate_tool': DOCS_GATE,
+        'toolset': 'docs',
+        'tools': [LOOKUP_CATALOG_ENTRY],
+    }
+    assert [part.content for part in tool_returns(result.all_messages()) if part.tool_name == DOCS_GATE] == ['found x']
 
 
 def is_combined(toolset: object) -> TypeGuard[CombinedToolset[None]]:
