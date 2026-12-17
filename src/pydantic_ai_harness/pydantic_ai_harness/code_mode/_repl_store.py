@@ -195,10 +195,9 @@ def _read_private(path: Path) -> bytes:
     with os.fdopen(descriptor, 'rb') as stream:
         st = os.fstat(descriptor)
         geteuid = getattr(os, 'geteuid', None)
-        if (
-            not stat.S_ISREG(st.st_mode)
-            or (geteuid is not None and st.st_uid != geteuid())
-            or stat.S_IMODE(st.st_mode) & 0o022
+        # Off POSIX (Windows) there is no owner to compare, and the mode bits only say whether the file is read-only.
+        if not stat.S_ISREG(st.st_mode) or (
+            geteuid is not None and (st.st_uid != geteuid() or stat.S_IMODE(st.st_mode) & 0o022)
         ):
             raise PermissionError(f'REPL state {str(path)!r} was not written by this store; refusing to load it.')
         return stream.read()

@@ -669,6 +669,18 @@ class TestFileReplStore:
         await store.save(context('c1'), b'newer')
         assert shared.stat().st_mode & 0o777 == 0o700
 
+    async def test_without_posix_owners_a_writable_state_still_loads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """On Windows a writable file reports mode `0o666` and there is no `geteuid`: the state still loads."""
+        states = tmp_path / 'states'
+        states.mkdir(mode=0o700)
+        (states / 'c1.bin').write_bytes(b'state')
+        (states / 'c1.bin').chmod(0o666)
+        monkeypatch.delattr(os, 'geteuid')
+
+        assert await FileReplStore(states).load(context('c1')) == b'state'
+
     @pytest.mark.parametrize('plant', ['symlink', 'writable by others'])
     async def test_a_state_file_this_store_did_not_write_is_refused(
         self, tmp_path: Path, plant: str, caplog: pytest.LogCaptureFixture
