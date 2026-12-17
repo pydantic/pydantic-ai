@@ -49,8 +49,8 @@ class LiveEntry:
     status: LiveStatus
     waiting_for: str | None = None
     status_since: datetime | None = None
-    queued: int = 0
-    """How many inputs wait for the running turn or command to end; 0 from a build that does not report it."""
+    queued: int | None = None
+    """How many inputs wait for the running turn or command to end; `None` from a build that does not report it."""
 
 
 @dataclass(frozen=True, kw_only=True)

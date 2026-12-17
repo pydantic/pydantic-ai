@@ -3779,14 +3779,14 @@ state rather than its terminal:
 ```
 
 - `status`: `idle`, `running`, or `waiting` for you, and `status_since` when it last changed.
-- `waiting_for`: what it waits on, such as `a tool approval`, `a plan approval` or `an ask_user question`;
-  `null` once the wait ends.
+- `waiting_for`: a sentence for people saying what it waits on, such as `a tool approval`; plugins
+  write their own, so test whether it is `null` (no open wait) rather than match its text.
 - `queued`: inputs waiting for the running turn or command to end, including a queued prompt you
   are editing.
 
 `version` changes only when a field is removed or changes meaning; new fields keep it, so read the
 ones you know and ignore the rest. A session in an older Pax does not report `queued`, and this
-command shows it as `0`. An older `pax` does not know `--json` and refuses it.
+command shows it as `null`: unknown, not empty. An older `pax` does not know `--json` and refuses it.
 
 Saved conversations that are not open remain available through `/resume`.
 

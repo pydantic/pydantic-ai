@@ -263,8 +263,8 @@ async def test_cli_session_id_prefixes_are_unique_across_processes(
         assert {line.split('\t')[1] for line in lines[1:]} == {expected_name}
 
 
-def test_a_hello_from_an_older_build_reads_as_nothing_queued() -> None:
-    """An older build's `hello` reply has no `queued`; a newer `pax sessions` reads it as 0 instead of failing.
+def test_a_hello_from_an_older_build_reads_its_queue_as_unknown() -> None:
+    """An older build's `hello` reply has no `queued`; a newer `pax sessions` reads it as unknown, not as empty.
 
     Not a VCR test: it makes no model request; it pins how a control frame from an older build is read.
     """
@@ -283,7 +283,7 @@ def test_a_hello_from_an_older_build_reads_as_nothing_queued() -> None:
             }
         ],
     }
-    assert TypeAdapter(Hello).validate_python(reply).sessions[0].queued == 0
+    assert TypeAdapter(Hello).validate_python(reply).sessions[0].queued is None
 
 
 async def test_cli_json_status_follows_the_session_and_clears_an_ended_wait(
