@@ -1208,6 +1208,39 @@ async def test_web_search_agent_run_in_workflow(allow_model_requests: None, clie
         )
 
 
+async def test_tool_refusal_cannot_be_lost_before_temporal_dispatch():
+    """A custom `run_context_type` that drops `_tool_refusal` is rejected at dispatch.
+
+    A unit test, not a recorded one: it pins the dispatch-time serialization guard, which no provider exchange sees.
+    """
+    from pydantic_ai.durable_exec._operation import ToolsetCallToolParams
+    from pydantic_ai.durable_exec.temporal._transports import TemporalParameterTransports
+
+    class DroppingContext(TemporalRunContext[None]):
+        @classmethod
+        def serialize_run_context(cls, ctx: RunContext[Any]) -> dict[str, Any]:
+            data = super().serialize_run_context(ctx)
+            data.pop('_tool_refusal', None)
+            return data
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    def delegate() -> str:
+        raise AssertionError('must not dispatch')  # pragma: no cover
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['delegate']
+    params = ToolsetCallToolParams('delegate', tool_args={}, ctx=ctx, tool=tool)
+    durability = TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG, run_context_type=DroppingContext)
+    transport = TemporalParameterTransports(durability).function_call(toolset)
+    payload, _ = transport.dump(params)
+    assert '_tool_refusal' not in payload.serialized_run_context
+    refused = replace(params, ctx=replace(ctx, _tool_refusal='budget exhausted'))
+    with pytest.raises(UserError, match='must preserve `_tool_refusal`'):
+        transport.dump(refused)
+
+
 def test_temporal_run_context_serialization_is_exhaustive():
     """Every `RunContext` field must be consciously categorized for Temporal serialization.
 
@@ -1255,6 +1288,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_dispatched_tool_name',  # names a tool in the workflow-side `tool_manager`, which an activity doesn't have
         '_dispatched_capability',  # the workflow-side capability that owned that tool
         '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
+        '_enclosing_runs',  # live contexts of the runs this one was started in; a run in an activity starts afresh
         '_tool_call',  # read only where the workflow dispatches the call, as `args_as_sent`
     }
     carried_only_when_set = {
@@ -1262,6 +1296,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         'user_id',  # serialized only when the run has one; defaults to `None` otherwise
         '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
         '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
+        '_tool_refusal',  # only a new dispatch on a legacy run carries the workflow's refusal
         '_permission_layers',  # set only when a tool call carries a managed permission layer; defaults to empty
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
