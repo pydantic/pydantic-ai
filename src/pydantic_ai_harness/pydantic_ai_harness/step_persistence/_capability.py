@@ -24,7 +24,6 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai_harness._from_spec import use_default_from_spec
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness._workspace import METADATA_DIR
 from pydantic_ai_harness.step_persistence._context import (
     IncrementalSaveHint,
@@ -108,7 +107,6 @@ def _default_store_path(name: str) -> str:
     return legacy if Path(legacy).exists() and not Path(path).exists() else path
 
 
-@positional_args_deprecated('store', 'agent_name', 'run_id', 'parent_run_id', 'metadata', 'capture_frontier')
 @dataclass
 class StepPersistence(AbstractCapability[AgentDepsT]):
     """Append-only step log + continuable snapshots + tool-effect ledger.
