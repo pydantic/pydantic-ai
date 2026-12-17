@@ -743,7 +743,7 @@ async def _skill_authority(workspace: Workspace, skill_file: str) -> Authority:
     A library is configured by the operator, and a skill directory in it may be outside the working directory or link
     elsewhere, such as to skills shared between projects. As a configured root, the skill's directory gets the level
     of the entry covering it, if any, and otherwise the workspace's own; its link target gets no more than the link's
-    location. A plain workspace offers its skills as before and a lowered one lowers them.
+    location. A plain workspace keeps its skills at `'operator'`; a lowered one lowers them.
     """
     directory = workspace.paths.dirname(await workspace.resolve(skill_file))
     return (await WorkspaceSource.from_workspace(workspace, skill_file, configured_roots=[directory])).authority
