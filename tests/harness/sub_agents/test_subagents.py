@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -51,7 +51,6 @@ from tests.harness.sub_agents._sent import sent_texts
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from ...durable_exec.test_durable_unit_side_effects import JournalDurability
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
-from .._recording_durability import RecordingDurability
 from ..conftest import CountingModel, openai_imports_successful, openai_without_token_counting
 
 
@@ -1185,13 +1184,26 @@ steer: decide\
     ) -> None:
         """Parallel delegations past `max_calls` are steered under a durable engine too, and again on a replay.
 
-        `inline` runs function tools in the journal's own code, as DBOS does, and `unit` runs each tool call in a durable
-        unit of its own, as Temporal does, which replays the recorded result instead of running the call.
+        The second run replays the first run's journal, so the parent's model responses come from it, not the model.
+        `inline` runs function tools in the journal's own code, as DBOS does: the replay runs `delegate_task` again,
+        and the worker with it, against the replayed run's own count. `unit` runs each tool call in a durable unit of
+        its own, as Temporal does, whose recorded result the replay reuses instead of running the call.
+
+        Not a VCR test: the parent and worker models are scripted, and what's under test is the journal replay.
         """
-        journal: dict[str, object] = {}
-        unit_journal: dict[tuple[str, int], object] = {}
+        parent_steps: list[int] = []
+        worker_runs: list[str] = []
+        journal: dict[tuple[str, int], object] = {}
+
+        class InlineJournalDurability(JournalDurability):
+            engine_spec = replace(JournalDurability.engine_spec, wrapped_toolset_kinds=frozenset())
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            worker_runs.append('W')
+            return ModelResponse(parts=[TextPart('W')])
 
         def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            parent_steps.append(len(messages))
             if len(messages) == 1:
                 return ModelResponse(
                     parts=[
@@ -1202,8 +1214,8 @@ steer: decide\
             return ModelResponse(parts=[TextPart('all done')])
 
         def build() -> Agent[None, str]:
-            durability = RecordingDurability(journal=journal) if engine == 'inline' else JournalDurability(unit_journal)
-            worker = Agent(TestModel(custom_output_text='W'), name='worker')
+            worker = Agent(FunctionModel(worker_fn), name='worker')
+            durability = InlineJournalDurability(journal) if engine == 'inline' else JournalDurability(journal)
             return Agent(
                 FunctionModel(parent_fn),
                 name='durable',
@@ -1211,13 +1223,20 @@ steer: decide\
                 capabilities=[SubAgents[None](agents=[SubAgent(worker, max_calls=1)]), durability],
             )
 
-        for _ in range(2):
-            returns = _delegate_returns(await build().run('go'))
-            assert sorted(returns) == [
-                "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence "
-                "and choose the next action; do not delegate to 'worker' again.",
-                'W',
-            ]
+        expected = [
+            "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence "
+            "and choose the next action; do not delegate to 'worker' again.",
+            'W',
+        ]
+        first = await build().run('go')
+        assert sorted(_delegate_returns(first)) == expected
+        assert (parent_steps, worker_runs) == ([1, 3], ['W'])
+
+        replayed = await build().run('go')
+        assert sorted(_delegate_returns(replayed)) == expected
+        assert replayed.output == first.output == 'all done'
+        # The replay takes the parent's steps from the journal; only an inline tool call runs the worker again.
+        assert (parent_steps, worker_runs) == ([1, 3], ['W', 'W'] if engine == 'inline' else ['W'])
 
 
 def _crash(message: str = 'provider down') -> FunctionModel:

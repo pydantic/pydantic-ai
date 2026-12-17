@@ -1650,8 +1650,8 @@ class TestDynamicAgents:
             written.append('written')
             return text('written')
 
-        def parent(durability: RecordingDurability) -> Agent[Any, str]:
-            def both(tool_name: str, **args: Any) -> ModelResponse:
+        def parent(durability: RecordingDurability) -> Agent[object, str]:
+            def both(tool_name: str, **args: str) -> ModelResponse:
                 return ModelResponse(
                     parts=[
                         ToolCallPart(tool_name, {**args, key: name}, tool_call_id=f'{tool_name}-{name}')
