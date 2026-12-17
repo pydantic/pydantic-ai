@@ -666,6 +666,8 @@ else the run raises `UserError`; the names `tool_search`, `tool_describe` and `t
 loses provider-side strict schema validation. Two merge into one (default `id='tool_bridge'`). It orders itself just inside `ToolSearch` and
 outside other wrappers (`SetToolMetadata`, `PrefixTools`); `CodeMode` wraps it. Recognize `tool_call` by its kind,
 `TOOL_CALL_KIND` (`tool_bridge.tool_call`, from `pydantic_ai_harness.tool_bridge`), not its name.
+With `defer_loading=True`, its wrapper is skipped until the model loads it: the agent's tools
+are offered directly, then move behind the dispatchers on the request after the load (moving the cached prefix once).
 
 ## LabelCrossModelHistory
 

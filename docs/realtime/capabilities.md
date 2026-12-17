@@ -256,8 +256,9 @@ Other models (Gemini Live, Eleven Realtime, and ElevenLabs Agents) keep the tool
 with, so opening a session there with a `defer_loading=True` capability that contributes tools raises
 [`UserError`][pydantic_ai.exceptions.UserError] before connecting, since accepting it would silently
 provide less than requested. There, a `defer_loading=True` capability that wraps the toolset (as
-[code mode](../harness/code-mode.md) does) applies its wrapper from the start, rather than once it's
-loaded. A capability the [seeded](history.md#seeding-a-session) history already
+[code mode](../harness/code-mode.md) does) applies its wrapper from the start, without the
+[gate](../capabilities/on-demand.md#wrapper-toolsets) a regular run puts on it: the tools it adds are
+offered before the load, and a code mode wrapper isn't skipped until the load. A capability the [seeded](history.md#seeding-a-session) history already
 loaded is exempt on every model: its tools are sent when the session opens. No model turns on a native
 tool mid-session, so a `defer_loading=True` capability that contributes native tools raises
 everywhere.
