@@ -144,6 +144,8 @@ class TestConvertFiles:
 
         At `'user'` and `'operator'` the content stays an ordinary user prompt (unchanged behavior) and the file is
         converted there. A call nested in Code Mode is lowered the same way.
+
+        Not a VCR test: it needs a profile that rejects `image/bmp`, which no recorded provider exchange can pin.
         """
         requests: list[list[ModelMessage]] = []
 
@@ -202,6 +204,8 @@ class TestConvertFiles:
 
         The converted image takes the original's place inside that part, so the model reads it in the `<tool_result>`
         frame, and the history keeps the original.
+
+        Not a VCR test: it needs a profile that rejects `image/bmp`, which no recorded provider exchange can pin.
         """
         requests: list[list[ModelMessage]] = []
 
