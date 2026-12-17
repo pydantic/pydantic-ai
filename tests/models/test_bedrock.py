@@ -10365,7 +10365,11 @@ async def test_bedrock_additional_model_response_fields_are_returned(allow_model
 
     # The gateway's cost blocks ride in the same dict on a stream; they are consumed as `usage.cost`, not exposed.
     gateway_model, _ = _additional_response_fields_model(
-        {'stop_sequence': 'four', 'logfire_ai_gateway': {'cost': '0.5'}}
+        {
+            'stop_sequence': 'four',
+            'logfire_ai_gateway': {'cost': '0.5'},
+            'pydantic_ai_gateway': {'cost_estimate': '0.25'},
+        }
     )
     async with gateway_model.request_stream(
         [ModelRequest.user_text_prompt('Count to five')], settings, ModelRequestParameters()
@@ -10381,3 +10385,12 @@ async def test_bedrock_additional_model_response_fields_are_returned(allow_model
         async for _ in stream:
             pass
     assert stream.provider_details == {'finish_reason': 'stop_sequence'}
+
+    # The non-stream path filters the same way: a gateway-only response exposes nothing.
+    gateway_only_converse_model, _ = _additional_response_fields_model(
+        {'pydantic_ai_gateway': {'cost_estimate': '0.25'}}
+    )
+    converse_response = await gateway_only_converse_model.request(
+        [ModelRequest.user_text_prompt('Count to five')], settings, ModelRequestParameters()
+    )
+    assert converse_response.provider_details == {'finish_reason': 'stop_sequence'}

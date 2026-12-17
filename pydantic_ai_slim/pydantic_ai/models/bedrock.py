@@ -689,8 +689,7 @@ def _exposed_additional_model_response_fields(fields: Any) -> Any:
     The gateway reports a stream's cost inside this dict (see `gateway_reported_cost`); those blocks are the
     gateway's, not the model's, so they stay out, and a response carrying only them exposes nothing.
     """
-    if isinstance(fields, dict):
-        fields = cast(dict[str, Any], fields)
+    if _utils.is_str_dict(fields):
         exposed = {k: v for k, v in fields.items() if k not in ('logfire_ai_gateway', 'pydantic_ai_gateway')}
         return exposed or None
     return fields or None
