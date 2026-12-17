@@ -6,8 +6,10 @@ import logging
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 import anyio
 from pydantic import ValidationError
@@ -39,6 +41,7 @@ from pydantic_ai.workspaces import (
     WorkspaceError,
 )
 from pydantic_ai.workspaces.workspace import workspace_layers
+from pydantic_ai_harness.background_tools import RunningCalls
 from pydantic_ai_harness.coder import MAX_IMAGE_SIDE
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.step_persistence import StepStore
@@ -317,6 +320,17 @@ class TaskRouter:
 _CLOSED_BEFORE_START = 'This session closed before the task could start.'
 
 
+@dataclass(frozen=True, kw_only=True)
+class BackgroundCandidate:
+    """One foreground delegated task or tool call eligible to move to the background."""
+
+    kind: Literal['task', 'tool']
+    id: str
+    name: str
+    label: str
+    detail: str
+
+
 class Tasks:
     """One session's view of the process's tasks, and the `TaskCatalog` plugins reach as `host.tasks`.
 
@@ -338,6 +352,8 @@ class Tasks:
         show_task_models: Callable[[], bool] = lambda: True,
         task_renderers: Callable[[], Sequence[TaskRenderer]] = lambda: (),
         delegate_tool: Callable[[], str] = lambda: SubAgents.tool_name,
+        calls: RunningCalls | None = None,
+        request_picker: Callable[[], bool] | None = None,
     ) -> None:
         """`fire` tells plugins about the current conversation's tasks, while `listening` says one handles them.
 
@@ -357,6 +373,8 @@ class Tasks:
         self.show_task_models = show_task_models
         self.task_renderers = task_renderers
         self.delegate_tool = delegate_tool
+        self.calls = calls
+        self.request_picker = request_picker
         self._pending_rows: dict[str, DelegationStartedEvent] = {}
         """Start rows held until their child names its model, by task ID."""
         self._row_models: dict[str, str | None] = {}
@@ -539,9 +557,94 @@ class Tasks:
             if r.status == 'running' and not r.background and r.parent_id is None and r.id not in self._prompts
         ]
 
-    def promote(self) -> str:
-        """Ctrl+B backgrounds all foreground siblings directly delegated by the main run."""
-        running = self._foreground_tasks()
+    def _live_tools(self) -> list[tuple[str, str, bool]]:
+        """Running tool calls tracked by `self.calls`, excluding the delegation tool `self.owner` owns."""
+        if self.calls is None:
+            return []
+        delegate_name = self.delegate_tool()
+        return [
+            (call_id, tool_name, backgrounded)
+            for call_id, tool_name, backgrounded in self.calls.live()
+            if tool_name != delegate_name
+        ]
+
+    def _foreground_tools(self) -> list[tuple[str, str]]:
+        """Eligible foreground tool calls that Ctrl+B can move to the background."""
+        return [(call_id, tool_name) for call_id, tool_name, backgrounded in self._live_tools() if not backgrounded]
+
+    def background_candidates(self) -> tuple[BackgroundCandidate, ...]:
+        """Eligible foreground tasks and tool calls that Ctrl+B can move to the background."""
+        candidates: list[BackgroundCandidate] = []
+        for record in self._foreground_tasks():
+            if not record.backgroundable:
+                continue
+            name = _display_name(record.agent_name)
+            activity = self.progress.get(record.id, Status(activity='starting')).activity
+            prompt_preview = ' '.join(terminal_text(record.prompt).split())[:120]
+            detail_lines = [f'Delegated task: {name} [{record.id[:8]}]', f'Activity: {terminal_text(activity)}']
+            if prompt_preview:
+                detail_lines.append(f'Prompt: {prompt_preview}')
+            candidates.append(
+                BackgroundCandidate(
+                    kind='task',
+                    id=record.id,
+                    name=name,
+                    label=f'Task: {name} [{record.id[:8]}]',
+                    detail='\n'.join(detail_lines),
+                )
+            )
+        for call_id, tool_name in self._foreground_tools():
+            clean_name = terminal_text(tool_name)
+            candidates.append(
+                BackgroundCandidate(
+                    kind='tool',
+                    id=call_id,
+                    name=clean_name,
+                    label=f'Tool: {clean_name} [{call_id[:8]}]',
+                    detail=(
+                        f'Tool call: `{clean_name}` [{call_id[:8]}]\n'
+                        'Moves the running call to the background without restarting it; '
+                        'its result arrives automatically.'
+                    ),
+                )
+            )
+        return tuple(candidates)
+
+    def background_candidate(self, candidate: BackgroundCandidate) -> str:
+        """Move one selected task or tool call to the background and report what moved."""
+        if candidate.kind == 'task':
+            try:
+                self.owner.background(candidate.id)
+            except (LookupError, ValueError) as exc:
+                return str(exc)
+            return f'Moved task {candidate.name} [{candidate.id[:8]}] to background. /tasks to inspect.'
+        if self.calls is not None and self.calls.background(candidate.id):
+            return f'Moved `{candidate.name}` to background.'
+        return 'No foreground tasks. /tasks opens the task inspector.'
+
+    def background_all(self, candidates: Sequence[BackgroundCandidate]) -> str:
+        """Move all `candidates` to the background and report what moved."""
+        moved_tasks = 0
+        moved_tools: list[str] = []
+        for candidate in candidates:
+            if candidate.kind == 'task':
+                try:
+                    self.owner.background(candidate.id)
+                except (LookupError, ValueError):
+                    continue
+                moved_tasks += 1
+            elif self.calls is not None and self.calls.background(candidate.id):
+                moved_tools.append(candidate.name)
+        if moved_tasks and moved_tools:
+            return f'Moved {moved_tasks} task(s) and {len(moved_tools)} tool(s) to background. /tasks to inspect.'
+        if moved_tasks:
+            return f'{moved_tasks} task(s) moved to background. /tasks to inspect.'
+        if moved_tools:
+            names = ', '.join(f'`{name}`' for name in moved_tools)
+            return f'Moved {names} to background.'
+        return 'No foreground tasks. /tasks opens the task inspector.'
+
+    def _promote_tasks(self, running: Sequence[DelegationTask]) -> str:
         if not running:
             return 'No foreground tasks. /tasks opens the task inspector.'
         for record in running:
@@ -551,7 +654,22 @@ class Tasks:
                 return str(exc)
         return f'{len(running)} task(s) moved to background. /tasks to inspect.'
 
-    def rows(self, glyph: str) -> tuple[str, ...]:
+    def promote(self) -> str:
+        """Ctrl+B backgrounds foreground delegated tasks and/or foreground tool calls."""
+        running = self._foreground_tasks()
+        tools = self._foreground_tools()
+        if not tools:
+            return self._promote_tasks(running)
+        if not any(record.backgroundable for record in running) and len(tools) == 1:
+            call_id, tool_name = tools[0]
+            if self.calls is not None and self.calls.background(call_id):
+                return f'Moved `{terminal_text(tool_name)}` to background.'
+            return 'No foreground tasks. /tasks opens the task inspector.'
+        if self.request_picker is not None and self.request_picker():
+            return ''
+        return self.background_all(self.background_candidates())
+
+    def _task_rows(self, glyph: str) -> tuple[list[str], bool]:
         now = time.time()
         rows: list[str] = []
         recent = False
@@ -564,8 +682,14 @@ class Tasks:
                 if record.outcome == 'ok':
                     continue
             rows.append(self._panel_row(record, records, depth=depth, now=now, glyph=glyph))
-        if rows or recent:
-            rows.append(self._panel_hint())
+        return rows, bool(rows or recent)
+
+    def rows(self, glyph: str) -> tuple[str, ...]:
+        rows, has_tasks = self._task_rows(glyph)
+        live_tools = self._live_tools()
+        rows.extend(self._tool_panel_row(call_id, name, glyph=glyph) for call_id, name, bg in live_tools if bg)
+        if has_tasks or any(not bg for _, _, bg in live_tools):
+            rows.append(self._panel_hint(has_tasks=has_tasks))
         return tuple(rows)
 
     def _panel_row(
@@ -592,11 +716,22 @@ class Tasks:
             f'{theme.sgr(state_color)}{terminal_text(state or "")}{muted}{suffix}\x1b[0m'
         )
 
-    def _panel_hint(self) -> str:
-        """The panel's last row: the keys that open `/tasks`, and that background tasks while one can be."""
-        hint = f'{theme.sgr(theme.ACCENT)}/tasks{theme.sgr(theme.MUTED)} inspect'
-        if any(record.backgroundable for record in self._foreground_tasks()):
-            hint += f' · {theme.sgr(theme.ACCENT)}Ctrl+B{theme.sgr(theme.MUTED)} background'
+    def _tool_panel_row(self, call_id: str, tool_name: str, *, glyph: str) -> str:
+        """One backgrounded tool call's status row in the live panel."""
+        accent, info, muted = theme.sgr(theme.ACCENT), theme.sgr(theme.INFO), theme.sgr(theme.MUTED)
+        return f'{accent}{glyph} {info}{terminal_text(tool_name)} {muted}[{call_id[:8]}] · background\x1b[0m'
+
+    def _panel_hint(self, *, has_tasks: bool = True) -> str:
+        """The panel's last row: `/tasks` inspect, and `Ctrl+B` background while a task or tool can be."""
+        accent, muted = theme.sgr(theme.ACCENT), theme.sgr(theme.MUTED)
+        tools = self._foreground_tools()
+        can_background = bool(tools) or any(record.backgroundable for record in self._foreground_tasks())
+        if not has_tasks:
+            target = f' {terminal_text(tools[0][1])}' if len(tools) == 1 else ''
+            return f'{accent}Ctrl+B{muted} background{target}\x1b[0m'
+        hint = f'{accent}/tasks{muted} inspect'
+        if can_background:
+            hint += f' · {accent}Ctrl+B{muted} background'
         return hint + '\x1b[0m'
 
     def _descends(self, record: DelegationTask, ancestor: str) -> bool:

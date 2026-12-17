@@ -17,7 +17,7 @@ from contextlib import (
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
-from typing import Generic, TypeVar, cast
+from typing import Generic, TypeAlias, TypeVar, cast
 
 from anyio import (
     CancelScope,
@@ -53,6 +53,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
+from pydantic_ai_harness.background_tools import RunningCalls
 from pydantic_ai_harness.plan_mode import plan_approval_ask
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
@@ -220,6 +221,7 @@ from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
+_MidTurnAction: TypeAlias = str | Callable[[], Awaitable[None]]
 _PLUGIN_ACTIONS = ('list', 'add', 'enable', 'disable', 'remove', 'reload', 'configure')
 _PLUGINS_OFF = 'Plugins are off for this session; saved plugin settings are unchanged.'
 _PLUGINS_WAIT = 'Plugin changes wait for delegated tasks. Stop them in /tasks or wait for completion.'
@@ -583,6 +585,7 @@ def create_shell(
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
         title_state=lambda: shell.terminal.title_state if shell.terminal is not None else None,
+        running_calls=(lambda: None) if headless else (lambda: shell.tasks.calls if shell.can_wake else None),
     )
     footer = _ConversationFooter(
         status=status,
@@ -1188,7 +1191,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
     """`Permissions` for `run.permissions`, read on each tool call, and its denial of last resort; kept across runs."""
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
-    _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
+    _mid_turn_commands: MemoryObjectSendStream['_MidTurnAction'] | None = field(default=None, init=False, repr=False)
+    _picker_pending: bool = field(default=False, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _closing: bool = field(default=False, init=False, repr=False)
     _selections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
@@ -1423,6 +1427,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             show_task_models=lambda: self.context.settings.task_models,
             task_renderers=self.loader.task_renderers,
             delegate_tool=lambda: _delegate_tool(self._existing_capabilities()),
+            calls=RunningCalls(),
+            request_picker=self._request_background_picker,
         )
 
         def wake() -> None:  # the watcher schedules only; `can_wake` above is the gate
@@ -2027,10 +2033,38 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return ()
         return [block for part in surface.transcript.parts() if (block := self._block_of(part))]
 
-    async def _serve_mid_turn(self, commands: MemoryObjectReceiveStream[str]) -> None:
+    def _request_background_picker(self) -> bool:
+        """Schedule the Ctrl+B picker as a mid-turn overlay when a turn is running."""
+        if self._mid_turn_commands is None or self._picker_pending:
+            return False
+        self._picker_pending = True
+        self._mid_turn_commands.send_nowait(self._run_background_picker)
+        return True
+
+    async def _run_background_picker(self) -> None:
+        from pydantic_ai_pax.ui.menus.background_picker import open_background_picker
+
+        if message := await open_background_picker(self.tasks):
+            if self.editor is not None:
+                self.editor.notice = message
+                self.editor.paint()
+            else:
+                self.console.print(message, markup=False)
+
+    async def _serve_mid_turn(self, commands: MemoryObjectReceiveStream['_MidTurnAction']) -> None:
         async with commands, create_task_group() as menus:
-            async for text in commands:
-                menus.start_soon(self._run_mid_turn, text)
+            async for action in commands:
+                if isinstance(action, str):
+                    menus.start_soon(self._run_mid_turn, action)
+                else:
+                    menus.start_soon(self._run_mid_turn_action, action)
+
+    async def _run_mid_turn_action(self, action: Callable[[], Awaitable[None]]) -> None:
+        try:
+            async with self.screen.overlay():
+                await action()
+        finally:
+            self._picker_pending = False
 
     def background_running(self) -> bool:
         """Whether a background fork, delegated task or watched shell job of this session runs or awaits delivery."""
@@ -2596,7 +2630,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         plan_bound = has_plan_mode_guard((*self._existing_capabilities(), *self.session.plugins))
         try:
             with self.session_settings.turn(), self.speculation.turn(), self.plan_mode.turn(bound=plan_bound):
-                send, receive = create_memory_object_stream[str](math.inf)
+                send, receive = create_memory_object_stream[_MidTurnAction](math.inf)
                 steering_send, steering_receive = create_memory_object_stream[str](math.inf)
                 async with self.loader.turn(), create_task_group() as mid_turn:
                     mid_turn.start_soon(self._serve_mid_turn, receive)

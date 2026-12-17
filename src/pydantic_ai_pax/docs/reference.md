@@ -3432,10 +3432,15 @@ as a `?` task row, and the parent answers it with `answer_task`. Like a report, 
 question continues an idle parent without a user prompt, and one queued on a turn
 you cancel waits for your next prompt.
 
-- **Ctrl+B** moves foreground children of the main run to the background without
-  restarting them. The hint appears only while a foreground child can be
-  backgrounded. In tmux, send Ctrl+B through to the application or change the
-  tmux prefix.
+- **Ctrl+B** moves a running foreground tool call (such as a slow shell command)
+  or foreground delegated children of the main run to the background without
+  restarting them, freeing the prompt for the next instruction while results
+  arrive automatically. When only delegated tasks qualify, Ctrl+B backgrounds
+  them directly; when a single tool call qualifies, it backgrounds that call
+  directly; when multiple eligible tasks or tool calls are running, Ctrl+B opens
+  a picker to move one or all of them. The hint appears only while a foreground
+  task or tool call can be backgrounded. In tmux, send Ctrl+B through to the
+  application or change the tmux prefix.
 
 Task rows use the selected `/theme`: foreground and background modes, running
 activity, and failures each have their own role colour.

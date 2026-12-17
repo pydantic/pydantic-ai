@@ -58,6 +58,7 @@ from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.terminal_osc import TerminalTitleState
 
 if TYPE_CHECKING:
+    from pydantic_ai_harness.background_tools import RunningCalls
     from pydantic_ai_pax.plugins.loader import SessionPlugins
 
 T = TypeVar('T')
@@ -179,6 +180,7 @@ class LiveRuntime:
         idle: Callable[[], bool] | None = None,
         consoles: Callable[[], Iterable[Console]] = tuple,
         title_state: Callable[[], TerminalTitleState | None] = lambda: None,
+        running_calls: Callable[[], 'RunningCalls | None'] = lambda: None,
     ) -> None:
         """`host` carries the session's context; `running` says whether a turn runs in it, and `forks` lists its forks.
 
@@ -196,6 +198,7 @@ class LiveRuntime:
         self._idle = idle
         self._consoles = consoles
         self._title_state = title_state
+        self._running_calls = running_calls
         self._changed = changed
         self._watchers = 0
         self._listeners: list[Callable[[], None]] = []
@@ -209,6 +212,11 @@ class LiveRuntime:
     def title_state(self) -> TerminalTitleState | None:
         """Shared OSC 0 title-stack state of the terminal showing this session, or `None` when none shows it."""
         return self._title_state()
+
+    @property
+    def running_calls(self) -> 'RunningCalls | None':
+        """Handle for moving this session's foreground tool calls to the background, or `None` when non-interactive."""
+        return self._running_calls()
 
     @property
     def id(self) -> str:

@@ -98,6 +98,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/menus/text_editor.py` | multi-line editing for menus: `$VISUAL`/`$EDITOR` (shared with the `/mcp` form), else a built-in prompt_toolkit editor |
 | `ui/menus/model_menu.py` | `/model add`: provider discovery, `run_model_flow`, and `add_model` through `Dialogs`; `ModelSettingsSource` and `model_settings_menu`, one model's settings menu with saved-key selection and creation for `/model settings`, `Tab` in `/model add`, `/effort`'s web menu, and `/model`'s |
 | `ui/menus/decision_menu.py` | `/model decision` and the `/model` picker's **Decision model** row: pick a preset, type a custom name (then its `/model settings`), or unset `run.decision_model` |
+| `ui/menus/background_picker.py` | Ctrl+B picker when multiple foreground tasks or tool calls can move to the background (`build_background_menu`, `open_background_picker`) |
 | `ui/menus/model_picker.py` | `/model`: selection, completion, and confirmed deletion of saved models and chains, and `/model chains`; protects the current model, saved default, and naming and decision models; `models_menu` (`ModelsSource`, `remove_model`), the menu bare `/model` declares for the web UI |
 | `ui/menus/chain_menu.py` | The `/model` picker's chain editors: new chain, models and their order (`edit_chain`), and `rename_chain` |
 | `models/model_catalog.py` | model sources (genai-prices today) merged by `catalog()` |

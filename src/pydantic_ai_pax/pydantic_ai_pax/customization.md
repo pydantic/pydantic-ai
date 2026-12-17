@@ -871,7 +871,8 @@ Interactive stock agents use harness `DelegationTasks`: `/tasks` opens a live vi
 of the children: a sidebar selects one, its transcript streams beside it, and a typed
 message steers it while it runs or prompts it once it has finished. There, Ctrl+B
 backgrounds and Ctrl+X stops the selected tree. At the prompt, Ctrl+B backgrounds
-foreground children. `/tasks resume ID` is explicit user
+foreground children or a running foreground tool call (opening a picker when
+several tasks or tool calls qualify in an interactive session). `/tasks resume ID` is explicit user
 authorization to resume a general-purpose/custom child with its independent history.
 Explore and Plan are read-only, inherit the selected model, and cannot resume.
 Task reports are automated untrusted evidence, never user instructions or permission
