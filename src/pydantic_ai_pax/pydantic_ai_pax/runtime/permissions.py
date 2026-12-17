@@ -6,13 +6,14 @@ plugin answers questions binds `approval_handler` with its answerer, an `Approva
 harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
 `full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks: see `protected_paths`.
-In `auto`, `review_call` puts the calls no rule decides to the run's model first.
+In `auto`, `review_call` puts the calls no rule decides to the provider's small model first.
 """
 
 import copy
 import difflib
 import glob
 import inspect
+import sys
 import unicodedata
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
@@ -55,7 +56,6 @@ from pydantic_ai.tools import (
     ToolDenied,
 )
 from pydantic_ai_harness._capability_tree import capabilities_of_type
-from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._shell_command import shell_command
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
@@ -287,12 +287,14 @@ class _CellRecord(BaseModel):
 
 @dataclass
 class _Denials:
-    """The denied calls in a run's messages, read incrementally: a review reads only the messages added since the last.
+    """The commands the user denied this session and the denied calls in the run's messages.
 
-    Each is read when its denial is, so a later call that reuses its id can't change what was denied. A message list
-    whose start or read prefix changed, as compaction does, is read again from the start.
+    Match each denial to its call as it's read, so a later call that reuses its id can't change what was denied.
+    Read a changed message prefix from the start, keeping the user's decisions even when compaction drops the calls.
     """
 
+    remembered: set[tuple[str, str, str]] = field(default_factory=set[tuple[str, str, str]])
+    """Denied commands by conversation id, tool name and command text."""
     messages: Sequence[ModelMessage] = ()
     read_count: int = 0
     first: ModelMessage | None = None
@@ -320,6 +322,13 @@ class _Denials:
         return self.denied
 
 
+@dataclass(kw_only=True)
+class _SessionPermissions(Permissions[AgentDepsT]):
+    """The session's permissions share their denials with the approval handler bound to each run."""
+
+    denials: _Denials = field(repr=False, compare=False)
+
+
 def session_permissions(
     mode: Callable[[], PermissionMode],
     *,
@@ -337,13 +346,14 @@ def session_permissions(
     the session's own conversation `conversation_id` only: a delegate's or fork's run gets no user prompt, as its
     prompt isn't what the user typed for it. A user's own `/monty` cell runs its commands unreviewed. Each review's
     messages go to `record_usage` with the run's conversation id. A verdict doesn't count once `plan_mode` turned on
-    or the user steered during its review. The runtime keeps these for the session, so approvals remembered for its
+    or the user steered during its review. The runtime keeps these for the session, so approvals and denials for its
     conversations end with it. It binds the `DenyUnanswered` backstop only to runs no one can be asked in: see
     `unattended_only`.
 
     With `managed`, its `max_permission_mode` is the ceiling over `mode` and its rules are `managed_rules`. Since
     `SubAgents` carries that layer to every delegate, `KeepDelegatesChecked` needs no change for it.
     """
+    reviewers: dict[str, ApprovalReviewer[AgentDepsT]] = {}
     cells: _CellVerdicts = {}
     denials = _Denials()
     # One review at a time: each claims its request before the call, but not its tokens, so parallel reviews could
@@ -358,14 +368,17 @@ def session_permissions(
         typed, planning = typed_prompt(), plan_mode()
         async with one_at_a_time:
             with capture_run_messages() as reviewed:
-                cleared = await review_call(ctx, call, typed if mine else None, cells=cells, denials=denials)
+                cleared = await review_call(
+                    ctx, call, typed if mine else None, reviewers=reviewers, cells=cells, denials=denials
+                )
         if reviewed and record_usage is not None:
             await record_usage(ctx.conversation_id, reviewed)
         # A steer during the review may withdraw what the user asked for in this conversation.
         return cleared and (not mine or typed_prompt() is typed) and plan_mode() == planning
 
-    permissions = Permissions[AgentDepsT](
+    permissions = _SessionPermissions[AgentDepsT](
         lambda ctx: mode(),
+        denials=denials,
         ask_commands=ASK_COMMANDS,
         protected_paths=protected_paths(store, managed),
         protected_commands=PROTECTED_COMMANDS,
@@ -384,6 +397,7 @@ async def review_call(
     call: ToolCallPart,
     prompt: str | Sequence[UserContent] | None = None,
     *,
+    reviewers: dict[str, ApprovalReviewer[AgentDepsT]] | None = None,
     cells: _CellVerdicts | None = None,
     denials: _Denials | None = None,
 ) -> bool:
@@ -396,7 +410,7 @@ async def review_call(
     the user. Without a request-response model, `auto` stays rule-based and the command runs.
 
     The latest cell's verdict is kept in `cells`, by run step, cell and prompt, so its other commands reuse it, and
-    `denials` keeps the denials found in the run's messages, so each review reads only what was added since.
+    `denials` remembers the user's denials and reads only the messages added since the previous review.
     """
     if not is_request_response_model(ctx.model):
         return True
@@ -412,13 +426,7 @@ async def review_call(
     key = (ctx.run_id or '', ctx.run_step, made.tool_call_id, made.args_as_json_str(), prompt)
     if made is not call and cells is not None and key in cells:
         return cells[key]
-    reviewer = ApprovalReviewer[AgentDepsT](
-        None,
-        question=REVIEW_QUESTION if prompt else HARM_QUESTION,
-        include_conversation=True,
-        # Room for the whole prompt, so nothing the user wrote is cut.
-        conversation_window=len(prompt or '') // CHARS_PER_TOKEN + 1_000,
-    )
+    reviewer = _reviewer_for_prompt(reviewers, prompt)
     messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
     cleared = (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
     if made is not call and cells is not None:
@@ -426,6 +434,20 @@ async def review_call(
         cells.clear()
         cells[key] = cleared
     return cleared
+
+
+def _reviewer_for_prompt(
+    reviewers: dict[str, ApprovalReviewer[AgentDepsT]] | None, prompt: str | None
+) -> ApprovalReviewer[AgentDepsT]:
+    # The reviewer binds its question when constructed. Delegates must not be judged against the user's intent.
+    question = REVIEW_QUESTION if prompt else HARM_QUESTION
+    if reviewers is None:
+        reviewers = {}
+    if question not in reviewers:
+        reviewers[question] = ApprovalReviewer[AgentDepsT](
+            None, question=question, include_conversation=True, conversation_window=sys.maxsize
+        )
+    return reviewers[question]
 
 
 def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart | None:
@@ -454,14 +476,17 @@ def _written_in(ctx: RunContext[AgentDepsT], call: ToolCallPart, code: str) -> b
 
 
 def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart, denials: _Denials) -> bool:
-    """Whether the same command was denied earlier in the run's messages or the running cell, also in a `run_code` cell.
+    """Whether the user denied this command in this conversation, including inside a `run_code` cell.
 
     Only the command counts, so a retry that changes how it runs, such as its timeout, is still the denied command.
     """
     command = _command(ctx, call.tool_name, call.args_as_dict())
-    return command is not None and any(
+    if command is None:
+        return False
+    denied = denials.read(ctx.messages)
+    return (ctx.conversation_id, call.tool_name, command) in denials.remembered or any(
         name == call.tool_name and _command(ctx, name, earlier) == command
-        for name, earlier in denials.read(ctx.messages) + _denied_in_running_cell(ctx)
+        for name, earlier in denied + _denied_in_running_cell(ctx)
     )
 
 
@@ -750,6 +775,14 @@ def _answered(approvals: dict[str, bool | DeferredToolApprovalResult]) -> Deferr
     )
 
 
+def _remember_denial(ctx: RunContext[AgentDepsT], held: PermissionRequest) -> None:
+    """Remember the command as soon as the user denies it, before compaction can drop its return."""
+    if held.action != 'command' or ctx.conversation_id is None:
+        return
+    for session in capabilities_of_type(ctx.capabilities.values(), _SessionPermissions):
+        session.denials.remembered.add((ctx.conversation_id, held.call.tool_name, held.subject))
+
+
 def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = None) -> ApprovalHandler[AgentDepsT]:
     """Answer the calls `Permissions`, `require_tool_approval` and, when given, `PlanMode` hold.
 
@@ -759,9 +792,16 @@ def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = N
     """
 
     async def ask(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
-        del ctx, token
+        del token
+
+        async def decide(held: PermissionRequest) -> PermissionDecision:
+            choice = await approve(held)
+            if not choice.approved:
+                _remember_denial(ctx, held)
+            return choice
+
         answered = [
-            await ask_permissions(requests, approve),
+            await ask_permissions(requests, decide),
             await _ask_each(_tool_call_requests(requests), approve),
             await _ask_each(plain_requests(requests), approve),
         ]

@@ -525,12 +525,14 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_in_flight',  # live registry holding the run's in-flight tasks
         '_durable_operations',  # workflow-side callables; worker dispatch is pre-registered
         '_run_capabilities_by_id',  # live per-run capability instances are recovered from the worker's agent
+        '_capability_resolutions',  # what binding and `for_run` replaced, read only by the run span in the host
         'workspace',  # live facade; only its ref crosses, as `workspace_ref`
         '_run_held_toolsets',  # a child task may run in another process, so it enters its own toolsets
         '_output_submitter',  # live view of the run's output pipeline; a child task can't submit the output
         '_dispatched_tool_name',  # names a tool in the live `tool_manager`, which a child task doesn't have
         '_dispatched_capability',  # the live capability that owned that tool
         '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
+        '_enclosing_runs',  # live contexts of the runs this one was started in; a run in a child task starts afresh
         '_tool_call',  # read only where the run dispatches the call, as `args_as_sent`
     }
     carried_only_when_set = {

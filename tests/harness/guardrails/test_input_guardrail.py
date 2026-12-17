@@ -7,7 +7,8 @@ import copy
 import dataclasses
 import functools
 import inspect
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
+import threading
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Any, ForwardRef, Literal, Optional
 
@@ -20,6 +21,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import NoOpTracer, Tracer
 
 from pydantic_ai import Agent
+from pydantic_ai._utils import disable_threads
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Hooks, WrapModelRequestHandler
 from pydantic_ai.exceptions import ModelRetry, SkipModelRequest, UserError
 from pydantic_ai.messages import (
@@ -394,6 +396,43 @@ class TestInputGuardrail:
         async def guard(prompt: str) -> bool:
             await asyncio.sleep(0)
             return 'safe' in prompt
+
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
+
+        assert (await agent.run('safe message')).output == 'ok'
+        assert (await agent.run('bad message')).output == 'Request blocked by input guardrail.'
+
+    async def test_sync_guard_runs_off_the_event_loop_thread(self):
+        threads: list[int] = []
+
+        def guard(_: str) -> bool:
+            threads.append(threading.get_ident())
+            return True
+
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
+
+        assert (await agent.run('hello')).output == 'ok'
+        assert threads and threads != [threading.get_ident()]
+
+    async def test_sync_guard_stays_inline_when_threads_are_disabled(self):
+        threads: list[int] = []
+
+        def guard(_: str) -> bool:
+            threads.append(threading.get_ident())
+            return True
+
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
+        with disable_threads():
+            assert (await agent.run('hello')).output == 'ok'
+
+        assert threads == [threading.get_ident()]
+
+    async def test_sync_guard_returning_an_awaitable_is_awaited(self):
+        async def verdict(prompt: str) -> bool:
+            return 'safe' in prompt
+
+        def guard(prompt: str) -> Awaitable[bool]:
+            return verdict(prompt)
 
         agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
 
