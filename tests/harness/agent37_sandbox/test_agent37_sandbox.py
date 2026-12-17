@@ -1,0 +1,413 @@
+from __future__ import annotations
+
+import base64
+import shlex
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import anyio
+import httpx2
+import pytest
+from pydantic import TypeAdapter
+
+from pydantic_ai import Agent
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.workspaces import (
+    LocalWorkspaceBackend,
+    Workspace,
+    WorkspaceError,
+    WorkspaceOutputLimitError,
+    WorkspaceRef,
+    WorkspaceTimeoutError,
+    WorkspaceUnavailableError,
+)
+from pydantic_ai_harness import Agent37Sandbox, Agent37SandboxBackend, FileSystem, Shell
+
+REF = WorkspaceRef(provider='agent37', id='ab12cd34ef')
+CWD = '/home/node/workspace'
+JSON_OBJECT = TypeAdapter(dict[str, object])
+LAUNCH_ARGS = TypeAdapter(tuple[str, dict[str, str], list[str]])
+
+
+def exec_result(stdout: str = '', stderr: str = '', exit_code: int = 0, *, truncated: bool = False) -> httpx2.Response:
+    return httpx2.Response(
+        200, json={'stdout': stdout, 'stderr': stderr, 'exit_code': exit_code, 'truncated': truncated}
+    )
+
+
+class Agent37Wire:
+    """A control and execution plane that records every request and supports ordered exec outcomes."""
+
+    def __init__(self) -> None:
+        self.requests: list[httpx2.Request] = []
+        self.exec_responses: list[httpx2.Response | Exception] = []
+        self.create_error: httpx2.RequestError | None = None
+        self.create_response: httpx2.Response | None = None
+        self.setup_response: httpx2.Response | None = None
+        self.delete_response: httpx2.Response | None = None
+        self.instance: str | None = None
+        self.exec_entered: anyio.Event | None = None
+
+    async def handle(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request)
+        if request.url.host == 'api.agent37.com':
+            assert request.headers['Authorization'] == 'Bearer control-secret'
+            assert 'X-Agent37-Key' not in request.headers
+            if request.method == 'POST':
+                assert request.url.path == '/v1/instances'
+                self.instance = REF.id
+                if self.create_error is not None:
+                    error, self.create_error = self.create_error, None
+                    raise error
+                if self.create_response is not None:
+                    return self.create_response
+                return httpx2.Response(201, json={'id': REF.id, 'status': 'running'})
+            assert request.url.path == f'/v1/instances/{REF.id}'
+            if self.instance is None:
+                return httpx2.Response(404, json={'error': {'code': 'not_found'}})
+            if request.method == 'DELETE':
+                if self.delete_response is not None:
+                    return self.delete_response
+                self.instance = None
+                return httpx2.Response(200, json={'id': REF.id, 'deleted': True})
+            assert request.method == 'GET'
+            return httpx2.Response(200, json={'id': REF.id, 'status': 'sleeping'})
+        assert request.url == f'https://sandbox.agent37.app/v1/instances/{REF.id}/exec'
+        assert request.method == 'POST'
+        assert request.headers['X-Agent37-Key'] == 'control-secret'
+        assert 'Authorization' not in request.headers
+        payload = JSON_OBJECT.validate_json(request.content)
+        assert isinstance(payload['name'], str) and 1 <= len(payload['name']) <= 128
+        command = payload['command']
+        assert isinstance(command, str)
+        if command.endswith('&& pwd -P'):
+            return self.setup_response or exec_result(CWD + '\n')
+        if self.exec_entered is not None and self.exec_responses:
+            self.exec_entered.set()
+            self.exec_entered = None
+            await anyio.sleep_forever()
+        if self.exec_responses:
+            response = self.exec_responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+        return exec_result('ran remotely\n')
+
+    @asynccontextmanager
+    async def client(self) -> AsyncGenerator[httpx2.AsyncClient]:
+        # Redirects must stay disabled on the request even if the caller's client enables them.
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(self.handle), follow_redirects=True) as client:
+            yield client
+
+    def commands(self) -> list[str]:
+        return [
+            TypeAdapter(str).validate_python(JSON_OBJECT.validate_json(request.content)['command'])
+            for request in self.requests
+            if request.url.host == 'sandbox.agent37.app'
+        ]
+
+
+class TestAgent37Sandbox:
+    async def test_lazy_create_attach_and_destroy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv('AGENT37_API_KEY', 'control-secret')
+        wire = Agent37Wire()
+        async with wire.client() as client:
+            sandbox = Agent37Sandbox(
+                http_client=client,
+                working_dir=CWD,
+                metadata={'owner': 'pax-test'},
+                auto_sleep=True,
+                idle_timeout_seconds=300,
+                auto_delete_seconds=3600,
+            )
+            backend = sandbox.backend()
+            assert backend.ref is None
+            assert not wire.requests
+
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(backend.working_dir)
+                tasks.start_soon(backend.working_dir)
+
+            assert backend.ref == REF
+            assert [request.method for request in wire.requests] == ['POST', 'POST']
+            assert JSON_OBJECT.validate_json(wire.requests[0].content) == {
+                'template': 'agent37-base',
+                'metadata': {'owner': 'pax-test'},
+                'auto_sleep': True,
+                'idle_timeout_seconds': 300,
+                'auto_delete_seconds': 3600,
+            }
+            assert wire.commands() == [f'mkdir -p -- {CWD} && cd -- {CWD} && pwd -P']
+
+            attached = sandbox.backend(REF)
+            assert attached.ref == REF
+            assert await attached.working_dir() == CWD
+            assert wire.commands()[-1] == f'cd -- {CWD} && pwd -P'
+
+            await sandbox.destroy(REF)
+            await sandbox.destroy(REF)
+            with pytest.raises(WorkspaceUnavailableError, match='not found'):
+                await sandbox.backend(REF).working_dir()
+            assert [request.method for request in wire.requests] == [
+                'POST',
+                'POST',
+                'GET',
+                'POST',
+                'DELETE',
+                'DELETE',
+                'GET',
+            ]
+            assert not client.is_closed
+
+    @pytest.mark.subprocess(
+        reason='Exercise the exec supervisor, POSIX quoting and detached Shell job across processes'
+    )
+    async def test_agent_shell_and_reattachment(self, tmp_path: Path) -> None:
+        wire = Agent37Wire()
+        local = Workspace(LocalWorkspaceBackend(tmp_path))
+
+        async def serve(request: httpx2.Request) -> httpx2.Response:
+            recorded = await wire.handle(request)
+            if request.url.host != 'sandbox.agent37.app':
+                return recorded
+            result = await local.run(wire.commands()[-1], shell=True)
+            return exec_result(result.stdout, result.stderr, result.exit_code)
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(serve)) as client:
+            capability = Agent37Sandbox(api_key='control-secret', http_client=client, working_dir=str(tmp_path))
+
+            def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                last = messages[-1]
+                if isinstance(last, ModelRequest):
+                    for part in last.parts:
+                        if isinstance(part, ToolReturnPart):
+                            if part.tool_name == 'run_command':
+                                return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'project.txt'})])
+                            return ModelResponse(parts=[TextPart('done')])
+                return ModelResponse(
+                    parts=[ToolCallPart('run_command', {'command': 'printf "ran remotely\\n" | tee project.txt'})]
+                )
+
+            agent = Agent(FunctionModel(respond), capabilities=[capability, Shell(), FileSystem()])
+            first = await agent.run('Print the working directory.')
+            second = await agent.run('Print it again.', message_history=first.all_messages())
+            assert first.workspace.ref == second.workspace.ref == REF
+            returns = [
+                (part.tool_name, part.content)
+                for m in first.new_messages()
+                if isinstance(m, ModelRequest)
+                for part in m.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+            assert [name for name, _ in returns] == ['run_command', 'read_file']
+            assert all('ran remotely' in str(content) for _, content in returns), returns
+            assert [r.method for r in wire.requests if r.url.host == 'api.agent37.com'] == ['POST', 'GET']
+            assert wire.instance == REF.id
+
+    async def test_unused_workspace_makes_no_request(self) -> None:
+        wire = Agent37Wire()
+        async with wire.client() as client:
+            agent = Agent(TestModel(call_tools=[]), capabilities=[Agent37Sandbox(http_client=client)])
+            result = await agent.run('No workspace operations.')
+            assert result.workspace.ref is None
+            assert not wire.requests
+
+    async def test_exec_preserves_argv_env_exit_and_streams(self) -> None:
+        wire = Agent37Wire()
+        wire.exec_responses = [exec_result('out\n', 'err\n', 7)]
+        async with wire.client() as client:
+            backend = Agent37SandboxBackend(api_key='control-secret', http_client=client)
+            argv = ['printf', '%s', 'literal; "$HOME"']
+            result = await Workspace(backend).run(argv, env={'VALUE': '- quoted \n value'})
+            assert (result.exit_code, result.stdout, result.stderr) == (7, 'out\n', 'err\n')
+        assert wire.commands()[0] == 'cd -- "$HOME" && pwd -P'
+        command = shlex.split(wire.commands()[1])
+        assert command[:3] == ['python3', '-I', '-c']
+        assert LAUNCH_ARGS.validate_json(command[5]) == (CWD, {'VALUE': '- quoted \n value'}, argv)
+
+    async def test_binary_round_trip_uses_bounded_requests(self) -> None:
+        wire = Agent37Wire()
+        path = f'{CWD}/a file'
+        binary = bytes(range(256)) * 2300
+        encoded = base64.b64encode(binary)
+        writes = (len(encoded) + 65535) // 65536
+        chunks = [binary[i : i + 65536] for i in range(0, len(binary), 65536)]
+        wire.exec_responses = [
+            exec_result(f'{len(path)}\n{base64.b64encode(path.encode()).decode()}'),
+            *(exec_result() for _ in range(writes + 1)),
+            exec_result(f'{len(binary)}\n'),
+            *(exec_result(base64.encodebytes(chunk).decode()) for chunk in chunks),
+        ]
+        async with wire.client() as client:
+            workspace = Workspace(Agent37Sandbox(api_key='control-secret', http_client=client).backend())
+            await workspace.write_bytes(path, binary)
+            assert await workspace.read_bytes(path) == binary
+        assert not wire.exec_responses
+        commands = wire.commands()
+        write_chunks = [
+            shlex.split(LAUNCH_ARGS.validate_json(shlex.split(command)[-1])[2][-1])[-3]
+            for command in commands[2 : 2 + writes]
+        ]
+        assert ''.join(write_chunks).encode() == encoded
+        assert max(len(request.content) for request in wire.requests) < 1_000_000
+
+    async def test_ambiguous_create_uses_same_key_on_retry(self) -> None:
+        wire = Agent37Wire()
+        wire.create_error = httpx2.ReadError('lost create response')
+        async with wire.client() as client:
+            backend = Agent37Sandbox(api_key='control-secret', http_client=client).backend()
+            with pytest.raises(httpx2.ReadError):
+                await backend.working_dir()
+            assert backend.ref is None
+            assert await backend.working_dir() == CWD
+        first, retry, _ = wire.requests
+        assert first.headers['Idempotency-Key'] == retry.headers['Idempotency-Key']
+        assert first.content == retry.content
+
+    async def test_create_reference_survives_setup_failure(self) -> None:
+        wire = Agent37Wire()
+        wire.setup_response = exec_result('', 'mkdir: Permission denied', 1)
+        async with wire.client() as client:
+            sandbox = Agent37Sandbox(api_key='control-secret', http_client=client, working_dir=CWD)
+            backend = sandbox.backend()
+            with pytest.raises(WorkspaceError, match='working directory'):
+                await backend.working_dir()
+            assert backend.ref == REF
+            wire.setup_response = None
+            assert await backend.working_dir() == CWD
+            assert [r.method for r in wire.requests if r.url.host == 'api.agent37.com'] == ['POST', 'GET']
+            await sandbox.destroy(REF)
+            assert wire.instance is None
+
+    @pytest.mark.parametrize('status', ['failed', 'stopped'])
+    async def test_unavailable_instance_preserves_ref(self, status: str) -> None:
+        wire = Agent37Wire()
+        wire.create_response = httpx2.Response(201, json={'id': REF.id, 'status': status})
+        async with wire.client() as client:
+            backend = Agent37Sandbox(api_key='control-secret', http_client=client).backend()
+            with pytest.raises(WorkspaceUnavailableError, match=status):
+                await backend.working_dir()
+            assert backend.ref == REF
+            assert not wire.commands()
+
+    @pytest.mark.parametrize(
+        ('status', 'message'),
+        [(401, 'rejected'), (402, 'funded'), (403, 'rejected'), (404, 'not found')],
+    )
+    async def test_create_errors_do_not_expose_response_text(self, status: int, message: str) -> None:
+        wire = Agent37Wire()
+        wire.create_response = httpx2.Response(status, text='control-secret')
+        async with wire.client() as client:
+            backend = Agent37Sandbox(api_key='control-secret', http_client=client).backend()
+            with pytest.raises(WorkspaceUnavailableError, match=message) as error:
+                await backend.working_dir()
+        assert 'control-secret' not in str(error.value)
+        assert backend.ref is None
+
+    async def test_invalid_responses_fail_without_fabricating_a_result(self) -> None:
+        wire = Agent37Wire()
+        wire.create_response = httpx2.Response(201, json={'id': '../other', 'status': 'running'})
+        async with wire.client() as client:
+            sandbox = Agent37Sandbox(api_key='control-secret', http_client=client)
+            backend = sandbox.backend()
+            with pytest.raises(WorkspaceError, match='invalid instance response'):
+                await backend.working_dir()
+            assert backend.ref is None
+            wire.create_response = None
+            await backend.working_dir()
+            wire.exec_responses = [httpx2.Response(200, json={'exit_code': True}), exec_result()]
+            with pytest.raises(WorkspaceError, match='invalid command result'):
+                await backend.run(['true'])
+            wire.delete_response = httpx2.Response(200, json={'id': 'other', 'deleted': True})
+            with pytest.raises(WorkspaceError, match='confirm deletion'):
+                await sandbox.destroy(REF)
+            assert backend.ref == REF
+            wire.delete_response = None
+            await sandbox.destroy(REF)
+
+    async def test_destroyed_during_command(self) -> None:
+        wire = Agent37Wire()
+        wire.exec_responses = [httpx2.Response(404, json={'error': 'not_found'})]
+        async with wire.client() as client:
+            backend = Agent37Sandbox(api_key='control-secret', http_client=client).backend()
+            with pytest.raises(WorkspaceUnavailableError, match='not found'):
+                await backend.run(['true'])
+            assert backend.ref == REF
+        assert len(wire.commands()) == 2
+
+    @pytest.mark.parametrize('status', [None, 504, 502, 302])
+    async def test_ambiguous_exec_never_replays(self, status: int | None) -> None:
+        wire = Agent37Wire()
+        first = (
+            httpx2.ReadTimeout('connection went quiet')
+            if status is None
+            else httpx2.Response(
+                status, headers={'Location': 'https://other.invalid/exec'}, json={'error': 'try_again'}
+            )
+        )
+        wire.exec_responses = [first, exec_result()]
+        async with wire.client() as client:
+            backend = Agent37Sandbox(api_key='control-secret', http_client=client).backend()
+            expected = WorkspaceTimeoutError if status in (None, 504) else WorkspaceError
+            with pytest.raises(expected, match='may still be running'):
+                await backend.run(['sleep', '10'])
+        setup, launch, stop = wire.commands()
+        assert setup.endswith('&& pwd -P')
+        assert LAUNCH_ARGS.validate_json(shlex.split(launch)[-1])[2] == ['sleep', '10']
+        assert shlex.split(stop) == shlex.split(launch)[:5]
+
+    async def test_provider_truncation_is_not_a_completed_result(self) -> None:
+        wire = Agent37Wire()
+        wire.exec_responses = [exec_result('part', 'warning', 7, truncated=True)]
+        async with wire.client() as client:
+            backend = Agent37Sandbox(api_key='control-secret', http_client=client).backend()
+            with pytest.raises(WorkspaceOutputLimitError, match='truncated') as error:
+                await backend.run(['some-command'])
+        assert (error.value.stdout, error.value.stderr, error.value.limit) == ('part', 'warning', 512 * 1024)
+        assert len(wire.commands()) == 2
+
+    async def test_cancel_sends_distinct_stop_request(self) -> None:
+        wire = Agent37Wire()
+        wire.exec_responses = [exec_result()]
+        entered = anyio.Event()
+        wire.exec_entered = entered
+        async with wire.client() as client:
+            backend = Agent37Sandbox(api_key='control-secret', http_client=client).backend()
+            async with anyio.create_task_group() as group:
+                group.start_soon(backend.run, ['long-job'])
+                await entered.wait()
+                group.cancel_scope.cancel()
+        _, launch, stop = wire.commands()
+        assert shlex.split(stop) == shlex.split(launch)[:5]
+        assert backend.ref == REF
+
+    async def test_key_and_ref_validation(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv('AGENT37_API_KEY', raising=False)
+        capability = Agent37Sandbox()
+        with pytest.raises(WorkspaceUnavailableError, match='AGENT37_API_KEY'):
+            await capability.backend().working_dir()
+        with pytest.raises(ValueError, match='expected'):
+            await capability.destroy(WorkspaceRef(provider='e2b', id='foreign'))
+        with pytest.raises(ValueError, match='instance ID'):
+            capability.backend(WorkspaceRef(provider='agent37', id='../unexpected'))
+        with pytest.raises(ValueError, match='exec argument limit'):
+            await capability.backend().run(['printf', 'x' * 126000])
+        with pytest.raises(ValueError, match='NUL'):
+            await capability.backend().run('printf "\x00"', shell=True)
+        with pytest.raises(ValueError, match='positive finite'):
+            await capability.backend().run(['true'], timeout=0)
+
+    def test_config_validation_and_spec(self) -> None:
+        with pytest.raises(UserError, match='absolute POSIX path'):
+            Agent37Sandbox(working_dir='relative')
+        with pytest.raises(ValueError, match='idle_timeout_seconds'):
+            Agent37Sandbox(idle_timeout_seconds=300)
+        with pytest.raises(ValueError, match='auto_delete_seconds'):
+            Agent37Sandbox(auto_delete_seconds=200)
+        assert Agent37Sandbox.from_spec(working_dir=CWD, metadata={'owner': True}) == Agent37Sandbox(
+            working_dir=CWD, metadata={'owner': True}
+        )

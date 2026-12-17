@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from .absurd import AbsurdDurability
     from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
+    from .agent37_sandbox import Agent37Sandbox, Agent37SandboxBackend
     from .announce_current_time import AnnounceCurrentTime
     from .announce_working_directory import AnnounceWorkingDirectory
     from .approval_reviewer import ApprovalReviewer
@@ -175,6 +176,8 @@ __all__ = [
     'AbsurdDurability',
     'AdaptiveReasoning',
     'Advisor',
+    'Agent37Sandbox',
+    'Agent37SandboxBackend',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
     'ApprovalReviewer',
@@ -364,6 +367,8 @@ _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
     'AdaptiveReasoning': 'adaptive_reasoning',
     'Advisor': 'advisor',
+    'Agent37Sandbox': 'agent37_sandbox',
+    'Agent37SandboxBackend': 'agent37_sandbox',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
     'ApprovalReviewer': 'approval_reviewer',
