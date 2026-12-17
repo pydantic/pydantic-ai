@@ -14,8 +14,7 @@ from typing import Annotated, TypeVar
 from pydantic import Field, TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, Choices, ModelRetry, RunContext
-from pydantic_ai.capabilities import AgentCapability, Toolset
-from pydantic_ai.capabilities._internal_agent import parent_egress
+from pydantic_ai.capabilities import AgentCapability, Egress, Toolset
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ToolFailed,
@@ -59,7 +58,7 @@ async def _ask(
                     text,
                     usage=ctx.usage,
                     usage_limits=claimed_request_limits(ctx.usage_limits),
-                    capabilities=parent_egress(ctx),
+                    capabilities=[Egress(proxy, id=None)] if (proxy := ctx.network.proxy) is not None else [],
                 )
         finally:
             ctx.usage.requests -= 1  # The nested run counted its own request.
