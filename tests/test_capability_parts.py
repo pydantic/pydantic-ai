@@ -234,10 +234,8 @@ def test_subclass_inherits_namespace_and_rendering() -> None:
         pytest.param({'namespace': 'ok', 'tag': 'notes_diff'}, 'reserved for a diff element', id='diff-suffix'),
         pytest.param({'namespace': 'ok', 'tag': 'x', 'note': 'No frame.'}, 'exactly once', id='note-without-frame'),
         pytest.param({'namespace': 'ok', 'tag': 'x', 'attributes': ('missing',)}, 'no such field', id='bad-attribute'),
-        pytest.param(
-            {'namespace': 'ok', 'attributes': ('capability',)}, 'uses `kind` and `capability`', id='frame-identity'
-        ),
-        pytest.param({'namespace': 'ok', 'attributes': ('kind',)}, 'uses `kind` and `capability`', id='frame-kind'),
+        # `kind` is an envelope field, so a kind never had a field of its own to render under that name.
+        pytest.param({'namespace': 'ok', 'attributes': ('kind',)}, 'no such field', id='frame-kind'),
     ],
 )
 def test_invalid_declarations_are_refused(kwargs: dict[str, Any], message: str) -> None:
@@ -920,8 +918,9 @@ def test_unknown_kind_round_trips_and_renders_the_same() -> None:
 def test_stored_part_declaring_a_frame_identity_attribute_loads_and_the_framework_identity_wins() -> None:
     """A part saved before `kind` and `capability` were reserved, by a kind that declared one, still loads.
 
-    Defining such a kind is refused now, so the part loads as unknown; it round-trips as stored, and its frame says what's
-    inside it with the framework's `kind`, leaving off the part's own `capability`.
+    Stored under a kind this process doesn't define, the part loads as unknown; it round-trips as stored, and its frame
+    says what's inside it with the framework's `kind`, leaving off the part's own `capability`.
+    `test_defining_a_kind_with_a_frame_identity_attribute_is_deprecated` covers a kind that's defined.
     """
     dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[report()])], mode='json')
     stored = dumped[0]['parts'][0]
@@ -942,6 +941,40 @@ def test_stored_part_declaring_a_frame_identity_attribute_loads_and_the_framewor
                 TextContent(content='All 12 tests pass.'),
                 TextContent(content='</pyai:data>'),
             ],
+        ]
+    )
+
+
+def test_defining_a_kind_with_a_frame_identity_attribute_is_deprecated() -> None:
+    """A kind declaring `capability`, which releases before `<pyai:data>` accepted, still defines, with a warning.
+
+    Its frame says what's inside it with the framework's `kind`, leaving off the part's own `capability`.
+    """
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=re.escape(
+            "LegacyReviewPart declares 'capability' as an attribute, which is left off its "
+            '`<pyai:data>` frame: `kind` and `capability` are reserved'
+        ),
+    ) as warned:
+
+        @dataclass(kw_only=True)
+        class LegacyReviewPart(
+            DataCapabilityPart[str], namespace='test_legacy', name='review', tag='review', attributes=('capability',)
+        ):
+            capability: str | None = None
+
+    assert [w.filename for w in warned] == [__file__]
+    part = LegacyReviewPart(content='Looks good.', source=OperatorSource(), capability='reviewer', timestamp=TIMESTAMP)
+    [request] = render_capability_parts([ModelRequest(parts=[part])])
+    assert isinstance(request, ModelRequest)
+    assert [getattr(part, 'content', None) for part in request.parts] == snapshot(
+        [
+            [
+                TextContent(content='<pyai:data kind="test_legacy.review">'),
+                TextContent(content='Looks good.'),
+                TextContent(content='</pyai:data>'),
+            ]
         ]
     )
 

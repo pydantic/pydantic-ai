@@ -6070,7 +6070,6 @@ def _class_rendering(
         attributes=tuple(attributes) if attributes is not None else inherited.attributes,
     )
     _check_capability_rendering(f'Capability part {cls.__qualname__}', rendering)
-    check_declared_capability_attributes(rendering.attributes)
     # A kind's own typed fields: `content` and the other fields every part has can't be attributes, which an unknown
     # part would then have nowhere to read from.
     declared = {
@@ -6084,6 +6083,11 @@ def _class_rendering(
             f'Capability part {cls.__qualname__} renders {", ".join(map(repr, missing))} as attributes, but declares '
             'no such field.'
         )
+    check_declared_capability_attributes(
+        f'Capability part {cls.__qualname__}',
+        rendering.attributes,
+        stacklevel=3,  # user's class statement -> `__init_subclass__` -> here
+    )
     return rendering
 
 

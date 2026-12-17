@@ -361,21 +361,26 @@ def check_capability_frame(tag: str | None, attribute_names: Iterable[str]) -> N
     _check_attribute_names(attribute_names, legacy_stacklevel=None)
 
 
-def check_declared_capability_attributes(attribute_names: Iterable[str]) -> None:
-    """Raise if a kind being defined declares one of the `<pyai:data>` attributes the framework fills.
+def check_declared_capability_attributes(owner: str, attribute_names: Iterable[str], *, stacklevel: int) -> None:
+    """Warn if a kind being defined declares one of the `<pyai:data>` attributes the framework fills.
 
-    Only a class definition is refused: a part saved before the names were reserved still loads, and its frame takes
-    the framework's values for them (`_data_frame_attributes`).
+    Releases before `<pyai:data>` accepted such a kind, so defining one still works, with a deprecation warning: its
+    frame takes the framework's values for the names and leaves the declared ones off (`_data_frame_attributes`), as it
+    does for a part saved by such a kind. `stacklevel` is the one the caller would pass to `warnings.warn` itself to
+    point at the user's code, which only the caller knows.
     """
     if reserved := [name for name in attribute_names if name in FRAME_IDENTITY_ATTRIBUTES]:
-        raise UserError(
-            f'{", ".join(map(repr, reserved))} cannot be a capability part attribute: `<pyai:data>` uses '
-            f'`kind` and `capability` to say what is inside it.'
+        warnings.warn(
+            f'{owner} declares {", ".join(map(repr, reserved))} as an attribute, which is left off its `<pyai:data>` '
+            f'frame: `kind` and `capability` are reserved for the framework to say what is inside it. Declaring them '
+            f'is deprecated and will be removed in v3; rename the field.',
+            PydanticAIDeprecationWarning,
+            stacklevel=stacklevel + 1,
         )
 
 
 FRAME_IDENTITY_ATTRIBUTES: Final = frozenset({'kind', 'capability'})
-"""The `<pyai:data>` attributes the framework fills to say what's inside it, which no kind being defined can declare."""
+"""The `<pyai:data>` attributes the framework fills to say what's inside it, which a kind's own attributes can't set."""
 
 
 def _check_capability_tag(tag: str) -> None:
