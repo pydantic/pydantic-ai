@@ -74,7 +74,6 @@ from pydantic_ai_harness._background_completion import get_background_completion
 from pydantic_ai_harness._message_text import capability_part_text
 from pydantic_ai_harness._peer_message import is_peer_message
 from pydantic_ai_harness._task_report import is_task_report
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._shared import harness_data_origin
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 from pydantic_ai_harness.guardrails._shared import (
@@ -563,7 +562,6 @@ def _is_lowered_part(part: ModelRequestPart) -> TypeGuard[_Screened]:
     return isinstance(part, InstructionCapabilityPart) and _is_lowered_system_prompt(part)
 
 
-@positional_args_deprecated('guard', 'parallel')
 @dataclass
 class InputGuardrail(AbstractCapability[AgentDepsT]):
     """Validate the user prompt before it reaches the model.
