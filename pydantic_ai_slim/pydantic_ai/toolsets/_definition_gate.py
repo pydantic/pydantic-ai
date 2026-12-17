@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Final, Generic
 
 from pydantic_core import SchemaValidator, core_schema
 
+from .._instructions import lowered_block_id
 from .._run_context import AgentDepsT, RunContext
 from .._utils import is_str_dict
 from ..exceptions import (
@@ -148,6 +149,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
     ) -> dict[str, GateGroup[AgentDepsT]]:
         """The tools below `'operator'` among `tools`, grouped, by the name of the gate tool that offers each group."""
         below: dict[str, dict[str, ToolsetTool[AgentDepsT]]] = {}
+        owners: dict[str, AbstractCapability[AgentDepsT] | None] = {}
         for name, tool in tools.items():
             # A tool not offered yet (deferred, and not loaded or discovered) isn't in any catalog or gate: its
             # definition is hidden, and revealing it brings it in here.
@@ -159,17 +161,18 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
                 # rather than beside a native tool whose restrictions it may not share. An `MCP` capability below
                 # `'operator'` sends no native tool, so its tools carry no `unless_native`.
                 continue
-            namespace = tool.tool_def.capability_id or tool.tool_def.toolset_id
+            namespace, owner = _namespace(tool.tool_def, ctx)
             if namespace is None:
                 raise UserError(
                     f'The tool {name!r} has a definition written below {tool.tool_def.description_authority!r} '
-                    'authority, which is offered through one gate tool named for its capability or toolset, but it '
-                    'has neither. Pass an `id` to the toolset or the capability.'
+                    "authority, which is offered through one gate tool named for its capability's or toolset's `id`, "
+                    'but neither has one. Pass an `id` to the toolset or the capability.'
                 )
             below.setdefault(namespace, {})[name] = tool
+            owners.setdefault(namespace, owner)
         groups: dict[str, GateGroup[AgentDepsT]] = {}
         for namespace, gated in below.items():
-            group = GateGroup(namespace, ctx.capabilities.get(namespace), gated)
+            group = GateGroup(namespace, owners[namespace], gated)
             tool_name = group.tool_name
             if tool_name in groups:
                 raise UserError(
@@ -374,6 +377,25 @@ def _catalog_of(group: GateGroup[Any]) -> tuple[InstructionPart, Authority]:
     return InstructionPart(content=catalog, dynamic=True, name='tool_catalog'), authority
 
 
+def _namespace(
+    tool_def: ToolDefinition, ctx: RunContext[AgentDepsT]
+) -> tuple[str | None, AbstractCapability[AgentDepsT] | None]:
+    """What names the gate tool that offers `tool_def`, and the capability it belongs to, if any.
+
+    The capability's `id`, else the toolset's. A capability without an `id` is registered under a key the run makes up,
+    which differs every run, so it can't name a gate tool, whose name and catalog have to come out the same on a
+    restart: the toolset's `id` names it instead, else the key its lowered instructions are stated under, its class's
+    name, which capabilities of one class without an `id` share, as they share that block. The capability still owns
+    the tools.
+    """
+    capability_id = tool_def.capability_id
+    capability = ctx.capabilities.get(capability_id) if capability_id is not None else None
+    if capability is not None and capability.id is None:
+        return tool_def.toolset_id or lowered_block_id(capability), capability
+    namespace = capability_id or tool_def.toolset_id
+    return namespace, ctx.capabilities.get(namespace) if namespace is not None else None
+
+
 def _wording(owner: AbstractCapability[Any] | None) -> GateWording:
     return owner._gate_wording() if owner is not None else GateWording()  # pyright: ignore[reportPrivateUsage]
 
@@ -406,10 +428,10 @@ def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]
     visible: list[str] = []
     for tool_def in tool_defs:
         name = tool_def.name
-        if tool_def.description_authority != 'operator' and (
-            namespace := tool_def.capability_id or tool_def.toolset_id
-        ):
-            name = gate_tool_name(namespace, _wording(ctx.capabilities.get(namespace)))
+        if tool_def.description_authority != 'operator':
+            namespace, owner = _namespace(tool_def, ctx)
+            if namespace is not None:
+                name = gate_tool_name(namespace, _wording(owner))
         if name not in visible:
             visible.append(name)
     return visible

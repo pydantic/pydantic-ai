@@ -31,6 +31,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
+from pydantic_ai.toolsets._definition_authority import lower_definitions
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
@@ -561,21 +562,17 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             owner = capability.group if isinstance(capability, _GroupMember) else capability
             if toolset is None:
                 continue
-            elif isinstance(toolset, AbstractToolset):
-                # Pyright can't narrow Callable type aliases out of unions after isinstance check
-                toolsets.append(
-                    CapabilityOwnedToolset(
-                        wrapped=toolset,  # pyright: ignore[reportUnknownArgumentType]
-                        capability=owner,
-                    )
+            if not isinstance(toolset, AbstractToolset):
+                toolset = DynamicToolset[AgentDepsT](toolset_func=toolset)
+            # The capability's tool definitions carry no more authority than the capability: below `'operator'`, core
+            # offers them through a gate tool and states their catalog as data. Read from the member itself, which
+            # `with_authority` may have lowered below its group.
+            toolsets.append(
+                CapabilityOwnedToolset(
+                    wrapped=lower_definitions(toolset, capability._effective_authority),  # pyright: ignore[reportUnknownArgumentType]
+                    capability=owner,
                 )
-            else:
-                toolsets.append(
-                    CapabilityOwnedToolset(
-                        wrapped=DynamicToolset[AgentDepsT](toolset_func=toolset),
-                        capability=owner,
-                    )
-                )
+            )
         return CombinedToolset(toolsets) if toolsets else None
 
     def get_native_tools(self) -> Sequence[AgentNativeTool[AgentDepsT]]:

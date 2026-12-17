@@ -24,6 +24,7 @@ from pydantic_ai._run_context import durable_unit_scope
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    CombinedCapability,
     HandleDeferredToolCalls,
     Instrumentation,
     PrepareTools,
@@ -58,6 +59,8 @@ from pydantic_ai.toolsets import (
     WrapperToolset,
     _definition_gate as definition_gate,
 )
+from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
+from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset
 from pydantic_ai.toolsets._definition_gate import DefinitionGate, gate_tool_name
 from pydantic_ai.usage import RunUsage, UsageLimits
 
@@ -1061,6 +1064,20 @@ async def test_a_prebuilt_toolset_without_an_id_is_gated_under_the_capabilitys_i
     await Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=capabilities).run('Hi')
 
     assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_b3eacd33_tool']]
+
+
+def test_a_lowered_servers_toolset_is_lowered_once():
+    """`MCP` lowers its server's definitions itself, so collecting a lowered capability's toolset adds no second layer."""
+    collected = CombinedCapability[None](
+        [MCP[None](local=docs_server(), id='docs').with_authority('none')]
+    ).get_toolset()
+
+    assert isinstance(collected, CombinedToolset)
+    [owned] = collected.toolsets
+    assert isinstance(owned, CapabilityOwnedToolset)
+    assert isinstance(owned.wrapped, DefinitionAuthorityToolset)
+    assert owned.wrapped.authority == 'none'
+    assert not isinstance(owned.wrapped.wrapped, DefinitionAuthorityToolset)
 
 
 @pytest.mark.parametrize('native', ['instance', 'function', 'function returning None'])
