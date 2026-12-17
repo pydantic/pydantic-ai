@@ -38,6 +38,7 @@ from .messages import (
     ModelRequestPart,
     ModelResponse,
     ModelSettingsDeltaPart,
+    OperatorSource,
     OperatorText,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
@@ -51,6 +52,7 @@ from .messages import (
     UserPromptPart,
     _CapabilityContentPart,  # pyright: ignore[reportPrivateUsage]
     _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
+    _is_unsourced,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_text,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
@@ -289,9 +291,14 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
 
 
 def _stamped(part: CapabilityPart, capability_id: str, ceiling: Authority) -> CapabilityPart:
-    """A copy of `part` attributed to the capability `capability_id`, with its source lowered to `ceiling`."""
+    """A copy of `part` attributed to the capability `capability_id`, with its source lowered to `ceiling`.
+
+    A `StatePart` built without a source takes the capability's, at `ceiling`.
+    """
     source = part.source
-    if _lower_authority(source.authority, ceiling) != source.authority:
+    if isinstance(part, StatePart) and _is_unsourced(part):
+        source = OperatorSource() if ceiling == 'operator' else CapabilitySource(capability_id, authority=ceiling)
+    elif _lower_authority(source.authority, ceiling) != source.authority:
         source = CapabilitySource(capability_id, authority=ceiling)
     return replace(part, capability_id=part.capability_id or capability_id, source=source)
 
@@ -367,12 +374,14 @@ class PendingMessage:
         priority: PendingMessagePriority = 'asap',
         placement: PendingMessagePlacement = 'append',
         _tool_call: tuple[str, int] | None = None,
+        _stated: bool = False,
     ) -> PendingMessage | None:
         """Build a `PendingMessage` from `enqueue` arguments, or `None` when there's nothing to send.
 
         Returns `None` for an empty call (enqueueing nothing is a no-op rather than an error).
         `_tool_call` is the `tool_call_id` and run step of the tool call being executed, if any. It's kept
-        only for content made of parts, which can go next to that call's result.
+        only for content made of parts, which can go next to that call's result. `_stated` says a capability is
+        enqueueing it, so a `StatePart` without a `source` takes the capability's when it's stamped.
 
         Raises:
             UserError: If the assembled messages don't end in a
@@ -388,7 +397,7 @@ class PendingMessage:
                 'Enqueued content must end with a `ModelRequest` (or user content / `ModelRequestPart` '
                 'items that form one), so the agent has a request to respond to.'
             )
-        _check_state_keys(messages)
+        _check_state_keys(messages, stated=_stated)
         complete_messages = any(isinstance(item, ModelRequest | ModelResponse) for item in content)
         if placement == 'before_prompt':
             _check_before_prompt(messages, complete_messages=complete_messages)
@@ -397,16 +406,30 @@ class PendingMessage:
         return cls(messages=messages, priority=priority, placement=placement, _tool_call=_tool_call)
 
 
-def _check_state_keys(messages: Sequence[ModelMessage]) -> None:
-    """Raise if `messages` has a `StatePart` without a `key`, which only a `get_state()` value can leave out."""
-    for message in messages:
-        if isinstance(message, ModelRequest):
-            for part in message.parts:
-                if isinstance(part, StatePart) and not part.key:
-                    raise UserError(
-                        f'The enqueued `{type(part).__name__}` has no `key`: only a value returned from `get_state()` '
-                        'can leave it out, as it takes the key it is returned under.'
-                    )
+def _check_state_keys(messages: Sequence[ModelMessage], *, stated: bool) -> None:
+    """Raise if `messages` has a `StatePart` without a `key`, or without a `source` when no capability enqueues it.
+
+    Only a `get_state()` value can leave out the key, and only a capability's part the source, which it then takes.
+    """
+    state_parts = (
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    )
+    for part in state_parts:
+        if not part.key:
+            raise UserError(
+                f'The enqueued `{type(part).__name__}` has no `key`: only a value returned from `get_state()` '
+                'can leave it out, as it takes the key it is returned under.'
+            )
+        if not stated and _is_unsourced(part):
+            raise UserError(
+                f'The enqueued `{type(part).__name__}` for {part.key!r} has no `source`, and no capability is '
+                'enqueueing it to take the authority of: pass `source=`, such as `UserSource()` for a value '
+                'the user controls or `ToolResultSource(tool_name=...)` for one a tool reported.'
+            )
 
 
 def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages: bool) -> None:

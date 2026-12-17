@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Any, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
 from pydantic_ai import _utils
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import Authority, StructuredContent
+from pydantic_ai.messages import Authority, StatePart, StructuredContent
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from .abstract import AbstractCapability, _state_context, _StateSource  # pyright: ignore[reportPrivateUsage]
@@ -72,6 +72,10 @@ class ContextState(AbstractCapability[AgentDepsT]):
     `<system>` block in the user turn where it doesn't, so only use it for state your own code decides.
     """
 
+    description: str | None = None
+    """What the value is, for the model: written on a line before the value, as a
+    [`StructuredContent`][pydantic_ai.messages.StructuredContent]'s `description` is."""
+
     render: Callable[[Any], StructuredContent] | None = None
     """How to render the value as text, in place of compact JSON: a function from the value to a
     [`StructuredContent`][pydantic_ai.messages.StructuredContent], such as one with `format='xml'`, a `tag` or a `description`.
@@ -104,7 +108,8 @@ class ContextState(AbstractCapability[AgentDepsT]):
         if value is None:
             # Stated with no value, rather than left out, so the withdrawal follows this capability's `on_change`.
             return {self.key: None}
-        return {self.key: value if self.render is None else self.render(value)}
+        stated = value if self.render is None else self.render(value)
+        return {self.key: stated if self.description is None else _described(stated, self.description)}
 
     @property
     def _state_on_change(self) -> Literal['append', 'rewrite']:
@@ -127,6 +132,7 @@ def add_state_function(
     *,
     key: str | None,
     authority: Authority,
+    description: str | None,
     render: Callable[[Any], StructuredContent] | None,
     on_change: Literal['append', 'rewrite'],
 ) -> None:
@@ -151,4 +157,22 @@ def add_state_function(
             return without_ctx()
 
         value = call_without_ctx
-    states[key] = ContextState(key, value=value, authority=authority, render=render, on_change=on_change)
+    states[key] = ContextState(
+        key, value=value, authority=authority, description=description, render=render, on_change=on_change
+    )
+
+
+def _described(value: Any, description: str) -> Any:
+    """`value` as a statement's content with `description` on a line before it, as a `StructuredContent`'s is.
+
+    A `StatePart` keeps its own content.
+    """
+    from pydantic_ai._state_parts import statement_content
+
+    if isinstance(value, StatePart):
+        return value
+    content = statement_content(value)
+    if isinstance(content, str):
+        return StructuredContent(value=content, content=f'{description}\n{content}', description=description)
+    assert content is not None
+    return replace(content, content=f'{description}\n{content.content}', description=description)

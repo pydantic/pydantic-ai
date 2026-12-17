@@ -3290,6 +3290,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         authority: _messages.Authority,
         key: str | None = None,
+        description: str | None = None,
         render: Callable[[Any], _messages.StructuredContent] | None = None,
         on_change: Literal['append', 'rewrite'] = 'append',
     ) -> StateDecorator[AgentDepsT]:
@@ -3333,6 +3334,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 block in the user turn with system authority. Required: who the state comes from is the one thing the
                 framework can't tell.
             key: The key the state is stated under, shown to the model. Defaults to the function's name.
+            description: What the value is, for the model: written on a line before the value, as a
+                [`StructuredContent`][pydantic_ai.messages.StructuredContent]'s `description` is, so the model knows what
+                it's reading, such as `'The items in the user's cart.'`.
             render: How to render the value as text, in place of compact JSON: a function from the value to a
                 [`StructuredContent`][pydantic_ai.messages.StructuredContent], such as one with `format='xml'`, a
                 `tag` or a `description`. A change to a value rendered this way is sent as a unified diff of its text
@@ -3345,7 +3349,15 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """
 
         def decorator(func: StateFuncT) -> StateFuncT:
-            add_state_function(self._state, func, key=key, authority=authority, render=render, on_change=on_change)
+            add_state_function(
+                self._state,
+                func,
+                key=key,
+                authority=authority,
+                description=description,
+                render=render,
+                on_change=on_change,
+            )
             return func
 
         return decorator
