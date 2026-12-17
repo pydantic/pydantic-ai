@@ -4084,6 +4084,14 @@ def _send(payload: _Payload) -> str:
     return f'sent to {payload.recipient}'
 
 
+class _Message(BaseModel, extra='allow'):
+    body: str = ''
+
+
+def _post(message: _Message) -> str:
+    return 'posted'
+
+
 class _Credentials(BaseModel):
     password: SecretStr
     account: str = Field(exclude=True)
@@ -4282,6 +4290,27 @@ class TestNotReadOnlyTools:
         subjects = [request.subject for request in person.asked]
         assert len(subjects) == 3 and len(set(subjects)) == 3
         assert not any('hunter2' in subject or 'swordfish' in subject for subject in subjects)
+
+    async def test_remembering_covers_only_the_same_extra_model_field(self) -> None:
+        person = _Person(PermissionDecision(approved=True, remember=True))
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(
+                ('post', {'message': {'body': 'hi', 'recipient': 'alice'}}),
+                ('post', {'message': {'body': 'hi', 'recipient': 'alice'}}),
+                ('post', {'message': {'body': 'hi', 'recipient': 'bob'}}),
+            ),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool(_post, name='post', annotations=ToolAnnotations(read_only=False))],
+            capabilities=[Permissions('auto'), HandleDeferredToolCalls[None](approval_ask(person))],
+        )
+
+        await agent.run('go')
+
+        assert [request.subject for request in person.asked] == [
+            'post({"message": {"__pydantic_extra__": {"recipient": "alice"}, "body": "hi"}})',
+            'post({"message": {"__pydantic_extra__": {"recipient": "bob"}, "body": "hi"}})',
+        ]
 
     async def test_protected_paths_do_not_apply_to_a_tool_call(self) -> None:
         """A tool call whose arguments name a protected path is still reviewed, not held for a person only."""

@@ -768,7 +768,7 @@ def _tool_subject(tool_def: ToolDefinition, args: dict[str, Any]) -> str:
 
 
 def _every_field(value: object) -> object:
-    """`value` with models and dataclasses as dicts of all their fields, and each secret as a digest of its value.
+    """`value` with models and dataclasses as dicts of all their fields and extras, and each secret as a digest of its value.
 
     Serialization would mask a secret and drop excluded fields, so two calls differing only there would share a subject.
     """
@@ -776,7 +776,13 @@ def _every_field(value: object) -> object:
         secret = value.get_secret_value()
         return f'secret:{hashlib.sha256(secret if isinstance(secret, bytes) else secret.encode()).hexdigest()[:16]}'
     if isinstance(value, BaseModel):
-        return {name: _every_field(getattr(value, name)) for name in type(value).model_fields}
+        declared = {name: _every_field(getattr(value, name)) for name in type(value).model_fields}
+        # Kept apart from the declared fields, so an extra can't pass for one.
+        return (
+            declared | {'__pydantic_extra__': _every_field(value.__pydantic_extra__)}
+            if value.__pydantic_extra__
+            else declared
+        )
     if is_dataclass(value) and not isinstance(value, type):
         return {item.name: _every_field(getattr(value, item.name)) for item in fields(value)}
     return _every_item(value)

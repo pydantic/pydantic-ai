@@ -970,7 +970,10 @@ async def test_auto_remembers_denied_commands_across_compaction(
 @pytest.mark.parametrize(('target', 'expected'), [('draft', ['ask']), ('notes', ['review', 'run'])])
 @_COMPACTED
 async def test_auto_remembers_a_denied_tool_call_across_compaction(target: str, expected: list[str]) -> None:
-    """A retry of a denied `read_only=False` tool call with the same arguments asks the user after compaction."""
+    """A retry of a denied `read_only=False` tool call with the same arguments asks the user after compaction.
+
+    Not a VCR test: it pins denial routing across compaction with scripted verdicts, not a provider exchange.
+    """
     events: list[str] = []
 
     async def deny(held: PermissionRequest) -> PermissionDecision:
@@ -1525,7 +1528,10 @@ async def test_approval_handler_answers_require_tool_approval_calls(approved: bo
 
 
 async def test_auto_asks_the_user_before_a_tool_that_is_not_read_only() -> None:
-    """A `read_only=False` tool held in `auto` asks through `approval_handler`, with a session choice."""
+    """A `read_only=False` tool held in `auto` asks through `approval_handler`, with a session choice.
+
+    Not a VCR test: it pins the approval question for a scripted tool call, not a provider exchange.
+    """
     asked: list[PermissionRequest] = []
 
     def mutate(target: str) -> str:
@@ -1559,7 +1565,10 @@ async def test_auto_asks_the_user_before_a_tool_that_is_not_read_only() -> None:
     [pytest.param('x', True, id='denied-before'), pytest.param('y', False, id='different-arguments')],
 )
 async def test_a_denied_tool_call_asks_again_without_a_review(target: str, asks: bool) -> None:
-    """Retrying a mutating tool call the user denied goes back to the user, not to the reviewer model."""
+    """Retrying a mutating tool call the user denied goes back to the user, not to the reviewer model.
+
+    Not a VCR test: it pins denial and review routing with scripted verdicts, not a provider exchange.
+    """
     ran: list[str] = []
     reviewed: list[str] = []
     asked: list[PermissionRequest] = []
