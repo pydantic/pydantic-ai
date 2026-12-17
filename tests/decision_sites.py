@@ -6,9 +6,10 @@ allowlist. The scan only parses source files. It finds two kinds of site:
 - an authority read: `x.authority` or `getattr(x, 'authority')` on anything but `self`, whose `authority` is its own
   configured level;
 - a frame match: a comparison, `match` case, string method or regex over a frame tag, or a call to one of core's
-  frame detectors. A frame tag is a literal naming a `pyai:` frame or the `<system>` voice tag, a module-level name
-  holding one (imported from core's framing modules, or assigned such a literal, a `register_tag` result or a tag
-  renderer's result such as `open_tag(...)`, at any level), or a tag renderer's result itself.
+  frame detectors. A frame tag is a literal naming a `pyai:` frame or the `<system>` voice tag, a tag renderer's
+  result such as `open_tag(...)`, or a name holding one anywhere in the module: imported from core's framing
+  modules, assigned such a literal, a collection of them, a `register_tag` result or a renderer's result, or a loop
+  variable over a collection of tags.
 
 It reads one module at a time, so a tag that reaches a comparison through another module's constant or a function's
 return value is not followed.
@@ -38,7 +39,7 @@ _FRAME_DETECTORS = frozenset({'resembles_frame', 'lookalike_tags', 'frame_tag_lo
 """Core's functions that tell whether text contains a frame tag."""
 _FRAMING_MODULES = frozenset({'pydantic_ai._framing', 'pydantic_ai.framing'})
 _TAG_FACTORIES = frozenset({'register_tag', 'framework_tag'})
-"""Calls whose result is a tag name, so a module-level name assigned from one is a tag."""
+"""Calls whose result is a tag name, so a name assigned from one, anywhere in the module, is a tag."""
 _TAG_RENDERERS = frozenset({'open_tag', 'close_tag', 'frame_tags', 'capability_frame_tags'})
 """Calls whose result is a tag's text, so matching on one is matching a tag."""
 _FRAME_TAG_TEXT = re.compile(r'pyai:|<[^>]{0,12}?system\b')
@@ -70,7 +71,12 @@ def _is_authority(node: ast.expr) -> bool:
 def _is_tag_value(node: ast.expr | None) -> bool:
     if isinstance(node, ast.Call):
         return call_name(node.func) in _TAG_FACTORIES | _TAG_RENDERERS
-    return isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(_FRAME_TAG_TEXT.search(node.value))
+    if not isinstance(node, (ast.Constant, ast.Tuple, ast.List, ast.Set)):
+        return False
+    return any(
+        isinstance(sub, ast.Constant) and isinstance(sub.value, str) and bool(_FRAME_TAG_TEXT.search(sub.value))
+        for sub in ast.walk(node)
+    )
 
 
 class _ModuleNames:
@@ -101,6 +107,12 @@ class _ModuleNames:
                 continue
             if _is_tag_value(value):
                 self.tags.update(target.id for target in targets if isinstance(target, ast.Name))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) and self._holds_tags(node.iter):
+                self.tags.update(sub.id for sub in ast.walk(node.target) if isinstance(sub, ast.Name))
+
+    def _holds_tags(self, node: ast.expr) -> bool:
+        return _is_tag_value(node) or (isinstance(node, ast.Name) and node.id in self.tags)
 
 
 class _Visitor(SiteVisitor):
