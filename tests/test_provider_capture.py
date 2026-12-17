@@ -62,6 +62,9 @@ async def test_each_voice_is_read_back(provider: CapturedProvider, allow_model_r
 async def test_a_request_without_system_text_is_read_back(
     provider: CapturedProvider, allow_model_requests: None
 ) -> None:
-    """A request with no system prompt, instructions or tools, which some providers send without a system field."""
+    """A request with no system prompt, instructions or tools, which some providers send without a system field.
+
+    Not a VCR test: `capture` answers the request offline, and what it checks is the request the model built.
+    """
     captured = await capture(provider, [ModelRequest(parts=[UserPromptPart('USER_MARK')])])
     assert captured.voices_of('USER_MARK') == ['user']
