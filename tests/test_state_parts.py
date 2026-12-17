@@ -11,7 +11,7 @@ import inspect
 import json
 import random
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self, assert_type, cast
@@ -34,6 +34,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
     CombinedCapability,
+    DynamicCapability,
     ModelFallback,
     ProcessHistory,
     WrapperCapability,
@@ -1672,6 +1673,65 @@ async def test_the_application_enqueueing_operator_state_that_looks_like_a_frame
     agent = Agent(recording_model(Received(), [ModelResponse(parts=[ToolCallPart('read', {})])]), tools=[read])
     with pytest.raises(UserError, match="speaks in the application's voice"):
         await agent.run('Hi')
+
+
+async def test_a_per_step_dynamic_capability_that_stops_returning_a_stating_capability_withdraws_its_keys():
+    shop = Capability[Any](id='shop', description='The shop.', defer_loading=True)
+
+    @shop.state(authority='user')
+    def cart() -> str:
+        return 'milk'
+
+    shopping = {'on': True}
+
+    def factory(ctx: RunContext[Any]) -> Capability[Any] | None:
+        return shop if shopping['on'] else None
+
+    def check_out() -> str:
+        shopping['on'] = False
+        return 'Checked out.'
+
+    responses = [
+        ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'shop'})]),
+        ModelResponse(parts=[ToolCallPart('check_out', {})]),
+    ]
+    agent = Agent(
+        recording_model(Received(), responses),
+        capabilities=[DynamicCapability(factory, per_run_step=True)],
+        tools=[check_out],
+    )
+    result = await agent.run('Shop.')
+    # Stated once the capability is loaded, and withdrawn on the step the factory stops returning it.
+    assert [(part.key, part.withdrawn) for part in records(result.all_messages())] == [
+        ('cart', False),
+        ('cart', True),
+    ]
+
+
+async def test_run_stream_states_and_records_state_like_run():
+    sent: list[str] = []
+
+    async def streamed(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        sent.extend(part.content for part in request.parts if isinstance(part, UserPromptPart | SystemPromptPart))  # pyright: ignore[reportArgumentType]
+        yield 'ok'
+
+    agent = Agent(FunctionModel(stream_function=streamed), deps_type=Deps)
+    agent.state(authority='user', key='cart')(lambda ctx: ctx.deps.state)
+    items = [f'item {i}: a long description of a product' for i in range(20)]
+    deps = Deps(items)
+    async with agent.run_stream('One', deps=deps) as stream:
+        await stream.get_output()
+    first = stream.all_messages()
+    deps.state = [*items, 'eggs']
+    async with agent.run_stream('Two', deps=deps, message_history=first) as stream:
+        await stream.get_output()
+    assert [(part.key, part.statement_type) for part in records(stream.all_messages())] == [
+        ('cart', 'baseline'),
+        ('cart', 'delta'),
+    ]
+    assert any(isinstance(text, str) and '<state key="cart" change="json-patch">' in text for text in sent)
 
 
 async def test_state_is_not_recorded_onto_a_resumed_suspended_response():

@@ -128,6 +128,10 @@ class ContextState(AbstractCapability[AgentDepsT]):
         return self.on_change
 
     @property
+    def _realtime_name(self) -> str:
+        return f'`@agent.state` function for {self.key!r}'
+
+    @property
     def _unnamed_id(self) -> str:
         # Named after its key, which only it states on its agent, so a note names the state it's from rather than a
         # name every `@agent.state` function shares. A key's characters are all ones a note can quote.
