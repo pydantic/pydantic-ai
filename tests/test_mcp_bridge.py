@@ -832,8 +832,11 @@ async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools
     assert list(entry) == ['name', 'input_schema']
 
 
-async def test_a_server_without_an_id_names_its_bridge_for_its_tool_prefix():
-    """Without an `id`, the bridge is named for the hash of the `tool_prefix`, and the catalog names the server by it."""
+async def test_a_server_without_an_id_names_its_gate_tool_for_its_tool_prefix():
+    """Without an `id`, the gate tool is named for the hash of the `tool_prefix`, and the catalog names the server by it.
+
+    Not for the key the run derives for a capability without an `id`, so a second run offers the same gate tool.
+    """
     received = Received()
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -844,15 +847,18 @@ async def test_a_server_without_an_id_names_its_bridge_for_its_tool_prefix():
     agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability])
     result = await agent.run('hi')
 
-    bridge = f'call_mcp_{hashlib.sha256(b"wiki").hexdigest()[:8]}_tool'
-    assert [[tool.name for tool in tools] for tools in received.tools] == [[bridge]]
+    gate = f'call_mcp_{hashlib.sha256(b"wiki").hexdigest()[:8]}_tool'
+    assert [[tool.name for tool in tools] for tools in received.tools] == [[gate]]
     [statement] = statements(result.all_messages())
     catalog = json.loads(str(statement.content).split('\n\n')[-1])
     assert (catalog['bridge_tool'], catalog['server'], [tool['name'] for tool in catalog['tools']]) == (
-        bridge,
+        gate,
         'wiki',
         ['wiki_add'],
     )
+
+    await agent.run('hi')
+    assert [[tool.name for tool in tools] for tools in received.tools] == [[gate], [gate]]
 
 
 @pytest.mark.parametrize('authority', ['user', 'none'])

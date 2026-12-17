@@ -110,15 +110,20 @@ class GateGroup(Generic[AgentDepsT]):
     """The tools below `'operator'` that one gate tool offers: those of one capability, else one toolset."""
 
     namespace: str
-    """The capability's `id`, else the toolset's: what the gate tool's name is a hash of, and the catalog names."""
+    """The capability's `id`, else the toolset's: the key the group's tools are owned under."""
     owner: AbstractCapability[AgentDepsT] | None
     """The capability the tools belong to, whose block carries the catalog, if they are a capability's."""
     tools: dict[str, ToolsetTool[AgentDepsT]]
     """The tools as a native call would find them: after every wrapper toolset and `prepare_tools` has run."""
 
     @property
+    def name(self) -> str:
+        """What the gate tool's name is a hash of, and the catalog names: the `namespace`, unless the owner names it."""
+        return self.wording.namespace or self.namespace
+
+    @property
     def tool_name(self) -> str:
-        return gate_tool_name(self.namespace, self.wording)
+        return gate_tool_name(self.name, self.wording)
 
     @property
     def wording(self) -> GateWording:
@@ -173,7 +178,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             tool_name = group.tool_name
             if tool_name in groups:
                 raise UserError(
-                    f'The namespaces {groups[tool_name].namespace!r} and {namespace!r} would both be offered through '
+                    f'The namespaces {groups[tool_name].name!r} and {group.name!r} would both be offered through '
                     f'a gate tool named {tool_name!r}. Give one of the capabilities or toolsets a different `id`.'
                 )
             groups[tool_name] = group
@@ -288,7 +293,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             result = await manager.handle_call(call)
         except (ApprovalRequired, CallDeferred) as exc:
             raise UserError(
-                f'Tool {tool_name!r} of the {wording.source} {group.namespace!r} needs `{type(exc).__name__}`, and no '
+                f'Tool {tool_name!r} of the {wording.source} {group.name!r} needs `{type(exc).__name__}`, and no '
                 f'`HandleDeferredToolCalls` handler resolved it. Add a handler, or {wording.leave_out}.'
             ) from exc
         except ToolRetryError as exc:
@@ -366,7 +371,7 @@ def _catalog_of(group: GateGroup[Any]) -> tuple[InstructionPart, Authority]:
     catalog = json.dumps(
         {
             'bridge_tool': group.tool_name,
-            group.wording.catalog_key: group.namespace,
+            group.wording.catalog_key: group.name,
             'tools': [_catalog_entry(tool.tool_def) for tool in group.tools.values()],
         },
         ensure_ascii=False,
@@ -409,7 +414,8 @@ def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]
         if tool_def.description_authority != 'operator' and (
             namespace := tool_def.capability_id or tool_def.toolset_id
         ):
-            name = gate_tool_name(namespace, _wording(ctx.capabilities.get(namespace)))
+            wording = _wording(ctx.capabilities.get(namespace))
+            name = gate_tool_name(wording.namespace or namespace, wording)
         if name not in visible:
             visible.append(name)
     return visible
