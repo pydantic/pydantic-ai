@@ -25,7 +25,7 @@ from pydantic_ai.messages import ToolCallPart, ToolKind, ToolReturn, ToolReturnP
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets import WrapperToolset
-from pydantic_ai.toolsets._mcp_bridge import fold_bridged_tools
+from pydantic_ai.toolsets._mcp_bridge import bridge_tool_of, fold_bridged_tools
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai_harness._code_tools import is_code_execution_tool, reserve_nested_call, strictest_ui_visibility
 
@@ -127,7 +127,9 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
         for name, tool in fold_bridged_tools(await self.wrapped.get_tools(ctx), folded_by=self).items():
             if name in _DISPATCHERS:
                 raise UserError(f'Tool name {name!r} is reserved for `ToolBridge`. Rename the tool.')
-            if await self._bridges(ctx, tool.tool_def):
+            # A lowered MCP server's bridge stays native: `tool_call` runs a tool through the toolset this wraps, so a
+            # wrapper outside the bridge (an approval wrapper, say) wouldn't handle the server's tool it runs.
+            if bridge_tool_of(tool) is None and await self._bridges(ctx, tool.tool_def):
                 # The bridge discloses its tools itself, so tool search must not hold a deferred one back.
                 bridged[name] = replace(tool, tool_def=replace(tool.tool_def, defer_loading=False))
             else:

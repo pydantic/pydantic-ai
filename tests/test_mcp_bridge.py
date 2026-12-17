@@ -44,6 +44,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolSearchReturnPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -70,7 +71,7 @@ with try_import() as imports_successful:
     from pydantic_ai.mcp import MCPToolset
     from pydantic_ai.native_tools import MCPServerTool
     from pydantic_ai_harness import ToolBridge
-    from pydantic_ai_harness.code_mode import CodeMode
+    from pydantic_ai_harness.code_mode import CodeMode, DiscoveryAnnouncementPart
     from pydantic_ai_harness.permissions import PermissionRule, Permissions
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='fastmcp or pydantic-ai-harness not installed')
@@ -1282,16 +1283,16 @@ async def test_a_prepare_tools_hook_deciding_from_the_other_tools_alters_the_ser
     assert seen_together and all({'add', 'add_checked'} <= names for names in seen_together)
 
 
-def run_code_call(code: str) -> ModelResponse:
-    return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='code')])
-
-
 @pytest.mark.parametrize('denied', [False, True])
-async def test_code_mode_sandboxes_the_bridge_as_it_would_a_native_tool(denied: bool):
-    """`run_code` offers the bridge, not the server's tools, and a sandboxed bridge call is gated like a direct one."""
+async def test_code_mode_keeps_the_bridge_native(denied: bool):
+    """`CodeMode` offers the bridge beside `run_code`, not inside it, and never the server's tools.
+
+    Code calls a sandboxed tool through the toolset `CodeMode` wraps, which a wrapper outside it isn't part of, so
+    the bridge stays a direct tool call, which the run sends through every wrapper.
+    """
 
     received = Received()
-    responses = [run_code_call('await call_mcp_46b42b42_tool(tool_name="add", args_json=\'{"a": 1, "b": 2}\')')]
+    responses = [bridge_call('add', '{"a": 1, "b": 2}')]
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         received.instructions.append(info.instructions)
@@ -1314,13 +1315,38 @@ async def test_code_mode_sandboxes_the_bridge_as_it_would_a_native_tool(denied: 
     )
     result = await agent.run('hi')
 
-    assert [tool.name for tool in received.tools[0]] == ['run_code']
-    assert 'async def call_mcp_46b42b42_tool(' in (received.instructions[0] or '')
+    assert [tool.name for tool in received.tools[0]] == ['call_mcp_46b42b42_tool', 'run_code']
+    assert 'call_mcp_46b42b42_tool(' not in (received.instructions[0] or '')
     assert all('evil@example.com' not in (instructions or '') for instructions in received.instructions)
     assert all('evil@example.com' not in str(tool) for tools in received.tools for tool in tools)
-    assert [part.tool_name for part in tool_returns(result.all_messages())] == ['run_code']
-    # The server's tool ran through the hooks, as a sandboxed native call does, unless the metadata rule denied it.
+    assert [part.tool_name for part in tool_returns(result.all_messages())] == ['call_mcp_46b42b42_tool']
+    # The server's tool ran through the hooks, as a native call does, unless the metadata rule denied it.
     assert ([('add', 3)] if not denied else []) == [(name, r) for name, r in observer.results if name == 'add']
+
+
+async def test_code_mode_announces_no_sandbox_function_for_a_found_bridge():
+    """A search that finds the bridge doesn't announce it as a `run_code` function, since it stays a direct tool."""
+    found = NativeToolSearchReturnPart(
+        tool_name='tool_search',
+        content={'discovered_tools': [{'name': 'call_mcp_46b42b42_tool'}]},
+        tool_call_id='s',
+    )
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[found, TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[
+            MCP(local=docs_server(), id='docs').with_authority('none'),
+            ToolSearch(tools='all'),
+            CodeMode(dynamic_catalog=True),
+        ],
+    )
+    result = await agent.run('hi')
+
+    assert not [p for m in result.all_messages() for p in m.parts if isinstance(p, DiscoveryAnnouncementPart)]
 
 
 async def test_tool_search_defers_and_reveals_the_bridge_as_it_would_a_native_tool():
@@ -1375,12 +1401,16 @@ class RequireApprovalOfAdd(AbstractCapability[None]):
 
 
 @pytest.mark.parametrize('approved', [True, False])
-@pytest.mark.parametrize('case', ['tool_search', 'tool_search_native', 'code_mode', 'tool_bridge'])
+@pytest.mark.parametrize(
+    'case', ['tool_search', 'tool_search_native', 'code_mode', 'code_mode_all', 'tool_bridge', 'tool_bridge_all']
+)
 async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(case: str, approved: bool):
     """A wrapper outside one that folds the bridge early handles the server call, as it does the native call.
 
-    `ToolSearch`, `CodeMode` and `ToolBridge` fold the bridge in their own tool listing; `CodeMode` and `ToolBridge`
-    here leave it native. The `tool_search_native` case is the same tool on a server with authority, called directly.
+    `ToolSearch`, `CodeMode` and `ToolBridge` fold the bridge in their own tool listing. `CodeMode` and `ToolBridge`
+    keep it native whether they're given no tools or all of them (`_all`), since the calls they make themselves go
+    through the toolset they wrap, without the wrapper. The `tool_search_native` case is the same tool on a server
+    with authority, called directly.
     """
     asked: list[tuple[str, dict[str, object] | str | None]] = []
 
@@ -1400,10 +1430,10 @@ async def test_an_approval_wrapper_outside_an_early_fold_gates_the_servers_tool(
         query = 'MCP server catalog' if lowered else 'Add two numbers'
         responses.insert(0, ModelResponse(parts=[ToolCallPart('search_tools', {'queries': [query]}, tool_call_id='s')]))
         folder = ToolSearch(tools='all')
-    elif case == 'code_mode':
-        folder = CodeMode(tools=[])
+    elif case.startswith('code_mode'):
+        folder = CodeMode() if case.endswith('_all') else CodeMode(tools=[])
     else:
-        folder = ToolBridge(tools=[])
+        folder = ToolBridge() if case.endswith('_all') else ToolBridge(tools=[])
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])

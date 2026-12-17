@@ -9,8 +9,9 @@ The server's tools stay first-class: `MCPBridgeToolset` lists them as the server
 go through the same tool pass as every other tool, where each capability's `prepare_tools` sees them beside the
 agent's other tools and its wrapper toolsets (such as `SetToolMetadata`) change their definitions. Only then does
 `fold_bridged_tools` put the bridge in their place: the run's `ToolManager` does that for the step's tools, and a
-wrapper that transforms the tools it wraps (`CodeMode`, `ToolSearch`, `ToolBridge`) does it first, so it handles the
-bridge as it would any other tool. Each call goes through a nested `ToolManager` over the tools as that pass left
+wrapper that transforms the tools it wraps (`CodeMode`, `ToolSearch`, `ToolBridge`) does it first, so it sees the
+bridge, never the server's definitions. `CodeMode` and `ToolBridge` keep the bridge a direct tool call, since the
+calls they make themselves go through the toolset they wrap, without the wrappers outside them. Each call goes through a nested `ToolManager` over the tools as that pass left
 them, like a call from `run_code` or `ToolBridge`, so argument validation, tool hooks and their policies, approval and
 the tool-call span all see the server's tool, its name, its definition and its arguments, as they would for a native call.
 The nested manager calls the server's tool through the toolset of the manager that dispatched the bridge call, as that
