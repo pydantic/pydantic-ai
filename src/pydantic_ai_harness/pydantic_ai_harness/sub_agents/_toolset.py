@@ -468,7 +468,7 @@ _start: ContextVar[_Start | None] = ContextVar('pydantic_ai_harness.sub_agents.s
 
 @dataclass
 class CountedDelegations(WrapperToolset[AgentDepsT]):
-    """Counts the calls to a `SubAgentToolset`'s delegate tool against each delegate's `max_calls`, in `counts`.
+    """Counts the calls to a `SubAgentToolset`'s delegate tool against each delegate's `max_calls`.
 
     `SubAgents` wraps its toolset in it, inside every other capability's hooks and toolset wrappers, so a call one of
     them stops never reaches it, and outside the delegate tool's durable unit, so under durable execution it counts in
@@ -481,8 +481,8 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
 
     delegates: SubAgentToolset[AgentDepsT]
     """The toolset `wrapped` holds, perhaps behind a durable engine's wrapper, which resolves a call's delegate."""
-    counts: Counter[str]
-    """This run's delegations by sub-agent name."""
+    run_delegations: Callable[[RunContext[AgentDepsT]], RunDelegations]
+    """Resolve the run's counters only when the workflow charges a delegation."""
     refuse_in_workflow: bool
     """False for the entire lifetime of a run that scheduled a unit even for a refusal."""
 
@@ -497,9 +497,10 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
         if (budget := delegates._max_calls_budget(ctx, tool_args)) is not None:  # pyright: ignore[reportPrivateUsage]
             agent_name, sub_agent = budget
             assert sub_agent.max_calls is not None
-            if self.counts[agent_name] < sub_agent.max_calls:
-                self.counts[agent_name] += 1
-                charged = agent_name
+            counts = self.run_delegations(ctx).call_counts
+            if counts[agent_name] < sub_agent.max_calls:
+                counts[agent_name] += 1
+                charged = counts, agent_name
             else:
                 telemetry = delegates._telemetry(ctx)  # pyright: ignore[reportPrivateUsage]
                 _record_ended(telemetry, agent_name=agent_name, record=None, outcome='max_calls', model=None)
@@ -515,12 +516,14 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
             # A run recorded before the upgrade replays the old unit's results, in which a refusal before the start
             # was raised unmarked, without using a slot. Refunding every retry on that path keeps those runs' counts.
             if charged is not None and not self.refuse_in_workflow:
-                self.counts[charged] -= 1
+                counts, agent_name = charged
+                counts[agent_name] -= 1
             raise
         if (refusal := _refusal(result)) is None:
             return result
         if charged is not None:
-            self.counts[charged] -= 1
+            counts, agent_name = charged
+            counts[agent_name] -= 1
         # A refusal the tool raised as a `ModelRetry` is raised again here, inside the tool call, so the run counts the
         # retry and every capability's `on_tool_execute_error` sees it run out, as when nothing wraps the tool.
         message, retry = refusal

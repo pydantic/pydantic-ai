@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import warnings
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
@@ -387,14 +386,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
 
     `False` for the whole of a run recorded before over-budget calls were refused in workflow code, so that run keeps
     running the delegate tool's durable unit and refusing inside it, as its recorded history expects."""
-    _calls: Counter[str] = field(default_factory=Counter[str], init=False, repr=False, compare=False)
-    """This run's delegations by sub-agent name, on the instance `for_run` returns. Backs `SubAgent.max_calls`.
-
-    Charged and refunded by the `CountedDelegations` wrapper `get_toolset` returns, which runs in workflow code under
-    durable execution, so a durable engine rebuilds the counts when it replays the run, and none are left on a worker."""
 
     _counted_toolset: CountedDelegations[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
-    """The toolset `get_toolset` last returned, wrapped to count against `_calls`."""
+    """The toolset `get_toolset` last returned, wrapped to count against each delegate's `max_calls`."""
 
     _run_delegations: ClassVar[CapabilityState[RunDelegations]] = CapabilityState(RunDelegations)
 
@@ -537,7 +531,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         """
         if at_max_depth(self.max_depth):
             return replace_no_init(self, _delegation_off=True)
-        run = replace_no_init(self, _calls=self._run_delegations(ctx).call_counts)
+        # Workers also reconstruct this copy. Only the workflow wrapper can read the run's counters.
+        run = replace_no_init(self, _counted_toolset=None)
         if self._needs_replay_patch(_REFUSAL_PATCH):
             run._refuse_in_workflow = await replay_patched(ctx, _REFUSAL_PATCH)
         if self.agent_folders is None:
@@ -797,9 +792,12 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         if toolset is None:
             return None
         counted = self._counted_toolset
-        if counted is None or counted.delegates is not toolset or counted.counts is not self._calls:
+        if counted is None or counted.delegates is not toolset:
             counted = self._counted_toolset = CountedDelegations(
-                toolset, delegates=toolset, counts=self._calls, refuse_in_workflow=self._refuse_in_workflow
+                toolset,
+                delegates=toolset,
+                run_delegations=self._run_delegations,
+                refuse_in_workflow=self._refuse_in_workflow,
             )
         return counted
 
