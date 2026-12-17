@@ -616,6 +616,10 @@ _SAVE_SECRETS = (
 )
 
 
+def _every_tool(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
+    return True
+
+
 def _outcome(output: str | DeferredToolRequests) -> str:
     """Whether a call `_calls` made ran, was asked about, or was denied."""
     if isinstance(output, DeferredToolRequests):
@@ -1228,7 +1232,7 @@ class TestPermissionRules:
             (PermissionRule('deny', tools=['tag'], args={'label': 'x*'}), 'full', ('tag', {'other': 'y'}), 'ran'),
             # Rules not naming the tool, and allow rules, are unchanged.
             (PermissionRule('deny', args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'ran'),
-            (PermissionRule('deny', tools=lambda ctx, tool_def: True, args={'pth': '*'}), 'full', _SAVE_NOTES, 'ran'),
+            (PermissionRule('deny', tools=_every_tool, args={'pth': '*'}), 'full', _SAVE_NOTES, 'ran'),
             (PermissionRule('allow', tools=['save'], args={'pth': '*'}), 'read-only', _SAVE_NOTES, 'ask'),
             (PermissionRule('allow', tools=['save'], args={'path': 'notes/*'}), 'read-only', _SAVE_NOTES, 'ran'),
             # Ask and deny rules match a path or a string enum by its string; allow rules still don't.
