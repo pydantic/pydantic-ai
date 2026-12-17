@@ -251,8 +251,12 @@ class ModelProfile(TypedDict, total=False):
     one that lands with a user turn is delivered natively. The announcement joins the system prompt only for the
     blocks, so a conversation that only has native messages keeps its cached prefix.
 
-    Set for `gemini-4-carbon`, `gemini-4-neon` and `gemini-4-hydrogen` on the Interactions API, which takes a
-    `system_input` step only directly before a `user_input` step. Measured 2026-12-04 on `gemini-4-hydrogen` and
+    Only `GoogleInteractionsModel` sends such a message. Setting the flag in a profile for any other adapter hoists
+    the prompts it leaves unwrapped into that provider's system prompt, so leave it unset there.
+
+    Set for `gemini-4-neon` and `gemini-4-hydrogen` on the Interactions API of the Gemini API,
+    which takes a `system_input` step only directly before a `user_input` step, and turned off on Google Cloud.
+    Measured 2026-12-04 on `gemini-4-hydrogen` and
     `gemini-4-neon` (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and
     on steering after a tool result; sending native steps keeps the prompt cache.
     """

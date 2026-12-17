@@ -239,11 +239,16 @@ class GoogleInteractionsModel(Model[Client]):
 
         `google_supports_computer_use` is turned off on Google Cloud, as `GoogleModel` turns it off there, so a
         `ComputerTool` error names `GoogleModel` only where it sends the tool.
+        `supports_system_prompts_before_user_turn` is turned off there too: a `system_input` step is verified only on
+        the Gemini API.
         """
         profile = merge_profile(profile, google_interactions_model_profile(self.model_name))
         google_cloud = bool(self.client.vertexai)
         if google_cloud:
-            profile = merge_profile(profile, GoogleModelProfile(google_supports_computer_use=False))
+            profile = merge_profile(
+                profile,
+                GoogleModelProfile(google_supports_computer_use=False, supports_system_prompts_before_user_turn=False),
+            )
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)
 
     @cached_property

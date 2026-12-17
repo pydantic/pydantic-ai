@@ -39,6 +39,7 @@ with try_import() as imports_successful:
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='google-genai not installed')
 
@@ -129,6 +130,17 @@ async def test_system_input_step_before_a_user_input_step_is_accepted_live(
     assert result.output == snapshot(
         "Maintenant, je vous réponds en français ! Comment puis-je vous aider aujourd'hui ?"
     )
+
+
+@pytest.mark.parametrize('model_name', ['gemini-4-hydrogen', 'gemini-4-neon'])
+def test_system_input_flag_is_off_on_google_cloud(model_name: str):
+    """Nothing verifies a `system_input` step on Google Cloud, so the models that set the flag on the Gemini API don't there.
+
+    Not recorded: the claim is about the profile. The Gemini API side is pinned by `test_system_prompts_before_user_turn_flag`.
+    """
+    model = GoogleInteractionsModel(model_name, provider=GoogleCloudProvider(project='p', location='us-central1'))
+
+    assert model.profile.get('supports_system_prompts_before_user_turn', False) is False
 
 
 async def test_user_lookalike_does_not_promote_a_system_update_after_the_prompt_to_a_system_input_step(
@@ -561,7 +573,7 @@ Answer in French from now on.\
 @pytest.mark.parametrize(
     ('model_name', 'expected'),
     [
-        pytest.param('gemini-4-carbon', True, id='carbon'),
+        pytest.param('gemini-4-carbon', False, id='carbon: no recording shows it takes the step'),
         pytest.param('gemini-4-neon', True, id='neon'),
         pytest.param('gemini-4-hydrogen', True, id='hydrogen'),
         pytest.param('models/gemini-4-hydrogen', True, id='prefixed'),
@@ -571,7 +583,7 @@ Answer in French from now on.\
     ],
 )
 def test_system_prompts_before_user_turn_flag(model_name: str, expected: bool):
-    """Only the three models whose Interactions API takes `system_input` set the flag, and `GoogleModel` never does.
+    """Only the two models with evidence that the Interactions API takes `system_input` set the flag, and `GoogleModel` never does.
 
     Not recorded: the claim is about profile data, and no request is sent.
     """
