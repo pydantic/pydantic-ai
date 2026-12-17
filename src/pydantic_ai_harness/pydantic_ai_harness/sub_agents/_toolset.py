@@ -28,6 +28,7 @@ from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -158,6 +159,10 @@ SELF_AGENT_NAME = 'self'
 
 DEFAULT_MAX_DEPTH = 3
 """Default `SubAgents.max_depth`: the top-level run, its delegates, and theirs."""
+
+PLAIN_DELEGATION_PATCH = 'pydantic_ai_harness.sub_agents.plain_delegation_in_unit'
+"""The replay patch that runs a plain delegation in a durable unit of its own on an engine that runs function tools
+in workflow code, so recovering the run reuses its result instead of sending the delegate's requests again."""
 
 _PARTIAL_OUTPUT_TAG = register_tag('partial_output')
 
@@ -1218,6 +1223,14 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """Run the delegation in a durable unit of its own if it gets one, else return `None`."""
         record = self._record_delegation
         if record is None or not ctx.in_durable_context or self._is_self(agent_name):
+            return None
+        if not (self._include_self or self._dynamic_agents is not None or self._task_control is not None) and (
+            # A plain delegation runs inside the tool call's own durable unit or child workflow, except on an engine
+            # that runs function tools in workflow code, where a run recorded before the patch keeps running it there.
+            isinstance(ctx, DurableRunContext)
+            or not ctx.durability.runs_function_tools_inline
+            or not await replay_patched(ctx, PLAIN_DELEGATION_PATCH)
+        ):
             return None
         created = self._created.get(ctx.run_id or '', {}).get(agent_name)
         spec = created[0] if created else None

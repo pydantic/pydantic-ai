@@ -618,7 +618,7 @@ How a managed child (`task_control`, `forward_usage=True`) is held to the parent
 
 ### Delegates as child workflows
 
-Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal and inline in the parent workflow on DBOS, so a delegate's own durability does nothing. To keep it, run the delegate tool as a child workflow ([Temporal](https://pydantic.dev/docs/ai/harness/temporal/#child-workflows), [DBOS](https://pydantic.dev/docs/ai/harness/dbos/#child-workflows)) with [`SetToolMetadata`](https://pydantic.dev/docs/ai/api/pydantic-ai/capabilities/#pydantic_ai.capabilities.SetToolMetadata):
+Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal and in a `delegate` step on DBOS, so recovery reuses its result, but a delegate's own durability does nothing. To keep it, run the delegate tool as a child workflow ([Temporal](https://pydantic.dev/docs/ai/harness/temporal/#child-workflows), [DBOS](https://pydantic.dev/docs/ai/harness/dbos/#child-workflows)) with [`SetToolMetadata`](https://pydantic.dev/docs/ai/api/pydantic-ai/capabilities/#pydantic_ai.capabilities.SetToolMetadata):
 
 ```python {test="skip"}
 from pydantic_ai import Agent

@@ -6159,7 +6159,7 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
         patch_id
         for leaf in leaves
         for patch_id in leaf.durable_traits().replay_patches
-        if leaf._needs_replay_patch(patch_id)  # pyright: ignore[reportPrivateUsage]
+        if leaf._needs_replay_patch(ctx, patch_id)  # pyright: ignore[reportPrivateUsage]
     ]
     if not patch_ids:
         return

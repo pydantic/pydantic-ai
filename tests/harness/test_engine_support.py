@@ -288,7 +288,6 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
         cells = _table(engine).support
         exempt = {name for name, cell in cells.items() if name in CASES and cell.level in ('refused', 'broken')}
         assert (set(contract.exempt), len(contract.exempt)) == (exempt, len(exempt))
-    assert DURABLE_DBOS.exempt['SubAgents'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/16919')
     assert DURABLE_DBOS.exempt['Timers'].reason == 'in-process timers cannot survive replay or worker restart'
 
 
