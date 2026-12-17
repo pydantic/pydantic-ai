@@ -68,7 +68,14 @@ from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.toolsets import (
+    AbstractToolset,
+    CombinedToolset,
+    ExternalToolset,
+    FunctionToolset,
+    ToolsetTool,
+    WrapperToolset,
+)
 
 from .capability_models import make_text_response
 from .conftest import IsDatetime
@@ -387,6 +394,23 @@ async def test_cold_unload_respects_toolset_entry(reloadable: bool, wrapper: boo
             assert 'list' in events
     else:
         assert events == []
+
+
+async def test_cold_unload_offers_the_frozen_tools_of_a_combined_toolset_that_lists_without_entering() -> None:
+    """A `CombinedToolset` of toolsets that list without being entered still offers the frozen definitions."""
+    history = await _cold_history('close_for_good')
+    tools = FunctionToolset[object]()
+
+    @tools.tool_plain
+    def refund_status(order_id: str) -> str:
+        raise AssertionError('revoked tool executed')  # pragma: no cover
+
+    refunds = Capability[object](
+        id='refunds', description='Refund tools.', toolsets=[CombinedToolset([tools])], defer_loading=True
+    )
+    script = Script([])
+    await Agent(FunctionModel(script), capabilities=[refunds]).run('Again?', message_history=history)
+    assert script.tools == [['load_capability', 'refund_status']]
 
 
 async def test_model_can_load_a_reloadable_capability_the_application_unloaded() -> None:
