@@ -3257,7 +3257,7 @@ class TestRunningCalls:
             ]
             if returns:
                 return ModelResponse(parts=[TextPart(content='done')])
-            if _follow_up_seen(messages, '<tool_result tool_name="flaky"'):
+            if _follow_up_seen(messages, '<pyai:data kind="background_tools.tool_result" tool_name="flaky"'):
                 return ModelResponse(parts=[ToolCallPart(tool_name='flaky', args='{}', tool_call_id='call_r2')])
             if _ack_seen(messages):
                 ack_seen.set()
@@ -3445,7 +3445,7 @@ class TestRunningCalls:
         slow_invocations = 0
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if _follow_up_seen(messages, '<tool_result tool_name="slow"'):
+            if _follow_up_seen(messages, '<pyai:data kind="background_tools.tool_result" tool_name="slow"'):
                 return ModelResponse(parts=[TextPart(content='all-done')])
             if _ack_seen(messages):
                 last = messages[-1]
@@ -3521,7 +3521,7 @@ class TestRunningCalls:
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal steering_handled_before_finish
             prompts = _prompt_texts(messages)
-            if _follow_up_seen(messages, '<tool_result tool_name="slow"'):
+            if _follow_up_seen(messages, '<pyai:data kind="background_tools.tool_result" tool_name="slow"'):
                 return ModelResponse(parts=[TextPart(content='finished-all')])
             if any('urgent steering' in p for p in prompts):
                 steering_handled_before_finish = not release.is_set()
@@ -3697,7 +3697,7 @@ class TestRunningCalls:
         parent_saw_in_child: list[tuple[RunningCall, ...]] = []
 
         def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if _follow_up_seen(messages, '<tool_result tool_name="leaf"'):
+            if _follow_up_seen(messages, '<pyai:data kind="background_tools.tool_result" tool_name="leaf"'):
                 return ModelResponse(parts=[TextPart(content='child-done')])
             if _ack_seen(messages):
                 child_ack.set()
@@ -3757,7 +3757,7 @@ class TestRunningCalls:
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal second_seen
-            if _follow_up_seen(messages, '<tool_result tool_name="first"'):
+            if _follow_up_seen(messages, '<pyai:data kind="background_tools.tool_result" tool_name="first"'):
                 return ModelResponse(parts=[TextPart(content='done')])
             if any(
                 isinstance(p, ToolReturnPart) and p.content == 'second-ok'
@@ -4032,7 +4032,7 @@ class TestRunningCalls:
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             seen_instructions.append(info.instructions)
             seen_tools.append(list(info.function_tools))
-            if _follow_up_seen(messages, '<tool_result tool_name="slow"'):
+            if _follow_up_seen(messages, '<pyai:data kind="background_tools.tool_result" tool_name="slow"'):
                 return ModelResponse(parts=[TextPart(content='all-done')])
             if _ack_seen(messages):
                 ack_seen.set()
@@ -4151,7 +4151,7 @@ class TestRunningCalls:
         def auto_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             auto_instructions.append(info.instructions)
             auto_defs.append(list(info.function_tools))
-            if _follow_up_seen(messages, '<tool_result tool_name="auto_bg"'):
+            if _follow_up_seen(messages, '<pyai:data kind="background_tools.tool_result" tool_name="auto_bg"'):
                 return ModelResponse(parts=[TextPart(content='auto-done')])
             if _ack_seen(messages):
                 auto_release.set()
@@ -4288,7 +4288,7 @@ class TestRunningCalls:
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             prompt = ' '.join(_prompt_texts(messages))
             label = 'first' if 'first' in prompt else 'second'
-            if _follow_up_seen(messages, '<tool_result tool_name="work"'):
+            if _follow_up_seen(messages, '<pyai:data kind="background_tools.tool_result" tool_name="work"'):
                 return ModelResponse(parts=[TextPart(content=f'{label}-bg-done')])
             if _ack_seen(messages):
                 ack[label].set()
@@ -4873,7 +4873,7 @@ class TestRunningCalls:
         count = 60
 
         def _delivered_count(messages: list[ModelMessage], tool_name: str) -> int:
-            needle = f'<tool_result tool_name="{tool_name}"'
+            needle = f'<pyai:data kind="background_tools.tool_result" tool_name="{tool_name}"'
             return sum(1 for text in _prompt_texts(messages) if text.startswith(needle))
 
         def many_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -4964,7 +4964,7 @@ class TestRunningCalls:
                 return ModelResponse(parts=[ToolCallPart(tool_name='slow_bg', args='{}', tool_call_id='plain_1')])
             if step == 2:
                 return ModelResponse(parts=[ToolCallPart(tool_name='observe_live', args='{}', tool_call_id='obs_1')])
-            if _follow_up_seen(messages, '<tool_result tool_name="slow_bg"'):
+            if _follow_up_seen(messages, '<pyai:data kind="background_tools.tool_result" tool_name="slow_bg"'):
                 return ModelResponse(parts=[TextPart(content='done')])
             release.set()
             return ModelResponse(parts=[TextPart(content='waiting')])
@@ -5035,7 +5035,10 @@ class TestRunningCalls:
             delivered_now = sum(
                 1
                 for text in _prompt_texts(messages)
-                if any(text.startswith(f'<tool_result tool_name="{name}"') for name in multi_tools)
+                if any(
+                    text.startswith(f'<pyai:data kind="background_tools.tool_result" tool_name="{name}"')
+                    for name in multi_tools
+                )
             )
             if delivered_now == len(multi_tools):
                 return ModelResponse(parts=[TextPart(content='multi-done')])
