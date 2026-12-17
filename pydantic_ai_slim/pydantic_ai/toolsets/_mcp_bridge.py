@@ -322,11 +322,14 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         if not tool_defs:
             return parts or None
         # The bridge's name lets the model match this catalog to its bridge; the server's id is data here, never in a definition.
+        # Sorted by name, so a server that lists the same tools in another order doesn't restate its catalog.
         catalog = json.dumps(
             {
                 'bridge_tool': self.tool_name,
                 'server': self.server,
-                'tools': [_catalog_entry(tool_def) for tool_def in tool_defs],
+                'tools': [
+                    _catalog_entry(tool_def) for tool_def in sorted(tool_defs, key=lambda tool_def: tool_def.name)
+                ],
             },
             ensure_ascii=False,
         )
