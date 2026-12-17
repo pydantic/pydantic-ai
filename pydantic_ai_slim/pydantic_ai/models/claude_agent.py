@@ -79,13 +79,10 @@ class ClaudeAgentModelSettings(AnthropicModelSettings, total=False):
     # ALL FIELDS MUST BE `claude_agent_` PREFIXED SO YOU CAN MERGE THEM WITH OTHER MODELS.
 
     claude_agent_config_dir: str | Path
-    """The Claude Code configuration directory to use instead of the usual one, as an absolute path.
+    """The Claude Code configuration directory to use, as an absolute path, passed to Claude Code as `CLAUDE_CONFIG_DIR`.
 
-    Claude Code receives it as `CLAUDE_CONFIG_DIR`. It keeps the application's Claude Code state apart from your own,
-    signed in with your own login; it is not a way to switch between users' Claude accounts. Choose it in trusted
-    application code: Claude Code trusts the directory's contents and the targets of its symlinks, including the MCP
-    servers it discovers there. Changing directories starts a separate Claude Code session, which receives any
-    history the application supplies.
+    Choose it in trusted application code: Claude Code trusts the directory's contents and the targets of its symlinks,
+    including the MCP servers it discovers there.
     """
 
     claude_agent_inherit_mcp_servers: bool | list[str]
@@ -113,9 +110,9 @@ class ClaudeAgentModel(AnthropicModel):
     Each request goes to a process of Anthropic's official Claude Code, started through the Claude Agent SDK, which
     signs it with the login the user set up with `claude auth login`; this process never sees the credentials, and
     Pydantic AI has no Claude sign-in flow of its own. The agent's instructions replace Claude Code's own coding-agent
-    system prompt, after the Agent SDK identity line and billing block Claude Code always puts first. Its function
-    tools reach Claude Code as tools that Pydantic AI runs, and Claude Code's own tools, settings files, skills and MCP
-    servers are turned off.
+    system prompt, after the client metadata for billing and the Agent SDK identity line Claude Code always puts
+    first. Its function tools reach Claude Code as tools that Pydantic AI runs, and Claude Code's own tools, settings
+    files, skills and MCP servers are turned off.
 
     A conversation keeps its Claude Code process for the length of an agent run, or for as long as the model,
     provider or agent is entered with `async with`, so Claude Code's prompt cache carries over between requests.

@@ -50,7 +50,8 @@ class ClaudeAgentProvider(AnthropicProvider):
                 sent verbatim, so an `@path` mention in a prompt or tool result puts that local file's contents in
                 the request, and a leading `/command` runs a slash command. Claude Code only logs a warning.
             cwd: The working directory Claude Code runs in, which it tells the model about. Defaults to the current
-                working directory.
+                working directory. Claude Code's own tools are off, so the agent's tools run in Pydantic AI's process,
+                and capabilities that work with files use the directory they're given, not this one.
         """
         self._sessions = ClaudeCodeSessions(ClaudeCodeOptions(cli_path=cli_path, cwd=cwd))
         transport = ClaudeCodeTransport(self._sessions)
