@@ -32,7 +32,6 @@ from . import _output, exceptions, messages as _messages, result
 from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import run_queue, within_ceiling
-from ._tool_call_reservations import ToolCallReservation, reserved_tool_calls
 from ._tool_status import (
     DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
     FINAL_RESULT_PROCESSED,
@@ -44,6 +43,7 @@ from ._tool_status import (
     TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
     pending_output_refusal,
 )
+from ._usage_reservations import ToolCallReservation, reserved_tool_calls
 from .exceptions import ToolFailedError, ToolRetryError
 from .tools import (
     DeferredToolRequests,
@@ -190,6 +190,19 @@ def _user_content_items(content: str | Sequence[_messages.UserContent]) -> list[
     return [content] if isinstance(content, str) else list(content)
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NestedCallSegment:
+    """One nested call's extra content, before any hook edits or model-facing grouping."""
+
+    capability_id: str | None
+    content: str | Sequence[_messages.UserContent]
+    """The called tool's `ToolReturn.content`.
+
+    A called tool that runs other tools in turn returns its own `NestedCallContent` here, which `owned_segments`
+    recurses into.
+    """
+
+
 class NestedCallContent(list[_messages.UserContent]):
     """The `ToolReturn.content` of the tools a tool called, keeping the capability each of those tools came from.
 
@@ -202,15 +215,12 @@ class NestedCallContent(list[_messages.UserContent]):
     every capability that contributed to it. Equality compares the items, not their capabilities.
     """
 
-    segments: tuple[tuple[str | None, str | Sequence[_messages.UserContent]], ...]
-    """Each called tool's `ToolReturn.content`, after the run id of the capability that contributed the tool, if any.
+    segments: tuple[NestedCallSegment, ...]
+    """Each called tool's content in dispatch order, as it was before any in-place edit of the items."""
 
-    A called tool that runs other tools in turn returns its own `NestedCallContent` here.
-    """
-
-    def __init__(self, segments: Sequence[tuple[str | None, str | Sequence[_messages.UserContent]]]) -> None:
+    def __init__(self, segments: Sequence[NestedCallSegment]) -> None:
         self.segments = tuple(segments)
-        super().__init__(chain.from_iterable(_user_content_items(content) for _, content in self.segments))
+        super().__init__(chain.from_iterable(_user_content_items(segment.content) for segment in self.segments))
 
     def matches_segments(self) -> bool:
         """Whether the items are still the segments' content, rather than edited in place, such as by a hook."""
@@ -233,12 +243,66 @@ class NestedCallContent(list[_messages.UserContent]):
             )
             yield tuple(contributors), list(self)
             return
-        for capability_id, content in self.segments:
+        for segment in self.segments:
+            capability_id, content = segment.capability_id, segment.content
             if isinstance(content, NestedCallContent):
                 for capability_ids, nested_content in content.owned_segments():
                     yield (*capability_ids, capability_id), nested_content
             else:
                 yield (capability_id,), content
+
+
+def tool_user_parts(
+    tool_manager: ToolManager[Any], call: _messages.ToolCallPart, content: str | Sequence[_messages.UserContent]
+) -> list[_messages.ModelRequestPart]:
+    """The user-channel parts for a tool's `ToolReturn.content`, held to its owning capability's authority.
+
+    A tool a capability contributes speaks with no more authority than the capability, as what it enqueues does: at
+    `'none'`, its content is data naming the capability. Content a tool gathered from the tools it called keeps
+    each one's capability, so it's held to that capability's authority first, and then to this tool's.
+    """
+    tool_def = tool_manager.get_tool_def(call.tool_name)
+    capability_id = None if tool_def is None else tool_def.capability_id
+    if not isinstance(content, NestedCallContent):
+        return [_within_capability_ceiling(tool_manager, _messages.UserPromptPart(content=content), capability_id)]
+    parts: list[_messages.ModelRequestPart] = []
+    for run in _nested_content_runs(tool_manager, content):
+        if isinstance(run, list):
+            # A lone segment keeps the shape its tool returned, such as a bridged tool's `str`; several join a list.
+            joined = run[0] if len(run) == 1 else list(chain.from_iterable(_user_content_items(each) for each in run))
+            run = _messages.UserPromptPart(content=joined)
+        parts.append(_within_capability_ceiling(tool_manager, run, capability_id))
+    return parts
+
+
+def _nested_content_runs(
+    tool_manager: ToolManager[Any], content: NestedCallContent
+) -> list[_messages.ModelRequestPart | list[str | Sequence[_messages.UserContent]]]:
+    """Each called tool's content held to the capabilities it passed through, with neighbouring user text grouped."""
+    runs: list[_messages.ModelRequestPart | list[str | Sequence[_messages.UserContent]]] = []
+    for capability_ids, nested_content in content.owned_segments():
+        part = _messages.UserPromptPart(content=nested_content)
+        lowered: _messages.ModelRequestPart = part
+        for nested_capability_id in capability_ids:
+            lowered = _within_capability_ceiling(tool_manager, lowered, nested_capability_id)
+        if lowered is not part:
+            runs.append(lowered)
+        elif runs and isinstance(unchanged := runs[-1], list):
+            unchanged.append(nested_content)
+        else:
+            runs.append([nested_content])
+    return runs
+
+
+def _within_capability_ceiling(
+    tool_manager: ToolManager[Any], part: _messages.ModelRequestPart, capability_id: str | None
+) -> _messages.ModelRequestPart:
+    """`part` as the run's capability `capability_id` may send it, or as it is when no capability owns it."""
+    run_ctx = tool_manager.ctx
+    owner = None if capability_id is None or run_ctx is None else run_ctx.capabilities.get(capability_id)
+    if owner is None or capability_id is None:
+        return part
+    return within_ceiling(part, capability_id, owner._effective_authority)  # pyright: ignore[reportPrivateUsage]
 
 
 def build_tool_return_part(
@@ -1352,58 +1416,6 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             )
         return parts, tool_user_content
 
-    def _tool_user_parts(
-        self, call: _messages.ToolCallPart, content: str | Sequence[_messages.UserContent]
-    ) -> list[_messages.ModelRequestPart]:
-        """The user-channel parts for a tool's `ToolReturn.content`, held to its owning capability's authority.
-
-        A tool a capability contributes speaks with no more authority than the capability, as what it enqueues does: at
-        `'none'`, its content is data naming the capability. Content a tool gathered from the tools it called keeps
-        each one's capability, so it's held to that capability's authority first, and then to this tool's.
-        """
-        tool_def = self.tool_manager.get_tool_def(call.tool_name)
-        capability_id = None if tool_def is None else tool_def.capability_id
-        if not isinstance(content, NestedCallContent):
-            return [self._within_capability_ceiling(_messages.UserPromptPart(content=content), capability_id)]
-        parts: list[_messages.ModelRequestPart] = []
-        for run in self._nested_content_runs(content):
-            if isinstance(run, list):
-                # A lone segment keeps the shape its tool returned, such as a bridged tool's `str`; several join a list.
-                joined = (
-                    run[0] if len(run) == 1 else list(chain.from_iterable(_user_content_items(each) for each in run))
-                )
-                run = _messages.UserPromptPart(content=joined)
-            parts.append(self._within_capability_ceiling(run, capability_id))
-        return parts
-
-    def _nested_content_runs(
-        self, content: NestedCallContent
-    ) -> list[_messages.ModelRequestPart | list[str | Sequence[_messages.UserContent]]]:
-        """Each called tool's content held to the capabilities it passed through, with neighbouring user text grouped."""
-        runs: list[_messages.ModelRequestPart | list[str | Sequence[_messages.UserContent]]] = []
-        for capability_ids, nested_content in content.owned_segments():
-            part = _messages.UserPromptPart(content=nested_content)
-            lowered: _messages.ModelRequestPart = part
-            for nested_capability_id in capability_ids:
-                lowered = self._within_capability_ceiling(lowered, nested_capability_id)
-            if lowered is not part:
-                runs.append(lowered)
-            elif runs and isinstance(unchanged := runs[-1], list):
-                unchanged.append(nested_content)
-            else:
-                runs.append([nested_content])
-        return runs
-
-    def _within_capability_ceiling(
-        self, part: _messages.ModelRequestPart, capability_id: str | None
-    ) -> _messages.ModelRequestPart:
-        """`part` as the run's capability `capability_id` may send it, or as it is when no capability owns it."""
-        run_ctx = self.tool_manager.ctx
-        owner = None if capability_id is None or run_ctx is None else run_ctx.capabilities.get(capability_id)
-        if owner is None or capability_id is None:
-            return part
-        return within_ceiling(part, capability_id, owner._effective_authority)  # pyright: ignore[reportPrivateUsage]
-
     def _segment_calls(
         self, indices: list[int], tool_calls: list[_messages.ToolCallPart], *, mode: ParallelExecutionMode
     ) -> list[list[int]]:
@@ -1423,7 +1435,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         tool_parts, tool_user_content = result
         results.function_parts[index] = tool_parts
         if tool_user_content:
-            results.user_parts[index] = self._tool_user_parts(call, tool_user_content)
+            results.user_parts[index] = tool_user_parts(self.tool_manager, call, tool_user_content)
 
     def _append_remaining_parts(self, results: _CallResults) -> None:
         """Append every call's parts still in `results` to `output_parts` in emission order, then their user content."""

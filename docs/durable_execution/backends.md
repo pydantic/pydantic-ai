@@ -242,7 +242,8 @@ When you override it, Pydantic AI prepares the arguments of a function tool whos
 string again, and each `SecretStr`, `SecretBytes` or `Secret[T]` is its value rather than the
 `'**********'` Pydantic writes in JSON mode, so the tool gets what it would outside a durable engine.
 Your engine then stores those secrets as it stores the arguments; see
-[Secrets in tool arguments](overview.md#secrets-in-tool-arguments). Only revalidation turns these
+[Secrets in tool arguments](overview.md#secrets-in-tool-arguments), which also covers how secret
+bytes are encoded. Only revalidation turns these
 values back into the ones the tool takes, so override `prepare_function_call` only to revalidate:
 return `revalidate_function_call`'s result, or call it first.
 Reading a field that wasn't carried raises a `UserError` instead of returning a default that could
@@ -297,7 +298,7 @@ replay-stable ID, such as one derived from the workflow instance ID, and return
 [`get_default_conversation_id()`][pydantic_ai.capabilities.AbstractCapability.get_default_conversation_id],
 as the Temporal and DBOS capabilities do. Each agent run in the same workflow needs its own
 `run_id`, associated with the same logical run even if concurrent calls reorder on retry. See
-[Prefect run and conversation IDs](prefect.md#run-and-conversation-ids) for its cached-ID policy.
+[Prefect run and conversation IDs](../harness/prefect.md#run-and-conversation-ids) for its cached-ID policy.
 
 See [durable capability operations](../capabilities/custom.md#durable-capability-operations) for how
 capability authors contribute decorated methods that arrive through the same backend.
@@ -394,15 +395,15 @@ An engine that installs its waiter itself with `external_event_scope` around
 `ctx.durability.waits_for_external_events` reads `False` for it: return the waiter from
 `external_event_waiter()` instead.
 
-The in-process waiter and Temporal's announce the wait once `ask` returned `None` and before they
+The in-process waiter and the Temporal, Azure Durable Task and Hatchet ones announce the wait once `ask` returned `None` and before they
 suspend the run, so a stream consumer sees a
 [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] while it
 lasts. Other waiters, including the DBOS, Prefect, AWS Lambda, Absurd and pgtask ones, can't yet
 ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)); the run then waits without the event.
 
-AWS Lambda, Absurd and pgtask park a run by ending it, which cancels any task the run still has
+AWS Lambda, Absurd, pgtask and Hatchet park a run by ending it, which cancels any task the run still has
 running, so [`ctx.durability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits]
-is `False` on them. It reads a private spec field set on those three engines, so it's `True` for an
+is `False` on them. It reads a private spec field set on those four engines, so it's `True` for an
 engine outside Pydantic AI and Pydantic AI Harness even if that engine parks by ending the run; ask on
 the [issue tracker](https://github.com/pydantic/pydantic-ai/issues) if yours needs it.
 [`ctx.durability.suspends_by_ending_run`][pydantic_ai.tools.RunDurability.suspends_by_ending_run] is
@@ -557,7 +558,8 @@ class TestMyEngine(DurableEngineSuite):
 - Declare each cell that isn't supported in `support`, keyed by the case's capability class name or the
   scenario's name, as a [`Support`][pydantic_ai.durable_exec.conformance.Support]:
     - `'limited'`: the cell works with a limit, which its `check` asserts on the run, its `reason` documents, and
-      its `issue` tracks.
+      its `issue` tracks. The check also owns the count of the run's model requests, for a run that records them
+      differently by design, such as a fallback model's request under a unit of its own.
     - `'refused'`: your engine raises a `UserError` matching `match` before the refused operation records a result.
       It may still record the operation's inputs and the failure; see
       [Secrets in tool arguments](overview.md#secrets-in-tool-arguments).

@@ -133,11 +133,12 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   core support. One exception: the model's `load_plugin` (`runtime/plugin_loading.py`)
   serves, from the next step, the tools of a capability `is_plain` accepts that has
   operator authority, no `id`, isn't deferred and has no `requires`; everything else
-  waits for the next prompt, where a model-loaded plugin's plain capabilities bind
-  their instructions through `AppendedInstructions`; one that hooks the run binds as
-  itself, and its instructions rewrite the prompt. `load_plugin` won't reload a plugin
-  this turn didn't load itself that hooks the run or handles `turn_start`; that's left to
-  `/plugins reload`. Served tools are withdrawn once their plugin unloads.
+  waits for the next prompt, where plain instruction-only capabilities join the
+  deferred `plugin_<name>` group. Other eligible plain capabilities keep
+  `AppendedInstructions`; one that hooks the run binds as itself, and its instructions
+  rewrite the prompt. `load_plugin` won't reload a plugin this turn didn't load itself
+  that hooks the run or handles `turn_start`; that's left to `/plugins reload`. Served
+  tools are withdrawn once their plugin unloads.
 - **Plugins are per live session; declarations are per process.** Each live
   session's `SessionPlugins` (`plugins/loader.py`) holds its loaded instances,
   guards, and deferred ends, and is its `host.plugins`. They all join the
@@ -286,7 +287,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   can run `pax` from its shell. For the same reason `pax config` refuses a
   change `widens` (`refuse_widening`), and `pax plugins` only lists. Outside `full`,
   `runtime/permissions.py`'s `protected_paths` and `PROTECTED_COMMANDS` make every change to
-  Pax's own settings ask; extend them when Pax keeps settings somewhere new. Unapproved `instructions` go to the model as
+  Pax's own settings and the web orchestrator's state ask; extend them when Pax keeps either somewhere new. Unapproved `instructions` go to the model as
   `ProjectInstructions` user-channel data, never as `Session.instructions`.
   Default-on CLI `.env` loading is a deliberate exception to this repository-content
   trust rule: it assumes trusted launch and parent directories, without plugin
