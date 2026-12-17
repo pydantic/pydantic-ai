@@ -90,6 +90,7 @@ from .._adapter import (
 from .._event_stream import DEFAULT_KEEPALIVE_INTERVAL
 from .._utils import (
     client_error_text,
+    client_file_error,
     client_view,
     custom_file_identifier,
     get_ui_message_id,
@@ -526,10 +527,11 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             case FileUIPart():
                 try:
                     file = BinaryContent.from_data_uri(part.url)
-                except ValueError as e:  # pragma: no cover
+                except ValueError as e:
                     # We don't yet handle non-data-URI file URLs returned by assistants, as no Pydantic AI models do this.
-                    raise ValueError(
-                        'Vercel AI integration can currently only handle assistant file parts with data URIs.'
+                    raise client_file_error(
+                        f'Vercel AI integration can currently only handle assistant file parts with base64 data URIs: {e}',
+                        part.url,
                     ) from e
                 provider_meta = load_provider_metadata(part.provider_metadata)
                 vendor_metadata = provider_meta.get('vendor_metadata')
