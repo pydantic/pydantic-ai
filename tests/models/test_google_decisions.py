@@ -642,6 +642,11 @@ async def test_decision_2_noul_at_the_bounds(allow_model_requests: None, noul: f
     result = await agent.run('Water is wet.')
 
     assert result.output is expected
+    # The boolean alone cannot tell `0.0`/`1.0` from a clamp to `0.01`/`0.99`, but its reported
+    # confidence can: unclamped bounds report `1.0`, where clamped ones would report `0.98`.
+    assert result.response.provider_details == snapshot(
+        {'confidence': {'response': 1.0}, 'probabilities': {}, 'scores': {}}
+    )
 
 
 @pytest.mark.parametrize('provider', ['google', 'google-decisions'])
