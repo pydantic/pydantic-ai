@@ -202,7 +202,16 @@ class Agent37SandboxBackend(WorkspaceBackend, SupportsCommands):
         stop = shlex.join(args)
         try:
             with anyio.fail_after(timeout):
-                return await self._api.execute(self._ref.id, launch, name=invocation)
+                result = await self._api.execute(self._ref.id, launch, name=invocation)
+                # Deleting an instance during exec can return HTTP 200 with exit 137, just like a killed child.
+                if result.exit_code == 137:
+                    try:
+                        await self._api.instance(id=self._ref.id)
+                    except WorkspaceUnavailableError:
+                        raise
+                    except WorkspaceError:
+                        pass  # An inconclusive probe must not discard a completed command.
+                return result
         except (WorkspaceOutputLimitError, WorkspaceUnavailableError):
             raise
         except (WorkspaceError, TimeoutError, anyio.get_cancelled_exc_class()) as error:

@@ -241,6 +241,19 @@ class TestAgent37Sandbox:
             assert [r.method for r in wire.requests if r.url.host == 'api.agent37.com'] == ['POST', 'GET']
             assert wire.instance == REF.id
 
+    async def test_killed_command_checks_for_instance_deletion(self) -> None:
+        wire = Agent37Wire()
+        wire.exec_responses = [exec_result(exit_code=137) for _ in range(3)]
+        async with wire.client() as client:
+            sandbox = Agent37Sandbox(api_key='control-secret', http_client=client)
+            backend = sandbox.backend()
+            assert (await backend.run(['false'])).exit_code == 137
+            wire.get_response = httpx2.Response(500)
+            assert (await backend.run(['false'])).exit_code == 137
+            await sandbox.destroy(REF)
+            with pytest.raises(WorkspaceUnavailableError):
+                await backend.run(['false'])
+
     async def test_unused_workspace_makes_no_request(self) -> None:
         wire = Agent37Wire()
         async with wire.client() as client:
