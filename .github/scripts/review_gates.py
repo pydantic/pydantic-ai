@@ -750,7 +750,7 @@ def widened_exemptions(before: dict[str, Cutoff], after: dict[str, Cutoff]) -> l
 
 class _CooldownReads(Protocol):
     def file_text(self, path: str, ref: str) -> str | None: ...
-    def renames(self, base: str, head: str) -> dict[str, str]: ...
+    def renames(self, base: str, head: str) -> dict[str, str] | None: ...
     def merge_base(self, base: str, head: str) -> str: ...
 
 
@@ -765,7 +765,9 @@ class _CachedReads:
     github: ReviewGitHub
     texts: dict[tuple[str, str], str | None] = field(default_factory=dict[tuple[str, str], str | None])
     bases: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
-    moves: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict[tuple[str, str], dict[str, str]])
+    moves: dict[tuple[str, str], dict[str, str] | None] = field(
+        default_factory=dict[tuple[str, str], dict[str, str] | None]
+    )
     size: int = 0
 
     def file_text(self, path: str, ref: str) -> str | None:
@@ -784,12 +786,12 @@ class _CachedReads:
             self.bases[base, head] = self.github.merge_base(base, head)
         return self.bases[base, head]
 
-    def renames(self, base: str, head: str) -> dict[str, str]:
-        """The path each file renamed between two commits had at `base`, by its path at `head`; empty when unknown."""
+    def renames(self, base: str, head: str) -> dict[str, str] | None:
+        """The path each file renamed between two commits had at `base`, by its path at `head`; `None`: not known."""
         if (base, head) not in self.moves:
             if len(self.texts) + len(self.moves) >= MAX_COOLDOWN_READS:
                 raise GateError(f'The cooldown gate reads more than {MAX_COOLDOWN_READS} files of this branch.')
-            self.moves[base, head] = self.github.renames_between(base, head) or {}
+            self.moves[base, head] = self.github.renames_between(base, head)
         return self.moves[base, head]
 
 
@@ -927,7 +929,7 @@ def _mentioning_paths(github: _CooldownReads, pull: ReviewPullRequest, files: li
 
 def _earlier_paths(
     reads: _CooldownReads, sha: str, head: str, files: list[ChangedFile], text: bool
-) -> tuple[dict[str, str], dict[str, list[str]]]:
+) -> tuple[dict[str, str] | None, dict[str, list[str]]]:
     """Where each file the pull request moved was at `sha`, by its path at `head`, and the sources its cooldown files had.
 
     A push before a later rename wrote the file at another path, which no changed file of the head names.
@@ -935,7 +937,7 @@ def _earlier_paths(
     renames = reads.renames(sha, head) if files or text else {}
     moved: dict[str, list[str]] = {}
     for file in files:
-        if file.filename in renames:
+        if renames and file.filename in renames:
             moved.setdefault(_cooldown_source(file.filename), []).append(_cooldown_source(renames[file.filename]))
     return renames, moved
 
@@ -1015,6 +1017,22 @@ def _cooldown_approvers(
     ]
 
 
+def _reject_symlinks(
+    github: ReviewGitHub, reads: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]
+) -> None:
+    """Fail the gate for a changed cooldown file that is a symbolic link at the merge base or the head."""
+    for file in files:
+        merge_base = reads.merge_base(pull.base.sha, pull.head.sha)
+        for path, ref in (
+            (file.filename, pull.head.sha),
+            (file.previous_filename or file.filename, merge_base),
+        ):
+            if github.is_symlink(path, ref):
+                raise GateError(
+                    f'{path} is a symbolic link at {ref[:10]}, and uv reads its target, which this gate does not judge.'
+                )
+
+
 def cooldown_exemption(
     github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review], changed: list[ChangedFile] | None = None
 ) -> Verdict:
@@ -1035,24 +1053,24 @@ def cooldown_exemption(
     mentioning = _mentioning_paths(reads, pull, everything)
     if len(files) > MAX_COOLDOWN_FILES or len(mentioning) > MAX_COOLDOWN_FILES:
         raise GateError(f'More than {MAX_COOLDOWN_FILES} changed files set or mention a dependency cooldown.')
-    for file in files:
-        merge_base = reads.merge_base(pull.base.sha, pull.head.sha)
-        for path, ref in (
-            (file.filename, pull.head.sha),
-            (file.previous_filename or file.filename, merge_base),
-        ):
-            if github.is_symlink(path, ref):
-                raise GateError(
-                    f'{path} is a symbolic link at {ref[:10]}, and uv reads its target, which this gate does not judge.'
-                )
+    _reject_symlinks(github, reads, pull, files)
     widened, sources = _widened_directories(reads, pull, files)
     if not widened and not mentioning:
         return Verdict(summary=['No file adds or widens a dependency cooldown exemption.'])
+
+    keys = [
+        *(f'{directory}:{name}' for directory, names in widened.items() for name in names),
+        *(f'{path}:{TEXT_KEY}' for path in mentioning),
+    ]
 
     def keys_at(sha: str) -> dict[str, str]:
         """Each widened key's cutoff at `sha`. A file that does not parse there reads as a state of its own."""
         state: dict[str, str] = {}
         renames, moved = _earlier_paths(reads, sha, pull.head.sha, files, bool(mentioning))
+        if renames is None:
+            # Not comparable with the head (a force push dropped it, or 100 files or more changed since): no path the
+            # keys had there is known, so this commit's state is its own and a push to or from it counts as a change.
+            return dict.fromkeys(keys, f'unknown renames {sha}')
         for directory, names in widened.items():
             try:
                 config = _effective_cooldown(reads, directory, sha)
@@ -1100,10 +1118,7 @@ def cooldown_exemption(
     pushed = head_pushers(
         github,
         pull,
-        [
-            *(f'{directory}:{name}' for directory, names in widened.items() for name in names),
-            *(f'{path}:{TEXT_KEY}' for path in mentioning),
-        ],
+        keys,
         keys_at,
         lambda login, actor: True,
         unchanged,

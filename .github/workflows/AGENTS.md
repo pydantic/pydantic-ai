@@ -324,8 +324,10 @@ window. An exemption lets a release that is hours old into the lock, and from th
   matching lines, each with the less indented lines above it (its job and step), at the merge base and at the head,
   so a line that a diff leaves as context but moves to another step counts. A renamed file that holds a matching line
   counts as changed. The pusher walk reads each file at the path it had at that push, from the renames that git
-  reports between the push and the head, so a push before a later rename keeps its pusher excluded; a rename git does
-  not detect (a heavily edited file) is not followed. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta` holds)
+  reports between the push and the head, so a push before a later rename keeps its pusher excluded. A rename git does not detect (a heavily edited file) is
+  not followed. A commit that git cannot compare with the head (a force push dropped it, or 100 files or more changed
+  since, as after a merge of the base branch) has no known paths, so a push to or from it counts as a change to the
+  keys: its pusher is excluded and the approval must postdate it. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta` holds)
   are in the docstrings and tests of `cooldown_exemption`.
 - **Passes.** Without a trigger, at once. With one, only when a `User` with `write` or `admin` permission has an
   `APPROVED` review on the current head (the review's `commit_id` is the head) that no later review of theirs

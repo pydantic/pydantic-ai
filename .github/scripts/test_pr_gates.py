@@ -721,7 +721,10 @@ class ReviewGitHub:
     pushes: list[review_gates.Push] | None = None
     compared: dict[tuple[str, str], set[str] | None] = field(default_factory=dict[tuple[str, str], set[str] | None])
     # The paths that git sees renamed between two commits, by `(base, head)`; the path they had at `base`, by their path at `head`.
-    renamed: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict[tuple[str, str], dict[str, str]])
+    # `None`: git cannot compare the commits.
+    renamed: dict[tuple[str, str], dict[str, str] | None] = field(
+        default_factory=dict[tuple[str, str], dict[str, str] | None]
+    )
     trees: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
     # The text of each file at each commit, by `(path, commit)`; a file missing from a commit doesn't exist there.
     texts: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
@@ -816,7 +819,7 @@ class ReviewGitHub:
         return self.compared.get((base, head))
 
     def renames_between(self, base: str, head: str) -> dict[str, str] | None:
-        return self.renamed.get((base, head))
+        return self.renamed.get((base, head), {})
 
     def head_pushes(self, repo: str, ref: str) -> list[review_gates.Push]:
         assert (repo, ref) == ('head/r', 'feature')
@@ -3618,6 +3621,30 @@ def test_a_push_to_a_workflow_that_a_later_push_renamed_from_a_path_the_head_nev
     github.texts[('.github/workflows/tmp.yml', BRANCHED)] = jobs_text('a')
     github.renamed[BRANCHED, HEAD] = {COOLDOWN_WORKFLOW: '.github/workflows/tmp.yml'}
     assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+def test_a_push_that_git_cannot_compare_with_the_head_counts_as_a_change_to_the_keys() -> None:
+    """A merge that brought 100 files or more hides the rename that followed the push of `tmp.yml`."""
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(
+        None,
+        jobs_text('a'),
+        path=COOLDOWN_WORKFLOW,
+        pushes=pushes,
+        reviews=[review(user=MAINTAINER)],
+        patch='@@ -0,0 +1 @@\n+      UV_NO_CONFIG: 1',
+    )
+    github.renamed[BRANCHED, HEAD] = None
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+def test_a_force_pushed_history_still_passes_with_an_approval_from_an_account_that_did_not_push() -> None:
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(
+        None, jobs_text('a'), path=COOLDOWN_WORKFLOW, pushes=pushes, patch='@@ -0,0 +1 @@\n+      UV_NO_CONFIG: 1'
+    )
+    github.renamed[BRANCHED, HEAD] = None
+    assert not verdicts(github)['cooldown'].failures
 
 
 def test_a_push_to_a_pyproject_that_a_later_push_moved_to_another_directory_excludes_its_pusher() -> None:
