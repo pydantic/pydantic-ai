@@ -11,7 +11,6 @@ import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock
 from uuid import UUID
 
@@ -80,17 +79,20 @@ class TenantCredentials(AbstractCapability[str]):
 
 
 def _recording_model(sent: list[ModelSettings | None], task_parameters: list[str] | None = None) -> FunctionModel:
-    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    def record(info: AgentInfo) -> None:
         sent.append(info.model_settings)
         if task_parameters is not None:
             # The parameters Prefect called the model request task with, which its cache policy hashes.
             task_run = TaskRunContext.get()
             assert task_run is not None
             task_parameters.append(repr(task_run.parameters))
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        record(info)
         return ModelResponse(parts=[TextPart('done')])
 
     async def stream_reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        sent.append(info.model_settings)
+        record(info)
         yield 'done'
 
     return FunctionModel(reply, stream_function=stream_reply)
@@ -124,7 +126,7 @@ async def _recorded(flow_run_id: UUID, since: float) -> str:
     runs = [run.model_dump_json() for run in [*flow_runs, *task_runs]]
     storage = Path(PREFECT_RESULTS_LOCAL_STORAGE_PATH.value())
     persisted = [
-        repr(ResultRecord[Any].deserialize(path.read_bytes()).result)
+        repr(ResultRecord[object].deserialize(path.read_bytes()).result)
         for path in storage.iterdir()
         if path.is_file() and path.stat().st_mtime >= since
     ]
@@ -138,8 +140,9 @@ async def test_resolved_settings_are_sent_but_never_recorded(stream: bool) -> No
     With an event stream handler, the request is streamed in its task.
     """
     sent: list[ModelSettings | None] = []
+    task_parameters: list[str] = []
     agent = Agent(
-        _recording_model(sent),
+        _recording_model(sent, task_parameters),
         name=f'prefect_request_settings_{"stream" if stream else "request"}',
         deps_type=str,
         capabilities=[TenantCredentials(), PrefectDurability(event_stream_handler=_drain if stream else None)],
@@ -155,6 +158,10 @@ async def test_resolved_settings_are_sent_but_never_recorded(stream: bool) -> No
     since = time.time()
     assert await run_flow('acme') == 'done'
     assert sent == [_SENT]
+    # The run's own header is a task parameter, as every static setting is; the credential isn't.
+    assert len(task_parameters) == 1
+    assert 'X-Request-Id' in task_parameters[0]
+    assert SECRET not in task_parameters[0]
     assert SECRET not in await _recorded(flow_run_ids[0], since)
 
 
@@ -162,9 +169,10 @@ async def test_resolved_settings_are_sent_but_never_recorded(stream: bool) -> No
 async def test_legacy_prefect_agent_sends_resolved_settings_without_recording_them(stream: bool) -> None:
     """The deprecated `PrefectAgent`'s request and streamed request tasks add the settings where they're sent too."""
     sent: list[ModelSettings | None] = []
+    task_parameters: list[str] = []
     agent = PrefectAgent(  # pyright: ignore[reportDeprecated]
         Agent(
-            _recording_model(sent),
+            _recording_model(sent, task_parameters),
             name=f'legacy_prefect_request_settings_{"stream" if stream else "request"}',
             deps_type=str,
             capabilities=[TenantCredentials()],
@@ -182,6 +190,10 @@ async def test_legacy_prefect_agent_sends_resolved_settings_without_recording_th
     since = time.time()
     assert await run_flow('acme') == 'done'
     assert sent == [_SENT]
+    # The run's own header is a task parameter, as every static setting is; the credential isn't.
+    assert len(task_parameters) == 1
+    assert 'X-Request-Id' in task_parameters[0]
+    assert SECRET not in task_parameters[0]
     assert SECRET not in await _recorded(flow_run_ids[0], since)
 
 
@@ -193,7 +205,7 @@ def _persisted_response_keys(since: float, model_name: str) -> set[str]:
         for path in storage.iterdir()
         if path.is_file()
         and path.stat().st_mtime >= since
-        and isinstance(response := ResultRecord[Any].deserialize(path.read_bytes()).result, ModelResponse)
+        and isinstance(response := ResultRecord[object].deserialize(path.read_bytes()).result, ModelResponse)
         and response.model_name == model_name
     }
 

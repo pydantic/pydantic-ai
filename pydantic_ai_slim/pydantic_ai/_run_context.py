@@ -1995,9 +1995,18 @@ def current_enclosing_runs() -> tuple[RunContext[Any], ...]:
     requests to another model or provider, which a credential the enclosing runs' capabilities add must not reach.
     """
     current = _CURRENT_RUN_CONTEXT.get()
-    if current is None or current is _TOOL_FUNCTION_RUN_CONTEXT.get():
+    if current is None or _in_tool_function(current, _TOOL_FUNCTION_RUN_CONTEXT.get()):
         return ()
     return (*current._enclosing_runs, current)  # pyright: ignore[reportPrivateUsage]
+
+
+def _in_tool_function(current: RunContext[Any], marked: RunContext[Any] | None) -> bool:
+    """Whether `current` is the context of the tool call `marked` marks, or a copy of it, as a durable unit makes."""
+    if marked is None:
+        return False
+    return current is marked or (
+        current.run_id is not None and (current.run_id, current.tool_call_id) == (marked.run_id, marked.tool_call_id)
+    )
 
 
 @contextmanager

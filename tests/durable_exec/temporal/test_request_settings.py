@@ -12,17 +12,18 @@ import sys
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import AgentStreamEvent
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
+from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 
 try:
     from temporalio import workflow
@@ -205,3 +206,74 @@ async def test_legacy_temporal_agent_sends_resolved_settings_without_recording_t
     recorded = _recorded_payloads(history)
     assert 'X-Request-Id' in recorded
     assert SECRET not in recorded
+
+
+_sub_sent: list[ModelSettings | None] = []
+
+
+def _sub_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _sub_sent.append(info.model_settings)
+    return ModelResponse(parts=[TextPart('sub done')])
+
+
+_sub_agent = Agent(FunctionModel(_sub_reply, model_name='sub'), name='request_settings_sub')
+
+
+class _Delegating(FunctionToolset[str]):
+    """Runs the sub-agent itself rather than through `FunctionToolset.call_tool`, on the activity worker."""
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[str], tool: ToolsetTool[str]
+    ) -> Any:
+        return (await _sub_agent.run('do this')).output
+
+
+_delegating = _Delegating(id='delegating')
+
+
+@_delegating.tool_plain
+def delegate() -> str:  # pragma: no cover
+    raise AssertionError('_Delegating runs the sub-agent itself')
+
+
+def _delegating_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('delegate', {})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_delegating_agent = Agent(
+    FunctionModel(_delegating_reply),
+    name='request_settings_delegating',
+    deps_type=str,
+    toolsets=[_delegating],
+    capabilities=[TenantCredentials(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class DelegatingWorkflow:
+    @workflow.run
+    async def run(self, tenant: str) -> str:
+        return (await _delegating_agent.run('go', deps=tenant)).output
+
+
+async def test_a_sub_agent_a_tool_activity_runs_does_not_get_the_outer_credential(client: Client):
+    """The tool's activity restores the run's context, and a sub-agent the toolset runs there isn't asked about by it."""
+    _sub_sent.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DelegatingWorkflow],
+        plugins=[AgentPlugin(_delegating_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            DelegatingWorkflow.run,
+            args=['acme'],
+            id=f'{DelegatingWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'done'
+
+    assert _sub_sent == [None]

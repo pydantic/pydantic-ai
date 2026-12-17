@@ -40,7 +40,7 @@ from pydantic_ai._agent_graph import CallToolsNode, set_agent_graph_sleep
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
-from pydantic_ai._run_context import get_current_run_context, set_current_run_context
+from pydantic_ai._run_context import get_current_run_context, set_current_run_context, tool_function_scope
 from pydantic_ai._utils import aclose_if_supported, get_union_args, is_str_dict
 from pydantic_ai.agent import Agent, EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
@@ -2319,7 +2319,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
         """Install the durable run-context policy used by common tool handlers."""
-        with self._durable_run_context_scope(ctx) as durable_ctx:
+        with self._durable_run_context_scope(ctx) as durable_ctx, tool_function_scope():
             yield durable_ctx
 
     def _bind_validate_tool_arguments_operation(
