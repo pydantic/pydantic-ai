@@ -1,11 +1,12 @@
 import json
 import re
+import warnings
 from typing import Any
 
 import httpx2
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, UnsupportedSettingWarning
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 from pydantic_ai.settings import ModelSettings
@@ -225,3 +226,30 @@ async def test_moonshotai_thinking_request_fields(
     Kimi's docs and the live checks in #6208."""
     body = await _request_body(model_name, model_settings)
     assert {key: body[key] for key in ('thinking', 'reasoning_effort') if key in body} == expected_fields
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'expected_sampling'),
+    [
+        # Kimi K3 fixes `temperature` at 1.0 and `top_p` at 0.95 and rejects any other value (Moonshot's model
+        # parameter reference), so the direct provider's profile declares both unsupported and the drop path omits
+        # them. The drop is silent: both are tuning knobs, not guarantees.
+        pytest.param('kimi-k3', {}, id='k3'),
+        pytest.param('kimi-k3.1-pro', {}, id='k3.1-pro'),
+        # The declaration is K3-scoped: a non-K3 Moonshot model keeps receiving both.
+        pytest.param('kimi-k2.5', {'temperature': 0.2, 'top_p': 0.9}, id='k2.5'),
+    ],
+)
+async def test_moonshotai_k3_drops_fixed_sampling_params(
+    allow_model_requests: None, model_name: str, expected_sampling: dict[str, Any]
+):
+    """Mocked transport, not VCR: there is no Moonshot API key to record with. Dropping the fixed sampling params
+    must not reach the caller's mapping, which may serve other models."""
+    settings: ModelSettings = {'temperature': 0.2, 'top_p': 0.9}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UnsupportedSettingWarning)
+        body = await _request_body(model_name, settings)
+
+    assert {key: body[key] for key in ('temperature', 'top_p') if key in body} == expected_sampling
+    assert settings == {'temperature': 0.2, 'top_p': 0.9}
