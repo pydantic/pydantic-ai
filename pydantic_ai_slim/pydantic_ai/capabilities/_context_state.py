@@ -105,23 +105,34 @@ class ContextState(AbstractCapability[AgentDepsT]):
 
     def _stated(self, value: Any) -> Mapping[str, Any]:
         if value is None:
-            # Stated with no value, rather than left out, so the withdrawal follows this capability's `on_change`.
-            return {self.key: None}
+            # Stated with no value, rather than left out, so the withdrawal follows this capability's `on_change`,
+            # also when an override relays it through `get_state()`.
+            if self.on_change == 'append':
+                return {self.key: None}
+            return {self.key: StatePart(content='', withdrawn=True, on_change=self.on_change)}
         stated = value if self.render is None else self.render(value)
-        return {self.key: stated if self.description is None else self._described(stated, self.description)}
+        if self.description is None and self.on_change == 'append':
+            return {self.key: stated}
+        return {self.key: self._as_statement(stated)}
 
-    def _described(self, value: Any, description: str) -> StatePart:
-        """`value` as a statement with `description`, which the model is told in the application's voice.
+    def _as_statement(self, value: Any) -> Any:
+        """`value` as a statement with this function's `description` and `on_change`, so a relay keeps them.
 
-        A `StatePart` the function returns keeps a description of its own, and takes this one otherwise.
+        A `StatePart` the function returns keeps its own `on_change`, and a description of its own if it has one. A
+        value holding a `BinaryContent` is left as it is, for recording to reject it before it's serialized.
         """
-        if isinstance(value, StatePart):
-            return value if value.description is not None else replace(value, description=description)
-        from pydantic_ai._state_parts import statement_content
+        from pydantic_ai._state_parts import holds_binary, statement_content
 
+        if isinstance(value, StatePart):
+            if value.description is not None or self.description is None:
+                return value
+            return replace(value, description=self.description)
+        if holds_binary(value):
+            return value
         content = statement_content(value)
         assert content is not None  # `None` withdraws the key, and is stated before this
-        return StatePart(content=content, description=description, on_change=self.on_change)
+        # A `str` (an `OperatorText` read from a workspace included) is kept as it is, so it keeps its source.
+        return StatePart(content=content, description=self.description, on_change=self.on_change)
 
     @property
     def _state_on_change(self) -> Literal['append', 'rewrite']:

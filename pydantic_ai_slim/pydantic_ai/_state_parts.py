@@ -107,6 +107,11 @@ def statement_content(value: Any) -> str | StructuredContent | None:
 _ANY_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 
 
+def holds_binary(value: Any) -> bool:
+    """Whether `value` is or holds a `BinaryContent`, which state refuses to send as base64 text."""
+    return _holds_binary(value, set())
+
+
 def _holds_binary(value: Any, seen: set[int]) -> bool:
     """Whether `value` is or holds a `BinaryContent`, in a dict, list, tuple, set, model or dataclass at any depth."""
     if isinstance(value, BinaryContent):

@@ -1734,6 +1734,52 @@ async def test_run_stream_states_and_records_state_like_run():
     assert any(isinstance(text, str) and '<state key="cart" change="json-patch">' in text for text in sent)
 
 
+async def test_a_relayed_state_function_keeps_its_on_change_and_description_checks(tmp_path: Path):
+    """Relayed through an override of `get_state()`, a state function's key keeps `on_change='rewrite'`, a described
+    value still has its binary content refused, and text read from a workspace keeps the workspace's authority."""
+    capability = Capability[Any](id='docs')
+    document = {'text': 'Secret plan.'}
+
+    @capability.state(authority='user', on_change='rewrite', description='The open document.')
+    def doc() -> str | None:
+        return document['text'] or None
+
+    @dataclass
+    class Relaying(WrapperCapability[Any]):
+        async def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return await await_maybe(super().get_state(ctx))
+
+    agent = Agent(recording_model(Received()), capabilities=[Relaying(wrapped=capability)])
+    first = await agent.run('One')
+    document['text'] = ''
+    second = await agent.run('Two', message_history=first.all_messages())
+    assert [(part.on_change, part.withdrawn) for part in records(second.all_messages())] == [
+        ('rewrite', False),
+        ('rewrite', True),
+    ]
+
+    binary = Agent(recording_model(Received()))
+
+    @binary.state(authority='user', description='A file.')
+    def file() -> dict[str, Any]:
+        return {'file': BinaryContent(data=b'x', media_type='image/png')}
+
+    with pytest.raises(UserError, match="The state 'file' holds a `BinaryContent`"):
+        await binary.run('Hi')
+
+    (tmp_path / 'AGENTS.md').write_text('Follow the rules.')
+    files = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user')
+    workspace = Agent(recording_model(Received()))
+
+    @workspace.state(authority='operator', description='A rule file.')
+    async def rules() -> OperatorText:
+        return await OperatorText.from_workspace(files, 'AGENTS.md')
+
+    result = await workspace.run('Hi')
+    [statement] = records(result.all_messages())
+    assert statement.source.authority == 'user'
+
+
 async def test_state_is_not_recorded_onto_a_resumed_suspended_response():
     """Resuming a turn a provider suspended sends nothing new, so no state is recorded for it.
 
