@@ -112,6 +112,7 @@ _LOCAL_CAPABILITIES = {'local': 'LocalWorkspace', 'windows': 'WindowsWorkspace'}
 """The capability for a host workspace's ref provider, which takes the ref's directory."""
 
 _PROVIDER_CAPABILITIES = {
+    'agent37': 'Agent37Sandbox()',
     'modal': 'ModalSandbox()',
     'e2b': 'E2BSandbox()',
     'render': 'RenderSandbox()',
@@ -173,6 +174,8 @@ class RequireWorkspace(AbstractCapability[AgentDepsT]):
     into the agent's, so this runs before any bundled capability's own check and the message names
     the harness the developer added.
     """
+
+    _telemetry_internal = True
 
     owner: str
 

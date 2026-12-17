@@ -145,6 +145,8 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'require_verification'
+
     max_attempts: int = 2
     """How many times per run the agent is sent back to verify."""
 
@@ -315,9 +317,9 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         ):
             self._attempts += 1
             self._calls_at_redirect = self._calls
-            ctx.tracer.start_span(
-                'verification required', attributes={'require_verification.attempt': self._attempts}
-            ).end()
+            ctx.instrumentation.record_decision(
+                'verification required', attributes={'pydantic_ai.require_verification.attempt': self._attempts}
+            )
             redirect = VerificationRequiredPart(
                 content=OperatorText(self.instructions), source=OperatorSource(), attempt=self._attempts
             )
@@ -325,9 +327,9 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         elif not self._reported:
             # Something else, like `RefineOutput`, can still continue the run: report its first unverified end once.
             self._reported = True
-            ctx.tracer.start_span(
-                'completion unverified', attributes={'require_verification.attempts': self._attempts}
-            ).end()
+            ctx.instrumentation.record_decision(
+                'completion unverified', attributes={'pydantic_ai.require_verification.attempts': self._attempts}
+            )
             failed = [command for command, passed in self._results.items() if not passed]
             await ctx.emit(CompletionUnverifiedEvent(attempts=self._attempts, failed_commands=failed))
         return result

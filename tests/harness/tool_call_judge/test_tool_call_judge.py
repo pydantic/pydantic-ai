@@ -701,6 +701,36 @@ class TestUsageAccounting:
         assert usage.requests == 2, 'the judges billed past the run request limit'
         assert judge_calls == ['no'], 'only the judgement the budget affords reaches the model'
 
+    async def test_parallel_tool_call_judgments_count_once_in_flight(self) -> None:
+        """Three judgments in flight and the parent's two requests are five requests, which `request_limit=5` allows."""
+        judge_calls: list[str] = []
+
+        async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            judge_calls.append('no')
+            await asyncio.sleep(0)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('danger', {'x': i}, tool_call_id=f'c{i}') for i in range(3)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(parent_fn),
+            capabilities=[
+                ToolCallJudge(FunctionModel(judge_fn), tools=['danger'], question='Would this cause harm?'),
+            ],
+        )
+
+        @agent.tool_plain
+        def danger(x: int) -> str:
+            return f'ran {x}'
+
+        result = await agent.run('go', usage_limits=UsageLimits(request_limit=5))
+        assert result.output == 'done'
+        assert len(judge_calls) == 3
+        assert result.usage.requests == 5
+
 
 class TestDurableExecution:
     """The judgement is a durable operation, addressed by the capability's `id`."""
