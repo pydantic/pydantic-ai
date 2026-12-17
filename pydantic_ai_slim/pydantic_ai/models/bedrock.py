@@ -2006,7 +2006,9 @@ class BedrockConverseModel(Model[BaseClient]):
         (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultContentBlock.html),
         but Converse accepts only an object (or `null`) there: any other JSON value, an empty array included,
         fails with a 400 `ValidationException` ("Provide a json object for the field"). So a non-object is wrapped
-        as `ToolReturnPart.model_response_object` does. Verified on Mistral models, see `tests/models/test_bedrock.py`.
+        as `ToolReturnPart.model_response_object` does. Probed on `mistral.mistral-large-3-675b-instruct`: an object and
+        `null` return 200, while an array, empty array, number, string and bool return 400. The cassettes of
+        `test_bedrock_mistral_tool_returning_list` and `test_bedrock_mistral_output_validation_retry` record the fix.
         """
         return {'json': value if value is None or _utils.is_str_dict(value) else {RETURN_VALUE_KEY: value}}
 

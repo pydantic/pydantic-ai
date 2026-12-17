@@ -19,7 +19,7 @@ import anyio.from_thread
 import anyio.to_thread
 import pytest
 from _pytest.mark import ParameterSet
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
@@ -4345,6 +4345,49 @@ async def test_bedrock_mistral_tool_result_json_block_is_an_object(
     _, bedrock_messages = await model._map_messages(req, ModelRequestParameters(), BedrockModelSettings())  # type: ignore[reportPrivateUsage]
 
     assert bedrock_messages[0]['content'][0]['toolResult']['content'] == expected  # pyright: ignore[reportTypedDictNotRequiredAccess]
+
+
+async def test_bedrock_mistral_tool_returning_list(allow_model_requests: None, bedrock_provider: BedrockProvider):
+    """A tool returning a list reaches Mistral as a `toolResult` `json` object, which Converse accepts.
+
+    The wire shape itself is pinned by `test_bedrock_mistral_tool_result_json_block_is_an_object`, because the
+    cassette matcher ignores the request body.
+    """
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    agent = Agent(model, model_settings={'temperature': 0.0})
+
+    @agent.tool_plain
+    def get_temperatures() -> list[int]:
+        """Get the temperatures."""
+        return [21, 23]
+
+    result = await agent.run('Get the temperatures and report them.')
+    assert result.output == snapshot(
+        "The current temperatures are **21°C** and **23°C**. Is there anything else you'd like to know or do?"
+    )
+
+
+async def test_bedrock_mistral_output_validation_retry(allow_model_requests: None, bedrock_provider: BedrockProvider):
+    """The validation errors of a retried output tool call reach Mistral as a `toolResult` `json` object."""
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    attempts = 0
+
+    class City(BaseModel):
+        name: str
+
+        @field_validator('name')
+        @classmethod
+        def reject_first_attempt(cls, value: str) -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ValueError('try again')
+            return value
+
+    agent = Agent(model, output_type=City, model_settings={'temperature': 0.0})
+    result = await agent.run('What is the capital of France?')
+    assert attempts == 2
+    assert result.output == snapshot(City(name='The capital of France is Paris.'))
 
 
 async def test_bedrock_no_tool_choice(bedrock_provider: BedrockProvider):
