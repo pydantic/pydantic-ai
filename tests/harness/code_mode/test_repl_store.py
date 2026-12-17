@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from functools import partial
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -31,7 +34,7 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.code_mode import CodeMode, CodeModeReplStore, CodeModeToolset
+from pydantic_ai_harness.code_mode import CodeMode, CodeModeReplStore, CodeModeToolset, FileReplStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.code_mode.repl_store import MemoryReplStore
 
@@ -490,3 +493,137 @@ class TestCodeModeReplStore:
         assert finished.is_set()
         assert calls == ['stubborn', 'stubborn']
         assert store.saves == [('c1', True)]
+
+
+FILE_SCRIPTS: Mapping[str, Mapping[str, object]] = {
+    **SCRIPTS,
+    'bump': {'code': 'x = x + 100'},
+    'forget': {'code': 'await add(a="bad", b=1)', 'restart': True},
+}
+
+
+def context(conversation_id: str | None) -> RunContext[None]:
+    return RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), conversation_id=conversation_id)
+
+
+class TestFileReplStore:
+    async def test_state_carries_over_to_the_next_run_and_process(self, tmp_path: Path) -> None:
+        agent = agent_with(FileReplStore[None](tmp_path), FILE_SCRIPTS)
+
+        await agent.run('set', conversation_id='c1')
+        assert (await agent.run('get', conversation_id='c1')).output == '42'
+        fresh = (await agent.run('get', conversation_id='c2')).output
+        assert fresh.startswith('retry: Type error') and '`x` used when not defined' in fresh
+
+        saved = tmp_path / 'c1.bin'
+        assert saved.read_bytes().startswith(b'pydantic-ai-harness code-mode REPL v2\n')
+        assert saved.stat().st_mode & 0o777 == 0o600
+        # A new store on the same directory, as after a restart, restores the state.
+        restarted = agent_with(FileReplStore[None](tmp_path), FILE_SCRIPTS)
+        assert (await restarted.run('get', conversation_id='c1')).output == '42'
+
+    async def test_restart_without_new_state_removes_the_file(self, tmp_path: Path) -> None:
+        agent = agent_with(FileReplStore[None](tmp_path), FILE_SCRIPTS)
+        await agent.run('set', conversation_id='c1')
+
+        assert (await agent.run('forget', conversation_id='c1')).output.startswith('retry: Type error')
+
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_oversized_state_is_not_saved(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """An oversized state also removes the conversation's previous one, which no longer matches its REPL."""
+        await agent_with(FileReplStore[None](tmp_path), FILE_SCRIPTS).run('set', conversation_id='c1')
+        capped = agent_with(FileReplStore[None](tmp_path, max_bytes=10), FILE_SCRIPTS)
+
+        with caplog.at_level(logging.WARNING):
+            await capped.run('bump', conversation_id='c1')
+
+        assert 'over the 10 byte limit' in caplog.text
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_copy_and_delete(self, tmp_path: Path) -> None:
+        store = FileReplStore[None](tmp_path)
+        agent = agent_with(store, FILE_SCRIPTS)
+        await agent.run('set', conversation_id='c1')
+
+        await anyio.to_thread.run_sync(partial(store.copy, source='c1', target='c2'))
+        await agent.run('bump', conversation_id='c2')
+        assert (await agent.run('get', conversation_id='c1')).output == '42'
+        assert (await agent.run('get', conversation_id='c2')).output == '142'
+
+        await anyio.to_thread.run_sync(store.delete, 'c1')
+        assert not (tmp_path / 'c1.bin').exists()
+        # Copying from a conversation without a REPL clears what the target had.
+        await anyio.to_thread.run_sync(partial(store.copy, source='c1', target='c2'))
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_ids_that_cannot_name_a_file_are_not_kept(self, tmp_path: Path) -> None:
+        store = FileReplStore[None](tmp_path / 'states')
+        for conversation_id in ('../escape', 'C1', None):
+            await store.save(context(conversation_id), b'state')
+            assert await store.load(context(conversation_id)) is None
+        store.copy(source='c1', target='../escape')
+        store.copy(source='../escape', target='c1')
+        store.delete('../escape')
+
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_file_errors_are_logged_not_raised(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        (tmp_path / 'file').write_text('not a directory')
+        blocked = FileReplStore[None](tmp_path / 'file')
+        unreadable = FileReplStore[None](tmp_path / 'dir')
+        (tmp_path / 'dir' / 'c1.bin').mkdir(parents=True)
+        store = FileReplStore[None](tmp_path / 'states')
+        await store.save(context('c1'), b'state')
+
+        def no_links(source: Path, target: Path) -> None:
+            raise OSError('hard links are not supported')
+
+        monkeypatch.setattr(os, 'link', no_links)
+        with caplog.at_level(logging.WARNING):
+            await blocked.save(context('c1'), b'state')
+            assert await unreadable.load(context('c1')) is None
+            await anyio.to_thread.run_sync(unreadable.delete, 'c1')
+            await anyio.to_thread.run_sync(partial(store.copy, source='c1', target='c2'))
+
+        assert 'Could not save the REPL state' in caplog.text
+        assert 'Could not read the saved REPL state' in caplog.text
+        assert 'Could not delete the REPL state' in caplog.text
+        assert 'hard links are not supported' in caplog.text
+        assert not (tmp_path / 'states' / 'c2.bin').exists()
+
+    async def test_a_failed_write_keeps_the_saved_state(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Writes replace the file atomically, so an interrupted one leaves the previous state and no partial file."""
+        store = FileReplStore[None](tmp_path)
+        await store.save(context('c1'), b'saved')
+
+        def interrupted(source: str, target: Path) -> None:
+            raise OSError('interrupted')
+
+        monkeypatch.setattr(os, 'replace', interrupted)
+        with caplog.at_level(logging.WARNING):
+            await store.save(context('c1'), b'newer')
+
+        assert 'Could not save the REPL state' in caplog.text
+        assert [path.name for path in tmp_path.iterdir()] == ['c1.bin']
+        assert await store.load(context('c1')) == b'saved'
+
+    async def test_a_write_in_flight_does_not_outlive_a_delete(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A save `CodeMode` abandoned to its thread may land after the delete; the delete still wins."""
+        store = FileReplStore[None](tmp_path)
+        replace_file = os.replace
+
+        def deleted_meanwhile(source: str, target: Path) -> None:
+            store.delete('c1')
+            replace_file(source, target)
+
+        monkeypatch.setattr(os, 'replace', deleted_meanwhile)
+        await store.save(context('c1'), b'state')
+
+        assert list(tmp_path.iterdir()) == []

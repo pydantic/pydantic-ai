@@ -293,8 +293,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     the state the store returns and saves the REPL when it ends, so a conversation of several runs
     keeps its variables, imports, and function definitions. After `restart: true` the run saves its
     new REPL, or `None` when the restarted snippet failed before creating one. A state Monty cannot
-    load is dropped and the run starts fresh. Not used under durable execution. See the Code Mode
-    guide for an example.
+    load is dropped and the run starts fresh. Not used under durable execution. `FileReplStore`
+    keeps each conversation's REPL in a file; see the Code Mode guide.
     """
 
     dynamic_catalog: bool = True

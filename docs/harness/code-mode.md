@@ -316,7 +316,27 @@ Variables, imports, and function definitions persist between `run_code` calls in
 
 ### Keep the REPL across runs
 
-Each agent run starts a fresh REPL. To keep it across a conversation's runs, pass a `repl_store` with async `load` and `save` methods ([`CodeModeReplStore`][pydantic_ai_harness.code_mode.CodeModeReplStore]): a run that calls `run_code` loads the stored state (Monty's opaque REPL dump) before its first snippet and saves the REPL when it ends. Key it by `ctx.conversation_id`, which stays the same across runs when you pass `conversation_id` or the previous run's `message_history`:
+Each agent run starts a fresh REPL. To keep it across a conversation's runs, pass a `repl_store`: a run that calls `run_code` loads the stored state (Monty's opaque REPL dump) before its first snippet and saves the REPL when it ends. The state is keyed by `ctx.conversation_id`, which stays the same across runs when you pass `conversation_id` or the previous run's `message_history`.
+
+[`FileReplStore`][pydantic_ai_harness.code_mode.FileReplStore] keeps each conversation's state in its own file in the directory you give it, so it also survives a restart of the process:
+
+```python
+from pathlib import Path
+
+from pydantic_ai import Agent
+from pydantic_ai_harness import CodeMode
+from pydantic_ai_harness.code_mode import FileReplStore
+
+repl_store = FileReplStore(Path('repl_states'))
+agent = Agent('{{ anthropic:medium }}', capabilities=[CodeMode(repl_store=repl_store)])
+```
+
+- The file is named after the conversation ID, so only IDs made of lowercase letters, digits, `-` and `_` are kept, which includes the UUIDs Pydantic AI generates. A run under any other ID keeps its REPL to the run.
+- Each save replaces the file atomically, readable only by its owner. A state over `max_bytes` (32 MiB by default) isn't saved, and the conversation's previous state is removed.
+- Call `repl_store.copy(source=..., target=...)` when you fork a conversation, so the fork starts from the same REPL, and `repl_store.delete(conversation_id)` when you delete one. Both are blocking file I/O, so call them from a worker thread in async code.
+- File errors are logged as warnings, not raised.
+
+To keep the state somewhere else, such as a database, pass any object with async `load` and `save` methods ([`CodeModeReplStore`][pydantic_ai_harness.code_mode.CodeModeReplStore]). This one keeps it in memory:
 
 ```python
 from pydantic_ai import Agent, RunContext
@@ -915,3 +935,5 @@ capabilities:
 ::: pydantic_ai_harness.CodeMode
 
 ::: pydantic_ai_harness.code_mode.CodeModeReplStore
+
+::: pydantic_ai_harness.code_mode.FileReplStore

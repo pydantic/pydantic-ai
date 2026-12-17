@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
 from typing import Generic, Protocol
 
 import anyio
+from anyio.to_thread import run_sync
 from pydantic import TypeAdapter, ValidationError
 from pydantic_monty import MontyError, ResourceLimits
 
@@ -68,6 +74,126 @@ class CodeModeReplStore(Protocol[AgentDepsT]):
     async def save(self, ctx: RunContext[AgentDepsT], state: bytes | None) -> None:
         """Keep `state` for the next run; `None` means `restart: true` cleared the REPL, so forget it."""
         ...
+
+
+_FILE_NAME_ID = re.compile(r'[0-9a-z_-]+')
+"""Conversation IDs a `FileReplStore` keeps: safe as file names, and lowercase so a case-insensitive file
+system cannot merge two of them."""
+
+
+@dataclass(frozen=True)
+class FileReplStore(Generic[AgentDepsT]):
+    """A `CodeModeReplStore` that keeps each conversation's REPL in its own file in `directory`.
+
+    The file is named after `ctx.conversation_id`. A conversation whose ID is not lowercase letters,
+    digits, `-` and `_`, such as a run without one, keeps its REPL to the run. Every save replaces the
+    file atomically, owner-only. Errors are logged as warnings, not raised.
+
+    Use `copy` when you fork a conversation and `delete` when you delete one.
+    """
+
+    directory: Path
+    """Where the states are kept, created on the first save. Only this application should be able to write to it."""
+    max_bytes: int = field(default=32 * 1024 * 1024, kw_only=True)
+    """A larger state is not saved, and the conversation's previous one is removed, so a REPL holding a
+    runaway value does not fill the disk. The default is 32 MiB."""
+    _deletions: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
+    """How often each ID was deleted, so a write already abandoned to its thread cannot bring a deleted REPL back."""
+
+    def path(self, conversation_id: str) -> Path | None:
+        """Where `conversation_id`'s REPL is kept, or `None` when its ID cannot name a file."""
+        return self.directory / f'{conversation_id}.bin' if _FILE_NAME_ID.fullmatch(conversation_id) else None
+
+    async def load(self, ctx: RunContext[AgentDepsT]) -> bytes | None:
+        """The REPL saved for this conversation; a missing or unreadable file starts a fresh REPL."""
+        path = self._run_path(ctx)
+        if path is None:
+            return None
+        try:
+            return await run_sync(path.read_bytes, abandon_on_cancel=True)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            _logger.warning('Could not read the saved REPL state %s: %s', path, exc)
+            return None
+
+    async def save(self, ctx: RunContext[AgentDepsT], state: bytes | None) -> None:
+        """Replace this conversation's REPL, or forget it when `state` is `None` or over `max_bytes`."""
+        path = self._run_path(ctx)
+        if path is None:
+            return
+        if state is not None and len(state) > self.max_bytes:
+            _logger.warning('Not saving the REPL state: %d bytes is over the %d byte limit', len(state), self.max_bytes)
+            state = None
+        try:
+            if state is None:
+                await run_sync(partial(path.unlink, missing_ok=True), abandon_on_cancel=True)
+            else:
+                # Abandoned rather than awaited when `CodeMode` gives up on the save; the write is atomic.
+                deletions = self._deletions.get(path.stem, 0)
+                await run_sync(self._write_unless_deleted, path, state, deletions, abandon_on_cancel=True)
+        except OSError as exc:
+            _logger.warning('Could not save the REPL state %s: %s', path, exc)
+
+    def copy(self, *, source: str, target: str) -> None:
+        """Give conversation `target` the REPL `source` has now, for a fork.
+
+        A hard link costs nothing and is a true copy, since every save replaces the file rather than
+        writing into it. Where linking fails, such as on a file system without hard links, `target`
+        starts with a fresh REPL. This is blocking file I/O: call it from a worker thread in async code.
+        """
+        source_path, target_path = self.path(source), self.path(target)
+        if source_path is None or target_path is None:
+            return
+        try:
+            # Cleared even when `source` has no REPL, so a file left under `target` cannot reach the fork.
+            target_path.unlink(missing_ok=True)
+            if source_path.exists():
+                os.link(source_path, target_path)
+        except OSError as exc:
+            _logger.warning('Could not copy the REPL state to %s: %s', target_path, exc)
+
+    def delete(self, conversation_id: str) -> None:
+        """Remove `conversation_id`'s REPL, including one a save still in flight would leave.
+
+        This is blocking file I/O: call it from a worker thread in async code.
+        """
+        path = self.path(conversation_id)
+        if path is None:
+            return
+        self._deletions[conversation_id] = self._deletions.get(conversation_id, 0) + 1
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            _logger.warning('Could not delete the REPL state %s: %s', path, exc)
+
+    def _run_path(self, ctx: RunContext[AgentDepsT]) -> Path | None:
+        conversation_id = ctx.conversation_id
+        return None if conversation_id is None else self.path(conversation_id)
+
+    def _write_unless_deleted(self, path: Path, state: bytes, deletions: int) -> None:
+        """Write `state`, then remove it again if `delete` ran meanwhile.
+
+        Either `delete` counted before the check below, which then removes the file, or it unlinks
+        after this replaced the file; both orders leave no REPL behind.
+        """
+        _write_atomically(path, state)
+        if self._deletions.get(path.stem, 0) != deletions:
+            path.unlink(missing_ok=True)
+
+
+def _write_atomically(path: Path, state: bytes) -> None:
+    """Replace `path` atomically, so a reader or a hard-linked fork never sees a partial file."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # `mkstemp` creates the file owner-only: the state holds whatever the REPL did.
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(state)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
 @dataclass
