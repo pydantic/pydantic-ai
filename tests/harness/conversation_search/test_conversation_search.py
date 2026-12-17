@@ -87,6 +87,7 @@ from pydantic_ai_harness.system_reminders import ReminderPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.conftest import legacy_retry_prompt_part
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness._recording_durability import RecordingDurability
 from tests.harness.compaction._compact import CompactPastMessages
 
 
@@ -1523,6 +1524,17 @@ def _tool_returns(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
+def _search_mango(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'mango'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def _search_results(durability: RecordingDurability) -> list[object]:
+    """What the engine journaled for each `search` operation."""
+    return [result for name, result in durability.results if name.endswith('__capability__conversation_search.search')]
+
+
 class _YieldingSource(_StubSource):
     """A `_StubSource` that yields to the event loop on each read, as a real store's thread call does."""
 
@@ -1585,6 +1597,86 @@ class TestSearchBounds:
         assert stopped.startswith('The search stopped after 0 seconds')
         rendered = await toolset.search_conversation_history(_run_context(), 'mango')
         assert 'mango answer' in rendered
+
+    async def test_a_source_error_is_not_reported_as_a_stopped_search(self) -> None:
+        class _FailingSource(_StubSource):
+            async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+                raise RuntimeError('store unavailable')
+
+        with pytest.raises(RuntimeError, match='store unavailable'):
+            await _search(_FailingSource({'r1': []}), 'mango')
+
+    async def test_a_search_cancelled_from_outside_is_not_reported_as_stopped(self) -> None:
+        """Only the search's own deadline turns into a result; a caller's cancellation still cancels."""
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        returned: str | None = None
+        with anyio.move_on_after(0) as outer:
+            returned = await _search(source, 'mango')
+        assert outer.cancelled_caught
+        assert returned is None
+
+    async def test_a_durable_search_past_its_deadline_journals_the_stopped_result(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """On an engine that runs tools inline, the deadline runs inside the `search` operation, which records it."""
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        agent: Agent[None, str] = Agent(
+            FunctionModel(_search_mango),
+            name='searcher',
+            capabilities=[ConversationSearch(source, scope='all'), RecordingDurability()],
+        )
+
+        result = await agent.run('find it')
+
+        stopped = (
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            "The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+        assert _tool_returns(result.all_messages()) == [stopped]
+        bound = RecordingDurability.from_agent(agent)
+        assert bound is not None
+        assert _search_results(bound) == [stopped]
+
+    async def test_a_replayed_stopped_search_returns_the_journaled_result(self) -> None:
+        """Replay returns what the recorded model request saw, even though the source would now answer at once."""
+
+        class _UnreadableSource(_StubSource):
+            async def list_runs(self) -> list[RunRecord]:
+                raise AssertionError('a replayed search must not read the store')  # pragma: no cover
+
+        stopped = (
+            'The search stopped after 60 seconds without finishing, so this is not evidence that nothing matches. '
+            "The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+        agent: Agent[None, str] = Agent(
+            FunctionModel(_search_mango),
+            name='searcher',
+            capabilities=[
+                ConversationSearch(_UnreadableSource({'r1': [_user('mango answer')]}), scope='all'),
+                RecordingDurability(journal={'searcher__capability__conversation_search.search': stopped}),
+            ],
+        )
+
+        result = await agent.run('find it')
+
+        assert _tool_returns(result.all_messages()) == [stopped]
+
+    async def test_a_durable_search_in_time_journals_its_matches(self) -> None:
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        agent: Agent[None, str] = Agent(
+            FunctionModel(_search_mango),
+            name='searcher',
+            capabilities=[ConversationSearch(source, scope='all'), RecordingDurability()],
+        )
+
+        result = await agent.run('find it')
+
+        [returned] = _tool_returns(result.all_messages())
+        assert 'mango answer' in returned
+        bound = RecordingDurability.from_agent(agent)
+        assert bound is not None
+        assert _search_results(bound) == [returned]
 
     async def test_an_over_long_query_is_retried(self) -> None:
         store = InMemoryStepStore()
