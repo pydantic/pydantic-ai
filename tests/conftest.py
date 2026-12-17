@@ -819,6 +819,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
 # made in one of their functions is the stand-in's own work; the harness code calling them stays checked.
 BLOCKBUSTER_TEST_DOUBLES: tuple[str, ...] = (
     'tests/harness/_postgres_sqlite.py',
+    'tests/harness/azure_container_apps_sandbox/fake_azure.py',
     'tests/harness/bedrock_agentcore_sandbox/fake_agentcore.py',
     'tests/harness/boxd_sandbox/fake_boxd.py',
     'tests/harness/boxlite_sandbox/fake_boxlite.py',
