@@ -3692,7 +3692,8 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
     else:
         with pytest.raises(RuntimeError, match='failed'):
             await session.prompt('go')
-        assert not any(isinstance(m, ModelResponse) and m.parts for m in session.messages[started:])
+        responses = [m for m in session.messages[started:] if isinstance(m, ModelResponse)]
+        assert [(m.parts, m.state) for m in responses] == [([], 'interrupted')]
 
     assert await _trusted_run(checkout, session.messages[:started], database) == ['none']
 
