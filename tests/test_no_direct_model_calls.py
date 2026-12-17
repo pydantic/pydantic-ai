@@ -18,8 +18,10 @@ from __future__ import annotations
 import ast
 import re
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -33,12 +35,19 @@ _ALLOWLIST = Path(__file__).parent / 'direct_model_call_allowlist.toml'
 
 _REQUEST_METHODS = frozenset({'request', 'request_stream', 'count_tokens'})
 """Model methods taking `(messages, model_settings, model_request_parameters)`."""
+_PACKAGE = 'pydantic_ai'
 _DIRECT_MODULE = 'pydantic_ai.direct'
 _DIRECT_FUNCTIONS = frozenset(
     {'model_request', 'model_request_sync', 'model_request_stream', 'model_request_stream_sync', 'model_request_batch'}
 )
-_CANDIDATE = re.compile(r'\.(?:request|request_stream|count_tokens|compact_messages)\(|\bdirect\b')
+_CANDIDATE = re.compile(r'\.(?:request|request_stream|count_tokens|compact_messages)\s*\(|\bdirect\b')
 """Text a file must contain to be worth parsing."""
+
+_Binding = Literal['direct', 'package'] | None
+"""What a name is bound to in a scope: a `pydantic_ai.direct` request function or the module itself, the
+`pydantic_ai` package, or anything else."""
+_Scope = ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda
+_SCOPE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 
 
 @dataclass(frozen=True)
@@ -58,18 +67,60 @@ class _Finder(ast.NodeVisitor):
     """The dotted name of the module's package, to resolve relative imports."""
     calls: list[DirectCall] = field(default_factory=list[DirectCall])
     _scope: list[str] = field(default_factory=list[str])
-    _direct_names: set[str] = field(default_factory=set[str])
-    """Names bound to a `pydantic_ai.direct` request function, or to the module itself."""
+    _bindings: list[tuple[bool, dict[str, _Binding]]] = field(default_factory=list[tuple[bool, dict[str, _Binding]]])
+    """Per enclosing scope, innermost last: whether it's a class body, and the names it binds."""
 
     def _found(self, node: ast.expr | ast.stmt, call: str) -> None:
         self.calls.append(DirectCall(self.path, '.'.join(self._scope) or '<module>', node.lineno, call))
 
-    def _visit_scope(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
-        self._scope.append(node.name)
+    def _visit_scope(self, node: _Scope) -> None:
+        named = not isinstance(node, ast.Module | ast.Lambda)
+        if named:
+            self._scope.append(node.name)
+        self._bindings.append((isinstance(node, ast.ClassDef), self._bound_in(node)))
         self.generic_visit(node)
-        self._scope.pop()
+        self._bindings.pop()
+        if named:
+            self._scope.pop()
 
-    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _visit_scope
+    visit_Module = visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = visit_Lambda = _visit_scope
+
+    def _binding(self, name: str) -> _Binding:
+        """What `name` refers to here, following Python's scoping: a class body's names aren't seen by its methods."""
+        for depth, (is_class, bound) in enumerate(reversed(self._bindings)):
+            if is_class and depth:
+                continue
+            if name in bound:
+                return bound[name]
+        return None
+
+    def _bound_in(self, node: _Scope) -> dict[str, _Binding]:
+        """The names `node` binds, so a parameter or assignment shadows a `direct` import from an outer scope."""
+        bound: dict[str, _Binding] = {}
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            arguments = node.args
+            for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs):
+                bound[arg.arg] = None
+            for arg in (arguments.vararg, arguments.kwarg):
+                if arg:
+                    bound[arg.arg] = None
+        declared_elsewhere: set[str] = set()
+        for child in _scope_nodes(node):
+            if isinstance(child, ast.Global | ast.Nonlocal):
+                declared_elsewhere.update(child.names)
+            elif isinstance(child, ast.Name) and not isinstance(child.ctx, ast.Load):
+                bound.setdefault(child.id, None)
+            elif isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                bound.setdefault(child.name, None)
+            elif isinstance(child, ast.Import):
+                for alias in child.names:
+                    bound[alias.asname or alias.name.partition('.')[0]] = _import_binding(alias)
+            elif isinstance(child, ast.ImportFrom):
+                module = self._absolute(child)
+                for alias in child.names:
+                    if alias.name != '*':
+                        bound[alias.asname or alias.name] = _import_from_binding(module, alias.name)
+        return {name: binding for name, binding in bound.items() if name not in declared_elsewhere}
 
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
@@ -78,8 +129,14 @@ class _Finder(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        if node.id in self._direct_names:
+        if isinstance(node.ctx, ast.Load) and self._binding(node.id) == 'direct':
             self._found(node, node.id)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        value = node.value
+        if node.attr == 'direct' and isinstance(value, ast.Name) and self._binding(value.id) == 'package':
+            self._found(node, ast.unparse(node))
+        self.generic_visit(node)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -87,20 +144,35 @@ class _Finder(ast.NodeVisitor):
                 # `import pydantic_ai.direct` binds `pydantic_ai`, so it's the import that is flagged.
                 self._found(node, f'import {alias.name}')
 
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        module = self._absolute(node)
-        for alias in node.names:
-            if (
-                module == _DIRECT_MODULE and alias.name in _DIRECT_FUNCTIONS
-            ) or f'{module}.{alias.name}' == _DIRECT_MODULE:
-                self._direct_names.add(alias.asname or alias.name)
-
     def _absolute(self, node: ast.ImportFrom) -> str:
         if not node.level:
             return node.module or ''
         base = self.package.split('.')
         base = base[: len(base) - node.level + 1]
         return '.'.join([*base, node.module] if node.module else base)
+
+
+def _import_binding(alias: ast.alias) -> _Binding:
+    if alias.asname:
+        return 'direct' if alias.name == _DIRECT_MODULE else 'package' if alias.name == _PACKAGE else None
+    # `import pydantic_ai.direct` binds `pydantic_ai`.
+    return 'package' if alias.name.partition('.')[0] == _PACKAGE else None
+
+
+def _import_from_binding(module: str, name: str) -> _Binding:
+    if (module == _DIRECT_MODULE and name in _DIRECT_FUNCTIONS) or f'{module}.{name}' == _DIRECT_MODULE:
+        return 'direct'
+    return None
+
+
+def _scope_nodes(scope: _Scope) -> Iterator[ast.AST]:
+    """The nodes in `scope`'s own body, including nested scopes' definitions but not their bodies."""
+    stack: list[ast.AST] = [scope.body] if isinstance(scope, ast.Lambda) else list(scope.body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, _SCOPE_TYPES):
+            stack.extend(ast.iter_child_nodes(node))
 
 
 def _is_model_call(method: str, call: ast.Call) -> bool:
@@ -203,8 +275,53 @@ def test_no_direct_model_calls():
         ),
         pytest.param('import pydantic_ai.direct', [('<module>', 'import pydantic_ai.direct')], id='import-module'),
         pytest.param('from .models import direct\ndirect()', [], id='other-module-named-direct'),
+        pytest.param(
+            'import pydantic_ai\nasync def f(m):\n    return await pydantic_ai.direct.model_request("test", m)',
+            [('f', 'pydantic_ai.direct')],
+            id='package-attribute',
+        ),
+        pytest.param(
+            'import pydantic_ai as pai\ndef f():\n    return pai.direct.model_request_stream',
+            [('f', 'pai.direct')],
+            id='package-alias-attribute',
+        ),
+        pytest.param(
+            'import pydantic_ai.direct as d\ndef f():\n    return d.model_request_sync("test", [])',
+            [('<module>', 'import pydantic_ai.direct'), ('f', 'd')],
+            id='direct-module-alias',
+        ),
+        pytest.param(
+            'def f():\n    from pydantic_ai import direct\n    return direct\n'
+            'def g(direct):\n    return direct\n'
+            'def h():\n    direct = 1\n    return direct',
+            [('f', 'direct')],
+            id='import-scoped-to-function',
+        ),
+        pytest.param(
+            'from pydantic_ai import direct\n'
+            'def f(direct):\n    return direct\n'
+            'def g():\n    return [direct for direct in ()]\n'
+            'class C:\n    direct = None\n    def m(self):\n        return direct',
+            [('C.m', 'direct')],
+            id='shadowed-by-local-binding',
+        ),
+        pytest.param(
+            'from os import *\nimport os as direct_os\nfrom pydantic_ai import direct\n'
+            'def f(*direct, **kwargs):\n    return direct\n'
+            'def g():\n    global direct\n    return (lambda direct: direct)(direct)',
+            [('g', 'direct')],
+            id='global-lambda-and-star-args',
+        ),
+        pytest.param('def f(pydantic_ai):\n    return pydantic_ai.direct', [], id='other-name-pydantic-ai'),
     ],
 )
 def test_find_direct_calls(source: str, found: list[tuple[str, str]]):
     calls = find_direct_calls(source, path='module.py', package='pydantic_ai.capabilities')
     assert [(call.function, call.call) for call in calls] == found
+
+
+@pytest.mark.parametrize(
+    'source', ['model.request(m, s, p)', 'model.request (m, s, p)', 'model.count_tokens\n(m, s, p)']
+)
+def test_candidate_prefilter_keeps_model_calls(source: str):
+    assert _CANDIDATE.search(source)
