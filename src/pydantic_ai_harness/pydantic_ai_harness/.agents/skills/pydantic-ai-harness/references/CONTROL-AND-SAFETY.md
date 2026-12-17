@@ -239,7 +239,8 @@ Gotchas:
   is called again on the original's own text: a redaction from it is written there and a `block`
   blocks the run. A run resumed without a new prompt screens the most recent prompt in the history
   again.
-- Redaction spans carry `guardrail.replacement` under `trace_include_content`, never the original value.
+- Redaction spans carry `pydantic_ai.guardrail.replacement` under `trace_include_content`, never the original value.
+- Block, retry and approval spans name the deciding guard as `pydantic_ai.guardrail.guard`, and in an input, output or stream guardrail chain its index as `pydantic_ai.guardrail.position`.
 - `email` also matches `git@github.com`; on code agents use `personal_data(only=['us_ssn', 'credit_card', 'iban'])`.
 - AWS *secret* keys are not in the defaults; add via `extra=`. Regex detectors do not catch prompt injection.
 - `OutputGuardrail` sees only the final output: under `run_stream()`, chunks are already sent, and
@@ -486,7 +487,7 @@ before `rules`, and every deny (managed or not) before any ask, so a managed den
 managed ask holds what `rules` allows. Only a managed allow skips a `'read-only'` `max_mode`'s blanket ask, and it
 never loosens the person's own `rules` or `mode`. What a managed rule or `max_mode` holds is `person_only`: it runs
 only on an approval recorded as the person's, `approval_metadata('person')`, as `ask_permissions` records; an
-`ApprovalReviewer` records its own as an agent's.
+`ApprovalReviewer` records its own as an agent's, with `answered_by='approval_reviewer'`.
 `SubAgents` adds that managed layer to its delegates' runs, and theirs, without `shared_capabilities`, and
 carries it into durable child workflows, tasks and activities with each tool call, only when a layer applies. It refuses a
 delegation to a remote sub-agent while the layer applies, and a durable delegation under a rule whose `tools` is a
@@ -682,7 +683,7 @@ print(agent.run_sync('Set up storage').output)
   Only the first annotation is inspected; unresolved `RunContext` references are recognized.
   Read the asking run's dependencies and messages through `ctx`, not the request.
   A delegated question receives the child's context. For durable field access, follow
-  https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#agent-run-context-and-dependencies.
+  https://pydantic.dev/docs/ai/harness/temporal/#agent-run-context-and-dependencies.
 - Type a stored callback as `AnyAnswerer[DepsT]` when either signature is possible.
 - Decline: return `AskUserResponse(cancelled=True)`; the model gets a "user declined" tool result.
 - Free text: `AskUserAnswer(header=..., custom_answer='...')` with `selected` empty.
@@ -706,9 +707,9 @@ print(agent.run_sync('Set up storage').output)
   the capability's own activity on the worker's agent, with the worker-side context a tool gets, whose result the history records (keep the `id` stable), the workflow waits on a condition, and the token is
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
   which signals the workflow; the tool runs in an activity, whose result can't carry an event dispatched
-  immediately, so `AskUserRequestedEvent` isn't emitted there), on DBOS (`DBOSDurability`: the answerer runs in a step that records its response, the workflow waits in `DBOS.recv_async`, and the token is resolved with `await pydantic_ai.durable_exec.dbos.resolve_external_event(token, payload)`), and on Prefect
+  immediately, so `AskUserRequestedEvent` isn't emitted there), on DBOS (`DBOSDurability`: the answerer runs in a step that records its response, the workflow waits in `DBOS.recv_async`, and the token is resolved with `await pydantic_ai_harness.dbos.resolve_external_event(token, payload)`), and on Prefect
   (`PrefectDurability`: the answerer runs in a cached task, the token is resolved with
-  `await pydantic_ai.durable_exec.prefect.resolve_external_event(token, payload)`, and the flow polls for it in
+  `await pydantic_ai_harness.prefect.resolve_external_event(token, payload)`, and the flow polls for it in
   its own process; the tool runs in a task, so `AskUserRequestedEvent` isn't emitted there either); on other engines the engine refuses it with `UserError`
   (an unrecorded wait could diverge from the journal on replay). Works under `run_stream()` too: the
   tool body defers, so streaming doesn't stop on the call.

@@ -126,25 +126,32 @@ def titles(root: Path) -> dict[str, str]:
 def header(path: Path) -> Header | None:
     """The directory and first prompt, titled with the session's name when it has one."""
     cwd = prompt = summary = entrypoint = ''
-    for entry in records(path, limit=HEAD_LINES):
+    has_reply = False
+    count = 0
+    for count, entry in enumerate(records(path, limit=HEAD_LINES), start=1):
         cwd = cwd or text(entry.get('cwd'))
         entrypoint = entrypoint or text(entry.get('entrypoint'))
         if entry.get('type') == 'summary':
             # Older versions wrote a summary title ahead of the conversation.
             summary = summary or text(entry.get('summary'))
-        elif entry.get('type') == 'user' and not entry.get('isMeta') and not entry.get('isSidechain'):
-            prompt = prompt or _prompt_title(obj(entry.get('message')).get('content'))
+        elif not entry.get('isSidechain'):
+            prompt = prompt or _entry_prompt(entry)
+            has_reply |= entry.get('type') == 'assistant'
         if cwd and prompt:
-            name = _name(path) or summary
-            return Header(
-                native_id=path.stem,
-                cwd=cwd,
-                title=title_text(name or prompt),
-                named=bool(name),
-                # An Agent SDK script or `claude -p` ran a prompt, rather than a conversation to continue.
-                listed=not entrypoint.startswith('sdk-'),
-            )
-    return None
+            break
+    # Commands can keep Claude busy beyond the header window before the first typed prompt.
+    # Keep short command-only transcripts hidden when the whole session fits inside the window.
+    if not cwd or not _has_conversation(prompt, has_reply, count):
+        return None
+    name = _name(path) or summary
+    return Header(
+        native_id=path.stem,
+        cwd=cwd,
+        title=title_text(name or prompt or path.stem),
+        named=bool(name),
+        # An Agent SDK script or `claude -p` ran a prompt, rather than a conversation to continue.
+        listed=not entrypoint.startswith('sdk-'),
+    )
 
 
 def messages(path: Path) -> list[ModelMessage]:
@@ -230,6 +237,16 @@ def _name(path: Path) -> str:
         elif entry.get('type') == 'ai-title':
             generated = text(entry.get('aiTitle')) or generated
     return custom or generated
+
+
+def _has_conversation(prompt: str, has_reply: bool, count: int) -> bool:
+    return bool(prompt) or (has_reply and count == HEAD_LINES)
+
+
+def _entry_prompt(entry: JsonObject) -> str:
+    if entry.get('type') != 'user' or entry.get('isMeta'):
+        return ''
+    return _prompt_title(obj(entry.get('message')).get('content'))
 
 
 def _prompt_title(content: object) -> str:
