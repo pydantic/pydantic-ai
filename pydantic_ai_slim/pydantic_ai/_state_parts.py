@@ -34,7 +34,8 @@ import pydantic_core
 from pydantic import BaseModel, TypeAdapter
 
 from . import _state
-from ._capability_parts import check_operator_text, effective_authority, render_capability_part
+from ._capability_parts import effective_authority, operator_voice_lookalike, render_capability_part
+from ._framing import resembles_frame
 from ._instructions import loaded_window_parts
 from ._utils import now_utc
 from ._uuid import uuid7
@@ -301,8 +302,9 @@ def _change(previous: StatePart, current: StatePart) -> str | None:
     if type(previous) is not type(current):
         return None
     change = replace(current, change=None, base_hash=None).render_change(previous)
-    if change and effective_authority(current) == 'operator':
-        check_operator_text(change, what=f'The change to state {current.key!r}')
+    if change and effective_authority(current) == 'operator' and resembles_frame(change):
+        # In the application's voice it could pass for a message from the application: the full value is sent instead.
+        return None
     return change or None
 
 
@@ -648,7 +650,7 @@ def _statement_part(statement: StateStatement) -> StatePart:
     if template is not None and template.source.authority == statement.authority:
         source = template.source
     if template is None:
-        return StatePart(
+        part = StatePart(
             key=statement.key,
             content='' if statement.content is None else statement.content,
             withdrawn=statement.content is None,
@@ -656,9 +658,21 @@ def _statement_part(statement: StateStatement) -> StatePart:
             capability_id=statement.capability_id,
             on_change=statement.on_change,
         )
-    return replace(
-        template, key=statement.key, source=source, capability_id=statement.capability_id, base_hash=None, change=None
-    )
+    else:
+        part = replace(
+            template,
+            key=statement.key,
+            source=source,
+            capability_id=statement.capability_id,
+            base_hash=None,
+            change=None,
+        )
+    if operator_voice_lookalike(part):
+        # Text that looks like a framework frame can't go out in the application's voice, and a value read at run time,
+        # such as a file's contents, can hold some: it's stated as framed data with no authority instead, with a note
+        # saying so, as text a user or a tool wrote that looks like a frame is.
+        part = replace(part, source=CapabilitySource(statement.capability_id, authority='none'))
+    return part
 
 
 def _needs_statement(
@@ -677,8 +691,6 @@ def _needs_statement(
         return live or switched_to_rewrite or (previous is not None and previous.text is not None)
     if not switched_to_rewrite and not _state.differs(previous, part.text, effective_authority(part)):
         return False
-    if effective_authority(part) == 'operator':
-        check_operator_text(part.text or '', what=f'The state {part.key!r}')
     return True
 
 
