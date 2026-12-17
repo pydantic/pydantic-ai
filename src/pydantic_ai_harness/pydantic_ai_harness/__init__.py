@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     from .pixeltable import Pixeltable
     from .plan_mode import DEFAULT_PLAN_MODE_INSTRUCTIONS, PlanMode, PlanModeGuard
     from .planning import Planning
+    from .platinum_sandbox import PlatinumSandbox, PlatinumSandboxBackend
     from .playwright import (
         DEFAULT_ACTION_TIMEOUT_MS as PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS,
         DEFAULT_MAX_CONTENT_TOKENS as PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS,
@@ -290,6 +291,8 @@ __all__ = [
     'PlanMode',
     'PlanModeGuard',
     'Planning',
+    'PlatinumSandbox',
+    'PlatinumSandboxBackend',
     'PlaywrightBrowser',
     'PostHog',
     'PrefectDurability',
@@ -472,6 +475,8 @@ _LAZY_EXPORTS = {
     'PlanMode': 'plan_mode',
     'PlanModeGuard': 'plan_mode',
     'Planning': 'planning',
+    'PlatinumSandbox': 'platinum_sandbox',
+    'PlatinumSandboxBackend': 'platinum_sandbox',
     'PlaywrightBrowser': 'playwright',
     'PostHog': 'posthog',
     'PrefectDurability': 'prefect',

@@ -119,6 +119,7 @@ _PROVIDER_CAPABILITIES = {
     'daytona': 'DaytonaSandbox()',
     'boxd': 'BoxdSandbox()',
     'bedrock-agentcore': 'BedrockAgentCoreSandbox()',
+    'platinum': 'PlatinumSandbox()',
     'kubernetes': 'KubernetesSandbox(warm_pool=...)',
     'opensandbox': 'OpenSandbox()',
 }

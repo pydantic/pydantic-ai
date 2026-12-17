@@ -65,6 +65,7 @@ OPT_OUT: dict[str, dict[str, str]] = {
     },
     'OpenSandbox': {'connection': _RUNTIME_ONLY, 'defer_loading': _NO_DEFERRED_WORKSPACE},
     'Permissions': {'remembered': 'The approvals remembered during runs, not configuration.'},
+    'PlatinumSandbox': {'client': _RUNTIME_ONLY},
     'PlaywrightBrowser': {'storage_state': 'Session credentials, which `from_spec` keeps out of specs.'},
     'StackOne': {'auth': 'A credential, which `from_spec` keeps out of specs.'},
 }
