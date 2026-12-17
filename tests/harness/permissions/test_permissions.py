@@ -4248,6 +4248,77 @@ class TestNotReadOnlyTools:
         assert (await agent.run('go')).output == 'mutated x'
         assert reviewed == ['mutate']
 
+    async def test_protected_paths_do_not_apply_to_a_tool_call(self) -> None:
+        """A tool call whose arguments name a protected path is still reviewed, not held for a person only."""
+
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            return True
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('mutate', {'target': '.pax/settings.json'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[_MUTATING_TOOL],
+            capabilities=[
+                Permissions('auto', protected_paths=PROTECTED, protected_commands=('mutate',), review=review)
+            ],
+        )
+
+        assert (await agent.run('go')).output == 'mutated .pax/settings.json'
+
+    async def test_a_read_only_ceiling_holds_it_for_a_person_only(self) -> None:
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('mutate', {'target': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[_MUTATING_TOOL],
+            capabilities=[Permissions('full', max_mode='read-only')],
+        )
+
+        output = (await agent.run('go')).output
+
+        assert isinstance(output, DeferredToolRequests)
+        [request] = permission_requests(output)
+        assert (request.action, request.person_only, request.reason) == (
+            'tool',
+            True,
+            "The maximum permission mode, 'read-only', asks before a tool that is not read-only.",
+        )
+
+    async def test_an_allow_rule_runs_it_in_read_only(self) -> None:
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('mutate', {'target': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[_MUTATING_TOOL],
+            capabilities=[Permissions('read-only', rules=[PermissionRule('allow', tools=['mutate'])])],
+        )
+
+        assert (await agent.run('go')).output == 'mutated x'
+
+    @pytest.mark.parametrize(('mode', 'action'), [('auto', None), ('read-only', 'write')])
+    async def test_a_file_write_keeps_its_own_handling(self, mode: PermissionMode, action: str | None) -> None:
+        """A write tool annotated `read_only=False` is still a file write: `'auto'` runs it, `'read-only'` asks about the path."""
+        write = Tool(
+            _write_file, name='write_file', tool_kind=WRITE_FILE_KIND, annotations=ToolAnnotations(read_only=False)
+        )
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('write_file', {'path': 'a.txt', 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[write],
+            capabilities=[Permissions(mode)],
+        )
+
+        output = (await agent.run('go')).output
+
+        if action is None:
+            assert output == 'wrote'
+        else:
+            assert isinstance(output, DeferredToolRequests)
+            [request] = permission_requests(output)
+            assert (request.action, request.subject) == (action, 'a.txt')
+
     async def test_an_auto_ceiling_leaves_commands_to_their_own_handling(self) -> None:
         """A shell tool annotated `read_only=False` is still a command: an unmatched one runs under an `'auto'` ceiling."""
         ran: list[str] = []
