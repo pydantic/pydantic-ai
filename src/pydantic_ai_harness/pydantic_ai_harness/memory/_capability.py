@@ -542,7 +542,11 @@ class Memory(AbstractCapability[AgentDepsT]):
         description: str | None = None,
         defer_loading: bool = False,
     ) -> Memory[AgentDepsT]:
-        """Construct a memory capability from serializable options."""
+        """Construct a memory capability from serializable options.
+
+        `backend='file'` keeps `directory` in the run's workspace. `backend='sqlite'` keeps `database`
+        on the machine running the agent, not in the workspace.
+        """
         if backend != 'file' and directory != '.agent-memory':
             raise ValueError('directory is only valid with backend="file"')
         if backend != 'sqlite' and database != '.agent-memory.db':
