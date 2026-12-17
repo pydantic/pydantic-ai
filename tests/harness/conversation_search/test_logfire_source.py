@@ -49,7 +49,8 @@ from pydantic_ai_harness.conversation_search import (
 
 from ...conftest import IsDatetime
 
-SPAN = '00000000000000a1'
+RUN = '0193c4f2-7a1b-7c3d-8e4f-0a1b2c3d4e5f'
+OTHER_RUN = '0193c4f2-7a1b-7c3d-8e4f-0a1b2c3d4ea9'
 
 
 class FakeClient:
@@ -83,7 +84,7 @@ def _selecting_terms(sql: str) -> list[str]:
 @dataclass
 class Conversation:
     conversation_id: str
-    span_id: str
+    run_id: str
     ts: int
     text: str
 
@@ -109,7 +110,7 @@ class LogfireLikeClient(FakeClient):
         scored = [(sum(term in c.text.lower() for term in terms), c) for c in self.conversations]
         ranked = sorted((item for item in scored if item[0]), key=lambda item: (item[0], item[1].ts), reverse=True)
         rows: list[dict[str, object]] = [
-            {'span_id': c.span_id, 'conversation_id': c.conversation_id, 'messages': [_user(c.text)]}
+            {'run_id': c.run_id, 'conversation_id': c.conversation_id, 'messages': [_user(c.text)]}
             for _, c in ranked[:limit]
         ]
         return {'rows': rows}
@@ -124,10 +125,10 @@ def _assistant(text: str) -> dict[str, object]:
 
 
 def _run(
-    span_id: str, conversation_id: str | None, messages: list[dict[str, object]], *, as_text: bool = False
+    run_id: str, conversation_id: str | None, messages: list[dict[str, object]], *, as_text: bool = False
 ) -> dict[str, object]:
     return {
-        'span_id': span_id,
+        'run_id': run_id,
         'conversation_id': conversation_id,
         'messages': json.dumps(messages) if as_text else messages,
     }
@@ -157,7 +158,7 @@ def _toolset(source: LogfireHistorySource) -> ConversationSearchToolset[None]:
 async def _history(messages: object) -> list[ModelMessage]:
     """Rebuild stored trace messages through the public `run_history`, with the run owning every message."""
     client = FakeClient([{'messages': messages, 'new_index': 0}])
-    return await LogfireHistorySource(client, service_name='svc').run_history(run_id=SPAN)
+    return await LogfireHistorySource(client, service_name='svc').run_history(run_id=RUN)
 
 
 class TestTraceMessages:
@@ -272,17 +273,24 @@ class TestLogfireHistorySource:
         source = LogfireHistorySource(
             client, service_name="o'svc", agents=['support'], conversation_ids=['c2', 'c1', 'c1'], max_runs=7
         )
-        await source.search('Courier weight', conversation_id='c1', run_id='00000000000000a9', limit=3, context_lines=1)
+        await source.search('Courier weight', conversation_id='c1', run_id=OTHER_RUN, limit=3, context_lines=1)
         await source.list_runs()
-        await source.run_history(run_id='00000000000000a9')
+        await source.run_history(run_id=OTHER_RUN)
         for sql, _ in client.calls:
             assert "service_name = 'o''svc'" in sql
             assert "attributes->>'gen_ai.agent.name' IN ('support')" in sql
             assert "attributes->>'gen_ai.conversation.id' IN ('c1', 'c2')" in sql
+            # Runs are named by the agent's run id, which compaction receipts and other sources use, not the span id.
+            assert "attributes->>'gen_ai.agent.call.id' <> ''" in sql
+            assert 'span_id =' not in sql
+        list_sql, history_sql = client.calls[1][0], client.calls[2][0]
+        assert list_sql.startswith("SELECT attributes->>'gen_ai.agent.call.id' AS run_id,")
+        assert f"(attributes->>'gen_ai.agent.call.id' = '{OTHER_RUN}')" in history_sql
         search_sql, search_limit = client.calls[0]
+        assert search_sql.startswith("SELECT run_id, conversation_id, messages FROM (SELECT attributes->>'gen_ai.agent")
         assert search_limit == 7
         assert "attributes->>'gen_ai.conversation.id' = 'c1'" in search_sql
-        assert "span_id = '00000000000000a9'" in search_sql
+        assert "(attributes->>'gen_ai.agent.call.id' = '0193c4f2-7a1b-7c3d-8e4f-0a1b2c3d4ea9')" in search_sql
         assert "strpos(lower(attributes->>'pydantic_ai.all_messages'), 'courier') > 0" in search_sql
         assert "strpos(lower(attributes->>'pydantic_ai.all_messages'), 'weight') > 0" in search_sql
         assert 'WHERE best = 1 ORDER BY hits DESC, start_timestamp DESC' in search_sql
@@ -306,8 +314,8 @@ class TestLogfireHistorySource:
         client = FakeClient()
         source = LogfireHistorySource(client, service_name='svc')
         words = f'courier {hostile}'
-        await source.search(words, conversation_id=hostile, run_id='00000000000000a9', limit=3, context_lines=0)
-        # A run id that isn't a span id is rejected, so it makes no query.
+        await source.search(words, conversation_id=hostile, run_id=OTHER_RUN, limit=3, context_lines=0)
+        # A run id that isn't a canonical UUID is rejected, so it makes no query.
         await source.search(words, conversation_id=None, run_id=hostile, limit=3, context_lines=0)
         await source.run_history(run_id=hostile)
         if '\\' in hostile or any(ch < ' ' for ch in hostile):
@@ -326,7 +334,7 @@ class TestLogfireHistorySource:
         await LogfireHistorySource(plain, service_name='svc').search(
             ' '.join(f'word{i}' for i in range(len(terms))),
             conversation_id='c1',
-            run_id='00000000000000a9',
+            run_id=OTHER_RUN,
             limit=3,
             context_lines=0,
         )
@@ -372,7 +380,7 @@ class TestLogfireHistorySource:
         client = FakeClient(
             [
                 _run(
-                    'span-2',
+                    'run-2',
                     'c1',
                     [
                         _user('hello'),
@@ -382,18 +390,18 @@ class TestLogfireHistorySource:
                     ],
                     as_text=True,
                 ),
-                _run('span-3', None, [_user('unrelated'), _assistant('freight once')]),
+                _run('run-3', None, [_user('unrelated'), _assistant('freight once')]),
             ]
         )
         source = LogfireHistorySource(client, service_name='svc')
         matches = await source.search('freight', conversation_id=None, run_id=None, limit=5, context_lines=1)
         assert [(m.run_id, m.conversation_id, m.first_index, len(m.messages)) for m in matches] == [
-            ('span-2', 'c1', 1, 3),
-            ('span-3', None, 0, 2),
+            ('run-2', 'c1', 1, 3),
+            ('run-3', None, 0, 2),
         ]
 
     async def test_stops_at_the_limit(self) -> None:
-        client = FakeClient([_run('span-1', 'c1', [_user('alpha'), _user('x'), _user('y'), _user('alpha alpha')])])
+        client = FakeClient([_run('run-1', 'c1', [_user('alpha'), _user('x'), _user('y'), _user('alpha alpha')])])
         source = LogfireHistorySource(client, service_name='svc')
         matches = await source.search('alpha', conversation_id=None, run_id=None, limit=1, context_lines=0)
         assert len(matches) == 1
@@ -401,7 +409,7 @@ class TestLogfireHistorySource:
     async def test_no_runs_no_matches(self) -> None:
         source = LogfireHistorySource(
             FakeClient(
-                [_run('span-1', 'c1', []), {'span_id': 'span-2', 'conversation_id': 'c2', 'messages': '{not json'}]
+                [_run('run-1', 'c1', []), {'run_id': 'run-2', 'conversation_id': 'c2', 'messages': '{not json'}]
             ),
             service_name='svc',
         )
@@ -409,7 +417,7 @@ class TestLogfireHistorySource:
 
     async def test_list_runs(self) -> None:
         client = FakeClient(
-            [{'span_id': 's1', 'conversation_id': 'c1', 'agent_name': 'a', 'start_timestamp': '2026-12-11T10:00:00Z'}]
+            [{'run_id': 's1', 'conversation_id': 'c1', 'agent_name': 'a', 'start_timestamp': '2026-12-11T10:00:00Z'}]
         )
         runs = await LogfireHistorySource(client, service_name='svc').list_runs()
         assert [(r.run_id, r.conversation_id, r.agent_name, r.started_at) for r in runs] == [
@@ -418,7 +426,7 @@ class TestLogfireHistorySource:
 
     async def test_list_runs_keeps_the_newest_when_capped(self) -> None:
         newest_first: list[dict[str, object]] = [
-            {'span_id': f's{i}', 'start_timestamp': f'2026-12-11T1{i}:00:00Z'} for i in (2, 1)
+            {'run_id': f's{i}', 'start_timestamp': f'2026-12-11T1{i}:00:00Z'} for i in (2, 1)
         ]
         client = FakeClient(newest_first)
         runs = await LogfireHistorySource(client, service_name='svc').list_runs()
@@ -429,20 +437,32 @@ class TestLogfireHistorySource:
 
     async def test_run_history_returns_the_runs_own_messages(self) -> None:
         client = FakeClient([{'messages': [_user('old'), _user('new')], 'new_index': '1'}])
-        history = await LogfireHistorySource(client, service_name='svc').run_history(run_id=SPAN)
+        history = await LogfireHistorySource(client, service_name='svc').run_history(run_id=RUN)
         assert history == [ModelRequest(parts=[UserPromptPart(content='new', timestamp=IsDatetime())])]
-        assert await LogfireHistorySource(FakeClient(), service_name='svc').run_history(run_id='0000000000000bad') == []
+        assert await LogfireHistorySource(FakeClient(), service_name='svc').run_history(run_id=OTHER_RUN) == []
 
-    @pytest.mark.parametrize('run_id', ["x' OR 1=1 --", '0000000000000a1\\', 'span-1', '00000000000000A1'])
-    async def test_a_run_id_that_is_not_a_span_id_matches_nothing_without_a_query(self, run_id: str) -> None:
-        client = FakeClient([_run(SPAN, 'c1', [_user('alpha')])])
+    @pytest.mark.parametrize(
+        'run_id',
+        [
+            "x' OR 1=1 --",
+            '00000000000000a1',
+            RUN + '\\',
+            RUN.upper(),
+            RUN.replace('-', ''),
+            '{' + RUN + '}',
+            'urn:uuid:' + RUN,
+            'run-1',
+        ],
+    )
+    async def test_a_run_id_that_is_not_a_canonical_uuid_matches_nothing_without_a_query(self, run_id: str) -> None:
+        client = FakeClient([_run(RUN, 'c1', [_user('alpha')])])
         source = LogfireHistorySource(client, service_name='svc')
         assert await source.search('alpha', conversation_id=None, run_id=run_id, limit=3, context_lines=0) == []
         assert await source.run_history(run_id=run_id) == []
         assert client.calls == []
 
     async def test_through_conversation_search(self) -> None:
-        client = FakeClient([_run('span-2', 'c1', [_user('which courier for 31 kg?'), _assistant('use freight')])])
+        client = FakeClient([_run('run-2', 'c1', [_user('which courier for 31 kg?'), _assistant('use freight')])])
         toolset = ConversationSearchToolset(
             LogfireHistorySource(client, service_name='svc'),
             tool_id='conversation-search',
@@ -469,7 +489,7 @@ class TestLogfireHistorySource:
     async def test_a_conversation_id_it_cannot_quote_matches_nothing_without_a_query(
         self, conversation_id: str
     ) -> None:
-        client = FakeClient([_run(SPAN, 'c1', [_user('alpha')])])
+        client = FakeClient([_run(RUN, 'c1', [_user('alpha')])])
         source = LogfireHistorySource(client, service_name='svc', agents='all')
         assert (
             await source.search('alpha', conversation_id=conversation_id, run_id=None, limit=3, context_lines=0) == []
@@ -508,7 +528,7 @@ class TestLogfireHistorySource:
     async def test_says_when_this_run_is_not_being_recorded(
         self, traced: bool, content: bool, notice: str | None
     ) -> None:
-        client = FakeClient([_run(SPAN, 'c1', [_user('which courier?')])])
+        client = FakeClient([_run(RUN, 'c1', [_user('which courier?')])])
         toolset = _toolset(LogfireHistorySource(client, service_name='svc'))
         rendered = await toolset.search_conversation_history(_ctx(None, traced=traced, content=content), 'courier')
         if notice is None:
@@ -520,7 +540,7 @@ class TestLogfireHistorySource:
 
     async def test_overlapping_windows_never_repeat_a_message(self) -> None:
         texts = ['x', 'alpha', 'y', 'alpha', 'z']
-        client = FakeClient([_run('span-1', 'c1', [_user(t) for t in texts])])
+        client = FakeClient([_run('run-1', 'c1', [_user(t) for t in texts])])
         source = LogfireHistorySource(client, service_name='svc')
         matches = await source.search('alpha', conversation_id=None, run_id=None, limit=5, context_lines=1)
         positions = [m.first_index + i for m in matches for i in range(len(m.messages)) if m.first_index is not None]
@@ -530,14 +550,14 @@ class TestLogfireHistorySource:
     async def test_a_later_match_stops_before_an_earlier_window(self) -> None:
         # 'alpha alpha' at 2 ranks first and shows 1 to 3; the match at 0 must stop at 1, not reach over it.
         texts = ['alpha', 'x', 'alpha alpha', 'y']
-        client = FakeClient([_run(SPAN, 'c1', [_user(t) for t in texts])])
+        client = FakeClient([_run(RUN, 'c1', [_user(t) for t in texts])])
         source = LogfireHistorySource(client, service_name='svc', agents='all')
         matches = await source.search('alpha', conversation_id=None, run_id=None, limit=5, context_lines=1)
         assert [(m.first_index, len(m.messages)) for m in matches] == [(1, 3), (0, 1)]
 
     async def test_text_only_thinking_holds_is_not_matched(self) -> None:
         thinking: dict[str, object] = {'role': 'assistant', 'parts': [{'type': 'thinking', 'content': 'use freight'}]}
-        client = FakeClient([_run('span-1', 'c1', [_user('hi'), thinking])])
+        client = FakeClient([_run('run-1', 'c1', [_user('hi'), thinking])])
         source = LogfireHistorySource(client, service_name='svc')
         matches = await source.search('freight', conversation_id=None, run_id=None, limit=3, context_lines=0)
         assert matches == []
@@ -546,12 +566,12 @@ class TestLogfireHistorySource:
         empty: dict[str, object] = {'role': 'user', 'parts': []}
         client = FakeClient([{'messages': [empty, _user('first own'), empty, _user('second own')], 'new_index': 1}])
         source = LogfireHistorySource(client, service_name='svc')
-        assert await source.run_history(run_id=SPAN) == [
+        assert await source.run_history(run_id=RUN) == [
             ModelRequest(parts=[UserPromptPart(content='first own', timestamp=IsDatetime())]),
             ModelRequest(parts=[]),
             ModelRequest(parts=[UserPromptPart(content='second own', timestamp=IsDatetime())]),
         ]
-        client.rows = [_run('span-1', 'c1', [empty, _user('alpha'), empty, _user('beta')])]
+        client.rows = [_run('run-1', 'c1', [empty, _user('alpha'), empty, _user('beta')])]
         matches = await source.search('beta', conversation_id=None, run_id=None, limit=1, context_lines=0)
         assert [m.first_index for m in matches] == [3]
 
@@ -608,7 +628,7 @@ class OwnedClient(FakeClient):
     made: list[OwnedClient] = []
 
     def __init__(self, read_token: str, base_url: str | None = None) -> None:
-        super().__init__([{**_run(SPAN, 'c1', [_user('alpha')]), 'start_timestamp': '2026-12-11T10:00:00Z'}])
+        super().__init__([{**_run(RUN, 'c1', [_user('alpha')]), 'start_timestamp': '2026-12-11T10:00:00Z'}])
         self.read_token = read_token
         self.base_url = base_url
         self.closed = False
@@ -649,7 +669,7 @@ class TestFromLogfireConfiguration:
         instance = self._instance(service_name='support', environment='prod', api_key='pylf_v1_eu_key')
         source = LogfireHistorySource(logfire_instance=instance)
         matches = await source.search('alpha', conversation_id=None, run_id=None, limit=3, context_lines=0)
-        assert [m.run_id for m in matches] == [SPAN]
+        assert [m.run_id for m in matches] == [RUN]
         (client,) = OwnedClient.made
         assert client.read_token == 'pylf_v1_eu_key'
         assert client.base_url == 'https://logfire-eu.pydantic.dev'
@@ -679,7 +699,7 @@ class TestFromLogfireConfiguration:
         assert OwnedClient.made[0].environments == [['']]
 
     async def test_an_empty_environment_list_searches_nothing(self) -> None:
-        client = FakeClient([_run(SPAN, 'c1', [_user('alpha')])])
+        client = FakeClient([_run(RUN, 'c1', [_user('alpha')])])
         source = LogfireHistorySource(client, service_name='svc', environment=[], agents='all')
         assert await source.search('alpha', conversation_id=None, run_id=None, limit=3, context_lines=0) == []
         assert await source.list_runs() == []

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
-import re
+import uuid
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -52,8 +52,8 @@ DEFAULT_LOOKBACK = timedelta(days=30)
 DEFAULT_MAX_RUNS = 20
 MIN_SELECTING_TERM_LENGTH = 3
 MAX_LISTED_RUNS = 10_000
-# A run id is the run span's id, 16 lowercase hex characters.
-_SPAN_ID = re.compile(r'[0-9a-f]{16}')
+_RUN_ID = "attributes->>'gen_ai.agent.call.id'"
+"""The agent's run id (`ctx.run_id`), which the run span records, so it is the id compaction receipts reference."""
 
 
 class _AsyncQueryClient(Protocol):
@@ -101,12 +101,17 @@ def _client_from_logfire(instance: logfire.Logfire | None) -> AsyncLogfireQueryC
 
 
 def _valid_run_id(run_id: str | None) -> bool:
-    """Whether `run_id` can be a span id.
+    """Whether `run_id` is a UUID in its canonical form: lowercase hex in hyphenated groups, as pydantic-ai mints them.
 
     The Logfire query client takes no bound parameters, so the model-supplied run id is checked here before it is
     quoted into the SQL; anything else matches no run.
     """
-    return run_id is None or _SPAN_ID.fullmatch(run_id) is not None
+    if run_id is None:
+        return True
+    try:
+        return str(uuid.UUID(run_id)) == run_id
+    except ValueError:
+        return False
 
 
 def _quotable(value: str) -> bool:
@@ -215,7 +220,7 @@ def otel_to_messages(otel_messages: object) -> list[ModelMessage]:
 
 @dataclass(frozen=True)
 class _Run:
-    span_id: str
+    run_id: str
     conversation_id: str | None
     messages: list[ModelMessage]
 
@@ -345,6 +350,8 @@ class LogfireHistorySource:
             "span_name LIKE 'invoke_agent%'",
             f'service_name = {_literal(service_name)}',
             "attributes->>'pydantic_ai.all_messages' IS NOT NULL",
+            # Runs recorded before pydantic-ai 1.75 have no `gen_ai.agent.call.id`, so no run id to name them by.
+            f"{_RUN_ID} <> ''",
             *self._agent_condition(),
             *self._narrowing,
         ]
@@ -414,7 +421,7 @@ class LogfireHistorySource:
         if conversation_id is not None:
             where += f" AND (attributes->>'gen_ai.conversation.id' = {_literal(conversation_id)})"
         if run_id is not None:
-            where += f' AND (span_id = {_literal(run_id)})'
+            where += f' AND ({_RUN_ID} = {_literal(run_id)})'
         return where
 
     async def search(
@@ -441,8 +448,8 @@ class LogfireHistorySource:
         # recent conversations and push out an older one that holds the rare words. Within a conversation, the run
         # holding the most words is read, the newest on a tie: later runs carry the earlier runs' messages again.
         sql = (
-            'SELECT span_id, conversation_id, messages FROM ('
-            f"SELECT span_id, attributes->>'gen_ai.conversation.id' AS conversation_id, "
+            'SELECT run_id, conversation_id, messages FROM ('
+            f"SELECT {_RUN_ID} AS run_id, attributes->>'gen_ai.conversation.id' AS conversation_id, "
             f"attributes->'pydantic_ai.all_messages' AS messages, start_timestamp, {hits} AS hits, "
             f'row_number() OVER (PARTITION BY {conversation} ORDER BY {hits} DESC, start_timestamp DESC) AS best '
             f'FROM records WHERE {self._where(conversation_id, run_id)} AND ({hits} > 0)'
@@ -453,19 +460,19 @@ class LogfireHistorySource:
         return await anyio.to_thread.run_sync(_rank_rows, rows, terms, limit, context_lines)
 
     async def list_runs(self) -> list[RunRecord]:
-        """Return the newest `MAX_LISTED_RUNS` runs in scope, oldest first, identified by their span id.
+        """Return the newest `MAX_LISTED_RUNS` runs in scope, oldest first, identified by the agent's run id.
 
         With `agents='self'` the searching agent is only known inside a search, so called directly this returns `[]`;
         pass `agents='all'` or a list of names to list runs outside a search.
         """
         sql = (
-            "SELECT span_id, attributes->>'gen_ai.conversation.id' AS conversation_id, "
+            f"SELECT {_RUN_ID} AS run_id, attributes->>'gen_ai.conversation.id' AS conversation_id, "
             "attributes->>'gen_ai.agent.name' AS agent_name, start_timestamp "
             f'FROM records WHERE {self._where(None, None)} ORDER BY start_timestamp DESC'
         )
         return [
             RunRecord(
-                run_id=str(row['span_id']),
+                run_id=str(row['run_id']),
                 conversation_id=_str_or_none(row.get('conversation_id')),
                 agent_name=_str_or_none(row.get('agent_name')),
                 started_at=datetime.fromisoformat(str(row['start_timestamp'])),
@@ -475,6 +482,9 @@ class LogfireHistorySource:
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
         """Return the messages the run added, from its span's history. An unknown or out-of-scope `run_id` yields `[]`.
+
+        `run_id` is the agent's run id; one that is not a canonical UUID, such as a custom `run_id=` passed to
+        `Agent.run`, matches nothing, since the model supplies it and the query API takes no bound parameters.
 
         With `agents='self'`, called outside a search, every run is out of scope; pass `agents='all'` or names instead.
 
@@ -497,9 +507,7 @@ class LogfireHistorySource:
 
 def _rank_rows(rows: list[dict[str, object]], terms: list[str], limit: int, context_lines: int) -> list[HistoryMatch]:
     runs = [
-        _Run(
-            str(row['span_id']), _str_or_none(row.get('conversation_id')), otel_to_messages(_json(row.get('messages')))
-        )
+        _Run(str(row['run_id']), _str_or_none(row.get('conversation_id')), otel_to_messages(_json(row.get('messages'))))
         for row in rows
     ]
     return _rank(runs, terms, limit, context_lines)
@@ -543,7 +551,7 @@ def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int
             HistoryMatch(
                 messages=run.messages[start:end],
                 conversation_id=run.conversation_id,
-                run_id=run.span_id,
+                run_id=run.run_id,
                 first_index=start,
             )
         )
