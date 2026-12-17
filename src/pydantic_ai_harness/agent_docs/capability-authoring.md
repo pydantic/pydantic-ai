@@ -393,7 +393,6 @@ Where the tracer comes from:
 - Record from `before_run` or the tool and model request hooks. `for_run` runs before the run's tracing
   settings are final and before its `invoke_agent` span opens, so it can use a tracer or content setting
   the run then drops. In a realtime session, `before_run` also runs before the session span opens.
-  `Skills` still records its scan from `for_run`; moving it is a follow-up.
 - Replayed work is not exported twice only on Temporal, and only from `wrap_run` on. DBOS and Prefect
   don't report replay to these helpers.
 

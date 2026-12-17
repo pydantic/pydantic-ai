@@ -443,9 +443,11 @@ Files that `FileSystem`'s `read_file` reads in place of `read_memory`, or that o
 | `memory.inject` | loading the store's snapshot before a run's first model request |
 | `memory.write`, `memory.read`, `memory.delete`, `memory.search` | the matching tool call, nested under core's tool span |
 
-Every span has `memory.backend` (the store class name), `memory.scope_hash` (a hash of the resolved scope), and `memory.outcome`; a failure adds `memory.exception_type`. Injection also records counts and flags such as `memory.files`, `memory.injected_chars`, and `memory.appended`, and the tool spans record sizes such as `memory.chars` and whether a call was a `memory.replayed` replay.
+Every span has `pydantic_ai.memory.backend` (the store class name), `pydantic_ai.memory.scope_hash` (a hash of the resolved scope), and `pydantic_ai.memory.outcome`, plus `pydantic_ai.capability.id` and `pydantic_ai.capability.namespace` (`memory`); a failure adds `pydantic_ai.memory.exception_type`. Injection also records counts and flags such as `pydantic_ai.memory.files`, `pydantic_ai.memory.injected_chars`, and `pydantic_ai.memory.appended`, and the tool spans record sizes such as `pydantic_ai.memory.chars` and whether a call was a `pydantic_ai.memory.replayed` replay.
 
-With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_scan flagged` span, and `memory.inject` gains `memory.main_withheld` (see [Security and provenance](#security-and-provenance)). `Memory` emits no events or callbacks and makes no model or network calls of its own. Store problems such as an invalid operation journal are logged through `logging`.
+A span whose operation raises is marked as an error with `error.type`, including a tool's `ModelRetry`, such as reading a file that doesn't exist; the error's message is recorded only when the run captures content. A snapshot load that fails without failing the run (`injection_errors='ignore'`) leaves `memory.inject` unmarked, with `pydantic_ai.memory.outcome='error'`.
+
+With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_scan flagged` span with `pydantic_ai.memory.artifact_scan.*` attributes, and `memory.inject` gains `pydantic_ai.memory.main_withheld` (see [Security and provenance](#security-and-provenance)). `Memory` emits no events or callbacks and makes no model or network calls of its own. Store problems such as an invalid operation journal are logged through `logging`.
 
 ## API reference
 

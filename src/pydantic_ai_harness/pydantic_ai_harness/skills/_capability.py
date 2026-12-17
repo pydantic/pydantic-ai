@@ -27,7 +27,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness._workspace import innermost_backend, require_workspace, secondary_workspace
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
-from pydantic_ai_harness.artifact_scanning._scanner import record_flagged
+from pydantic_ai_harness.artifact_scanning._scanner import ArtifactScanResult, record_flagged
 from pydantic_ai_harness.skills._loader import (
     DiscoveryBudget,
     DuplicateNames,
@@ -108,6 +108,21 @@ class _Skill(AbstractCapability[AgentDepsT]):
         return True
 
 
+class _FlaggedSkills(AbstractCapability[AgentDepsT]):
+    """Records each skill a scan kept out of the run, from `before_run`.
+
+    `Skills` finds them in `for_run`, which runs before the run's tracer and content setting are final.
+    """
+
+    def __init__(self, skills: Skills[AgentDepsT], scans: Sequence[ArtifactScanResult]) -> None:
+        self.skills = skills
+        self.scans = scans
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        for scan in self.scans:
+            record_flagged(ctx, self.skills, scan, action='skipped')
+
+
 @dataclass(init=False, repr=False)
 class Skills(AbstractCapability[AgentDepsT]):
     """Offer Agent Skill instructions from the run's workspace as deferred capabilities.
@@ -144,6 +159,8 @@ class Skills(AbstractCapability[AgentDepsT]):
     and no limit on how much it reads. Those limits apply only to `Coder`'s bundled default discovery, which
     confines libraries inside the working directory and limits how many skills and bytes one load reads.
     """
+
+    telemetry_namespace = 'skills'
 
     directories: tuple[str | Path, ...]
     """Skill-library paths in the workspace, read at the start of each run."""
@@ -474,9 +491,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         scanner = entry.source.scanner
         scanned = text[max(0, offset - _SCAN_OVERLAP) : end + _SCAN_OVERLAP]
         if scanner is not None and (scan := scanner.scan(scanned, source=f'skill:{skill}/{path}')).flagged:
-            record_flagged(
-                ctx.tracer, scan, artifact='skill', action='withheld', include_content=ctx.trace_include_content
-            )
+            record_flagged(ctx, self, scan, action='withheld')
             raise ModelRetry(f'{path!r} in skill {skill!r} was withheld: an artifact scan flagged it.')
         if end >= len(text):
             return window
@@ -499,16 +514,23 @@ class Skills(AbstractCapability[AgentDepsT]):
                 return CombinedCapability([])  # Leave workspace validation to Coder.
             require_workspace(ctx.workspace, 'Skills', ctx.messages)
         entries, skipped = await self._read(ctx.workspace)
-        self._report_skipped(ctx, entries, skipped)
-        return self._offer(entries, await _lowered(entries), ctx.run_id)
+        self._warn_skipped(entries, skipped)
+        flagged = [entry.scan for entry in skipped if entry.scan is not None]
+        return self._offer(entries, await _lowered(entries), ctx.run_id, flagged)
 
     def _offer(
-        self, entries: dict[str, _Entry], lowered: frozenset[str], run_id: str | None
+        self,
+        entries: dict[str, _Entry],
+        lowered: frozenset[str],
+        run_id: str | None,
+        flagged: Sequence[ArtifactScanResult],
     ) -> AbstractCapability[AgentDepsT]:
         """One deferred capability per `'operator'` skill, plus this capability's run copy for the `lowered` ones."""
         invocable = [entry for entry in entries.values() if entry.skill.model_invocable]
         trusted = [entry for entry in invocable if entry.skill.name not in lowered]
         offered: list[AbstractCapability[AgentDepsT]] = [_Skill[AgentDepsT](entry.skill) for entry in trusted]
+        if flagged:
+            offered.append(_FlaggedSkills[AgentDepsT](self, flagged))
         if self._toolset is not None and any(entry.source.read_files for entry in invocable):
             # The toolset built at construction, so a durable engine finds the one it registered.
             offered.append(Toolset(self._toolset))
@@ -577,19 +599,8 @@ class Skills(AbstractCapability[AgentDepsT]):
         run = self._runs.get(ctx.run_id) if ctx.run_id is not None else None
         return None if run is None else run._lowered_names
 
-    def _report_skipped(
-        self, ctx: RunContext[AgentDepsT], entries: dict[str, _Entry], skipped: tuple[SkippedSkill, ...]
-    ) -> None:
-        """Record each flagged skill on the run's trace and warn about each skipped `SKILL.md` or library path."""
-        for entry in skipped:
-            if entry.scan is not None:
-                record_flagged(
-                    ctx.tracer,
-                    entry.scan,
-                    artifact='skill',
-                    action='skipped',
-                    include_content=ctx.trace_include_content,
-                )
+    def _warn_skipped(self, entries: dict[str, _Entry], skipped: tuple[SkippedSkill, ...]) -> None:
+        """Warn about each skipped `SKILL.md` or library path, and what else the run should know about its skills."""
         advice = self._advice(tuple(entry.skill for entry in entries.values()))
         for message in (*(entry.message for entry in skipped), *advice):
             warnings.warn(message, UserWarning, stacklevel=3)
