@@ -426,6 +426,9 @@ def claim_run_work(func: Callable[_P, CoroutineType[Any, Any, _R]]) -> Callable[
             raise asyncio.CancelledError
         finally:
             claims.pop(task, None)
+            # An escaping exception's traceback keeps this frame alive: don't let it hold the task (and its scope,
+            # which references the task), or the task, which holds that exception, can only be freed by the gc.
+            del task, scope, work, claims
 
     return wrapper
 
