@@ -603,12 +603,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
         action, text = subject
         if not (self.protected_paths or self.protected_commands):
             return None
-        if action == 'command':
-            # Too long to check in reasonable time: it counts as protected.
-            if len(text) > COMMAND_LIMIT:
-                return ()
-            if (rule := matching_rule(self._protected_rules, text, posix=posix)) is not None:
-                return rule.command
+        if action == 'command' and (held := self._protected_command(text, posix=posix)) is not None:
+            return held
         if not self.protected_paths:
             return None
         durable = ctx.durability.active
@@ -630,6 +626,14 @@ class Permissions(AbstractCapability[AgentDepsT]):
             if found and command_names_variable(text, posix=posix):
                 return ()
         return () if found is None else tuple(found) or None
+
+    def _protected_command(self, text: str, *, posix: bool) -> tuple[()] | str | None:
+        """The one of `protected_commands` command `text` runs, `()` when it is too long to check, else `None`."""
+        # Too long to check in reasonable time: it counts as protected.
+        if len(text) > COMMAND_LIMIT:
+            return ()
+        rule = matching_rule(self._protected_rules, text, posix=posix)
+        return None if rule is None else rule.command
 
     def _mode_asks(
         self,
