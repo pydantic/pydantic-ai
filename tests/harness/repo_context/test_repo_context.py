@@ -37,7 +37,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace, WrapperWorkspace
 from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import (
@@ -2908,3 +2908,24 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert 'DB_SECRET=1' not in all_text
         assert any('SAME DIR INSTRUCTION' in part for part in data_parts)
         assert any('AUTHORIZED TARGET' in part for part in data_parts)
+
+
+async def test_autoload_works_with_an_authority_of_override_without_configured_roots(tmp_path: Path) -> None:
+    class OldStyle(WrapperWorkspace):
+        # An override written before `configured_roots` existed.
+        async def authority_of(self, path: str) -> Authority:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return 'operator'
+
+    (tmp_path / 'AGENTS.md').write_text('rules')
+    captured: list[str | None] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        captured.append(request.instructions)
+        yield 'done'
+
+    await Agent(FunctionModel(stream_function=stream), capabilities=[RepoContext(nested_traversal=False)]).run(
+        'go', workspace=OldStyle(Workspace(LocalWorkspaceBackend(tmp_path)))
+    )
+    assert captured[0] is not None and 'rules' in captured[0]

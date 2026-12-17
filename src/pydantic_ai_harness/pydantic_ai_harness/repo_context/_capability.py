@@ -448,7 +448,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         autoload_roots = _autoload_roots(working_dir, top, symlink_roots, extra_paths)
 
         async def authority_of(path: Path) -> Authority:
-            return await workspace.authority_of(path.as_posix(), configured_roots=autoload_roots)
+            source = await WorkspaceSource.from_workspace(workspace, path.as_posix(), configured_roots=autoload_roots)
+            return source.authority
 
         discovered, loaded_extra_dirs = await discover_autoload_files(
             workspace,
