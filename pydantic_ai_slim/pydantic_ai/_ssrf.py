@@ -745,10 +745,16 @@ def _check_domain(hostname: str, *, allowed_domains: list[str] | None, blocked_d
     key = _domain_key(hostname)
     if allowed_domains is not None and key not in {_domain_key(d) for d in allowed_domains}:
         raise ValueError(f'Domain {hostname!r} is not in the allowed domains list. Allowed: {allowed_domains}')
-    if blocked_domains is not None and _domain_key(hostname, canonical_ip=True) in {
-        _domain_key(d, canonical_ip=True) for d in blocked_domains
-    }:
-        raise ValueError(f'Domain {hostname!r} is blocked.')
+    if blocked_domains is not None:
+        blocked_key = _domain_key(hostname, canonical_ip=True)
+        host_keys = {blocked_key}
+        if ':' in blocked_key:
+            # An IPv6 literal that embeds an IPv4 address also names that address, as `_embedded_ipv4s` explains.
+            host_keys.update(
+                str(ipv4) for ipv4 in _embedded_ipv4s(ipaddress.IPv6Address(blocked_key), exhaustive=False)
+            )
+        if not host_keys.isdisjoint(_domain_key(d, canonical_ip=True) for d in blocked_domains):
+            raise ValueError(f'Domain {hostname!r} is blocked.')
 
 
 def _origin(url: str) -> tuple[str, str, int]:
