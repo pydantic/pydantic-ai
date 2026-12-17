@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import types
@@ -40,6 +41,9 @@ with try_import() as imports_successful:
 
     from pydantic_ai._cli import (
         CustomAutoSuggest,
+        _load_mcp_toolsets_for_cli,  # pyright: ignore[reportPrivateUsage]
+        _print_clai_intro,  # pyright: ignore[reportPrivateUsage]
+        _run_chat_command,  # pyright: ignore[reportPrivateUsage]
         ask_agent,
         cli,
         cli_agent,
@@ -946,6 +950,46 @@ def test_handle_slash_command_usage_unknown_option_with_markup():
         False,
     )
     assert io.getvalue() == snapshot('Unknown `/usage` option `/usage---foo[/bar]`\n')
+
+
+def test_load_mcp_toolsets_for_cli_markup_config_path_prints_literally():
+    # A markup-shaped config path (and the loader error naming it) must print literally, not raise MarkupError.
+    io = StringIO()
+    assert _load_mcp_toolsets_for_cli('missing[/foo].json', Console(file=io, force_terminal=False, width=200)) is None
+    assert 'missing[/foo].json' in io.getvalue()
+
+
+def test_run_chat_command_agent_load_markup_prints_literally():
+    # A markup-shaped `--agent` value must print literally instead of crashing the friendly-error path.
+    io = StringIO()
+    args = argparse.Namespace(agent='missing[/foo]', mcp_config=None, model=None)
+    assert _run_chat_command(args, Console(file=io, force_terminal=False, width=200), 'clai', 'test', 'clai') == 1
+    assert 'missing[/foo]' in io.getvalue()
+
+
+def test_run_chat_command_model_init_markup_prints_literally():
+    # A markup-shaped `--model` value (and the `UserError` naming it) must print literally, not raise MarkupError.
+    io = StringIO()
+    args = argparse.Namespace(agent=None, mcp_config=None, model='potato[/foo]')
+    assert _run_chat_command(args, Console(file=io, force_terminal=False, width=200), 'clai', 'test', 'clai') == 1
+    assert 'potato[/foo]' in io.getvalue()
+
+
+def test_print_clai_intro_markup_agent_and_model_print_literally():
+    # Markup-shaped agent path and model name in the intro line must print literally, not raise MarkupError.
+    io = StringIO()
+    console = Console(file=io, force_terminal=False, width=200)
+    agent = Agent(TestModel())
+    _print_clai_intro(
+        console, agent, 'clai', 'model[/foo]', agent_path='agent[/bar]', model_arg_set=True, toolsets=None
+    )
+    _print_clai_intro(
+        console, agent, 'clai', 'model[/foo]', agent_path='agent[/bar]', model_arg_set=False, toolsets=None
+    )
+    _print_clai_intro(console, agent, 'clai', 'model[/foo]', agent_path=None, model_arg_set=False, toolsets=None)
+    rendered = io.getvalue()
+    assert 'agent[/bar]' in rendered
+    assert 'model[/foo]' in rendered
 
 
 def test_handle_slash_command_usage_not_a_flag():

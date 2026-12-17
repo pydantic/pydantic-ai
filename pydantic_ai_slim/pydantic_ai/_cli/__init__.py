@@ -373,7 +373,7 @@ def _load_mcp_toolsets_for_cli(config_path: str, console: Console) -> Sequence[A
     # `OSError` rather than `FileNotFoundError`: a path that exists but can't be read as a file
     # (a directory, or one without read permission) raises a sibling `OSError` subclass.
     except (OSError, ValidationError, ValueError) as e:
-        console.print(f'[red]Error: Could not load MCP config from {config_path}:\n{e}[/red]')
+        console.print(f'[red]Error: Could not load MCP config from {escape(config_path)}:\n{escape(str(e))}[/red]')
         return None
 
 
@@ -385,7 +385,7 @@ def _run_chat_command(
     if args.agent:
         loaded = load_agent(args.agent)
         if loaded is None:
-            console.print(f'[red]Error: Could not load agent from {args.agent}[/red]')
+            console.print(f'[red]Error: Could not load agent from {escape(args.agent)}[/red]')
             return 1
         agent = loaded
 
@@ -400,7 +400,9 @@ def _run_chat_command(
         try:
             agent.model = infer_model(args.model or default_model)
         except UserError as e:
-            console.print(f'Error initializing [magenta]{args.model}[/magenta]:\n[red]{e}[/red]')
+            console.print(
+                f'Error initializing [magenta]{escape(str(args.model))}[/magenta]:\n[red]{escape(str(e))}[/red]'
+            )
             return 1
 
     model_name = agent.model if isinstance(agent.model, str) else agent.model.model_id
@@ -444,13 +446,13 @@ def _print_clai_intro(
         _print_intro(console, agent, agent_path=agent_path, toolsets=toolsets)
     elif agent_path and model_arg_set:
         console.print(
-            f'{name_version} using custom agent [magenta]{agent_path}[/magenta] with [magenta]{model_name}[/magenta]',
+            f'{name_version} using custom agent [magenta]{escape(agent_path)}[/magenta] with [magenta]{escape(model_name)}[/magenta]',
             highlight=False,
         )
     elif agent_path:
-        console.print(f'{name_version} using custom agent [magenta]{agent_path}[/magenta]', highlight=False)
+        console.print(f'{name_version} using custom agent [magenta]{escape(agent_path)}[/magenta]', highlight=False)
     else:
-        console.print(f'{name_version} with [magenta]{model_name}[/magenta]', highlight=False)
+        console.print(f'{name_version} with [magenta]{escape(model_name)}[/magenta]', highlight=False)
 
 
 async def run_chat(
