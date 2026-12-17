@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from pathlib import Path
 from typing import Literal
 
+import anyio.lowlevel
 import pytest
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
@@ -16,10 +17,26 @@ from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, FunctionToolset, ToolAnnotations
 from pydantic_ai.capabilities import Capability
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolResultSource,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.tools import ToolDefinition
-from pydantic_ai_harness.background_tools import BackgroundTools, RunningCall, RunningCalls
+from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
+from pydantic_ai_harness.background_tools import (
+    BackgroundCallCompletion,
+    BackgroundToolResultPart,
+    BackgroundTools,
+    RunningCall,
+    RunningCalls,
+)
 from pydantic_ai_harness.sub_agents import DelegationTask, SubAgents
 from pydantic_ai_pax.app import create_stock_agent, open_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
@@ -28,7 +45,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnStart, prepare_plugin
 from pydantic_ai_pax.runtime.session import agent_capabilities
-from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import BackgroundCandidate, PickerRequest, Tasks
 from pydantic_ai_pax.ui.menus.background_picker import BACKGROUND_ALL, build_background_menu, open_background_picker
 from pydantic_ai_pax.ui.rendering import theme
@@ -57,7 +74,7 @@ class _StubCalls(RunningCalls):
         self.accept = accept
         self.requested: list[str] = []
 
-    def live(self) -> tuple[RunningCall, ...]:
+    def live(self, *, conversation_id: str | None = None) -> tuple[RunningCall, ...]:
         return tuple(RunningCall(cid, name, bg) for cid, name, bg in self.entries)
 
     def background(self, call: RunningCall) -> bool:
@@ -1022,7 +1039,7 @@ async def test_picker_does_not_promote_replacement_when_call_id_is_reused(
     ui, _ = _tasks_with(calls=calls)
 
     async with agent:
-        run_task = asyncio.create_task(agent.run('start'))
+        run_task = asyncio.create_task(agent.run('start', conversation_id='root'))
         await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
         await asyncio.wait_for(other_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
         initial = ui.background_candidates()
@@ -1120,3 +1137,405 @@ def test_tool_call_id_and_name_control_bytes_are_escaped_in_picker_and_panel() -
     assert '\n' not in tool_row
     assert '\x1b[31m' not in tool_row
     assert '\x1b[2J' not in tool_row
+
+
+async def _wait_for_condition(shell: SessionRuntime[None, str], predicate: object) -> None:
+    assert callable(predicate)
+    matched = asyncio.Event()
+
+    def _check() -> None:
+        if predicate():
+            matched.set()
+
+    unsubscribe = shell.process.live.subscribe(_check)
+    try:
+        _check()
+        await asyncio.wait_for(matched.wait(), timeout=READINESS_WAIT_TIMEOUT)
+    finally:
+        unsubscribe()
+
+
+def _bg_result_parts(messages: list[ModelMessage]) -> list[BackgroundToolResultPart]:
+    return [
+        part
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, BackgroundToolResultPart)
+    ]
+
+
+def _saw_bg_tool_result(messages: list[ModelMessage], tool_name: str) -> bool:
+    needle = f'<tool_result tool_name="{tool_name}"'
+    return any(
+        isinstance(part, BackgroundToolResultPart) and part.tool_name == tool_name or needle in str(part)
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+    )
+
+
+async def test_ctrl_b_frees_turn_runs_queued_prompt_before_tool_finishes_and_delivers_once(tmp_path: Path) -> None:
+    """Ctrl+B frees the turn so queued prompts run before the slow tool finishes, then wakes with the result once."""
+    slow_started = asyncio.Event()
+    release_slow = asyncio.Event()
+    quick_answered = asyncio.Event()
+    automated_answered = asyncio.Event()
+    invocations = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if _saw_bg_tool_result(messages, 'slow_tool'):
+            automated_answered.set()
+            yield 'got-bg-result'
+            return
+        user_texts = [
+            str(part.content)
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        if user_texts and user_texts[-1] == 'answer quickly':
+            quick_answered.set()
+            yield 'quick-answer'
+            return
+        if any(
+            isinstance(part, ToolReturnPart) and 'running in background' in str(part.content)
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+        ):
+            yield 'continuing-while-bg'
+            return
+        yield {0: DeltaToolCall(name='slow_tool', json_args='{}', tool_call_id='call_slow_1')}
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def slow_tool() -> str:
+        nonlocal invocations
+        invocations += 1
+        slow_started.set()
+        await release_slow.wait()
+        return 'slow-tool-value'
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=Settings(model=None, permissions='full', code_mode=False, busy_delivery='after-turn'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    shell.shown_in(None)
+    assert shell.can_wake is True
+    cid = shell.session.summary.id
+
+    async def drive() -> None:
+        shell.send_input('start slow')
+        await asyncio.wait_for(slow_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        # Queue a follow-up prompt while slow_tool is running, then background slow_tool with Ctrl+B.
+        shell.send_input('answer quickly')
+        assert shell.tasks.promote() == 'Moved `slow_tool` to background.'
+        # Repeated Ctrl+B is harmless once already moved to background.
+        assert shell.tasks.promote() == 'No foreground tasks. /tasks opens the task inspector.'
+
+        # Queued prompt MUST complete BEFORE slow_tool is released.
+        await asyncio.wait_for(quick_answered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await _wait_for_condition(shell, lambda: not shell.handling and not shell.turning)
+        assert not release_slow.is_set()
+        assert invocations == 1
+        assert shell.tasks.running() is True
+        assert shell.tasks.tools_busy(cid) is True
+        assert shell.background_running() is True
+        assert shell.idle is False
+        assert _bg_result_parts(shell.session.messages) == []
+
+        # Now let slow_tool finish while idle: automated wake-up delivers BackgroundToolResultPart once.
+        release_slow.set()
+        await asyncio.wait_for(automated_answered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await _wait_for_condition(shell, lambda: shell.idle)
+        shell.send_input('/exit')
+
+    async with shell.process, agent:
+        driver = asyncio.create_task(drive())
+        reason = await asyncio.wait_for(shell.loop(), timeout=READINESS_WAIT_TIMEOUT)
+        await asyncio.wait_for(driver, timeout=READINESS_WAIT_TIMEOUT)
+    await shell.close(reason)
+
+    assert reason == 'exit'
+    assert invocations == 1
+    bg_parts = _bg_result_parts(shell.session.messages)
+    assert len(bg_parts) == 1
+    assert bg_parts[0].tool_name == 'slow_tool'
+    assert bg_parts[0].tool_call_id == 'call_slow_1'
+    assert 'slow-tool-value' in str(bg_parts[0].content)
+    # Automated follow-up did not fabricate a UserPromptPart.
+    user_prompts = [
+        str(part.content)
+        for msg in shell.session.messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    assert user_prompts == ['start slow', 'answer quickly']
+    assert shell.tasks.running() is False
+    assert shell.tasks.waiting(cid) is False
+    assert shell.tasks.tools_busy(cid) is False
+
+
+async def test_detached_tool_switch_delete_close_and_queue_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Conversation switch isolates results, delete/close cancel live tools, and queue handles edge cases."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cleaned_up = asyncio.Event()
+    woken_delivered = asyncio.Event()
+    mode = 'finish'
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        call_id = f'call_{mode}'
+        called_this_mode = any(
+            isinstance(part, ToolReturnPart) and part.tool_call_id == call_id
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+        )
+        if mode == 'finish' and _saw_bg_tool_result(messages, 'slow_tool'):
+            woken_delivered.set()
+            yield 'saw-bg'
+            return
+        if called_this_mode:
+            yield 'bg-started'
+            return
+        user_texts = [
+            str(part.content)
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        if user_texts and user_texts[-1] == 'plain':
+            yield 'plain-reply'
+            return
+        yield {0: DeltaToolCall(name='slow_tool', json_args='{}', tool_call_id=call_id)}
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def slow_tool() -> str:
+        started.set()
+        try:
+            await release.wait()
+            return 'finished-value'
+        finally:
+            cleaned_up.set()
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=Settings(model=None, permissions='full', code_mode=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    shell.shown_in(None)
+
+    async with shell.process, agent:
+        # 1. Start slow_tool in conv_1, background it, switch to conv_2 before it finishes.
+        conv_1 = shell.session.summary.id
+
+        async def promote_once() -> str:
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            return shell.tasks.promote()
+
+        promote_task = asyncio.create_task(promote_once())
+        out_1 = await shell.run_turn(TurnStart(text='run slow'))
+        assert out_1.outcome == 'completed', out_1.error
+        assert (
+            await asyncio.wait_for(promote_task, timeout=READINESS_WAIT_TIMEOUT) == 'Moved `slow_tool` to background.'
+        )
+
+        await shell.session.clear()
+        conv_2 = shell.session.summary.id
+        assert conv_2 != conv_1
+
+        # Tool finishes while viewing conv_2: queued for conv_1, NOT delivered in conv_2.
+        release.set()
+        await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not shell.tasks.waiting(conv_1):
+                await anyio.lowlevel.checkpoint()
+        assert shell.tasks.waiting(conv_1) is True
+        assert shell.tasks.waiting(conv_2) is False
+        out_2 = await shell.run_turn(TurnStart(text='plain'))
+        assert out_2.outcome == 'completed', out_2.error
+        assert _bg_result_parts(shell.session.messages) == []
+
+        # Resume conv_1 -> wakes and automated turn delivers conv_1's pending result.
+        await shell.session.resume(conv_1)
+        assert shell.tasks.waiting(conv_1) is True
+        out_auto = await shell.run_turn(TurnStart(text='', automated=True))
+        assert out_auto.outcome == 'completed', out_auto.error
+        assert woken_delivered.is_set()
+        assert len(_bg_result_parts(shell.session.messages)) == 1
+        assert shell.tasks.waiting(conv_1) is False
+
+        # 2. Delete conversation cancels live detached tool for that conversation.
+        mode = 'del'
+        started.clear()
+        release.clear()
+        cleaned_up.clear()
+        promote_del = asyncio.create_task(promote_once())
+        assert (await shell.run_turn(TurnStart(text='run slow'))).outcome == 'completed'
+        assert await asyncio.wait_for(promote_del, timeout=READINESS_WAIT_TIMEOUT) == 'Moved `slow_tool` to background.'
+        await shell.session.deleted(conv_1)
+        await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert shell.tasks.running() is False
+        assert shell.tasks.waiting(conv_1) is False
+
+        # 3. Session close cancels and drains still-running detached tool.
+        mode = 'close'
+        started.clear()
+        release.clear()
+        cleaned_up.clear()
+        promote_close = asyncio.create_task(promote_once())
+        assert (await shell.run_turn(TurnStart(text='run slow'))).outcome == 'completed'
+        assert await asyncio.wait_for(promote_close, timeout=READINESS_WAIT_TIMEOUT) == (
+            'Moved `slow_tool` to background.'
+        )
+
+    await shell.close('exit')
+    assert cleaned_up.is_set()
+    assert shell.tasks.running() is False
+
+    # 4. Direct unit coverage for `_DetachedToolQueue` & `BackgroundToolReports` edge branches.
+    wakes: list[str] = []
+    ui = Tasks(
+        console=Console(file=io.StringIO()),
+        conversation_id=lambda: 'c1',
+        directory=None,
+        detach_tools=True,
+        can_wake=lambda: True,
+        wake_session=lambda: wakes.append('woke'),
+    )
+    queue = ui._tool_queue  # pyright: ignore[reportPrivateUsage]
+    part = BackgroundToolResultPart(
+        content='ok',
+        source=ToolResultSource(tool_name='slow', tool_call_id='call-q'),
+        tool_name='slow',
+        tool_call_id='call-q',
+    )
+    comp = BackgroundCallCompletion(
+        call_id='call-q', tool_name='slow', run_id='r1', conversation_id='c1', outcome='ok', part=part
+    )
+    # Closed-queue deliver returns None -> keeps item pending without waking.
+    queue.record(comp)
+    assert wakes == ['woke']
+    with queue.receiving(conversation_id='c1', deliver=lambda p, pr: None, dequeue=lambda eid: False):
+        pass
+    assert queue.waiting('c1') is True
+    assert len(wakes) == 1
+
+    # Failed run re-queues unacknowledged in-flight item without waking.
+    dequeued: list[str] = []
+    with pytest.raises(RuntimeError, match='boom'):
+        with queue.receiving(
+            conversation_id='c1',
+            deliver=lambda p, pr: 'enq-1',
+            dequeue=lambda eid: (dequeued.append(eid), True)[1],
+        ):
+            raise RuntimeError('boom')
+    assert queue.waiting('c1') is True
+    assert len(wakes) == 1
+
+    # Successful run where completion arrived mid-turn but wasn't drained -> wakes on exit.
+    comp2 = BackgroundCallCompletion(
+        call_id='call-q2', tool_name='slow', run_id='r1', conversation_id='c1', outcome='ok', part=part
+    )
+    with queue.receiving(conversation_id='c1', deliver=lambda p, pr: 'enq-2', dequeue=lambda eid: True):
+        queue.acknowledge('enq-2')
+        queue.acknowledge('unknown-enq')
+        # Duplicate of already-delivered completion is ignored.
+        queue.record(comp)
+        assert queue.waiting('c1') is False
+        queue.record(comp2)
+    assert wakes == ['woke', 'woke']
+    assert queue.waiting('c1') is True
+
+    # Clear with matching in-flight item dequeues it; clear(conversation_id=None) clears everything.
+    with queue.receiving(
+        conversation_id='c1',
+        deliver=lambda p, pr: 'enq-3',
+        dequeue=lambda eid: (dequeued.append(eid), True)[1],
+    ):
+        queue.clear(conversation_id='other')
+        assert dequeued == []
+        queue.clear(conversation_id='c1')
+        assert dequeued == ['enq-3']
+    # Nested receivers: inner exit leaves outer receiver and its in-flight entries intact.
+    queue.record(comp2)
+    with queue.receiving(conversation_id='c1', deliver=lambda p, pr: 'outer-enq', dequeue=lambda eid: True):
+        with queue.receiving(conversation_id='c1', deliver=lambda p, pr: 'inner-enq', dequeue=lambda eid: True):
+            pass
+        assert queue.waiting('c1') is False
+        queue.acknowledge('outer-enq')
+    queue.clear()
+    # `wake_if_waiting` when empty is a no-op; `aclose_tools`/`clear_tools` when `calls` is None are no-ops.
+    ui.wake_if_waiting()
+    ui_no_calls, _ = _tasks_with(None)
+    await ui_no_calls.aclose_tools()
+    await ui_no_calls.clear_tools(conversation_id='c1')
+
+    # `BackgroundToolReports` pause (`DeferredToolRequests`) and `UserError` on closed `ctx.enqueue`.
+    async def _pause_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='need_approval', json_args='{}', tool_call_id='a1')}
+
+    pause_agent = Agent(
+        FunctionModel(stream_function=_pause_stream),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[ui.tool_reports()],
+    )
+
+    @pause_agent.tool_plain(requires_approval=True)
+    def need_approval() -> str:
+        return 'approved'  # pragma: no cover
+
+    comp_pause = BackgroundCallCompletion(
+        call_id='call-pause', tool_name='slow', run_id='r2', conversation_id='c1', outcome='ok', part=part
+    )
+    res_pause = await pause_agent.run('pause', conversation_id='c1')
+    assert isinstance(res_pause.output, DeferredToolRequests)
+
+    # A run whose queue raises `UserError` on `enqueue` keeps the completion pending without waking.
+    queue.record(comp_pause)
+
+    def _refuse_enqueue(self: RunContext[object], *args: object, **kwargs: object) -> str:
+        raise UserError('run ended')
+
+    async def _ok_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'ok'
+
+    plain_agent = Agent(
+        FunctionModel(stream_function=_ok_stream),
+        capabilities=[ui.tool_reports()],
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(RunContext, 'enqueue', _refuse_enqueue)
+        res_closed = await plain_agent.run('hi', conversation_id='c1')
+        assert res_closed.output == 'ok'
+    assert queue.waiting('c1') is True
+    queue.clear()

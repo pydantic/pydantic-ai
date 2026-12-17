@@ -4,9 +4,9 @@ import asyncio
 import copy
 import logging
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Generator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -29,8 +29,12 @@ from pydantic_ai import (
     _utils,
 )
 from pydantic_ai._context_size import context_tokens
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import FunctionToolCallEvent, ModelMessage, ModelResponse
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, WrapRunHandler, on_event
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import EnqueuedMessagesEvent, FunctionToolCallEvent, ModelMessage, ModelResponse
+from pydantic_ai.output import PendingModelResponse
+from pydantic_ai.run import AgentRunResult
+from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -41,7 +45,12 @@ from pydantic_ai.workspaces import (
     WorkspaceError,
 )
 from pydantic_ai.workspaces.workspace import workspace_layers
-from pydantic_ai_harness.background_tools import RunningCall, RunningCalls
+from pydantic_ai_harness.background_tools import (
+    BackgroundCallCompletion,
+    BackgroundToolResultPart,
+    RunningCall,
+    RunningCalls,
+)
 from pydantic_ai_harness.coder import MAX_IMAGE_SIDE
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.step_persistence import StepStore
@@ -66,6 +75,7 @@ from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_graph import End
 
 PromptTask = Callable[[DelegationTask, str], Coroutine[object, object, object]]
 """Runs a finished task again with the user's message, apart from the conversation, for `Tasks.prompt`."""
@@ -345,6 +355,166 @@ def _nothing_backgrounded(candidates: Sequence[BackgroundCandidate]) -> str:
     return 'No foreground tasks. /tasks opens the task inspector.'
 
 
+_ToolPriority = Literal['asap', 'when_idle']
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ToolReceiver:
+    deliver: Callable[[BackgroundToolResultPart, _ToolPriority], str | None]
+    dequeue: Callable[[str], bool]
+
+
+class _DetachedToolQueue:
+    """Per-conversation queue delivering detached Ctrl+B tool results into runs and waking idle sessions."""
+
+    def __init__(
+        self,
+        *,
+        conversation_id: Callable[[], str],
+        can_wake: Callable[[], bool],
+        wake: Callable[[], None],
+    ) -> None:
+        self._conversation_id = conversation_id
+        self._can_wake = can_wake
+        self._wake = wake
+        self._pending: dict[str, list[BackgroundCallCompletion]] = {}
+        self._receivers: dict[str, list[_ToolReceiver]] = {}
+        self._in_flight: dict[str, tuple[str, BackgroundCallCompletion, _ToolReceiver]] = {}
+        self._delivered: set[tuple[str | None, str]] = set()
+
+    def record(self, completion: BackgroundCallCompletion) -> None:
+        if completion.part is None:
+            return
+        if (completion.run_id, completion.call_id) in self._delivered:
+            return
+        cid = completion.conversation_id or self._conversation_id()
+        self._pending.setdefault(cid, []).append(completion)
+        if not self._receivers.get(cid):
+            self._wake_if_active(cid)
+
+    def waiting(self, conversation_id: str) -> bool:
+        return bool(self._pending.get(conversation_id))
+
+    def wake_if_waiting(self) -> None:
+        cid = self._conversation_id()
+        if self._pending.get(cid):
+            self._wake_if_active(cid)
+
+    def clear(self, *, conversation_id: str | None = None) -> None:
+        if conversation_id is None:
+            self._pending.clear()
+        else:
+            self._pending.pop(conversation_id, None)
+        for enqueue_id, (cid, _, receiver) in list(self._in_flight.items()):
+            if conversation_id is None or cid == conversation_id:
+                del self._in_flight[enqueue_id]
+                receiver.dequeue(enqueue_id)
+
+    @contextmanager
+    def receiving(
+        self,
+        *,
+        conversation_id: str | None,
+        deliver: Callable[[BackgroundToolResultPart, _ToolPriority], str | None],
+        dequeue: Callable[[str], bool],
+    ) -> Generator[None]:
+        cid = conversation_id or self._conversation_id()
+        receiver = _ToolReceiver(deliver=deliver, dequeue=dequeue)
+        self._receivers.setdefault(cid, []).append(receiver)
+        failed = False
+        queue_closed = False
+        try:
+            queue_closed = not self._drain_pending(cid, receiver, priority='asap')
+            yield
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            self._unregister(cid, receiver)
+            self._requeue_unacknowledged(receiver)
+            if not failed and not queue_closed and not self._receivers.get(cid) and self._pending.get(cid):
+                self._wake_if_active(cid)
+
+    def drain_when_idle(self, conversation_id: str | None) -> None:
+        cid = conversation_id or self._conversation_id()
+        stack = self._receivers.get(cid)
+        if stack and self._pending.get(cid):
+            self._drain_pending(cid, stack[-1], priority='when_idle')
+
+    def acknowledge(self, enqueue_id: str) -> None:
+        acked = self._in_flight.pop(enqueue_id, None)
+        if acked is not None:
+            _, completion, _ = acked
+            self._delivered.add((completion.run_id, completion.call_id))
+
+    def _drain_pending(self, conversation_id: str, receiver: _ToolReceiver, *, priority: _ToolPriority) -> bool:
+        queued = self._pending.pop(conversation_id, [])
+        for index, completion in enumerate(queued):
+            assert completion.part is not None
+            enqueue_id = receiver.deliver(completion.part, priority)
+            if enqueue_id is None:
+                self._pending[conversation_id] = [*queued[index:], *self._pending.get(conversation_id, [])]
+                return False
+            self._in_flight[enqueue_id] = (conversation_id, completion, receiver)
+        return True
+
+    def _unregister(self, conversation_id: str, receiver: _ToolReceiver) -> None:
+        stack = self._receivers[conversation_id]
+        del stack[max(index for index, registered in enumerate(stack) if registered is receiver)]
+        if not stack:
+            del self._receivers[conversation_id]
+
+    def _requeue_unacknowledged(self, receiver: _ToolReceiver) -> None:
+        by_conversation: dict[str, list[BackgroundCallCompletion]] = {}
+        for enqueue_id, (cid, completion, owner) in list(self._in_flight.items()):
+            if owner is receiver:
+                del self._in_flight[enqueue_id]
+                by_conversation.setdefault(cid, []).append(completion)
+        for cid, items in by_conversation.items():
+            self._pending[cid] = [*items, *self._pending.get(cid, [])]
+
+    def _wake_if_active(self, conversation_id: str) -> None:
+        if conversation_id == self._conversation_id() and self._can_wake():
+            self._wake()
+
+
+@dataclass(kw_only=True)
+class BackgroundToolReports(AbstractCapability[object]):
+    """Deliver finished detached Ctrl+B background tool results into a run via core's queued-message seam."""
+
+    queue: _DetachedToolQueue = field(repr=False)
+    id: str | None = None
+
+    async def after_node_run(
+        self,
+        ctx: RunContext[object],
+        *,
+        node: 'AgentNode[object]',
+        result: 'NodeResult[object]',
+    ) -> 'NodeResult[object]':
+        if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
+            self.queue.drain_when_idle(ctx.conversation_id)
+        return result
+
+    @on_event(EnqueuedMessagesEvent)
+    async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
+        self.queue.acknowledge(event.enqueue_id)
+
+    async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        def deliver(part: BackgroundToolResultPart, priority: _ToolPriority) -> str | None:
+            try:
+                return ctx.enqueue(part, priority=priority)
+            except UserError:
+                return None
+
+        with self.queue.receiving(
+            conversation_id=ctx.conversation_id,
+            deliver=deliver,
+            dequeue=ctx.dequeue,
+        ):
+            return await handler()
+
+
 class Tasks:
     """One session's view of the process's tasks, and the `TaskCatalog` plugins reach as `host.tasks`.
 
@@ -367,6 +537,9 @@ class Tasks:
         task_renderers: Callable[[], Sequence[TaskRenderer]] = lambda: (),
         delegate_tool: Callable[[], str] = lambda: SubAgents.tool_name,
         calls: RunningCalls | None = None,
+        detach_tools: bool = False,
+        can_wake: Callable[[], bool] = lambda: False,
+        wake_session: Callable[[], None] | None = None,
         request_picker: Callable[[], PickerRequest] | None = None,
     ) -> None:
         """`fire` tells plugins about the current conversation's tasks, while `listening` says one handles them.
@@ -387,7 +560,13 @@ class Tasks:
         self.show_task_models = show_task_models
         self.task_renderers = task_renderers
         self.delegate_tool = delegate_tool
-        self.calls = calls
+        self._tool_queue = _DetachedToolQueue(
+            conversation_id=conversation_id,
+            can_wake=can_wake,
+            wake=wake_session or (lambda: None),
+        )
+        self._tool_reports = BackgroundToolReports(queue=self._tool_queue)
+        self.calls = RunningCalls(on_complete=self._on_tool_complete) if calls is None and detach_tools else calls
         self.request_picker = request_picker
         self._pending_rows: dict[str, DelegationStartedEvent] = {}
         """Start rows held until their child names its model, by task ID."""
@@ -444,8 +623,39 @@ class Tasks:
         return record.status == 'running' and starter is self
 
     def running(self) -> bool:
-        """Whether a task of this session still runs."""
-        return any(self.runs(record) for record in self.owner.records.values())
+        """Whether a task or detached backgrounded tool call of this session still runs."""
+        return any(self.runs(record) for record in self.owner.records.values()) or any(
+            call.backgrounded for call in self._live_tools()
+        )
+
+    def _on_tool_complete(self, completion: BackgroundCallCompletion) -> None:
+        self._tool_queue.record(completion)
+
+    def tool_reports(self) -> BackgroundToolReports:
+        """The run capability delivering finished detached Ctrl+B tool results."""
+        return self._tool_reports
+
+    def wake_if_waiting(self) -> None:
+        """Wake the active conversation when finished detached tool results await delivery."""
+        self._tool_queue.wake_if_waiting()
+
+    def tools_busy(self, conversation_id: str) -> bool:
+        """Whether a backgrounded tool call of `conversation_id` still runs or awaits result delivery."""
+        return self._tool_queue.waiting(conversation_id) or any(
+            call.backgrounded for call in self._live_tools(conversation_id=conversation_id)
+        )
+
+    async def aclose_tools(self) -> None:
+        """Cancel and drain any detached backgrounded tool calls and clear pending notices."""
+        if self.calls is not None:
+            await self.calls.aclose()
+        self._tool_queue.clear()
+
+    async def clear_tools(self, *, conversation_id: str) -> None:
+        """Cancel detached backgrounded tool calls for `conversation_id` and drop their pending notices."""
+        if self.calls is not None:
+            await self.calls.aclose(conversation_id=conversation_id)
+        self._tool_queue.clear(conversation_id=conversation_id)
 
     async def observe(self, update: DelegationTaskEvent) -> None:
         """What the owner tells the router, which reaches this view when it holds the task's conversation."""
@@ -535,9 +745,11 @@ class Tasks:
         )
 
     def waiting(self, conversation_id: str) -> bool:
-        """Whether the main run of `conversation_id` has a task report to read, or a task question to answer."""
+        """Whether the main run of `conversation_id` has a task report, task question, or tool result to read."""
         return bool(
-            self.owner.reports(conversation_id=conversation_id) or self.owner.questions(conversation_id=conversation_id)
+            self.owner.reports(conversation_id=conversation_id)
+            or self.owner.questions(conversation_id=conversation_id)
+            or self._tool_queue.waiting(conversation_id)
         )
 
     def _for_main_run(self, record: DelegationTask) -> bool:
@@ -571,12 +783,13 @@ class Tasks:
             if r.status == 'running' and not r.background and r.parent_id is None and r.id not in self._prompts
         ]
 
-    def _live_tools(self) -> list[RunningCall]:
-        """Running tool calls tracked by `self.calls`, excluding the delegation tool `self.owner` owns."""
+    def _live_tools(self, *, conversation_id: str | None = None) -> list[RunningCall]:
+        """Running tool calls tracked by `self.calls` for `conversation_id`, excluding `self.owner`'s delegation tool."""
         if self.calls is None:
             return []
         delegate_name = self.delegate_tool()
-        return [call for call in self.calls.live() if call.tool_name != delegate_name]
+        target = self.conversation_id() if conversation_id is None else conversation_id
+        return [call for call in self.calls.live(conversation_id=target) if call.tool_name != delegate_name]
 
     def _foreground_tools(self) -> list[RunningCall]:
         """Eligible foreground tool calls that Ctrl+B can move to the background."""

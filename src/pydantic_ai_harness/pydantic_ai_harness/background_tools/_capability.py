@@ -386,6 +386,89 @@ class _SettledCount:
         self._event = anyio.Event()
 
 
+_DetachedOutcome = tuple[
+    Literal['ok', 'failed', 'cancelled', 'error'],
+    BackgroundToolResultPart | None,
+    BaseException | None,
+]
+
+
+async def _run_detached_call(
+    ctx: RunContext[Any],
+    call: ToolCallPart,
+    adopted: _TrackedCall,
+) -> _DetachedOutcome:
+    """Run an adopted foreground call detached from its originating run and return its outcome."""
+    task_id = call.tool_call_id
+    tool_name = call.tool_name
+    execute = partial(_execute_traced, ctx, call, adopted.scoped.result)
+    outcome: _DetachedOutcome = ('cancelled', None, None)
+
+    async def _call() -> None:
+        nonlocal outcome
+        _backgrounded_call.set(call)
+        try:
+            result = await execute()
+        except (*_RETRIED_ERRORS, *_FAILED_ERRORS) as exc:
+            if isinstance(exc, ToolRetryError) and ctx.tool_manager is not None:  # pragma: no branch
+                ctx.tool_manager.failed_tools.discard(tool_name)
+            outcome = ('failed', _format_background_failure(tool_name, task_id, exc), None)
+        except anyio.get_cancelled_exc_class():
+            outcome = ('cancelled', None, None)
+        except Exception as exc:
+            part = make_background_result(tool_name, task_id, f'Tool failed with {type(exc).__name__}.', failed=True)
+            outcome = ('error', part, exc)
+        else:
+            outcome = ('ok', _format_background_result(tool_name, task_id, result), None)
+
+    try:
+        await _run_call(ctx, _call)
+    finally:
+        if not adopted.scoped.task.done():  # pragma: no cover -- only if cancelled before `_call` awaits
+            await cancel_and_drain(adopted.scoped.task)
+    return outcome
+
+
+def _finish_detached_task(
+    calls: RunningCalls,
+    ctx: RunContext[Any],
+    call: ToolCallPart,
+    adopted: _TrackedCall,
+    work: InFlightWork[None],
+    on_complete: Callable[[BackgroundCallCompletion], None],
+    done_task: asyncio.Task[_DetachedOutcome],
+) -> None:
+    _detached_tasks(calls).pop(done_task, None)
+    if not adopted.scoped.task.done():  # pragma: no cover -- safety net if task cancelled before first await
+        adopted.scoped.task.cancel()
+    _untrack_call(calls, adopted)
+    if done_task.cancelled():
+        outcome: Literal['ok', 'failed', 'cancelled', 'error'] = 'cancelled'
+        part: BackgroundToolResultPart | None = None
+        error: BaseException | None = None
+    else:
+        outcome, part, error = done_task.result()
+    ctx.in_flight.settle(work, error=error)
+    on_complete(
+        BackgroundCallCompletion(
+            call_id=call.tool_call_id,
+            tool_name=call.tool_name,
+            run_id=ctx.run_id,
+            conversation_id=ctx.conversation_id,
+            outcome=outcome,
+            part=part,
+        )
+    )
+
+
+def _background_receipt(tool_name: str, task_id: str) -> str:
+    return (
+        f"Tool '{tool_name}' is running in background (task {task_id}). This call is pending. "
+        'Do not repeat or poll it; its result will arrive automatically. '
+        'Continue independent work, or end your response.'
+    )
+
+
 def _raise_failure(tool_name: str, error: BaseException) -> NoReturn:
     """Raise a background call's failure from the registry's task, which the registry raises in the run."""
     if isinstance(error, SystemExit):
@@ -406,6 +489,18 @@ class RunningCall:
     _token: object = field(default=None, repr=False, compare=False, kw_only=True)
 
 
+@dataclass(frozen=True, kw_only=True)
+class BackgroundCallCompletion:
+    """Outcome of a tool call detached through `RunningCalls(on_complete=...)`."""
+
+    call_id: str
+    tool_name: str
+    run_id: str | None
+    conversation_id: str | None
+    outcome: Literal['ok', 'failed', 'cancelled', 'error']
+    part: BackgroundToolResultPart | None = None
+
+
 @dataclass
 class _TrackedCall:
     """One foreground call tracked by `RunningCalls`, raced against a request to move it to the background."""
@@ -414,6 +509,7 @@ class _TrackedCall:
     call_id: str
     tool_name: str
     scoped: ScopedTask[Any]
+    conversation_id: str | None = None
     token: object = field(default_factory=object)
     request: anyio.Event = field(default_factory=anyio.Event)
     backgrounded: bool = False
@@ -439,13 +535,24 @@ class _CallRegistry:
         self.entries: dict[tuple[str | None, str], _TrackedCall] = {}
 
     def track(
-        self, run_id: str | None, call: ToolCallPart, handler: WrapToolExecuteHandler, args: dict[str, Any]
+        self,
+        run_id: str | None,
+        conversation_id: str | None,
+        call: ToolCallPart,
+        handler: WrapToolExecuteHandler,
+        args: dict[str, Any],
     ) -> _TrackedCall | None:
         key = (run_id, call.tool_call_id)
         if key in self.entries:
             return None
         scoped = ScopedTask(handler(args))
-        entry = _TrackedCall(run_id=run_id, call_id=call.tool_call_id, tool_name=call.tool_name, scoped=scoped)
+        entry = _TrackedCall(
+            run_id=run_id,
+            call_id=call.tool_call_id,
+            tool_name=call.tool_name,
+            scoped=scoped,
+            conversation_id=conversation_id,
+        )
         self.entries[key] = entry
         scoped.task.add_done_callback(lambda _: self.discard(entry))
         return entry
@@ -459,14 +566,23 @@ def _registry(calls: RunningCalls) -> _CallRegistry:
     return calls._registry  # pyright: ignore[reportPrivateUsage]
 
 
+def _on_complete(calls: RunningCalls) -> Callable[[BackgroundCallCompletion], None] | None:
+    return calls._on_complete  # pyright: ignore[reportPrivateUsage]
+
+
+def _detached_tasks(calls: RunningCalls) -> dict[asyncio.Task[_DetachedOutcome], _TrackedCall]:
+    return calls._detached  # pyright: ignore[reportPrivateUsage]
+
+
 def _track_call(
     calls: RunningCalls,
     run_id: str | None,
+    conversation_id: str | None,
     call: ToolCallPart,
     handler: WrapToolExecuteHandler,
     args: dict[str, Any],
 ) -> _TrackedCall | None:
-    return _registry(calls).track(run_id, call, handler, args)
+    return _registry(calls).track(run_id, conversation_id, call, handler, args)
 
 
 def _untrack_call(calls: RunningCalls, entry: _TrackedCall) -> None:
@@ -480,15 +596,29 @@ class RunningCalls:
     can promote a running call to a background task without cancelling or restarting it. Entries are
     scoped by `(run_id, call_id)` so concurrent runs sharing one handle stay isolated.
 
-    Not thread-safe: `live()` and `background()` must be called from the event loop thread running the agent.
+    By default, backgrounded calls stay owned by the run (`on_end='drain'`) and deliver their result
+    before the run ends. Pass `on_complete=...` to detach backgrounded calls from the originating run
+    instead (`on_end='detach'`): the run can finish while the call keeps running, and `on_complete`
+    receives a `BackgroundCallCompletion` once the call settles. Call `await calls.aclose()` when the
+    owning session closes to cancel and drain any detached calls still running.
+
+    Not thread-safe: `live()`, `background()`, and `aclose()` must be called from the event loop
+    thread running the agent.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_complete: Callable[[BackgroundCallCompletion], None] | None = None) -> None:
         self._registry = _CallRegistry()
+        self._on_complete = on_complete
+        self._detached: dict[asyncio.Task[_DetachedOutcome], _TrackedCall] = {}
 
-    def live(self) -> tuple[RunningCall, ...]:
-        """Return a snapshot of each currently running eligible call."""
-        return tuple(entry.snapshot() for entry in self._registry.entries.values() if not entry.scoped.task.done())
+    def live(self, *, conversation_id: str | None = None) -> tuple[RunningCall, ...]:
+        """Return a snapshot of each currently running eligible call, optionally filtered by `conversation_id`."""
+        return tuple(
+            entry.snapshot()
+            for entry in self._registry.entries.values()
+            if not entry.scoped.task.done()
+            and (conversation_id is None or entry.conversation_id is None or entry.conversation_id == conversation_id)
+        )
 
     def background(self, call: RunningCall) -> bool:
         """Request that `call` move to the background; return `True` only on the first accepted request.
@@ -505,6 +635,19 @@ class RunningCalls:
         entry.backgrounded = True
         entry.request.set()
         return True
+
+    async def aclose(self, *, conversation_id: str | None = None) -> None:
+        """Cancel detached background calls started through this handle and wait for them to stop.
+
+        When `conversation_id` is given, only detached calls belonging to that conversation are cancelled.
+        """
+        tasks: list[asyncio.Task[Any]] = []
+        for task, entry in list(self._detached.items()):
+            if conversation_id is not None and entry.conversation_id != conversation_id:
+                continue
+            tasks.extend((task, entry.scoped.task))
+        if tasks:
+            await cancel_and_drain(*tasks)
 
 
 @dataclass
@@ -768,7 +911,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             if (
                 self.calls is not None
                 and self._can_background_live(ctx, tool_def)
-                and (entry := _track_call(self.calls, ctx.run_id, call, handler, args)) is not None
+                and (entry := _track_call(self.calls, ctx.run_id, ctx.conversation_id, call, handler, args)) is not None
             ):
                 return await self._run_with_background_handle(ctx, call, args, handler, entry)
             return await handler(args)
@@ -814,16 +957,15 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         *,
         adopted: _TrackedCall | None = None,
     ) -> str:
+        if adopted is not None and self.calls is not None and (on_complete := _on_complete(self.calls)) is not None:
+            return self._start_detached(ctx, call, adopted, on_complete)
         task_id = call.tool_call_id
         tool_name = call.tool_name
         dispatched = (ctx.run_step, _position_in_response(ctx, call))
 
         # The model-visible task ID stays the call's, but the work needs an ID none of this capability's live calls has,
         # as a call ID can repeat. Looked up in its own calls, so dispatching many calls stays linear.
-        work_id, repeats = task_id, 0
-        while work_id in self._works:
-            repeats += 1
-            work_id = f'{task_id}#{repeats}'
+        work_id = self._unique_work_id(ctx, task_id)
         action: Callable[[], Awaitable[Any]] = adopted.scoped.result if adopted is not None else partial(handler, args)
         execute = partial(_execute_traced, ctx, call, action)
         run = self._background_run(ctx, call, execute, dispatched, work_id)
@@ -834,11 +976,45 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self._works[work_id] = work
         self._receipts.add(tool_name)
         self._started = True
-        return (
-            f"Tool '{tool_name}' is running in background (task {task_id}). This call is pending. "
-            'Do not repeat or poll it; its result will arrive automatically. '
-            'Continue independent work, or end your response.'
+        return _background_receipt(tool_name, task_id)
+
+    def _unique_work_id(self, ctx: RunContext[AgentDepsT], task_id: str) -> str:
+        live_ids = {work.id for work in ctx.in_flight.live()}
+        work_id, repeats = task_id, 0
+        while work_id in self._works or work_id in live_ids:
+            repeats += 1
+            work_id = f'{task_id}#{repeats}'
+        return work_id
+
+    def _start_detached(
+        self,
+        ctx: RunContext[AgentDepsT],
+        call: ToolCallPart,
+        adopted: _TrackedCall,
+        on_complete: Callable[[BackgroundCallCompletion], None],
+    ) -> str:
+        """Detach an adopted foreground call from this run so the turn can end while it keeps running."""
+        calls = self.calls
+        assert calls is not None
+        task_id = call.tool_call_id
+        tool_name = call.tool_name
+        work_id = self._unique_work_id(ctx, task_id)
+        detached_task: asyncio.Task[_DetachedOutcome] | None = None
+
+        def cancel_detached() -> None:
+            if not adopted.scoped.task.done():  # pragma: no branch
+                adopted.scoped.task.cancel()
+            if detached_task is not None and not detached_task.done():  # pragma: no branch
+                detached_task.cancel()
+
+        work = ctx.in_flight.register(kind=_KIND, name=tool_name, id=work_id, on_end='detach', cancel=cancel_detached)
+        detached_task = asyncio.create_task(
+            _run_detached_call(ctx, call, adopted), name=f'background_tool_detached {work_id}'
         )
+        _detached_tasks(calls)[detached_task] = adopted
+        detached_task.add_done_callback(partial(_finish_detached_task, calls, ctx, call, adopted, work, on_complete))
+        self._receipts.add(tool_name)
+        return _background_receipt(tool_name, task_id)
 
     def _release(self, ctx: RunContext[AgentDepsT], work_id: str) -> None:
         """Release the `tool_calls` reservation of a call, once."""

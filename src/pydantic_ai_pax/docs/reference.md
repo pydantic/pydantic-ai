@@ -3452,13 +3452,17 @@ you cancel waits for your next prompt.
 
 - **Ctrl+B** moves a running foreground tool call (such as a slow shell command)
   or foreground delegated children of the main run to the background without
-  restarting them, freeing the prompt for the next instruction while results
-  arrive automatically. When only delegated tasks qualify, Ctrl+B backgrounds
-  them directly; when a single tool call qualifies, it backgrounds that call
-  directly; when multiple eligible tasks or tool calls are running, Ctrl+B opens
-  a picker to move one or all of them. The hint appears only while a foreground
-  task or tool call can be backgrounded. In tmux, send Ctrl+B through to the
-  application or change the tmux prefix.
+  restarting them, letting the current turn finish so queued prompts run right
+  away while the backgrounded call keeps running. When the call finishes, its
+  result is delivered automatically as a follow-up message (waking an idle
+  session just like delegated tasks and watched shell jobs). Closing the session
+  cancels any backgrounded tool calls that are still running. When only
+  delegated tasks qualify, Ctrl+B backgrounds them directly; when a single tool
+  call qualifies, it backgrounds that call directly; when multiple eligible
+  tasks or tool calls are running, Ctrl+B opens a picker to move one or all of
+  them. The hint appears only while a foreground task or tool call can be
+  backgrounded. In tmux, send Ctrl+B through to the application or change the
+  tmux prefix.
 
 Task rows use the selected `/theme`: foreground and background modes, running
 activity, and failures each have their own role colour.

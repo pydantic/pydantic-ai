@@ -101,7 +101,14 @@ from pydantic_ai.tools import (
     ToolDefinition,
 )
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness import BackgroundTools, CodeMode, RunningCall, RunningCalls, SubAgents
+from pydantic_ai_harness import (
+    BackgroundCallCompletion,
+    BackgroundTools,
+    CodeMode,
+    RunningCall,
+    RunningCalls,
+    SubAgents,
+)
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.sub_agents import SubAgent
 from pydantic_graph import End
@@ -4309,3 +4316,221 @@ class TestRunningCalls:
         assert res_3.output == 'first-bg-done'
         assert res_4.output == 'second-bg-done'
         assert calls.live() == ()
+
+    async def test_detached_running_calls_frees_run_and_reports_outcomes(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        completed_event = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            completed_event.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        invocations = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='turn-ended-early')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}', tool_call_id='det_1')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=[], calls=calls)])
+
+        @agent.tool_plain
+        async def slow() -> str:
+            nonlocal invocations
+            invocations += 1
+            started.set()
+            await release.wait()
+            return 'detached-result'
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', run_id='run-det', conversation_id='conv-a'))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            assert calls.live(conversation_id='conv-b') == ()
+            [snap] = calls.live(conversation_id='conv-a')
+            assert calls.background(snap) is True
+            assert calls.background(snap) is False
+
+            # The originating run ends BEFORE `release` is set, leaving the same task running.
+            result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert result.output == 'turn-ended-early'
+            assert not release.is_set()
+            assert completions == []
+            assert calls.live(conversation_id='conv-a') == (RunningCall('det_1', 'slow', True, run_id='run-det'),)
+
+            release.set()
+            await asyncio.wait_for(completed_event.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            assert invocations == 1
+            assert result.usage.tool_calls == 1
+            assert calls.live() == ()
+            assert len(completions) == 1
+            completion = completions[0]
+            assert completion.call_id == 'det_1'
+            assert completion.tool_name == 'slow'
+            assert completion.run_id == 'run-det'
+            assert completion.conversation_id == 'conv-a'
+            assert completion.outcome == 'ok'
+            assert completion.part is not None
+            assert completion.part.outcome is None
+            assert 'detached-result' in str(completion.part.content)
+
+    async def test_detached_running_calls_errors_collision_and_aclose(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        settled = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            settled.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        started: dict[str, asyncio.Event] = {k: asyncio.Event() for k in ('retry', 'boom', 'hang_a', 'hang_b')}
+        release_errors = asyncio.Event()
+        cleaned_up: list[str] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompt = ' '.join(_prompt_texts(messages))
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='ended')])
+            if prompt == 'errors':
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name='retry_tool', args='{}', tool_call_id='c_retry'),
+                        ToolCallPart(tool_name='boom_tool', args='{}', tool_call_id='c_boom'),
+                    ]
+                )
+            if prompt == 'hang-a':
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name='hang_tool', args='{"name": "hang_a"}', tool_call_id='h1')]
+                )
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='hang_tool', args='{"name": "hang_b"}', tool_call_id='h2')]
+            )
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=[], calls=calls)])
+
+        @agent.tool_plain
+        async def retry_tool() -> str:
+            started['retry'].set()
+            await release_errors.wait()
+            raise ModelRetry('retry-detail')
+
+        @agent.tool_plain
+        async def boom_tool() -> str:
+            started['boom'].set()
+            await release_errors.wait()
+            raise RuntimeError('secret-should-not-leak')
+
+        @agent.tool
+        async def hang_tool(ctx: RunContext[object], name: str) -> str:
+            started[name].set()
+            try:
+                await asyncio.Event().wait()
+                return 'unreachable'  # pragma: no cover
+            finally:
+                cleaned_up.append(name)
+
+        with no_leaked_tasks():
+            # 1. Both signalled error (`ModelRetry`) and unexpected exception (`RuntimeError`) detached in one run.
+            err_run = asyncio.create_task(agent.run('errors', conversation_id='conv-err'))
+            await asyncio.wait_for(
+                asyncio.gather(started['retry'].wait(), started['boom'].wait()), timeout=READINESS_WAIT_TIMEOUT
+            )
+            for snap in calls.live(conversation_id='conv-err'):
+                assert calls.background(snap) is True
+            assert (await asyncio.wait_for(err_run, timeout=READINESS_WAIT_TIMEOUT)).output == 'ended'
+
+            release_errors.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while len(completions) < 2:
+                    await settled.wait()
+                    settled.clear()
+            by_id = {c.call_id: c for c in completions}
+            assert by_id['c_retry'].outcome == 'failed'
+            assert by_id['c_retry'].part is not None and by_id['c_retry'].part.outcome == 'failed'
+            assert 'retry-detail' in str(by_id['c_retry'].part.content)
+            assert by_id['c_boom'].outcome == 'error'
+            assert by_id['c_boom'].part is not None and by_id['c_boom'].part.outcome == 'failed'
+            assert 'RuntimeError' in str(by_id['c_boom'].part.content)
+            assert 'secret-should-not-leak' not in str(by_id['c_boom'].part.content)
+
+            # 2. Detached calls across two conversations + selective `aclose(conversation_id=...)` + full `aclose()`.
+            run_a = asyncio.create_task(agent.run('hang-a', conversation_id='conv-1'))
+            await asyncio.wait_for(started['hang_a'].wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap_a] = calls.live(conversation_id='conv-1')
+            assert calls.background(snap_a) is True
+            assert (await asyncio.wait_for(run_a, timeout=READINESS_WAIT_TIMEOUT)).output == 'ended'
+
+            run_b = asyncio.create_task(agent.run('hang-b', conversation_id='conv-2'))
+            await asyncio.wait_for(started['hang_b'].wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap_b] = calls.live(conversation_id='conv-2')
+            assert calls.background(snap_b) is True
+            assert (await asyncio.wait_for(run_b, timeout=READINESS_WAIT_TIMEOUT)).output == 'ended'
+
+            # Closing conv-1 cancels ONLY hang_a; hang_b keeps running until full `aclose()`.
+            await calls.aclose(conversation_id='conv-1')
+            assert cleaned_up == ['hang_a']
+            assert len(calls.live(conversation_id='conv-2')) == 1
+            assert completions[-1].outcome == 'cancelled'
+            assert completions[-1].part is None
+
+            await calls.aclose()
+            assert cleaned_up == ['hang_a', 'hang_b']
+            assert calls.live() == ()
+            # Idempotent when nothing remains.
+            await calls.aclose()
+
+    async def test_detached_work_id_collision_and_in_flight_cancel(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        calls = RunningCalls(on_complete=completions.append)
+        started_1 = asyncio.Event()
+        started_2 = asyncio.Event()
+        step = 0
+        captured_work: list[InFlightWork[Any]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='wait_tool', args='{"n": 1}', tool_call_id='w1')])
+            if step == 2:
+                return ModelResponse(parts=[ToolCallPart(tool_name='wait_tool', args='{"n": 2}', tool_call_id='w2')])
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=[], calls=calls)])
+
+        @agent.tool
+        async def wait_tool(ctx: RunContext[object], n: int) -> str:
+            if n == 1:
+                started_1.set()
+            else:
+                captured_work.extend(ctx.in_flight.live())
+                # Occupy 'w2' in `ctx.in_flight` so detaching call 'w2' exercises `_unique_work_id` suffixing.
+                ctx.in_flight.register(kind='other', name='blocker', id='w2', on_end='detach')
+                started_2.set()
+            await asyncio.Event().wait()
+            return 'unreachable'  # pragma: no cover
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('two-steps', conversation_id='conv-dup'))
+            await asyncio.wait_for(started_1.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap_1] = calls.live()
+            assert calls.background(snap_1) is True
+
+            await asyncio.wait_for(started_2.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # Cancel step 1's registered in-flight work directly through its `cancel` callback (`cancel_detached`).
+            assert len(captured_work) == 1
+            captured_work[0].cancel()
+            # Background step 2 too (`_unique_work_id` suffixes 'w2' -> 'w2#1' because 'w2' is already in `in_flight`).
+            live_fg = [c for c in calls.live() if not c.backgrounded]
+            assert len(live_fg) == 1
+            assert calls.background(live_fg[0]) is True
+
+            result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert result.output == 'done'
+            await calls.aclose()
+            assert all(c.outcome == 'cancelled' and c.part is None for c in completions)
+            assert len(completions) == 2

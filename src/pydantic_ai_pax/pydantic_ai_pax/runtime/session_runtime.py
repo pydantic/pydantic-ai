@@ -53,7 +53,6 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
-from pydantic_ai_harness.background_tools import RunningCalls
 from pydantic_ai_harness.plan_mode import plan_approval_ask
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
@@ -661,6 +660,7 @@ def create_shell(
     async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
         shell.shell_jobs.wake_if_waiting()
+        shell.tasks.wake_if_waiting()
         await shell.speculation.close()
 
     footer.on_switch = on_conversation_switch
@@ -668,6 +668,7 @@ def create_shell(
     async def on_delete(event: ConversationDeleted) -> None:
         await shell.plan_mode.clear_conversation(event.conversation_id)
         shell.shell_jobs.clear(conversation_id=event.conversation_id)
+        await shell.tasks.clear_tools(conversation_id=event.conversation_id)
         # Plugins first, so `compaction` stops a running task writing to a log being deleted.
         await loader.fire(event)
         await _delete_conversation_files(event, settings_database=store.path, workspace=Path(session.workspace))
@@ -687,6 +688,7 @@ def create_shell(
     shell.session.claim = lambda conversation_id: process.live.claim(conversation_id, holder=shell.live_session)
     if not headless:
         shell.session.running_calls = lambda: shell.tasks.calls if shell.can_wake else None
+        shell.session.tool_reports = shell.tasks.tool_reports
     _go_live(shell, transcript=transcript, headless=headless, settings_for=settings_for)
     return shell
 
@@ -1345,6 +1347,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 try:
                     try:
                         await cancel_and_drain(*self._selections)
+                        await self.tasks.aclose_tools()
                         await self.session.save_unsaved_turn()
                     finally:
                         await self.session.close_models()
@@ -1423,6 +1426,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.session.track_write_diffs()
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
+
+        def wake() -> None:  # the watcher schedules only; `can_wake` below is the gate
+            self.wake()
+
         self.tasks = Tasks(
             console=self.console,
             conversation_id=lambda: self.session.summary.id,
@@ -1434,12 +1441,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             show_task_models=lambda: self.context.settings.task_models,
             task_renderers=self.loader.task_renderers,
             delegate_tool=lambda: _delegate_tool(self._existing_capabilities()),
-            calls=RunningCalls(),
+            detach_tools=True,
+            can_wake=lambda: self.can_wake,
+            wake_session=wake,
             request_picker=self._request_background_picker,
         )
-
-        def wake() -> None:  # the watcher schedules only; `can_wake` above is the gate
-            self.wake()
 
         self.shell_jobs = ShellJobWatcher(
             conversation_id=lambda: self.session.summary.id,
@@ -1869,6 +1875,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         finally:
             self.session.delegations = None
             self.session.shell_jobs = None
+            with CancelScope(shield=True):
+                await self.tasks.aclose_tools()
             await self.forks.close()
             if self.terminal is not None:
                 self.terminal.ended(self, reason)
@@ -2079,10 +2087,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self._picker_pending = False
 
     def background_running(self) -> bool:
-        """Whether a background fork, delegated task or watched shell job of this session runs or awaits delivery."""
+        """Whether a background fork, delegated task, tool call, or watched shell job runs or awaits delivery."""
         return (
             any(record.status == 'running' for record in self.forks.records)
             or self.tasks.running()
+            or self.tasks.tools_busy(self.session.summary.id)
             or self.shell_jobs.busy(self.session.summary.id)
         )
 

@@ -1463,6 +1463,7 @@ class Session(Generic[DepsT, OutputT]):
         self.delegations: DelegationTasks | None = None
         self.shell_jobs: ShellJobWatcher | None = None
         self.running_calls: Callable[[], RunningCalls | None] = lambda: None
+        self.tool_reports: Callable[[], AbstractCapability[object] | None] = lambda: None
         self.peer_input = PeerInput[DepsT]()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
@@ -2736,6 +2737,8 @@ class Session(Generic[DepsT, OutputT]):
             capabilities.append(self.shell_jobs.reports())
         if (calls := self.running_calls()) is not None:
             capabilities.append(BackgroundTools[DepsT](tools=[], calls=calls, id=None))
+            if (tool_reports := self.tool_reports()) is not None:
+                capabilities.append(tool_reports)
         if self.usage_limits is not None:
             capabilities.append(_FallbackWrapUp[DepsT]())
 
