@@ -4210,7 +4210,7 @@ def test_cache_key_capability_state_ignores_set_order():
     first, second = {1, 9}, {9, 1}
     assert first == second and list(first) != list(second)
 
-    def projected(ids: set[int]) -> Any:
+    def projected(ids: set[int]) -> object:
         run_state = CapabilityStateValues()
         run_state.set(_Seen(), _Seen.ids, ids)
         ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), _run_state=run_state)
