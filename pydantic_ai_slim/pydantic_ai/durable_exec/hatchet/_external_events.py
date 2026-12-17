@@ -1,7 +1,7 @@
 """Wait for external events inside a Hatchet durable task: a child task calls `ask`, and a Hatchet event resolves the token.
 
-The token names the durable task run and the wait's position in it, so whoever resolves it pushes a Hatchet
-event scoped to that token, which the durable task waits for with `DurableContext.aio_wait_for`.
+The token names the durable task run and a key a child task draws for the wait, so whoever resolves it pushes a
+Hatchet event scoped to that token, which the durable task waits for with `DurableContext.aio_wait_for`.
 """
 
 from __future__ import annotations
@@ -9,10 +9,10 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import timedelta
-from weakref import WeakKeyDictionary
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
-from hatchet_sdk import DurableContext, Hatchet
+from hatchet_sdk import Context, DurableContext, Hatchet, Standalone
 from hatchet_sdk.conditions import SleepCondition, UserEventCondition, or_
 from hatchet_sdk.context.context import EventWaitResult, OrGroupResult
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
@@ -27,15 +27,14 @@ from pydantic_ai.external_events import (
 )
 
 from ._clock import advance_durable_clock
+from ._operation_backend import TaskOutput, hatchet_task_name
+from ._transports import TaskInput
 
 _EVENT_KEY = 'pydantic_ai:external_event'
 """The key of the Hatchet event that resolves a wait, scoped to the wait's token."""
 
-_TOKEN = re.compile(r'.+:[0-9]+')
-"""A token: the durable task run's ID, and the number of the wait in that run."""
-
-_wait_counts: WeakKeyDictionary[DurableContext, int] = WeakKeyDictionary()
-"""How many waits each durable task has started, which tells their tokens apart. A replay waits in the same order."""
+_TOKEN = re.compile(r'.+:[0-9a-f]{32}')
+"""A token: the durable task run's ID, and the random key drawn for the wait."""
 
 
 @with_config(ConfigDict(extra='forbid'))
@@ -60,7 +59,8 @@ _event_adapter: TypeAdapter[_Resolution | _Failure] = TypeAdapter(_Resolution | 
 class HatchetExternalEventWaiter(ExternalEventWaiter):
     """Waits for an external event in a Hatchet durable task.
 
-    `ask` runs in a child task, which the durable task's event log records, so a replay doesn't call it again.
+    A child task draws the token's key and another runs `ask`; the durable task's event log records both, so a
+    replay gets the same token and doesn't call `ask` again.
     Unless it answers, the durable task waits with `DurableContext.aio_wait_for` for the event
     `resolve_external_event` or `fail_external_event` pushes, or for the timeout. Hatchet evicts a durable task
     that waits long, and runs it again from its event log once the event arrives.
@@ -68,6 +68,9 @@ class HatchetExternalEventWaiter(ExternalEventWaiter):
 
     durable_context: Callable[[], DurableContext]
     """The durable task the wait runs in, which the capability reads from the Hatchet client's current context."""
+
+    draw_key: Callable[[], Awaitable[TaskOutput]]
+    """Runs the agent's `event_key_task` as a child task."""
 
     async def wait(
         self,
@@ -80,13 +83,14 @@ class HatchetExternalEventWaiter(ExternalEventWaiter):
         if not isinstance(ask, _OperationAsk):
             raise UserError(
                 "On Hatchet, `wait_for_external_event()` only takes an `ask` that is a capability's "
-                '`@durable_operation` method, as `HandleDeferredToolCalls` and `AskUser` pass one, because `ask` '
-                'runs as a child task that the durable task records, which can run on another worker.'
+                '`@durable_operation` method, as `AskUser` and a `HandleDeferredToolCalls` given an `id` pass, '
+                'because `ask` runs as a child task that the durable task records, which can run on another worker.'
             )
         ctx = self.durable_context()
-        index = _wait_counts.get(ctx, 0)
-        _wait_counts[ctx] = index + 1
-        token = f'{ctx.task_run_id}:{index}'
+        # A random key, so a wait's token can't be worked out from the run's ID or another wait's token.
+        key = await self.draw_key()
+        advance_durable_clock(key.completed_at)
+        token = f'{ctx.task_run_id}:{key.payload}'
         # Taken before `ask`, so an event pushed while `ask` runs, or before the durable task waits, still counts.
         since = await ctx.aio_now()
         answer = await ask.dispatch(token)
@@ -116,6 +120,16 @@ class HatchetExternalEventWaiter(ExternalEventWaiter):
         if 'error' in outcome:
             raise ExternalEventError(outcome['error'])
         return outcome['payload']
+
+
+def event_key_task(hatchet: Hatchet, agent_name: str) -> Standalone[TaskInput, TaskOutput]:
+    """Register the task each of the agent's waits draws its token's key from."""
+
+    async def draw_event_key(input: TaskInput, ctx: Context) -> TaskOutput:
+        return TaskOutput(payload=uuid4().hex, completed_at=datetime.now(UTC))
+
+    name = hatchet_task_name(f'{agent_name}__external_event.draw_key')
+    return hatchet.task(name=name, input_validator=TaskInput)(draw_event_key)
 
 
 async def resolve_external_event(hatchet: Hatchet, token: str, payload: object) -> None:

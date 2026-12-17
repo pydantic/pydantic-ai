@@ -388,7 +388,23 @@ class HatchetBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gene
                 raise rebuilt from error
             raise
         advance_durable_clock(output.completed_at)
-        return self._operation.result_codec.load(output.payload)
+        return self._operation.result_codec.load(_stored_key_order(output.payload))
+
+
+def _stored_key_order(value: JsonValue) -> JsonValue:
+    """`value` with its objects' keys in the order Hatchet's `jsonb` storage keeps: shorter keys first, then by bytes.
+
+    A replay reads a child task's result back from storage in that order, while a live run gets it as the task
+    returned it. Anything built from the result, like a later task's input, has to come out the same on both.
+    """
+    if isinstance(value, dict):
+        return {
+            key: _stored_key_order(value[key])
+            for key in sorted(value, key=lambda key: (len(key.encode()), key.encode()))
+        }
+    if isinstance(value, list):
+        return [_stored_key_order(item) for item in value]
+    return value
 
 
 class HatchetOperationBackend(RegisteredOperationBackend[HatchetTaskConfig]):
