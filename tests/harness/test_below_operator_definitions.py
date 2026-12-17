@@ -3,6 +3,9 @@
 `run_code`'s description, `CodeMode`'s catalog instructions and `ToolBridge`'s listing are the application's text, so
 nothing a lower authority wrote goes in them: those tools pass through as native definitions, which the agent's gate
 tool then offers.
+
+Not VCR tests: what they check is the tool definitions and instructions the agent builds for the model, which a
+`FunctionModel` receives as they'd be sent, and a cassette's request matcher doesn't inspect.
 """
 
 from __future__ import annotations
