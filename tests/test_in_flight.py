@@ -519,6 +519,37 @@ async def test_work_that_fails_as_it_stops_within_its_cancel_timeout_reports_the
         await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
 
 
+async def test_work_that_fails_at_once_when_cancelled_isnt_abandoned_by_a_zero_cancel_timeout():
+    """A timeout that runs out as the work stops, before it has settled, leaves the work to settle as what it ended with."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return _answer(2)  # pragma: no cover
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+    started = anyio.Event()
+
+    async def fails_at_once() -> None:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError('cleanup failed')
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        work = ctx.in_flight.start(fails_at_once, kind='test', name='work', id='work', cancel_timeout=0)
+        await started.wait()
+        work.cancel()
+        await work.wait()
+        assert (work.state, work.abandoned) == ('failed', False)
+        return 'cancelled'
+
+    with pytest.raises(RuntimeError, match='cleanup failed'):
+        await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+
 async def test_work_abandoned_during_the_run_is_reported_in_its_settled_event(emitted: _Emitted):
     """Work cancelled during the run that outlives its `cancel_timeout` settles with an event that says it's abandoned."""
 
