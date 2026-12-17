@@ -352,7 +352,10 @@ async def test_running_it_again_replaces_what_it_imported(tmp_path: Path, reposi
 
 
 def test_a_lost_closing_heading_keeps_the_notes_after_it() -> None:
-    """With the closing heading deleted, the import adds a new section, and the next one replaces only that."""
+    """With the closing heading deleted, the import adds a new section, and the next one replaces only that.
+
+    Not a VCR test: it makes no model request, and a hand-edited `MEMORY.md` is easiest to state directly.
+    """
     orphaned = f'{memory_import.BEGIN}\n\n- old import\n- A note Pax added\n'
     once = memory_import.with_section(orphaned, '- first')
     assert once.endswith(f'- A note Pax added\n\n{memory_import.BEGIN}\n\n- first\n\n{memory_import.END}\n')
@@ -409,26 +412,31 @@ async def test_approval_refuses_a_file_that_grew_past_the_limit(
     finally:
         await shell.loader.close('exit')
     assert saved.read_text().endswith('- appended after the preview\n')
+    assert not pax_file(repository, 'MEMORY.md').exists()
 
 
+@pytest.mark.parametrize(
+    ('raced', 'written'),
+    [('MEMORY.md', 'Nothing written.'), ('feedback_testing.md', 'Written already: MEMORY.md.')],
+)
 async def test_a_write_that_loses_a_race_stops_the_import(
-    tmp_path: Path, repository: Path, claude: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, repository: Path, claude: Path, monkeypatch: pytest.MonkeyPatch, raced: str, written: str
 ) -> None:
     store = project_store(memory_root(), str(project_folder(repository)))
     write = store.write
 
     async def racing(path: str, content: str, *, expected_version: str | None) -> MemoryMutation:
-        if path.endswith('feedback_testing.md'):
-            await anyio.Path(pax_file(repository, 'feedback_testing.md')).write_text('raced\n')
+        if path.endswith(f'/{raced}'):
+            await anyio.Path(pax_file(repository, raced)).parent.mkdir(parents=True, exist_ok=True)
+            await anyio.Path(pax_file(repository, raced)).write_text('raced\n')
         return await write(path, content, expected_version=expected_version)
 
     monkeypatch.setattr(store, 'write', racing)
     _, refused = await commands(tmp_path, repository, '/memory import', '/memory import approve')
-    assert refused == (
-        "error: Pax's feedback_testing.md changed while importing. Run /memory import to see it again. "
-        'Written already: MEMORY.md.'
-    )
-    assert pax_file(repository, 'feedback_testing.md').read_text() == 'raced\n'
+    assert refused == (f"error: Pax's {raced} changed while importing. Run /memory import to see it again. {written}")
+    assert pax_file(repository, raced).read_text() == 'raced\n'
+    if raced == 'MEMORY.md':
+        assert not pax_file(repository, 'feedback_testing.md').exists()
 
 
 async def test_files_it_leaves_out(
