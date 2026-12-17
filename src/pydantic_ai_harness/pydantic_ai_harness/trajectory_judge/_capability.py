@@ -417,7 +417,10 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         self,
         ctx: RunContext[AgentDepsT],
         prompt: str,
-        usage_limits: UsageLimits | None = None,  # unused: keeps `evaluate` calls scheduled before the upgrade valid
+        # Never read. Keeps an `evaluate` scheduled before the upgrade valid, since its schema forbids extra keys. The
+        # judge runs under `claim_offset_limits(ctx.usage_limits)` instead: on such a call that is one request looser
+        # than before, which only matters for a second judge request on an evaluation pending across the upgrade.
+        usage_limits: UsageLimits | None = None,
     ) -> tuple[TrajectoryVerdict, str]:
         """Run the judge, as a durable operation inside a workflow or flow, returning its verdict and a steering `ref`.
 
