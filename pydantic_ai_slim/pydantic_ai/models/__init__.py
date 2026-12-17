@@ -4661,6 +4661,7 @@ async def download_item(
     - Hostnames are resolved before requests to prevent DNS rebinding
     - Response bodies are limited to 50 MiB, and the files downloaded for one model or image generation request, or
       for one realtime session's seeded history or tool result, to 500 MiB in total
+    - Each download is bounded to 300 seconds in total, redirects included
 
     Set `item.force_download='allow-local'` to allow private IP addresses.
 
@@ -4680,6 +4681,7 @@ async def download_item(
         ValueError: If the URL uses an unsupported protocol or targets a private/internal
             IP address (unless allow-local is set), the body exceeds 50 MiB, or the downloads of one model
             request exceed 500 MiB in total.
+        httpx2.RequestError: If a download takes longer than 300 seconds in total.
     """
     if isinstance(item, VideoUrl) and item.is_youtube:
         raise UserError('Downloading YouTube videos is not supported.')

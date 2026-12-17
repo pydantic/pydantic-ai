@@ -12,6 +12,8 @@ For the local side, pass `local=True` for the bundled [markdownify-based fetch t
 
 Native constraint fields: `allowed_domains`, `blocked_domains`, `max_uses`, `enable_citations`, `max_content_tokens`. `max_uses` requires native. With `local=True`, the bundled fetch tool applies the domain filters when native isn't available, or when the model's native web fetch can't apply them (Gemini's URL context and DeepSeek's `deepseek-flash` URL reading apply none of them). Filters you set only on a `native=WebFetchTool(...)` instance apply to the bundled fetch tool too. Filters on a tool that a `native=` function returns don't, so set them on the capability as well.
 
+`total_timeout` is different: it is local-only, and reaches only the bundled `local=True` tool. Native fetching ignores it, and a `local` tool of your own uses its own setting if it has one, so `WebFetch(local=web_fetch_tool(total_timeout=600), total_timeout=60)` downloads with 600 seconds. Set it on the capability — as an agent spec has to, where `local` can only be `true` — or on `web_fetch_tool(...)` itself.
+
 A `local` tool of your own doesn't receive the domain filters, so setting them on `WebFetch` itself disables it: `WebFetch` raises a [`UserError`][pydantic_ai.exceptions.UserError] on a model that has no native web fetch or whose native web fetch can't apply them, and at construction with `native=False`. To fall back to a local tool that applies the filters itself, put them on the native tool instead:
 
 ```python {title="web_fetch_restricted_fallback.py"}

@@ -879,11 +879,11 @@ async def safe_download(
         raise ValueError('total_timeout must be non-negative')
 
     deadline_request: list[httpx2.Request | None] = [None]
-    started_at = anyio.current_time()
+    deadline_scope: anyio.CancelScope | None = None
     try:
         with ExitStack() as stack:
             if total_timeout is not None:
-                stack.enter_context(anyio.fail_after(total_timeout))
+                deadline_scope = stack.enter_context(anyio.fail_after(total_timeout))
                 stack.enter_context(abandon_threads_on_cancel())
             return await _download_following_redirects(
                 url,
@@ -899,8 +899,8 @@ async def safe_download(
             )
     except TimeoutError:
         # Only the deadline's own scope expiry becomes a total timeout; a `TimeoutError` from
-        # inside the download before the deadline passes keeps its own type.
-        if total_timeout is None or anyio.current_time() - started_at < total_timeout:
+        # inside the download keeps its own type when the deadline scope did not cancel it.
+        if deadline_scope is None or not deadline_scope.cancelled_caught:
             raise
         message = f'Download exceeded the total timeout of {total_timeout} seconds.'
         if deadline_request[0] is None:
