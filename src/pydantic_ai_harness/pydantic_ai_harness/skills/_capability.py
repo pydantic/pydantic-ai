@@ -525,7 +525,12 @@ class Skills(AbstractCapability[AgentDepsT]):
         operator_wins = await _operator_wins(ctx)
         entries, skipped = await self._read(ctx.workspace, operator_wins=operator_wins)
         self._report_skipped(ctx, entries, skipped)
-        return self._offer(entries, await _lowered(entries), ctx.run_id, list_user_skills=operator_wins)
+        lowered = await _lowered(entries)
+        # A durable run recorded before `'user'` skills were listed replays without the listing, so its steps match.
+        listed = (
+            {name: source for name, source in lowered.items() if source.authority == 'user'} if operator_wins else {}
+        )
+        return self._offer(entries, lowered, ctx.run_id, listed=listed)
 
     def _offer(
         self,
@@ -533,12 +538,11 @@ class Skills(AbstractCapability[AgentDepsT]):
         lowered: Mapping[str, WorkspaceSource],
         run_id: str | None,
         *,
-        list_user_skills: bool,
+        listed: Mapping[str, WorkspaceSource],
     ) -> AbstractCapability[AgentDepsT]:
         """One deferred capability per `'operator'` skill, plus this capability's run copy for the `lowered` ones.
 
-        With `list_user_skills`, the run copy lists the skills at `'user'` authority in the conversation. A durable
-        run recorded before that listing replays without it, so its recorded steps still match.
+        The run copy lists the `listed` skills in the conversation.
         """
         invocable = [entry for entry in entries.values() if entry.skill.model_invocable]
         trusted = [entry for entry in invocable if entry.skill.name not in lowered]
@@ -551,12 +555,11 @@ class Skills(AbstractCapability[AgentDepsT]):
         run = replace_no_init(self)
         run._offers_untrusted = True
         run._lowered_names = frozenset(entry.skill.name for entry in invocable if entry.skill.name in lowered)
-        if list_user_skills:
-            run._user_skills = tuple(
-                (entry.skill.name, f'{entry.skill.name}: {catalog_description(entry.skill)}', source)
-                for entry in invocable
-                if (source := lowered.get(entry.skill.name)) is not None and source.authority == 'user'
-            )
+        run._user_skills = tuple(
+            (entry.skill.name, f'{entry.skill.name}: {catalog_description(entry.skill)}', listed[entry.skill.name])
+            for entry in invocable
+            if entry.skill.name in listed
+        )
         if run_id is not None:
             self._runs[run_id] = run
         # Its own id, the one its toolset has: a wrapper such as `PrefixTools` carries this capability's id, and
