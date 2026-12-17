@@ -35,6 +35,7 @@ from .abstract import (
     AgentModel,
     AgentNode,
     CapabilityDescription,
+    DurableTraits,
     NodeResult,
     RawOutput,
     RawToolArgs,
@@ -49,6 +50,7 @@ from .abstract import (
     _history_processed,  # pyright: ignore[reportPrivateUsage]
     _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+    _ModelRequestHook,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -59,6 +61,7 @@ if TYPE_CHECKING:
     from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, ModelResolutionContext
     from pydantic_ai.output import OutputContext
     from pydantic_ai.run import AgentRunResult
+    from pydantic_ai.settings import ModelSettings
 
 
 def _registers_children(wrapped: AbstractCapability[Any], collected: Sequence[AbstractCapability[Any]]) -> bool:
@@ -121,6 +124,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # name, so it derived the id from the same source. One given an `id` chose it, even an id
         # that happens to equal the wrapped capability's.
         return self.wrapped._derived_id_source() if self._adopted_wrapped_id else None
+
+    def _id_is_content(self) -> bool:
+        # Likewise, an adopted `id` is content when the wrapped capability's is.
+        return self._adopted_wrapped_id and self.wrapped._id_is_content()
 
     def apply(self, visitor: Callable[[AbstractCapability[AgentDepsT]], None]) -> None:
         visitor(self)
@@ -284,6 +291,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # `CustomEvent`s.
         return self.wrapped._emits_app_events
 
+    def _runs_app_callbacks(self, hook: _ModelRequestHook) -> bool:
+        # Only a hook the wrapper hands on runs the application's functions: an override of its own is its code, held to
+        # its authority, even around `Hooks`.
+        return getattr(type(self), hook) is getattr(WrapperCapability, hook) and self.wrapped._runs_app_callbacks(hook)
+
     @property
     def _effective_authority(self) -> Authority:
         # What the wrapped capability enqueues may reach `RunContext.enqueue` through the wrapper, so the wrapper
@@ -331,7 +343,17 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _durable_container_spec(self) -> DurabilityEngineSpec | None:
         return self.wrapped._durable_container_spec()
 
+    def _needs_replay_patch(self, patch_id: str) -> bool:
+        return self.wrapped._needs_replay_patch(patch_id)
+
+    def durable_traits(self) -> DurableTraits:
+        # `safe_at_runtime` covers what the wrapper itself contributes, so a wrapper that is safe overrides this.
+        return replace(self.wrapped.durable_traits(), safe_at_runtime=False)
+
     # --- Get methods ---
+
+    def is_bundled_default(self) -> bool:
+        return self.wrapped.is_bundled_default()
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self.wrapped.get_instructions()
@@ -395,6 +417,14 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         model_id: KnownModelName | str,
     ) -> Model | None:
         return await self.wrapped.resolve_model_id(ctx, model_id=model_id)
+
+    async def resolve_model_settings(
+        self,
+        ctx: ModelResolutionContext[AgentDepsT],
+        *,
+        model: Model,
+    ) -> ModelSettings | None:
+        return await self.wrapped.resolve_model_settings(ctx, model=model)
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         return self.wrapped.get_toolset()
@@ -468,6 +498,12 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         await self.wrapped.before_run(ctx)
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        await self.wrapped.on_activate(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        await self.wrapped.on_deactivate(ctx)
 
     async def after_run(
         self,

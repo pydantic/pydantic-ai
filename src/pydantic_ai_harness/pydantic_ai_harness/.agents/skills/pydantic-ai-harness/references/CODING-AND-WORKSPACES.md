@@ -3,7 +3,7 @@
 Harness capabilities that touch files or run commands (`Coder`, `FileSystem`, `Shell`, `RepoContext`,
 `Macroscope`) act in the run's **workspace**, never on a path they pick themselves. Attach the
 workspace as its own capability: `LocalWorkspace` for this machine, or `ModalSandbox` / `E2BSandbox` /
-`RenderSandbox` / `SpritesSandbox` / `DaytonaSandbox` / `BoxdSandbox` / `BedrockAgentCoreSandbox` for an isolated cloud machine, `KubernetesSandbox` for a pod on your own cluster, or `SmolSandbox` / `BoxLiteSandbox` for a microVM on this machine, or `DockerContainer` for a container on this machine (it shares your kernel, so it is not a security boundary), or `OpenSandbox` for a sandbox on your own OpenSandbox server. Core workspace semantics (refs, `workspace=`
+`RenderSandbox` / `Agent37Sandbox` / `SpritesSandbox` / `DaytonaSandbox` / `BoxdSandbox` / `BedrockAgentCoreSandbox` for an isolated cloud machine, `KubernetesSandbox` for a pod on your own cluster, or `SmolSandbox` / `BoxLiteSandbox` for a microVM on this machine, or `DockerContainer` for a container on this machine (it shares your kernel, so it is not a security boundary), or `OpenSandbox` for a sandbox on your own OpenSandbox server. Core workspace semantics (refs, `workspace=`
 precedence, `ReadOnlyWorkspace`, continuing from message history) are in the
 `building-pydantic-ai-agents` skill's WORKSPACES.md reference; this file covers the harness side.
 
@@ -46,7 +46,7 @@ except UserError as e:
   `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec) or a sandbox capability, or pass
   `workspace=` to `run()`. `working_dir=` with any other workspace fails the run at its start, whatever the order.
 - Set the directory with `working_dir=` or **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
-  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` warn and are **ignored**.
+  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` are removed.
 - `LocalWorkspace` needs a POSIX host and is not a sandbox.
   Commands inherit only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`; pass the rest with
   `LocalWorkspace('.', env={'GH_TOKEN': ...})`. Never pass `os.environ` (leaks LLM API keys to the
@@ -119,7 +119,10 @@ the type is `Autonomy`),
 `unrestricted_filesystem=False` (`True` sets `FileSystem(root_dir='/', read_only_patterns=[])`),
 `repo_context=True` (`RepoContext` walking up to the repository root and surfacing nested instruction
 files as the agent reads, inlining up to 32,000 characters of them per conversation before switching to pointers; pass a
-`RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `sub_agents=True` (pass a
+`RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `skills=True` (`Skills` over
+the workspace's `.agents/skills` then `.claude/skills`; personal `~/` folders are not read, and a skill below `'operator'`
+authority is offered as data through `list_skills`/`load_skill`; pass a `Skills` to use it in place of the bundled one, or
+`False` to leave it out; an explicit `Skills` with the same ID takes precedence), `sub_agents=True` (pass a
 `SubAgents` to use it in place of the bundled one while keeping `Coder`'s delegation guidance and tool settings),
 `agent_folders=None`, `task_control=None` (a `TaskControl`
 is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and both `agent_folders` and `task_control`
@@ -360,6 +363,34 @@ model reads with file tools; short values are masked everywhere).
   Clean up with `stop_command` or your own code. They need `mv` and `base64` in the workspace, and
   `setsid` for process-group stops.
 - `persist_cwd` does not apply to `shell`. A read-only workspace gets no Shell tools.
+- Host background-job watching (`pydantic_ai_harness.shell`): `Shell` emits `CommandBackgroundedEvent` (with an in-process `BackgroundShellJob` handle) and `CommandCollectedEvent`. Attach `ShellJobWatcher` (opened around session turns) and `watcher.reports()` to deliver `ShellJobFinishedPart` notices and wake an idle host. `wake()` takes no arguments, is called synchronously, and must schedule a run for the active conversation; `can_wake()` reports whether the host may schedule one now (the watcher calls `wake()` only when it returns `True`). Keep the session loop inside `async with watcher.opened():` and add `watcher.reports()` to each run's capabilities; a notice queued while idle wakes the host and the woken run receives it as `'asap'`. The run's `conversation_id` must match what the watcher's `conversation_id` callable returns, or jobs are not watched.
+
+```python
+from pydantic_ai_harness.shell import ShellJobWatcher
+
+conversation_id = ''  # the host's active conversation id
+
+
+def schedule_run() -> None:
+    """Schedule a run for the active conversation; never start one inline."""
+
+
+watcher = ShellJobWatcher(
+    conversation_id=lambda: conversation_id,
+    can_wake=lambda: True,
+    wake=schedule_run,
+)
+```
+
+| Export (`pydantic_ai_harness.shell`) | Role |
+| --- | --- |
+| `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (carries in-process `job`). |
+| `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one. |
+| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `launch_tool`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, `is_alive()`). |
+| `ShellJobWatcher` | Host-owned watcher polling `status()` and throttled `is_alive()`, queuing notices per conversation and calling `wake()`. |
+| `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) naming the finished job and where to read its output. |
+| `ShellLaunchTool` | `Literal['shell', 'start_command']` naming the launching tool. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`. |
 
 ## AnnounceWorkingDirectory
 
@@ -517,6 +548,16 @@ async def end_conversation(conv: Conversation) -> None:  # or on a TTL sweep
 - `SpritesSandbox(desktop=True)` gives the Sprite a 1280x800 screen for `ComputerUse()`, with a window manager, a
   panel and a terminal, whose programs the first use installs with `apt-get`. A cold wake closes the agent's windows. Within the same run, the display restarts on the next screenshot or action, and
   until then a program started from the shell can't open a window; a later run's first command starts it.
+
+### Agent37Sandbox
+
+Use [`Agent37Sandbox`](https://pydantic.dev/docs/ai/harness/agent37-sandbox/) with
+`AGENT37_API_KEY` or `api_key=`. It creates an `agent37-base` instance on first use.
+Save the ref to reattach and call `destroy(ref)` when finished. Set `metadata` at creation
+to label application-owned instances. See [Agent37 auto-sleep](https://www.agent37.com/docs/agents-api/instance-auto-sleep)
+and [auto-delete](https://www.agent37.com/docs/agents-api/instance-auto-delete)
+before setting `auto_sleep` or `auto_delete_seconds`. Inspect timed-out commands
+before rerunning them. See [Agent37 exec timeout behavior](https://www.agent37.com/docs/agents-api/exec#response).
 
 ### KubernetesSandbox
 
@@ -738,6 +779,8 @@ RepoContext()  # loads the ancestors up to the nearest `.git` too
 (`('.git',)`); `None` scans only the working directory; `'all'` walks every ancestor.
 `home_dir` walks up to that ancestor, in place of `walk_up`'s stopping point. It is a workspace path (on E2B, `/home/user`, not `Path.home()`); `~` raises
 `UserError`.
+`exclude_files` names workspace files the walk-up and nested traversal skip (after symlinks), such as a home's
+`.claude/CLAUDE.md` that the application loads as a user-global file instead.
 Use keyword-only `autoload_symlink_roots=()` to authorize shared instruction
 targets for autoload only; the default is empty. Authorize only a directory of
 trusted instructions, not `/` or all of home; repository links can select readable

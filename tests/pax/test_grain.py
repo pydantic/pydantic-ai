@@ -32,8 +32,8 @@ from pydantic_ai_pax.builtin_plugins.grain import (
     GrainConnection,
     GrainForm,
     GrainPlugin,
+    GrainSettings,
     choose_token,
-    grain_command,
 )
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, api_keys
@@ -48,6 +48,7 @@ from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import dialogs as terminal_dialogs
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
+from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from tests.pax.dialog_script import Asked, Back, Confirm, Finish, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
 
@@ -214,7 +215,7 @@ async def test_enabling_the_builtin_adds_grain_and_the_menu_saves_settings(
     show_menus(
         monkeypatch, Script(lists=[pick('read_only'), MenuResult(cancelled=True)], choices=[pick('false')], texts=[])
     )
-    assert 'all tools' in await commands.execute_async('/grain')
+    assert 'all tools' in await loader.command(['configure', 'grain'])
     [saved] = store.plugins()
     assert saved.settings == {'read_only': False, 'include_instructions': True}, 'saved at once, for the next load'
     rebuilt = await loader_run(loader)
@@ -377,10 +378,26 @@ async def test_completes_subcommands() -> None:
 
 async def test_grain_status_reports_signed_out() -> None:
     plugin = await load_grain(host())
-    assert isinstance(plugin.plugin, GrainPlugin)
     assert (
-        await grain_command(['status'], plugin=plugin.plugin) == 'Not signed in to Grain. Run /grain login to sign in.'
+        await plugin.commands.execute_async('/grain status') == 'Not signed in to Grain. Run /grain login to sign in.'
     )
+    assert await plugin.commands.execute_async('/grain') == 'Not signed in to Grain. Run /grain login to sign in.'
+
+
+async def test_grain_key_asks_through_the_web_ui() -> None:
+    api_keys.save_key(name='SHARED_GRAIN', value='shared-secret')
+    asked = ScriptedDialogs([Pick(value='key'), Pick(value='SHARED_GRAIN')])
+    with without_terminal('/grain key', dialogs=asked):
+        result = await (await load_grain(host())).commands.execute_async('/grain key')
+    assert result == 'Grain uses the /keys entry SHARED_GRAIN from the next prompt.'
+    assert asked.unused == []
+
+
+async def test_settings_saved_elsewhere_reach_the_next_run() -> None:
+    plugin = await load_grain(host())
+    await store_sign_in()
+    plugin.host.save_settings(GrainSettings(read_only=False))
+    assert not (await grain(plugin)).read_only
 
 
 def run_context() -> RunContext[None]:
@@ -536,7 +553,7 @@ async def test_the_menu_picks_a_key_and_changes_settings(monkeypatch: pytest.Mon
     output = io.StringIO()
     plugin = await load_grain(host(output=output))
     await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
-    assert '/grain picks a /keys token' in output.getvalue(), 'an unconfigured plugin says where to configure it'
+    assert '/grain key picks a /keys token' in output.getvalue(), 'an unconfigured plugin says where to configure it'
     script = Script(
         lists=[
             pick('token'),
@@ -549,7 +566,7 @@ async def test_the_menu_picks_a_key_and_changes_settings(monkeypatch: pytest.Mon
         texts=[],
     )
     show_menus(monkeypatch, script)
-    result = await plugin.commands.execute_async('/grain')
+    result = await plugin.plugin.configure()
     assert result.splitlines() == [
         'Grain uses the /keys entry SHARED_GRAIN from the next prompt.',
         'Grain server instructions: left out. Saved; applies to the next prompt.',
@@ -569,7 +586,7 @@ async def test_choosing_no_key_in_the_menu_signs_in_unless_signed_in(monkeypatch
     ):
         show_menus(monkeypatch, Script(lists=[pick('token'), MenuResult(cancelled=True)], choices=choices, texts=[]))
         with anyio.fail_after(5):
-            assert (await plugin.commands.execute_async('/grain')).splitlines() == expected
+            assert (await plugin.plugin.configure()).splitlines() == expected
     assert SignIn.attempts == 1
     assert sign_in(await grain(plugin)).tokens.name == TOKEN_ACCOUNT
 
@@ -579,7 +596,8 @@ async def test_the_menu_shows_each_token_source(monkeypatch: pytest.MonkeyPatch)
     token, read_only, _ = form.rows()
     assert form.current(token) == 'browser sign-in' and form.current(read_only) == 'true'
     assert 'No API key' in form.reset(token)
-    assert form.problem(read_only, 'anything') is None
+    assert form.problem(read_only, 'false') is None and form.problem(read_only, 'anything') is not None
+    assert form.problem(token, 'anything') is None, 'the token row is chosen through its action'
     form.connection.key = KeyReference(name='SHARED_GRAIN')
     assert form.current(token) == '/keys: SHARED_GRAIN'
     monkeypatch.setenv('GRAIN_ACCESS_TOKEN', 'grain-token')
@@ -592,8 +610,8 @@ async def test_closing_the_menu_saves_the_defaults_once(monkeypatch: pytest.Monk
         PluginHost[None](name='grain', console=terminal(), settings={}, save_settings=saved.append)
     )
     show_menus(monkeypatch, Script(lists=[MenuResult(cancelled=True)] * 2, choices=[], texts=[]))
-    assert await plugin.commands.execute_async('/grain') == 'Grain: nothing changed.'
-    assert await plugin.commands.execute_async('/grain') == 'Grain: nothing changed.'
+    assert await plugin.plugin.configure() == 'Grain: nothing changed.'
+    assert await plugin.plugin.configure() == 'Grain: nothing changed.'
     assert saved == [{'read_only': True, 'include_instructions': True}]
 
 
@@ -601,7 +619,7 @@ async def test_outside_a_terminal_the_menu_neither_opens_nor_saves() -> None:
     saved: list[dict[str, JsonValue]] = []
     console = Console(file=io.StringIO())
     plugin = await load_grain(PluginHost[None](name='grain', console=console, settings={}, save_settings=saved.append))
-    assert await plugin.commands.execute_async('/grain') == 'Configure Grain from a terminal: /plugins configure grain'
+    assert await plugin.plugin.configure() == 'Configure Grain from a terminal: /plugins configure grain'
     assert saved == []
 
 

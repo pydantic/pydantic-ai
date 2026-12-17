@@ -1,4 +1,7 @@
-"""Task rendering, live inspection, and stock-agent integration."""
+"""Task rendering, live inspection, and stock-agent integration.
+
+Not VCR tests: they drive local task state with `FunctionModel` and make no provider request.
+"""
 
 import asyncio
 import io
@@ -73,7 +76,9 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering.history import turn_starts
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.live_script import press
+from tests.pax.live_tools import live_tools, tasks_with
 from tests.pax.test_forks import Model as ForkModel, shell_for
 
 
@@ -125,8 +130,7 @@ async def test_stock_managed_specialists_and_general_purpose(tmp_path: Path, nam
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
-        assert isinstance(prompt, str)
+        prompt = sent_texts([request])[0]
         if len(messages) == 1:
             prompts.append(prompt)
             names = {tool.name for tool in info.function_tools}
@@ -180,7 +184,7 @@ async def test_partial_stream_and_lifecycle_routing() -> None:
     await ui.observe(DelegationTaskEvent(task=record, event=PartEndEvent(index=0, part=TextPart('first second'))))
     assert ui.snapshots()[0].messages == []
     assert task_row(start) is None
-    event = DelegationStartedEvent(agent_name='self', task='hello', truncated=False, inherits_tools=True, model=None)
+    event = DelegationStartedEvent(agent_name='self', task='hello', truncated=False, model=None)
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     assert 'general-purpose' not in output.getvalue()
@@ -223,9 +227,7 @@ async def test_task_start_row_waits_for_model_unless_hidden(show_model: bool) ->
         show_task_models=lambda: show_model,
     )
     record = task()
-    event = DelegationStartedEvent(
-        agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
-    )
+    event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     assert ('worker [aaaaaaaa] inspect' in output.getvalue()) is not show_model
@@ -247,9 +249,7 @@ async def test_task_ending_or_asking_before_its_model_gets_its_start_row_without
     output = io.StringIO()
     ui = Tasks(console=Console(file=output), conversation_id=lambda: 'root', directory=None)
     record = task()
-    event = DelegationStartedEvent(
-        agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
-    )
+    event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     released: AgentStreamEvent = (
@@ -279,9 +279,7 @@ async def test_resumed_task_ending_before_its_model_does_not_show_the_earlier_mo
     record = task()
 
     def start() -> DelegationTaskEvent:
-        event = DelegationStartedEvent(
-            agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
-        )
+        event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
         event.task_id = record.id
         return DelegationTaskEvent(task=record, event=event)
 
@@ -647,7 +645,7 @@ async def test_main_user_interrupt_marks_foreground_child_stopped(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([request])[0]
         if prompt == 'child':
             signal.raise_signal(signal.SIGINT)
             await asyncio.Event().wait()
@@ -682,7 +680,7 @@ async def test_managed_code_mode_delegation_has_one_typed_row(tmp_path: Path) ->
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([request])[0]
         if prompt == 'parent' and len(messages) == 1:
             return ModelResponse(
                 parts=[ToolCallPart('run_code', {'code': 'await delegate_task(agent_name="self", task="child")'})]
@@ -753,7 +751,7 @@ async def test_background_completion_continues_parent_without_user_input(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        first = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        first = sent_texts([request])[0]
         if first == 'child':
             child_started.set()
             await release.wait()
@@ -878,7 +876,7 @@ async def test_cancelling_a_turn_leaves_its_background_child_running(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        first = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        first = sent_texts([request])[0]
         if first == 'child':
             child_started.set()
             await release.wait()
@@ -1003,7 +1001,7 @@ async def test_a_background_task_question_reaches_the_parent_which_answers_it(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         first, last = messages[0], messages[-1]
         assert isinstance(first, ModelRequest) and isinstance(last, ModelRequest)
-        prompt = next(part.content for part in first.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([first])[0]
         if prompt == 'child':
             if len(messages) == 1:
                 await release.wait()
@@ -1163,7 +1161,7 @@ async def test_a_question_asked_after_a_turns_last_read_starts_the_next_turn(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         first, last = messages[0], messages[-1]
         assert isinstance(first, ModelRequest) and isinstance(last, ModelRequest)
-        prompt = next(part.content for part in first.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([first])[0]
         if prompt == 'child':
             if len(messages) == 1:
                 await ending.wait()
@@ -1310,6 +1308,22 @@ async def test_a_task_saved_without_usage_has_its_history_parsed_once_off_the_lo
             assert 'messages:' in caplog.text
 
 
+async def test_stopping_a_sessions_prompts_cancels_its_usage_reads(tmp_path: Path) -> None:
+    """Not a VCR test: it checks that local usage-read tasks are cancelled on close, which a cassette cannot show."""
+    task_id = await saved_task(tmp_path)
+    path = tmp_path / f'{task_id}.json'
+    data = json.loads(path.read_text())
+    del data['usage']
+    path.write_text(json.dumps(data))
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=tmp_path)
+    async with ui.owner.opened():
+        ui.info(ui.owner.records[task_id])
+        (read,) = ui._usage_reads.values()  # pyright: ignore[reportPrivateUsage]
+        await ui.stop_prompts()
+        assert read.cancelled()
+        assert not ui._usage_reads  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_a_session_leaving_cancels_every_task_of_its_own_before_the_last_closes_the_owner(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1356,3 +1370,74 @@ async def test_a_session_leaving_cancels_every_task_of_its_own_before_the_last_c
     assert cancelled == [stuck.id, other.id]
     assert left == ['first', 'last']
     assert f'Delegated task {stuck.id} did not cancel cleanly' in caplog.text
+
+
+async def test_promote_single_tool_and_delegate_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with live_tools(('c1', 'run_command'), ('d1', 'delegate_task')) as (calls, _):
+        ui, picker_calls = tasks_with(calls, request_picker=True)
+
+        # `delegate_task` is ignored by `_foreground_tools`, so only `run_command` counts -> direct background, no picker.
+        assert ui.promote() == 'Moved `run_command` to background.'
+        assert [c.call_id for c in calls.live() if c.backgrounded] == ['c1']
+        assert picker_calls == []
+
+        # Pressing Ctrl+B again once already backgrounded finds nothing left in foreground.
+        assert ui.promote() == 'No foreground tasks. /tasks opens the task inspector.'
+
+    # A single foreground tool that raced with completion reports that tool already finished (with control bytes escaped).
+    def _reject_background(_call: object) -> bool:
+        return False
+
+    async with live_tools(('c2', 'run_\x1b[31mcommand')) as (raced_calls, _):
+        monkeypatch.setattr(raced_calls, 'background', _reject_background)
+        ui_raced, _ = tasks_with(raced_calls)
+        assert ui_raced.promote() == r'`run_\x1b[31mcommand` already finished.'
+
+    # Non-backgroundable foreground task + single foreground tool -> backgrounds that single tool directly.
+    async with live_tools(('c3', 'run_command')) as (calls3, _):
+        ui3, picker_calls3 = tasks_with(calls3, request_picker=True)
+        record = task()
+        record.backgroundable = False
+        ui3.owner.records[record.id] = record
+        assert ui3.promote() == 'Moved `run_command` to background.'
+        assert picker_calls3 == []
+
+
+async def test_promote_multiple_items_requests_picker_or_backgrounds_all() -> None:
+    # Two foreground tools with `request_picker` -> opens picker (returns empty notice synchronously).
+    async with live_tools(('c1', 'run_command'), ('c2', 'run_code')) as (calls, _):
+        ui, picker_calls = tasks_with(calls, request_picker=True)
+        assert ui.promote() == ''
+        assert picker_calls == [True]
+        assert all(not c.backgrounded for c in calls.live())
+
+        # Without `request_picker`, falls back to backgrounding all eligible tools.
+        ui_no_picker, _ = tasks_with(calls, request_picker=None)
+        assert ui_no_picker.promote() == 'Moved `run_command`, `run_code` to background.'
+        assert {c.call_id for c in calls.live() if c.backgrounded} == {'c1', 'c2'}
+
+    # Mixed foreground task + foreground tool without picker backgrounds both.
+    async with live_tools(('c1', 'run_command')) as (mixed_calls, _):
+        ui_mixed, _ = tasks_with(mixed_calls, request_picker=False)
+        started = asyncio.Event()
+
+        async def child(record: DelegationTask) -> str:
+            started.set()
+            await asyncio.Event().wait()
+            return 'unreachable'  # pragma: no cover
+
+        async with ui_mixed.owner.opened():
+            pending = asyncio.create_task(
+                ui_mixed.owner.delegate(
+                    agent_name='worker',
+                    prompt='inspect logs',
+                    conversation_id='root',
+                    model=None,
+                    background=False,
+                    resume=None,
+                    run=child,
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert ui_mixed.promote() == 'Moved 1 task(s) and 1 tool(s) to background. /tasks to inspect.'
+            assert 'not a result' in await pending

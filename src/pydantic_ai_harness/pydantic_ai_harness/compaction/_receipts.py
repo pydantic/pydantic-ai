@@ -235,7 +235,8 @@ def reset_receipt_scope(token: Token[list[ReceiptInfo] | None]) -> None:
 
 
 def record_receipt(info: ReceiptInfo) -> None:
-    """Record a receipt in the current scope; a no-op when called outside a scope."""
+    """Record a receipt in the current scope, ignored outside one."""
     pending = _pending_receipts.get()
-    if pending is not None:
+    # Strategies record them only inside `traced_compaction`.
+    if pending is not None:  # pragma: no branch
         pending.append(info)

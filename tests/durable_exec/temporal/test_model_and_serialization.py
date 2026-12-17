@@ -1002,7 +1002,7 @@ async def test_oversized_model_response_payload(client: Client):
         workflows=[OversizedModelResponseWorkflow],
         plugins=[AgentPlugin(oversized_model_response_agent)],
     ):
-        message = f"The response from model 'function:oversized-response-model' is too large for Temporal. {payload_limit_detail(0)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. A generated image is the usual cause, so ask the model for a smaller one through the model settings. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads"
+        message = f"The response from model 'function:oversized-response-model' is too large for Temporal. {payload_limit_detail(0)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. A generated image is the usual cause, so ask the model for a smaller one through the model settings. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/harness/temporal/#large-payloads"
         # The payload carries the response's measured `request_timestamp` and `duration`, whose encoded length varies
         # by a few bytes between runs, so the size an older `temporalio` reports isn't pinned.
         pattern = re.escape(message).replace(re.escape('Size: 0 bytes'), r'Size: \d+ bytes')
@@ -1206,6 +1206,39 @@ async def test_web_search_agent_run_in_workflow(allow_model_requests: None, clie
         )
 
 
+async def test_tool_refusal_cannot_be_lost_before_temporal_dispatch():
+    """A custom `run_context_type` that drops `_tool_refusal` is rejected at dispatch.
+
+    A unit test, not a recorded one: it pins the dispatch-time serialization guard, which no provider exchange sees.
+    """
+    from pydantic_ai.durable_exec._operation import ToolsetCallToolParams
+    from pydantic_ai.durable_exec.temporal._transports import TemporalParameterTransports
+
+    class DroppingContext(TemporalRunContext[None]):
+        @classmethod
+        def serialize_run_context(cls, ctx: RunContext[Any]) -> dict[str, Any]:
+            data = super().serialize_run_context(ctx)
+            data.pop('_tool_refusal', None)
+            return data
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    def delegate() -> str:
+        raise AssertionError('must not dispatch')  # pragma: no cover
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['delegate']
+    params = ToolsetCallToolParams('delegate', tool_args={}, ctx=ctx, tool=tool)
+    durability = TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG, run_context_type=DroppingContext)
+    transport = TemporalParameterTransports(durability).function_call(toolset)
+    payload, _ = transport.dump(params)
+    assert '_tool_refusal' not in payload.serialized_run_context
+    refused = replace(params, ctx=replace(ctx, _tool_refusal='budget exhausted'))
+    with pytest.raises(UserError, match='must preserve `_tool_refusal`'):
+        transport.dump(refused)
+
+
 def test_temporal_run_context_serialization_is_exhaustive():
     """Every `RunContext` field must be consciously categorized for Temporal serialization.
 
@@ -1242,6 +1275,8 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_in_flight',  # runtime-only registry holding live tasks; `ctx.in_flight` raises inside an activity
         '_durable_operations',  # workflow-side callables cannot cross the activity boundary; worker dispatch is pre-registered
         '_run_capabilities_by_id',  # live per-run capability instances are recovered from the worker agent instead
+        '_activated_capabilities',  # live capability instances `on_activate` ran for, tracked workflow-side only
+        '_capability_resolutions',  # what binding and `for_run` replaced, read only by the workflow-side run span
         '_output_submitter',  # live view of the workflow's graph state; output can only be submitted from workflow code
         'workspace',  # live facade cannot cross the activity boundary; only a concrete ref is optionally carried
         # Live toolsets the run holds entered; an activity may run in another process, so it enters its own
@@ -1249,12 +1284,16 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_dispatched_tool_name',  # names a tool in the workflow-side `tool_manager`, which an activity doesn't have
         '_dispatched_capability',  # the workflow-side capability that owned that tool
         '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
+        '_enclosing_runs',  # live contexts of the runs this one was started in; a run in an activity starts afresh
+        '_tool_call',  # read only where the workflow dispatches the call, as `args_as_sent`
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
         'user_id',  # serialized only when the run has one; defaults to `None` otherwise
         '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
         '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
+        '_tool_refusal',  # only a new dispatch on a legacy run carries the workflow's refusal
+        '_permission_layers',  # set only when a tool call carries a managed permission layer; defaults to empty
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized = set(TemporalRunContext.serialize_run_context(ctx))

@@ -5,14 +5,11 @@ capability routes it through a `durable_operation` or a workspace call. `DBOSEng
 a workflow, and recovers it by forking the workflow from a step, the way recovering a committed run
 re-executes it from after its last recorded step. `pydantic_ai.durable_exec.dbos._conformance` declares
 the cells that aren't `supported`. `tests/harness/test_durable_temporal_replay.py` runs the same suite
-under Temporal.
+under Temporal, and `tests/harness/test_durable_prefect.py` under Prefect.
 
 Planning's tools also run with an event stream handler, whose steps for the events a tool emits must
 replay in their recorded order. Shell's `shell` tool names its job in workflow code, so a recovered
 workflow must report the job it started.
-
-Prefect runs function tools in their own durable unit, which needs the toolset's `id`; until a Prefect
-suite runs the calls, the construction test below checks every case Temporal runs supplies one.
 """
 
 from __future__ import annotations
@@ -22,7 +19,7 @@ import json
 import tempfile
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Generator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +29,6 @@ import pytest
 from pydantic_ai import Agent, AgentStreamEvent, RunContext, ToolDefinition
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs, durable_operation
 from pydantic_ai.durable_exec.conformance import EngineRun, Recovery, Support
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
@@ -45,20 +41,18 @@ from pydantic_ai_harness.planning import (
 )
 from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness._recording_durability import RecordingDurability
 
-from ..append_only import skip_unless_installed
-from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, engine_table
-from ._contracts import CASES
-from ._durable_cases import BuiltInEngineSuite, build_case, suite_cases
+from ..capability_cases import DURABLE_DBOS, engine_table
+from ._durable_cases import BuiltInEngineSuite, suite_cases
 
 # Module scope registers the DBOS workflows, which DBOS requires before launch.
 try:
-    from dbos import DBOS, DBOSConfig, SetWorkflowID
+    from dbos import DBOS, DBOSConfig, SetWorkflowID, StepInfo
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
-    from pydantic_ai.durable_exec.prefect import PrefectDurability
 except ImportError:  # pragma: lax no cover
-    pytest.skip('dbos or prefect not installed', allow_module_level=True)
+    pytest.skip('dbos not installed', allow_module_level=True)
 
 
 def _launch(directory: Path, name: str) -> DBOS:
@@ -112,7 +106,7 @@ class DBOSEngine:
         return EngineRun(workflow_id, output, units, failed=failed)
 
     async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
-        steps = await DBOS.list_workflow_steps_async(run.id)
+        steps = await _recorded_steps(run.id)
         if after is not None and after < len(steps):
             start = steps[after]['function_id']
         else:
@@ -131,10 +125,16 @@ class DBOSEngine:
     async def _units(self, workflow_id: str) -> tuple[list[str], list[str]]:
         """The steps whose result DBOS recorded, and the ones it recorded an error for."""
         prefix = f'{self.agent_names[workflow_id]}__'
-        steps = await DBOS.list_workflow_steps_async(workflow_id)
+        steps = await _recorded_steps(workflow_id)
         units = [step['function_name'].removeprefix(prefix) for step in steps if step['error'] is None]
         failed = [step['function_name'].removeprefix(prefix) for step in steps if step['error'] is not None]
         return units, failed
+
+
+async def _recorded_steps(workflow_id: str) -> list[StepInfo]:
+    """The workflow's steps, without the concurrent-units probe every workspace run records, so cases don't pin it."""
+    steps = await DBOS.list_workflow_steps_async(workflow_id)
+    return [step for step in steps if step['function_name'] != 'DBOS.patch-pydantic_ai:concurrent_units']
 
 
 class TestDBOS(BuiltInEngineSuite):
@@ -426,29 +426,89 @@ async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
     assert await handle.get_result(polling_interval_sec=0.01) == 'done'
 
 
-@pytest.mark.parametrize(
-    'name',
-    [name for name, case in sorted(CASES.items()) if DURABLE_TEMPORAL.applies(name, case)],
-)
-def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) -> None:
-    """Prefect, like Temporal, runs each function tool in its own unit, named after the toolset's `id`, so it refuses
-    the same id-less toolsets, which no case has. A case whose capability refuses Prefect is refused when its agent is
-    built, as under Temporal."""
-    skip_unless_installed(name, CASES[name].requires)
-    capabilities = build_case(name, tmp_path)
-    prefect = PrefectDurability[None]()
-    if any(cap.durable_unsupported_reason(prefect.engine_spec) is not None for cap in capabilities):
-        with pytest.raises(UserError, match='does not support durable execution'):
-            Agent(
-                _call_tools(),
-                name=f'wrapped_{uuid.uuid4().hex}',
-                deps_type=type(None),
-                capabilities=[*capabilities, prefect],
-            )
-        return
-    Agent(
-        _call_tools(),
-        name=f'wrapped_{uuid.uuid4().hex}',
-        deps_type=type(None),
-        capabilities=[*capabilities, prefect],
+class _IsolatingDurability(RecordingDurability):
+    """Isolates concurrent tool calls as a start-order engine does, but gives them no unit (the base `dispatch_concurrent_unit`)."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, steps_identified_by_start_order=True)
+
+    def isolates_tool_calls(self, ctx: RunContext[object]) -> bool:
+        return self.in_durable_context
+
+
+def _calling(*names: str) -> FunctionModel:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart(name, {}, tool_call_id=name) for name in names])
+
+    return FunctionModel(respond)
+
+
+async def test_nested_calls_run_one_at_a_time_but_not_another_run_s_calls() -> None:
+    """Where a run isolates tool calls, the calls its tools make run one at a time; another run's calls don't."""
+    modes: dict[str, str] = {}
+    inner: Agent[object, str] = Agent(_calling('inner_tool'), name='inner')
+
+    @inner.tool
+    async def inner_tool(ctx: RunContext[object]) -> str:
+        assert ctx.tool_manager is not None
+        modes['inner run'] = ctx.tool_manager.get_parallel_execution_mode()
+        return 'inner'
+
+    outer: Agent[object, str] = Agent(_calling('delegate'), name='outer', capabilities=[_IsolatingDurability()])
+
+    @outer.tool
+    async def delegate(ctx: RunContext[object]) -> str:
+        assert ctx.tool_manager is not None
+        modes['nested in outer run'] = ctx.tool_manager.get_parallel_execution_mode()
+        return (await inner.run('go')).output
+
+    assert (await outer.run('go')).output == 'done'
+    assert modes == {'nested in outer run': 'sequential', 'inner run': 'parallel'}
+
+
+async def test_isolated_calls_run_as_usual_where_the_engine_gives_no_unit() -> None:
+    """An engine whose `dispatch_concurrent_unit` returns `None` runs a response's concurrent calls as it would anyway."""
+    started = {'first': anyio.Event(), 'second': anyio.Event()}
+
+    async def meet(name: str, other: str) -> str:
+        started[name].set()
+        # Only returns if the other call starts while this one is running.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await started[other].wait()
+        return name
+
+    agent: Agent[object, str] = Agent(
+        _calling('first', 'second'), name='isolated', capabilities=[_IsolatingDurability()]
     )
+
+    @agent.tool_plain
+    async def first() -> str:
+        return await meet('first', 'second')
+
+    @agent.tool_plain
+    async def second() -> str:
+        return await meet('second', 'first')
+
+    assert (await agent.run('go')).output == 'done'
+
+
+class _UndeclaredDBOSDurability(DBOSDurability[None]):
+    """`DBOSDurability`, whose spec doesn't say DBOS identifies steps by the order they start in."""
+
+    engine_spec = replace(DBOSDurability.engine_spec, steps_identified_by_start_order=False)
+
+
+class _UndeclaredDBOSEngine(DBOSEngine):
+    def durability(self) -> DBOSDurability[None]:
+        return _UndeclaredDBOSDurability()
+
+
+async def test_the_suite_fails_a_start_order_engine_that_does_not_say_so(dbos: DBOS) -> None:
+    """Concurrent calls swap their recorded results on DBOS, so the suite fails it unless its spec declares it."""
+    with pytest.raises(
+        AssertionError, match=r'returned another unit.s recorded result.*set `steps_identified_by_start_order`'
+    ):
+        await TestDBOS().test_concurrent_units_keep_their_results(_UndeclaredDBOSEngine())
+    with pytest.raises(pytest.skip.Exception, match='sets `steps_identified_by_start_order`'):
+        await TestDBOS().test_concurrent_units_keep_their_results(DBOSEngine())

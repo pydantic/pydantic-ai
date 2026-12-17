@@ -17,7 +17,7 @@ from pydantic_ai.messages import CapabilityInstructionSource, InstructionDeltaPa
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.coder._instructions import repo_context_sentences
 from pydantic_ai_harness.repo_context import ContextFilePart, ContextSource, RepoContext
-from pydantic_ai_pax.config import DEFAULT_GLOBAL_INSTRUCTION_FILES, INSTRUCTION_FILENAMES
+from pydantic_ai_pax.config import CLAUDE_GLOBAL_FILE, DEFAULT_GLOBAL_INSTRUCTION_FILES, INSTRUCTION_FILENAMES
 from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session import supports_local_workspace
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
@@ -179,6 +179,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
         return replace(
             self._repo_context(),
             home_dir=home_dir,
+            exclude_files=(Path(CLAUDE_GLOBAL_FILE).expanduser(),),
             # Outside every listed root, still load the repository's own instruction files, without reading above it.
             walk_up='repo_root' if settings.walk_up and home_dir is None else None,
             autoload_symlink_roots=[Path(root).expanduser() for root in symlink_roots],
@@ -197,7 +198,7 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     async def _nearest_root(self, walk_up_roots: Sequence[str]) -> Path | None:
         """The deepest of `walk_up_roots` that contains the workspace, or `None`."""
         # Compare resolved paths, so a root spelled through a symlink still contains the workspace.
-        working_dir = Path(await anyio.Path(self.host.workspace).resolve())
+        working_dir = Path(await anyio.Path(self.host.directory).resolve())
         roots: list[Path] = []
         for root in walk_up_roots:
             # Before Python 3.13, resolving a symlink loop raises; such a root cannot contain the workspace.

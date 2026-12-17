@@ -93,6 +93,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     ERROR_OUTCOMES,
+    RETURN_VALUE_KEY,
     InstructionPart,
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
 )
@@ -1986,12 +1987,30 @@ class BedrockConverseModel(Model[BaseClient]):
                         await self._map_tool_return_file(item, part, ctx, colocated_media_content)
                     )
                 case _:
-                    tool_result_content.append({'text': item} if isinstance(item, str) else {'json': item})
+                    tool_result_content.append(
+                        {'text': item} if isinstance(item, str) else self._tool_result_json_block(item)
+                    )
         if not tool_result_content:
             tool_result_content.append(
-                {'text': str(part.content)} if ctx.tool_result_content_mode == 'str' else {'json': part.content}
+                {'text': str(part.content)}
+                if ctx.tool_result_content_mode == 'str'
+                else self._tool_result_json_block(part.content)
             )
         return tool_result_content
+
+    @staticmethod
+    def _tool_result_json_block(value: Any) -> dict[str, Any]:
+        """A `toolResult` `json` content block holding `value`.
+
+        The API reference types the field as a "JSON value"
+        (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultContentBlock.html).
+        A probe on `mistral.mistral-large-3-675b-instruct` returned 200 for an object and `null`, and a 400
+        `ValidationException` ("Provide a json object for the field") for an array, an empty array, a number, a
+        string and a bool. So a non-object is wrapped as `ToolReturnPart.model_response_object` does. Only Mistral
+        models send `json` blocks, and the wrap is safe for any family, as an object is never rejected. The cassettes
+        of `test_bedrock_mistral_tool_returning_list` and `test_bedrock_mistral_output_validation_retry` record the fix.
+        """
+        return {'json': value if value is None or _utils.is_str_dict(value) else {RETURN_VALUE_KEY: value}}
 
     async def _map_tool_return_file(
         self,

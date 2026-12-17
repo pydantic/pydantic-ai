@@ -246,7 +246,7 @@ Support for file URLs varies depending on type and provider:
 | [`BedrockConverseModel`][pydantic_ai.models.bedrock.BedrockConverseModel] | S3 URLs (`s3://`) | `ImageUrl`, `DocumentUrl`, `VideoUrl` (Nova only) | `AudioUrl`, and `VideoUrl` outside Nova |
 | [`OpenRouterModel`][pydantic_ai.models.openrouter.OpenRouterModel] | `ImageUrl`, `DocumentUrl`, `VideoUrl` | `AudioUrl` | — |
 
-When Pydantic AI downloads files itself, it downloads at most 50 MiB per file and 500 MiB in total for the files of one model or image generation request, or of one realtime session's seeded history or tool result, and raises a `ValueError` past either limit. The text documents that [File Understanding](capabilities/file-understanding.md) downloads to inline in a request have a total of their own of the same size. Under a durable engine that runs each operation from its serialized inputs, such as [Temporal](durable_execution/temporal.md), [Render Workflows](harness/render-workflows.md) or [Azure Durable Task](harness/azure-durable-task.md), only the per-file limit applies to them ([#14950](https://github.com/pydantic/pydantic-ai/issues/14950)). To send larger files, pass them as [`BinaryContent`][pydantic_ai.BinaryContent], or send the URL to a provider that fetches it itself.
+When Pydantic AI downloads files itself, it downloads at most 50 MiB per file and 500 MiB in total for the files of one model or image generation request, or of one realtime session's seeded history or tool result, and raises a `ValueError` past either limit. The text documents that [File Understanding](capabilities/file-understanding.md) downloads to inline in a request have a total of their own of the same size. Under a durable engine that runs each operation from its serialized inputs, such as [Temporal](harness/temporal.md), [Render Workflows](harness/render-workflows.md) or [Azure Durable Task](harness/azure-durable-task.md), only the per-file limit applies to them ([#14950](https://github.com/pydantic/pydantic-ai/issues/14950)). To send larger files, pass them as [`BinaryContent`][pydantic_ai.BinaryContent], or send the URL to a provider that fetches it itself.
 
 A model that does not accept a kind of file at all can still be given one through the [File Understanding](capabilities/file-understanding.md) capability, which has another model describe it in text first. Without it, a file in a user prompt that the model can't take fails the request, while one a tool returned is [replaced by a note naming it](tools-advanced.md#tool-return-file-provenance), so the run goes on.
 
@@ -280,6 +280,8 @@ ImageUrl(url='https://example.com/receipt-123', media_type='image/png', force_do
 
     The [UI adapters](ui/overview.md) apply this sanitization automatically to client-submitted messages via [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes], [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download] and [`UIAdapter.allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files], which also covers file URLs that name a file in the provider's storage. If you accept serialized `message_history` through a custom client API, use [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] before passing that history to the agent.
 
+    A [function tool](tools.md) argument typed as a file URL, at any depth, comes from the model like any other argument, so its `force_download` is reset to `False` when the arguments are validated. A tool that should download the file sets `force_download` on a file URL it builds in its body.
+
 ### Blocked addresses
 
 When Pydantic AI downloads a file, it refuses a URL whose host is, or resolves to, a private address. `force_download='allow-local'` allows private addresses, but cloud metadata addresses stay blocked.
@@ -306,6 +308,8 @@ async def fetch_robots_txt(site: str) -> str:
 ```
 
 A refused URL raises a `ValueError`, as does a body larger than `max_bytes`, which defaults to the same 50 MiB that file URL downloads are limited to. While `max_bytes` is set, `safe_download` sends `Accept-Encoding: identity, gzip` (unless overridden in `headers`) and raises a `ValueError` if the server returns any encoding other than `identity`, `gzip`, or `x-gzip`, since other encodings cannot be size-bounded while streaming. Keep `max_bytes` bounded for untrusted URLs; pass `max_bytes=None` to read any encoding without a size limit only when buffering an arbitrary response from the destination (and its redirects) is safe. `allowed_domains` and `blocked_domains` restrict the hosts a URL and its redirects may name, and `allow_local=True` allows private addresses, while cloud metadata addresses stay blocked. A relative `Location` header resolves as [RFC 3986 section 5](https://datatracker.ietf.org/doc/html/rfc3986#section-5) defines, keeping any `;params` and the parts the reference does not restate.
+
+Pass `per_request_headers` to add headers that have to be computed for each request, such as an HTTP message signature. See [Signing each request](common-tools.md#signing-each-request), which describes it for `web_fetch_tool`.
 
 ## Uploaded Files
 

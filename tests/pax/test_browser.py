@@ -247,3 +247,14 @@ def test_other_browsers_open_through_webbrowser() -> None:
     webbrowser.register('recording', None, Recording(), preferred=True)
     assert open_browser(URL) is True
     assert urls == [URL]
+
+
+def test_a_browser_that_fails_to_open_reports_not_opened() -> None:
+    """Not a VCR test: opening a browser makes no model request."""
+
+    class Failing(webbrowser.BaseBrowser):
+        def open(self, url: str, new: int = 0, autoraise: bool = True) -> NoReturn:
+            raise webbrowser.Error('could not run')
+
+    webbrowser.register('failing', None, Failing(), preferred=True)
+    assert open_browser(URL) is False

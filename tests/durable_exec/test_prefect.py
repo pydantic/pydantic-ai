@@ -53,6 +53,7 @@ from pydantic_ai import (
     InstructionPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestAttempt,
     ModelResponse,
     ModelResponseOrigin,
     ModelResponseRejectedEvent,
@@ -71,7 +72,7 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai._instrumentation import include_content_ctx
-from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context
+from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context, set_permission_layers
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     MCP,
@@ -138,7 +139,6 @@ from pydantic_ai.messages import (
     DataCapabilityPart,
     InstructionCapabilityPart,
     LoadCapabilityReturnPart,
-    ModelRequestAttempt,
     OperatorSource,
     OperatorText,
     RunInstructionSource,
@@ -252,7 +252,10 @@ from ..rejected_response_utils import (
     ANNOUNCEMENT,
     ANSWER,
     RejectAnnouncements,
+    always_announce,
     announce_then_answer,
+    answer,
+    is_announcement,
     reject_announcements,
 )
 from ..workspace_fakes import ref_workspace
@@ -1439,6 +1442,62 @@ async def test_prefect_reports_a_rejected_streamed_response_between_the_attempts
     assert [event.event_kind for event in _rejection_events] == snapshot(
         ['part_start', 'final_result', 'part_end', 'model_response_rejected', 'part_start', 'final_result', 'part_end']
     )
+
+
+async def test_prefect_streamed_response_rejected_for_another_attempt_is_reported_between_the_attempts(
+    allow_model_requests: None,
+) -> None:
+    """In a Prefect flow, the rejected attempt's events, then `ModelResponseRejectedEvent`, then the next attempt's.
+
+    Each attempt streams in its own task, and `ModelFallback` judges the response in the flow once the step's stream
+    has read it, so the rejection is dispatched between the two tasks.
+
+    Not a VCR test: it pins the tasks Prefect runs; the model is a `FunctionModel`.
+    """
+    _rejection_events.clear()
+    stream_task_names: list[str] = []
+
+    async def announce_in_task(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        task_run_context = TaskRunContext.get()
+        assert task_run_context is not None
+        stream_task_names.append(task_run_context.task.name)
+        async for chunk in always_announce(messages, info):
+            yield chunk
+
+    async def answer_in_task(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        task_run_context = TaskRunContext.get()
+        assert task_run_context is not None
+        stream_task_names.append(task_run_context.task.name)
+        async for chunk in answer(messages, info):
+            yield chunk
+
+    agent = Agent(
+        FunctionModel(stream_function=announce_in_task, model_name='announcing'),
+        name='reattempt_stream_agent',
+        capabilities=[
+            ModelFallback('answering', fallback_on=is_announcement),
+            PrefectDurability(
+                event_stream_handler=_collect_rejection_events,
+                models={'answering': FunctionModel(stream_function=answer_in_task, model_name='answering')},
+            ),
+        ],
+    )
+
+    @flow(name='test_prefect_streamed_response_rejected_for_another_attempt')
+    async def run_flow() -> tuple[str, list[str]]:
+        result = await agent.run('When does the store open?')
+        return result.output, [attempt.model_name or '' for attempt in result.response.failed_attempts or []]
+
+    assert await run_flow() == (ANSWER, ['announcing'])
+    assert stream_task_names == snapshot(
+        ['Model Request (Streaming): announcing', 'Model Request (Streaming): answering']
+    )
+    assert [event.event_kind for event in _rejection_events] == snapshot(
+        ['part_start', 'final_result', 'part_end', 'model_response_rejected', 'part_start', 'final_result', 'part_end']
+    )
+    rejected = next(event for event in _rejection_events if isinstance(event, ModelResponseRejectedEvent))
+    assert rejected.response.text == ANNOUNCEMENT
+    assert isinstance(rejected.reason, ModelRequestAttempt)
 
 
 async def _announce_then_look_up(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -3841,6 +3900,18 @@ async def test_cache_policy_empty_inputs():
     assert result is None
 
 
+def test_cache_key_projects_permission_layers_only_when_set():
+    """A delegation under another managed layer can end differently, so the layer forks the key; none leaves it as it was.
+
+    A unit test: no provider response shows a cache key, so the projection is asserted directly.
+    """
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert '_permission_layers' not in projected_cache_inputs({'ctx': ctx})['ctx']
+    layer: list[dict[str, Any]] = [{'max_mode': 'auto', 'managed_rules': [], 'ask_commands': []}]
+    set_permission_layers(ctx, layer)
+    assert projected_cache_inputs({'ctx': ctx})['ctx']['_permission_layers'] == layer
+
+
 def test_cache_key_run_context_projection_is_exhaustive():
     """Every `RunContext` field must be consciously categorized for Prefect cache-key hashing.
 
@@ -3882,6 +3953,8 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_in_flight',  # runtime-only in-flight work registry; carries no run inputs and must not fork the cache key
         '_durable_operations',  # runtime callables are derived from the static agent and do not vary cache identity
         '_run_capabilities_by_id',  # live instances are represented by their projected capability state instead
+        '_activated_capabilities',  # live capability instances `on_activate` ran for, tracked workflow-side; not run inputs
+        '_capability_resolutions',  # live capability instances for the run span's record; no effect on a task result
         '_output_submitter',  # live view of the run's graph state; carries no inputs and must not fork the cache key
         # Toolsets the run holds entered, built from `deps`, which is projected: they carry no
         # input the task's own resolution wouldn't reach, so they must not fork the key.
@@ -3889,6 +3962,13 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
         '_dispatched_capability',  # the live capability that owned the tool, a fallback for that attribution
         '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
+        # Live contexts of the runs this one was started in, read only for the settings a request is sent with,
+        # which are never part of a task's inputs.
+        '_enclosing_runs',
+        '_tool_call',  # the call's args as sent; the validated args the tool task gets are hashed already
+        # Set only on a run replaying along a path recorded before a replay patch, which Prefect never takes: its
+        # `_patched` always answers `True`, so a refused call is refused in flow code and never reaches a task.
+        '_tool_refusal',
         # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
         # the cache and run the task's work again.
         '_run_span',
@@ -3901,6 +3981,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
         'user_id',  # so keys of runs without one don't change
+        '_permission_layers',  # so keys of calls without a managed layer don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
@@ -4755,6 +4836,74 @@ async def test_prefect_durability_load_capability_from_a_capability_hook(hook: s
     assert await run_agent() == 'Invoice paid.'
 
 
+class _EnterCountingToolset(FunctionToolset[object]):
+    """A toolset of one tool that counts how often a run enters it."""
+
+    def __init__(self) -> None:
+        super().__init__(id='billing-tools')
+        self.enters = 0
+
+        @self.tool_plain
+        def invoice_status() -> str:
+            return 'Invoice paid.'
+
+    async def __aenter__(self) -> Self:
+        self.enters += 1
+        return await super().__aenter__()
+
+
+def _load_then_invoice_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing`, calls `invoice_status` once it's visible, then answers with its result."""
+    returns = {
+        part.tool_name: part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'invoice_status' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['invoice_status']))])
+    if 'invoice_status' in {tool.name for tool in info.function_tools}:
+        return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+    return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+
+def _never_load_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('Nothing to bill.')])
+
+
+async def test_prefect_durability_deferred_capability_toolset_is_entered_at_the_load() -> None:
+    """A deferred capability's toolset isn't entered by a run that never loads it, and is entered once when the model does.
+
+    Not a VCR test: it pins how many times the capability's toolset is entered; the model is a `FunctionModel`, and a
+    recorded provider exchange can't show that.
+    """
+    toolset = _EnterCountingToolset()
+    billing = Capability[object](id='billing', description='Billing.', toolsets=[toolset], defer_loading=True)
+    quiet = Agent(
+        FunctionModel(_never_load_model),
+        name='prefect_deferred_toolset_quiet',
+        capabilities=[billing, PrefectDurability()],
+    )
+    loading = Agent(
+        FunctionModel(_load_then_invoice_model),
+        name='prefect_deferred_toolset_loading',
+        capabilities=[billing, PrefectDurability()],
+    )
+
+    @flow
+    async def run_quiet() -> str:
+        return (await quiet.run('Was my invoice paid?')).output
+
+    @flow
+    async def run_loading() -> str:
+        return (await loading.run('Was my invoice paid?')).output
+
+    assert await run_quiet() == 'Nothing to bill.'
+    assert toolset.enters == 0
+    assert await run_loading() == 'Invoice paid.'
+    assert toolset.enters == 1
+
+
 async def test_prefect_durability_load_capability_from_tool_hook() -> None:
     """A tool hook runs in the flow around the tool's task, so it can load a capability whose tool the model then calls."""
     hooks = Hooks[object]()
@@ -4946,7 +5095,9 @@ def test_a_hostname_derived_toolset_id_leaves_tool_cache_keys_as_they_were() -> 
 
     The projection is what it was when the toolset had no `id`, so a flow run before the upgrade still finds its tasks.
     """
-    from pydantic_ai.durable_exec.prefect._cache_policies import _replace_toolset_tools  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.durable_exec.prefect._cache_policies import (
+        _replace_toolset_tools,  # pyright: ignore[reportPrivateUsage]
+    )
 
     def projection(toolset: MCPToolset[None]) -> object:
         tool = ToolsetTool(
@@ -7762,3 +7913,167 @@ async def test_prefect_agent_first_event_timeout_paused_after_first_event(monkey
         return await paused_first_event_prefect_agent.run('hello')
 
     assert (await run_agent()).output == 'partial answer'
+
+
+_activation_hook_calls: list[str] = []
+_activation_executions: list[str] = []
+
+
+class _ActivationOperations(AbstractCapability[None]):
+    """A capability whose activation hooks each run a durable operation, so a retry shows where they fire."""
+
+    def __init__(self, capability_id: str, *, defer_loading: bool = False) -> None:
+        self.id = capability_id
+        self.label = capability_id
+        self.defer_loading = defer_loading
+        if defer_loading:
+            self.description = 'Loaded by the model.'
+
+    @durable_operation('set_up')
+    async def set_up(self, ctx: RunContext[None]) -> str:
+        _activation_executions.append(f'{self.id}: set_up')
+        return self.label
+
+    @durable_operation('tear_down')
+    async def tear_down(self, ctx: RunContext[None]) -> str:
+        _activation_executions.append(f'{self.id}: tear_down')
+        return self.label
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        _activation_hook_calls.append(f'{self.id}: activate')
+        await self.set_up(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        _activation_hook_calls.append(f'{self.id}: deactivate')
+        await self.tear_down(ctx)
+
+
+def _activation_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _activation_executions.append('model request')
+    if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_the_flow_retries() -> None:
+    """`on_activate` runs at the run's first request and at the model's load, `on_deactivate` at the end, decided from history.
+
+    A retried flow replays its recorded tasks, so its hooks fire at the same points: their operations take the recorded
+    results and don't run again. Not a VCR test: it pins the tasks Prefect records and replays; the model is a
+    `FunctionModel`.
+    """
+    _activation_hook_calls.clear()
+    _activation_executions.clear()
+
+    def before_model_request(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        # Flow code, so it runs on both attempts, unlike the model request task the retry takes from the cache.
+        _activation_hook_calls.append('model request')
+        return request_context
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(_activation_model_fn),
+        name='prefect_activation_agent',
+        deps_type=type(None),
+        capabilities=[
+            _ActivationOperations('audit'),
+            _ActivationOperations('ledger', defer_loading=True),
+            Hooks[None](before_model_request=before_model_request),
+            PrefectDurability(),
+        ],
+    )
+    attempts = 0
+
+    @flow(retries=1, name='test_prefect_durability_activation_hooks_retry')
+    async def run_flow() -> str:
+        nonlocal attempts
+        attempts += 1
+        result = await agent.run('hi')
+        if attempts == 1:
+            raise RuntimeError('retried')
+        return result.output
+
+    assert await run_flow() == 'done'
+
+    assert attempts == 2
+    # Both attempts, in the same order: the retry fires the hooks at the same points.
+    assert _activation_hook_calls == snapshot(
+        [
+            'audit: activate',
+            'model request',
+            'ledger: activate',
+            'model request',
+            'ledger: deactivate',
+            'audit: deactivate',
+            'audit: activate',
+            'model request',
+            'ledger: activate',
+            'model request',
+            'ledger: deactivate',
+            'audit: deactivate',
+        ]
+    )
+    assert _activation_executions == snapshot(
+        ['audit: set_up', 'model request', 'ledger: set_up', 'model request', 'ledger: tear_down', 'audit: tear_down']
+    )
+
+
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_prefect_per_step_drop_deactivates_at_the_same_step_when_the_flow_retries_after_it() -> None:
+    """A capability a per-step factory drops is deactivated once per execution, at the step that drops it.
+
+    The flow fails after the drop, in the tool call of the step that dropped the capability. Its retry takes the
+    recorded tasks from the cache and runs the hooks again, in flow code, at the same steps. Not a VCR test: it pins
+    the tasks Prefect records and replays; the model is a `FunctionModel`.
+    """
+    hook_calls: list[str] = []
+
+    @dataclass
+    class Dropped(AbstractCapability[None]):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            hook_calls.append(f'activate at step {ctx.run_step}')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            hook_calls.append(f'deactivate at step {ctx.run_step}')
+
+    dropped = Dropped(id='ledger', description='Loaded by the model.', defer_loading=True)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('checkpoint', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(model_fn),
+        name='prefect_per_step_drop_agent',
+        deps_type=type(None),
+        capabilities=[
+            DynamicCapability(lambda ctx: dropped if ctx.run_step <= 1 else None, per_run_step=True, id='per_step'),
+            PrefectDurability(),
+        ],
+    )
+    attempts = 0
+
+    @agent.tool_plain
+    def checkpoint() -> str:
+        if attempts == 1:
+            raise RuntimeError('crashed after the drop')
+        return 'saved'
+
+    executions: list[list[str]] = []
+
+    @flow(retries=1, name='test_prefect_per_step_drop_retry')
+    async def run_flow() -> str:
+        nonlocal attempts
+        attempts += 1
+        hook_calls.clear()
+        try:
+            return (await agent.run('hi')).output
+        finally:
+            executions.append(list(hook_calls))
+
+    assert await run_flow() == 'done'
+
+    assert attempts == 2
+    assert executions == [['activate at step 1', 'deactivate at step 2']] * 2

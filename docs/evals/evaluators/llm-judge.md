@@ -189,7 +189,7 @@ In reports:
 
 ### Score Only
 
-Returns a numeric score (0.0 to 1.0):
+Returns a numeric score (0.0 to 1.0). A score outside that range is recorded as an evaluator failure, not as a score:
 
 ```python
 from pydantic_evals.evaluators import LLMJudge
@@ -223,6 +223,8 @@ LLMJudge(
 #     'LLMJudge_pass': EvaluationReason(value=True, reason='...'),
 # }
 ```
+
+A score outside 0.0 to 1.0 makes the whole evaluator fail, so it is recorded as an [`EvaluatorFailure`][pydantic_evals.evaluators.EvaluatorFailure] and the pass/fail verdict is dropped too, which also removes that case from the evaluator's average. With `score=False`, the score is not checked and the verdict is kept.
 
 ### Custom Names
 
