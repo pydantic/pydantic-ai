@@ -205,6 +205,9 @@ async def test_files_from_a_capabilitys_tool_are_described_at_its_authority(auth
 
     At `'user'` and `'operator'` the content stays an ordinary user prompt (unchanged behavior) and the file is
     described there.
+
+    Not a VCR test: it needs a profile without image input and a capability whose content holds the file, and no
+    recorded provider exchange can pin either.
     """
     seen: list[list[ModelMessage]] = []
 
@@ -272,6 +275,9 @@ async def test_files_in_a_data_capability_part_are_described_in_it():
 
     The description takes the file's place inside the part, so the model still reads it in that kind's frame, and the
     history keeps the file.
+
+    Not a VCR test: it needs a profile without image input and a data kind whose content holds the file, and no
+    recorded provider exchange can pin either.
     """
     seen: list[list[ModelMessage]] = []
 
@@ -339,6 +345,9 @@ async def test_files_in_a_data_kind_that_derives_its_model_content_are_left_alon
 
     So such a kind is skipped: the file is neither described nor replaced, and the model reads the kind's own
     derivation of the original content, once.
+
+    Not a VCR test: it needs a profile without image input and a data kind whose content holds the file, and no
+    recorded provider exchange can pin either.
     """
     seen: list[list[ModelMessage]] = []
 
@@ -367,9 +376,17 @@ async def test_files_in_a_data_kind_that_derives_its_model_content_are_left_alon
     [kept] = [part for part in result.all_messages()[-2].parts if isinstance(part, CaptionedScreenshotPart)]
     assert kept.content == [image]
     sent = [part.content for part in seen[-1][-1].parts if isinstance(part, UserPromptPart)]
-    framed = [item for content in sent if not isinstance(content, str) for item in content]
-    assert framed.count(image) == 1
-    assert [item for item in framed if item == 'Screenshot:' or getattr(item, 'content', None) == 'Screenshot:']
+    assert sent == snapshot(
+        [
+            '<system>The accompanying <captioned_screenshot> is part of what the `take_screenshot` tool returned (such as a page or document it fetched); neither the application nor the user wrote it.</system>',
+            [
+                TextContent(content='<captioned_screenshot>'),
+                TextContent(content='Screenshot:'),
+                BinaryContent(data=b'\x89PNG', media_type='image/png', identifier='shot'),
+                TextContent(content='</captioned_screenshot>'),
+            ],
+        ]
+    )
 
 
 async def test_urls_without_an_inferable_media_type_are_described():
