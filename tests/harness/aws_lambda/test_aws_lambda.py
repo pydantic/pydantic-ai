@@ -68,7 +68,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
@@ -871,6 +872,29 @@ class TestModelErrorsAcrossSteps:
         with pytest.raises(ModelRequestRejectedError):
             run_durable(lambda: agent.run('go', message_history=history, compact=True), context=ctx)
         assert ctx.retry_decisions == [('a__model.compact_messages', 1, False)]
+
+    def test_stream_through_a_fallback_model_fails_as_itself(self) -> None:
+        """A stream a `FallbackModel` candidate failed after output crosses with the output mode it resolved `'auto'` to."""
+
+        async def primary(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+            yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"x": ')}
+            raise ModelHTTPError(500, 'primary')
+
+        async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for _ in stream:
+                pass
+
+        agent = Agent(
+            FallbackModel(FunctionModel(stream_function=primary, model_name='primary')),
+            name='a',
+            output_type=_Out,
+            capabilities=[
+                AWSLambdaDurability(event_stream_handler=handler, step_config={'retry_strategy': RetryPresets.none()})
+            ],
+        )
+
+        with pytest.raises(ModelHTTPError):
+            run_durable(lambda: agent.run('go'), context=FakeDurableContext(sdk_failures=True))
 
     def test_user_retry_strategy_sees_the_model_error(self) -> None:
         seen: list[type[Exception]] = []
