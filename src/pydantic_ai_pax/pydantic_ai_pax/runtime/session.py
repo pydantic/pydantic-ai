@@ -1061,7 +1061,7 @@ def _submodule_paths(working_dir: Path) -> list[str]:
 def _resolved(path: Path) -> Path | None:
     """`path` resolved without following Windows symlinks to network shares; `None` when it cannot be."""
     resolved = None
-    with suppress(OSError, RuntimeError):
+    with suppress(OSError):
         resolved = Path(host_realpath(path))
     return resolved
 

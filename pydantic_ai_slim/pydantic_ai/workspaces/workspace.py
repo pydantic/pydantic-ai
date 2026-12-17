@@ -24,7 +24,6 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, BinaryContent
 
 from ._authority_paths import AuthorityLayer, is_within, layer_authority, lowest_authority, merge_path_authority
-from ._host import host_realpath
 from .protocol import (
     CommandResult,
     FileEntry,
@@ -49,7 +48,7 @@ from .unavailable import UnavailableWorkspace
 # checks (a `run`'s `stat` of its `cwd`, a `move`'s `realpath`s), add no spans of their own.
 _IN_TRACED_CALL: ContextVar[bool] = ContextVar('_IN_TRACED_CALL', default=False)
 
-__all__ = ('Workspace', 'WorkspacePaths', 'WrapperWorkspace', 'host_realpath', 'lowest_authority_under')
+__all__ = ('Workspace', 'WorkspacePaths', 'WrapperWorkspace', 'lowest_authority_under')
 
 
 class WorkspacePaths(Protocol):
