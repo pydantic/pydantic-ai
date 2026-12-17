@@ -1746,7 +1746,8 @@ async def test_capability_operation_task_input_from_2_82_decodes_without_the_his
 
     task_input = transport.dump(CapabilityOperationParams(ctx, arguments={}, model_id='test'))
     assert isinstance(task_input.params, dict)
-    serialized_run_context = cast(dict[str, Any], task_input.params['serialized_run_context'])
+    serialized_run_context = task_input.params['serialized_run_context']
+    assert isinstance(serialized_run_context, dict)
     assert '_history_processed' not in serialized_run_context
     serialized_run_context['_history_processed'] = True
 
