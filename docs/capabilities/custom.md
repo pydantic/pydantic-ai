@@ -980,6 +980,44 @@ The constructor ID remains a string through [`for_agent()`][pydantic_ai.capabili
 
 Resolution results are cached by model ID and resolver tree for the duration of one run. If a per-step selector returns the same string again, Pydantic AI reuses the same model, provider, and client rather than invoking the resolver again. To deliberately resolve differently on a later step, select a different ID or return a [`Model`][pydantic_ai.models.Model] instance directly from the selector.
 
+## Adding settings where a request is sent
+
+Override [`resolve_model_settings()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_settings] to add settings to each model request that shouldn't be recorded with it, such as a credential in `extra_headers`. It's called once per request, where the request is sent, with the agent, the run's dependencies and the model the request goes to. Under [durable execution](../durable_execution/overview.md#credentials) that's inside the durable unit on the worker, so the settings never reach the engine's history. The token-counting request [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request] sends and native compaction's request don't get them yet ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)).
+
+```python {title="tenant_credentials.py" run_agent="skip - its capability reads a tenant from deps, which the example run doesn't pass"}
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, ModelResolutionContext
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
+
+# In practice, a secret store the worker can reach.
+GATEWAY_KEYS = {'acme': 'key-for-acme'}
+
+
+@dataclass
+class Tenant:
+    name: str
+
+
+class TenantCredentials(AbstractCapability[Tenant]):
+    """Send the tenant's gateway key with each request, looked up from the tenant's name in `deps`."""
+
+    async def resolve_model_settings(
+        self, ctx: ModelResolutionContext[Tenant], *, model: Model
+    ) -> ModelSettings | None:
+        key = GATEWAY_KEYS[ctx.deps.name]
+        return {'extra_headers': {'Authorization': f'Bearer {key}'}}
+
+
+agent = Agent('{{ openai:medium }}', deps_type=Tenant, capabilities=[TenantCredentials()])
+```
+
+The result is merged over the request's settings: `extra_headers` header by header, with header names matched in any case, and other keys replaced. Every capability is asked, in order, and a later one wins a conflict. The settings aren't added to [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], and aren't recorded on spans.
+
+Any agent run started inside the run, such as a capability's summary or review, or a run a history processor or output validator starts, is asked about by the capabilities of the run it was started in too, before its own agent's, so it gets the same settings. A run a tool or an output function starts, such as a sub-agent it delegates or hands off to, isn't, whichever toolset runs it, as it may send its requests to another model or provider: a sub-agent that should get the same settings is passed them explicitly, with its own capability or `model_settings`. Check `model` before adding a credential that only one provider should see. `model` is the model the request is handed to: a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent to each of its models it tries, in order, until one serves the request, so it can't scope a credential to one of them.
+
 ## Wrapping the model
 
 [`get_wrapper_model`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model] lets a capability wrap the model that serves each model request with a [`WrapperModel`][pydantic_ai.models.wrapper.WrapperModel], to change how requests are sent. [`BatchModelRequests`][pydantic_ai.capabilities.BatchModelRequests] uses it to send requests through the provider's [batch API](../batch.md).
@@ -1061,6 +1099,7 @@ Dynamic selection is not currently supported by durable execution capabilities. 
 | [`get_workspace()`][pydantic_ai.capabilities.AbstractCapability.get_workspace] | [`WorkspaceBackend`][pydantic_ai.workspaces.WorkspaceBackend] `| None` | The run's [workspace](../workspace-custom.md#supplying-a-workspace-from-a-capability): a backend for `ref` (fresh when `ref` is `None`), or `None` for a `ref` you don't recognize. Synchronous, no I/O. With several workspace capabilities, the first that returns one wins |
 | [`get_model()`][pydantic_ai.capabilities.AbstractCapability.get_model] | [`AgentModel`][pydantic_ai.capabilities.AgentModel] `| None` | Static or per-step [model selection](#selecting-the-model) |
 | [`resolve_model_id()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_id] | [`Model`][pydantic_ai.models.Model] `| None` | [Resolve a selected model ID](#resolving-model-ids) using the agent and run dependencies |
+| [`resolve_model_settings()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_settings] | [`ModelSettings`][pydantic_ai.settings.ModelSettings] `| None` | [Settings to add where each request is sent](#adding-settings-where-a-request-is-sent), never recorded with it |
 | [`get_default_run_id()`][pydantic_ai.capabilities.AbstractCapability.get_default_run_id] | `str | None` | A replay-stable `run_id` for a run started without one |
 | [`get_default_conversation_id()`][pydantic_ai.capabilities.AbstractCapability.get_default_conversation_id] | `str | None` | A replay-stable `conversation_id` for a run with none to inherit |
 | [`get_run_clock()`][pydantic_ai.capabilities.AbstractCapability.get_run_clock] | `Callable[[], datetime] | None` | A replay-safe clock for the run's [deadline](../timeouts.md#bounding-a-whole-run) |

@@ -98,6 +98,7 @@ from pydantic_ai.capabilities import (
     RetryOnModelErrors,
     SelectModel,
     SetToolMetadata,
+    Thinking,
     Toolset,
     WrapperCapability,
     XSearch,
@@ -11215,6 +11216,42 @@ async def test_temporal_workspace_restores_ref_and_replays_without_side_effects(
     assert before_replay == after_replay
 
 
+async def test_temporal_workspace_spans_are_recorded_once_in_the_activity(
+    client_with_logfire: Client, capfire: CaptureLogfire
+):
+    """A workspace call from a tool is traced in the tool's activity, and replaying the workflow traces nothing again."""
+    _workspace_probe_backends.clear()
+
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[WorkspaceProbeWorkflow],
+        plugins=[AgentPlugin(_workspace_probe_agent)],
+    ):
+        handle = await client_with_logfire.start_workflow(
+            WorkspaceProbeWorkflow.run,
+            id=f'{WorkspaceProbeWorkflow.__name__}-spans-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        await handle.result()
+        history = await handle.fetch_history()
+
+    def workspace_spans() -> list[tuple[str, str]]:
+        """Each workspace span's name and its parent's."""
+        spans = capfire.exporter.exported_spans_as_dict()
+        names = {span['context']['span_id']: span['name'] for span in spans}
+        return [
+            (span['name'], names[span['parent']['span_id']]) for span in spans if span['name'].startswith('workspace ')
+        ]
+
+    recorded = workspace_spans()
+    activity = 'RunActivity:agent__workspace_probe_agent__toolset__<agent>__call_tool'
+    assert recorded == [('workspace run', activity), ('workspace run', activity)]
+    replay = await Replayer(workflows=[WorkspaceProbeWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert workspace_spans() == recorded
+
+
 @workflow.defn
 class DecideDurableAgentWorkflow:
     @workflow.run
@@ -11270,6 +11307,56 @@ async def test_durability_decide_span_in_activity(
     # Without content an answer keeps its numbers, which a yes/no's answer is all of.
     assert attributes['pydantic_ai.decision.answers'] == '{"ship":{"type":"noul","noul":0.9}}'
     assert ('instructions' in attributes['pydantic_ai.decision.questions']) is include_content
+
+
+@dataclass
+class _ReplacedDesk(AbstractCapability[Any]):
+    """A capability whose `for_run` replaces it with a group, as Harness `Skills` does."""
+
+    async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        # A member with no toolset: Temporal refuses a toolset added at run time.
+        return CombinedCapability([Thinking()])
+
+
+replaced_desk_durable_agent = Agent(
+    TestModel(),
+    name='durability_replaced_desk_agent',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG), _ReplacedDesk(id='support')],
+)
+
+
+@workflow.defn
+class ReplacedDeskWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await replaced_desk_durable_agent.run(prompt)).output
+
+
+async def test_durability_run_span_records_a_capability_its_for_run_replaced(
+    allow_model_requests: None, client_with_logfire: Client, capfire: CaptureLogfire
+):
+    """The workflow's run span records the configured capability with the id the user gave it and what it became."""
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[ReplacedDeskWorkflow],
+        plugins=[AgentPlugin(replaced_desk_durable_agent)],
+    ):
+        await client_with_logfire.execute_workflow(
+            ReplacedDeskWorkflow.run, args=['Hello'], id=ReplacedDeskWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+
+    [run_span] = [
+        span
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['name'] == 'invoke_agent durability_replaced_desk_agent'
+    ]
+    capabilities = json.loads(run_span['attributes']['pydantic_ai.capabilities'])
+    [desk] = capabilities['pydantic_ai.capabilities.AbstractCapability']
+    assert desk['id'] == 'support'
+    assert desk['members'] == {
+        'pydantic_ai.capabilities.Thinking': [{'id': 'thinking', 'defer_loading': False, 'active': True}]
+    }
 
 
 _content_flags_seen: list[bool] = []

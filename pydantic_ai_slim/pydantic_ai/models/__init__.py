@@ -47,6 +47,7 @@ from typing import (
     ParamSpec,
     Self,
     TypeAlias,
+    TypeGuard,
     TypeVar,
     assert_never,
     cast,
@@ -62,6 +63,7 @@ from typing_inspection.introspection import get_literal_values
 from .. import _utils
 from .._canonical_system import accepts_stateless_artifact
 from .._capability_parts import (
+    SUMMARY_AUTHOR,
     LookalikeNaming,
     is_downgraded_request_scoped,
     lowered_instruction_statement,
@@ -143,7 +145,9 @@ from .._warnings import PydanticAIDeprecationWarning as PydanticAIDeprecationWar
 from ..computer_use import COMPUTER_KIND
 from ..exceptions import DeprecatedModelWarning, ModelAPIError, ModelFeatureUnsupportedError, UserError
 from ..messages import (
+    _CONVERSATION_SUMMARY_RENDERING,  # pyright: ignore[reportPrivateUsage]
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+    _TRUNCATION_NOTE_RENDERING,  # pyright: ignore[reportPrivateUsage]
     STANDING_PROMPT_PLANTED_KEY,
     BaseToolCallPart,
     BaseToolReturnPart,
@@ -170,6 +174,7 @@ from ..messages import (
     ModelResponseState,
     ModelResponseStreamEvent,
     ModelSettingsDeltaPart,
+    ModelSource,
     MultiModalContent,
     NativeToolCallPart,
     NativeToolSearchReturnPart as NativeToolSearchReturnPart,
@@ -194,6 +199,8 @@ from ..messages import (
     UserPromptPart,
     VideoUrl,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
+    _ConversationSummaryPart,  # pyright: ignore[reportPrivateUsage]
+    _is_request_compaction_part,  # pyright: ignore[reportPrivateUsage]
     _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
@@ -1053,6 +1060,13 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     Set by a model that judges the conversation rather than answering it: translated, the feedback would
     read as the user's request or as a system prompt, where the model has to see it as a step the agent took.
     """
+    _renders_compaction_summary: ClassVar[bool] = False
+    """Whether this model renders a request-side compaction summary itself, so `prepare_messages` passes it through as a `CompactionPart`.
+
+    Set by a model that has no wire to send the summary in, or that judges the conversation: a test function receives the
+    part, and a decision model reports it as a summary entry. Elsewhere `prepare_messages` makes it data from the
+    summarizing model, which the capability-part path renders with a note after it.
+    """
     _announces_lookalike_notes: ClassVar[bool] = True
     """Whether the model is told what the notes on text that resembles a framework frame mean.
 
@@ -1890,6 +1904,14 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         return False
 
+    def _hands_requests_to_durable_unit(self) -> bool:
+        """Whether a request made here is sent from a durable unit that records its settings, rather than from here.
+
+        A durable execution engine's model in workflow code answers `True`: the unit adds the settings capabilities
+        return from `resolve_model_settings` itself, where the request is sent, so they're never recorded with its input.
+        """
+        return False
+
     def _with_serving_wrapper(self, wrap: Callable[[Model], Model]) -> Model:
         """This model with `wrap` applied to the model that sends its requests.
 
@@ -2313,10 +2335,16 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         Drops [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]s: the
         model sees a capability's load as its instructions and tools, not as the record that loads it.
 
+        Turns each request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart] no provider produced into data
+        from the summarization model: its summary in a `<pyai:conversation_summary>` frame on the user channel,
+        followed by a note in the application's voice (after the body, so the system prefix stays unchanged). A model
+        that sets `_renders_compaction_summary` receives the part itself.
+
         Renders each [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] into the parts every adapter maps: an
         instruction part as a mid-conversation `SystemPromptPart`, a data part as its content in its tag on the user
-        channel, behind its note. They're rendered in the lookalike pass, from the part's own fields, so an override
-        that runs before calling this sees the typed parts, and the result holds none.
+        channel, behind its note (a compaction summary's note comes after it instead). They're rendered in the
+        lookalike pass, from the part's own fields, so an override that runs before calling this sees the typed parts,
+        and the result holds none.
 
         Renders [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s as
         `SystemPromptPart`s for this model's delivery path, dropping deltas from before the latest
@@ -2384,6 +2412,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             )
         messages = project_state(messages)
         messages = _drop_capability_load_deltas(messages)
+        # After the instruction state is projected, which reads a compaction part as the end of the window before it.
+        messages = _summaries_as_data(messages, render=not self._renders_compaction_summary)
 
         messages = _render_system_prompt_contexts(
             messages,
@@ -5148,6 +5178,50 @@ def _convert_speech_parts(messages: list[ModelMessage], *, include_audio: bool) 
     return new_messages
 
 
+_SUMMARIZER = ModelSource(SUMMARY_AUTHOR)
+"""Who wrote a local summary: a model, so the summary has no authority whatever its history held."""
+
+
+def _is_local_summary(part: ModelRequestPart) -> TypeGuard[CompactionPart]:
+    """Whether `part` is a summary the application or a capability wrote, which no provider produced."""
+    return isinstance(part, CompactionPart) and _is_request_compaction_part(part)
+
+
+def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[ModelMessage]:
+    """`messages` with each local compaction summary as data from the summarizing model, or `messages` itself with none.
+
+    The part it becomes goes through the capability-part path, which gives it its note, its lookalike notes and its
+    place; a `kind='truncation'` part's note says earlier messages were left out instead of that a summary stands in
+    for them. A summary a provider produced is left for that provider. With `render` off, for a model that renders the
+    summary itself, `messages` comes back as it is.
+    """
+    if not render or not any(
+        isinstance(message, ModelRequest) and any(_is_local_summary(part) for part in message.parts)
+        for message in messages
+    ):
+        return messages
+    return [
+        replace(
+            message,
+            parts=[
+                _ConversationSummaryPart(
+                    content=part.content or '',
+                    source=_SUMMARIZER,
+                    rendering=_TRUNCATION_NOTE_RENDERING
+                    if part.kind == 'truncation'
+                    else _CONVERSATION_SUMMARY_RENDERING,
+                )
+                if _is_local_summary(part)
+                else part
+                for part in message.parts
+            ],
+        )
+        if isinstance(message, ModelRequest)
+        else message
+        for message in messages
+    ]
+
+
 _CONVERSATION_SUMMARY_PROVENANCE = (
     'The following is a summary of the earlier conversation, written by a separate summarization model. '
     "It may quote tool output, files or the user's words. "
@@ -5903,12 +5977,18 @@ def _rendered_capability_part(
         request_scoped=request_scoped,
     )
     rendered: list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]] = []
+    rendered.append((body, rendering.lookalikes, body))
     if rendering.note is not None:
         note = _RenderedCapabilityNote(
             content=rendering.note.content, timestamp=rendering.note.timestamp, request_scoped=request_scoped
         )
-        rendered.append((note, [], note))
-    rendered.append((body, rendering.lookalikes, body))
+        # A compaction summary is the first part after compaction, so a note ahead of it would be the first system
+        # item and, on providers that read the leading system items as the system prompt, shift the agent's
+        # instructions down, missing the cache for the whole system prefix. Behind its body it can't.
+        if isinstance(part, _ConversationSummaryPart):
+            rendered.append((note, [], note))
+        else:
+            rendered.insert(0, (note, [], note))
     return rendered
 
 
@@ -6603,8 +6683,9 @@ def _sendable_request_parts(
     """A request's parts as an adapter maps them, with any deprecated `RetryPromptPart` rendered.
 
     See `_legacy_retry_as_sendable`. A request-side `CompactionPart` becomes the user text that frames
-    its summary (see `_conversation_summary_text`). Every other part comes through unchanged, so an
-    index into the request still lines up.
+    its summary (see `_conversation_summary_text`); one only arrives here when `prepare_messages` didn't make it
+    data, on a direct `Model.request` call or a model that sets `_renders_compaction_summary`. Every other part
+    comes through unchanged, so an index into the request still lines up.
     """
     for part in parts:
         if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
@@ -6618,12 +6699,15 @@ def _sendable_request_parts(
 def sendable_request_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
     """A request's parts as the built-in adapters map them, for a [custom model](../../models/overview.md#custom-models).
 
-    Renders a request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart]'s summary as a
+    Use this on a direct `Model.request` call, which skips
+    [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] and so can carry parts it would have translated:
+    it renders a request-side
+    [`CompactionPart`][pydantic_ai.messages.CompactionPart]'s summary as a
     [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], inside the frame that says it's historical context, not new
-    instructions, and the deprecated `RetryPromptPart` a direct `Model.request` call can still carry. Every other part
-    comes through unchanged, so an index into the request still lines up. It only renders: run
-    [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] first, as `Agent` does, for its protections, such as
-    breaking chat-template special tokens.
+    instructions, and the deprecated `RetryPromptPart`. Every other part comes through unchanged, so an index into the
+    request still lines up. After `prepare_messages`, as `Agent` runs it, neither part is left: the summary already
+    arrives as a framed `UserPromptPart` followed by a note in the application's voice. It only renders: run
+    `prepare_messages` first for its protections, such as breaking chat-template special tokens.
     """
     return list(_sendable_request_parts(parts))
 
