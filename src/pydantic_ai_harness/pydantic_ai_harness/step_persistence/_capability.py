@@ -33,7 +33,12 @@ from pydantic_ai_harness.step_persistence._context import (
 )
 from pydantic_ai_harness.step_persistence._events import SnapshotSavedEvent
 from pydantic_ai_harness.step_persistence._helpers import is_provider_valid
-from pydantic_ai_harness.step_persistence._store import InMemoryStepStore, SqliteStepStore, StepStore
+from pydantic_ai_harness.step_persistence._store import (
+    InMemoryStepStore,
+    SqliteStepStore,
+    StepStore,
+    admit_run,
+)
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
     EventKind,
@@ -377,23 +382,26 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         registration_id: str,
     ) -> None:
         existing = await self.store.get_run(run_id=run_id)
-        if existing is not None and existing.registration_id == registration_id:
+        if existing is None:
+            existing = await admit_run(
+                self.store,
+                RunRecord(
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                    parent_run_id=parent_run_id,
+                    agent_name=agent_name,
+                    metadata=metadata,
+                    registration_id=registration_id,
+                ),
+            )
+            if existing is None:
+                return
+        if existing.registration_id == registration_id:
             return
-        if existing is not None:
-            raise ValueError(
-                f'StepPersistence: run_id {run_id!r} is already in the store. '
-                '`run_id` is single-shot; pass `conversation_id=` to '
-                '`Agent.run` for multi-turn grouping instead.'
-            )
-        await self.store.register_run(
-            RunRecord(
-                run_id=run_id,
-                conversation_id=conversation_id,
-                parent_run_id=parent_run_id,
-                agent_name=agent_name,
-                metadata=metadata,
-                registration_id=registration_id,
-            )
+        raise ValueError(
+            f'StepPersistence: run_id {run_id!r} is already in the store. '
+            '`run_id` is single-shot; pass `conversation_id=` to '
+            '`Agent.run` for multi-turn grouping instead.'
         )
 
     @durable_operation('registration_id')

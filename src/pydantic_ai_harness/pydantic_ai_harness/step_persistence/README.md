@@ -379,8 +379,13 @@ compacted history, and retention may delete older ones.
 ## Backends
 
 - `InMemoryStepStore`: process-local; for tests.
-- `FileStepStore(directory)`: one directory per run, `<directory>/<run_id>/`:
-    - `run.json`: the `RunRecord` (lineage)
+- `FileStepStore(directory)`: one directory per run, `<directory>/<run_id>/`.
+  Registration raises `ValueError` if the run record already exists. When
+  writers share the directory, its filesystem must coordinate file locks
+  across those writers. Upgrade all writers sharing the directory before
+  relying on exclusive registration.
+    - `run.json`: the `RunRecord` (lineage), published atomically on registration
+    - `.register.lock`: an empty file used to serialize registration
     - `events.jsonl`: append-only `StepEvent`s
     - `tool_effects.jsonl`: append-only `ToolEffectRecord`s
     - `snapshot-keys.jsonl`: replay-suppression keys, kept through snapshot
@@ -440,6 +445,15 @@ model](https://pydantic.dev/docs/ai/harness/filesystem/#security-model));
 capability has created `.pydantic-ai-harness/.gitignore`. A store at the old
 `.step-persistence` or `.step-persistence.db` default stays in use until the new
 one exists.
+
+With built-in SQLite registration, `StepPersistence` atomically admits one
+registration per run ID. A retry of that registration can proceed, and a
+competing registration with the same run ID raises `ValueError`. Direct
+`SqliteStepStore.register_run()` calls raise `sqlite3.IntegrityError` on
+duplicates. Custom stores and `register_run()` overrides own their concurrency
+behavior. An override that forwards to `super().register_run()` can still
+surface `sqlite3.IntegrityError` from the losing insert if two runs race after
+both read an empty store.
 
 All implement the async `StepStore` protocol. File and SQLite I/O runs through
 `anyio.to_thread`, so hooks never block the event loop; Mongo and Postgres are

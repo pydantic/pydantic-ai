@@ -7,15 +7,19 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
+from inspect import getattr_static
 from pathlib import Path
+from types import MethodType
 from typing import Literal, Protocol, runtime_checkable
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import anyio.to_thread
 from pydantic import TypeAdapter, ValidationError
@@ -47,6 +51,11 @@ from pydantic_ai_harness.step_persistence._types import (
     ToolEffectStatus,
 )
 
+if sys.platform == 'win32':
+    import msvcrt
+else:
+    import fcntl
+
 _logger = logging.getLogger(__name__)
 
 _BUSY_TIMEOUT_SECONDS = 30.0
@@ -55,6 +64,18 @@ _BUSY_TIMEOUT_SECONDS = 30.0
 SQLite allows one writer at a time, and on a database shared by several processes a snapshot
 write can hold the lock for seconds, longer than the 5 second `sqlite3.connect` default.
 """
+
+# Stores sharing a caller's connection share the registration lock. The pool keeps neither alive.
+_sqlite_registration_locks: WeakValueDictionary[int, threading.Lock] = WeakValueDictionary()
+_sqlite_registration_locks_lock = threading.Lock()
+
+
+class RunAlreadyRegistered(ValueError):
+    """A store already holds a record for this run ID."""
+
+    def __init__(self, run_id: str, existing: RunRecord | None = None) -> None:
+        super().__init__(f'run_id {run_id!r} is already in the store')
+        self.existing = existing
 
 
 def _atomic_write_text(path: Path, text: str) -> os.stat_result:
@@ -213,6 +234,29 @@ class StepStore(Protocol):
     ) -> ToolEffectRecord | None: ...  # pragma: no cover
 
     async def list_unresolved_tool_effects(self, *, run_id: str) -> list[ToolEffectRecord]: ...  # pragma: no cover
+
+
+async def admit_run(store: StepStore, record: RunRecord) -> RunRecord | None:
+    """Register a new run or return the record that won an overlapping registration."""
+    register = store.register_run
+    try:
+        # Overrides own registration and may supply their own write policy.
+        if (
+            isinstance(store, SqliteStepStore)
+            and isinstance(register, MethodType)
+            and register.__self__ is store
+            and register.__func__ is getattr_static(store, 'register_run')
+            and register.__func__ is store._sqlite_admission_registrar  # pyright: ignore[reportPrivateUsage]
+        ):
+            await store._write_run(record, admit=True)  # pyright: ignore[reportPrivateUsage]
+        else:
+            await register(record)
+    except RunAlreadyRegistered as exc:
+        existing = exc.existing or await store.get_run(run_id=record.run_id)
+        if existing is None:
+            raise
+        return existing
+    return None
 
 
 class InMemoryStepStore:
@@ -428,7 +472,9 @@ def _copy_message_refs(conn: sqlite3.Connection, seq: int, run_id: str, parent_s
 
 
 @contextmanager
-def _atomically(conn: sqlite3.Connection, *, store_owned: bool, begin: str = 'BEGIN') -> Generator[None]:
+def _atomically(
+    conn: sqlite3.Connection, *, store_owned: bool, begin: str = 'BEGIN', allow_trigger_rollback: bool = False
+) -> Generator[None]:
     """Run the statements inside as one transaction, so they apply, and are read, all together.
 
     On a connection the store opened, `begin` starts the transaction, and an exception
@@ -444,10 +490,20 @@ def _atomically(conn: sqlite3.Connection, *, store_owned: bool, begin: str = 'BE
     try:
         yield
     except BaseException:
-        conn.execute('ROLLBACK TO step_store')
-        conn.execute('RELEASE step_store')
+        if not allow_trigger_rollback or conn.in_transaction:
+            conn.execute('ROLLBACK TO step_store')
+            conn.execute('RELEASE step_store')
         raise
     conn.execute('RELEASE step_store')
+
+
+def _sqlite_run(conn: sqlite3.Connection, run_id: str) -> RunRecord | None:
+    row = conn.execute(
+        'SELECT run_id, conversation_id, parent_run_id, agent_name, metadata, started_at, registration_id '
+        'FROM runs WHERE run_id = ?',
+        (run_id,),
+    ).fetchone()
+    return _run_from_row(row) if row is not None else None
 
 
 def _referenced_messages(
@@ -779,13 +835,28 @@ class FileStepStore:
             return index
 
     async def register_run(self, record: RunRecord) -> None:
+        """Publish the run record once. A duplicate `run_id` raises `ValueError`."""
         await anyio.to_thread.run_sync(self._sync_register_run, record)
 
     def _sync_register_run(self, record: RunRecord) -> None:
         run_dir = self._run_dir(record.run_id)
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / 'snapshots').mkdir(exist_ok=True)
-        _atomic_write_text(run_dir / 'run.json', json.dumps(_run_to_dict(record)))
+        path = run_dir / 'run.json'
+        # Keep the lock file in place so waiting registrars and new openers lock the same file.
+        with (run_dir / '.register.lock').open('a+b') as lock, ExitStack() as cleanup:
+            if sys.platform == 'win32':
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                cleanup.callback(msvcrt.locking, lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                _atomic_write_text(path, json.dumps(_run_to_dict(record)))
+            else:
+                raise RunAlreadyRegistered(record.run_id)
 
     async def get_run(self, *, run_id: str) -> RunRecord | None:
         return await anyio.to_thread.run_sync(self._sync_get_run, run_id)
@@ -1349,9 +1420,10 @@ class SqliteStepStore:
       for content-addressed dedup.
 
     The `runs.run_id` PK enforces the "explicit `run_id` is single-shot"
-    contract -- `register_run` raises `sqlite3.IntegrityError` on reuse,
-    which `StepPersistence.before_run` converts to a friendlier
-    `ValueError` via its own pre-check.
+    contract. Direct `register_run` calls raise `sqlite3.IntegrityError` on a
+    duplicate. When `StepPersistence` uses the built-in registration, it reports
+    a distinct registration as `ValueError`. Overrides of `register_run` own
+    their concurrency behavior.
 
     `max_snapshots_per_run` (default `None`, unbounded) bounds per-run
     snapshot growth: after each write, one indexed `DELETE` prunes rows
@@ -1382,6 +1454,10 @@ class SqliteStepStore:
         self._max_snapshots_per_run = max_snapshots_per_run
         self._database = Path(database) if database is not None else None
         self._connection = connection
+        self._registration_lock: threading.Lock | None = None
+        if connection is not None:
+            with _sqlite_registration_locks_lock:
+                self._registration_lock = _sqlite_registration_locks.setdefault(id(connection), threading.Lock())
         self._schema_ready = False
         resolved: MediaStore | None
         if media_store == 'auto':
@@ -1499,28 +1575,66 @@ class SqliteStepStore:
         return {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
 
     async def register_run(self, record: RunRecord) -> None:
-        await anyio.to_thread.run_sync(self._sync_register_run, record)
+        await self._write_run(record, admit=False)
 
-    def _sync_register_run(self, record: RunRecord) -> None:
-        conn = self._open()
-        try:
-            self._ensure_schema(conn)
-            conn.execute(
+    # Built-in registrars with a shared write path opt in by exact function identity.
+    _sqlite_admission_registrar = staticmethod(register_run)
+
+    async def _write_run(self, record: RunRecord, *, admit: bool) -> None:
+        await anyio.to_thread.run_sync(self._sync_register_run, record, admit)
+
+    def _sync_register_run(self, record: RunRecord, admit: bool) -> None:
+        with self._registration_lock or nullcontext(), self._connect() as conn:
+            insert = (
                 'INSERT INTO runs ('
                 'run_id, conversation_id, parent_run_id, agent_name, metadata, started_at, registration_id'
-                ') VALUES (?, ?, ?, ?, ?, ?, ?)',
-                (
-                    record.run_id,
-                    record.conversation_id,
-                    record.parent_run_id,
-                    record.agent_name,
-                    json.dumps(dict(record.metadata)),
-                    record.started_at.isoformat(),
-                    record.registration_id,
-                ),
+                ')'
             )
-        finally:
-            self._maybe_close(conn)
+            values = '?, ?, ?, ?, ?, ?, ?'
+            params = (
+                record.run_id,
+                record.conversation_id,
+                record.parent_run_id,
+                record.agent_name,
+                json.dumps(dict(record.metadata)),
+                record.started_at.isoformat(),
+                record.registration_id,
+            )
+            if not admit:
+                conn.execute(f'{insert} VALUES ({values})', params)
+                return
+
+            # An idle caller connection can see a winner without opening a write transaction.
+            if (
+                self._connection is not None
+                and not conn.in_transaction
+                and (existing := _sqlite_run(conn, record.run_id)) is not None
+            ):
+                raise RunAlreadyRegistered(record.run_id, existing)
+
+            # An INSERT would begin a legacy implicit transaction. Start it before the savepoint
+            # so the caller still owns the transaction after releasing or rolling back the savepoint.
+            if (
+                self._connection is not None
+                and not conn.in_transaction
+                and (isolation_level := conn.isolation_level) is not None
+                and getattr(conn, 'autocommit', None) is not True
+            ):
+                conn.execute(f'BEGIN {isolation_level}')
+            # A registration trigger can remove the savepoint by rolling back the transaction.
+            with _atomically(
+                conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE', allow_trigger_rollback=True
+            ):
+                # Select no row on a conflict so SQLite never invokes the INSERT triggers for it.
+                conn.execute(
+                    f'{insert} SELECT {values} WHERE NOT EXISTS (SELECT 1 FROM runs WHERE run_id = ?)',
+                    (*params, record.run_id),
+                ).fetchall()
+                # The stored identity is independent of the connection-wide changes counter.
+                existing = _sqlite_run(conn, record.run_id)
+            # Release normally so a duplicate never rolls back another write on the caller's connection.
+            if existing is not None and existing.registration_id != record.registration_id:
+                raise RunAlreadyRegistered(record.run_id, existing)
 
     async def get_run(self, *, run_id: str) -> RunRecord | None:
         return await anyio.to_thread.run_sync(self._sync_get_run, run_id)
@@ -1529,16 +1643,9 @@ class SqliteStepStore:
         conn = self._open()
         try:
             self._ensure_schema(conn)
-            row = conn.execute(
-                'SELECT run_id, conversation_id, parent_run_id, agent_name, metadata, started_at, registration_id '
-                'FROM runs WHERE run_id = ?',
-                (run_id,),
-            ).fetchone()
+            return _sqlite_run(conn, run_id)
         finally:
             self._maybe_close(conn)
-        if row is None:
-            return None
-        return _run_from_row(row)
 
     async def list_runs(
         self,

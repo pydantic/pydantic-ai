@@ -262,7 +262,12 @@ class SessionStepStore(SqliteStepStore):
     """
 
     async def register_run(self, record: RunRecord) -> None:
-        await _unless_locked('run', super().register_run(record))
+        await super().register_run(record)
+
+    _sqlite_admission_registrar = staticmethod(register_run)
+
+    async def _write_run(self, record: RunRecord, *, admit: bool) -> None:
+        await _unless_locked('run', super()._write_run(record, admit=admit))
 
     async def append_event(self, event: StepEvent) -> None:
         await _unless_locked('step event', super().append_event(event))
