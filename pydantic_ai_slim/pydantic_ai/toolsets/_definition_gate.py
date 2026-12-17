@@ -425,6 +425,23 @@ async def unloaded_gate_names(toolset: AbstractToolset[AgentDepsT], ctx: RunCont
     return names
 
 
+def reject_realtime_gates(names: Iterable[str]) -> None:
+    """Raise for the gates named `names`, whose tools a realtime session can't offer, if there are any.
+
+    A session has no channel for a gate's catalog, which must never reach it as instructions, so the gate tool would go
+    out without the catalog that says which tools it calls. Checked when the session opens and when `load_capability`
+    loads a capability during one.
+    """
+    # TODO(#14458): send the catalogs to a realtime session as framed data, and offer the gate tools.
+    if namespaces := ', '.join(repr(name) for name in names):
+        raise UserError(
+            f'The tools of {namespaces} have definitions written below operator authority, which a realtime session '
+            "can't offer: a standard run states their catalog as framed data in the message history, which a session "
+            'has no channel for yet. Use an agent without them for realtime sessions. '
+            'See https://github.com/pydantic/pydantic-ai/issues/14458.'
+        )
+
+
 def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]) -> list[str]:
     """The names the model sees for `tool_defs`: a definition that gets a gate is its gate tool's, once per gate.
 

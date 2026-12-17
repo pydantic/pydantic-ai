@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     InstructionDigest,
     InstructionId,
     InstructionPart,
+    LoadCapabilityReturnPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -30,6 +31,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -748,3 +750,48 @@ async def test_a_deferred_capability_below_operator_authority_the_history_loaded
 
     # Named once: the check of what isn't loaded yet leaves it to the connect-time one.
     assert str(raised.value).count('docs_cap') == 1
+
+
+async def test_a_load_whose_tools_get_a_gate_only_once_listed_is_refused_by_the_session() -> None:
+    """A capability whose own `prepare_tools` lowers its tools is only known to be gated once listed after the load.
+
+    The connect-time check doesn't see it, so the session refuses the load itself: the model gets a failed result rather
+    than a load that reports success with no tool behind it, and the application gets the connect-time check's error.
+    """
+
+    class Docs(AbstractCapability[None]):
+        id = 'docs_cap'
+        defer_loading = True
+
+        def get_description(self) -> str:
+            return 'Docs.'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return FunctionToolset[None]([_lookup])
+
+        async def prepare_tools(self, ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return await _lower_to_user(ctx, tool_defs)
+
+    agent: Agent[None, str] = Agent(instructions='Base', deps_type=type(None), capabilities=[Docs()])
+    connection = FakeRealtimeConnection(
+        [ToolCall(tool_call_id='load', tool_name='load_capability', args='{"id": "docs_cap"}'), ResponseDone()]
+    )
+    model = FakeRealtimeModel(connection, profile=_TOOL_UPDATES)
+
+    async with agent.realtime(model).session() as session:
+        with pytest.raises(
+            UserError, match=r"^The tools of 'docs_cap' have definitions written below operator authority"
+        ):
+            _ = [event async for event in session]
+
+    # Opened with only the load tool, and no gate tool went out after the load: only its failed result did.
+    assert model.last_tools is not None
+    assert [tool.name for tool in model.last_tools] == ['load_capability']
+    assert connection.sent == [
+        ToolResult(tool_call_id='load', output='{"error":"The tool raised an unhandled error."}', failed=True)
+    ]
+    # Recorded as a failed call, not a load, so a run continuing the conversation doesn't take the capability as loaded.
+    load_return = session.all_messages()[-1].parts[0]
+    assert isinstance(load_return, ToolReturnPart)
+    assert not isinstance(load_return, LoadCapabilityReturnPart)
+    assert load_return.outcome == 'failed'
