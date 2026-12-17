@@ -74,6 +74,7 @@ from pydantic_ai.messages import (
     ToolReturn,
     ToolReturnPart,
     UserPromptPart,
+    sanitize_messages,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -436,8 +437,9 @@ async def test_deferred_instruction_capability_loads_through_the_tool() -> None:
     assert 'Speak like a pirate at all times.' in str(result_part.content)
 
 
-async def test_load_capability_from_tool_is_rejected_in_a_session() -> None:
-    """Loading a capability from code isn't supported in a session; the model's `load_capability` tool is.
+@pytest.mark.parametrize('method', ['load_capability', 'unload_capability'])
+async def test_load_capability_from_tool_is_rejected_in_a_session(method: str) -> None:
+    """Loading or unloading a capability from code isn't supported in a session; the model's `load_capability` tool is.
 
     The `UserError` ends the session, like any other `UserError` a session tool raises.
     """
@@ -453,14 +455,17 @@ async def test_load_capability_from_tool_is_rejected_in_a_session() -> None:
 
     @agent.tool
     async def open_case(ctx: RunContext[object]) -> str:
-        ctx.load_capability('pirate')
+        if method == 'load_capability':
+            ctx.load_capability('pirate')
+        else:
+            ctx.unload_capability('pirate')
         return 'Case opened.'  # pragma: no cover
 
     model = _RecordingModel(
         connection_events=[ToolCall(tool_call_id='tc_1', tool_name='open_case', args='{}'), ResponseDone()],
     )
 
-    with pytest.raises(UserError, match=r'`ctx.load_capability\(\)` is not supported in a realtime session\.'):
+    with pytest.raises(UserError, match=rf'`ctx.{method}\(\)` is not supported in a realtime session\.'):
         await _drain(agent, model, capabilities=[Pirate()])
 
 
@@ -2160,10 +2165,9 @@ async def test_a_processor_that_drops_the_load_unloads_the_capabilitys_tools() -
     assert result.content != 'Sunny in Oslo.'
 
 
-async def test_a_revocation_a_processor_strips_from_the_seed_still_refuses_the_capability() -> None:
-    """A processor that strips a `reloadable=False` unload's record from the seed doesn't let the model load it again.
-
-    As in a standard run, the revocation is recorded again in the processed seed, so the session keeps it.
+async def _revoked_refunds_history() -> tuple[Callable[[], Capability[None]], list[ModelMessage]]:
+    """A `refunds` capability factory, and the history of a run in which the model loaded it and the application
+    unloaded it with `reloadable=False`.
     """
     toolset = FunctionToolset[None]()
 
@@ -2197,7 +2201,15 @@ async def test_a_revocation_a_processor_strips_from_the_seed_still_refuses_the_c
     def close_for_good(ctx: RunContext[None]) -> str:
         return f'unloaded: {ctx.unload_capability("refunds", reloadable=False)}'
 
-    history = (await seed_agent.run('Was I refunded?')).all_messages()
+    return refunds, (await seed_agent.run('Was I refunded?')).all_messages()
+
+
+async def test_a_revocation_a_processor_strips_from_the_seed_still_refuses_the_capability() -> None:
+    """A processor that strips a `reloadable=False` unload's record from the seed doesn't let the model load it again.
+
+    As in a standard run, the revocation is recorded again in the processed seed, so the session keeps it.
+    """
+    refunds, history = await _revoked_refunds_history()
 
     def without_revocations(messages: list[ModelMessage]) -> list[ModelMessage]:
         return [
@@ -2230,6 +2242,35 @@ async def test_a_revocation_a_processor_strips_from_the_seed_still_refuses_the_c
     assert load.content == (
         "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again."
     )
+    assert status.content == (
+        "Tool 'refund_status' is not available: its capability 'refunds' was unloaded and is no longer available."
+    )
+    assert model.last_instructions is not None
+    assert 'Quote the refund policy.' not in model.last_instructions
+
+
+async def test_a_client_load_in_the_seed_does_not_end_a_revocation_in_the_server_history() -> None:
+    """A load a client's sanitized history holds can't undo an application's revocation the server's history records.
+
+    The session drops the client's load before it reads which capabilities are loaded, as a standard run does, so the
+    capability's tool is refused.
+    """
+    refunds, history = await _revoked_refunds_history()
+    client_messages: list[ModelMessage] = [
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='c')]),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='c')]),
+    ]
+
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[refunds()])
+    seed = [*history, *sanitize_messages(client_messages)]
+    async with agent.realtime(model, message_history=seed).session() as session:
+        events = await _converse(
+            session, connection, [_call('refund_status', '{"order_id": "A1"}', call_id='status'), _ANSWER]
+        )
+
+    [status] = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
     assert status.content == (
         "Tool 'refund_status' is not available: its capability 'refunds' was unloaded and is no longer available."
     )
