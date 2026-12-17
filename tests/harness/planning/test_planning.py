@@ -19,7 +19,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, AgentRunResultEvent
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, WrapperCapability
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -43,13 +43,10 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness import ClearToolResults, HarnessDeprecationWarning
+from pydantic_ai_harness import ClearToolResults
 from pydantic_ai_harness.background_tools import BackgroundTools
 from pydantic_ai_harness.planning import (
     InMemoryPlanStore,
-    PlanEvent,
-    PlanEventEmitter,
-    PlanEventType,
     PlanItem,
     Planning,
     PlanningToolset,
@@ -88,10 +85,6 @@ with try_import() as openai_imports:
 
 with try_import() as code_mode_imports:
     from pydantic_ai_harness.code_mode import CodeMode
-
-pytestmark = [
-    pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning'),
-]
 
 
 def _ctx() -> RunContext[None]:
@@ -167,6 +160,35 @@ async def test_plan_tool_calls_run_alone_only_where_tools_run_in_workflow_code(
     await agent.run('plan')
 
     assert sequential and set(sequential.values()) == {expected}
+
+
+@pytest.mark.parametrize(
+    ('wrapped', 'per_run'),
+    [
+        pytest.param(False, True, id='passed-per-run'),
+        pytest.param(True, True, id='wrapped-passed-per-run'),
+        pytest.param(True, False, id='wrapped-on-the-agent'),
+    ],
+)
+async def test_plan_tool_calls_run_alone_under_an_engine_found_through_the_run(wrapped: bool, per_run: bool) -> None:
+    """The workflow-code check finds an engine passed to `run(capabilities=...)`, and one inside a wrapper."""
+    sequential: dict[str, bool] = {}
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sequential.update({tool.name: tool.sequential for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('done')])
+
+    durability: AbstractCapability[None] = RecordingDurability()
+    if wrapped:
+        durability = WrapperCapability[None](wrapped=durability)
+    capabilities: list[AbstractCapability[None]] = [Planning[None]()]
+    if not per_run:
+        capabilities.append(durability)
+    agent = Agent(FunctionModel(respond), name='sequential_plan', deps_type=type(None), capabilities=capabilities)
+
+    await agent.run('plan', capabilities=[durability] if per_run else None)
+
+    assert sequential and set(sequential.values()) == {True}
 
 
 class YieldingPlanStore(InMemoryPlanStore):
@@ -450,49 +472,6 @@ class TestTypes:
         assert update.status is TaskStatus.completed
 
 
-# --- Events -----------------------------------------------------------------
-
-
-class TestEventEmitter:
-    async def test_sync_and_async_callbacks(self) -> None:
-        seen: list[str] = []
-        emitter = PlanEventEmitter()
-
-        @emitter.on_created
-        def sync_cb(event: PlanEvent) -> None:
-            seen.append(f'sync:{event.item.content}')
-
-        @emitter.on_created
-        async def async_cb(event: PlanEvent) -> None:
-            seen.append(f'async:{event.item.content}')
-
-        await emitter.emit(PlanEvent(event_type=PlanEventType.created, item=PlanItem(content='x')))
-        assert seen == ['sync:x', 'async:x']
-
-    def test_all_decorators_register(self) -> None:
-        emitter = PlanEventEmitter()
-        cb: list[object] = []
-        for register in (
-            emitter.on_created,
-            emitter.on_updated,
-            emitter.on_status_changed,
-            emitter.on_completed,
-            emitter.on_deleted,
-        ):
-            register(cb.append)
-        assert all(len(v) == 1 for v in emitter._listeners.values())  # pyright: ignore[reportPrivateUsage]
-
-    def test_off(self) -> None:
-        emitter = PlanEventEmitter()
-
-        def cb(event: PlanEvent) -> None:  # pragma: no cover - registered then removed, never fired
-            ...
-
-        emitter.on(PlanEventType.created, cb)
-        assert emitter.off(PlanEventType.created, cb) is True
-        assert emitter.off(PlanEventType.created, cb) is False
-
-
 # --- Renderers --------------------------------------------------------------
 
 
@@ -697,22 +676,6 @@ class TestWritePlan:
         assert (await store.get_item('b')).status is TaskStatus.blocked  # type: ignore[union-attr]
         assert (await store.get_item('d')).status is TaskStatus.pending  # type: ignore[union-attr]
         assert (await store.get_item('e')).status is TaskStatus.pending  # type: ignore[union-attr]
-
-    async def test_auto_blocking_stays_event_silent(self) -> None:
-        # write_plan is a bulk replacement: it reconciles dependency blocks before
-        # storing, so it must not emit per-step events even when a step is blocked.
-        events: list[PlanEvent] = []
-        emitter = PlanEventEmitter()
-        for kind in PlanEventType:
-            emitter.on(kind, events.append)
-        store = InMemoryPlanStore(event_emitter=emitter)
-        ts = _toolset(subtasks=True, store=store)
-        await ts.write_plan(
-            _ctx(),
-            [PlanItem(id='a', content='A'), PlanItem(id='b', content='B', depends_on=['a'])],
-        )
-        assert (await store.get_item('b')).status is TaskStatus.blocked  # type: ignore[union-attr]
-        assert events == []
 
     async def test_subtasks_rejects_bad_hierarchy(self) -> None:
         store = InMemoryPlanStore()
@@ -1544,18 +1507,6 @@ class TestReminder:
         ]
         assert await self._enqueued(cap, history) == [_plan_record('1. [ ] Do X\n(0/1 completed)')]
 
-    def test_cache_ttl_is_deprecated_and_ignored(self) -> None:
-        with pytest.warns(HarnessDeprecationWarning, match=r'`Planning\(cache_ttl=\.\.\.\)` is deprecated and ignored'):
-            Planning[None](cache_ttl='1h')
-        with pytest.warns(HarnessDeprecationWarning, match='cache_ttl'):
-            Planning.from_spec(cache_ttl='5m')
-
-    @pytest.mark.filterwarnings('error::pydantic_ai_harness.HarnessDeprecationWarning')
-    def test_cache_ttl_unset_does_not_warn(self) -> None:
-        assert Planning[None]().cache_ttl is None
-        assert Planning[None](cache_ttl=None).cache_ttl is None
-        assert Planning.from_spec().cache_ttl is None
-
 
 # --- End to end -------------------------------------------------------------
 
@@ -1651,7 +1602,8 @@ ends with &lt;/plan_reminder
         """`ClearToolResults` clearing the last plan tool return leaves the model the plan in a record of its own."""
         captured: list[list[ModelMessage]] = []
         agent: Agent[None, str] = Agent(
-            _tool_loop_model(captured), capabilities=[ClearToolResults(max_messages=4, keep_pairs=1), Planning()]
+            _tool_loop_model(captured),
+            capabilities=[CompactionThreshold(tokens=1), ClearToolResults(keep_pairs=1), Planning()],
         )
 
         @agent.tool_plain

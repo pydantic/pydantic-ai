@@ -20,10 +20,11 @@ import httpx2
 from anyio.lowlevel import RunVar
 from typing_extensions import TypedDict
 
-from pydantic_ai._ssrf import safe_download
+from pydantic_ai._ssrf import OutgoingRequest, PerRequestHeadersFunc, safe_download
 from pydantic_ai._utils import is_text_like_media_type, run_in_executor
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.tools import Tool
 
 try:
@@ -36,7 +37,7 @@ except ImportError as _import_error:
         'you can use the `web-fetch` optional group — `pip install "pydantic-ai-slim[web-fetch]"`'
     ) from _import_error
 
-__all__ = ('WebFetchResult', 'web_fetch_tool')
+__all__ = ('OutgoingRequest', 'PerRequestHeadersFunc', 'WebFetchResult', 'web_fetch_tool')
 
 _EXCESSIVE_NEWLINES_RE = re.compile(r'\n{3,}')
 # `HTMLParser`'s tag grammar in current CPython patch releases, with each separator run matched by
@@ -138,6 +139,13 @@ class WebFetchLocalTool:
     The model controls the URL, so use `allowed_domains` when these include credentials.
     """
 
+    per_request_headers: PerRequestHeadersFunc | None = field(default=None)
+    """A sync or async function that returns headers to add to each request, redirects included.
+
+    The model controls the URL, so check `request.url` before the function adds a credential.
+    See the `per_request_headers` argument of [`web_fetch_tool`][pydantic_ai.common_tools.web_fetch.web_fetch_tool].
+    """
+
     async def __call__(self, url: str) -> WebFetchResult | BinaryContent:
         """Fetches the content of a web page at the given URL and returns it as markdown.
 
@@ -166,12 +174,13 @@ class WebFetchLocalTool:
                 allowed_domains=self.allowed_domains,
                 blocked_domains=self.blocked_domains,
                 max_bytes=self.max_download_bytes,
+                per_request_headers=self.per_request_headers,
             )
         # The model picks the URL, so every way one can be bad has to come back as something it can
         # act on. `InvalidURL` (an IDNA hostname httpx2 rejects, say) subclasses neither `ValueError`
         # nor `HTTPError`, so it needs naming separately.
         except (ValueError, httpx2.InvalidURL, httpx2.HTTPStatusError, httpx2.RequestError) as e:
-            raise ModelRetry(f'Failed to fetch {url}: {e}') from e
+            raise ModelRetry(f'Failed to fetch {url}: {redact_echoed_header_value(str(e))}') from e
 
         media_type = response.headers.get('content-type', '')
         media_type = media_type.split(';')[0].strip().lower()
@@ -816,10 +825,11 @@ def web_fetch_tool(
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
     headers: dict[str, str] | None = None,
+    per_request_headers: PerRequestHeadersFunc | None = None,
 ) -> Tool[Any]:
     """Creates a web fetch tool that fetches URLs and converts content to markdown.
 
-    This tool uses SSRF protection via `pydantic_ai._ssrf.safe_download`.
+    This tool uses SSRF protection via [`safe_download`][pydantic_ai.models.safe_download].
 
     By default, sends `Accept: text/markdown` to request markdown directly from
     servers that support it (e.g. Cloudflare, Vercel, Mintlify). This reduces
@@ -847,6 +857,20 @@ def web_fetch_tool(
             redirects, configured sensitive headers (`Authorization`, `Cookie`,
             `Proxy-Authorization`) are only forwarded to the same origin (scheme,
             host, and port) or a same-host http→https upgrade on the default ports.
+        per_request_headers: A sync or async function that returns headers to add to each request
+            the tool sends, for headers that must be computed per request, such as an HTTP message
+            signature. It is called before each request, redirects included, once the request's
+            host has passed the domain filters and address checks, with an
+            [`OutgoingRequest`][pydantic_ai.models.OutgoingRequest] whose URL names
+            that host. The headers it returns are added to that request only. It cannot set `Host`.
+            From the first redirect that leaves the origin on, other than an `http` to `https`
+            upgrade on the same host and default ports, the `Authorization`, `Cookie` and
+            `Proxy-Authorization` headers it returns are dropped, as they are from `headers`; other
+            headers it returns are sent to whatever host the request names. A `ValueError` or httpx
+            error the function raises reaches the model as a `ModelRetry` carrying its message, in
+            which the value in an `Illegal header value` or `Invalid header value` error from the
+            HTTP client is replaced with `[redacted]`; any other exception, a returned `Host` or a
+            return value that isn't a mapping included, ends the run.
     """
     return Tool[Any](
         WebFetchLocalTool(
@@ -857,6 +881,7 @@ def web_fetch_tool(
             allowed_domains=allowed_domains,
             blocked_domains=blocked_domains,
             headers=headers,
+            per_request_headers=per_request_headers,
         ).__call__,
         name='web_fetch',
         description='Fetches the content of a web page at the given URL and returns it as markdown or binary content.',

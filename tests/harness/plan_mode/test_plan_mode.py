@@ -17,6 +17,7 @@ from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunCon
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
+    CompactionThreshold,
     HandleDeferredToolCalls,
     Instrumentation,
     LocalWorkspace,
@@ -887,21 +888,6 @@ async def test_code_mode_downgrades_mounts_while_active_and_restores_on_approval
     assert 'blocked' in str(_returns(eager_result.all_messages())[0].content)
     assert target.read_text() == 'fresh'
 
-    # Without PlanMode, `Permissions('read-only')` does not alter `CodeMode` mount behavior.
-    perm_agent = Agent(
-        _calls(('run_code', {'code': snippet})),
-        deps_type=type(None),
-        capabilities=[
-            LocalWorkspace(host_dir),
-            FileSystem(),
-            CodeMode(mount=MountDir(virtual_path='/work', host_path=str(host_dir), mode='read-write')),
-            Permissions('read-only'),
-        ],
-    )
-    perm_result = await perm_agent.run('go')
-    assert 'wrote' in str(_returns(perm_result.all_messages())[0].content)
-    assert target.read_text() == 'after'
-
 
 async def test_queued_unapproved_exit_is_held_when_plan_mode_enables_mid_batch(tmp_path: Path) -> None:
     active = False
@@ -966,7 +952,8 @@ async def test_static_plan_mode_approval_survives_compaction_per_conversation(tm
         capabilities=[
             LocalWorkspace(tmp_path),
             FileSystem(),
-            SlidingWindowCompaction(max_messages=2, keep_messages=1),
+            CompactionThreshold(tokens=1),
+            SlidingWindowCompaction(keep_messages=1),
             plan_mode,
             HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
         ],

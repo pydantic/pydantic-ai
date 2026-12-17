@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import copy
 import inspect
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
+from weakref import WeakKeyDictionary
 
 from pydantic_ai._enqueue import RecordedSideEffects
 from pydantic_ai._function_schema import (
@@ -18,7 +20,14 @@ from pydantic_ai._function_schema import (
     validate_schema_signature,
 )
 from pydantic_ai._run_context import get_current_run_context
-from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    _history_processed,  # pyright: ignore[reportPrivateUsage]
+    _history_processing,  # pyright: ignore[reportPrivateUsage]
+    leaf_capabilities,
+)
+from pydantic_ai.capabilities.combined import CombinedCapability
+from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequestPart, ModelResponsePart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
@@ -72,6 +81,59 @@ class CapabilityOperationParams:
     _: KW_ONLY
     arguments: dict[str, Any]
     model_id: str | None = None
+    history_processed: bool = False
+    """Whether the operation is a `before_model_request` dispatched after a container already processed the history.
+
+    The unit sets the flag its body would see in-process, so a container under it dispatches only its children's
+    `before_model_request` rather than processing the history a second time.
+    """
+
+
+_HISTORY_PROCESSED_KEY = '_history_processed'
+
+
+def serialized_with_history_processed(
+    serialized_run_context: dict[str, Any], params: CapabilityOperationParams
+) -> dict[str, Any]:
+    """The serialized run context of an engine that serializes it, carrying `params.history_processed`.
+
+    Carried only when set, so the payload of any other operation is unchanged.
+    """
+    if not params.history_processed:
+        return serialized_run_context
+    return {**serialized_run_context, _HISTORY_PROCESSED_KEY: True}
+
+
+def dispatches_history_processed(declaration: CapabilityMethodDeclaration, capability: AbstractCapability[Any]) -> bool:
+    """Whether a dispatch of `declaration` on `capability` carries the history processed flag into its unit.
+
+    Only the default `before_model_request` of a container reads the flag, so it's carried only for an operation
+    on a container that takes and returns the request context, and the payload of any other operation is unchanged.
+    """
+    return (
+        declaration.returns_model_request_context
+        and isinstance(operation_capability(capability), WrapperCapability | CombinedCapability)
+        and _history_processed.get()
+    )
+
+
+def history_processed_scope(params: CapabilityOperationParams) -> AbstractContextManager[None]:
+    """Set the flag in the unit as the body would see it in-process, which a unit run apart from the run's context doesn't.
+
+    A payload without the flag leaves the unit's own as it is.
+    """
+    return _history_processing(done=True) if params.history_processed else nullcontext()
+
+
+def split_history_processed(serialized_run_context: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """The serialized run context without the carried `history_processed` flag, and the flag.
+
+    A payload dispatched before the flag was carried doesn't have it, and its unit runs as it did then.
+    """
+    if _HISTORY_PROCESSED_KEY not in serialized_run_context:
+        return serialized_run_context, False
+    serialized = dict(serialized_run_context)
+    return serialized, serialized.pop(_HISTORY_PROCESSED_KEY) is True
 
 
 @dataclass(frozen=True)
@@ -452,12 +514,56 @@ def durable_operation_dispatch(
     # it was built from. Another instance sharing the `id`, such as one held in a registered
     # capability's field, runs inline as itself, like a nested capability with an `id` of its own.
     run_capabilities = ctx._run_capabilities_by_id or {}  # pyright: ignore[reportPrivateUsage]
-    if run_capabilities.get(capability_id) is capability:
+    # Compared by identity: capabilities are dataclasses, so an equal copy of the registered one would compare equal.
+    registered = run_capabilities.get(capability_id)
+    if registered is not None and _stands_for(registered, capability):
         return dispatcher
     agent = ctx.agent
-    if agent is not None and any(leaf is capability for leaf in leaf_capabilities(agent.root_capability)):
+    if agent is not None and any(_stands_for(leaf, capability) for leaf in leaf_capabilities(agent.root_capability)):
         return dispatcher
     return None
+
+
+def _stands_for(registered: AbstractCapability[Any], capability: AbstractCapability[Any]) -> bool:
+    """Whether `registered` is `capability`, or a wrapper standing in for it."""
+    return registered is capability or (
+        isinstance(registered, WrapperCapability) and operation_capability(registered) is capability
+    )
+
+
+def operation_capability(capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
+    """The capability that declares the durable operations `capability` binds and dispatches under its `id`.
+
+    A `WrapperCapability` sharing the `id` of the capability it wraps, as it does by default, is what the capability
+    tree registers in that capability's place, so the operations bound under the `id` are the wrapped capability's.
+    """
+    # The rule is per wrapper, not per hook. An operation dispatches where the wrapped capability's decorated method
+    # is called, so a wrapper's override of a hook runs in container code either way, and the wrapped hook dispatches
+    # only if the override delegates to it, like `super()` does. A wrapper that declares durable operations of its
+    # own keeps its place as the bound capability, as before: binding both under the one `id` could collide, so the
+    # wrapped capability's operations then run inline, inside the wrapper's own units. Dispatching them too is
+    # https://github.com/pydantic/pydantic-ai/issues/17048.
+    while (
+        isinstance(capability, WrapperCapability)
+        and capability.id is not None
+        and capability.wrapped.id == capability.id
+        and not _declares_durable_operations(type(capability))
+    ):
+        capability = capability.wrapped
+    return capability
+
+
+_DECLARES_DURABLE_OPERATIONS: WeakKeyDictionary[type[AbstractCapability[Any]], bool] = WeakKeyDictionary()
+"""Per capability class, whether it declares durable operations: asked on every dispatch through a wrapper."""
+
+
+def _declares_durable_operations(cls: type[AbstractCapability[Any]]) -> bool:
+    """Whether `collect_capability_operations` would find any operation on an instance of `cls`."""
+    declares = _DECLARES_DURABLE_OPERATIONS.get(cls)
+    if declares is None:
+        declares = bool(_overridden_base_hooks(cls)) or next(_marked_members(cls), None) is not None
+        _DECLARES_DURABLE_OPERATIONS[cls] = declares
+    return declares
 
 
 def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
@@ -619,7 +725,7 @@ def collect_capability_operations(
     The first phase finds overridden base hooks marked durable. The second finds directly marked
     methods, validates never-durable hooks and duplicate names, then builds typed declarations.
     """
-    handlers = _overridden_base_hooks(capability)
+    handlers = _overridden_base_hooks(type(capability))
     handlers.update(_marked_methods(capability, base_hooks=handlers))
     return {
         operation_name: _declaration(capability, operation_name, handler)
@@ -627,18 +733,26 @@ def collect_capability_operations(
     }
 
 
-def _overridden_base_hooks(capability: AbstractCapability[Any]) -> dict[str, Callable[..., Awaitable[Any]]]:
+def _overridden_base_hooks(cls: type[AbstractCapability[Any]]) -> dict[str, Callable[..., Awaitable[Any]]]:
     """The overrides of base hooks marked durable, by operation name."""
     handlers: dict[str, Callable[..., Awaitable[Any]]] = {}
-    for base in type(capability).__mro__[1:]:
+    for base in cls.__mro__[1:]:
         for method_name, base_member in vars(base).items():
             marker = get_durable_operation_marker(base_member)
             if marker is None or not marker.base_hook:
                 continue
-            member = getattr(type(capability), method_name)
+            member = getattr(cls, method_name)
             if member is not base_member:
                 handlers[marker.name] = cast(Callable[..., Awaitable[Any]], member)
     return handlers
+
+
+def _marked_members(cls: type[AbstractCapability[Any]]) -> Iterator[tuple[str, object, Marker]]:
+    """The members of `cls` marked durable themselves, with their markers: not a durable base hook's own definition."""
+    for method_name, member in inspect.getmembers(cls):
+        marker = get_durable_operation_marker(member)
+        if marker is not None and not (marker.base_hook and member is marker.function):
+            yield method_name, member, marker
 
 
 def _marked_methods(
@@ -646,12 +760,7 @@ def _marked_methods(
 ) -> dict[str, Callable[..., Awaitable[Any]]]:
     """The methods marked directly, by operation name, rejecting never-durable hooks and names already taken."""
     handlers: dict[str, Callable[..., Awaitable[Any]]] = {}
-    for method_name, member in inspect.getmembers(type(capability)):
-        marker = get_durable_operation_marker(member)
-        if marker is None:
-            continue
-        if marker.base_hook and member is marker.function:
-            continue
+    for method_name, member, marker in _marked_members(type(capability)):
         if reason := _NEVER_DURABLE_HOOKS.get(method_name):
             raise UserError(reason)
         if marker.name in base_hooks or marker.name in handlers:
@@ -832,6 +941,8 @@ def bind_declaration_body(
     no marker of its own and is bound as it stands. A replacement that doesn't carry the method at
     all falls back to the declared one, which is also what the lookup's default resolves to.
     """
+    # A wrapper standing in for the declaring capability runs the declaring capability's body.
+    capability = operation_capability(capability)
     member = getattr(type(capability), declaration.function.__name__, declaration.function)
     marker = get_durable_operation_marker(member)
     function = marker.function if marker is not None else member
@@ -893,6 +1004,8 @@ def _add_argument(args: list[Any], kwargs: dict[str, Any], name: str, value: Any
 
 async def recover_capability(ctx: RunContext[Any], *, capability_id: str) -> AbstractCapability[Any]:
     run_capabilities = ctx._run_capabilities_by_id or {}  # pyright: ignore[reportPrivateUsage]
+    # The registered capability, a wrapper standing in for the declaring one included: the operation runs as it, as it
+    # would inline, while `bind_declaration_body` runs the declaring capability's body.
     if capability := run_capabilities.get(capability_id):
         return capability
     agent = ctx.agent

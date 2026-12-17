@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from pydantic_ai.durable_exec._support import Recovery, Support, ran_in_foreground
+from pydantic_ai.durable_exec._support import Recovery, Support, fell_back, ran_in_foreground
 
 __all__ = ('RECOVERY', 'SUPPORT')
 
@@ -23,13 +23,6 @@ RECOVERY = Recovery()
 checkpoint."""
 
 SUPPORT: Mapping[str, Support] = {
-    'BackgroundTools': Support(
-        'broken',
-        'the engine runs tool calls sequentially, so `BackgroundTools` runs the call in the foreground (and warns), '
-        "and no follow-up request delivers its result, which the suite can't count yet",
-        match=r'the run recorded 2 `model\.request` units',
-        issue=15912,
-    ),
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",
@@ -37,20 +30,20 @@ SUPPORT: Mapping[str, Support] = {
         issue=14494,
     ),
     'ModelFallback': Support(
-        'broken',
-        "the step model's request fails and the fallback model's replaces it, so the run records one completed "
-        "`model.request` unit fewer than the suite counts, which it can't account for yet",
-        match=r'the run recorded 1 `model\.request` units',
+        'limited',
+        "the fallback model's request is a step of its own, named after that model, in place of one of the step "
+        "model's",
+        check=fell_back('model.request', 'model.request.conformance:fallback'),
         issue=15912,
+    ),
+    'BackgroundTools.runs_in_background': Support('limited', _FOREGROUND, check=ran_in_foreground, issue=13206),
+    'BackgroundTools.survives_approval_wait': Support(
+        'limited', f'{_FOREGROUND}, so no call is in flight across the wait', check=ran_in_foreground, issue=13206
     ),
     'Timers': Support(
         'refused',
         'in-process timers cannot survive replay or worker restart',
         match='`Timers` does not support durable execution with',
-    ),
-    'BackgroundTools.runs_in_background': Support('limited', _FOREGROUND, check=ran_in_foreground, issue=13206),
-    'BackgroundTools.survives_approval_wait': Support(
-        'limited', f'{_FOREGROUND}, so no call is in flight across the wait', check=ran_in_foreground, issue=13206
     ),
 }
 """The cells that aren't `supported`, by case or scenario name."""

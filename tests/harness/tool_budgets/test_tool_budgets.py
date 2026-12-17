@@ -11,7 +11,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ModelRetry, RunContext
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, HandleDeferredToolCalls, ValidatedToolArgs
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, SkipToolExecution, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -280,9 +280,13 @@ class TestToolBudgets:
             return ModelResponse(parts=next(steps, [TextPart('done')]))
 
         ran: list[str] = []
-        compaction = SummarizingCompaction(model=FunctionModel(summarize), max_messages=4, keep_messages=1)
+        compaction = SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1)
         agent = _agent(
-            FunctionModel(model), ToolBudgets(per_tool={'search': 2}, refuse_repeats={'search'}), compaction, ran=ran
+            FunctionModel(model),
+            ToolBudgets(per_tool={'search': 2}, refuse_repeats={'search'}),
+            CompactionThreshold(tokens=1),
+            compaction,
+            ran=ran,
         )
 
         result = await agent.run('Research it')

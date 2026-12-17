@@ -15,7 +15,7 @@ Explore and plan with read-only tools and bundled [`Planning`](planning.md) unti
 
 `PlanMode` is a combined capability pairing a planning tool filter (`PlanModeGuard`) with [`Planning`](planning.md). While active:
 
-- **Denies while active**: checks and denies [`FileSystem`](filesystem.md) writes (`write_file`, `edit_file`, `create_directory` by tool kind), [`Shell`](shell.md) commands (tools declaring `code_arg_language='shell'` and `code_arg_name`), [`IPythonCodeMode`](ipython-code-mode.md) cells, and [`SubAgents`](subagents.md) delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not classified automatically (see below).
+- **Denies while active**: checks and denies [`FileSystem`](filesystem.md) writes (`write_file`, `edit_file`, `create_directory` by tool kind) and the ACP editor's `write_file`, [`Shell`](shell.md) commands (tools declaring `code_arg_language='shell'` and `code_arg_name`), [`IPythonCodeMode`](ipython-code-mode.md) cells, and [`SubAgents`](subagents.md) delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not classified automatically (see below).
 - **Code Mode mounts**: downgrades [`CodeMode`](code-mode.md) `'read-write'` mounts to `'read-only'` on every feed while active (`'overlay'` mounts stay writable for ephemeral scratch), and keeps `exit_plan_mode` native outside `run_code`.
 - **Planning**: bundles `Planning()` by default (or accepts a configured `Planning(...)`, or `planning=False`).
 - **Cache-safe instructions**: states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only dynamic `InstructionPart` (`on_change='append'`) and withdraws them cleanly when plan mode exits, leaving the earlier prompt-cache prefix intact.
@@ -85,7 +85,7 @@ How approval persists depends on `active` and `on_approve`:
 
 When combining static `PlanMode()` with [compaction](compaction.md) that drops or replaces the `ModelRequest` carrying `plan_mode_approved` across separate runs without `conversation_id` (or in durable workflows), use the dynamic `active=` + `on_approve` form above so dropping or replacing that request does not re-arm plan mode.
 
-`PlanMode` guards `FileSystem` writes, shell-declared commands, `CodeMode` `'read-write'` mounts, `IPythonCodeMode`, and non-read-only `SubAgents` delegations. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers with their own side effects are not classified automatically; gate them with `requires_approval=True`, [`Permissions`](permissions.md) rules, a [`ToolGuardrail`](guardrails.md), or a read-only workspace when hard isolation is required.
+`PlanMode` guards `FileSystem` writes, the ACP editor's `write_file`, shell-declared commands, `CodeMode` `'read-write'` mounts, `IPythonCodeMode`, and non-read-only `SubAgents` delegations. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers with their own side effects are not classified automatically; gate them with `requires_approval=True`, [`Permissions`](permissions.md) rules, a [`ToolGuardrail`](guardrails.md), or a read-only workspace when hard isolation is required.
 
 ## Telemetry
 

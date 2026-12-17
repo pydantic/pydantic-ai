@@ -576,6 +576,16 @@ class PendingMessageQueue(list[PendingMessage]):
             return self._spliced_request[1]
         return request
 
+    def release_when_idle(self) -> None:
+        """Deliver the queued `'when_idle'` content with the next request, as the run would otherwise have ended.
+
+        Used when a validated output is refused because content was pending (see `end_strategy`): that content then
+        reaches the model before it gives its output again, whatever its priority. Content keeps its queue order.
+        """
+        with self._lock:
+            for pending in self:
+                pending.priority = 'asap'
+
     def _pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
         selected = [pending for pending in self if pending.priority == priority]
         self[:] = [pending for pending in self if pending.priority != priority]

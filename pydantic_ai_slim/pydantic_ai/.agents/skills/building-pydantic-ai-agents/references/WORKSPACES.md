@@ -61,6 +61,15 @@ workspace access for a run on purpose, pass `workspace=UnavailableWorkspace(reas
 `run(..., cwd=path)` starts one command in another existing directory (relative to the working directory)
 on any backend, by changing into it through `sh`; a missing one raises `FileNotFoundError`.
 
+`move(src, dst)` and `copy(src, dst)` take `dst` as the new path (never a directory to put `src` in), replace a file
+there and raise `IsADirectoryError` for a directory there (`NotADirectoryError` for a file there when `src` is a directory).
+They use the backend's optional `SupportsMove` / `SupportsCopy` (the local backend's `os.replace` is atomic within one
+filesystem, and its copy is renamed into place; a backend with only `SupportsCopy` moves by copying and removing `src`),
+else read/write/remove through its file methods (never a shell command), which isn't atomic, copies what a symlink leads to,
+and refuses a directory symlink inside a tree before writing anything. A `WrapperWorkspace` subclass that overrides
+`read_bytes`, `write_bytes`, `make_dir`, `remove` or `resolve` gets `move` and `copy` built from those overrides, so its
+policy holds; if a wrapper inside it overrides only `move` or `copy`, the built one raises `UserError` instead of bypassing it.
+
 Pydantic AI Harness's `ComputerUse` gives the model a `computer` tool that drives the screen of the run's workspace.
 The workspace's backend must have a screen, as the harness's sandbox desktops do. The protocols a screen implements
 are in `pydantic_ai_harness.computer_use`. `LocalWorkspace` has no screen.
@@ -122,11 +131,14 @@ for bad arguments. SDK transient errors propagate unchanged (durable engines ret
 cannot tell a dead environment from a failed operation, probe with `working_dir()` and raise
 `WorkspaceUnavailableError`. `UserError` belongs to the facade and policy wrappers, not backends.
 
-`result.workspace` continues with a live backend; `result.workspace.ref` lets another worker attach.
+Inside `agent.iter()`, `agent_run.workspace` is the run's workspace from before its first request (nothing is
+created until first use), so you can show it or use it while the run goes on; `result.workspace` is the same
+workspace once the run ends. `result.workspace` continues with a live backend; `result.workspace.ref` lets another
+worker attach.
 
 Under `TemporalDurability`, `DBOSDurability` or `PrefectDurability`, attach the workspace capability
 at agent construction and nothing else is needed: in workflow code (hooks, output functions,
-`result.workspace`) every `Workspace` call runs as a durable unit, and inside a unit (a
+`agent_run.workspace`, `result.workspace`) every `Workspace` call runs as a durable unit, and inside a unit (a
 tool) `ctx.workspace` is the plain workspace, rebuilt on Temporal from the serialized ref through the
 same capabilities (policy wrappers included). One `ensure` unit at run start creates or attaches the
 environment and records its ref and working directory, so all units share one environment and

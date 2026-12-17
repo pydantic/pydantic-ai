@@ -50,6 +50,15 @@ _INTERACTIONS_TOOL_RETURN_MIME_TYPES: tuple[tuple[str, tuple[str, ...]], ...] = 
     # Verified live 2026-11-27 on the Gemini API: MP3 and MP4 `function_result` items are read natively.
     ('gemini-4-neon', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
 )
+_INTERACTIONS_SYSTEM_INPUT_MODELS = frozenset({'gemini-4-neon', 'gemini-4-hydrogen'})
+"""The models whose Interactions API takes a `system_input` step, directly before a `user_input` step.
+
+Verified live 2026-12-11 on the Gemini API: `gemini-4-hydrogen` accepts a `system_input` step directly before a
+`user_input` step (200, `completed`) and follows it; see `test_system_input_step_before_a_user_input_step_is_accepted_live`.
+`gemini-4-neon` was measured with native steps on 2026-12-04 (n=16, see `docs/message-history.md`).
+`gemini-4-carbon` is left out: no measurement shows it accepts the step. Not verified on Google Cloud either, where
+`GoogleInteractionsModel` turns the flag off.
+"""
 
 _SCHEMA_VALUED_KEYWORDS = frozenset({'items', 'additionalProperties'})
 _SCHEMA_LIST_KEYWORDS = frozenset({'anyOf'})
@@ -264,6 +273,8 @@ _MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ...] =
     # by the client's transport.
     # https://ai.google.dev/gemini-api/docs/thinking
     ('gemini-3.1-flash-lite-image', frozenset(('MINIMAL', 'HIGH'))),
+    # Both APIs 400 `LOW`: the Gemini API verified live 2026-12-07, Vertex `global` 2026-12-08.
+    ('gemini-nano-banana-3', frozenset(('MINIMAL', 'MEDIUM', 'HIGH'))),
     ('gemini-3.7-flash', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
     ('gemini-3.8-flash', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
     ('gemini-3.1-pro-preview', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
@@ -307,6 +318,15 @@ _REALTIME_MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]
 """Live model name prefixes mapped to the thinking levels they accept."""
 
 
+_NANO_BANANA_MODELS = ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')
+"""Image models whose ids don't say `image`.
+
+Like the `*-image` models, they take no function tools: Google's model pages mark function calling and structured
+outputs not supported. Unlike them, they think by default and read video input (verified live 2026-12-08 on the Gemini
+API and Vertex `global`).
+"""
+
+
 _GOOGLE_CLOUD_PENALTY_REJECTING_MODELS = ('gemini-3.5-flash-lite', 'gemini-3.6', 'gemini-3.7', 'gemini-3.8', 'gemini-4')
 """The models Google Cloud rejects `presence_penalty` and `frequency_penalty` for (verified live 2026-11-04).
 
@@ -319,14 +339,18 @@ def _google_cloud_supports_penalties(model_name: str) -> bool:
     """Whether Google Cloud accepts penalties for the model; apart from `google_model_profile` to keep it simple enough."""
     if model_name.startswith(_GOOGLE_CLOUD_PENALTY_REJECTING_MODELS):
         return False
+    # Verified live 2026-12-08 on Vertex `global`: `Penalty is not enabled for this model`.
+    if model_name.startswith(_NANO_BANANA_MODELS):
+        return False
     return not ('image' in model_name and model_name.startswith('gemini-3'))
 
 
 _GEMINI_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {'image/heic', 'image/heif', 'image/avif', 'image/bmp'}
 """Images Gemini reads, as checked live on the Gemini API and Vertex AI (2026-11-04).
 
-HEIF is documented at https://ai.google.dev/gemini-api/docs/image-understanding. TIFF is left out because the Gemini
-API rejects it; `_with_google_cloud_media_types` adds it back for Vertex AI, which reads it.
+HEIF is documented at https://ai.google.dev/gemini-api/docs/image-understanding. TIFF is left out because the probe
+recorded it only on Google's own APIs: `GoogleProvider` adds it for Gemini 3 on the Gemini API, and
+`_with_google_cloud_media_types` for Vertex AI. Gateways that reuse this profile keep it out.
 """
 
 _OFFICE_DOCUMENT_MEDIA_TYPES = frozenset(
@@ -356,6 +380,7 @@ def _thinks_by_default(
 def google_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for a Google model."""
     is_image_model = 'image' in model_name
+    is_nano_banana = model_name.startswith(_NANO_BANANA_MODELS)
 
     # Older models (Gemini 2.5, Gemini 2.0, Gemini 1.x) or non-Gemini models (Gemma)
     is_gemini_2_5 = 'gemini-2.5' in model_name
@@ -410,11 +435,11 @@ def google_model_profile(model_name: str) -> ModelProfile | None:
     # user-set TTL, which isn't a model-family fact. https://ai.google.dev/gemini-api/docs/caching
     profile = GoogleModelProfile(
         json_schema_transformer=GoogleJsonSchemaTransformer,
-        supports_image_output=is_image_model,
-        supports_json_schema_output=is_modern_gemini or not is_image_model,
-        supports_json_object_output=is_modern_gemini or not is_image_model,
-        supports_tools=not is_image_model,
-        supports_tool_return_schema=not is_image_model,
+        supports_image_output=is_image_model or is_nano_banana,
+        supports_json_schema_output=(is_modern_gemini or not is_image_model) and not is_nano_banana,
+        supports_json_object_output=(is_modern_gemini or not is_image_model) and not is_nano_banana,
+        supports_tools=not (is_image_model or is_nano_banana),
+        supports_tool_return_schema=not (is_image_model or is_nano_banana),
         supports_video_input=not is_image_model,
         supports_thinking=supports_thinking,
         thinking_always_enabled=thinking_always_enabled,
@@ -461,6 +486,8 @@ def google_interactions_model_profile(model_name: str) -> GoogleModelProfile:
     """Profile overrides for Google's Interactions API, independent of GenerateContent."""
     profile = GoogleModelProfile(supports_tool_return_schema=False)
     model_name = model_name.rsplit('/', 1)[-1]
+    if model_name in _INTERACTIONS_SYSTEM_INPUT_MODELS:
+        profile['supports_system_prompts_before_user_turn'] = True
     mime_types = next(
         (types for prefix, types in _INTERACTIONS_TOOL_RETURN_MIME_TYPES if model_name.startswith(prefix)), None
     )

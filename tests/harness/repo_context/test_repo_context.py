@@ -16,7 +16,7 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, PrefixTools
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, PrefixTools
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
@@ -38,7 +38,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import (
@@ -255,7 +254,7 @@ class TestDiscoverInstructionFiles:
         workspace.working_dir = AsyncMock(return_value=tmp_path.as_posix())
         workspace.stat = AsyncMock(side_effect=error)
         # Without nested traversal, so setup asks the mock nothing about authority.
-        cap = RepoContext[object](expose_inventory_tool=False, nested_traversal=False)
+        cap = RepoContext[object](nested_traversal=False)
         ctx = _run_context(workspace=workspace)
 
         await cap.before_run(ctx)
@@ -534,12 +533,14 @@ ends with &lt;/context-file
 """)
 
     def test_none_when_all_disabled(self, tmp_path: Path) -> None:
-        cap = RepoContext[object](autoload_instructions=False, expose_inventory_tool=False, nested_traversal=False)
+        cap = RepoContext[object](autoload_instructions=False, nested_traversal=False)
         assert cap.get_instructions() is None
 
     async def test_autoload_off_keeps_inventory_hint(self, tmp_path: Path, workspace: Workspace) -> None:
         _write(tmp_path / 'CLAUDE.md', 'ignored')
-        cap = RepoContext[object](autoload_instructions=False, expose_inventory_tool=True, nested_traversal=False)
+        cap = RepoContext[object](
+            autoload_instructions=False, tools=['inventory_agent_context'], nested_traversal=False
+        )
         await cap.before_run(_run_context(workspace=workspace))
         instructions = cap.get_instructions()
         assert isinstance(instructions, str)
@@ -599,7 +600,7 @@ Instruction files (`AGENTS.md`, `CLAUDE.md`) apply to the directory they are in 
     async def test_walk_up_stops_at_a_home_dir_given_as_text(self, tmp_path: Path) -> None:
         _write(tmp_path / 'CLAUDE.md', 'home instructions')
         (tmp_path / 'repo').mkdir()
-        cap = RepoContext[object](home_dir=str(tmp_path), expose_inventory_tool=False)
+        cap = RepoContext[object](home_dir=str(tmp_path))
         ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(tmp_path / 'repo')))
         await cap.before_run(ctx)
         assert 'home instructions' in (_render_capability_instructions(cap, ctx) or '')
@@ -617,7 +618,7 @@ Instruction files (`AGENTS.md`, `CLAUDE.md`) apply to the directory they are in 
         _write(repo / 'AGENTS.md', 'repo root')
         _write(repo / 'packages' / 'AGENTS.md', 'packages')
         _write(repo / 'packages' / 'foo' / 'AGENTS.md', 'foo package')
-        cap = RepoContext[object](walk_up='repo_root', nested_traversal=False)
+        cap = RepoContext[object](nested_traversal=False)
         ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(repo / 'packages' / 'foo')))
         await cap.before_run(ctx)
         assert _render_capability_instructions(cap, ctx) == snapshot("""\
@@ -650,15 +651,49 @@ project
         with pytest.raises(UserError, match=r"takes a sequence of names, e\.g\. `\('\.git',\)`"):
             RepoContext[object](root_markers='.git')
 
-    def test_home_dir_and_a_repo_root_walk_up_are_exclusive(self, tmp_path: Path) -> None:
-        with pytest.raises(UserError, match="either `home_dir` or `walk_up='repo_root'`"):
-            RepoContext[object](home_dir=tmp_path, walk_up='repo_root')
+    async def test_home_dir_replaces_the_repo_root_as_the_stopping_point(self, tmp_path: Path) -> None:
+        _write(tmp_path / 'AGENTS.md', 'home')
+        (tmp_path / 'repo' / '.git').mkdir(parents=True)
+        _write(tmp_path / 'repo' / 'AGENTS.md', 'repo root')
+        cap = RepoContext[object](home_dir=tmp_path, nested_traversal=False)
+        assert cap.walk_up == 'repo_root'
+        ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(tmp_path / 'repo')))
+        await cap.before_run(ctx)
+        assert 'home' in (_render_capability_instructions(cap, ctx) or '')
 
-    async def test_by_default_only_the_working_dir_is_scanned(self, tmp_path: Path) -> None:
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
+    async def test_exclude_files_skips_a_file_for_the_next_filename(self, tmp_path: Path) -> None:
+        _write(tmp_path / '.claude' / 'CLAUDE.md', 'global')
+        _write(tmp_path / 'AGENTS.md', 'home')
+        (tmp_path / 'linked').symlink_to(tmp_path / '.claude')
+        _write(tmp_path / 'repo' / '.claude' / 'CLAUDE.md', 'repo')
+        cap = RepoContext[object](
+            home_dir=tmp_path,
+            filenames=('.claude/CLAUDE.md', 'AGENTS.md'),
+            exclude_files=[str(tmp_path / 'linked' / 'CLAUDE.md')],
+            nested_traversal=False,
+        )
+        ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(tmp_path / 'repo')))
+        await cap.before_run(ctx)
+        assert _render_capability_instructions(cap, ctx) == snapshot("""\
+<context-file path="../AGENTS.md">
+home
+</context-file>
+
+<context-file path=".claude/CLAUDE.md">
+repo
+</context-file>\
+""")
+
+    def test_exclude_files_rejects_a_single_path(self) -> None:
+        with pytest.raises(UserError, match='takes a sequence of paths'):
+            RepoContext[object](exclude_files='~/.claude/CLAUDE.md')
+
+    async def test_walk_up_none_scans_only_the_working_dir(self, tmp_path: Path) -> None:
         (tmp_path / '.git').mkdir()
         _write(tmp_path / 'AGENTS.md', 'repo root')
         _write(tmp_path / 'project' / 'AGENTS.md', 'project')
-        cap = RepoContext[object](nested_traversal=False)
+        cap = RepoContext[object](walk_up=None, nested_traversal=False)
         ctx = _run_context(workspace=Workspace(LocalWorkspaceBackend(tmp_path / 'project')))
         await cap.before_run(ctx)
         assert _render_capability_instructions(cap, ctx) == '<context-file path="AGENTS.md">\nproject\n</context-file>'
@@ -745,13 +780,13 @@ class TestToolset:
         assert RepoContext[object]().get_toolset() is None
 
     def test_get_toolset_present_when_enabled(self, tmp_path: Path) -> None:
-        assert isinstance(RepoContext[object](expose_inventory_tool=True).get_toolset(), RepoContextToolset)
+        assert isinstance(RepoContext[object](tools=['inventory_agent_context']).get_toolset(), RepoContextToolset)
 
     async def test_inventory_tool_runs_through_agent(self, tmp_path: Path) -> None:
         _write(tmp_path / '.claude' / 'skills' / 'foo' / 'SKILL.md', 'skill')
         agent = Agent(
             TestModel(call_tools=['inventory_agent_context']),
-            capabilities=[RepoContext[object](expose_inventory_tool=True)],
+            capabilities=[RepoContext[object](tools=['inventory_agent_context'])],
         )
         backend = LocalWorkspaceBackend(working_dir=tmp_path)
         result = await agent.run('go', workspace=backend)
@@ -770,7 +805,7 @@ class TestToolset:
         file_system = FileSystem() if prefix is None else PrefixTools(FileSystem(), prefix=prefix)
         agent = Agent(
             FunctionModel(stream_function=respond),
-            capabilities=[RepoContext[object](expose_inventory_tool=True), file_system],
+            capabilities=[RepoContext[object](tools=['inventory_agent_context']), file_system],
         )
         await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         reader = 'read_file' if prefix is None else f'{prefix}_read_file'
@@ -782,7 +817,10 @@ class TestToolset:
     def test_inventory_hint_is_static(self, asset_roots: tuple[str, ...]) -> None:
         # Without nested traversal, whose precedence sentence depends on the run's levels.
         cap = RepoContext[object](
-            autoload_instructions=False, expose_inventory_tool=True, asset_roots=asset_roots, nested_traversal=False
+            autoload_instructions=False,
+            tools=['inventory_agent_context'],
+            asset_roots=asset_roots,
+            nested_traversal=False,
         )
         instructions = cap.get_instructions()
         assert isinstance(instructions, str)
@@ -797,10 +835,31 @@ class TestToolset:
 
         agent = Agent(
             FunctionModel(stream_function=respond),
-            capabilities=[RepoContext[object](expose_inventory_tool=True, asset_roots=('../shared',)), FileSystem()],
+            capabilities=[
+                RepoContext[object](tools=['inventory_agent_context'], asset_roots=('../shared',)),
+                FileSystem(),
+            ],
         )
         await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         assert offered and all('inventory_agent_context' in tools for tools in offered)
+
+    async def test_inventory_tool_steps_aside_for_a_deferred_file_system(self, tmp_path: Path) -> None:
+        """An unloaded `FileSystem` still supersedes the inventory tool by kind, so it can't list paths `FileSystem` would deny."""
+        offered: list[set[str]] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            offered.append({tool.name for tool in info.function_tools})
+            yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[
+                RepoContext[object](tools=('inventory_agent_context',)),
+                FileSystem(id='files', defer_loading=True),
+            ],
+        )
+        await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        assert offered == [{'load_capability'}]
 
 
 class TestScanAssets:
@@ -916,7 +975,6 @@ class TestNestedTraversal:
                 FileSystem(root_dir=tmp_path),
                 RepoContext(
                     autoload_instructions=False,
-                    expose_inventory_tool=False,
                     nested_traversal=True,
                     nested_inject=nested_inject,
                 ),
@@ -1159,6 +1217,27 @@ class TestNestedTraversal:
         assert _repo_notes(result.all_messages()) == []
         assert 'SECRET' not in str(result.all_messages())
 
+    async def test_nested_traversal_skips_an_excluded_file(self, tmp_path: Path) -> None:
+        _write(tmp_path / '.claude' / 'CLAUDE.md', 'GLOBAL')
+        _write(tmp_path / '.claude' / 'settings.json', '{}')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == 0:
+                yield {
+                    0: DeltaToolCall(name='read_file', json_args='{"path":".claude/settings.json"}', tool_call_id='x')
+                }
+            else:
+                yield 'done'
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                FileSystem(root_dir=tmp_path),
+                RepoContext(exclude_files=['.claude/CLAUDE.md'], nested_inject='contents'),
+            ],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        assert 'GLOBAL' not in str(result.all_messages())
+
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
     @pytest.mark.parametrize(
         'via',
@@ -1167,9 +1246,8 @@ class TestNestedTraversal:
             pytest.param('file', id='symlinked-file-whose-parent-resolves-outside'),
         ],
     )
-    @pytest.mark.parametrize('detection', [pytest.param('events', id='events'), pytest.param('sniffer', id='sniffer')])
     async def test_a_symlink_in_the_path_does_not_surface_files_outside_the_working_directory(
-        self, tmp_path: Path, via: Literal['directory', 'file'], detection: Literal['events', 'sniffer']
+        self, tmp_path: Path, via: Literal['directory', 'file']
     ) -> None:
         _write(tmp_path / 'AGENTS.md', 'OUTSIDE BODY')
         repo = tmp_path / 'repo'
@@ -1194,16 +1272,7 @@ class TestNestedTraversal:
             else:
                 yield 'done'
 
-        if detection == 'events':
-            repo_context = RepoContext(autoload_instructions=False, nested_traversal=True, nested_inject='contents')
-        else:
-            with pytest.warns(HarnessDeprecationWarning):
-                repo_context = RepoContext(
-                    autoload_instructions=False,
-                    nested_traversal=True,
-                    nested_inject='contents',
-                    traversal_tool_names=frozenset({'read_file'}),
-                )
+        repo_context = RepoContext(autoload_instructions=False, nested_traversal=True, nested_inject='contents')
         result = await Agent(
             FunctionModel(stream_function=stream), capabilities=[FileSystem(root_dir=repo), repo_context]
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=repo))
@@ -1722,7 +1791,8 @@ class TestNestedTraversal:
             capabilities=[
                 FileSystem(root_dir=tmp_path),
                 RepoContext(autoload_instructions=False, nested_traversal=True, nested_inject=nested_inject),
-                SummarizingCompaction(model=FunctionModel(summarize), max_messages=6, keep_messages=2),
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(model=FunctionModel(summarize), keep_messages=2),
             ],
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
 
@@ -1802,7 +1872,7 @@ class TestNestedTraversal:
             FunctionModel(stream_function=stream),
             capabilities=[
                 FileSystem(root_dir=tmp_path),
-                RepoContext(autoload_instructions=False, expose_inventory_tool=False, nested_traversal=True),
+                RepoContext(autoload_instructions=False, nested_traversal=True),
             ],
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=project))
 
@@ -1826,44 +1896,9 @@ class TestNestedTraversal:
             FunctionModel(stream_function=stream),
             capabilities=[
                 FileSystem(root_dir=tmp_path),
-                RepoContext(autoload_instructions=False, expose_inventory_tool=False, nested_traversal=True),
+                RepoContext(autoload_instructions=False, nested_traversal=True),
             ],
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=workspace))
-
-    @pytest.mark.parametrize('remove_before_return', [False, True])
-    async def test_customized_sniff_fallback_warns_and_supports_non_event_tool(
-        self, tmp_path: Path, remove_before_return: bool
-    ) -> None:
-        _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY')
-
-        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            if _tool_returns(messages) == 0:
-                yield {0: DeltaToolCall(name='list_dir', json_args='{"target":"sub"}', tool_call_id='list')}
-            else:
-                assert len(_repo_notes(messages)) == (0 if remove_before_return else 1)
-                yield 'done'
-
-        def list_dir(target: str) -> list[dict[str, str]]:
-            if remove_before_return:
-                (tmp_path / target / 'AGENTS.md').unlink()
-                (tmp_path / target).rmdir()
-            return [{'name': 'AGENTS.md'}, {'name': 'one.py'}]
-
-        with pytest.warns(
-            HarnessDeprecationWarning,
-            match='Traversal detection now reacts to `FileReadEvent`, `DirectoryListedEvent` and `FileWrittenEvent`',
-        ):
-            capability = RepoContext(
-                autoload_instructions=False,
-                expose_inventory_tool=False,
-                nested_traversal=True,
-                traversal_tool_names=frozenset({'list_dir'}),
-                traversal_path_arg='target',
-            )
-
-        await Agent(FunctionModel(stream_function=stream), capabilities=[capability], tools=[list_dir]).run(
-            'go', workspace=LocalWorkspaceBackend(working_dir=tmp_path)
-        )
 
     async def test_traversal_into_a_directory_without_a_context_file_enqueues_nothing(self, tmp_path: Path) -> None:
         _write(tmp_path / 'sub' / 'one.py', 'one')
@@ -1881,104 +1916,10 @@ class TestNestedTraversal:
                 FileSystem(root_dir=tmp_path),
                 RepoContext(
                     autoload_instructions=False,
-                    expose_inventory_tool=False,
                     nested_traversal=True,
                 ),
             ],
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
-
-    async def test_customized_sniff_ignores_a_non_string_path_and_accepts_an_absolute_one(self, tmp_path: Path) -> None:
-        _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY')
-
-        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            returns = _tool_returns(messages)
-            if returns == 0:
-                yield {0: DeltaToolCall(name='list_dir', json_args='{"target":7}', tool_call_id='bad')}
-            elif returns == 1:
-                assert _repo_notes(messages) == []
-                args = json.dumps({'target': str(tmp_path / 'sub')})
-                yield {0: DeltaToolCall(name='list_dir', json_args=args, tool_call_id='abs')}
-            else:
-                assert len(_repo_notes(messages)) == 1
-                yield 'done'
-
-        def list_dir(target: object) -> str:
-            return 'listed'
-
-        with pytest.warns(HarnessDeprecationWarning, match='Traversal detection now reacts'):
-            capability = RepoContext(
-                autoload_instructions=False,
-                expose_inventory_tool=False,
-                nested_traversal=True,
-                traversal_tool_names=frozenset({'list_dir'}),
-                traversal_path_arg='target',
-            )
-
-        await Agent(FunctionModel(stream_function=stream), capabilities=[capability], tools=[list_dir]).run(
-            'go', workspace=LocalWorkspaceBackend(working_dir=tmp_path)
-        )
-
-    async def test_customized_sniff_labels_a_context_file_outside_the_workspace(self, tmp_path: Path) -> None:
-        workspace = tmp_path / 'workspace'
-        workspace.mkdir()
-        outside = _write(tmp_path / 'outside' / 'AGENTS.md', 'OUTSIDE BODY')
-
-        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            if _tool_returns(messages) == 0:
-                args = json.dumps({'target': str(outside.parent)})
-                yield {0: DeltaToolCall(name='list_dir', json_args=args, tool_call_id='out')}
-            else:
-                notes = _repo_notes(messages)
-                assert len(notes) == 1
-                assert outside.as_posix() in notes[0]
-                yield 'done'
-
-        def list_dir(target: object) -> str:
-            return 'listed'
-
-        with pytest.warns(HarnessDeprecationWarning, match='Traversal detection now reacts'):
-            capability = RepoContext(
-                autoload_instructions=False,
-                expose_inventory_tool=False,
-                nested_traversal=True,
-                traversal_tool_names=frozenset({'list_dir'}),
-                traversal_path_arg='target',
-            )
-
-        await Agent(FunctionModel(stream_function=stream), capabilities=[capability], tools=[list_dir]).run(
-            'go', workspace=LocalWorkspaceBackend(working_dir=workspace)
-        )
-
-    async def test_customized_sniff_labels_an_ancestor_context_file_relatively(self, tmp_path: Path) -> None:
-        workspace = tmp_path / 'workspace'
-        workspace.mkdir()
-        _write(tmp_path / 'AGENTS.md', 'PARENT BODY')
-
-        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            if _tool_returns(messages) == 0:
-                yield {0: DeltaToolCall(name='list_dir', json_args='{"target":".."}', tool_call_id='up')}
-            else:
-                yield 'done'
-
-        def list_dir(target: object) -> str:
-            return 'listed'
-
-        with pytest.warns(HarnessDeprecationWarning, match='Traversal detection now reacts'):
-            capability = RepoContext(
-                autoload_instructions=False,
-                expose_inventory_tool=False,
-                nested_traversal=True,
-                nested_inject='contents',
-                traversal_tool_names=frozenset({'list_dir'}),
-                traversal_path_arg='target',
-            )
-
-        result = await Agent(FunctionModel(stream_function=stream), capabilities=[capability], tools=[list_dir]).run(
-            'go', workspace=LocalWorkspaceBackend(working_dir=workspace)
-        )
-        assert _repo_notes(result.all_messages()) == snapshot(
-            ['<context_file path="../AGENTS.md">PARENT BODY</context_file>']
-        )
 
 
 class TestWalkUpAuthority:
@@ -2152,7 +2093,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         await Agent(
             FunctionModel(stream_function=stream),
-            capabilities=[RepoContext(autoload_instructions=False, nested_traversal=True, expose_inventory_tool=False)],
+            capabilities=[RepoContext(autoload_instructions=False, nested_traversal=True)],
         ).run('go', workspace=workspace)
 
         assert ('takes precedence' in (instructions[0] or '')) is (not path_authority)
@@ -2275,7 +2216,7 @@ class TestForRunAndMisc:
 
         agent = Agent(
             FunctionModel(stream_function=model),
-            capabilities=[RepoContext[object](expose_inventory_tool=False)],
+            capabilities=[RepoContext[object]()],
         )
 
         instructions: list[str] = []
@@ -2310,7 +2251,7 @@ async def test_disabled_nested_traversal_ignores_filesystem_event(tmp_path: Path
         FunctionModel(stream_function=stream),
         capabilities=[
             FileSystem(root_dir=tmp_path),
-            RepoContext(nested_traversal=False, expose_inventory_tool=False),
+            RepoContext(nested_traversal=False),
         ],
     ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
 
@@ -2768,7 +2709,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         cap = RepoContext[object](
             walk_up='repo_root',
             extra_sources=(global_file,),
-            expose_inventory_tool=True,
+            tools=['inventory_agent_context'],
         )
         _write(repo / '.git' / 'HEAD', 'ref: refs/heads/main\n')
         agent = Agent(TestModel(call_tools=['inventory_agent_context']), capabilities=[cap])
@@ -2784,7 +2725,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert tool_return.content.loaded_files == ['extra:.claude/CLAUDE.md', '../AGENTS.md', 'AGENTS.md']
 
         # With autoload off, `loaded_files` is empty.
-        off_cap = RepoContext[object](autoload_instructions=False, expose_inventory_tool=True)
+        off_cap = RepoContext[object](autoload_instructions=False, tools=['inventory_agent_context'])
         off_result = await Agent(TestModel(call_tools=['inventory_agent_context']), capabilities=[off_cap]).run(
             'go', workspace=LocalWorkspaceBackend(working_dir=sub)
         )
@@ -2896,7 +2837,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
                     wrapped=RepoContext[object](
                         walk_up='repo_root',
                         extra_sources=(global_file,),
-                        expose_inventory_tool=True,
+                        tools=['inventory_agent_context'],
                         nested_traversal=False,
                     ),
                     prefix='rc',

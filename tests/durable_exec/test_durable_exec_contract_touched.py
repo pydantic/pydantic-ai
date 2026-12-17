@@ -1,6 +1,6 @@
 """`scripts/durable_exec_contract.py --touched` names the manifest entries a pull request's changed lines touch.
 
-CI labels a pull request `needs-durable-exec-review` and gives CI Review the entries when the set is not empty, and
+CI labels a pull request `needs-durable-exec-review` when the set is not empty, and
 `--signed-off` keeps the label off while a reviewer's sign-off marker carries the pull request's current fingerprint.
 The classifier reads the pull request through `gh api`; these tests pass the files listing, the comments, the
 permissions and the sources it would fetch, so they are not VCR tests.

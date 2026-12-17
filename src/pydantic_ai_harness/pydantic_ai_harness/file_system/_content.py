@@ -9,6 +9,7 @@ from dataclasses import KW_ONLY, dataclass
 from io import BytesIO
 
 from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai_harness.file_system._long_lines import cut_read_line
 
 
 @dataclass
@@ -24,13 +25,22 @@ NOTICE_CHARS = 200
 """Room reserved for the longest continuation or oversized-line notice `format_lines` appends."""
 
 
-def format_lines(window: Sequence[str], offset: int, total: int, max_chars: int | None = None) -> str:
+def format_lines(
+    window: Sequence[str],
+    offset: int,
+    total: int,
+    max_chars: int | None = None,
+    *,
+    max_line_chars: int | None = None,
+    line_hint: str = '',
+) -> str:
     """Number `window`, the lines from line `offset` on of a file with `total` lines, and add a continuation hint.
 
     `offset` is the 1-indexed number of the first line to show, the same number
     the output labels it with. With `max_chars`, the numbered lines end on the
     last complete one that fits, so the continuation offset always names the
-    first line not shown.
+    first line not shown. With `max_line_chars`, a longer line is cut to its
+    start, with a note ending in `line_hint`.
     The notice appended after them is not counted; callers reserve `NOTICE_CHARS`.
     """
     if total == 0:
@@ -42,7 +52,8 @@ def format_lines(window: Sequence[str], offset: int, total: int, max_chars: int 
     numbered: list[str] = []
     budget = max_chars
     for number, line in enumerate(window, start=offset):
-        rendered = f'{number:>6}\t{line}'
+        shown = line if max_line_chars is None else cut_read_line(line, number, max_line_chars, line_hint)
+        rendered = f'{number:>6}\t{shown}'
         if budget is not None and len(rendered) > budget:
             if not numbered:
                 return (

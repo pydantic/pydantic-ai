@@ -82,7 +82,8 @@ class AWSLambdaEngine:
         def handler() -> str | BaseException:
             try:
                 return run_durable(lambda: agent.run(prompt), context=context).output
-            except Exception as error:  # pragma: lax no cover - no case raises mid-run under this engine since `PydanticAIDocs` is supported (#15623)
+            # No case raises mid-run under this engine since `PydanticAIDocs` is supported (#15623).
+            except Exception as error:  # pragma: lax no cover
                 return error
 
         output = await anyio.to_thread.run_sync(handler)
@@ -113,7 +114,7 @@ class AWSLambdaEngine:
 class TestAWSLambda(BuiltInEngineSuite):
     support = engine_table('aws_lambda').support
     recovery = engine_table('aws_lambda').recovery
-    cases = suite_cases(DURABLE_AWS_LAMBDA)
+    cases = suite_cases(DURABLE_AWS_LAMBDA, 'aws_lambda')
     durable_steps = 'aws_lambda'
     model_request_units = ('model.request', 'model.request_stream')
 

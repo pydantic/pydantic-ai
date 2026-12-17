@@ -86,9 +86,6 @@ Models such as Anthropic's (including on the Bedrock and Vertex AI SDK clients),
 - `min_missed_ratio` (default `0.05`): only warn when a request falls short of the established prefix by more than this fraction of it. The default only keeps provider rounding out. It must be at least `0.0` and less than `1.0`, since a request can't miss more than the whole prefix.
 - `min_missed_tokens` (default `2000`): only warn when a request falls short of the established prefix by at least this many tokens, which keeps small partial misses on small prefixes out. Lower both to catch smaller regressions, such as in a test with a small prompt.
 - `warn` (default `True`): emit `CacheBustWarning` and `CacheNotEnabledWarning` via `warnings.warn`. Set `False` in host applications (such as terminal UIs) that consume `CacheBustDetectedEvent` and `CacheNotEnabledEvent` from the run's event stream instead of printing Python warnings to stderr; `warn=False` only suppresses `warnings.warn` and still emits both events.
-- `collapse_ratio`: deprecated, with a `HarnessDeprecationWarning`. It warned when a request read back less than this fraction of the established prefix, and is still honored as `min_missed_ratio=1 - collapse_ratio`; pass that instead.
-- `min_prefix_tokens`: deprecated, with a `HarnessDeprecationWarning`, and still honored as a floor on the established prefix. `min_missed_tokens` implies a prefix at least that large; pass it instead.
-- `cache_ttl_seconds`: deprecated and ignored, with a `HarnessDeprecationWarning`. The retention window now comes from the model, as described above; remove the argument. To classify against a longer window, request it through the model's settings (such as `anthropic_cache='1h'`) or a `CachePoint(ttl='1h')`.
 
 ## Events
 
@@ -141,6 +138,10 @@ logging.captureWarnings(True)  # warnings.warn(...) -> the 'py.warnings' logger 
 - **Cache busts need an established cache.** A run that never establishes a cache never emits a `CacheBustWarning`; only the `CacheNotEnabledWarning` above can fire.
 - **History rewritten by a history processor can warn.** Harness compaction strategies (such as `ClearToolResults` or `SummarizingCompaction`) rewrite messages the provider already cached, which moves the prefix like any other rewrite; only provider-native compaction, recognized by its `CompactionPart`, is classified `compacted`. Silence the warning around the runs where compaction is expected, as shown above.
 - **Marks are in-process memory.** They are held on the capability instance, so a conversation continued through a different instance, a different process, or a different worker starts from a clean mark; nothing is persisted or shared.
+
+## Telemetry
+
+`WarnOnCacheBusts` emits no spans of its own. It reads each response's cache usage, which core records on the model request span, and reports a collapse as a Python warning: `CacheBustWarning` for an unexpected or unknown reason, and `CacheNotEnabledWarning` when a request long enough to cache goes to a model whose prompt caching isn't configured. It adds no events or callbacks, and makes no model or network calls.
 
 ## API reference
 

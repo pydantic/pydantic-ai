@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
-from dataclasses import dataclass
+import sqlite3
+from collections.abc import Callable, Sequence
+from contextlib import closing
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import Any, NoReturn, ParamSpec, cast
+from typing import Any, Literal, NoReturn, ParamSpec, cast
 from uuid import UUID
 
 import anyio
@@ -22,7 +25,7 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, ModelRetry, RunContext, ToolFailed
 from pydantic_ai._agent_graph import GraphAgentState
-from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Hooks, LocalWorkspace, ProcessHistory, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
 from pydantic_ai.messages import (
     DocumentUrl,
@@ -44,11 +47,13 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import CodeMode
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     FileStepStore,
     InMemoryStepStore,
     RunRecord,
+    SnapshotSavedEvent,
     SqliteStepStore,
     StepEvent,
     StepPersistence,
@@ -62,7 +67,13 @@ from pydantic_ai_harness.step_persistence import (
 from pydantic_ai_harness.step_persistence._context import current_run_id
 from pydantic_ai_harness.step_persistence._store import _validate_id  # pyright: ignore[reportPrivateUsage]
 from tests.conftest import IsStr, legacy_retry_prompt_part
-from tests.harness.step_persistence._histories import lookup_twice
+from tests.harness._tool_calls import call_tools
+from tests.harness.step_persistence._histories import (
+    assert_record_less_tool_files_loaded,
+    lookup_twice,
+    record_less_json,
+    tool_files_history,
+)
 
 
 def build_run_context(
@@ -426,6 +437,37 @@ def _counting(calls: list[None], function: Callable[_P, None]) -> Callable[_P, N
     return counted
 
 
+@pytest.mark.parametrize('store_kind', ['file', 'sqlite'])
+async def test_snapshot_saved_before_file_records_loads_like_any_other_history(tmp_path: Path, store_kind: str) -> None:
+    """A snapshot saved without file records loads like any other history saved before records.
+
+    Only an HTTP(S) URL is rebuilt as a file, with `force_download` reset; a provider file URL or an
+    uploaded file comes back as the mapping it was saved as, at the top level, in a list or nested.
+    Both `latest_snapshot` and `list_snapshots` load it this way.
+    """
+    snapshot = ContinuableSnapshot(run_id='run', step_index=0, messages=tool_files_history(), state='complete')
+    store: FileStepStore | SqliteStepStore
+    if store_kind == 'file':
+        store = FileStepStore(tmp_path / 'runs')
+        await store.save_snapshot(snapshot)
+        [path] = (tmp_path / 'runs' / 'run' / 'snapshots').glob('*.json')
+        path.write_text(json.dumps(_without_file_records(json.loads(path.read_text()))))
+    else:
+        store = SqliteStepStore(database=tmp_path / 'runs.db')
+        await store.save_snapshot(snapshot)
+        # A row written before messages were stored once holds the history's JSON list itself.
+        with closing(sqlite3.connect(tmp_path / 'runs.db')) as conn, conn:
+            conn.execute(
+                'UPDATE snapshots SET messages = ? WHERE run_id = ?', (record_less_json(snapshot.messages), 'run')
+            )
+
+    latest = await store.latest_snapshot(run_id='run')
+    assert latest is not None
+    assert_record_less_tool_files_loaded(latest.messages)
+    [listed] = await store.list_snapshots(run_id='run')
+    assert_record_less_tool_files_loaded(listed.messages)
+
+
 class TestFileStepStore:
     async def test_keyed_writes_are_idempotent_after_snapshot_pruning(self, tmp_path: Path) -> None:
         store = FileStepStore(tmp_path, max_snapshots_per_run=1)
@@ -702,7 +744,7 @@ class TestFileStepStore:
         assert snap.agent_name == 'a'
         assert len(snap.messages) == 2
 
-    async def test_snapshot_saved_before_file_records_keeps_its_tool_files(self, tmp_path: Path) -> None:
+    async def test_snapshot_with_file_records_keeps_its_tool_files(self, tmp_path: Path) -> None:
         files = [UploadedFile('file-1', 'openai'), DocumentUrl('s3://bucket/report.pdf')]
         messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart(content='read it')]),
@@ -711,8 +753,6 @@ class TestFileStepStore:
         ]
         store = FileStepStore(tmp_path / 'runs')
         await store.save_snapshot(ContinuableSnapshot(run_id='run', step_index=0, messages=messages, state='complete'))
-        for path in (tmp_path / 'runs' / 'run' / 'snapshots').glob('*.json'):
-            path.write_text(json.dumps(_without_file_records(json.loads(path.read_text()))))
 
         snapshot = await store.latest_snapshot(run_id='run')
 
@@ -1361,9 +1401,84 @@ class TestStepPersistenceCapability:
         cap = StepPersistence.from_spec(backend='file', directory=tmp_path)
         assert isinstance(cap.store, FileStepStore)
 
-    async def test_from_spec_file_backend_default_directory(self) -> None:
-        cap = StepPersistence.from_spec(backend='file')
-        assert isinstance(cap.store, FileStepStore)
+    @pytest.mark.parametrize(('backend', 'name'), [('file', 'step-persistence'), ('sqlite', 'step-persistence.db')])
+    async def test_from_spec_default_store_is_protected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: Literal['file', 'sqlite'], name: str
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        # Choosing the default path stats the disk, which the event loop must not do.
+        cap = await anyio.to_thread.run_sync(partial(StepPersistence.from_spec, backend=backend))
+        await cap.store.register_run(RunRecord(run_id='run-a'))
+        path = f'.pydantic-ai-harness/{name}'
+        assert (tmp_path / path).exists()
+        [result] = await call_tools(
+            [LocalWorkspace(tmp_path), FileSystem()], [('write_file', {'path': path, 'content': 'x'})]
+        )
+        assert 'is protected' in result
+
+    @pytest.mark.parametrize(('backend', 'name'), [('file', 'step-persistence'), ('sqlite', 'step-persistence.db')])
+    async def test_from_spec_keeps_legacy_default_store_until_moved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: Literal['file', 'sqlite'], name: str
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+
+        def at(path: str) -> StepPersistence[None]:
+            if backend == 'file':
+                return StepPersistence.from_spec(backend=backend, directory=path)
+            return StepPersistence.from_spec(backend=backend, database=path)
+
+        old = at(f'.{name}')
+        await old.store.register_run(RunRecord(run_id='run-a'))
+        new = await anyio.to_thread.run_sync(partial(StepPersistence.from_spec, backend=backend))
+        assert await new.store.get_run(run_id='run-a') is not None
+        assert not (tmp_path / '.pydantic-ai-harness').exists()
+
+        moved = at(f'.pydantic-ai-harness/{name}')
+        await moved.store.register_run(RunRecord(run_id='run-b'))
+        new = await anyio.to_thread.run_sync(partial(StepPersistence.from_spec, backend=backend))
+        assert await new.store.get_run(run_id='run-a') is None
+        assert await new.store.get_run(run_id='run-b') is not None
+
+    def test_a_subclass_loads_from_a_spec_with_its_own_fields_and_defaults(self, tmp_path: Path) -> None:
+        @dataclass
+        class Mine(StepPersistence[None]):
+            extra: int = 0
+            capture_frontier: bool = True
+
+        loaded = Mine.from_spec(backend='file', directory=tmp_path, **{'extra': 3})  # pyright: ignore[reportArgumentType]
+        assert isinstance(loaded, Mine) and isinstance(loaded.store, FileStepStore)
+        assert (loaded.extra, loaded.capture_frontier) == (3, True)
+
+    def test_a_subclass_with_a_keyword_only_store_gets_the_spec_backend(self, tmp_path: Path) -> None:
+        @dataclass
+        class KwStore(StepPersistence[None]):
+            label: str = 'x'
+            store: StepStore = field(default_factory=lambda: FileStepStore(tmp_path), kw_only=True)
+
+        loaded = KwStore.from_spec(backend='memory')
+        assert isinstance(loaded, KwStore) and isinstance(loaded.store, InMemoryStepStore)
+        assert loaded.label == 'x'
+
+    def test_a_subclass_keeps_its_own_from_spec(self) -> None:
+        class Own(StepPersistence[None]):
+            @classmethod
+            def from_spec(cls, *args: object, **kwargs: object) -> StepPersistence[None]:
+                return cls(InMemoryStepStore(), agent_name='own')
+
+        assert Own.from_spec().agent_name == 'own'
+
+    def test_a_subclass_from_spec_passes_its_own_fields_to_super(self) -> None:
+        @dataclass
+        class Mine(StepPersistence[None]):
+            extra: int = 0
+
+            @classmethod
+            def from_spec(cls, *args: object, **kwargs: object) -> StepPersistence[None]:
+                kwargs.setdefault('backend', 'memory')
+                return super().from_spec(**kwargs)  # pyright: ignore[reportArgumentType]
+
+        loaded = Mine.from_spec(extra=3)
+        assert isinstance(loaded, Mine) and loaded.extra == 3
 
 
 # ---------------------------------------------------------------------------
@@ -1661,7 +1776,9 @@ class TestOnRunErrorSnapshot:
     These run-level tests assert the resume point a failed run ends up with,
     not which hook wrote it. Since `after_node_run` folds the pending request
     into its `CallToolsNode` snapshot (#373), a resolved tool cycle is already
-    durable before any error path runs.
+    durable before any error path runs. The dedup tests additionally pin that
+    an unchanged history is written and announced once per save site by
+    counting snapshots, `SnapshotSavedEvent`s, and idempotency keys.
     """
 
     async def test_rescues_provider_valid_history_when_next_model_request_raises(self) -> None:
@@ -1870,6 +1987,116 @@ class TestOnRunErrorSnapshot:
 
         assert await store.latest_snapshot(run_id='r1') is None
         assert [e.kind for e in await store.list_events(run_id='r1')] == ['run_failed']
+
+    async def test_on_run_error_skips_identical_snapshot_default(self) -> None:
+        # With capture_frontier=False, an error after a settled save with unchanged history must not repeat it.
+        store = InMemoryStepStore()
+        fail_hooks = Hooks()
+
+        @fail_hooks.on.after_node_run
+        async def fail_after_tools(
+            ctx: RunContext[None], *, node: AgentNode[None], result: NodeResult[None]
+        ) -> NodeResult[None]:
+            if isinstance(node, CallToolsNode):
+                assert len(await store.list_snapshots(run_id='err-default', include_interrupted=True)) == 1
+                raise RuntimeError('post-boundary failed')
+            return result
+
+        agent_default = Agent(
+            TestModel(custom_output_text='ok'),
+            capabilities=[fail_hooks, StepPersistence(store=store)],
+        )
+        default_buffer: Sequence[object] = ()
+        with pytest.raises(RuntimeError, match='post-boundary failed'):
+            async with agent_default.iter('prompt', run_id='err-default') as default_run:
+                default_buffer = default_run.ctx.state.event_stream_buffer
+                async for _ in default_run:
+                    pass
+        assert len(await store.list_snapshots(run_id='err-default', include_interrupted=True)) == 1
+        assert sum(isinstance(e, SnapshotSavedEvent) for e in default_buffer) == 1
+        assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-default'))
+
+    async def test_on_run_error_saves_changed_history(self) -> None:
+        store = InMemoryStepStore()
+
+        def redact_tool_returns(messages: list[ModelMessage]) -> list[ModelMessage]:
+            return [
+                replace(
+                    m,
+                    parts=[replace(p, content='[redacted]') if isinstance(p, ToolReturnPart) else p for p in m.parts],
+                )
+                if isinstance(m, ModelRequest)
+                else m
+                for m in messages
+            ]
+
+        async def fail_on_second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(isinstance(m, ModelResponse) for m in messages):
+                return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='fetch-1')])
+            raise RuntimeError('second request failed')
+
+        agent = Agent(
+            FunctionModel(fail_on_second),
+            capabilities=[ProcessHistory(redact_tool_returns), StepPersistence(store=store)],
+        )
+
+        @agent.tool_plain
+        def fetch() -> str:
+            return 'raw-secret'
+
+        event_buffer: Sequence[object] = ()
+        with pytest.raises(RuntimeError, match='second request failed'):
+            async with agent.iter('go', run_id='err-changed') as run:
+                event_buffer = run.ctx.state.event_stream_buffer
+                async for _ in run:
+                    pass
+        snapshots = await store.list_snapshots(run_id='err-changed', include_interrupted=True)
+        assert len(snapshots) == 2
+        assert sum(isinstance(e, SnapshotSavedEvent) for e in event_buffer) == 2
+        last_request = snapshots[-1].messages[-1]
+        assert isinstance(last_request, ModelRequest)
+        last_part = last_request.parts[-1]
+        assert isinstance(last_part, ToolReturnPart)
+        assert last_part.content == '[redacted]'
+        assert any(e.kind == 'run_failed' for e in await store.list_events(run_id='err-changed'))
+
+    async def test_on_run_error_saves_trimmed_prefix_history(self) -> None:
+        store = InMemoryStepStore()
+        prior: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content='old')]),
+            ModelResponse(parts=[TextPart(content='old reply')]),
+        ]
+
+        def trim_to_prefix(messages: list[ModelMessage]) -> list[ModelMessage]:
+            return messages[:3] if len(messages) > 3 else messages
+
+        calls = 0
+
+        async def fail_on_second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='fetch-1')])
+            raise RuntimeError('second request failed')
+
+        agent = Agent(
+            FunctionModel(fail_on_second),
+            capabilities=[ProcessHistory(trim_to_prefix), StepPersistence(store=store)],
+        )
+
+        @agent.tool_plain
+        def fetch() -> str:
+            return 'ok'
+
+        with pytest.raises(RuntimeError, match='second request failed'):
+            await agent.run('go', message_history=prior, run_id='err-trimmed')
+
+        snapshots = await store.list_snapshots(run_id='err-trimmed', include_interrupted=True)
+        assert [(s.idempotency_key, len(s.messages)) for s in snapshots] == [
+            ('0:1:complete', 5),
+            ('1:1:complete', 3),
+        ]
+        assert snapshots[-1].messages == snapshots[0].messages[:3]
 
     async def test_failure_writes_survive_anyio_cancel(self, tmp_path: Path) -> None:
         """An `anyio` scope cancelling the run does not cut the error-path writes short.
@@ -2199,7 +2426,7 @@ class TestFromSpecBackendValidation:
     def test_unknown_backend_raises(self) -> None:
         """A typo like `backend='disk'` raises instead of silently using memory."""
         with pytest.raises(ValueError, match='unknown backend'):
-            StepPersistence.from_spec(backend='disk')
+            StepPersistence.from_spec(backend='disk')  # pyright: ignore[reportArgumentType]
 
     def test_memory_backend_still_works(self) -> None:
         cap: StepPersistence[Any] = StepPersistence.from_spec(backend='memory')
@@ -2208,6 +2435,22 @@ class TestFromSpecBackendValidation:
     def test_sqlite_backend(self, tmp_path: Path) -> None:
         cap: StepPersistence[Any] = StepPersistence.from_spec(backend='sqlite', database=str(tmp_path / 'runs.db'))
         assert isinstance(cap.store, SqliteStepStore)
+
+    @pytest.mark.parametrize(
+        ('spec', 'message'),
+        [
+            ({'backend': 'file', 'database': 'runs.db'}, '`database` is only used by `backend: sqlite`'),
+            ({'database': 'runs.db'}, '`database` is only used by `backend: sqlite`'),
+            ({'backend': 'sqlite', 'directory': 'runs'}, '`directory` is only used by `backend: file`'),
+        ],
+    )
+    def test_from_spec_refuses_a_path_for_another_backend(self, spec: dict[str, str], message: str) -> None:
+        with pytest.raises(ValueError, match=message):
+            StepPersistence.from_spec(**spec)  # pyright: ignore[reportArgumentType]
+
+    def test_from_spec_keeps_an_empty_directory(self) -> None:
+        store = StepPersistence.from_spec(backend='file', directory='').store
+        assert isinstance(store, FileStepStore) and store._root == Path('')  # pyright: ignore[reportPrivateUsage]
 
 
 # ---------------------------------------------------------------------------

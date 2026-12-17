@@ -229,7 +229,7 @@ class PGTaskEngine:
 class TestPGTask(BuiltInEngineSuite):
     support = engine_table('pgtask').support
     recovery = engine_table('pgtask').recovery
-    cases = suite_cases(DURABLE_PGTASK)
+    cases = suite_cases(DURABLE_PGTASK, 'pgtask')
     durable_steps = 'pgtask'
     model_request_units = ('model.request', 'model.request_stream')
 

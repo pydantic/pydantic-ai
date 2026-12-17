@@ -51,6 +51,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    ModelFromCredentials,
     ModelInstructions,
     NativeCompaction,
     NativeTool,
@@ -151,6 +152,7 @@ def test_capability_top_level_export() -> None:
 def test_capability_types() -> None:
     assert CAPABILITY_TYPES == snapshot(
         {
+            'ModelFromCredentials': ModelFromCredentials,
             'NativeTool': NativeTool,
             'BatchModelRequests': BatchModelRequests,
             'Caching': Caching,
@@ -240,6 +242,7 @@ def test_instrumentation_spec_covers_every_serializable_setting() -> None:
         Instrumentation.from_spec(include_model_request_parameters=False).settings.include_model_request_parameters
         is False
     )
+    assert Instrumentation.from_spec(span_metadata_keys=['tenant']).settings.span_metadata_keys == ('tenant',)
 
 
 def test_instrumentation_spec_will_not_name_the_capability() -> None:
@@ -268,6 +271,29 @@ def test_agent_from_spec_basic():
         }
     )
     assert agent.model is not None
+
+
+@pytest.mark.parametrize('via', ['from_spec', 'from_file'])
+def test_agent_from_spec_constructs_subclass(tmp_path: Path, via: str) -> None:
+    """A subclass is constructed through its own `__init__`, so the defaults it adds there apply."""
+
+    class DefaultedAgent(Agent):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs['capabilities'] = [*(kwargs.get('capabilities') or ()), TopLevelCapability(instructions='Default.')]
+            super().__init__(*args, **kwargs)
+
+    if via == 'from_file':
+        path = tmp_path / 'agent.json'
+        path.write_text('{"model": "test"}')
+        agent = DefaultedAgent.from_file(path)
+    else:
+        agent = DefaultedAgent.from_spec({'model': 'test'})
+
+    assert type(agent) is DefaultedAgent
+    result = agent.run_sync('Hello')
+    request = result.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions == 'Default.'
 
 
 def test_agent_from_spec_no_capabilities():
@@ -1689,6 +1715,7 @@ def test_model_json_schema_with_capabilities():
                                     'enum': [
                                         'gpt-image-2.6-flare',
                                         'gpt-image-2.6-sunburst',
+                                        'gpt-image-2.5-flare',
                                         'gpt-image-2',
                                         'gpt-image-1.5',
                                         'gpt-image-1-mini',
@@ -1727,7 +1754,17 @@ def test_model_json_schema_with_capabilities():
                         'size': {
                             'anyOf': [
                                 {
-                                    'enum': ['auto', '1024x1024', '1024x1536', '1536x1024', '512', '1K', '2K', '4K'],
+                                    'enum': [
+                                        'auto',
+                                        '1024x1024',
+                                        '1024x1536',
+                                        '1536x1024',
+                                        '512',
+                                        '1K',
+                                        '2K',
+                                        '4K',
+                                        '8K',
+                                    ],
                                     'type': 'string',
                                 },
                                 {'type': 'null'},
@@ -1900,6 +1937,8 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google-cloud:gemini-4-carbon',
                         'gateway/google-cloud:gemini-4-hydrogen',
                         'gateway/google-cloud:gemini-4-neon',
+                        'gateway/google-cloud:gemini-nano-banana-2.1',
+                        'gateway/google-cloud:gemini-nano-banana-3',
                         'gateway/google:gemini-3-pro-image',
                         'gateway/google:gemini-3.1-flash-image',
                         'gateway/google:gemini-3.1-flash-lite',
@@ -1911,6 +1950,8 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google:gemini-4-carbon',
                         'gateway/google:gemini-4-hydrogen',
                         'gateway/google:gemini-4-neon',
+                        'gateway/google:gemini-nano-banana-2.1',
+                        'gateway/google:gemini-nano-banana-3',
                         'gateway/groq:openai/gpt-oss-120b',
                         'gateway/groq:openai/gpt-oss-20b',
                         'gateway/groq:qwen/qwen3.8-27b',
@@ -1923,6 +1964,7 @@ def test_model_json_schema_with_capabilities():
                         'gateway/openai:gpt-6.1-terra',
                         'gateway/openai:gpt-6.2-astra',
                         'gateway/openai:gpt-6.2-sol',
+                        'gateway/openai:gpt-6.3-astra',
                         'google-cloud:gemini-3-pro-image',
                         'google-cloud:gemini-3.1-flash-image',
                         'google-cloud:gemini-3.1-flash-lite',
@@ -1934,6 +1976,8 @@ def test_model_json_schema_with_capabilities():
                         'google-cloud:gemini-4-carbon',
                         'google-cloud:gemini-4-hydrogen',
                         'google-cloud:gemini-4-neon',
+                        'google-cloud:gemini-nano-banana-2.1',
+                        'google-cloud:gemini-nano-banana-3',
                         'google-decisions:gemini-decision-1',
                         'google-interactions:gemini-3-pro-image',
                         'google-interactions:gemini-3.1-flash-image',
@@ -1946,6 +1990,8 @@ def test_model_json_schema_with_capabilities():
                         'google-interactions:gemini-4-carbon',
                         'google-interactions:gemini-4-hydrogen',
                         'google-interactions:gemini-4-neon',
+                        'google-interactions:gemini-nano-banana-2.1',
+                        'google-interactions:gemini-nano-banana-3',
                         'google:gemini-3-pro-image',
                         'google:gemini-3.1-flash-image',
                         'google:gemini-3.1-flash-lite',
@@ -1957,6 +2003,8 @@ def test_model_json_schema_with_capabilities():
                         'google:gemini-4-carbon',
                         'google:gemini-4-hydrogen',
                         'google:gemini-4-neon',
+                        'google:gemini-nano-banana-2.1',
+                        'google:gemini-nano-banana-3',
                         'groq:openai/gpt-oss-120b',
                         'groq:openai/gpt-oss-20b',
                         'groq:qwen/qwen3.8-27b',
@@ -1979,6 +2027,7 @@ def test_model_json_schema_with_capabilities():
                         'huggingface:moonshotai/Kimi-K3',
                         'huggingface:openai/gpt-oss-120b',
                         'huggingface:zai-org/GLM-5.3',
+                        'meta:muse-ember-1.1',
                         'meta:muse-spark-1.3',
                         'meta:muse-spark-1.3-contributor',
                         'meta:muse-wonder-1.0',
@@ -2006,6 +2055,7 @@ def test_model_json_schema_with_capabilities():
                         'openai-chat:gpt-6.1-terra',
                         'openai-chat:gpt-6.2-astra',
                         'openai-chat:gpt-6.2-sol',
+                        'openai-chat:gpt-6.3-astra',
                         'openai-decisions:gpt-6-luna',
                         'openai:gpt-5.6-luna',
                         'openai:gpt-5.6-sol',
@@ -2016,6 +2066,7 @@ def test_model_json_schema_with_capabilities():
                         'openai:gpt-6.1-terra',
                         'openai:gpt-6.2-astra',
                         'openai:gpt-6.2-sol',
+                        'openai:gpt-6.3-astra',
                         'snowflake:claude-haiku-4-5',
                         'snowflake:claude-opus-4-8',
                         'snowflake:claude-opus-5-5',
@@ -2184,6 +2235,7 @@ def test_model_json_schema_with_capabilities():
                                     'enum': [
                                         'gpt-image-2.6-flare',
                                         'gpt-image-2.6-sunburst',
+                                        'gpt-image-2.5-flare',
                                         'gpt-image-2',
                                         'gpt-image-1.5',
                                         'gpt-image-1-mini',
@@ -2659,6 +2711,13 @@ def test_model_json_schema_with_capabilities():
                     'title': 'short_spec_WindowsWorkspace',
                     'type': 'object',
                 },
+                'spec_ModelFromCredentials': {
+                    'additionalProperties': False,
+                    'properties': {'ModelFromCredentials': {'$ref': '#/$defs/spec_params_ModelFromCredentials'}},
+                    'required': ['ModelFromCredentials'],
+                    'title': 'spec_ModelFromCredentials',
+                    'type': 'object',
+                },
                 'spec_BatchModelRequests': {
                     'additionalProperties': False,
                     'properties': {'BatchModelRequests': {'$ref': '#/$defs/spec_params_BatchModelRequests'}},
@@ -2840,6 +2899,101 @@ def test_model_json_schema_with_capabilities():
                     'title': 'spec_WebSearch',
                     'type': 'object',
                 },
+                'spec_params_ModelFromCredentials': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'models': {
+                            'anyOf': [
+                                {'$ref': '#/$defs/KnownModelName'},
+                                {'type': 'string'},
+                                {
+                                    'items': {'anyOf': [{'$ref': '#/$defs/KnownModelName'}, {'type': 'string'}]},
+                                    'type': 'array',
+                                },
+                                {'type': 'null'},
+                            ],
+                            'title': 'Models',
+                        },
+                        'credentials': {
+                            'anyOf': [
+                                {
+                                    'additionalProperties': {
+                                        'anyOf': [{'type': 'string'}, {'items': {'type': 'string'}, 'type': 'array'}]
+                                    },
+                                    'type': 'object',
+                                },
+                                {'type': 'null'},
+                            ],
+                            'title': 'Credentials',
+                        },
+                        'fallback_on': {
+                            'anyOf': [
+                                {
+                                    'enum': [
+                                        'ModelAPIError',
+                                        'ModelHTTPError',
+                                        'ModelRateLimitError',
+                                        'ModelQuotaExceededError',
+                                        'ModelUnavailableError',
+                                        'ModelOverloadedError',
+                                        'ModelServerError',
+                                        'ModelConnectionError',
+                                        'ModelTimeoutError',
+                                        'ModelRequestRejectedError',
+                                        'ModelContextWindowExceededError',
+                                        'ModelAuthenticationError',
+                                        'ModelNotFoundError',
+                                        'ModelSchemaTooComplexError',
+                                        'ModelFeatureUnsupportedError',
+                                        'ModelRequestTimeout',
+                                        'ModelEmptyResponseError',
+                                        'ModelInvalidResponseError',
+                                        'ContentFilterError',
+                                        'OutputTokenLimitExceeded',
+                                        'UnsupportedSettingWarning',
+                                    ],
+                                    'type': 'string',
+                                },
+                                {
+                                    'items': {
+                                        'enum': [
+                                            'ModelAPIError',
+                                            'ModelHTTPError',
+                                            'ModelRateLimitError',
+                                            'ModelQuotaExceededError',
+                                            'ModelUnavailableError',
+                                            'ModelOverloadedError',
+                                            'ModelServerError',
+                                            'ModelConnectionError',
+                                            'ModelTimeoutError',
+                                            'ModelRequestRejectedError',
+                                            'ModelContextWindowExceededError',
+                                            'ModelAuthenticationError',
+                                            'ModelNotFoundError',
+                                            'ModelSchemaTooComplexError',
+                                            'ModelFeatureUnsupportedError',
+                                            'ModelRequestTimeout',
+                                            'ModelEmptyResponseError',
+                                            'ModelInvalidResponseError',
+                                            'ContentFilterError',
+                                            'OutputTokenLimitExceeded',
+                                            'UnsupportedSettingWarning',
+                                        ],
+                                        'type': 'string',
+                                    },
+                                    'type': 'array',
+                                },
+                            ],
+                            'title': 'Fallback On',
+                        },
+                        'sticky': {'title': 'Sticky', 'type': 'boolean'},
+                        'passes': {'title': 'Passes', 'type': 'integer'},
+                        'initial_delay': {'title': 'Initial Delay', 'type': 'number'},
+                        'max_delay': {'title': 'Max Delay', 'type': 'number'},
+                    },
+                    'title': 'spec_params_ModelFromCredentials',
+                    'type': 'object',
+                },
                 'spec_params_BatchModelRequests': {
                     'additionalProperties': False,
                     'properties': {
@@ -2942,10 +3096,16 @@ def test_model_json_schema_with_capabilities():
                             'type': 'boolean',
                         },
                         'include_content': {'title': 'Include Content', 'type': 'boolean'},
+                        'include_message_history': {'title': 'Include Message History', 'type': 'boolean'},
                         'version': {'enum': [2, 3, 4, 5, 6], 'title': 'Version', 'type': 'integer'},
                         'use_aggregated_usage_attribute_names': {
                             'title': 'Use Aggregated Usage Attribute Names',
                             'type': 'boolean',
+                        },
+                        'span_metadata_keys': {
+                            'items': {'type': 'string'},
+                            'title': 'Span Metadata Keys',
+                            'type': 'array',
                         },
                     },
                     'title': 'spec_params_Instrumentation',
@@ -3155,6 +3315,7 @@ def test_model_json_schema_with_capabilities():
                                     'enum': [
                                         'gpt-image-2.6-flare',
                                         'gpt-image-2.6-sunburst',
+                                        'gpt-image-2.5-flare',
                                         'gpt-image-2',
                                         'gpt-image-1.5',
                                         'gpt-image-1-mini',
@@ -3184,7 +3345,17 @@ def test_model_json_schema_with_capabilities():
                         'size': {
                             'anyOf': [
                                 {
-                                    'enum': ['auto', '1024x1024', '1024x1536', '1536x1024', '512', '1K', '2K', '4K'],
+                                    'enum': [
+                                        'auto',
+                                        '1024x1024',
+                                        '1024x1536',
+                                        '1536x1024',
+                                        '512',
+                                        '1K',
+                                        '2K',
+                                        '4K',
+                                        '8K',
+                                    ],
                                     'type': 'string',
                                 },
                                 {'type': 'null'},
@@ -3388,6 +3559,8 @@ def test_model_json_schema_with_capabilities():
                                 {'$ref': '#/$defs/spec_MCP'},
                                 {'$ref': '#/$defs/short_spec_ModelFallback'},
                                 {'$ref': '#/$defs/spec_ModelFallback'},
+                                {'const': 'ModelFromCredentials', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_ModelFromCredentials'},
                                 {'$ref': '#/$defs/short_spec_ModelInstructions'},
                                 {'$ref': '#/$defs/spec_ModelInstructions'},
                                 {'const': 'NativeCompaction', 'type': 'string'},
@@ -3679,6 +3852,8 @@ def test_model_json_schema_with_capabilities():
                             {'$ref': '#/$defs/spec_MCP'},
                             {'$ref': '#/$defs/short_spec_ModelFallback'},
                             {'$ref': '#/$defs/spec_ModelFallback'},
+                            {'const': 'ModelFromCredentials', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_ModelFromCredentials'},
                             {'$ref': '#/$defs/short_spec_ModelInstructions'},
                             {'$ref': '#/$defs/spec_ModelInstructions'},
                             {'const': 'NativeCompaction', 'type': 'string'},

@@ -13,16 +13,18 @@ from pydantic import BaseModel, Field
 
 APPROVAL_BODY = 'No blocking findings.'
 DOUWEBOT_MARKER = re.compile(
-    r'\n\n<!-- douwebot:review run=([1-9][0-9]*) head=([a-f0-9]{40})(?: engine=(claude|opencode|opencode-zai|opencode-deepinfra))? -->\Z'
+    r'\n\n<!-- douwebot:review run=([1-9][0-9]*) head=([a-f0-9]{40})(?: engine=(claude|opencode|opencode-zai|opencode-deepinfra|opencode-refuseless))? -->\Z'
 )
-# `opencode` is OpenCode on the OpenCode Go subscription; `opencode-zai` is its fallback on the GLM Coding Plan.
-# Nothing publishes `opencode-deepinfra` any more; it marks reviews DeepInfra served before the Coding Plan replaced it.
-ReviewEngine = Literal['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra']
+# `opencode-refuseless` is OpenCode on Refuseless; `opencode` is its fallback on the OpenCode Go subscription.
+# Nothing publishes `opencode-zai` or `opencode-deepinfra` any more; they mark reviews the GLM Coding Plan and DeepInfra
+# served as OpenCode Go's fallback.
+ReviewEngine = Literal['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra', 'opencode-refuseless']
 REVIEW_ENGINES: dict[ReviewEngine, str] = {
     'claude': 'Reviewer: Claude Code (claude-opus-5-5)',
     'opencode': 'Reviewer: OpenCode (opencode-go/deepseek-v4.1-flash)',
     'opencode-zai': 'Reviewer: OpenCode (zai-coding-plan/glm-5.4)',
     'opencode-deepinfra': 'Reviewer: OpenCode (deepinfra/deepseek-ai/DeepSeek-V4.1-Flash)',
+    'opencode-refuseless': 'Reviewer: OpenCode (refuseless/deepseek-v4.1-flash-fast)',
 }
 # The attributions an engine published on its earlier models. Reviews that carry one still count on their head.
 EARLIER_REVIEW_ATTRIBUTIONS: dict[ReviewEngine, tuple[str, ...]] = {
@@ -90,7 +92,7 @@ def main() -> None:
     env = os.environ
     head = env['HEAD_SHA']
     engine = env['REVIEW_ENGINE']
-    if engine != 'claude' and engine != 'opencode' and engine != 'opencode-zai':
+    if engine != 'claude' and engine != 'opencode' and engine != 'opencode-refuseless':
         raise ValueError('Unknown review engine')
     endpoint = f'repos/{env["GITHUB_REPOSITORY"]}/pulls/{int(env["PR_NUMBER"])}'
     result: ReviewResult | None = None

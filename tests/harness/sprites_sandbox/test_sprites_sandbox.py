@@ -16,7 +16,7 @@ from typing import Any
 import anyio
 import httpx
 import pytest
-from sprites import AsyncSprite
+from sprites import AsyncSprite, AsyncSpritesClient
 from sprites.exceptions import (
     APIError,
     AuthenticationError,
@@ -924,6 +924,42 @@ class TestSpritesSandbox:
         with pytest.raises(WorkspaceUnavailableError, match=sprite.name):
             await backend.run(['echo', 'ok'])
 
+    async def test_a_deletion_the_control_plane_shows_late_is_unavailable(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The deletion kills the command, wrapper and all, while the control plane still lists the Sprite
+        # for one more lookup, as the live suite saw on 2026-11-25 and 2026-11-30.
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_POLL_INTERVAL', 0)
+        backend = SpritesSandboxBackend()
+        sprite = await backend.get_sandbox()
+        get = transport.get
+
+        async def lagging_get(client: AsyncSpritesClient, name: str) -> AsyncSprite:
+            found = await get(client, name)
+            transport.names.discard(name)
+            return found
+
+        monkeypatch.setattr(transport, 'get', lagging_get)
+
+        with pytest.raises(WorkspaceUnavailableError, match=sprite.name):
+            await backend.run('kill -9 0', shell=True)
+
+    async def test_a_killed_wrapper_with_a_live_sprite_returns_its_exit(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Killing its own process group also kills the wrapper, so the Sprite is looked up until the wait ends.
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_WAIT', 0.05)
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_POLL_INTERVAL', 0.01)
+        backend = SpritesSandboxBackend()
+        await backend.get_sandbox()
+        gets = transport.gets
+
+        result = await backend.run('kill -9 0', shell=True)
+
+        # The fake reports the killing signal as `-9 % 256`.
+        assert result.exit_code == -9 % 256
+        assert transport.gets - gets > 1
+
     async def test_deletion_check_ends_by_the_command_deadline(
         self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -944,6 +980,31 @@ class TestSpritesSandbox:
         assert len(deadlines) == 1
         assert deadlines[0] < anyio.current_time() + 60
 
+    async def test_a_killed_wrapper_is_looked_up_only_until_the_command_deadline(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Longer than the command's timeout, so only the command's deadline can end the lookups.
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_WAIT', 3600)
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_POLL_INTERVAL', 0.01)
+        backend = SpritesSandboxBackend()
+        await backend.get_sandbox()
+        deadlines: list[float] = []
+        get = transport.get
+
+        async def observed_get(client: AsyncSpritesClient, name: str) -> AsyncSprite:
+            deadlines.append(anyio.current_effective_deadline())
+            return await get(client, name)
+
+        monkeypatch.setattr(transport, 'get', observed_get)
+        start = anyio.current_time()
+
+        result = await backend.run('kill -9 0', shell=True, timeout=0.2)
+
+        assert result.exit_code == -9 % 256
+        assert len(deadlines) > 1
+        # Every lookup was cancelled by the command's own deadline, not by `_DELETION_WAIT`.
+        assert max(deadlines) < start + 60
+
     async def test_sigkill_with_live_sprite_returns_exit(self, transport: SpriteTransport) -> None:
         backend = SpritesSandboxBackend()
         transport.exit_override = 137
@@ -963,12 +1024,34 @@ class TestSpritesSandbox:
         # Three attempts for the command; with no socket opened there is no stderr capture to read back.
         assert (transport.connects, transport.execs) == (3, [])
 
-    async def test_the_command_timeout_starts_once_the_exec_socket_is_open(self, transport: SpriteTransport) -> None:
+    async def test_the_command_timeout_starts_once_the_exec_socket_is_open(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        connect = transport.connect
+        wait = WSCommand.wait
+        connected_at: list[float] = []
+        deadlines: list[float] = []
+
+        async def observed_connect(url: str, **kwargs: object) -> FakeExecSocket:
+            socket = await connect(url, **kwargs)
+            connected_at.append(anyio.current_time())
+            return socket
+
+        async def observed_wait(command: WSCommand) -> int:
+            deadlines.append(anyio.current_effective_deadline())
+            return await wait(command)
+
         backend = SpritesSandboxBackend()
         await backend.get_sandbox()
-        # The handshake alone outlasts the timeout; the command itself is fast.
+        monkeypatch.setattr('sprites.websocket.connect', observed_connect)
+        monkeypatch.setattr(WSCommand, 'wait', observed_wait)
         transport.exec_latency = 0.5
-        assert (await backend.run(['echo', 'ok'], timeout=0.3)).stdout == 'ok\n'
+
+        # The deadline is compared rather than raced: a short `timeout` would also bound the fake exec socket's
+        # local subprocess.
+        assert (await backend.run(['echo', 'ok'], timeout=60)).stdout == 'ok\n'
+        # The 60 s count from when the socket opened, so the handshake used none of them.
+        assert connected_at[0] + 60 <= deadlines[0] <= anyio.current_time() + 60
 
     async def test_a_stalled_handshake_fails_after_its_retries(
         self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch

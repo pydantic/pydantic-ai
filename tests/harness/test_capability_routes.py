@@ -101,7 +101,10 @@ _WRAPS: dict[Route, Callable[[str, ToolArgs, AgentInfo], ToolCall]] = {
 
 
 _PULL = 'https://github.com/pydantic/pydantic-ai/pull/'
-_CONTENT = f"{_PULL}14327: a nested call's `ToolReturn.content` is attributed to the route's own tool"
+_CONTENT = (
+    f"{_PULL}14327: a nested call's `str` `ToolReturn.content` is stored as a one-item list, which the model sees the "
+    'same, framed and attributed alike (`_code_tools.py`, `segment_content`)'
+)
 _ISSUE = 'https://github.com/pydantic/pydantic-ai/issues/'
 _BACKGROUND_NAME = (
     f'{_ISSUE}12391: `BackgroundTools` folds `ToolReturn.content` into its result frame, which keeps the frame but drops the '
@@ -130,12 +133,11 @@ _CODE_MODE_PAIRS: tuple[tuple[str, Route], ...] = (
 )
 
 KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
+    ('probe:tool_return_content', 'code_mode'): (_CONTENT, AssertionError),
+    ('probe:tool_return_content', 'ipython_code_mode'): (_CONTENT, AssertionError),
     **{pair: (_CODE_MODE_TWICE, UserError) for pair in _CODE_MODE_PAIRS},
     ('Coder', 'sub_agent'): (_DELEGATES_TO_SELF, UserError),
     ('Permissions', 'background_tools'): (_BACKGROUND_SKIP, SkipToolExecution),
-    ('probe:tool_return_content', 'code_mode'): (_CONTENT, AssertionError),
-    ('probe:tool_return_content', 'ipython_code_mode'): (_CONTENT, AssertionError),
-    ('probe:tool_return_content', 'tool_bridge'): (_CONTENT, AssertionError),
     ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
@@ -162,8 +164,7 @@ INAPPLICABLE: dict[tuple[str, Route], str] = {
     ('ModelFallback', 'code_mode'): _FALLBACK_IN_SANDBOX,
     ('ModelFallback', 'ipython_code_mode'): _FALLBACK_IN_SANDBOX,
     ('SummarizingCompaction', 'background_tools'): (
-        "the background result's request, past the calls, has enough history for the case's small `max_messages` to "
-        f'compact, which no native request has, and {_RESCRIPTS_AFTER_COMPACTION}'
+        f"the background result's extra request, past the calls, is compacted too, and {_RESCRIPTS_AFTER_COMPACTION}"
     ),
     ('SummarizingCompaction', 'vercel_ai'): _UI_COMPACTS,
     ('SummarizingCompaction', 'ag_ui'): _UI_COMPACTS,
@@ -218,12 +219,13 @@ async def _through(
         agent = Agent(script.model, deps_type=type(None), capabilities=[*capabilities, observer])
         protocol: Literal['vercel', 'agui'] = 'vercel' if route == 'vercel_ai' else 'agui'
         first = (await run_through_ui(protocol, agent, 'go')).all_messages()
-        # The client sends the whole conversation back, and the server keeps the history it stored.
-        second = await run_through_ui(protocol, agent, 'next', message_history=first)
-        kept = second.all_messages()
-        # Continuing a history merges adjacent requests, as on any route, so the second prompt can come sooner.
+        # The client sends the whole conversation back, and the server keeps the history it stored, up to the second
+        # prompt's request. Continuing a history merges adjacent requests, as on any route, so that prompt is the
+        # last one in the history, not necessarily at `len(first)`; anything else the server stores before it is
+        # compared.
+        kept = (await run_through_ui(protocol, agent, 'next', message_history=first)).all_messages()
         prompt = max(i for i, message in enumerate(kept) if _has_prompt(message))
-        return RouteRun(kept[: min(len(first), prompt)], tools_ran(calls, observer))
+        return RouteRun(kept[:prompt], tools_ran(calls, observer))
     if route == 'sub_agent':
         child = Agent(script.model, deps_type=type(None), name='child')
         # Shared after the capabilities, as natively, so a hook of theirs that skips a call skips it before
@@ -307,15 +309,7 @@ async def test_calls_reach_the_model_the_same_on_every_route(name: str, route: R
 
 
 @pytest.fixture(scope='module')
-def ipython_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    """Gives the kernel its own IPython profile, so it shares no history file with other processes."""
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv('IPYTHONDIR', str(tmp_path_factory.mktemp('ipython')))
-        yield
-
-
-@pytest.fixture(scope='module')
-async def ipython_kernel(ipython_dir: None) -> AsyncIterator[IPythonKernel]:
+async def ipython_kernel() -> AsyncIterator[IPythonKernel]:
     """One kernel for every case, which keeps the route to a single process launch."""
     async with IPythonKernel() as kernel:
         yield kernel

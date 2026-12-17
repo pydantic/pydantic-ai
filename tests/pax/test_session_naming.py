@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from pydantic_ai import Agent
+from pydantic_ai._framing import in_second_model_prompt
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ThinkingPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -65,6 +66,18 @@ async def test_a_reasoning_model_is_asked_for_no_reasoning_and_has_room_to_answe
     assert result.name.title == 'Greet the user'
     # No reasoning asked for, and still bounded, so a model that never stops costs a known amount.
     assert sent == [(4096, False)]
+
+
+async def test_the_namer_reads_the_conversation_as_a_second_model() -> None:
+    """A fake model, as a recording can't show that the request was made as a second model."""
+    seen: list[bool] = []
+
+    def namer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(in_second_model_prompt())
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'title': 'Greet the user'})])
+
+    await generate_name(model=FunctionModel(namer), prompt='Current conversation tail:\nuser: hi')
+    assert seen == [True]
 
 
 async def test_naming_uses_revision_and_bounded_tail(tmp_path: Path) -> None:

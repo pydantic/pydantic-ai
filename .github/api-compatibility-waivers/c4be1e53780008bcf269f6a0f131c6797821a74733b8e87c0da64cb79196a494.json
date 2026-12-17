@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "`CodeModeToolset`'s positional `tool_selector` parameter is renamed `tools`, in the same slot, so a positional call is unchanged; the old name stays as a keyword-only deprecated alias until harness 1.0 (#12986).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16802"
+}

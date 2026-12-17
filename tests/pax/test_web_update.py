@@ -76,6 +76,7 @@ def test_the_page_follows_an_update(code: int, make_web: MakeWeb, monkeypatch: p
             UpdateInfo(target='0.53.0', line='Installed 3 packages'),
         ]
         assert (output.text, output.level) == ('\n'.join(UV_LINES), 'error' if code else 'info')
+        assert web_.plugin.service._uv_output == []  # pyright: ignore[reportPrivateUsage]
         _, changed = receive_until(socket_, UpdateChanged)
         _, result = receive_until(socket_, Notice)
         if code:

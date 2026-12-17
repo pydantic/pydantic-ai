@@ -21,12 +21,6 @@ SUPPORT: Mapping[str, Support] = {
         "without `llm`, it needs the run's model, which an activity doesn't carry",
         match='`BrowserUse` does not support durable execution with',
     ),
-    'CompactOnRequest': Support(
-        'broken',
-        'its strategy runs in an activity, whose `RunContext` omits the `capabilities` it reads',
-        match="'capabilities' is not available on 'TemporalRunContext'",
-        issue=14403,
-    ),
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",

@@ -28,7 +28,7 @@ flowchart LR
 pip/uv-add pydantic-ai-harness
 ```
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import DetectLoops
 
@@ -123,7 +123,7 @@ Output can repeat on purpose, so the defaults trade how early a loop is caught f
 
 `LoopJudge` asks a model whether a part is looping. Use a small, fast model for it, not a large reasoning model: the stream waits for each answer, and the question doesn't need reasoning.
 
-```python
+```python {run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import DetectLoops
 from pydantic_ai_harness.detect_loops import LoopJudge
@@ -235,7 +235,7 @@ except LoopDetectedError as error:
 
 Pass a sync or async function to decide yourself. It's called with the run context and a `DetectedLoop`: raise from it to stop the run, or call `ctx.enqueue(...)` to steer the model your own way. For a loop within a response, the response keeps streaming when the handler returns; raise `ModelRetry` from it to stop the stream and make the request again, rejecting the response as a nudge does.
 
-```python
+```python {run_agent="agent"}
 import logging
 
 from pydantic_ai import Agent, RunContext
@@ -272,17 +272,17 @@ A response streams inside the durable model request unit (activity, step or task
 
 ## Telemetry
 
-Each detection emits a zero-duration `loop detected` span through `ctx.tracer`, so it shows in the run's trace next to the model request it changed. It's a no-op unless the agent is [instrumented](../logfire.md).
+Each detection emits a zero-duration `loop detected` span, so it shows in the run's trace next to the model request it changed. It's a no-op unless the agent is [instrumented](../logfire.md).
 
 | Attribute | Value |
 |---|---|
-| `detect_loops.pattern` | The pattern, such as `repeated_result` |
-| `detect_loops.action` | `nudge`, `error`, or `handler` |
-| `detect_loops.count` | `DetectedLoop.count` |
-| `detect_loops.window` | `DetectedLoop.window` |
-| `detect_loops.tool_names` | The tools involved |
-| `detect_loops.fingerprints` | The hashes of the repeated calls or text, only when `trace_include_content` is enabled |
-| `detect_loops.passage` | The passage that repeated within a response, only when `trace_include_content` is enabled |
+| `pydantic_ai.detect_loops.pattern` | The pattern, such as `repeated_result` |
+| `pydantic_ai.detect_loops.action` | `nudge`, `error`, or `handler` |
+| `pydantic_ai.detect_loops.count` | `DetectedLoop.count` |
+| `pydantic_ai.detect_loops.window` | `DetectedLoop.window` |
+| `pydantic_ai.detect_loops.tool_names` | The tools involved. Without `trace_include_content`, only the ones the run offers, since a made-up name is model output |
+| `pydantic_ai.detect_loops.fingerprints` | The hashes of the repeated calls or text, only when `trace_include_content` is enabled |
+| `pydantic_ai.detect_loops.passage` | The passage that repeated within a response, only when `trace_include_content` is enabled |
 
 Without `trace_include_content`, the span contains no arguments, results, or response text. The fingerprints are left out too, because a short argument can be recovered from its hash. Checks that find nothing emit nothing.
 
