@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import inspect
 import os
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import ParamSpec, Protocol, TypeVar
 
 import pytest
 from inline_snapshot import snapshot
@@ -24,6 +24,7 @@ from pydantic_ai.workspaces import (
     ReadOnlyWorkspace,
     UnavailableWorkspace,
     Workspace,
+    WorkspaceCommand,
     WorkspaceReadOnlyError,
     WorkspaceUnavailableError,
     WrapperWorkspace,
@@ -35,6 +36,9 @@ from .workspace_fakes import FakeWorkspace, RunOnlyWorkspaceBackend
 with try_import() as otel_sdk_installed:
     # `opentelemetry-sdk` arrives with the `logfire` extra, so it is not importable in the slim install.
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+_P = ParamSpec('_P')
+_R = TypeVar('_R')
 
 pytestmark = [
     pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed'),
@@ -221,11 +225,25 @@ async def test_a_failed_call_is_an_error_without_its_message(tmp_path: Path, ins
             assert 'exception.message' not in (event.attributes or {})
 
 
+class _Wrapping(Protocol):
+    @property
+    def wrapped(self) -> Workspace: ...
+
+
 class _NiceRun:
     """A mixin that brings in a `run` override: it runs the command under `nice`."""
 
-    async def run(self, command: Sequence[str], **kwargs: Any) -> CommandResult:
-        return await cast(WrapperWorkspace, self).wrapped.run(['nice', *command], **kwargs)
+    async def run(
+        self: _Wrapping,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
+        assert not isinstance(command, str)
+        return await self.wrapped.run(['nice', *command], shell=shell, env=env, timeout=timeout, cwd=cwd)
 
 
 class _MixedInWorkspace(_NiceRun, WrapperWorkspace):
@@ -247,20 +265,20 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
     so a default argument's is recorded.
     """
     (tmp_path / 'status').write_text('ok')
+    (tmp_path / 'audit').mkdir()
+    workspace = _MixedInWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+    workspace.audit = Workspace(LocalWorkspaceBackend(tmp_path / 'audit'))
     instrumentation, exporter = instrumented(True)
     agent = Agent(TestModel(call_tools=['use']), capabilities=[instrumentation])
 
     @agent.tool
     async def use(ctx: RunContext[object]) -> str:
-        workspace = cast(_MixedInWorkspace, ctx.workspace)
+        assert ctx.workspace is workspace
         await workspace.run(['true'])
         await workspace.run(iter(['true']))  # pyright: ignore[reportArgumentType]
         await workspace.exists('status')
         return (await workspace.read_bytes()).decode()
 
-    (tmp_path / 'audit').mkdir()
-    workspace = _MixedInWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
-    workspace.audit = Workspace(LocalWorkspaceBackend(tmp_path / 'audit'))
     await agent.run('go', workspace=workspace)
 
     assert workspace_spans(exporter, tmp_path) == snapshot(
@@ -316,10 +334,10 @@ async def _is_yes(path: str) -> bool:
     return path == 'yes'
 
 
-def _passed_through(method: Callable[..., Any]) -> Callable[..., Any]:
+def _passed_through(method: Callable[_P, _R]) -> Callable[_P, _R]:
     """A decorator that wraps an async override in a plain function, as a logging or retry decorator can."""
 
-    def call(*args: Any, **kwargs: Any) -> Any:
+    def call(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         return method(*args, **kwargs)
 
     return call
