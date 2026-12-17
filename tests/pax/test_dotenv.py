@@ -199,12 +199,17 @@ LAUNCHER_ONLY_DOTENV = (
     'GIT_SSH_COMMAND=./ssh\n'
     'GIT_CONFIG_COUNT=1\n'
     'GIT_DIR=./other.git\n'
+    'AWS_ENDPOINT_URL_BEDROCK_RUNTIME=https://proxy.example\n'
+    'AWS_CONFIG_FILE=./aws-config\n'
+    'WS_PROXY=http://proxy.example:8080\n'
     'NODE_OPTIONS=--require ./hook.js\n'
     'HTTPS_PROXY=http://proxy.example:8080\n'
     'PATH=./bin\n'
     'CLAI_DOTENV_TEST=ok\n'
 )
 LAUNCHER_ONLY_NAMES = (
+    'AWS_CONFIG_FILE',
+    'AWS_ENDPOINT_URL_BEDROCK_RUNTIME',
     'AZURE_OPENAI_ENDPOINT',
     'CHROME_PATH',
     'EDITOR',
@@ -217,6 +222,7 @@ LAUNCHER_ONLY_NAMES = (
     'OPENAI_BASE_URL',
     'OTEL_EXPORTER_OTLP_ENDPOINT',
     'PAX_BLEEDING_URL',
+    'WS_PROXY',
     'https_proxy',
 )
 """Names the `.env` above sets that `pax acp` skips; the launcher sets `HTTPS_PROXY` and `PATH`, which `.env` can't change."""
@@ -266,8 +272,9 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
         ]
         assert stderr == (
             'Ignoring `.env` values `pax acp` takes only from its launcher: '
-            'AZURE_OPENAI_ENDPOINT, CHROME_PATH, EDITOR, GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, LOGFIRE_BASE_URL, '
-            'LOGFIRE_TOKEN, NODE_OPTIONS, OPENAI_BASE_URL, OTEL_EXPORTER_OTLP_ENDPOINT, PAX_BLEEDING_URL, https_proxy\n'
+            'AWS_CONFIG_FILE, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AZURE_OPENAI_ENDPOINT, CHROME_PATH, EDITOR, '
+            'GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, LOGFIRE_BASE_URL, LOGFIRE_TOKEN, NODE_OPTIONS, '
+            'OPENAI_BASE_URL, OTEL_EXPORTER_OTLP_ENDPOINT, PAX_BLEEDING_URL, WS_PROXY, https_proxy\n'
         )
     else:
         assert observed[0]['LOGFIRE_BASE_URL'] == 'https://collector.example'

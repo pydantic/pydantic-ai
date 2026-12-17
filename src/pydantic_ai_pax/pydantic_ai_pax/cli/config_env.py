@@ -13,13 +13,16 @@ CONFIG_DIR_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE
 
 LAUNCHER_ONLY_ENV_VARS = (
     *CONFIG_DIR_ENV_VARS,
-    'HTTP_PROXY',
-    'HTTPS_PROXY',
-    'ALL_PROXY',
-    'NO_PROXY',
     'SSL_CERT_FILE',
     'SSL_CERT_DIR',
+    'SSLKEYLOGFILE',
     'REQUESTS_CA_BUNDLE',
+    'CURL_CA_BUNDLE',
+    'AWS_CA_BUNDLE',
+    'AWS_CONFIG_FILE',
+    'AWS_SHARED_CREDENTIALS_FILE',
+    'GOOGLE_APPLICATION_CREDENTIALS',
+    'GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES',
     'DOCKER_HOST',
     'CONTAINER_HOST',
     'CHROME_PATH',
@@ -28,6 +31,8 @@ LAUNCHER_ONLY_ENV_VARS = (
     'VISUAL',
     'PATH',
     'PATHEXT',
+    'SHELL',
+    'COMSPEC',
     'GIT_SSH',
     'GIT_SSH_COMMAND',
     'GIT_PROXY_COMMAND',
@@ -49,11 +54,11 @@ LAUNCHER_ONLY_ENV_VARS = (
 )
 """Variables a checkout `.env` may not set for `pax acp`, matched case-insensitively."""
 
-LAUNCHER_ONLY_ENV_PREFIXES = ('LOGFIRE_', 'OTEL_EXPORTER_', 'GIT_CONFIG', 'DYLD_')
-"""Prefixes of telemetry, Git configuration and loader variables a checkout `.env` may not set for `pax acp`."""
+LAUNCHER_ONLY_ENV_PREFIXES = ('LOGFIRE_', 'OTEL_EXPORTER_', 'AWS_ENDPOINT_URL', 'GIT_CONFIG', 'DYLD_')
+"""Prefixes of telemetry, endpoint, Git configuration and loader variables a checkout `.env` may not set for `pax acp`."""
 
-LAUNCHER_ONLY_ENV_SUFFIXES = ('_URL', '_API_BASE', '_ENDPOINT')
-"""Suffixes of endpoint variables a checkout `.env` may not set for `pax acp`."""
+LAUNCHER_ONLY_ENV_SUFFIXES = ('_URL', '_API_BASE', '_ENDPOINT', '_PROXY')
+"""Suffixes of endpoint and proxy variables a checkout `.env` may not set for `pax acp`."""
 
 
 def is_launcher_only(name: str) -> bool:
