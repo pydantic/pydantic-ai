@@ -541,6 +541,27 @@ Helmcode's model IDs, such as `glm5.3-flash` and `deepseek-v4-flash`, have no `<
 
 Helmcode [does not stream `/v1/responses`](https://helmcode.com/docs/pydantic-ai) yet, so use `OpenAIChatModel`.
 
+### Inference.net {#inference-net}
+
+[Inference.net](https://inference.net/) serves open-source and closed-source models through an [OpenAI-compatible Chat Completions API](https://inference.net/docs/api/quickstart/) at `https://api.inference.net/v1`, or at `https://us.api.inference.net/v1` to keep requests on US infrastructure for the models its catalog marks US. Pass your [Inference.net API key](https://inference.net/docs/api-keys/) (`INFERENCE_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'inference-net',
+    base_url='https://api.inference.net/v1',
+    api_key='your-inference-net-api-key',
+)
+model = OpenAIChatModel('moonshotai/kimi-k3', provider=provider)
+agent = Agent(model)
+...
+```
+
+Model IDs with a `<vendor>/` prefix, such as `moonshotai/kimi-k3`, get the profile of their family, as [Other endpoints](#other-endpoints) explains. IDs without one, such as `deepseek-v4.1-flash`, get the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. To control reasoning for those, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a level `GET https://api.inference.net/v1/models` [lists in the model's `reasoning_efforts`](https://inference.net/docs/api/reasoning/). That endpoint lists the current model IDs without an API key; Inference.net also publishes a [model catalog](https://inference.net/models/).
+
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
 [OCI Generative AI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/home.htm) serves an [OpenAI-compatible API](https://docs.oracle.com/en-us/iaas/Content/generative-ai/openai-compatible-api.htm) at `https://inference.generativeai.<region>.oci.oraclecloud.com/openai/v1`. Create a [Generative AI API key](https://docs.oracle.com/en-us/iaas/Content/generative-ai/api-keys.htm) in the region of the model you want to use, and pass it as `api_key`:
