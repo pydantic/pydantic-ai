@@ -629,6 +629,6 @@ A tool that builds paths or shell commands itself can read
 - Commands get stdin at EOF, so use non-interactive flags such as `-y`.
 - `LocalWorkspace` background processes outlive the run. Redirect their output to a file so the command
   doesn't wait for them, and stop them before your program exits.
-- Run spans record the workspace id, a `LocalWorkspace`'s directory path included, even with
-  `include_content=False`.
+- Run spans and [workspace spans](logfire.md#workspace-spans) record the workspace id, a `LocalWorkspace`'s
+  directory path included, even with `include_content=False`.
 - Realtime sessions don't select a workspace yet.
