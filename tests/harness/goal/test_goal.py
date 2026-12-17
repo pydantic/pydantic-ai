@@ -258,8 +258,10 @@ Continue within the supplied constraints; do not bypass approvals or fabricate s
             assert span.status.description == 'ValueError: Evidence unavailable for secret'
             assert [event.name for event in span.events] == ['exception']
         else:
-            assert 'secret' not in str(span.status.description)
-            assert all('secret' not in str(event.attributes) for event in span.events)
+            assert (span.status.description, [dict(event.attributes or {}) for event in span.events]) == (
+                None,
+                [{'exception.type': 'ValueError', 'exception.escaped': 'False'}],
+            )
 
     async def test_partial_streamed_output_is_not_verified(self) -> None:
         checked: list[object] = []
