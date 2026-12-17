@@ -677,7 +677,8 @@ class TestDriveTelemetry:
         toolset = CDPBrowserToolset[None](driver=CDPDriver(choice_model(['done'])))
         agent = Agent(
             outer_agent_model('Look'),
-            capabilities=[Toolset(toolset)] if through_toolset_capability else [],
+            deps_type=type(None),
+            capabilities=[Toolset[None](toolset)] if through_toolset_capability else [],
             toolsets=[] if through_toolset_capability else [toolset],
         )
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
