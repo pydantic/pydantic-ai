@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
+from pydantic_core import to_json
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelRequestContext, PartDeltaEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, NativeCompaction
@@ -23,7 +25,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
@@ -239,3 +241,57 @@ async def test_compact_beside_a_sole_group_adds_no_clamp(tmp_path: Path) -> None
 
     assert compact.call_args is not None
     assert compact.call_args.kwargs['capabilities'] == [group]
+
+
+async def test_oversized_new_tool_call_is_refused_before_it_runs() -> None:
+    """Not a VCR test: a 3.5 MB call would make an unwieldy cassette; `responses` records every replayed call's size."""
+    limit = ClampOversizedParts[None]().max_part_chars
+    assert limit is not None
+    reported = 3_489_079
+    ran: list[int] = []
+    replayed: list[int] = []
+    wrapper = len('{"code":""}')
+
+    async def run_code(code: str) -> str:
+        ran.append(len(code))
+        return 'done'
+
+    async def responses(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        replayed.extend(
+            len(part.args_as_json_str())
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolCallPart)
+        )
+        calls = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        if calls < 2:
+            size = reported if calls == 0 else limit
+            arguments = to_json({'code': 'x' * (size - wrapper)}).decode()
+            assert len(arguments) == size
+            yield {0: DeltaToolCall(name='run_code', json_args=arguments, tool_call_id=f'call_{calls + 1}')}
+        else:
+            yield 'continuing'
+
+    agent = Agent(FunctionModel(stream_function=responses), deps_type=type(None), tools=[run_code])
+    session = Session(agent, deps=None)
+
+    result = await session.prompt('run it')
+
+    assert result.output == 'continuing'
+    assert ran == [limit - wrapper]
+    retried = [
+        part
+        for message in session.messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+    ]
+    assert [(part.tool_call_id, part.content) for part in retried] == snapshot(
+        [
+            (
+                'call_1',
+                'Tool call call_1 was not run: its arguments are 3,489,079 characters, over the 1,048,576-character limit. Split the work into smaller calls, each under the limit.',
+            )
+        ]
+    )
+    # The refused call is replayed clamped, the retry at the limit in full.
+    assert replayed == snapshot([4071, 4071, 1048576])

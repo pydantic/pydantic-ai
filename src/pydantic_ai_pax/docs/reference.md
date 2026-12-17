@@ -3828,7 +3828,8 @@ joined by a `[clamped: removed N of M characters]` marker, in the saved session 
 each request. A call to a tool Pax doesn't type, such as one from a custom tool or MCP
 server, has its whole arguments cut that way instead, under a `_clamped` key. OpenAI
 rejects any longer string, so one left in the history would fail every later turn of the
-session.
+session. Such a tool call isn't run: the model is told its arguments are over the limit and
+asked to split the work into smaller calls.
 
 ```bash
 pax --resume                 # browse saved sessions

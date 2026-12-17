@@ -39,11 +39,12 @@ from pydantic_ai.capabilities import (
     DynamicCapability,
     LocalWorkspace,
     ModelFallback,
+    RawToolArgs,
     ResolveModelId,
     WindowsWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     Authority,
     BinaryContent,
@@ -52,6 +53,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
+    ToolCallPart,
     UserContent,
     UserPromptPart,
 )
@@ -59,7 +61,7 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
@@ -331,6 +333,7 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     """Keep tool-call arguments and response text over OpenAI's per-string limit out of history and requests.
 
     A longer string is rejected with `string_above_max_length`, so one in the history would fail every later request.
+    A new tool call with longer arguments isn't run: the model is asked to split it, and the clamp keeps its replay short.
     """
 
     max_part_chars: int | None = 1_048_576
@@ -338,6 +341,18 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     def get_ordering(self) -> CapabilityOrdering:
         """Outermost, so compaction and every other hook sees the clamped history."""
         return CapabilityOrdering(position='outermost')
+
+    async def before_tool_validate(
+        self, ctx: RunContext[DepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+    ) -> RawToolArgs:
+        """Refuse a call whose arguments are over the limit before it runs, as its clamped replay would hide them."""
+        size = len(call.args_as_json_str())
+        if self.max_part_chars is not None and size > self.max_part_chars:
+            raise ModelRetry(
+                f'Tool call {call.tool_call_id} was not run: its arguments are {size:,} characters, over the '
+                f'{self.max_part_chars:,}-character limit. Split the work into smaller calls, each under the limit.'
+            )
+        return args
 
 
 @dataclass
