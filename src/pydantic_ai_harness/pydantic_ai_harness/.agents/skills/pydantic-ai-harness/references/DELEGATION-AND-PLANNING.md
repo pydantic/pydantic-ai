@@ -637,6 +637,29 @@ annotation only counts if it checks it. `metadata={'background': 'optional'}` ad
 argument the model sets per call (your function never receives it; a tool with its own
 `run_in_background` parameter raises `UserError`).
 
+Pass `calls=RunningCalls()` (from `pydantic_ai_harness`) to let external code move a running foreground
+call to the background without restarting it; combine `tools=[]` and `model_facing=False` alongside
+`calls=...` for host- or user-driven backgrounding only (no model instructions, automatic backgrounding,
+or `run_in_background` schema arguments; `tools` still governs automatic backgrounding independently when
+non-empty). `calls.live(conversation_id=...)` returns `RunningCall` snapshots (`call_id`, `tool_name`,
+`backgrounded`, `run_id`) with a per-invocation `invocation` identity across concurrent runs and
+reused call IDs, `calls.background(call)` returns `True` only on the first accepted request, and
+`calls.cancel(call)` cancels a live backgrounded call (`False` for foreground, stale, foreign-handle,
+finished, or ineligible calls) and delivers a failed cancellation `BackgroundToolResultPart` in both drain and detach
+modes. A call is listed once its approval checks and `before_tool_execute` hooks have passed and the tool is about to
+run. Omit `on_complete` (drain mode, `on_end='drain'`) to keep the run open until
+backgrounded calls finish. Pass `RunningCalls(on_complete=...)` to detach backgrounded calls from
+the originating run (`on_end='detach'`) so the turn can end while the call keeps running; `on_complete`
+receives a `BackgroundCallCompletion` when it settles (including a failed `BackgroundToolResultPart`
+when cancelled), and `await calls.aclose(conversation_id=..., reason=...)` cancels and drains any
+remaining detached calls. Detach mode is meant for tools that do not depend on run-scoped resources: a
+detached call's handler chain stays in the originating run's scopes, so a run-entered toolset (for example
+an `MCPToolset` session), a toolset `for_run` copy's `__aexit__`, or a capability `wrap_run` cleanup (such
+as `Shell(persist_cwd=True)` clearing the run cwd) can close resources or fail the call once the run ends.
+Such failures complete through `on_complete` with a failed `BackgroundToolResultPart` (`outcome='failed'` for
+tool-signalled failures, or `outcome='error'` with `Tool failed with <ExceptionType>.` for unhandled
+exceptions), and the detached call's `background_tools execute` span stays parented to the ended run span.
+
 Gotchas:
 
 - `run_stream()`/`run_stream_sync()` wait for background tools but do not deliver results; use
