@@ -4299,11 +4299,52 @@ async def test_bedrock_empty_list_tool_result_uses_non_empty_content_block(bedro
             {
                 'role': 'user',
                 'content': [
-                    {'toolResult': {'toolUseId': 'id1', 'content': [{'json': []}], 'status': 'success'}},
+                    {
+                        'toolResult': {
+                            'toolUseId': 'id1',
+                            'content': [{'json': {'return_value': []}}],
+                            'status': 'success',
+                        }
+                    },
                 ],
             },
         ]
     )
+
+
+@pytest.mark.parametrize(
+    ('content', 'outcome', 'expected'),
+    [
+        pytest.param([21, 23], 'success', [{'json': {'return_value': 21}}, {'json': {'return_value': 23}}], id='list'),
+        pytest.param(7, 'success', [{'json': {'return_value': 7}}], id='number'),
+        pytest.param(True, 'success', [{'json': {'return_value': True}}], id='bool'),
+        pytest.param({'foo': 'bar'}, 'success', [{'json': {'foo': 'bar'}}], id='object-unchanged'),
+        pytest.param(None, 'success', [{'json': None}], id='null-unchanged'),
+        pytest.param(
+            [{'type': 'missing', 'loc': ['country']}],
+            'retried',
+            [{'json': {'return_value': [{'type': 'missing', 'loc': ['country']}]}}],
+            id='retried',
+        ),
+    ],
+)
+async def test_bedrock_mistral_tool_result_json_block_is_an_object(
+    bedrock_provider: BedrockProvider, content: Any, outcome: Literal['success', 'retried'], expected: list[Any]
+):
+    """Converse takes only an object, or `null`, in a `toolResult` `json` block, so other values are wrapped.
+
+    A unit test because the cassette matcher ignores the request body, so a replay can't catch what is sent.
+    """
+    req = [
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name='lookup', content=content, tool_call_id='id1', outcome=outcome)],
+            timestamp=IsDatetime(),
+        ),
+    ]
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    _, bedrock_messages = await model._map_messages(req, ModelRequestParameters(), BedrockModelSettings())  # type: ignore[reportPrivateUsage]
+
+    assert bedrock_messages[0]['content'][0]['toolResult']['content'] == expected  # pyright: ignore[reportTypedDictNotRequiredAccess]
 
 
 async def test_bedrock_no_tool_choice(bedrock_provider: BedrockProvider):

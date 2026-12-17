@@ -93,6 +93,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     ERROR_OUTCOMES,
+    RETURN_VALUE_KEY,
     InstructionPart,
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
 )
@@ -1986,12 +1987,28 @@ class BedrockConverseModel(Model[BaseClient]):
                         await self._map_tool_return_file(item, part, ctx, colocated_media_content)
                     )
                 case _:
-                    tool_result_content.append({'text': item} if isinstance(item, str) else {'json': item})
+                    tool_result_content.append(
+                        {'text': item} if isinstance(item, str) else self._tool_result_json_block(item)
+                    )
         if not tool_result_content:
             tool_result_content.append(
-                {'text': str(part.content)} if ctx.tool_result_content_mode == 'str' else {'json': part.content}
+                {'text': str(part.content)}
+                if ctx.tool_result_content_mode == 'str'
+                else self._tool_result_json_block(part.content)
             )
         return tool_result_content
+
+    @staticmethod
+    def _tool_result_json_block(value: Any) -> dict[str, Any]:
+        """A `toolResult` `json` content block holding `value`.
+
+        The API reference types the field as a "JSON value"
+        (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultContentBlock.html),
+        but Converse accepts only an object (or `null`) there: any other JSON value, an empty array included,
+        fails with a 400 `ValidationException` ("Provide a json object for the field"). So a non-object is wrapped
+        as `ToolReturnPart.model_response_object` does. Verified on Mistral models, see `tests/models/test_bedrock.py`.
+        """
+        return {'json': value if value is None or _utils.is_str_dict(value) else {RETURN_VALUE_KEY: value}}
 
     async def _map_tool_return_file(
         self,
