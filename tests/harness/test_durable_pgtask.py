@@ -139,7 +139,8 @@ class PGTaskEngine:
         _RAN[task.id] = []
         try:
             output: str | BaseException = (await run.agent.run(run.prompt)).output
-        except Exception as error:  # pragma: lax no cover - no case raises mid-run under this engine since `PydanticAIDocs` is supported (#15623)
+        # No case raises mid-run under this engine since `PydanticAIDocs` is supported (#15623).
+        except Exception as error:  # pragma: lax no cover
             output = error
         run.outputs.append(output)
         raise _Recover
