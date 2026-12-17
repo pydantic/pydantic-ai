@@ -1824,6 +1824,32 @@ async def test_a_hook_that_drops_responses_leaves_the_requests_recorded_state_in
     assert records(second.all_messages())[0].record_id == records(first.all_messages())[0].record_id
 
 
+async def test_a_hook_that_sends_only_the_first_request_keeps_its_recorded_state():
+    received = Received()
+
+    @dataclass
+    class FirstRequestOnly(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            request_context.messages = request_context.messages[:1]
+            return request_context
+
+    agent = Agent(recording_model(received), capabilities=[FirstRequestOnly(id='first_request_only')])
+
+    @agent.state(authority='user')
+    def cart() -> str:
+        return 'milk'
+
+    first = await agent.run('One')
+    second = await agent.run('Two', message_history=first.all_messages())
+    # The first request's statement was recorded on an earlier step, so it isn't taken for one a hook enqueued.
+    assert [(part.key, part.content, part.record_id) for part in records(second.all_messages())] == [
+        ('cart', 'milk', records(first.all_messages())[0].record_id)
+    ]
+    assert any('<state key="cart">milk</state>' in text for text in received.texts(-1))
+
+
 def test_a_capability_subclass_overriding_get_state_warns_in_realtime():
     class Overriding(Capability[Any]):
         def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:

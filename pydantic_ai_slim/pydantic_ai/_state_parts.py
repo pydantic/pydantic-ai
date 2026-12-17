@@ -479,6 +479,7 @@ def record_enqueued_state(
     targets: Sequence[ModelRequest],
     statements: Sequence[StateStatement],
     recorded: Collection[str],
+    earlier: Collection[str] = (),
 ) -> None:
     """Record the `StatePart`s enqueued onto `targets` during the `before_model_request` hooks.
 
@@ -489,10 +490,12 @@ def record_enqueued_state(
     stated again, so a hook that does has the last word on what the model is sent.
 
     Run before the instruction changes are recorded on `targets`: it takes the enqueued parts out of them, which would
-    move the position those changes are recorded from.
+    move the position those changes are recorded from. `earlier` are the `record_id`s of the statements on the
+    requests before this step's, which stay too: a hook can make one of those requests a target, such as by keeping
+    only the first request, and its statements were recorded on an earlier step.
     """
     stated = {statement.state_key for statement in statements}
-    enqueued = [part for part in _take_enqueued(targets, keep=recorded) if state_key(part) not in stated]
+    enqueued = [part for part in _take_enqueued(targets, keep={*recorded, *earlier}) if state_key(part) not in stated]
     if not enqueued:
         return
     visible = StateFold.of(messages, window=True)
