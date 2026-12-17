@@ -93,8 +93,7 @@ class ContextState(AbstractCapability[AgentDepsT]):
         return self._stated(value)
 
     async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
-        if not self._states_now(ctx):
-            return []
+        # Never gated by `_states_now`: `@agent.state` is its only builder, and it doesn't defer loading.
         state = await self._resolve(_state_context(ctx, self))
         return [_StateSource(self, state or {}, self._effective_authority)]
 

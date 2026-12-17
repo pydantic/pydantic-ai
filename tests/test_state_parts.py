@@ -2799,15 +2799,16 @@ async def test_the_keys_of_a_capability_that_is_not_loaded_stay_live_and_those_o
     assert not any('document' in text for text in received.texts(0))
 
 
-def test_context_state_get_state_can_not_call_an_async_value():
+def test_context_state_get_state_calls_a_sync_value_but_not_an_async_one():
     async def value(ctx: RunContext[Any]) -> str:  # pragma: no cover
         return 'milk'
 
+    ctx = RunContext(deps=None, model=FunctionModel(lambda m, i: ModelResponse(parts=[])), usage=RunUsage())
+    assert ContextState(key='cart', value=lambda ctx: 'milk', authority='user').get_state(ctx) == {'cart': 'milk'}
+
     state = ContextState(key='cart', value=value, authority='user')
     with pytest.raises(UserError, match="The state function for the key 'cart' is async"):
-        state.get_state(
-            RunContext(deps=None, model=FunctionModel(lambda m, i: ModelResponse(parts=[])), usage=RunUsage())
-        )
+        state.get_state(ctx)
 
 
 # --- The wire ----------------------------------------------------------------------------------------------------
