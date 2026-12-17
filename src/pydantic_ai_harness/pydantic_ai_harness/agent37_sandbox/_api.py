@@ -139,14 +139,29 @@ class Agent37API:
             raise
         return bytes(content)
 
+    async def _control_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        key: str | None = None,
+        body: Mapping[str, object] | None = None,
+    ) -> bytes | None:
+        try:
+            return await self._request(method, url, timeout=_CONTROL_TIMEOUT, key=key, body=body)
+        except (TimeoutError, httpx2.TimeoutException):
+            raise WorkspaceTimeoutError('The Agent37 control request timed out.') from None
+        except (httpx2.RequestError, httpx2.HTTPStatusError):
+            raise WorkspaceError('The Agent37 control request failed.') from None
+
     async def instance(
         self, *, id: str | None = None, key: str | None = None, body: Mapping[str, object] | None = None
     ) -> Instance:
         """Create or inspect an instance. A failed lookup never creates a replacement."""
         if id is None:
-            response = await self._request('POST', _CONTROL_URL, timeout=_CONTROL_TIMEOUT, key=key, body=body)
+            response = await self._control_request('POST', _CONTROL_URL, key=key, body=body)
         else:
-            response = await self._request('GET', f'{_CONTROL_URL}/{id}', timeout=_CONTROL_TIMEOUT)
+            response = await self._control_request('GET', f'{_CONTROL_URL}/{id}')
         if response is None:
             raise WorkspaceUnavailableError('Agent37 instance or endpoint was not found.')
         try:
@@ -161,7 +176,7 @@ class Agent37API:
     async def destroy(self, id: str) -> None:
         """Delete an instance, accepting the API's repeat-delete 404."""
         check_instance_id(id)
-        response = await self._request('DELETE', f'{_CONTROL_URL}/{id}', timeout=_CONTROL_TIMEOUT)
+        response = await self._control_request('DELETE', f'{_CONTROL_URL}/{id}')
         if response is not None:
             try:
                 deleted = _DELETED.validate_json(response, strict=True)

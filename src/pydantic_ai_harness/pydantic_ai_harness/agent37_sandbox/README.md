@@ -59,7 +59,7 @@ Set `metadata` to tag a new instance. Set `auto_sleep=True` and optionally `idle
 
 Harness raises `WorkspaceOutputLimitError` when Agent37 reports [truncated output](https://www.agent37.com/docs/agents-api/exec#response). Redirect large output to a file to read it in chunks. Harness performs file operations, including binary transfers, through commands in the workspace. An attached instance needs Python 3, a writable `/tmp`, and standard Linux shell utilities. An optional caller-owned `http_client` handles requests to both [Agent37 API endpoints](https://www.agent37.com/docs/agents-api/concepts#two-planes-one-key).
 
-When a command times out or its caller cancels, the backend asks the remote supervisor to stop the foreground process group. Check the command's outcome before resubmitting an interrupted exec. See [Agent37 exec timeout behavior](https://www.agent37.com/docs/agents-api/exec#response).
+[Agent37's exec limit](https://www.agent37.com/docs/agents-api/exec#response) still applies when you set a longer `timeout`. When a command times out or its caller cancels, the backend asks the remote supervisor to stop the foreground process group. Check the command's outcome before resubmitting an interrupted exec.
 
 ## Security model
 

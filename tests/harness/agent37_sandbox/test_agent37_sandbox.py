@@ -327,7 +327,7 @@ class TestAgent37Sandbox:
         wire.create_error = httpx2.ReadError('lost create response')
         async with wire.client() as client:
             backend = Agent37Sandbox(api_key='control-secret', http_client=client).backend()
-            with pytest.raises(httpx2.ReadError):
+            with pytest.raises(WorkspaceError, match='control request failed'):
                 await backend.working_dir()
             assert backend.ref is None
             assert await backend.working_dir() == CWD
@@ -408,6 +408,48 @@ class TestAgent37Sandbox:
                 await backend.working_dir()
         assert 'control-secret' not in str(error.value)
         assert backend.ref is None
+
+    @pytest.mark.parametrize('method', ['POST', 'GET', 'DELETE'])
+    @pytest.mark.parametrize(
+        ('failure', 'error_type'),
+        [
+            (httpx2.Response(500, text='control-secret'), WorkspaceError),
+            (httpx2.ConnectError('control-secret'), WorkspaceError),
+            (httpx2.ReadTimeout('control-secret'), WorkspaceTimeoutError),
+        ],
+    )
+    async def test_control_request_failure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        method: str,
+        failure: httpx2.Response | httpx2.RequestError,
+        error_type: type[WorkspaceError],
+    ) -> None:
+        wire = Agent37Wire()
+        wire.create_response = httpx2.Response(201, json={'id': REF.id, 'status': 'provisioning'})
+
+        async def poll_delay(seconds: float) -> None:
+            assert seconds == 1
+
+        async def serve(request: httpx2.Request) -> httpx2.Response:
+            if request.method == method:
+                wire.requests.append(request)
+                if isinstance(failure, httpx2.RequestError):
+                    raise failure
+                return failure
+            return await wire.handle(request)
+
+        monkeypatch.setattr(anyio, 'sleep', poll_delay)
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(serve)) as client:
+            sandbox = Agent37Sandbox(api_key='control-secret', http_client=client)
+            with pytest.raises(error_type, match='Agent37 control request') as error:
+                if method == 'DELETE':
+                    await sandbox.destroy(REF)
+                else:
+                    await sandbox.backend().working_dir()
+        assert type(error.value) is error_type
+        assert 'control-secret' not in str(error.value)
+        assert [request.method for request in wire.requests] == (['POST', 'GET'] if method == 'GET' else [method])
 
     async def test_invalid_responses_fail_without_fabricating_a_result(self) -> None:
         wire = Agent37Wire()
