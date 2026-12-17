@@ -147,6 +147,12 @@ def typesafe_model(typesafe_api_key: str, request_capture: RequestCapture) -> Ty
     return TypeSafeModel('jev-latest', provider=TypeSafeProvider(typesafe_client=client))
 
 
+@pytest.fixture
+def jev_1_16(typesafe_model: TypeSafeModel) -> TypeSafeModel:
+    """Jev 1.16, the first LTSafe model, which TypeSafe says improves image handling, on the recording client."""
+    return TypeSafeModel('jev-1.16.0', provider=TypeSafeProvider(typesafe_client=typesafe_model.client))
+
+
 def mock_model(handler: Callable[[httpx2.Request], httpx2.Response]) -> TypeSafeModel:
     """A model whose HTTP goes to `handler`, with the SDK's own retries and request compression off."""
     http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
@@ -2650,12 +2656,12 @@ def multipart(headers: httpx2.Headers, content: bytes) -> tuple[dict[str, Any], 
 @pytest.mark.vcr
 async def test_image_input(
     allow_model_requests: None,
-    typesafe_model: TypeSafeModel,
+    jev_1_16: TypeSafeModel,
     image_content: BinaryImage,
     request_capture: RequestCapture,
 ):
     """Jev judges a photo in the prompt, sent as an asset on a request that opts in to TypeSafe's image input."""
-    agent = Agent(typesafe_model, output_type=bool, instructions='Is there a fruit in the photo?')
+    agent = Agent(jev_1_16, output_type=bool, instructions='Is there a fruit in the photo?')
     result = await agent.run(['Here is the photo.', image_content])
 
     assert result.output == snapshot(True)
@@ -2674,7 +2680,7 @@ Here is the photo.
 @pytest.mark.vcr
 async def test_image_in_history_and_text_in_current_prompt(
     allow_model_requests: None,
-    typesafe_model: TypeSafeModel,
+    jev_1_16: TypeSafeModel,
     image_content: BinaryImage,
     request_capture: RequestCapture,
 ):
@@ -2686,7 +2692,7 @@ async def test_image_in_history_and_text_in_current_prompt(
         ModelRequest(parts=[UserPromptPart(['This is what I bought at the market.', image_content])]),
         ModelResponse(parts=[TextPart('Thanks, noted.')]),
     ]
-    agent = Agent(typesafe_model, output_type=bool, instructions='Is the fruit the customer bought green inside?')
+    agent = Agent(jev_1_16, output_type=bool, instructions='Is the fruit the customer bought green inside?')
     result = await agent.run('Can I eat it as it is?', message_history=history)
 
     assert result.output == snapshot(True)
