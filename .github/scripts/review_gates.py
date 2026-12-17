@@ -58,7 +58,18 @@ COOLDOWN_LOCK = 'uv.lock'
 MAX_COOLDOWN_FILES = 50
 MAX_COOLDOWN_READS = 200
 MAX_COOLDOWN_BYTES = 64 * 1024 * 1024
+# The contents API lists at most this many entries of a directory.
+MAX_LISTED_ENTRIES = 1000
 COOLDOWN_FILES = frozenset({COOLDOWN_PROJECT, 'uv.toml', COOLDOWN_LOCK})
+# Scripts that CI runs with `uv run --script`. An inline `[tool.uv]` block in one overrides the project's cutoffs.
+# `test_every_script_with_inline_metadata_is_judged_by_the_cooldown_gate` keeps this list whole.
+COOLDOWN_SCRIPTS = frozenset(
+    {
+        '.github/scripts/pydantic-ai-runner',
+        'src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py',
+        'src/pydantic_ai_harness/scripts/gh_aw_engine_version.py',
+    }
+)
 # The branch whose merge queue the gates judge.
 QUEUE_BASE = 'main'
 # The `before` of the push that created a branch.
@@ -535,7 +546,7 @@ class _Uv(_Cutoffs):
 
 
 class _UvTool(BaseModel):
-    uv: _Uv = Field(default_factory=_Uv)
+    uv: _Uv | None = None
 
 
 class _Pyproject(BaseModel):
@@ -553,40 +564,46 @@ class _Lock(BaseModel):
 
 
 _ISO_DURATION = re.compile(r'P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?')
-_FRIENDLY_DURATION = re.compile(r'(?:\s*\d+\s*[a-z]+)+\s*')
+# uv takes a friendly duration in lower case only, from the largest unit to the smallest, each unit at most once.
+_FRIENDLY_DURATION = re.compile(r'(?:\d+\s*[a-z]+\s*)+')
 _FRIENDLY_PART = re.compile(r'(\d+)\s*([a-z]+)')
 _DURATION_UNITS = {
-    **dict.fromkeys(('w', 'week', 'weeks'), timedelta(weeks=1)),
-    **dict.fromkeys(('d', 'day', 'days'), timedelta(days=1)),
-    **dict.fromkeys(('h', 'hr', 'hrs', 'hour', 'hours'), timedelta(hours=1)),
-    **dict.fromkeys(('m', 'min', 'mins', 'minute', 'minutes'), timedelta(minutes=1)),
-    **dict.fromkeys(('s', 'sec', 'secs', 'second', 'seconds'), timedelta(seconds=1)),
+    **dict.fromkeys(('w', 'wk', 'wks', 'week', 'weeks'), (0, timedelta(weeks=1))),
+    **dict.fromkeys(('d', 'day', 'days'), (1, timedelta(days=1))),
+    **dict.fromkeys(('h', 'hr', 'hrs', 'hour', 'hours'), (2, timedelta(hours=1))),
+    **dict.fromkeys(('m', 'min', 'mins', 'minute', 'minutes'), (3, timedelta(minutes=1))),
+    **dict.fromkeys(('s', 'sec', 'secs', 'second', 'seconds'), (4, timedelta(seconds=1))),
 }
 
 
 def _duration(cutoff: Cutoff) -> timedelta | None:
-    """The length of a relative cutoff such as `7 days` or `P7D`; `None` for anything else."""
+    """The length of a relative cutoff such as `7 days` or `P7D`; `None` for anything else, a spelling uv rejects included.
+
+    uv ignores the whole `[tool.uv]` table of a file with a value it rejects, so such a value must never order as a duration.
+    """
     if not isinstance(cutoff, str):
         return None
     try:
-        if iso := _ISO_DURATION.fullmatch(cutoff.upper()):
+        if (iso := _ISO_DURATION.fullmatch(cutoff.upper())) and any(iso.groups()) and not cutoff.upper().endswith('T'):
             weeks, days, hours, minutes, seconds = (int(part or 0) for part in iso.groups())
             return timedelta(weeks=weeks, days=days, hours=hours, minutes=minutes, seconds=seconds)
-        if _FRIENDLY_DURATION.fullmatch(cutoff.lower()):
-            parts = _FRIENDLY_PART.findall(cutoff.lower())
-            if all(unit in _DURATION_UNITS for _, unit in parts):
-                return sum((int(count) * _DURATION_UNITS[unit] for count, unit in parts), timedelta())
+        if _FRIENDLY_DURATION.fullmatch(cutoff):
+            parts = [(int(count), _DURATION_UNITS.get(unit)) for count, unit in _FRIENDLY_PART.findall(cutoff)]
+            ranks = [unit[0] for _, unit in parts if unit]
+            if len(ranks) == len(parts) and ranks == sorted(set(ranks)):
+                return sum((count * unit[1] for count, unit in parts if unit), timedelta())
     except (OverflowError, ValueError):
         # A count no duration can hold orders against nothing, so the caller treats the cutoff as later.
         return None
     return None
 
 
-def _instant(cutoff: Cutoff) -> datetime | None:
+def _instant(cutoff: Cutoff, *, latest: bool = True) -> datetime | None:
     """The moment an absolute cutoff names; `None` for anything else.
 
-    uv reads a bare date in the machine's time zone and counts it through that day, so its latest instant is the end of
-    the day in UTC-12. Taking the latest instant never orders a date earlier than it may be.
+    uv reads a bare date in the machine's time zone and counts it through that day: the end of the day is 12:00 UTC the
+    next day in UTC-12, and 10:00 UTC the same day in UTC+14. A caller that must not order a date later than it may be
+    takes the earliest, and one that must not order it earlier takes the latest, which is the default.
     """
     if isinstance(cutoff, bool):
         return None
@@ -597,7 +614,9 @@ def _instant(cutoff: Cutoff) -> datetime | None:
             return None
     if not isinstance(cutoff, datetime):
         try:
-            return datetime(cutoff.year, cutoff.month, cutoff.day, tzinfo=UTC) + timedelta(days=1, hours=12)
+            return datetime(cutoff.year, cutoff.month, cutoff.day, tzinfo=UTC) + (
+                timedelta(days=1, hours=12) if latest else timedelta(hours=10)
+            )
         except OverflowError:
             # The last days of year 9999 order against nothing, so the caller treats the cutoff as later.
             return None
@@ -611,7 +630,7 @@ def _later(old: Cutoff, new: Cutoff) -> bool:
         return False
     if new is False:
         return True
-    if (old_at := _instant(old)) is not None and (new_at := _instant(new)) is not None:
+    if (old_at := _instant(old, latest=False)) is not None and (new_at := _instant(new)) is not None:
         return new_at > old_at
     if (old_for := _duration(old)) is not None and (new_for := _duration(new)) is not None:
         return new_for < old_for
@@ -626,13 +645,33 @@ class _UnreadableCooldown(GateError):
         self.digest = digest
 
 
-def _uv_config(path: str, text: str | None) -> _Uv:
-    """The cooldown keys of a `pyproject.toml` or `uv.toml`; a file that is absent sets none. An unreadable one raises."""
-    if text is None:
-        return _Uv()
+# The block that PEP 723 defines, with its comment prefix still on each line.
+_INLINE_METADATA = re.compile(r'(?m)^# /// (?P<type>[a-zA-Z0-9-]+)$\s(?P<content>(?:^#(?:| .*)$\s)+)^# ///$')
+
+
+def _script_metadata(text: str) -> str | None:
+    """The TOML of a script's inline metadata block; `None`: it has none. A second block is an error, as it is for uv."""
+    blocks = [found['content'] for found in _INLINE_METADATA.finditer(text) if found['type'] == 'script']
+    if len(blocks) > 1:
+        raise ValueError('more than one inline script metadata block')
+    return (
+        ''.join(line[2:] if line.startswith('# ') else line[1:] for line in blocks[0].splitlines(True))
+        if blocks
+        else None
+    )
+
+
+def _uv_config(path: str, text: str) -> _Uv | None:
+    """The cooldown keys of a `pyproject.toml`, `uv.toml`, lockfile or script. `None`: a `pyproject.toml` with no `[tool.uv]`.
+
+    An unreadable file raises.
+    """
     try:
-        document = tomllib.loads(text)
         name = PurePosixPath(path).name
+        if path in COOLDOWN_SCRIPTS:
+            metadata = _script_metadata(text)
+            return (_Pyproject.model_validate(tomllib.loads(metadata)).tool.uv if metadata else None) or _Uv()
+        document = tomllib.loads(text)
         if name == 'uv.toml':
             return _Uv.model_validate(document)
         if name == COOLDOWN_LOCK:
@@ -644,19 +683,18 @@ def _uv_config(path: str, text: str | None) -> _Uv:
                 }
             )
         return _Pyproject.model_validate(document).tool.uv
-    except (tomllib.TOMLDecodeError, ValidationError) as error:
+    except ValueError as error:
         raise _UnreadableCooldown(
             f'Cannot read the dependency cooldown keys of {path}: {type(error).__name__}.',
             hashlib.sha256(text.encode()).hexdigest(),
         ) from error
 
 
-def widened_exemptions(old: _Uv, new: _Uv) -> list[str]:
-    """What `new` adds to or widens in `old`: a new entry or a later cutoff of a package or an index, and the global cutoff.
+def widened_exemptions(before: dict[str, Cutoff], after: dict[str, Cutoff]) -> list[str]:
+    """What `after` adds to or widens in `before`: a new entry or a later cutoff of a package or an index, and the global cutoff.
 
     Removing the global cutoff widens it. Removing an entry, or moving a cutoff earlier, does not.
     """
-    before, after = old.cutoffs(), new.cutoffs()
     names = [
         key
         for key, cutoff in sorted(after.items())
@@ -713,29 +751,66 @@ def _cooldown_text(github: _CooldownReads, path: str, ref: str) -> str | None:
         ) from error
 
 
-def _cooldown_file(github: _CooldownReads, directory: str, ref: str) -> tuple[str, str] | None:
-    """The file uv reads in `directory` at `ref`, as its path and text: `uv.toml` when it exists, else `pyproject.toml`.
+def _own_source(path: str) -> bool:
+    """Whether `path` sets cutoffs by itself, not for the directory it is in: a lockfile or a script."""
+    return PurePosixPath(path).name == COOLDOWN_LOCK or path in COOLDOWN_SCRIPTS
 
-    A lockfile is its own source: its path stands for `directory`.
+
+def _cooldown_config(github: _CooldownReads, directory: str, ref: str) -> tuple[str, dict[str, Cutoff]] | None:
+    """The file uv reads in `directory` at `ref` and the cutoffs it applies; `None`: no file sets any.
+
+    uv takes `uv.toml` over `pyproject.toml`, skips a `pyproject.toml` with no `[tool.uv]` and then reads the nearest
+    parent directory's file, so a nested project that gains an empty `[tool.uv]` stops inheriting its parent's cutoffs.
+    A lockfile is its own source: its path stands for `directory`. So is a script, whose inline `[tool.uv]` overrides
+    the cutoffs of the repository root that CI runs it from, key by key.
     """
-    if PurePosixPath(directory).name == COOLDOWN_LOCK:
-        return None if (text := _cooldown_text(github, directory, ref)) is None else (directory, text)
-    for name in ('uv.toml', COOLDOWN_PROJECT):
-        path = str(PurePosixPath(directory, name))
-        if (text := _cooldown_text(github, path, ref)) is not None:
-            return path, text
-    return None
+    if _own_source(directory):
+        if (text := _cooldown_text(github, directory, ref)) is None:
+            return None
+        own = (_uv_config(directory, text) or _Uv()).cutoffs()
+        if directory not in COOLDOWN_SCRIPTS:
+            return directory, own
+        root = _cooldown_config(github, '.', ref)
+        return directory, {**(root[1] if root else {}), **own}
+    current = PurePosixPath(directory)
+    while True:
+        for name in ('uv.toml', COOLDOWN_PROJECT):
+            path = str(current / name)
+            if (text := _cooldown_text(github, path, ref)) is not None and (
+                config := _uv_config(path, text)
+            ) is not None:
+                return path, config.cutoffs()
+        if current == current.parent:
+            return None
+        current = current.parent
 
 
-def _effective_cooldown(github: _CooldownReads, directory: str, ref: str) -> _Uv | None:
-    """The cutoffs uv applies in `directory` at `ref`. `None`: neither file exists."""
-    found = _cooldown_file(github, directory, ref)
-    return None if found is None else _uv_config(*found)
+def _effective_cooldown(github: _CooldownReads, directory: str, ref: str) -> dict[str, Cutoff] | None:
+    """The cutoffs uv applies in `directory` at `ref`. `None`: no file sets any."""
+    found = _cooldown_config(github, directory, ref)
+    return None if found is None else found[1]
+
+
+def _candidate_files(source: str) -> set[str]:
+    """Every file whose change can change the cutoffs of `source`."""
+    if PurePosixPath(source).name == COOLDOWN_LOCK:
+        return {source}
+    if source in COOLDOWN_SCRIPTS:
+        return {source, *_candidate_files('.')}
+    return {
+        str(directory / name)
+        for directory in (PurePosixPath(source), *PurePosixPath(source).parents)
+        for name in ('uv.toml', COOLDOWN_PROJECT)
+    }
+
+
+def _is_cooldown_file(path: str) -> bool:
+    return PurePosixPath(path).name in COOLDOWN_FILES or path in COOLDOWN_SCRIPTS
 
 
 def _cooldown_source(path: str) -> str:
-    """What a changed cooldown file sets cutoffs for: its directory, or for a lockfile its own path."""
-    return path if PurePosixPath(path).name == COOLDOWN_LOCK else str(PurePosixPath(path).parent)
+    """What a changed cooldown file sets cutoffs for: its directory, or for a lockfile or a script its own path."""
+    return path if _own_source(path) else str(PurePosixPath(path).parent)
 
 
 def _widened_directories(
@@ -752,17 +827,17 @@ def _widened_directories(
         if file.status == 'renamed' and file.previous_filename:
             source = _cooldown_source(file.previous_filename)
             directories.add(source)
-            if (found := _cooldown_file(github, source, merge_base)) and found[0] == file.previous_filename:
+            if (found := _cooldown_config(github, source, merge_base)) and found[0] == file.previous_filename:
                 sources.setdefault(directory, []).append(source)
         if (
-            PurePosixPath(file.filename).name in COOLDOWN_FILES
+            _is_cooldown_file(file.filename)
             and file.status != 'removed'
             and _cooldown_text(github, file.filename, pull.head.sha) is None
         ):
             raise GateError(f'Cannot read {file.filename} at the head.')
     widened: dict[str, list[str]] = {}
     for directory in sorted(directories):
-        new = _effective_cooldown(github, directory, pull.head.sha) or _Uv()
+        new = _effective_cooldown(github, directory, pull.head.sha) or {}
         old = _effective_cooldown(github, directory, merge_base)
         bases = (
             [old]
@@ -770,7 +845,7 @@ def _widened_directories(
             else [_effective_cooldown(github, src, merge_base) for src in sources.get(directory, [])]
         )
         if names := list(
-            dict.fromkeys(name for base in bases or [None] for name in widened_exemptions(base or _Uv(), new))
+            dict.fromkeys(name for base in bases or [None] for name in widened_exemptions(base or {}, new))
         ):
             widened[directory] = names
     return widened, sources
@@ -813,8 +888,7 @@ def cooldown_exemption(
     files = [
         file
         for file in (github.changed_files() if changed is None else changed)
-        if PurePosixPath(file.filename).name in COOLDOWN_FILES
-        or (file.previous_filename and PurePosixPath(file.previous_filename).name in COOLDOWN_FILES)
+        if _is_cooldown_file(file.filename) or (file.previous_filename and _is_cooldown_file(file.previous_filename))
     ]
     if len(files) > MAX_COOLDOWN_FILES:
         raise GateError(f'More than {MAX_COOLDOWN_FILES} changed files set a dependency cooldown.')
@@ -838,30 +912,28 @@ def cooldown_exemption(
         state: dict[str, str] = {}
         for directory, names in widened.items():
             try:
-                config = (
-                    _effective_cooldown(reads, directory, sha)
-                    or next(
-                        filter(None, (_effective_cooldown(reads, src, sha) for src in sources.get(directory, []))),
-                        None,
+                config = _effective_cooldown(reads, directory, sha)
+                if config is None:
+                    config = next(
+                        (
+                            found
+                            for src in sources.get(directory, [])
+                            if (found := _effective_cooldown(reads, src, sha)) is not None
+                        ),
+                        dict[str, Cutoff](),
                     )
-                    or _Uv()
-                )
             except _UnreadableCooldown as error:
                 state |= {f'{directory}:{name}': f'unreadable {error.digest}' for name in names}
                 continue
             for name in names:
-                cutoff = config.cutoffs().get(name)
+                cutoff = config.get(name)
                 state[f'{directory}:{name}'] = json.dumps(cutoff, default=str)
         return state
 
     sources_read = {
-        str(PurePosixPath(directory, name))
-        for directory in {*widened, *(src for found in sources.values() for src in found)}
-        for name in ('uv.toml', COOLDOWN_PROJECT)
-    } | {
-        path
-        for path in (*widened, *(src for found in sources.values() for src in found))
-        if PurePosixPath(path).name == COOLDOWN_LOCK
+        read
+        for source in (*widened, *(src for found in sources.values() for src in found))
+        for read in _candidate_files(source)
     }
 
     def unchanged(before: str, after: str) -> bool:
@@ -878,7 +950,7 @@ def cooldown_exemption(
         unchanged,
     )
     exempted = ', '.join(
-        f'{directory if PurePosixPath(directory).name == COOLDOWN_LOCK else f"{directory}/"}: {", ".join(f"`{name}`" for name in names)}'
+        f'{directory if _own_source(directory) else f"{directory}/"}: {", ".join(f"`{name}`" for name in names)}'
         for directory, names in sorted(widened.items())
     )
     if pushed is None:
@@ -1249,6 +1321,11 @@ def _live_review_verdicts(
         approval = douwebot_verdict(queued, pull, reviews, comments, resolved)
         dispositioned, lookup_failed = _disposition_verdict(queued, pull, reviews, comments, resolved)
         cooldown, cooldown_failed = _cooldown_verdict(queued, pull, reviews, files)
+        if pull.base.ref != QUEUE_BASE:
+            # A retargeted pull request would be judged against a base the queue does not merge into.
+            cooldown = Verdict(
+                failures=[f'It targets `{pull.base.ref}`, not `{QUEUE_BASE}`, which the merge queue merges into.']
+            )
         # As at admission, a review, finding or thread resolution that lands during the reads must not let the group
         # commit pass on an old snapshot: nothing re-judges the group commit afterwards.
         latest = queued.pull_request()
@@ -1406,6 +1483,14 @@ class _TreeEntry(BaseModel):
     mode: str
     type: str
     sha: str
+
+
+class _ContentEntry(BaseModel):
+    name: str
+    type: str
+
+
+_ContentListing = TypeAdapter(list[_ContentEntry])
 
 
 class _Tree(BaseModel):
@@ -1590,16 +1675,23 @@ class ReviewGhCli(GhCli):
         return MergeQueue(base_head=repository.ref.target.oid, entries=repository.mergeQueue.entries.nodes)
 
     def is_symlink(self, path: str, ref: str) -> bool:
-        """Whether `path` is a symbolic link at `ref`: the contents API follows one, the tree lists its mode."""
+        """Whether `path` is a symbolic link at `ref`, from the listing of its directory.
+
+        The contents API follows a link when asked for the file, but types the link in its directory's listing. A
+        directory that does not exist at `ref` holds no link; a commit the repository cannot resolve raises.
+        """
         parent, _, name = path.rpartition('/')
         try:
-            listing = f'{ref}:{quote(parent)}' if parent else ref
-            tree = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{listing}'))
+            listing = _ContentListing.validate_json(
+                self._api(f'{self._repo}/contents{f"/{quote(parent)}" if parent else ""}?ref={ref}')
+            )
         except GateError as error:
-            if 'HTTP 404' in str(error):
+            if 'HTTP 404' in str(error) and 'No commit found' not in str(error):
                 return False
             raise
-        return any(entry.path == name and entry.mode == '120000' for entry in tree.tree)
+        if len(listing) >= MAX_LISTED_ENTRIES:
+            raise GateError(f'The directory of {path} lists {MAX_LISTED_ENTRIES} entries or more at {ref[:10]}.')
+        return any(entry.name == name and entry.type == 'symlink' for entry in listing)
 
     def changed_between(self, base: str, head: str) -> set[str] | None:
         """The paths that differ between two commits, old names of renames included.

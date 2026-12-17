@@ -3225,9 +3225,11 @@ def cooldown_github(
     author: review_gates.ReviewUser = WRITER,
     pushes: list[review_gates.Push] | None = None,
     pushed: dict[str, str | None] | None = None,
+    extra: dict[tuple[str, str], str] | None = None,
 ) -> ReviewGitHub:
     """A pull request by a maintainer that changes `path` from `base` to `head` text, at the base and at the head."""
     texts = {(path, commit): text for commit, text in {OLD_HEAD: base, HEAD: head, **(pushed or {})}.items() if text}
+    texts |= extra or {}
     return ReviewGitHub(
         author=(author.login, 'User'),
         author_permission='write',
@@ -3260,6 +3262,17 @@ def cooldown_github(
         (pyproject('2026-12-02'), pyproject(EARLIER), False),
         (pyproject('2026-12-02'), pyproject(LATER), True),
         (pyproject('7 days'), pyproject('a while'), True),
+        # uv rejects these spellings and then ignores the whole `[tool.uv]` table, which lifts the cooldown.
+        (pyproject('7 days'), pyproject('7 Days'), True),
+        (pyproject('7 days'), pyproject(' 7 days'), True),
+        (pyproject('7 days'), pyproject('2 days 1 week'), True),
+        (pyproject('7 days'), pyproject('P'), True),
+        (pyproject('7 days'), pyproject('1 day 1 day'), True),
+        (pyproject('7 days'), pyproject('P1W'), False),
+        (pyproject('7 days'), pyproject('1 wk 1 day'), False),
+        # A bare date is read in the machine's time zone, so the old one counts from its earliest instant.
+        (pyproject('2025-01-01'), pyproject('2025-01-02T11:59:00Z'), True),
+        (pyproject('2025-01-02'), pyproject('2025-01-01T23:00:00Z'), False),
         # The keys decide, not the text: a reordered table, a comment and an unrelated edit leave the gate alone.
         (
             pyproject(a=EARLIER, b=EARLIER),
@@ -3291,6 +3304,15 @@ def cooldown_github(
         'date-to-earlier-timestamp',
         'date-to-later-timestamp',
         'global-unreadable',
+        'global-capitalized-unit',
+        'global-leading-space',
+        'global-units-out-of-order',
+        'global-empty-iso',
+        'global-repeated-unit',
+        'global-iso-weeks-longer',
+        'global-abbreviated-weeks',
+        'date-to-timestamp-inside-its-span',
+        'date-to-earlier-timestamp-outside-its-span',
         'reordered-and-commented',
         'inline-table-added',
         'inline-table-replaces-global-table',
@@ -3305,6 +3327,91 @@ def test_the_cooldown_gate_triggers_on_a_parsed_exemption_that_is_added_or_widen
     assert bool(result.failures) is triggers
     if not triggers:
         assert result.summary and len(result.summary[0]) <= 140
+
+
+@pytest.mark.parametrize(
+    ('nested', 'triggers'),
+    [
+        ('[project]\nname = "n"\n[tool.uv]\n', True),
+        ('[project]\nname = "n"\n[tool.uv.sources]\n', True),
+        ('[project]\nname = "n"\n[tool.ruff]\n', False),
+        ('[project]\nname = "n"\n[tool.uv]\nexclude-newer = "30 days"\n', False),
+        ('[project]\nname = "n"\n[tool.uv]\nexclude-newer = "1 day"\n', True),
+    ],
+    ids=['empty-table', 'other-keys-only', 'no-table', 'longer-own-window', 'shorter-own-window'],
+)
+def test_a_nested_project_that_sets_its_own_uv_table_stops_inheriting_the_cutoffs(nested: str, triggers: bool) -> None:
+    """uv skips a `pyproject.toml` with no `[tool.uv]` and reads the nearest parent's, so a table of its own drops that."""
+    path = 'sub/pyproject.toml'
+    github = cooldown_github(
+        '[project]\nname = "n"\n',
+        nested,
+        path=path,
+        reviews=[],
+        extra={(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): pyproject()},
+    )
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+INLINE_SCRIPT = 'src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py'
+
+
+def script(inline: str = '') -> str:
+    """A PEP 723 script whose inline metadata carries the lines of `inline` after its `dependencies`."""
+    metadata = ['requires-python = ">=3.11"', 'dependencies = []', *inline.splitlines()]
+    return '\n'.join(['# /// script', *(f'# {line}'.rstrip() for line in metadata), '# ///', 'print(1)', ''])
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        (script(), script('[tool.uv]\nexclude-newer-package = { pyyaml = false }'), True),
+        (script(), script('[tool.uv]\nexclude-newer = "2099-01-01"'), True),
+        (script(), script('[tool.uv]\nexclude-newer = false'), True),
+        (script(), script('[tool.uv]\nexclude-newer = "30 days"'), False),
+        (script('[tool.uv]\nexclude-newer = false'), script('[tool.uv]\nexclude-newer = "30 days"'), False),
+        (script(), script() + 'print(2)\n', False),
+        (script(), 'print(1)\n', False),
+        ('print(1)\n', script('[tool.uv]\nexclude-newer-package = { pyyaml = false }'), True),
+    ],
+    ids=[
+        'package-lifted',
+        'later-global',
+        'global-disabled',
+        'longer-global',
+        'restored',
+        'body-only',
+        'block-removed',
+        'block-added',
+    ],
+)
+def test_the_cooldown_gate_judges_the_inline_metadata_of_a_script_that_ci_runs(
+    base: str, head: str, triggers: bool
+) -> None:
+    """An inline `[tool.uv]` overrides the root's cutoffs key by key for `uv run --script`."""
+    github = cooldown_github(
+        base,
+        head,
+        path=INLINE_SCRIPT,
+        reviews=[],
+        extra={(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): pyproject()},
+    )
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+def test_a_script_with_two_metadata_blocks_is_unreadable() -> None:
+    github = cooldown_github(script(), script() + script(), path=INLINE_SCRIPT, reviews=[])
+    with pytest.raises(GateError, match='Cannot read the dependency cooldown keys'):
+        verdicts(github)
+
+
+def test_every_script_with_inline_metadata_is_judged_by_the_cooldown_gate() -> None:
+    root = Path(__file__).resolve().parents[2]
+    listed = subprocess.run(
+        ['git', 'grep', '-l', '-z', '-E', '^# /// script$'], cwd=root, capture_output=True, text=True, check=False
+    ).stdout
+    with_metadata = {path for path in listed.split('\0') if path and not path.endswith('.md')}
+    assert with_metadata - review_gates.COOLDOWN_SCRIPTS == set()
 
 
 def test_the_cooldown_gate_reads_a_pyproject_at_any_depth_and_passes_other_files() -> None:
@@ -3323,22 +3430,21 @@ def test_a_symlinked_cooldown_file_fails_the_cooldown_gate(commit: str) -> None:
         verdicts(github)
 
 
-def test_gh_cli_is_symlink_reads_the_tree_mode_of_the_files_directory(monkeypatch: pytest.MonkeyPatch) -> None:
-    def entry(path: str, mode: str) -> dict[str, str]:
-        return {'path': path, 'mode': mode, 'type': 'blob', 'sha': 'c' * 40}
-
-    trees = {
-        'repos/o/r/git/trees/abc:pkg%20x': {
-            'tree': [entry('uv.toml', '120000'), entry('a', '100644')],
-            'truncated': False,
-        },
-        'repos/o/r/git/trees/abc': {'tree': [entry('uv.toml', '100644')], 'truncated': False},
+def test_gh_cli_is_symlink_reads_the_type_of_the_entry_in_its_directory_listing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listings = {
+        'repos/o/r/contents/pkg%20x?ref=abc': [{'name': 'uv.toml', 'type': 'symlink'}, {'name': 'a', 'type': 'file'}],
+        'repos/o/r/contents?ref=abc': [{'name': 'uv.toml', 'type': 'file'}],
+        'repos/o/r/contents/big?ref=abc': [{'name': f'f{n}', 'type': 'file'} for n in range(1000)],
     }
 
     def fake_api(self: review_gates.ReviewGhCli, *args: str, **_: object) -> str:
-        if args[-1] not in trees:
+        if args[-1] == 'repos/o/r/contents/bad?ref=abc':
+            raise GateError('HTTP 404: No commit found for the ref abc')
+        if args[-1] not in listings:
             raise GateError('HTTP 404')
-        return json.dumps(trees[args[-1]])
+        return json.dumps(listings[args[-1]])
 
     monkeypatch.setattr(review_gates.ReviewGhCli, '_api', fake_api)
     github = review_gates.ReviewGhCli('o/r', 1, 'status-token', None)
@@ -3346,6 +3452,10 @@ def test_gh_cli_is_symlink_reads_the_tree_mode_of_the_files_directory(monkeypatc
     assert not github.is_symlink('pkg x/a', 'abc')
     assert not github.is_symlink('uv.toml', 'abc')
     assert not github.is_symlink('gone/uv.toml', 'abc')
+    with pytest.raises(GateError, match='No commit found'):
+        github.is_symlink('bad/uv.toml', 'abc')
+    with pytest.raises(GateError, match='lists 1000 entries or more'):
+        github.is_symlink('big/uv.toml', 'abc')
 
 
 def test_moving_a_file_away_removes_the_cutoffs_of_its_old_directory() -> None:
@@ -3457,6 +3567,24 @@ def test_a_merge_group_judges_the_cooldown_gate_on_each_carried_pull_request() -
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['cooldown'] == 'success'
+
+
+def test_a_merge_group_fails_the_cooldown_gate_of_a_pull_request_that_no_longer_targets_the_queue_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    carried = queued_pull(author=(WRITER.login, 'User'), current_reviews=[review(user=MAINTAINER)])
+    carried.writers = {MAINTAINER.login, WRITER.login}
+    carried.files = [ChangedFile(filename=PYPROJECT)]
+    carried.texts = {(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): pyproject()}
+    original = carried.pull_request()
+    retargeted = original.model_copy(update={'base': original.base.model_copy(update={'ref': 'release'})})
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['cooldown'] == 'success'
+    monkeypatch.setattr(carried, 'pull_request', lambda: retargeted)
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['cooldown'] == 'failure'
 
 
 def test_a_uv_toml_sets_the_same_cutoffs_as_a_pyproject() -> None:

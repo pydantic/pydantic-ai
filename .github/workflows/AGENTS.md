@@ -295,18 +295,24 @@ dependency to releases of a minimum age, and `[tool.uv.exclude-newer-package]` e
 window. An exemption lets a release that is hours old into the lock, and from there into a published package's floor.
 
 - **Triggers.** The gate parses, never greps, the cutoffs uv applies in every directory with a changed
-  `pyproject.toml` or `uv.toml`, and the `[options]` table of every changed `uv.lock`, at the merge base and at the
-  head. A frozen install reads the lock alone, so a lock whose `[options]` grew an exemption lifts the cooldown
-  without touching the other files. A directory with both files uses `uv.toml`, so adding a `uv.toml` without the
-  global cutoff lifts it. It triggers on a new `exclude-newer-package` entry, an entry whose cutoff moves later or to
-  `false`, and the global cutoff moving later, to `false` or being removed. The cutoffs of a `[[tool.uv.index]]` entry
-  (its own and its `exclude-newer-package`) count the same way, since they replace the global cutoff for that index.
-  So do those of the `pip` table (`[tool.uv.pip]`, or `[pip]` in a `uv.toml`), which override the global cutoff for
-  `uv pip` commands. Removing or tightening an exemption does not trigger it. A cutoff it cannot order against the old
-  one counts as later, and a bare date counts as its latest possible instant, because uv reads it in the machine's
-  time zone. A changed file that does not parse fails this gate only, and the job. Edge cases (renames, moves between
-  directories, non-UTF-8 text, durations no `timedelta` holds) are in the docstrings and tests of
-  `cooldown_exemption`.
+  `pyproject.toml` or `uv.toml`, the `[options]` table of every changed `uv.lock`, and the inline `[tool.uv]` metadata
+  of every changed script in `COOLDOWN_SCRIPTS`, at the merge base and at the head. A frozen install reads the lock
+  alone, so a lock whose `[options]` grew an exemption lifts the cooldown without touching the other files. A
+  directory with both files uses `uv.toml`, so adding a `uv.toml` without the global cutoff lifts it. uv skips a
+  `pyproject.toml` that has no `[tool.uv]` and reads the nearest parent directory's file, so a nested project that
+  gains a `[tool.uv]` table of its own stops inheriting the parent's cutoffs, and the gate compares what each
+  directory inherits. A script's inline `[tool.uv]` overrides the root's cutoffs key by key for `uv run --script`, so
+  the gate compares the root's cutoffs with the inline ones laid over them. It triggers on a new
+  `exclude-newer-package` entry, an entry whose cutoff moves later or to `false`, and the global cutoff moving later,
+  to `false` or being removed. The cutoffs of a `[[tool.uv.index]]` entry (its own and its `exclude-newer-package`)
+  count the same way, since they replace the global cutoff for that index. So do those of the `pip` table
+  (`[tool.uv.pip]`, or `[pip]` in a `uv.toml`), which override the global cutoff for `uv pip` commands. Removing or
+  tightening an exemption does not trigger it. A cutoff it cannot order against the old one counts as later: that
+  includes every spelling uv rejects (a capitalized or misordered unit, a leading space), because uv then ignores the
+  whole `[tool.uv]` table. A bare date counts as its latest possible instant on the new side and its earliest on the
+  old one, because uv reads it in the machine's time zone. A changed file that does not parse fails this gate only,
+  and the job. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta` holds) are in
+  the docstrings and tests of `cooldown_exemption`.
 - **Passes.** Without a trigger, at once. With one, only when a `User` with `write` or `admin` permission has an
   `APPROVED` review on the current head (the review's `commit_id` is the head) that no later review of theirs
   requested changes on or dismissed. The review must also postdate the newest push that changed a widened key, because
@@ -316,14 +322,19 @@ window. An exemption lets a release that is hours old into the lock, and from th
   log must trace the branch back to its base, or the gate fails.
 - **Limits.** A hand-edited version pin that leaves `[options]` alone is not an exemption and is not read. The
   lockfile's per-index cutoffs, if it records any, are not read. A changed cooldown file that is a symbolic link at
-  the merge base or the head fails this gate only, and the job, because uv reads its target. The gate reads no inline
-  metadata of a script (`.github/scripts/pydantic-ai-runner`): `Gate: .github changes by a maintainer` guards it. The
-  pusher walk compares each push's changed paths (one compare read, trusted only when the push's `before` is an
-  ancestor of its `after`) and reads a cutoff file only when a push touched one, so a long branch costs a comparison
-  per push. Each file is read once per commit, and the gate fails when it must read more than 200 files or 64 MiB of
-  them, or more than 50 changed files set a cutoff, so a pull request cannot spend the repository's API budget at
-  will. A retry of the evaluation reads again. In a merge group it is judged live, on the pull request's current base
-  and head.
+  the merge base or the head fails this gate only, and the job, because uv reads its target; the gate finds one in the
+  listing of the file's directory, and does not check whether a parent directory is a link. The scripts that CI runs
+  with `uv run --script` are listed in `COOLDOWN_SCRIPTS`, and a test fails when a tracked file with inline script
+  metadata is missing from it: add a new script there in the PR that adds it. A value uv rejects in a file also lifts
+  the cooldown of every other key in that file's `[tool.uv]`, and only the rejected value itself is judged. The pusher
+  walk compares each push's changed paths (one compare read, trusted only when the push's `before` is an ancestor of
+  its `after`) and reads a cutoff file only when a push touched one, so a long branch costs a comparison per push. A
+  push that merges the base branch and keeps a value the base has since narrowed is not attributed to its pusher,
+  because the walk counts a push only when the key's value on the branch differs before and after it; the author is
+  still excluded, so two accounts are still needed. Each file is read once per commit, and the gate fails when it must
+  read more than 200 files or 64 MiB of them, or more than 50 changed files set a cutoff, so a pull request cannot
+  spend the repository's API budget at will. A retry of the evaluation reads again. In a merge group it is judged
+  live, on the pull request's current base and head, and fails for a pull request that no longer targets `main`.
 - **Rollout.** The `main` ruleset does not require this context yet. A repository admin adds it to the required checks,
   from the `pydantic-ai-review-gates` app, only once this gate is live on `main`: required earlier, every PR blocks on
   a status nothing posts.
