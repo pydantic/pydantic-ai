@@ -606,9 +606,13 @@ class TestEgressCapability:
             await Agent(TestModel(), capabilities=[first, Egress('http://127.0.0.1:4751', id='second')]).run('go')
         with pytest.raises(UserError) as run_level:
             await Agent(TestModel(), capabilities=[first]).run('go', capabilities=[Egress('http://127.0.0.1:4751')])
+        with pytest.raises(UserError) as from_function:
+            await Agent(TestModel(), capabilities=[lambda ctx: first]).run(
+                'go', capabilities=[Egress('http://127.0.0.1:4751')]
+            )
 
         message = 'Two `Egress` capabilities on one run name different proxies. Give the run one proxy.'
-        assert [str(e.value) for e in (same_id, two_ids, run_level)] == [message] * 3
+        assert [str(e.value) for e in (same_id, two_ids, run_level, from_function)] == [message] * 4
 
     async def test_the_agents_proxy_passed_again_for_a_run_is_one_route(self) -> None:
         networks: list[Network] = []

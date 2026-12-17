@@ -485,7 +485,8 @@ def _restore_network(
         raise UserError(
             f'Under {engine_spec.engine_name}, `Egress` comes from the capabilities the agent is built with, because '
             f'each durable {engine_spec.durable_unit_noun} rebuilds it from them. This run used a different egress '
-            'proxy: configure `Egress` on the agent instead of passing it to the run.'
+            "proxy: list `Egress` in the agent's own capabilities, not passed to the run or returned by a capability "
+            'function.'
         )
     ctx.__dict__['network'] = network
     ctx._expose_field('network')  # pyright: ignore[reportPrivateUsage]

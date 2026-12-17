@@ -804,17 +804,14 @@ def _select_pre_run_workspace(
     return selected, pre_run_root
 
 
-def _run_network(
-    ctx: RunContext[AgentDepsT],
-    run_capability: AbstractCapability[AgentDepsT],
-    base_capability: AbstractCapability[AgentDepsT],
-) -> Network:
+def _run_network(ctx: RunContext[AgentDepsT], resolved: _ResolvedRunCapabilities[AgentDepsT]) -> Network:
     """The run's `Network`, refusing an `Egress` passed for the run that would replace the agent's with another proxy.
 
-    A capability passed for a run replaces its agent-level namesake whole, so the two never meet in `combine`.
+    A capability passed for a run replaces its agent-level namesake whole, so the two never meet in `combine`. The
+    agent's side is read after `for_run`, so an `Egress` a capability function returns counts too.
     """
-    network = run_capability._configure_network(ctx, ctx.network)  # pyright: ignore[reportPrivateUsage]
-    agent_proxy = base_capability._configure_network(ctx, Network()).proxy  # pyright: ignore[reportPrivateUsage]
+    network = resolved.run_capability._configure_network(ctx, ctx.network)  # pyright: ignore[reportPrivateUsage]
+    agent_proxy = resolved.agent_layer._configure_network(ctx, Network()).proxy  # pyright: ignore[reportPrivateUsage]
     if agent_proxy is not None:
         check_same_proxy(network.proxy, agent_proxy)
     return network
@@ -2436,7 +2433,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
         initial_ctx.root_capability = run_capability
-        initial_ctx.network = _run_network(initial_ctx, run_capability, base_capability)
+        initial_ctx.network = _run_network(initial_ctx, resolved_caps)
         _select_post_for_run_workspace(
             initial_ctx,
             resolved_caps,
@@ -4504,6 +4501,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             toolsets=toolsets,
             resolved_layers=resolved_layers,
             run_layer=run_layer,
+            agent_layer=agent_layer,
         )
 
     def _get_instructions(
@@ -4828,7 +4826,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 base_is_override=base_is_override,
             )
         run_capability = resolved_caps.run_capability
-        run_context.network = _run_network(run_context, run_capability, base_capability)
+        run_context.network = _run_network(run_context, resolved_caps)
         if run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
             # Realtime does not select a workspace yet; don't suggest attaching a capability that is already here.
             run_context.workspace = Workspace(UnavailableWorkspace('Realtime sessions do not support workspaces yet.'))
@@ -6534,6 +6532,8 @@ class _ResolvedRunCapabilities(Generic[AgentDepsT]):
     capability changed the model contribution during resolution (`model_layers_unchanged`)."""
     run_layer: AbstractCapability[AgentDepsT] | None
     """The run's own capabilities after `for_run`, combined, or `None` when the run passed none."""
+    agent_layer: AbstractCapability[AgentDepsT]
+    """The agent's capabilities after `for_run`, combined."""
 
 
 def _resolve_layered_model_settings(
