@@ -4358,11 +4358,7 @@ class TestHelperBranchCoverage:
         assert format_transcript(msgs) == ''
 
     def test_a_file_in_a_tool_return_counts_as_its_reference(self):
-        """A tool return's file is measured as the reference the model gets, not its `repr`.
-
-        The summary transcript is `render_history_as_data`'s, which shows a tool return's text only, so the file
-        is left out of it rather than rendered as its bytes.
-        """
+        """A tool return's file is measured, and summarized, as the reference the model gets, not its `repr`."""
         image = BinaryContent(data=b'\x00' * 4_000, media_type='image/png')
         reference = f'See file {image.identifier}.'
         bare = ToolReturnPart(tool_name='screenshot', content=image, tool_call_id='c1')
@@ -4372,9 +4368,9 @@ class TestHelperBranchCoverage:
         assert estimate_token_count([ModelRequest(parts=[mixed])]) == len(f'taken {reference}') // 4
         assert format_transcript([ModelRequest(parts=[bare, mixed])], tool_return_max_chars=None) == (
             '<transcript_entry role="tool_return" step="0" tool="screenshot" call_id="c1" outcome="success">'
-            '</transcript_entry>\n'
+            f'{reference}</transcript_entry>\n'
             '<transcript_entry role="tool_return" step="0" tool="screenshot" call_id="c2" outcome="success">'
-            'taken</transcript_entry>'
+            f'["taken","{reference}"]</transcript_entry>'
         )
 
     def test_a_file_returned_by_a_provider_side_tool_is_not_counted_as_characters(self):
