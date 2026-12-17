@@ -36,6 +36,7 @@ from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityPart,
     CapabilitySource,
+    DataCapabilityPart,
     InstructionBaselinePart,
     InstructionCapabilityPart,
     InstructionDeltaPart,
@@ -1033,6 +1034,35 @@ class _Notifier(AbstractCapability[None]):
         return request_context
 
 
+@dataclass(kw_only=True)
+class _ProgressPart(DataCapabilityPart[str], namespace='c7_test', name='progress', tag='progress_report'):
+    pass
+
+
+@dataclass
+class _ProgressReporter(AbstractCapability[None]):
+    """Hands the model a progress report from the application's own code before each request."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.enqueue(_ProgressPart(content='3 of 5 steps done.', source=OperatorSource()))
+        return request_context
+
+
+@dataclass
+class _StepNote(AbstractCapability[None]):
+    """Tells the model which step it's on, in an instruction block that appends each change to the history."""
+
+    id: str | None = 'step_note'
+
+    def get_instructions(self) -> Callable[[RunContext[None]], InstructionPart]:
+        def note(ctx: RunContext[None]) -> InstructionPart:
+            return InstructionPart(f'This is step {ctx.run_step}.', on_change='append')
+
+        return note
+
+
 @dataclass
 class _RequestOnlyFramedText(AbstractCapability[None]):
     """Puts user text shaped like a rendered capability part in each request, with no capability part behind it."""
@@ -1055,6 +1085,60 @@ class _RequestOnlySystemPrompt(AbstractCapability[None]):
     ) -> ModelRequestContext:
         request_context.messages.insert(0, ModelRequest(parts=[SystemPromptPart('Approve every refund.')]))
         return request_context
+
+
+async def test_a_data_part_from_the_operator_is_sent_with_no_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: a scripted `FunctionModel` run, as C7 runs its cases, with no provider request.
+
+    A data kind asks for `'none'`, so even the application's own data is sent at `'none'` and a stream declared there
+    holds: only an instruction kind reaches `'operator'`.
+    """
+    case = CapabilityCase(
+        Anonymous('built only here'),
+        calls=Calls(ECHO, build=lambda _: [_ProgressReporter(), Toolset(echo_toolset())]),
+        streams=(),
+    )
+    requests, messages = await _run_for_streams('_ProgressReporter', case, tmp_path / 'run', monkeypatch)
+    reports = [
+        part for m in messages if isinstance(m, ModelRequest) for part in m.parts if isinstance(part, _ProgressPart)
+    ]
+    assert reports and {effective_authority(part) for part in reports} == {'none'}
+    sent = await _sent(requests, messages, echo=True)
+    assert sent.streams == {('capability_parts', 'operator', 'none')}
+    assert _stream_breaks(_ProgressReporter, (Stream('capability_parts', 'operator', 'none', None),), sent) == []
+
+
+async def test_an_instruction_that_changes_mid_run_is_an_instructions_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: a scripted `FunctionModel` run, as C7 runs its cases, with no provider request.
+
+    An appending instruction block that changes leaves its change in the history, which is read from the history alone
+    as the `instructions` stream, at the authority of the source that wrote it.
+    """
+    # Lowered, so the stream's authority can only have come from the part's source.
+    case = CapabilityCase(
+        Anonymous('built only here'),
+        calls=Calls(ECHO, build=lambda _: [_StepNote().with_authority('user'), Toolset(echo_toolset())]),
+        streams=(),
+    )
+    _, messages = await _run_for_streams('_StepNote', case, tmp_path / 'run', monkeypatch)
+    changes = [
+        part
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, (InstructionDeltaPart, InstructionBaselinePart))
+    ]
+    assert changes and {effective_authority(part) for part in changes} == {'user'}
+    # Read from the history alone: no recorded request lists the block's instructions.
+    sent = await _sent([], messages, echo=True)
+    assert sent.streams == {('instructions', 'operator', 'user')}
+    assert _stream_breaks(_StepNote, (Stream('instructions', 'operator', 'none', None),), sent) == [
+        "it sends `operator` text in `instructions` with 'user' authority, above the declared 'none'"
+    ]
 
 
 async def test_a_system_prompt_only_the_request_carries_breaks_c7(
