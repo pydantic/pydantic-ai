@@ -96,6 +96,8 @@ class InFlightWorkSnapshot:
     """Whether a durable execution engine records the work's result on its own."""
     state: InFlightWorkState
     """Where the work was in its life."""
+    abandoned: bool = False
+    """Whether the work was cancelled and didn't stop within its `cancel_timeout`, so its task was still running."""
 
 
 @dataclass(repr=False, kw_only=True)
@@ -136,6 +138,7 @@ class InFlightWork(Generic[T]):
         task: asyncio.Task[T] | None,
         cancel: Callable[[], None] | None,
         on_settled: Callable[[InFlightWork[Any], BaseException | None], None],
+        cancel_timeout: float | None = None,
     ) -> None:
         self.id = id
         """The work's ID, unique among the run's live work: usually the tool call or task ID it belongs to."""
@@ -157,6 +160,9 @@ class InFlightWork(Generic[T]):
         self._done = asyncio.Event()  # noqa: TID251
         self._value: _utils.Option[T] = None
         self._error: BaseException | None = None
+        self._cancel_timeout = cancel_timeout
+        self._abandon_timer: asyncio.TimerHandle | None = None
+        self._abandoned_task: asyncio.Task[T] | None = None
         if task is not None:
             task.add_done_callback(self._task_done)
 
@@ -169,6 +175,15 @@ class InFlightWork(Generic[T]):
     def state(self) -> InFlightWorkState:
         """Where the work is in its life."""
         return self._state
+
+    @property
+    def abandoned(self) -> bool:
+        """Whether the work was cancelled and didn't stop within its `cancel_timeout`, and its task is still running.
+
+        The work settled as cancelled when the timeout passed, so nothing waits for it any more. It stops being
+        abandoned once its task stops, and whatever the task returns or raises then is dropped.
+        """
+        return self._abandoned_task is not None and not self._abandoned_task.done()
 
     async def wait(self) -> None:
         """Wait until the work has settled: finished, failed or been cancelled. Never raises the work's error.
@@ -199,13 +214,15 @@ class InFlightWork(Generic[T]):
         """Cancel the work, if it's still running.
 
         Work run by [`start()`][pydantic_ai.in_flight.InFlightRegistry.start] has its task cancelled, and
-        settles once the task has stopped. Registered work has the `cancel` callback it was registered with
+        settles once the task has stopped, or once its `cancel_timeout` has passed. Registered work has the `cancel` callback it was registered with
         called, and settles as cancelled right away, even if the callback raises.
         """
         if self._state != 'running':
             return
         if self._task is not None:
             self._task.cancel()
+            if self._cancel_timeout is not None and self._abandon_timer is None:
+                self._abandon_timer = self._task.get_loop().call_later(self._cancel_timeout, self._abandon)
             return
         try:
             if self._cancel is not None:
@@ -222,8 +239,22 @@ class InFlightWork(Generic[T]):
         self._value = value
         self._error = error
         self._task = None
+        if self._abandon_timer is not None:
+            self._abandon_timer.cancel()
+            self._abandon_timer = None
         self._done.set()
         self._on_settled(self, error)
+
+    def _abandon(self) -> None:
+        """Stop waiting for a cancelled task that is still running past its `cancel_timeout`."""
+        self._abandon_timer = None
+        task = self._task
+        assert task is not None  # `_finish` cancels the timer.
+        # Held so the task isn't garbage-collected while it runs.
+        self._abandoned_task = task
+        _abandoned_tasks.add(task)
+        task.add_done_callback(_abandoned_tasks.discard)
+        self._finish('cancelled')
 
     def _task_done(self, task: asyncio.Task[T]) -> None:
         if task.cancelled():
@@ -236,6 +267,9 @@ class InFlightWork(Generic[T]):
         else:
             self._finish('succeeded', value=_utils.Some(task.result()))
 
+
+_abandoned_tasks: set[asyncio.Task[Any]] = set()
+"""The tasks of abandoned work that are still running."""
 
 _current_work: ContextVar[tuple[list[InFlightWork[Any]], ...]] = ContextVar('_current_in_flight_work', default=())
 """The started work the current task runs, outermost first, inherited by the tasks that work starts.
@@ -277,7 +311,13 @@ def _check_on_loop(method: str, agent_loop: asyncio.AbstractEventLoop | None) ->
 
 def _snapshot(work: InFlightWork[Any]) -> InFlightWorkSnapshot:
     return InFlightWorkSnapshot(
-        id=work.id, kind=work.kind, name=work.name, on_end=work.on_end, durable=work.durable, state=work.state
+        id=work.id,
+        kind=work.kind,
+        name=work.name,
+        on_end=work.on_end,
+        durable=work.durable,
+        state=work.state,
+        abandoned=work.abandoned,
     )
 
 
@@ -365,6 +405,7 @@ class InFlightRegistry:
         id: str,
         on_end: Literal['drain', 'cancel'] = 'drain',
         durable: bool = False,
+        cancel_timeout: float | None = None,
     ) -> InFlightWork[T]:
         """Run `fn()` as a task the run owns, and track it.
 
@@ -375,6 +416,7 @@ class InFlightRegistry:
         raised at all. If several pieces of work fail, only the first error is raised.
         When the run ends, it cancels the work it doesn't wait for and waits for it to stop, which nothing,
         not even the run's `timeout=`, cuts short: `fn` must let cancellation stop it, or the run never returns.
+        Pass `cancel_timeout` when `fn` may not, such as when it calls code you don't control.
 
         Args:
             fn: The work to run, called with no arguments.
@@ -387,6 +429,10 @@ class InFlightRegistry:
                 [`register()`][pydantic_ai.in_flight.InFlightRegistry.register] it, which detaches it by default.
             durable: Whether a durable execution engine records the work's result on its own, as an activity,
                 step or task. The run doesn't act on it yet.
+            cancel_timeout: How long, in seconds, to wait for the work to stop once it's cancelled, whether by
+                [`cancel()`][pydantic_ai.in_flight.InFlightWork.cancel] or as the run ends. Past it, the work
+                settles as cancelled and is [`abandoned`][pydantic_ai.in_flight.InFlightWork.abandoned]: nothing
+                waits for it any more, and its task keeps running until it stops. `None` waits however long it takes.
 
         Returns:
             A handle on the work.
@@ -416,6 +462,7 @@ class InFlightRegistry:
                 task=task,
                 cancel=None,
                 on_settled=self._settled,
+                cancel_timeout=cancel_timeout,
             )
             started.append(work)
             self._started.add(work)

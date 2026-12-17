@@ -441,6 +441,45 @@ async def test_work_the_run_doesnt_wait_for_doesnt_block_the_output(on_end: Lite
     release.set()
 
 
+async def test_work_that_swallows_its_cancellation_is_abandoned_past_its_cancel_timeout():
+    """The run stops waiting for cancelled work at its `cancel_timeout`, and reports it abandoned while it runs on."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return _answer(2)
+
+    agent = Agent(FunctionModel(model_fn), output_type=ToolOutput(str))
+    release = anyio.Event()
+    finished = anyio.Event()
+    works: list[InFlightWork[None]] = []
+
+    async def stubborn() -> None:
+        try:
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class():
+            # Swallowed: the work runs on until the test releases it.
+            await release.wait()
+        finished.set()
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        works.append(
+            ctx.in_flight.start(stubborn, kind='test', name='work', id='work', on_end='cancel', cancel_timeout=0)
+        )
+        return 'started'
+
+    result = await asyncio.wait_for(agent.run('go'), timeout=READINESS_WAIT_TIMEOUT)
+
+    assert result.output == 'answer 2'
+    [work] = works
+    assert (work.state, work.abandoned, finished.is_set()) == ('cancelled', True, False)
+    release.set()
+    await asyncio.wait_for(finished.wait(), timeout=READINESS_WAIT_TIMEOUT)
+    await asyncio.sleep(0)
+    assert work.abandoned is False
+
+
 async def test_an_output_function_doesnt_run_for_a_refused_output(emitted: _Emitted):
     """An output refused for work an earlier step started is refused before its output function runs."""
     saved: list[str] = []
