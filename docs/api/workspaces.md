@@ -7,6 +7,7 @@
             - WrapperWorkspace
             - ReadOnlyWorkspace
             - AuthorityWorkspace
+            - PathPolicyWorkspace
             - lowest_authority_under
             - LocalWorkspaceBackend
             - WindowsWorkspaceBackend

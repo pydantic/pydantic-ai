@@ -1,4 +1,4 @@
-"""The allow, deny, and read-only glob patterns that gate every filesystem tool path."""
+"""The allow, deny, and read-only glob patterns that gate workspace paths, for `PathPolicyWorkspace` and the harness `FileSystem`."""
 
 from __future__ import annotations
 

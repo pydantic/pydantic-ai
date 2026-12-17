@@ -35,9 +35,9 @@ from pydantic_ai.workspaces import (
     WorkspaceReadOnlyError,
     WorkspaceUnavailableError,
 )
+from pydantic_ai.workspaces._path_patterns import AccessPatterns
 from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness._workspace import raise_tool_failure, supports_commands, workspace_path
-from pydantic_ai_harness.file_system._access import AccessPatterns
 from pydantic_ai_harness.file_system._changes import Change, count_lines, skip_lines, split_lines
 from pydantic_ai_harness.file_system._command_search import run_posix_search
 from pydantic_ai_harness.file_system._content import (

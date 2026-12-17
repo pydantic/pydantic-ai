@@ -435,6 +435,41 @@ For a single run, pass `workspace=ReadOnlyWorkspace(...)`, as the
 [reviewer above](#hand-the-workspace-to-another-agent) does. For a policy of your own, see
 [Wrapping a workspace](workspace-custom.md#wrapping-a-workspace).
 
+## Hiding and protecting paths
+
+[`PathPolicyWorkspace`][pydantic_ai.workspaces.PathPolicyWorkspace] limits which paths every reader of
+the workspace can see, read and write, with glob patterns relative to the working directory:
+
+```python {title="path_policy.py"}
+from pydantic_ai.workspaces import LocalWorkspaceBackend, PathPolicyWorkspace, Workspace
+
+workspace = PathPolicyWorkspace(
+    Workspace(LocalWorkspaceBackend('~/projects/current')),
+    denied=['**/.env', '**/*.pem', 'secrets'],
+    read_only=['vendor'],
+)
+```
+
+Pass it to a run with `agent.run(..., workspace=workspace)`, as the
+[reviewer above](#hand-the-workspace-to-another-agent) does with `ReadOnlyWorkspace`.
+
+- `denied` paths are left out of listings, `exists` says `False` for them, and every other file method
+  raises `PermissionError`.
+- With `allowed`, a file that matches none of them is treated as denied. Directories are not checked against
+  it, so the way to an allowed file stays listable.
+- `read_only` paths can be read, but changing them raises
+  [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
+
+The patterns work like the harness [`FileSystem`](harness/filesystem.md)'s `denied_patterns`,
+`allowed_patterns` and `read_only_patterns`, and they apply to every tool and capability that goes through
+`ctx.workspace`, not only to one toolset. A path is checked as written and as it resolves, so a symlink
+can't reach a denied file. While any pattern is set, commands are refused, since a command can read any
+file: tools that run commands, such as the harness `Shell`, are left out. This limits what tools can do
+through the workspace; it is not a sandbox.
+
+Under [durable execution](#durable-execution), return the wrapped workspace from the capability that
+supplies it, as [Settings belong on the capability](#settings-belong-on-the-capability) explains.
+
 ## Choosing a run's workspace
 
 A run uses the first of these that applies:
@@ -577,8 +612,8 @@ Anything you wrap around a workspace for one run would be dropped, so:
 
 - Put policy on the capability, such as `LocalWorkspace(..., read_only=True)` or
   `LocalWorkspace(..., authority='none')`.
-- A `ReadOnlyWorkspace(...)` or `AuthorityWorkspace(...)` passed to the run raises `UserError`, unless the
-  capability already applies the same policy.
+- A `ReadOnlyWorkspace(...)`, `AuthorityWorkspace(...)` or `PathPolicyWorkspace(...)` passed to the run
+  raises `UserError`, unless the capability already applies the same policy.
 - A live workspace passed to the run that has no ref yet raises `UserError`. A previous `result.workspace`
   without a ref is the exception: it starts a fresh workspace.
 - A workspace capability passed to the run raises `UserError` if it selects a different kind of workspace

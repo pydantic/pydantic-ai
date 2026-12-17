@@ -51,6 +51,7 @@ from pydantic_ai.workspaces import (
     AuthorityWorkspace,
     FileEntry,
     LocalWorkspaceBackend,
+    PathPolicyWorkspace,
     ReadOnlyWorkspace,
     Workspace,
     WorkspaceBackend,
@@ -379,6 +380,43 @@ async def test_path_authority_survives_the_durable_layer(tmp_path: Path) -> None
             'go',
             workspace=AuthorityWorkspace(Workspace(backend), authority='operator', path_authority={'vendor': 'user'}),
         )
+
+
+class DeniedPaths(WrapperCapability[Any]):
+    def __init__(self, wrapped: AbstractCapability[Any], denied: tuple[str, ...]):
+        super().__init__(wrapped)
+        self.denied = denied
+
+    def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        delegated = super().get_workspace(ctx, ref=ref)
+        if delegated is None:
+            return None
+        workspace = delegated if isinstance(delegated, Workspace) else Workspace(delegated)
+        return PathPolicyWorkspace(workspace, denied=self.denied)
+
+
+async def test_path_patterns_survive_the_durable_layer(tmp_path: Path) -> None:
+    (tmp_path / '.env').write_text('TOKEN=1')
+    (tmp_path / 'notes.txt').write_text('notes')
+    durability = FakeDurability()
+    agent = Agent(TestModel(), name='ws', capabilities=[DeniedPaths(LocalWorkspace(tmp_path), ('.env',)), durability])
+
+    result = await agent.run('go')
+
+    assert isinstance(result.workspace, DurableWorkspace)
+    assert isinstance(result.workspace.wrapped, PathPolicyWorkspace)
+    with pytest.raises(PermissionError, match='denied by pattern'):
+        await result.workspace.read_bytes('.env')
+    assert [entry.name for entry in await result.workspace.list_dir('.')] == ['notes.txt']
+    assert _workspace_units(durability) == ['ensure', 'read_bytes', 'list_dir']
+
+    backend = LocalWorkspaceBackend(tmp_path)
+    with pytest.raises(UserError, match=r'a `workspace=` policy would be lost'):
+        await agent.run('go', workspace=PathPolicyWorkspace(Workspace(backend), denied=('secrets',)))
+    kept = await agent.run('go', workspace=PathPolicyWorkspace(Workspace(backend), denied=('.env',)))
+    assert isinstance(kept.workspace, DurableWorkspace)
+    other = WorkspaceRef(provider='other', id='nope')
+    assert DeniedPaths(LocalWorkspace(tmp_path), ()).get_workspace(_run_context(), ref=other) is None
 
 
 def test_a_policy_capability_follows_the_wrapped_answer(tmp_path: Path) -> None:

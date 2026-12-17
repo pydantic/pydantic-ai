@@ -1,14 +1,13 @@
-"""A policy wrapper that limits which workspace paths can be seen, read and written.
-
-Draft: this holds the public shape for review. No file method enforces the patterns yet, and the class is not
-exported from `pydantic_ai.workspaces`; the pull request lists what is left.
-"""
+"""A policy wrapper that limits which workspace paths can be seen, read and written."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from ..exceptions import UserError
+from ._authority_paths import is_within
+from ._path_patterns import AccessPatterns, first_matching_pattern
+from .protocol import CommandResult, FileEntry, WorkspaceCommand, WorkspaceReadOnlyError
 from .workspace import Workspace, WrapperWorkspace
 
 __all__ = ('PathPolicyWorkspace',)
@@ -21,20 +20,26 @@ class PathPolicyWorkspace(WrapperWorkspace):
     inventory, `Shell`'s file helpers, Code Mode, or a capability that calls `ctx.workspace.read_*` itself.
 
     Patterns are globs over paths relative to the working directory, with the semantics of `FileSystem`'s
-    `denied_patterns`, `allowed_patterns` and `read_only_patterns`: matching ignores case, a pattern that matches a
-    directory covers everything below it, a leading `**/` also matches at the root, and a path is checked both as
-    written and as it resolves, so a symlink can't reach a denied path.
+    `denied_patterns`, `allowed_patterns` and `read_only_patterns`: matching ignores case for `denied` and
+    `read_only`, a pattern that matches a directory covers everything below it, and a leading `**/` also matches
+    at the root. A path is checked both as written and as it resolves, so a symlink can't reach a denied path. A
+    path outside the working directory is checked as its absolute path without the leading `/`, so `**/.env`
+    covers it and `src/**` doesn't.
 
-    - `denied`: matching paths are hidden from [`list_dir`][pydantic_ai.workspaces.Workspace.list_dir],
-      [`stat`][pydantic_ai.workspaces.Workspace.stat] and [`exists`][pydantic_ai.workspaces.Workspace.exists], and
-      reading, writing, moving, copying or removing them raises.
-    - `allowed`: when given, every path that matches none of them is treated as denied. Directories on the way to an
-      allowed path stay listable.
-    - `read_only`: matching paths can be read, but writing, moving, copying or removing them raises.
+    - `denied`: listing leaves matching paths out, [`exists`][pydantic_ai.workspaces.Workspace.exists] says
+      `False`, and every other file method raises `PermissionError`, whether or not the path exists.
+    - `allowed`: when given, a file that matches none of them is treated as denied. Directories aren't checked
+      against it, so the directories on the way to an allowed file stay listable.
+    - `read_only`: matching paths can be read, but writing, moving, copying onto or removing them raises
+      [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 
-    Commands are not limited: a command can read any file its process can, so use a sandbox for that, as with
-    [`ReadOnlyWorkspace`][pydantic_ai.workspaces.ReadOnlyWorkspace]. This restricts the workspace API; it is not
-    isolation.
+    Removing, moving or copying a directory checks every path under it, at its old and its new place, before
+    anything changes. [`realpath`][pydantic_ai.workspaces.Workspace.realpath] answers for any path, as it reads
+    no file.
+
+    While any pattern is set, [`run`][pydantic_ai.workspaces.Workspace.run] raises `PermissionError`, since a
+    command can read and change any file its process can, so the harness `Shell` tools are left out. This
+    restricts the workspace API; it is not isolation.
     """
 
     def __init__(
@@ -46,10 +51,8 @@ class PathPolicyWorkspace(WrapperWorkspace):
         read_only: Sequence[str] = (),
     ):
         super().__init__(wrapped)
-        self._denied = tuple(denied)
-        self._allowed = tuple(allowed)
-        self._read_only = tuple(read_only)
-        for pattern in (*self._denied, *self._allowed, *self._read_only):
+        self._patterns = AccessPatterns(allowed=tuple(allowed), denied=tuple(denied), read_only=tuple(read_only))
+        for pattern in (*self._patterns.denied, *self._patterns.allowed, *self._patterns.read_only):
             if not pattern or pattern.startswith('~'):
                 raise UserError(
                     f'Path patterns are globs relative to the working directory, so they cannot be empty or start '
@@ -57,4 +60,155 @@ class PathPolicyWorkspace(WrapperWorkspace):
                 )
 
     def durable_policy(self) -> tuple[object, ...]:
-        return (self._denied, self._allowed, self._read_only)
+        return (self._patterns.denied, self._patterns.allowed, self._patterns.read_only)
+
+    def _refuses_commands(self) -> bool:
+        return bool(self._patterns) or super()._refuses_commands()
+
+    async def read_bytes(self, path: str) -> bytes:
+        resolved = await self.resolve(path)
+        self._check(await self._locations(resolved))
+        return await self.wrapped.read_bytes(resolved)
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        resolved = await self.resolve(path)
+        self._check(await self._locations(resolved), write=True)
+        await self.wrapped.write_bytes(resolved, data)
+
+    async def stat(self, path: str) -> FileEntry:
+        resolved = await self.resolve(path)
+        locations = await self._locations(resolved)
+        self._check(locations, is_dir=True)
+        entry = await self.wrapped.stat(resolved)
+        if not entry.is_dir:
+            self._check(locations)
+        return entry
+
+    async def exists(self, path: str) -> bool:
+        resolved = await self.resolve(path)
+        locations = await self._locations(resolved)
+        if any(self._patterns.denied_by(location) for location in locations):
+            return False
+        if not await self.wrapped.exists(resolved):
+            return False
+        return (
+            all(self._patterns.readable(location) for location in locations)
+            or (await self.wrapped.stat(resolved)).is_dir
+        )
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        resolved = await self.resolve(path)
+        locations = await self._locations(resolved)
+        self._check(locations, is_dir=True)
+        return [
+            entry
+            for entry in await self.wrapped.list_dir(resolved)
+            if all(
+                self._patterns.denied_by(child) is None if entry.is_dir else self._patterns.readable(child)
+                for child in (_child(location, entry.name) for location in locations)
+            )
+        ]
+
+    async def make_dir(self, path: str) -> None:
+        resolved = await self.resolve(path)
+        self._check(await self._locations(resolved), write=True, is_dir=True)
+        await self.wrapped.make_dir(resolved)
+
+    async def remove(self, path: str) -> None:
+        resolved = await self.resolve(path)
+        locations = await self._locations(resolved)
+        self._check(locations, write=True, is_dir=True)
+        for suffix, is_dir in await self._tree(resolved):
+            self._check([_child(location, suffix) for location in locations], write=True, is_dir=is_dir)
+        await self.wrapped.remove(resolved)
+
+    async def move(self, src: str, dst: str) -> None:
+        source, destination = await self._check_transfer_policy(src, dst, write_source=True)
+        await self.wrapped.move(source, destination)
+
+    async def copy(self, src: str, dst: str) -> None:
+        source, destination = await self._check_transfer_policy(src, dst, write_source=False)
+        await self.wrapped.copy(source, destination)
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
+        if self._patterns:
+            raise PermissionError(
+                'This workspace limits which paths can be read and written, so it runs no commands: '
+                'a command could read or change any file.'
+            )
+        return await self.wrapped.run(command, shell=shell, env=env, timeout=timeout, cwd=cwd)
+
+    async def _check_transfer_policy(self, src: str, dst: str, *, write_source: bool) -> tuple[str, str]:
+        """Check both ends of a move or copy, and every path under a directory at both its places."""
+        source, destination = await self.resolve(src), await self.resolve(dst)
+        source_locations, destination_locations = await self._locations(source), await self._locations(destination)
+        source_is_dir = (await self.stat(source)).is_dir
+        self._check(source_locations, write=write_source, is_dir=source_is_dir)
+        self._check(destination_locations, write=True, is_dir=source_is_dir)
+        if source_is_dir:
+            for suffix, is_dir in await self._tree(source):
+                self._check(
+                    [_child(location, suffix) for location in source_locations], write=write_source, is_dir=is_dir
+                )
+                self._check([_child(location, suffix) for location in destination_locations], write=True, is_dir=is_dir)
+        return source, destination
+
+    def _check(self, locations: Sequence[str], *, write: bool = False, is_dir: bool = False) -> None:
+        """Raise unless the patterns permit this access to each spelling of a path.
+
+        A directory is checked against `denied` and `read_only` only: the walk to an allowed file passes through
+        directories that `allowed` names none of.
+        """
+        for location in locations:
+            self._patterns.check(location, check_allowed=not is_dir)
+            if write and (matched := first_matching_pattern(location, self._patterns.read_only)):
+                raise WorkspaceReadOnlyError(f'Path {location!r} is read-only (matches {matched!r}).')
+
+    async def _locations(self, resolved: str) -> list[str]:
+        """The path relative to the working directory as written and as it resolves, with `/` separators."""
+        root = await self.working_dir()
+        real, real_root = await self.wrapped.realpath(resolved), await self.wrapped.realpath(root)
+        locations = [self._relative(resolved, root), self._relative(real, real_root)]
+        return list(dict.fromkeys(locations))
+
+    def _relative(self, location: str, root: str) -> str:
+        paths = self.paths
+        if is_within(paths.normcase(location), paths.normcase(root), sep=paths.sep):
+            relative = paths.relpath(location, root)
+        else:
+            relative = paths.splitdrive(location)[1].lstrip(paths.sep)
+        return relative.replace(paths.sep, '/')
+
+    async def _tree(self, directory: str) -> list[tuple[str, bool]]:
+        """Every path under `directory` that isn't a file, relative to it, with whether it is a directory.
+
+        Symlinks to directories are listed but not followed, as removing, moving or copying the tree treats them
+        as links. Reads the wrapped workspace, so paths this policy hides are included.
+        """
+        if not (await self.wrapped.stat(directory)).is_dir:
+            return []
+        paths = self.paths
+        found: list[tuple[str, bool]] = []
+        pending = [(directory, await self.wrapped.realpath(directory), '')]
+        while pending:
+            current, real_current, prefix = pending.pop()
+            for entry in await self.wrapped.list_dir(current):
+                suffix = f'{prefix}{entry.name}'
+                found.append((suffix, entry.is_dir))
+                child = paths.join(current, entry.name)
+                real_child = paths.join(real_current, entry.name)
+                if entry.is_dir and await self.wrapped.realpath(child) == real_child:
+                    pending.append((child, real_child, f'{suffix}/'))
+        return found
+
+
+def _child(location: str, suffix: str) -> str:
+    return suffix if location == '.' else f'{location}/{suffix}'

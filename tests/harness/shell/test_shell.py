@@ -44,6 +44,7 @@ from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
     LocalWorkspaceBackend,
+    PathPolicyWorkspace,
     ReadOnlyWorkspace,
     Workspace,
     WorkspaceCommand,
@@ -2752,6 +2753,19 @@ class TestReadOnlyWorkspace:
         read_only = _run_context(ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
         assert await ts.get_tools(read_only) == {}
         assert set(await ts.get_tools(_ctx(tmp_path))) == {
+            'run_command',
+            'start_command',
+            'check_command',
+            'stop_command',
+        }
+
+    async def test_a_path_policy_offers_no_shell_tools(self, tmp_path: Path) -> None:
+        """While a `PathPolicyWorkspace` has patterns it refuses commands, so the shell offers none, through outer wrappers too."""
+        ts = _shell_toolset(tmp_path)
+        policy = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), denied=('.env',))
+        assert await ts.get_tools(_run_context(Workspace(policy))) == {}
+        unrestricted = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        assert set(await ts.get_tools(_run_context(unrestricted))) == {
             'run_command',
             'start_command',
             'check_command',
