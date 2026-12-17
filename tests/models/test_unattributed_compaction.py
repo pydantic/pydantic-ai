@@ -1128,7 +1128,10 @@ def test_other_parts_come_through_unchanged():
 
 
 def test_a_raw_summary_on_a_direct_request_is_rendered_as_framed_user_text():
-    """Direct call on an unprepared history: `sendable_request_parts` still renders the summary as the framed user text."""
+    """Direct call on an unprepared history: `sendable_request_parts` still renders the summary as the framed user text.
+
+    Not a VCR test: it calls the pure rendering helper, with no model request to record.
+    """
     summary = CompactionPart(content=SUMMARY)
 
     [rendered] = sendable_request_parts([summary])
