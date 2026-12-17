@@ -25,7 +25,6 @@ from pydantic_ai.capabilities import (
     CapabilityOrdering,
     CompactionRequest,
     CompactionResult,
-    Hooks,
     ModelFallback,
     WrapModelRequestHandler,
 )
@@ -57,7 +56,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
-from pydantic_ai.models import CompletedStreamedResponse, ModelRequestContext, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -81,6 +80,7 @@ from pydantic_ai_harness.spend_limits import (
 from pydantic_graph import End
 from tests.capability_models import BilledThenFailsModel
 from tests.continuation_utils import ScriptedContinuationModel, StreamSegment
+from tests.harness.spend_limits._events import EventFunctionModel, spend_recorder
 
 _EPOCH = datetime(2026, 7, 26, 12, 0, tzinfo=UTC)
 
@@ -239,35 +239,18 @@ def _agent(
             provider_name=provider_name,
         )
 
-    function_model: FunctionModel = FunctionModel(respond, model_name=model_name)
-    capabilities: list[AbstractCapability[None]] = [guard]
-    if spend_events is not None:
-        hooks = Hooks[None]()
+    if spend_events is None:
+        return Agent(FunctionModel(respond, model_name=model_name), deps_type=type(None), capabilities=[guard])
+    model = EventFunctionModel(respond, model_name=model_name)
+    return Agent(model, deps_type=type(None), capabilities=[guard, spend_recorder(spend_events)])
 
-        @hooks.on.event(SpendRecordedEvent)
-        async def record_spend(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
-            spend_events.append(event)
 
-        class EventFunctionModel(FunctionModel):
-            @asynccontextmanager
-            async def request_stream(
-                self,
-                messages: list[ModelMessage],
-                model_settings: ModelSettings | None,
-                model_request_parameters: ModelRequestParameters,
-                run_context: RunContext[Any] | None = None,
-            ) -> AsyncGenerator[StreamedResponse, None]:
-                response = await self.request(messages, model_settings, model_request_parameters)
-                yield CompletedStreamedResponse(
-                    response,
-                    model_request_parameters=model_request_parameters,
-                    replay_events=True,
-                )
-
-        function_model = EventFunctionModel(respond, model_name=model_name)
-        capabilities.append(hooks)
-
-    return Agent(function_model, deps_type=type(None), capabilities=capabilities)
+def _streamed_chain() -> list[StreamSegment]:
+    """A streamed continuation chain of 10 then 11 tokens."""
+    return [
+        StreamSegment(texts=['A'], state='suspended', provider_response_id='a', input_tokens=7, output_tokens=3),
+        StreamSegment(texts=['B'], state='complete', provider_response_id='b', input_tokens=8, output_tokens=3),
+    ]
 
 
 def _no_price(response: ModelResponse) -> Decimal | None:
@@ -1294,6 +1277,19 @@ class TestPricing:
         assert spent.tokens == 1100
         assert spent.requests == 1
         assert spent.unpriced_requests == 1
+
+    @pytest.mark.xfail(
+        strict=True, raises=AssertionError, reason='https://github.com/pydantic/pydantic-ai/issues/18469'
+    )
+    async def test_a_refused_response_is_still_reported(self):
+        """An audit that skipped exactly the unpriced responses would miss the ones that matter."""
+        events: list[SpendRecordedEvent] = []
+        guard = SpendLimits[None](budgets=[Budget(window='total')], on_unpriced='raise')
+
+        with pytest.raises(UnpricedModelError):
+            await _agent(guard, spend_events=events).run('go')
+
+        assert [(event.priced, event.usage.input_tokens) for event in events] == [(False, 1000)]
 
     async def test_raising_on_an_unpriceable_response(self):
         guard = SpendLimits(budgets=[Budget(window='total')], on_unpriced='raise')
@@ -2926,14 +2922,7 @@ class TestContinuationAccrual:
     async def test_a_streamed_chain_is_accrued_at_each_boundary(self):
         """The streamed composite reports its segments to the observers present when it was opened."""
         store = _CountingStore()
-        model = ScriptedContinuationModel(
-            segments=[
-                StreamSegment(
-                    texts=['A'], state='suspended', provider_response_id='a', input_tokens=7, output_tokens=3
-                ),
-                StreamSegment(texts=['B'], state='complete', provider_response_id='b', input_tokens=8, output_tokens=3),
-            ]
-        )
+        model = ScriptedContinuationModel(segments=_streamed_chain())
         limits = SpendLimits[None](
             budgets=[Budget(window='total')], store=store, price=lambda response: Decimal(response.usage.total_tokens)
         )
@@ -2946,6 +2935,18 @@ class TestContinuationAccrual:
             [(10, 1)],
             [(11, 0)],
         ]
+
+    async def test_a_chain_is_reported_once_with_its_combined_usage(self):
+        """A listener gets one `SpendRecordedEvent` for the merged response, not one per segment."""
+        model = ScriptedContinuationModel(segments=_streamed_chain())
+        limits = SpendLimits[None](
+            budgets=[Budget(window='total')], price=lambda response: Decimal(response.usage.total_tokens)
+        )
+        events: list[SpendRecordedEvent] = []
+
+        await Agent(model, deps_type=type(None), capabilities=[limits, spend_recorder(events)]).run('go')
+
+        assert [(event.usage.total_tokens, event.usd) for event in events] == [(21, Decimal('21'))]
 
     async def test_idle_polls_of_one_background_job_are_not_accrued(self):
         """Polls of one job replace the response, so only growth in its usage is new spend."""
@@ -3291,14 +3292,12 @@ def _compacting_agent(
     model: FunctionModel, events: list[SpendRecordedEvent], *capabilities: AbstractCapability[None]
 ) -> Agent[None, str]:
     """An agent that compacts its first request, charging `SpendLimits` and recording what it accrues."""
-    hooks = Hooks[None]()
-
-    @hooks.on.event(SpendRecordedEvent)
-    async def record_spend(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
-        events.append(event)
-
     guard = SpendLimits[None](budgets=[Budget(window='total')], price=lambda r: Decimal(r.usage.input_tokens))
-    return Agent(model, deps_type=type(None), capabilities=[guard, hooks, _SummarizeOnRequest(), *capabilities])
+    return Agent(
+        model,
+        deps_type=type(None),
+        capabilities=[guard, spend_recorder(events), _SummarizeOnRequest(), *capabilities],
+    )
 
 
 async def _consume(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:

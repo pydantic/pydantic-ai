@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from unittest.mock import patch
 
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
@@ -19,9 +19,11 @@ from pydantic_ai_harness.spend_limits import (
     InMemorySpendStore,
     SpendLimitExceeded,
     SpendLimits,
+    SpendRecordedEvent,
     Spent,
 )
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
+from tests.harness.spend_limits._events import EventFunctionModel, spend_recorder
 from tests.harness.sub_agents._sent import sent_texts
 
 NOW = datetime(2026, 12, 15, tzinfo=UTC)
@@ -52,14 +54,14 @@ def _model(
             return ModelResponse(parts=[call], usage=usage)
         return ModelResponse(parts=[TextPart('done')], usage=usage)
 
-    return FunctionModel(respond)
+    return EventFunctionModel(respond)
 
 
 def _agent(
     delegate_to: str,
-    *limits: SpendLimits[object],
+    *limits: AbstractCapability[object],
     prompts: list[str] | None = None,
-    shared: SpendLimits[object] | None = None,
+    shared: AbstractCapability[object] | None = None,
 ) -> Agent[object, str]:
     model = _model(delegate_to, prompts)
     if delegate_to == 'self':
@@ -289,9 +291,9 @@ async def test_a_copy_does_not_replace_the_delegate_override() -> None:
 async def test_spend_is_reported_only_by_the_delegate_own_spend_limits(delegate_to: str) -> None:
     """A copy enforces and accrues but does not report: a `self` delegate reports each response once, a helper none."""
     prompts: list[str] = []
+    events: list[SpendRecordedEvent] = []
     limits = SpendLimits(budgets=[Budget[object](window='run')], on_unpriced='zero')
-    report = SpendLimits._report  # pyright: ignore[reportPrivateUsage]
-    with patch.object(SpendLimits, '_report', autospec=True, wraps=report) as reported:
-        await _agent(delegate_to, limits, prompts=prompts).run('parent')
+    recorder = spend_recorder(events)
+    await _agent(delegate_to, limits, recorder, prompts=prompts, shared=recorder).run('parent')
 
-    assert reported.call_count == (len(prompts) if delegate_to == 'self' else prompts.count('parent'))
+    assert len(events) == (len(prompts) if delegate_to == 'self' else prompts.count('parent'))
