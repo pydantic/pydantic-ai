@@ -29,6 +29,7 @@ from copy import copy
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, NamedTuple, Self, cast, overload
 from uuid import uuid4
 
@@ -91,6 +92,7 @@ from .._output import OutputToolset
 from .._run_context import (
     RealtimeEventBuffer,
     check_realtime_durability,
+    current_enclosing_runs,
     dispatch_event_stream,
     find_durability,
     set_current_run_context,
@@ -116,6 +118,7 @@ from ..capabilities._dynamic import (
 )
 from ..capabilities._ordering import collect_leaves, has_capability_type
 from ..capabilities._pending_messages import PendingMessageDrainCapability
+from ..capabilities._resolutions import recording_resolutions
 from ..capabilities.abstract import (
     _combine_duplicate_capabilities,  # pyright: ignore[reportPrivateUsage]
     _declares_default_id,  # pyright: ignore[reportPrivateUsage]
@@ -1299,10 +1302,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             ContextVar('_override_workspace', default=None)
         )
         # The override's root, and the ids of the infrastructure capabilities it injected itself (see
-        # `_override_added_capabilities`).
+        # `_resolve_run_capabilities`).
         self._override_root_capability: ContextVar[
             _utils.Option[tuple[CombinedCapability[AgentDepsT], frozenset[int]]]
         ] = ContextVar('_override_root_capability', default=None)
+        # What binding the override's root replaced each capability with, like `_capability_resolutions`.
+        self._override_capability_resolutions: ContextVar[
+            _utils.Option[dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]]]
+        ] = ContextVar('_override_capability_resolutions', default=None)
         self._override_active: ContextVar[bool] = ContextVar('_override_active', default=False)
         self._entered_count = 0
         self._exit_stack = None
@@ -1329,11 +1336,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # contribute toolsets of their own.
         _reject_second_of_a_kind([self._root_capability])
         _reject_under_a_new_engine([self._root_capability], unbound=[self._root_capability])
-        self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=False)
-        cap_toolset = self._root_capability.get_toolset()
-        if cap_toolset is not None:
-            self._cap_toolsets = [cap_toolset]
-        self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=True)
+        # What binding replaced each configured capability with, seeding each run's record for its agent run span.
+        self._capability_resolutions: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
+        with recording_resolutions(self._capability_resolutions):
+            self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=False)
+            cap_toolset = self._root_capability.get_toolset()
+            if cap_toolset is not None:
+                self._cap_toolsets = [cap_toolset]
+            self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=True)
 
         if model is not None and not defer_model_check and not self._root_capability.has_resolve_model_id:
             self._model = models.infer_model(model)
@@ -2193,7 +2203,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Run/spec capabilities that already exist before `for_run()` can participate in
         # bootstrap model selection and ID resolution. A capability function may only
         # contribute after a bootstrap model exists because its contract requires RunContext.
-        extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(resolved, capabilities))
+        # Binding and `for_run` replacements, so the agent run span can record the capabilities as configured.
+        capability_resolutions = self._run_capability_resolutions()
+        with recording_resolutions(capability_resolutions):
+            extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(resolved, capabilities))
         model_layers: list[AbstractCapability[AgentDepsT]] = [base_capability, *extra_capabilities]
         bootstrap_capability: AbstractCapability[AgentDepsT] = (
             CombinedCapability(model_layers) if len(model_layers) > 1 else model_layers[0]
@@ -2246,6 +2259,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         _request_initial_compaction(state, compact)
 
         run_clock, deadline = await _run_clock_and_deadline(bootstrap_capability, resolved_run_id, timeout)
+        warn_near_request_limit = usage_limits is None
         usage_limits = usage_limits or _usage.UsageLimits()
 
         # `model_id` is the string the run's model was selected from, if any — carried through to
@@ -2319,6 +2333,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # instead of silently running the operation inline.
         durable_operations: dict[tuple[str, str], Callable[..., Awaitable[Any]]] = {}
         run_capabilities_by_id: dict[str, AbstractCapability[AgentDepsT]] = {}
+        # A run started inside another, such as a capability's summary or review, is asked about by the enclosing
+        # runs' `resolve_model_settings` too.
+        enclosing_runs = current_enclosing_runs()
 
         # Build initial RunContext for for_run lifecycle hooks. Includes every
         # field that's already known here — `tool_manager` and `validation_context`
@@ -2328,6 +2345,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             agent=self,
             _durable_operations=durable_operations,
             _run_capabilities_by_id=run_capabilities_by_id,
+            _enclosing_runs=enclosing_runs,
             model=model_used,
             _model_id=model_id,
             usage=usage,
@@ -2386,7 +2404,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
         # Before `for_run` can attach it: the check after `for_run` compares against a selection that hasn't.
         selected_ref = _workspace_ref(selected_workspace)
-        with called_factories(called):
+        with called_factories(called), recording_resolutions(capability_resolutions):
             resolved_caps = await self._resolve_run_capabilities(
                 initial_ctx,
                 base_capability=base_capability,
@@ -2560,6 +2578,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             enter_model=model_resources.enter_selected_model,
             get_model_settings=model_settings_resolver.resolve,
             usage_limits=usage_limits,
+            warn_near_request_limit=warn_near_request_limit,
             max_output_retries=effective_output_toolset_max_retries,
             end_strategy=self.end_strategy,
             output_schema=output_schema,
@@ -2574,6 +2593,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             carried_workspace_ref=None if workspace == 'new' else historical_workspace_ref,
             durable_operations=durable_operations,
             run_capabilities_by_id=run_capabilities_by_id,
+            # A read-only view, not the dict: engines that walk a task's inputs, like Prefect, descend into dicts and
+            # dataclasses, and the configured capabilities in it never ran the hooks that set their per-run state.
+            capability_resolutions=MappingProxyType(capability_resolutions),
             native_tools=cap_native_tools,
             tool_manager=tool_manager,
             display_banner=display_banner,
@@ -2583,6 +2605,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             cancellation=cancellation,
             in_flight=InFlightRegistry(state.event_stream_buffer),
             deadline=deadline,
+            enclosing_runs=enclosing_runs,
             compaction_only=compaction_only,
         )
 
@@ -3054,13 +3077,16 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # precedence over spec values.
         override_capability: CombinedCapability[AgentDepsT] | None = None
         injected: frozenset[int] = frozenset()
-        if _utils.is_set(capabilities):
-            override_capability, injected = self._bind_override_capabilities(capabilities)
-        elif resolved is not None and resolved.capability is not None:
-            override_caps = list(resolved.capability.capabilities)
-            _inject_auto_capabilities(override_caps)
-            _reject_second_of_a_kind(override_caps)
-            override_capability = CombinedCapability(override_caps).for_agent(self)
+        # Recorded like the constructor's binding, so the agent run span places what `for_agent` replaced.
+        override_resolutions: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
+        with recording_resolutions(override_resolutions):
+            if _utils.is_set(capabilities):
+                override_capability, injected = self._bind_override_capabilities(capabilities)
+            elif resolved is not None and resolved.capability is not None:
+                override_caps = list(resolved.capability.capabilities)
+                _inject_auto_capabilities(override_caps)
+                _reject_second_of_a_kind(override_caps)
+                override_capability = CombinedCapability(override_caps).for_agent(self)
 
         # Apply spec values as defaults where explicit params are not set
         if resolved is not None:
@@ -3088,6 +3114,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Auto-inject infrastructure capabilities since the override replaces
         # (not merges with) the agent's root capability.
         root_capability = (override_capability, injected) if override_capability is not None else _utils.UNSET
+        root_resolutions = override_resolutions if override_capability is not None else _utils.UNSET
 
         resets = (
             self._set_override(self._override_workspace, workspace),
@@ -3103,6 +3130,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             self._set_override(self._override_output_retries, override_output_retries),
             self._set_override(self._override_tool_retries, override_tool_retries),
             self._set_override(self._override_root_capability, root_capability),
+            self._set_override(self._override_capability_resolutions, root_resolutions),
         )
         active = self._override_active.set(True)
         try:
@@ -4083,6 +4111,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             base = CombinedCapability([base, self._event_hooks])
         return base, override_cap is not None
 
+    def _run_capability_resolutions(self) -> dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]]:
+        """What binding replaced each capability with, the agent's and any active override's, to seed a run's record."""
+        override = self._override_capability_resolutions.get()
+        return {**self._capability_resolutions, **(override.value if override is not None else {})}
+
     def _bind_override_capabilities(
         self, capabilities: Sequence[AgentCapability[AgentDepsT]]
     ) -> tuple[CombinedCapability[AgentDepsT], frozenset[int]]:
@@ -4120,20 +4153,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         injected = frozenset(id(leaf) for capability in bound[supplied:] for leaf in leaf_capabilities(capability))
         return CombinedCapability(bound), injected
 
-    def _override_added_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
-        """The leaves an active capability override holds that the agent wasn't constructed with.
-
-        A durable engine registered nothing for them, so `_resolve_run_capabilities` validates them with the
-        run's own capabilities. The infrastructure the override injected for what its list left out isn't an
-        addition; a `ToolSearch` the list supplies itself is, as it would be passed to a run.
-        """
-        override = self._override_root_capability.get()
-        if override is None:
-            return []
-        root, injected = override.value
-        configured = {id(leaf) for leaf in leaf_capabilities(self._root_capability)}
-        return [leaf for leaf in leaf_capabilities(root) if id(leaf) not in configured and id(leaf) not in injected]
-
     def _bind_run_capabilities(
         self, extra_capabilities: list[AbstractCapability[AgentDepsT]]
     ) -> list[AbstractCapability[AgentDepsT]]:
@@ -4145,6 +4164,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         unbound, a silent divergence. KEEP the two call sites in sync.
         """
         root = self._effective_root_capability()
+        # Combined before they bind, as the agent's own are at construction, so `for_run` resolves one of each `id`;
+        # settled against the agent's here, once, so every later composition sees the same run layer.
+        extra_capabilities = _without_bundled_defaults(root, _combine_layer_duplicates(extra_capabilities))
         _reject_second_of_a_kind([root, *extra_capabilities])
         _reject_under_a_new_engine([root, *extra_capabilities], unbound=extra_capabilities)
         # Before they bind, as at construction; what they resolve to is checked again after `for_run`.
@@ -4298,6 +4320,60 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             )
         return selection if _is_model(selection) else models.infer_model(selection)
 
+    async def _select_workspace_outside_run(
+        self,
+        *,
+        deps: AgentDepsT,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        conversation_id: str | None = None,
+        workspace: Literal['new'] | None = None,
+    ) -> Workspace | None:
+        """The workspace a run with these arguments would work in, chosen without a run; `None` when it has none.
+
+        The run's own selection: the history's latest `workspace_ref`, then its capabilities in order, calling its
+        capability functions as a run does before `for_run`. Nothing else of a run happens: no `for_run` and no
+        hooks, and the workspace returned is the one selected, which no durability wraps, so calls on it are never
+        recorded. Inside a durable container, where a workspace call would have to be a durable unit, this raises
+        `UserError`. Choosing creates nothing, but a capability function is the caller's code. The model has to
+        resolve outside a run, as `model` or the agent's own, since capabilities see it on `ctx.model`. The caller
+        owns the result: pass it as `workspace=` to the next run to continue in it.
+        """
+        base_capability, _ = self._base_run_capability()
+        extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(None, capabilities))
+        _, _, root = _compose_run_capabilities([base_capability], extra_capabilities)
+        durability = find_durability(root)
+        if durability is not None and durability.in_durable_context and not durability.in_durable_unit:
+            raise exceptions.UserError(
+                "A workspace can't be chosen outside a run inside a durable workflow: "
+                'its calls would have to be durable steps. Use `ctx.workspace` in the run instead.'
+            )
+        history = list(message_history or ())
+        ctx = RunContext[AgentDepsT](
+            deps=self._get_deps(deps),
+            agent=self,
+            model=self._get_model_outside_run(model),
+            usage=_usage.RunUsage(),
+            messages=history,
+            run_step=0,
+            # As a run resolves it before choosing, so a capability keyed on the conversation picks the same workspace.
+            conversation_id=_agent_graph.resolve_conversation_id(conversation_id, history),
+        )
+        requested, explicit, offered_ref = self._run_workspace_request(workspace, _history_workspace_ref(history))
+        selected, _ = _select_pre_run_workspace(
+            ctx,
+            workspace=requested,
+            explicit=explicit,
+            offered_ref=offered_ref,
+            base_capability=base_capability,
+            extra_capabilities=extra_capabilities,
+        )
+        selected, _ = await _select_capability_function_workspace(
+            ctx, base_capability, extra_capabilities, selected=selected, ref=offered_ref
+        )
+        return selected
+
     def _resolve_instrumentation_settings(self) -> InstrumentationSettings | None:
         """Resolve effective `InstrumentationSettings` from `Agent.instrument_all` / `agent.instrument`."""
         instrument = self._instrument if self._instrument is not None else self._instrument_default
@@ -4316,6 +4392,48 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             return some_deps.value
         else:
             return deps
+
+    async def _resolve_capability_layers(
+        self,
+        ctx: RunContext[AgentDepsT],
+        base_capability: AbstractCapability[AgentDepsT],
+        run_layers: list[AbstractCapability[AgentDepsT]],
+    ) -> tuple[list[AbstractCapability[AgentDepsT]], set[int] | None]:
+        retained: set[int] | None = None
+        if override := self._override_root_capability.get():
+            retained = set(override.value[1])
+            retained.add(id(self._event_hooks))
+            retained.update(id(cap) for cap in self._root_capability.capabilities)
+
+        async def resolve(cap: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+            if retained is not None and cap is base_capability and isinstance(cap, CombinedCapability):
+                resolved = await cap._resolve_children(ctx._attributed_to(cap), retained)  # pyright: ignore[reportPrivateUsage]
+                return cap._keep_authority(resolved)  # pyright: ignore[reportPrivateUsage]
+            return await cap._for_run_keeping_authority(ctx)  # pyright: ignore[reportPrivateUsage]
+
+        return await _utils.gather(*(resolve(cap) for cap in run_layers)), retained
+
+    @staticmethod
+    def _validate_run_layers(
+        ctx: RunContext[AgentDepsT],
+        agent_layer: AbstractCapability[AgentDepsT],
+        run_layer: AbstractCapability[AgentDepsT] | None,
+        run_capability: AbstractCapability[AgentDepsT],
+        retained: set[int] | None,
+    ) -> None:
+        # Validate the survivors: both `for_run` and `combine` can introduce durable operations.
+        runtime_capabilities = (
+            [leaf for leaf in leaf_capabilities(agent_layer) if id(leaf) not in retained]
+            if retained is not None
+            else []
+        )
+        if run_layer is not None:
+            runtime_capabilities.extend(leaf_capabilities(run_layer))
+        # An engine added by the run bound only the agent's capabilities, and a run capability replacing the agent's
+        # engine under its `id` leaves it out of `run_capability`, so both trees check the additions.
+        run_capability._validate_runtime_capabilities(ctx, runtime_capabilities)  # pyright: ignore[reportPrivateUsage]
+        if agent_layer is not run_capability:
+            agent_layer._validate_runtime_capabilities(ctx, runtime_capabilities)  # pyright: ignore[reportPrivateUsage]
 
     async def _resolve_run_capabilities(
         self,
@@ -4358,9 +4476,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # durable-exec integrations rely on this for deterministic replay). Composing from the resolved
         # pieces yields the same structure as resolving a pre-composed tree, since the same
         # flatten-and-sort runs on the same resolved children either way.
-        resolved_layers = await _utils.gather(
-            *(cap._for_run_keeping_authority(ctx) for cap in run_layers)  # pyright: ignore[reportPrivateUsage]
-        )
+        await _ask_replay_patches(ctx, run_layers)
+        resolved_layers, retained = await self._resolve_capability_layers(ctx, base_capability, run_layers)
         # The extras are the tail of `run_layers` (instrumentation, if added, is at the front). Slicing
         # from the front avoids the `[-0:]` full-list pitfall when there are no extras.
         resolved_extras = resolved_layers[len(resolved_layers) - len(extra_capabilities) :]
@@ -4373,13 +4490,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # `DynamicCapability` resolved to. The agent's own were checked when its durability capability bound.
         if (spec := durable_container_spec(resolved_layers)) is not None:
             reject_durable_unsupported(resolved_layers, spec, where='run')
-        base_capability._validate_runtime_capabilities(  # pyright: ignore[reportPrivateUsage]
-            ctx,
-            [
-                *self._override_added_capabilities(),
-                *(capability for extra in resolved_extras for capability in leaf_capabilities(extra)),
-            ],
-        )
         # Two capabilities under one `id` name the same thing, so the tree is resolved down to one
         # each before anything reads it. Duplicates *within* a layer are one configuration stated
         # twice and `combine` settles them; they are combined here, exactly once, and the merged
@@ -4393,6 +4503,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         agent_layer, run_layer, run_capability = _compose_run_capabilities(
             resolved_layers[: len(resolved_layers) - len(extra_capabilities)], resolved_extras
         )
+        self._validate_run_layers(ctx, agent_layer, run_layer, run_capability, retained)
         # Not covered by the construction-time check: a run's capabilities compose with a retained
         # overriding container exactly as a registered sibling does, and `for_run` may hand back a
         # capability whose `id` differs from the one that was validated, so the resolved tree is
@@ -5738,10 +5849,31 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
                 setup_user.close()
                 try:
-                    yield agent_run
+                    async with _stopping_unfinished_work(graph_deps.in_flight, lambda: agent_run.result is not None):
+                        yield agent_run
                 finally:
                     if agent_run.result is not None:
                         self.resolve_metadata(agent_run.ctx)
+
+
+@asynccontextmanager
+async def _stopping_unfinished_work(
+    in_flight: InFlightRegistry, has_result: Callable[[], bool]
+) -> AsyncGenerator[None]:
+    """Cancel the run's in-flight work as a run that didn't finish leaves this block.
+
+    That's a run that fails, is cancelled or times out, and one abandoned without a result, as by a `break` out of
+    iterating it. Entered inside the run lifecycle, so the work stops before the capabilities' `wrap_run` unwinds: work
+    the run won't finish mustn't take another step while an outer wrapper releases what it uses. A run that ended with
+    a result already drained its work.
+    """
+    try:
+        yield
+    except BaseException:
+        await in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
+        raise
+    if not has_result():
+        await in_flight._aclose(raise_callback_errors=True)  # pyright: ignore[reportPrivateUsage]
 
 
 @contextmanager
@@ -6063,6 +6195,48 @@ def _run_instrumentation_settings(
             if isinstance(inner := _innermost_capability(leaf), InstrumentationCap):
                 instrumentations.append(inner)
     return instrumentations[-1].settings if instrumentations else default
+
+
+def _combine_layer_duplicates(
+    layer: list[AbstractCapability[AgentDepsT]],
+) -> list[AbstractCapability[AgentDepsT]]:
+    """`layer` with the capabilities that share an `id` combined into one, so `for_run` resolves that one.
+
+    `for_run` resolves each of a layer's capabilities on its own, so two that share an `id` would each build what they
+    contribute to the run, such as the capability `Skills` builds for each skill, before `combine` could make them one.
+    The agent's own capabilities were combined when it was constructed.
+    """
+    ids = [leaf.id for capability in layer for leaf in leaf_capabilities(capability) if leaf.id is not None]
+    if len(ids) == len(set(ids)):
+        return layer
+    return [_combine_duplicate_capabilities(CombinedCapability(list(layer)), [layer])]
+
+
+async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
+    """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
+    leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
+    patch_ids = [patch_id for leaf in leaves for patch_id in leaf.durable_traits().replay_patches]
+    if not patch_ids:
+        return
+    # Imported here, as `_agent_graph` does, so the agent's import graph stays inside the benchmark inputs.
+    from ..durable_exec._patches import replay_patched
+
+    for patch_id in dict.fromkeys(patch_ids):
+        await replay_patched(ctx, patch_id)
+
+
+def _without_bundled_defaults(
+    agent_layer: AbstractCapability[AgentDepsT], run_layer: Sequence[AbstractCapability[AgentDepsT]]
+) -> list[AbstractCapability[AgentDepsT]]:
+    """`run_layer` without its bundled defaults that an agent-level namesake overrides, before `for_run` builds them."""
+    ids = {leaf.id for leaf in leaf_capabilities(agent_layer) if leaf.id is not None and not leaf.is_bundled_default()}
+    if not ids:
+        return list(run_layer)
+
+    def keep(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        return None if capability.id in ids and capability.is_bundled_default() else capability
+
+    return [kept for capability in run_layer if (kept := capability.visit_and_replace(keep)) is not None]
 
 
 def _compose_run_capabilities(
@@ -6613,6 +6787,8 @@ def _capabilities_from_spec(
 
 @dataclasses.dataclass(init=False)
 class _AgentFunctionToolset(FunctionToolset[AgentDepsT]):
+    _telemetry_internal = True
+
     output_schema: _output.OutputSchema[Any]
 
     def __init__(

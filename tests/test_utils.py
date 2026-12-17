@@ -39,6 +39,7 @@ from pydantic_ai._utils import (
     is_google_files_api_url,
     is_provider_file_url,
     is_str_dict,
+    is_youtube_url,
     merge_json_schema_defs,
     replace_no_init,
     run_in_executor,
@@ -116,6 +117,31 @@ def test_is_google_files_api_url(url: str, expected: bool):
 def test_is_provider_file_url(url: str, expected: bool):
     """Pin classification directly: the URL forms here (IDNA hosts, encoded dots, over-long hosts, URLs that fail to parse) reach no recorded request."""
     assert is_provider_file_url(url) is expected
+
+
+@pytest.mark.parametrize(
+    'url,expected',
+    [
+        pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', True, id='youtube'),
+        pytest.param('https://youtube.com/watch?v=lCdaVNyHtjU', True, id='youtube-bare'),
+        pytest.param('https://youtu.be/lCdaVNyHtjU', True, id='youtube-short'),
+        pytest.param('http://music.youtube.com/watch?v=lCdaVNyHtjU', True, id='youtube-subdomain'),
+        pytest.param('https://YOUTU.BE./lCdaVNyHtjU', True, id='youtube-upper-trailing-dot'),
+        pytest.param('https://www%2Eyoutube.com/watch?v=lCdaVNyHtjU', True, id='youtube-encoded-dot'),
+        pytest.param('https://www.\uff59outube.com/watch?v=lCdaVNyHtjU', True, id='youtube-full-width-letter'),
+        pytest.param('https://www.youtube.com.example.com/watch?v=lCdaVNyHtjU', False, id='lookalike'),
+        pytest.param('https://notyoutube.com/watch?v=lCdaVNyHtjU', False, id='suffix-lookalike'),
+        pytest.param('https://example.com/youtube.com/video.mp4', False, id='public'),
+        pytest.param('youtube.com/watch?v=lCdaVNyHtjU', False, id='schemeless'),
+        pytest.param('https://[youtube.com/watch', False, id='unparseable'),
+    ],
+)
+def test_is_youtube_url(url: str, expected: bool):
+    """Pin classification directly: the host forms here (IDNA hosts, encoded dots, lookalikes, URLs that fail to parse) reach no recorded request.
+
+    Hosts are compared like `is_provider_file_url`'s; a URL whose host can't be compared is left to that check.
+    """
+    assert is_youtube_url(url) is expected
 
 
 async def test_await_maybe():
@@ -1443,6 +1469,13 @@ def test_strip_markdown_fences():
     assert strip_markdown_fences('```json\n{"foo": "bar"}\n```') == '{"foo": "bar"}'
     assert strip_markdown_fences('```json\r\n{"foo": "bar"}\r\n```') == '{"foo": "bar"}'
     assert strip_markdown_fences('```json\n{\n  "foo": "bar"\n}') == '{\n  "foo": "bar"\n}'
+    assert strip_markdown_fences('```json\n{"foo": "ba', allow_partial=True) == '{"foo": "ba'
+    assert strip_markdown_fences('```json\r\n{"foo": "ba', allow_partial=True) == '{"foo": "ba'
+    assert strip_markdown_fences('```json\n{"foo": "ba') == '```json\n{"foo": "ba'
+    assert (
+        strip_markdown_fences('```json\n{"a": 1\n```json\n{"b": 2', allow_partial=True)
+        == '```json\n{"a": 1\n```json\n{"b": 2'
+    )
     assert (
         strip_markdown_fences('{"foo": "```json\\n{"foo": "bar"}\\n```"}')
         == '{"foo": "```json\\n{"foo": "bar"}\\n```"}'
@@ -1483,7 +1516,8 @@ class _StepCountingPattern:
         return match
 
 
-def test_strip_markdown_fences_is_linear_in_unclosed_fences(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize('allow_partial', [False, True])
+def test_strip_markdown_fences_is_linear_in_unclosed_fences(monkeypatch: pytest.MonkeyPatch, allow_partial: bool):
     """Each doubling of the unclosed fences adds fewer than three times the regex steps the previous doubling added.
 
     The steps are counted rather than timed, so the result is the same on any runner.
@@ -1497,7 +1531,7 @@ def test_strip_markdown_fences_is_linear_in_unclosed_fences(monkeypatch: pytest.
     steps: list[int] = []
     for n in (32, 64, 128):
         text = 'x' + '```\n{' * n
-        assert strip_markdown_fences(text) == text
+        assert strip_markdown_fences(text, allow_partial=allow_partial) == text
         steps.append(sum(calls))
         calls.clear()
 

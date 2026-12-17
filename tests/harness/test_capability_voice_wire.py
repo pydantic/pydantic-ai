@@ -44,8 +44,15 @@ from pydantic_ai.messages import (
 )
 
 from ..provider_capture import CAPTURED_PROVIDERS, CapturedProvider, CapturedRequest, Voice, capture
-from ._contracts import calls_marks
-from .capability_runs import PROBES, SUBJECTS, RouteRun, case_calls, run_native
+from .capability_runs import (
+    PROBES,
+    SUBJECTS,
+    RouteRun,
+    case_calls,
+    launches_python_reason,
+    moves_cache_prefix_reason,
+    run_native,
+)
 
 _RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
 
@@ -111,9 +118,13 @@ KNOWN: dict[tuple[str, CapturedProvider], str] = {}
 
 
 def _matrix() -> Iterator[ParameterSet]:
-    for name, calls in SUBJECTS.items():
+    for name in SUBJECTS:
         for provider in CAPTURED_PROVIDERS:
-            marks = calls_marks(calls, runs_calls=True)
+            marks: list[pytest.MarkDecorator] = []
+            if (moves_cache_prefix := moves_cache_prefix_reason(name)) is not None:
+                marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
+            if (launches_python := launches_python_reason(name)) is not None:
+                marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
             if (known := KNOWN.get((name, provider))) is not None:  # pragma: lax no cover
                 marks.append(pytest.mark.xfail(strict=True, raises=AssertionError, reason=known))
             yield pytest.param(name, provider, marks=marks, id=f'{name}-{provider}')

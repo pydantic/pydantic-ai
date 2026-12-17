@@ -53,7 +53,8 @@ from pydantic_ai_harness.detect_loops import (
     RepetitionDetector,
     StreamSample,
 )
-from tests.conftest import no_leaked_tasks
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.conftest import StreamCountingModel, no_leaked_tasks
 from tests.harness.conftest import agent_run_names
 
 Chunk = str | DeltaToolCalls | DeltaThinkingCalls
@@ -571,6 +572,41 @@ class TestDetectLoops:
             with pytest.raises(asyncio.CancelledError):
                 await run
 
+    @pytest.mark.parametrize('interrupt', ['handler raises', 'run cancelled'])
+    @pytest.mark.parametrize('in_response_checks', [True, False])
+    async def test_the_model_stream_is_closed_when_the_run_stops_mid_stream(
+        self, interrupt: Literal['handler raises', 'run cancelled'], in_response_checks: bool
+    ):
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'hello'
+
+        detector = (
+            DetectLoops[object]()
+            if in_response_checks
+            else DetectLoops[object](stream_detector=None, repeated_parallel_call_threshold=None)
+        )
+        model = StreamCountingModel(FunctionModel(stream_function=stream))
+        agent = Agent(model, capabilities=[detector])
+        entered = asyncio.Event()
+
+        async def handler(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+            await anext(aiter(events))
+            entered.set()
+            if interrupt == 'handler raises':
+                raise RuntimeError('consumer failed')
+            await asyncio.Event().wait()
+
+        with no_leaked_tasks():
+            run = asyncio.create_task(agent.run('hi', event_stream_handler=handler))
+            await asyncio.wait_for(entered.wait(), READINESS_WAIT_TIMEOUT)
+            if interrupt == 'run cancelled':
+                run.cancel()
+            with pytest.raises(RuntimeError if interrupt == 'handler raises' else asyncio.CancelledError):
+                async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                    await run
+
+        assert model.open_streams == 0
+
     async def test_a_part_is_checked_when_it_ends(self):
         loops: list[DetectedLoop] = []
         detector = DetectLoops[object](stream_check_every=100_000, action=lambda ctx, loop: loops.append(loop))
@@ -648,7 +684,7 @@ class TestDetectLoops:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        agent = _agent(_script([LOOP] * 60), DetectLoops())
+        agent = _agent(_script([LOOP] * 60), DetectLoops(id='loops'))
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
 
         await agent.run('Explain', event_stream_handler=_drain)
@@ -656,13 +692,15 @@ class TestDetectLoops:
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'loop detected']
         assert dict(span.attributes or {}) == snapshot(
             {
-                'detect_loops.pattern': 'repeated_stream_text',
-                'detect_loops.action': 'nudge',
-                'detect_loops.count': 37,
-                'detect_loops.window': 2048,
-                'detect_loops.tool_names': (),
-                'detect_loops.fingerprints': ('dc3adfd1bb4f501d',),
-                'detect_loops.passage': 'k the config file again before answering. I should chec',
+                'pydantic_ai.capability.id': 'loops',
+                'pydantic_ai.capability.namespace': 'detect_loops',
+                'pydantic_ai.detect_loops.pattern': 'repeated_stream_text',
+                'pydantic_ai.detect_loops.action': 'nudge',
+                'pydantic_ai.detect_loops.count': 37,
+                'pydantic_ai.detect_loops.window': 2048,
+                'pydantic_ai.detect_loops.tool_names': (),
+                'pydantic_ai.detect_loops.fingerprints': ('dc3adfd1bb4f501d',),
+                'pydantic_ai.detect_loops.passage': 'k the config file again before answering. I should chec',
             }
         )
 
@@ -677,9 +715,9 @@ class TestDetectLoops:
 
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'loop detected']
         attributes = dict(span.attributes or {})
-        assert 'detect_loops.passage' not in attributes
-        assert 'detect_loops.fingerprints' not in attributes
-        assert attributes['detect_loops.pattern'] == 'repeated_stream_text'
+        assert 'pydantic_ai.detect_loops.passage' not in attributes
+        assert 'pydantic_ai.detect_loops.fingerprints' not in attributes
+        assert attributes['pydantic_ai.detect_loops.pattern'] == 'repeated_stream_text'
 
     @pytest.mark.parametrize(
         ('create', 'message'),

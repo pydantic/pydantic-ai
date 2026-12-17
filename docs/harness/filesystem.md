@@ -119,7 +119,7 @@ Recursive file walks visit each real directory once, so aliases to a directory d
 ### Tool selection and the ripgrep tools
 
 `tools` names the tools to register, from `FILE_SYSTEM_TOOL_NAMES`. The default,
-`DEFAULT_TOOL_NAMES`, is the eight tools that need only the workspace's
+`DEFAULT_TOOL_NAMES` (`FILE_SYSTEM_DEFAULT_TOOL_NAMES` at the root), is the eight tools that need only the workspace's
 filesystem. `list_files` and `grep` run the `rg` executable inside the
 workspace when it is on its `PATH`, so they are opt-in by name. The
 `coder` extra installs `rg` for a local workspace. Without `rg`, both use an in-workspace POSIX command. The fallback lacks ripgrep `file_type` support and some ignore-file rules. On a read-only or filesystem-only workspace, both walk the files instead, without ignore files or `file_type`.
@@ -224,7 +224,7 @@ namespace, named after the tool: `read_file` has the kind
 `FIND_FILES_KIND`, `CREATE_DIRECTORY_KIND`, `FILE_INFO_KIND`, `LIST_FILES_KIND`,
 and `GREP_KIND`. The kind is part of the tool's definition rather than its name,
 so another capability or a history processor can recognize these tools by kind
-instead of comparing tool names. Each kind declares the shape of its tool's
+instead of comparing tool names. The ACP editor's `write_file` carries `WRITE_FILE_KIND` too. Each kind declares the shape of its tool's
 arguments (`ReadFileArgs`, `WriteFileArgs`, and so on), and a call whose
 arguments fit it is promoted to a typed part (`ReadFileCallPart`,
 `WriteFileCallPart`, and so on) in a run's messages and in a loaded history,
@@ -280,7 +280,7 @@ directory.
 
 ## Telemetry
 
-`FileSystem` emits no spans of its own. Each operation is a tool call, and core's tool span records it and its result. The typed events below carry what a trace would not, such as the diff of a change, and `FileChangeRequestedEvent` lets a listener veto a change before it is applied. Reads, searches, and writes run through the run's workspace, so they are not traced separately.
+`FileSystem` emits no spans of its own. Each operation is a tool call, and core's tool span records it and its result. The typed events below carry what a trace would not, such as the diff of a change, and `FileChangeRequestedEvent` lets a listener veto a change before it is applied. Each workspace call a tool makes, such as a read or a write, is a [`workspace {operation}` span](../logfire.md#workspace-spans) under the tool span.
 
 ### Events
 
@@ -334,9 +334,8 @@ very large change is not diffed at all, and its `diff` holds only the two file
 headers. A final line without a newline is marked the way `git diff` marks it,
 so a change to the final newline alone is visible. A `FilesSearchedEvent` counts
 the matches the model received; `truncated` says the search stopped at
-`max_search_results` or `max_find_results`. `search` is the deprecated name of
-`search_kind`: it still reads, with a warning, and a payload saved under it
-still loads.
+`max_search_results` or `max_find_results`. A payload saved under the earlier
+`search` key still loads into `search_kind`.
 
 `path` is the normalized location relative to `root_dir`, never an absolute
 path, so it is safe to echo to the model or a UI. `root_dir` is the emitting
@@ -379,6 +378,10 @@ with an existing file, an invalid glob pattern, a path name rejected by Windows
 or that the filesystem cannot encode, an over-long path name, a symlink loop,
 and a FIFO or other special file. Failures the model can do nothing about, such
 as a full disk or a workspace that is gone, still abort.
+
+Each tool's retries count until that tool next succeeds, so misses add up across
+calls to other tools. Raise `max_retries` for long runs, or use [Coder](coder.md), which
+reports a tool's last error to the model once its retries run out.
 
 When an OS error supplies a filename, `FileSystem` reports it relative to
 `root_dir`; paths outside `root_dir` become `<outside-workspace>`. `file_info`
@@ -489,7 +492,6 @@ A directory pattern also applies to descendants: `denied_patterns=['private']` d
 readable; add a path to `denied_patterns` to make it unreadable. Harness capabilities keep their own files,
 such as spilled tool output and background job status, under `.pydantic-ai-harness/`. Pass an empty list to
 make every path writable.
-`protected_patterns` is its deprecated name and still works, with a warning.
 
 ```python
 from pydantic_ai import Agent
@@ -538,7 +540,7 @@ reject them.
 ## Configuration
 
 ```python {names="defined"}
-from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FileSystem
+from pydantic_ai_harness import FILE_SYSTEM_DEFAULT_TOOL_NAMES, FileSystem
 
 FileSystem(
     root_dir=None,                 # str | Path: containment boundary (None = the working directory; '/' = no checks)
@@ -555,7 +557,7 @@ FileSystem(
     max_find_results=1000,         # cap for find_files and list_files
     read_only=False,               # keep only READ_ONLY_TOOL_NAMES
     content_hashes=True,           # report hashes and accept expected_hash
-    tools=DEFAULT_TOOL_NAMES,      # which tools to register (add 'list_files', 'grep')
+    tools=FILE_SYSTEM_DEFAULT_TOOL_NAMES,  # which tools to register (add 'list_files', 'grep')
     max_retries=None,              # consecutive retries per tool before the run fails (None = the agent's budget)
 )
 ```
@@ -590,7 +592,7 @@ or a workspace capability in Python).
 
 ## Durable execution
 
-`FileSystem` works under Temporal, DBOS, Prefect, [Azure Durable Task](azure-durable-task.md), and [Render Workflows](render-workflows.md); the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](../durable_execution/temporal.md#harness-workspace-capabilities).
+`FileSystem` works under Temporal, DBOS, Prefect, [Azure Durable Task](azure-durable-task.md), and [Render Workflows](render-workflows.md); the [workspace guide](../workspace.md#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](temporal.md#harness-workspace-capabilities).
 
 On Azure Durable Task and Render, `write_file`, `edit_file` and `create_directory` run in the orchestrator or parent task, so file-change requests and write events reach listeners live. On Azure, events from the other tools are dropped, and listeners run in orchestrator code: they re-run on every replay, so keep them deterministic and idempotent, and they can't do I/O, so interactive approval of file changes through a UI or external service isn't supported on Azure yet. On Render, listeners run in the parent task, and events from the other tools are carried back to the run.
 

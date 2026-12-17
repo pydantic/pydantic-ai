@@ -7,12 +7,12 @@ from functools import partial
 from rich.cells import cell_len
 from rich.console import Console
 from termflow.tui.layout import truncate
-from termflow.tui.terminal import raw_mode
 
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker
+from pydantic_ai_pax.ui.menus.question_menu import run_inline_picker
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptOutput
-from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey, question_input
+from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, question_input
 from pydantic_ai_pax.ui.rendering import theme
 
 # Retained for 0.x API compatibility; the trimmed inline prompt renders Yes / No directly.
@@ -78,17 +78,14 @@ class TrustPrompt:
         output = console.file.output if isinstance(console.file, TranscriptOutput) else console.file
         surface = PromptSurface(output=output, size=lambda: console.size)
         try:
-            with raw_mode():
-                while True:
-                    surface.paint(self.frame(width=console.width), select_pinned=True)
-                    key = key_source()
-                    if isinstance(key, TranscriptKey):
-                        surface.transcript_key(key.key, key.data)
-                        continue
-                    if key in ('escape', 'ctrl-c'):
-                        return None
-                    if (result := self.choose(key)) is not None:
-                        return result
+            return run_inline_picker(
+                surface=surface,
+                console=console,
+                rows=lambda: self.frame(width=console.width),
+                key_source=key_source,
+                choose=self.choose,
+                cancels=lambda key: key in ('escape', 'ctrl-c'),
+            )
         finally:
             surface.restore()
 

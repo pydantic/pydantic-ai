@@ -54,7 +54,7 @@ agent = Agent(
     '{{ anthropic:medium }}',
     capabilities=[
         SystemReminders(
-            reminders=[Reminder('Stay focused on the original request.', interval=5, tag=None)],
+            reminders=[Reminder('Stay focused on the original request.', interval=5)],
         )
     ],
 )
@@ -74,13 +74,13 @@ A `Reminder` fires on a cadence within a run:
 | `first_after` | Request number of the first fire, then every `interval` after. `None` = first multiple of `interval` (plain modulo). |
 | `trigger` | Predicate over `RunContext`. When set, fires only when it returns `True` *and* the cadence matches. |
 | `max_fires` | Cap the number of fires per run. `None` = no limit. |
-| `tag` | Also wrap the content in `<tag>\ncontent\n</tag>`. `None` sends the raw content. Left unset, it's `None` and warns that the default changed. |
+| `tag` | Also wrap the content in `<tag>\ncontent\n</tag>`. `None` sends the raw content. |
 | `scope` | `'request'` (the default) shows each firing for its own request only; `'conversation'` keeps it in front of the model for the rest of the conversation. See [Lasting reminders](#lasting-reminders). |
 | `skip_unchanged` | Skip a firing while a copy of the same text is still in the history the model sees. Requires `scope='conversation'`. See [Lasting reminders](#lasting-reminders). |
 
 A request-scoped reminder, the default, adds recency; it doesn't keep a rule in force. The model sees each firing only in the request it fires on, so with `interval>1` it sees the reminder on the requests where it fires and not on the ones in between, and a `trigger` or `max_fires` narrows that further. Text the model must follow at every step belongs in the agent's [instructions](../agent.md#instructions), which every request sends. Guidance it must still act on several steps after a firing can be a [lasting reminder](#lasting-reminders).
 
-A reminder is a system prompt, so the model is already shown it as one: as a native system message where the model supports it, and in a `<system>` tag otherwise. It needs no tag of its own, so pass `tag=None`. The default used to be `'system-reminder'`: a `Reminder` that leaves `tag` unset sends the raw content and warns, and `tag='system-reminder'` restores the old wrapping.
+A reminder is a system prompt, so the model is already shown it as one: as a native system message where the model supports it, and in a `<system>` tag otherwise. It needs no tag of its own, so `tag` defaults to `None`. The default used to be `'system-reminder'`; `tag='system-reminder'` restores the old wrapping.
 
 The `tag` wrapping applies only to static `Reminder` content. A `str` a dynamic callable returns (including `GoalReanchor`'s) is sent as written, and one that looks like a framework frame, such as a `<system` tag, raises `UserError` and fails the run; an `LLMReminder`'s `GeneratedReminder` is quoted as data, as described under [Dynamic reminders](#dynamic-reminders).
 
@@ -97,7 +97,6 @@ SystemReminders(
         Reminder(
             'Run the tests and report any failures before you finish.',
             interval=10,
-            tag=None,
             scope='conversation',
         )
     ],
@@ -130,7 +129,7 @@ SystemReminders(
 )
 ```
 
-Every reminder is sent as a system prompt, so the model reads it with the authority of your instructions. Static `Reminder` content and a `str` a dynamic callable returns are operator text, sent in system voice as written: return only text you wrote yourself. Static `Reminder` content that looks like a framework frame, such as a `<system>` tag, raises `UserError` when the `Reminder` is created. The built-in dynamic reminders never put text they didn't write in system voice.
+A static `Reminder` and a `str` a dynamic callable returns are operator text, sent as a system prompt as written, so the model reads them with the authority of your instructions: return only text you wrote yourself. Static `Reminder` content that looks like a framework frame, such as a `<system>` tag, raises `UserError` when the `Reminder` is created. The built-in dynamic reminders never put text they didn't write in system voice: text a model wrote, such as an `LLMReminder`'s, is `'none'` even when you configured the model, because [text gets the authority of whoever wrote it](../capabilities/custom.md#where-the-content-came-from).
 
 `GoalReanchor` doesn't quote the user at all: it points the model back at the user's first request, which is already in the conversation. `LLMReminder` returns a `GeneratedReminder`, a distinct type rather than a `str`, so string operations can't turn the generated text into operator text; a wrapper that passes it through keeps it as data.
 
@@ -170,7 +169,7 @@ SystemReminders(dynamic_reminders=[GoalReanchor(), LLMReminder(model='{{ anthrop
 ```
 
 !!! warning "`LLMReminder` generates every 10 requests by default"
-    `LLMReminder` defaults to `interval=10`. Earlier releases generated on every model request, so an agent with an `LLMReminder` and no cadence of its own grew its history on every step. Leaving `interval` unset warns that the default changed: pass `interval=10` to keep the new cadence without the warning, or `interval=1` to generate on every request as before. A wrapper that gates `LLMReminder` itself should pass `interval=1`, so the wrapper alone decides.
+    `LLMReminder` defaults to `interval=10`. Earlier releases generated on every model request, so an agent with an `LLMReminder` and no cadence of its own grew its history on every step. Pass `interval=1` to generate on every request as before. A wrapper that gates `LLMReminder` itself should pass `interval=1`, so the wrapper alone decides.
 
 The nested call runs under the parent's `usage_limits` with one request held back for the model request it precedes, so the reminder cannot push a run past its `request_limit`; once the budget is that tight the generation is skipped and `GoalReanchor` text is used instead. Every other generation failure is logged at warning level with its traceback under the `pydantic_ai_harness.system_reminders` logger namespace, once per run, so a misconfigured `model` (bad id, missing key) shows up in the logs once per run rather than on every model request, while the run carries on with the fallback text.
 
@@ -200,6 +199,46 @@ Without a durability engine, generation runs directly in all three cases, with t
 
 Use `LLMReminder` for a regular, model-written refresher of the goal, and `TrajectoryJudge` to correct a run only when it goes off course. For plain goal re-anchoring with no model call, use `GoalReanchor`.
 
+## Authority by kind of text
+
+Each kind of text this capability sends the model has a default authority, set by who wrote it:
+
+| Text | Written by | Reaches the model as |
+|---|---|---|
+| Static `Reminder` content, a `str` a dynamic reminder returns, and `GoalReanchor` text | You, or the library's fixed wording | In the application's voice, as operator text |
+| An `LLMReminder`'s generated text | The reminder model | Data on the user channel, framed as written by the reminder model (authority `'none'`) |
+| The note ahead of an `LLMReminder`'s generated text | The library's fixed wording | In the application's voice, as operator text |
+
+There's no option to raise a kind's authority. A capability's own `authority` (set with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]) lowers its operator-voice text, so it reaches the model as data instead. [Trajectory Judge](trajectory-judge.md#authority-by-kind-of-text) covers the judge's text.
+
+## Restating changed instructions
+
+An instruction with [`on_change='append'`](../agent.md#appending-instruction-changes) keeps its first value in the cached prefix and delivers each change later in the conversation. Some smaller models, such as Ministral on Mistral's API, keep following the first value after it has changed, because the change arrives as a later system message and the first value is the one at the start. Frontier models generally don't need anything extra.
+
+`RestateChangedInstructions` is an opt-in capability for those models. On each request it compares every appending instruction with the value it had when the conversation's instructions were last opened, and repeats the current text of each one that differs at the tail of the request, as written, in one request-scoped reminder. A withdrawn instruction gets a note that it no longer applies instead. It repeats nothing before an instruction changes or once it is back to its first value, makes no model call, and is separate from `SystemReminders`. An appending instruction first added later in the conversation has no first value to compare with, so it's repeated on every request until the conversation's instructions are next opened, for example by compaction.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness.system_reminders import RestateChangedInstructions
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    capabilities=[RestateChangedInstructions(names=['mode'])],
+)
+
+
+@agent.instructions(name='mode', on_change='append')
+def mode() -> str:
+    return 'Reply in English.'
+```
+
+`names` limits it to the named instructions (as in `@agent.instructions(name=...)`); by default it covers every one. Only the agent's own and a run's own instructions are repeated, not a capability's or a toolset's, and an instruction with `on_change='rewrite'` has nothing to repeat.
+
+- **Cost:** after a change, one extra request-scoped part per request, at the tail and outside the cached prefix, carrying the instruction's text. It isn't kept in the model's later requests. For an instruction whose text changes on every request, such as one that includes the time, leave it out with `names=`.
+- **When it doesn't help:** if the static instructions contradict the change, the model still has two conflicting statements. Keep a rule that changes out of the static instructions and give it its own instruction function.
+- **With a capability that redacts instructions:** `RestateChangedInstructions` sits innermost (see [ordering constraints](../capabilities/custom.md#ordering)), so a capability that rewrites or redacts instructions in `before_model_request` runs before the text is copied, whatever the list order. The exception is another innermost capability listed after it.
+- **With [`ModelFallback`][pydantic_ai.capabilities.ModelFallback]:** the reminder is built once per request, from the instructions as resolved for the first candidate, and every candidate the request falls back to gets that same reminder. An instruction whose text depends on `ctx.model` is repeated with the first candidate's value.
+
 ## Observing reminders
 
 Subscribe to `ReminderFiredEvent` to observe reminders after they are appended. Its `text` is what the model is sent: for an `LLMReminder`'s `GeneratedReminder`, the note and the framed text:
@@ -211,7 +250,7 @@ from pydantic_ai_harness.system_reminders import Reminder, ReminderFiredEvent
 
 agent = Agent(
     '{{ anthropic:medium }}',
-    capabilities=[SystemReminders(reminders=[Reminder('...', interval=5, tag=None)])],
+    capabilities=[SystemReminders(reminders=[Reminder('...', interval=5)])],
 )
 
 @agent.on_event(ReminderFiredEvent)
@@ -219,10 +258,11 @@ async def record(ctx, event):
     print(event.text)
 ```
 
-Migration: `on_fire` remains supported but is deprecated. Move its callback body to this
-subscription.
-
 Per-run state (the request counter and per-reminder fire counts) is isolated via `for_run`, so concurrent runs on the same agent never share fire state.
+
+## Telemetry
+
+An `LLMReminder`'s generation is an agent run named `system_reminders`, traced under the reminded run's instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, and not traced when the run isn't instrumented. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the generation follows the worker's own instrumentation, recording content only if the run allowed it. `SystemReminders` adds no spans of its own: see [Observing reminders](#observing-reminders) for `ReminderFiredEvent`.
 
 ## Caching
 
@@ -231,7 +271,7 @@ Reminders never go into the leading system prompt or instructions, and the histo
 `SystemReminders` doesn't place a cache breakpoint of its own. Turn on caching for your model (for example `anthropic_cache` or `anthropic_cache_messages`, `bedrock_cache_messages`, or `openrouter_cache_messages`), and the breakpoint it places lands before the reminder.
 
 !!! warning "Prompt caching is no longer automatic"
-    If you relied on `SystemReminders` for prompt caching, turn it on for your model. Earlier releases placed a cache breakpoint ahead of every reminder, with a `'5m'` TTL by default, so an agent got caching on Anthropic without configuring any. That breakpoint is gone, and leaving `cache_ttl` unset doesn't warn about it: an agent with no caching configured on its model now pays full price for its prefix on every request. `cache_ttl` is deprecated and has no effect; set to `'5m'` or `'1h'`, it warns that it's ignored, so remove it.
+    If you relied on `SystemReminders` for prompt caching, turn it on for your model. Earlier releases placed a cache breakpoint ahead of every reminder, with a `'5m'` TTL by default, so an agent got caching on Anthropic without configuring any. That breakpoint is gone: an agent with no caching configured on its model now pays full price for its prefix on every request.
 
 ## Composition
 

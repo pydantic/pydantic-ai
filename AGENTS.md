@@ -164,6 +164,8 @@ Additionally, always read the directory-specific instructions when working in th
 - [pydantic_ai_slim/pydantic_ai/agent/AGENTS.md](pydantic_ai_slim/pydantic_ai/agent/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/capabilities/AGENTS.md](pydantic_ai_slim/pydantic_ai/capabilities/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md](pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md)
+- [pydantic_ai_slim/pydantic_ai/embeddings/AGENTS.md](pydantic_ai_slim/pydantic_ai/embeddings/AGENTS.md)
+- [pydantic_ai_slim/pydantic_ai/images/AGENTS.md](pydantic_ai_slim/pydantic_ai/images/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/models/AGENTS.md](pydantic_ai_slim/pydantic_ai/models/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/models/anthropic/AGENTS.md](pydantic_ai_slim/pydantic_ai/models/anthropic/AGENTS.md)
 - [pydantic_ai_slim/pydantic_ai/models/openai/AGENTS.md](pydantic_ai_slim/pydantic_ai/models/openai/AGENTS.md)

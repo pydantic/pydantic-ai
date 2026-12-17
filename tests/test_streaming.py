@@ -100,6 +100,7 @@ from pydantic_ai.models import CompletedStreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel, TestStreamedResponse as ModelTestStreamedResponse
 from pydantic_ai.output import NativeOutput, OutputSpec, PromptedOutput, TextOutput, ToolOutput
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.result import AgentStream, FinalResult, RunUsage, StreamedRunResult, StreamedRunResultSync
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
@@ -5487,6 +5488,126 @@ async def test_stream_structured_output():
             ]
         )
         assert result.is_complete
+
+
+async def test_stream_output_fenced_partial_prompted_output():
+    class CityLocation(BaseModel):
+        city: str
+        country: str | None = None
+
+    model = TestModel(custom_output_text='```json\n{"city": "Mexico City", "country": "Mexico"}\n```')
+    agent = Agent(model, output_type=PromptedOutput(CityLocation))
+
+    async with agent.run_stream('') as result:
+        outputs = [output async for output in result.stream_output(debounce_by=None)]
+        assert outputs == snapshot(
+            [
+                CityLocation(city='Mexico '),
+                CityLocation(city='Mexico City'),
+                CityLocation(city='Mexico City'),
+                CityLocation(city='Mexico City', country='Mexico'),
+                CityLocation(city='Mexico City', country='Mexico'),
+            ]
+        )
+        assert result.is_complete
+
+
+async def test_stream_output_fenced_partial_native_output():
+    class CityLocation(BaseModel):
+        city: str
+        country: str | None = None
+
+    model = TestModel(
+        # NativeOutput requires a profile that supports JSON schema output; `FunctionModel` ships
+        # one by default (`models/function.py`), and this gives `TestModel` the same.
+        profile=ModelProfile(supports_json_schema_output=True),
+        custom_output_text='```json\n{"city": "Mexico City", "country": "Mexico"}\n```',
+    )
+    agent = Agent(model, output_type=NativeOutput(CityLocation))
+
+    async with agent.run_stream('') as result:
+        outputs = [output async for output in result.stream_output(debounce_by=None)]
+        assert outputs == snapshot(
+            [
+                CityLocation(city='Mexico '),
+                CityLocation(city='Mexico City'),
+                CityLocation(city='Mexico City'),
+                CityLocation(city='Mexico City', country='Mexico'),
+                CityLocation(city='Mexico City', country='Mexico'),
+            ]
+        )
+        assert result.is_complete
+
+
+async def test_stream_output_fenced_partial_arrives_before_closing_fence():
+    """The model withholds the rest of the fenced response until the consumer has received a partial output."""
+
+    class CityLocation(BaseModel):
+        city: str
+        country: str | None = None
+
+    partial_received = anyio.Event()
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield '```json\n{"city": "Mexico'
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await partial_received.wait()
+        yield ' City"}\n```'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=PromptedOutput(CityLocation))
+
+    async with agent.run_stream('') as result:
+        outputs: list[CityLocation] = []
+        async for output in result.stream_output(debounce_by=None):
+            outputs.append(output)
+            partial_received.set()
+
+    assert outputs == snapshot(
+        [CityLocation(city='Mexico'), CityLocation(city='Mexico City'), CityLocation(city='Mexico City')]
+    )
+
+
+async def test_stream_output_fenced_partial_union_prompted_output():
+    """A union under `PromptedOutput` validates its fenced `result` envelope partially too."""
+
+    class City(BaseModel):
+        city: str
+
+    class Country(BaseModel):
+        country: str
+
+    partial_received = anyio.Event()
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield '```json\n{"result": {"kind": "City", "data": {"city": "Mexico'
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await partial_received.wait()
+        yield ' City"}}}\n```'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=PromptedOutput([City, Country]))
+
+    async with agent.run_stream('') as result:
+        outputs: list[City | Country] = []
+        async for output in result.stream_output(debounce_by=None):
+            outputs.append(output)
+            partial_received.set()
+
+    assert outputs == snapshot([City(city='Mexico'), City(city='Mexico City'), City(city='Mexico City')])
+
+
+async def test_run_truncated_fenced_output_is_validated_unstripped():
+    """Only streaming partial validation strips an open fence; a finished truncated response is validated as is."""
+
+    class CityLocation(BaseModel):
+        city: str
+
+    agent = Agent(
+        TestModel(custom_output_text='```json\n{"city": "Mexico'), output_type=PromptedOutput(CityLocation), retries=1
+    )
+    with capture_run_messages() as messages, pytest.raises(UnexpectedModelBehavior):
+        await agent.run('')
+
+    assert 'expected value at line 1 column 1' in repr(messages)
 
 
 async def test_iter_stream_structured_output():

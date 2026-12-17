@@ -1,6 +1,6 @@
 """Code mode capability: route tool calls through a sandboxed Python environment."""
 
-from pydantic_ai_harness._code_tools import FOLD_INTO_CODE_MODE
+from pydantic_ai_harness._code_tools import FOLD_INTO_CODE_MODE, NATIVE_IN_CODE_MODE
 from pydantic_ai_harness.code_mode._capability import CodeMode, DiscoveryAnnouncementPart
 from pydantic_ai_harness.code_mode._events import (
     CODE_MODE_EVENTS,
@@ -17,20 +17,21 @@ from pydantic_ai_harness.code_mode._speculation import SpeculationStats
 from pydantic_ai_harness.code_mode._toolset import (
     CodeModeMount,
     CodeModeOS,
-    CodeModeOSCallback,
     CodeModeOSPolicy,
     CodeModeResourceLimits,
     CodeModeReturnSchemaWarning,
     CodeModeToolset,
+    RunningCell,
+    running_cell,
 )
 
 __all__ = [
     'CODE_MODE_EVENTS',
     'FOLD_INTO_CODE_MODE',
+    'NATIVE_IN_CODE_MODE',
     'CodeMode',
     'CodeModeMount',
     'CodeModeOS',
-    'CodeModeOSCallback',
     'CodeModeOSPolicy',
     'CodeModeReplStore',
     'CodeModeResourceLimits',
@@ -39,6 +40,7 @@ __all__ = [
     'DiscoveryAnnouncementPart',
     'RunCodeArgs',
     'RunCodeCallPart',
+    'RunningCell',
     'SpeculationStats',
     'SpeculativeCallClaimedEvent',
     'SpeculativeCallEvictedEvent',
@@ -46,4 +48,5 @@ __all__ = [
     'SpeculativeCallMissedEvent',
     'SpeculativeCallSettledEvent',
     'SpeculativeCodeUpdateEvent',
+    'running_cell',
 ]

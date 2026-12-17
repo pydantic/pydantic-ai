@@ -19,18 +19,9 @@ from tests.docs_model_aliases import resolve_model_aliases
 _ROOT = Path(__file__).parents[2] / 'src' / 'pydantic_ai_harness'
 _PACKAGE = _ROOT / 'pydantic_ai_harness'
 
-# The `experimental` package is a namespace/warning shim, not a capability, so it
+# The `experimental` package is a namespace for ACP, not a capability, so it
 # has no standalone README and is not listed in the top-level tables.
 _NAMESPACE_PACKAGES = {_PACKAGE / 'experimental'}
-
-
-def _is_deprecation_shim(package: Path) -> bool:
-    """A package left at a moved or renamed capability's old path re-exports it and warns.
-
-    Such shims carry no docs of their own, so they are excluded from the capability tables.
-    """
-    source = (package / '__init__.py').read_text(encoding='utf-8')
-    return 'warn_moved(' in source or 'warn_module_renamed(' in source
 
 
 # Packages that are supporting infrastructure rather than capabilities, kept out of the README
@@ -51,7 +42,7 @@ def _capability_packages() -> list[Path]:
             # A non-package dir under the capability roots does not occur in a clean tree, so this guard stays uncovered.
             if not (child / '__init__.py').exists():  # pragma: no cover
                 continue
-            if child.name in _NOT_A_CAPABILITY or child in _NAMESPACE_PACKAGES or _is_deprecation_shim(child):
+            if child.name in _NOT_A_CAPABILITY or child in _NAMESPACE_PACKAGES:
                 continue
             candidates.append(child)
     return candidates
@@ -99,8 +90,8 @@ def test_capability_linked_from_top_readme(package: Path) -> None:
 
 _DOCS_DIR = _ROOT / '../../docs/harness'
 # `media.md` and `conversation-store.md` document storage plumbing (see `_NOT_A_CAPABILITY` above),
-# `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, and `integrations.md` is the overview of the
-# integration capabilities, so the capability-page checks do not apply
+# `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, `glossary.md` defines terms, and
+# `integrations.md` is the overview of the integration capabilities, so the capability-page checks do not apply
 # to them. `AGENTS.md` (and its `CLAUDE.md` link) holds the directory's agent instructions.
 _NON_CAPABILITY_PAGES = {
     'AGENTS.md',
@@ -109,6 +100,7 @@ _NON_CAPABILITY_PAGES = {
     'pax.md',
     'examples.md',
     'gh-aw.md',
+    'glossary.md',
     'index.md',
     'integrations.md',
     'media.md',
@@ -156,6 +148,9 @@ _CAPABILITY_PAGE_META = {
     'absurd.md': ('absurd', 'Absurd Durability'),
     'pgtask.md': ('pgtask', 'pgtask Durability'),
     'azure-durable-task.md': ('azure_durable_task', 'Azure Durable Task'),
+    'temporal.md': ('temporal', 'Temporal Durability'),
+    'dbos.md': ('dbos', 'DBOS Durability'),
+    'prefect.md': ('prefect', 'Prefect Durability'),
     'background-tools.md': ('background_tools', 'Background Tools'),
     'code-mode.md': ('code_mode', 'Code Mode'),
     'ipython-code-mode.md': ('ipython_code_mode', 'IPython Code Mode'),
@@ -173,7 +168,7 @@ _CAPABILITY_PAGE_META = {
     'opensandbox-sandbox.md': ('opensandbox_sandbox', 'OpenSandbox'),
     'e2b-sandbox.md': ('e2b_sandbox', 'E2B Sandbox'),
     'kubernetes-sandbox.md': ('kubernetes_sandbox', 'Kubernetes Sandbox'),
-    'render-sandbox.md': ('render_sandbox', 'Render Sandbox'),
+    'render-sandboxes.md': ('render_sandbox', 'Render Sandboxes'),
     'sprites-sandbox.md': ('sprites_sandbox', 'Sprites Sandbox'),
     'model-router.md': ('model_router', 'Model Router'),
     'daytona-sandbox.md': ('daytona_sandbox', 'Daytona Sandbox'),
@@ -211,7 +206,7 @@ _CAPABILITY_PAGE_META = {
     'conversation-search.md': ('conversation_search', 'Conversation Search'),
     'work-log.md': ('work_log', 'Work Log'),
     'announce-current-time.md': ('announce_current_time', 'Announce Current Time'),
-    'subagents.md': ('sub_agents', 'Subagents'),
+    'subagents.md': ('sub_agents', 'Sub-agents'),
     'peers.md': ('peers', 'Peers'),
     'timers.md': ('timers', 'Timers'),
     'dynamic-workflow.md': ('dynamic_workflow', 'Dynamic Workflow'),
@@ -458,14 +453,7 @@ _TELEMETRY_PENDING = {
     'guardrails': '#14249',
     'playwright': '#13585',
     'spend_limits': '#14250',
-    'sub_agents': '#13153',
     'tool_call_judge': '#13585',
-    'tool_output_limits': '#13151',
-    # #15569 (internal-agent instrumentation) rewrites these capabilities' telemetry docs.
-    'advisor': '#15569',
-    'model_router': '#15569',
-    'system_reminders': '#15569',
-    'trajectory_judge': '#15569',
 }
 
 _PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}
@@ -475,10 +463,9 @@ def _telemetry_documents(package: Path) -> dict[str, Path]:
     """The README and docs page of `package`, keyed by their path relative to the repository."""
     readme = package / 'README.md'
     documents = {str(readme.relative_to(_ROOT)): readme}
-    page_name = _PAGE_OF_PACKAGE.get(package.relative_to(_PACKAGE).as_posix())
-    # The durability engines that re-export core's integrations (`dbos`, `prefect`, `temporal`) have no docs page here.
-    if page_name is not None:
-        documents[f'docs/harness/{page_name}'] = _DOCS_DIR / page_name
+    # Every package with telemetry has a docs page, including the durable engines since their pages moved here.
+    page_name = _PAGE_OF_PACKAGE[package.relative_to(_PACKAGE).as_posix()]
+    documents[f'docs/harness/{page_name}'] = _DOCS_DIR / page_name
     return documents
 
 

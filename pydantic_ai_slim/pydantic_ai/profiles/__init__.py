@@ -240,6 +240,28 @@ class ModelProfile(TypedDict, total=False):
     only place that knows the `<system>...</system>` fallback.
     """
 
+    supports_system_prompts_before_user_turn: bool
+    """Whether the provider's API takes a mid-conversation `SystemPromptPart` as a system message directly before a user turn, and nowhere else. Default: `False`.
+
+    Only meaningful where `supports_inline_system_prompts` is `False`. When `True`, `Model.prepare_messages` leaves the
+    application's own mid-conversation `SystemPromptPart`s that sit before the user's words in a request without tool
+    results as `SystemPromptPart`s, for the adapter to send as native system messages, and renders every other one
+    as a `<system>` block like any profile without a system role does, with the system prompt's announcement and the
+    lookalike notes. So a rule change that lands next to a tool result is delivered on the next model call, as a block;
+    one that lands with a user turn is delivered natively. The announcement joins the system prompt only for the
+    blocks, so a conversation that only has native messages keeps its cached prefix.
+
+    Only `GoogleInteractionsModel` acts on the flag. Another adapter sends the prompts it leaves unwrapped wherever it
+    sends any system prompt (hoisted into the system prompt by some, as a system message in place by others), without
+    the `<system>` block and announcement the flag skips, so leave it unset there.
+
+    Set for `gemini-4-neon` and `gemini-4-hydrogen` on the Interactions API of the Gemini API,
+    which takes a `system_input` step only directly before a `user_input` step, and turned off on Google Cloud.
+    Measured 2026-12-04 on `gemini-4-hydrogen` and
+    `gemini-4-neon` (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and
+    on steering after a tool result; sending native steps keeps the prompt cache.
+    """
+
     needs_sealed_system_blocks: bool
     """Whether the model follows the fallback's `<system>` blocks better sealed and after the user's words. Default: `False`.
 
@@ -468,7 +490,13 @@ class ModelProfile(TypedDict, total=False):
     """
 
     thinking_tags: tuple[str, str]
-    """The tags used to indicate thinking parts in the model's output. Default: [`DEFAULT_THINKING_TAGS`][pydantic_ai.profiles.DEFAULT_THINKING_TAGS]."""
+    """The `(start_tag, end_tag)` pair used to indicate thinking parts in the model's output. Default: [`DEFAULT_THINKING_TAGS`][pydantic_ai.profiles.DEFAULT_THINKING_TAGS].
+
+    When `start_tag` is `''`, thinking starts immediately from the beginning of the response and runs until the
+    first `end_tag`; everything after that `end_tag` is plain text. `end_tag` must not be empty. When `end_tag`
+    never appears, non-streaming returns the content as plain text (`TextPart`) while streaming keeps the
+    already-started `ThinkingPart` (consistent with an unclosed non-empty `start_tag`).
+    """
 
     may_tokenize_special_tokens_in_content: bool
     """Whether this route may encode chat-template special tokens found in message content as real control tokens. Default: `False`.
@@ -625,6 +653,19 @@ class ModelProfile(TypedDict, total=False):
     calls, their results and the `<pyai:tool_result>` tags that reference them keep pairing up, and since the
     replacement depends only on the history, the same history is sent as the same bytes on every request.
     Only the outgoing copy changes: stored message history keeps the original IDs.
+    """
+
+    restricts_tool_call_id_characters: bool
+    """Whether the model only accepts tool call IDs made of `a-z`, `A-Z`, `0-9`, `_` and `-`. Default: `False`.
+
+    Such a model rejects a history whose IDs came from a provider that puts other characters in them, like the
+    Gemini IDs an OpenAI-compatible gateway returns with a base64 thought signature (`+`, `/`, `=`) in them. When set,
+    `Model.prepare_messages` replaces every function tool call ID with another character in it with a hash of it
+    made of those characters, and leaves the other IDs unchanged. The calls and their results keep pairing up, the
+    same history is sent as the same bytes on every request, and stored message history keeps the original IDs, as
+    with [`tool_call_id_length`][pydantic_ai.profiles.ModelProfile.tool_call_id_length], which takes precedence when
+    both are set. Set by [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] for the plain
+    `AsyncAnthropic` client. See [Tool call IDs](../models/anthropic.md#tool-call-ids).
     """
 
     tool_call_ids_are_response_scoped: bool
@@ -797,8 +838,10 @@ DEFAULT_PROFILE: ModelProfile = {
     'tool_deferral_mode': None,
     'tool_addition_mode': None,
 }
-"""Default `ModelProfile`, with a value for every key except the image, audio and video media-type sets, which are
-unset unless a profile knows them. Used as the base layer when resolving a model's effective profile."""
+"""Default `ModelProfile`, used as the base layer when resolving a model's effective profile.
+
+A key it leaves out, such as the image, audio and video media-type sets, stays unset unless a later layer sets it.
+"""
 
 
 ModelProfileSpec: TypeAlias = ModelProfile | Callable[['ModelProfile'], 'ModelProfile']

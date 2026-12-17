@@ -309,6 +309,14 @@ For native audio or video output, configure
 [`FilePart`][pydantic_ai.messages.FilePart]s through the [direct model API](../direct.md).
 The typed generation configuration also exposes voice selection, transcription and video task controls.
 
+### Interactions mid-conversation system prompts
+
+On Gemini 4 Neon and Gemini 4 Hydrogen on the Gemini API, [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) that comes right before the user's message as a native `system_input` step. The standing system prompt and instructions stay in `system_instruction`, and the step carries the change, with no `<system>` block and no announcement for it, so the prompt cache holds.
+
+A system prompt that comes next to a tool result goes out as a `<system>` block with the usual announcement and notes, and applies from the next model call. This is decided by the model's [`supports_system_prompts_before_user_turn`][pydantic_ai.profiles.ModelProfile.supports_system_prompts_before_user_turn] profile flag, so you don't need to do anything. On Google Cloud the flag is off, because nothing verifies the step there, so every mid-conversation system prompt goes out as a `<system>` block.
+
+Measured 2026-12-04 on gemini-4-hydrogen and gemini-4-neon (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and on steering after a tool result; sending native steps keeps the prompt cache.
+
 ### Interactions file inputs and outputs
 
 Video inputs support YouTube URLs, `vendor_metadata` keys `start_offset`, `end_offset` and `fps`, and
@@ -425,13 +433,13 @@ agent = Agent(model)
 
 This passes the options through to the SDK's [`HttpOptions.retry_options`](https://googleapis.github.io/python-genai/genai.html#genai.types.HttpOptions.retry_options). [`ModelSettings['max_retries']`](../retries.md#setting-the-sdk-retry-count-per-request) overrides the number of attempts for a model, agent or run, keeping the delays and status codes set here, or the SDK's defaults (a first delay of one second; status 408, 429, 500, 502, 503 and 504) when `retry_options` isn't set. See the [Vertex AI retry strategy documentation](https://cloud.google.com/vertex-ai/generative-ai/docs/retry-strategy) for guidance on choosing values.
 
-When a Google error carries no `retry-after-ms` or `Retry-After` header, [`ModelAPIError.retry_after`][pydantic_ai.exceptions.ModelAPIError.retry_after] is read from the `google.rpc.RetryInfo` detail in its body, including for an error chunk inside a stream and for a status a [retrying transport](../retries.md#error-handling) gave up on. [Temporal](../durable_execution/temporal.md) waits that long before retrying a model activity, and you can use it in your own backoff ([Retries](../retries.md#transport-retries)). The SDK's `retry_options` above and [`wait_retry_after`](../retries.md#wait_retry_after) read only headers.
+When a Google error carries no `retry-after-ms` or `Retry-After` header, [`ModelAPIError.retry_after`][pydantic_ai.exceptions.ModelAPIError.retry_after] is read from the `google.rpc.RetryInfo` detail in its body, including for an error chunk inside a stream and for a status a [retrying transport](../retries.md#error-handling) gave up on. [Temporal](../harness/temporal.md) waits that long before retrying a model activity, and you can use it in your own backoff ([Retries](../retries.md#transport-retries)). The SDK's `retry_options` above and [`wait_retry_after`](../retries.md#wait_retry_after) read only headers.
 
 ## Document, Image, Audio, and Video Input
 
 `GoogleModel` supports multi-modal input, including documents, images, audio, and video.
 
-Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF and BMP images. On Google Cloud it also reads TIFF, which the Gemini API rejects. Gemini 2.5 models don't read Word or Excel documents; Gemini 3 models do. A file of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance).
+Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF and BMP images. It also reads TIFF on Google Cloud and, for Gemini 3 models, on the Gemini API; Gemini 2.5 rejects TIFF there, and older models weren't checked. Gemini 2.5 models don't read Word or Excel documents; Gemini 3 models do. A file of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance).
 
 YouTube video URLs can be passed directly to Google models:
 
@@ -833,10 +841,10 @@ decode is one model request:
   `max_retries=2`, such an error goes on the wire 12 times.
 - The SDK resumes a dropped stream from its last continuation token. If output was streamed after that token, the
   model request fails as above instead, since the resumed request would repeat that output.
-- On [Temporal](../durable_execution/temporal.md#activity-configuration), the whole long decode runs in one model
+- On [Temporal](../harness/temporal.md#activity-configuration), the whole long decode runs in one model
   request activity, so its `start_to_close_timeout` must cover every request. A retried activity starts the response
   over. The merged response is the activity's one result, so a very long output can exceed Temporal's
-  [payload limit](../durable_execution/temporal.md#large-payloads).
+  [payload limit](../harness/temporal.md#large-payloads).
 
 Without `max_tokens`, Google's default output limit applies, and a response that reaches it ends with
 `finish_reason='length'`.

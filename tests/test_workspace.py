@@ -33,6 +33,8 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import (
     Authority,
+    BinaryContent,
+    BinaryImage,
     FunctionToolResultEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -116,6 +118,52 @@ async def test_wrapper_overrides_apply_to_text_writes():
     await workspace.write_text('file.txt', 'outer')
     assert writes == [('file.txt', b'outer')]
     assert backend.files == {}
+
+
+async def test_read_file_types_the_content_by_extension() -> None:
+    """In-memory fake workspace: no provider request, so nothing to record."""
+    workspace = Workspace(
+        FakeWorkspace(
+            'read-file',
+            {'/workspace/out/chart.png': b'png', '/workspace/report.xlsx': b'xlsx', '/workspace/blob': b'raw'},
+        )
+    )
+
+    assert await workspace.read_file('out/chart.png') == BinaryImage(data=b'png', media_type='image/png')
+    assert await workspace.read_file('/workspace/report.xlsx') == BinaryContent(
+        data=b'xlsx', media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    )
+    assert await workspace.read_file('blob') == BinaryContent(data=b'raw', media_type='application/octet-stream')
+
+
+async def test_read_file_reads_through_wrapper_overrides() -> None:
+    """In-memory fake workspace: no provider request, so nothing to record."""
+
+    class ReadingWrapper(WrapperWorkspace):
+        async def read_bytes(self, path: str) -> bytes:
+            return b'outer'
+
+    workspace = ReadingWrapper(Workspace(FakeWorkspace('wrapper', {'/workspace/notes.md': b'inner'})))
+    assert await workspace.read_file('notes.md') == BinaryContent(data=b'outer', media_type='text/markdown')
+
+
+async def test_read_file_gets_a_file_out_after_the_run() -> None:
+    """`FunctionModel` run on a fake workspace: no provider request, so nothing to record."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('plot', {})])
+        return ModelResponse(parts=[TextPart('[Download the chart](sandbox:/workspace/chart.png)')])
+
+    agent = Agent(FunctionModel(model), capabilities=[WorkspaceCapability()])
+
+    @agent.tool
+    async def plot(ctx: RunContext) -> str:
+        await ctx.workspace.write_bytes('chart.png', b'png')
+        return 'Saved chart.png'
+
+    result = await agent.run('Plot it.')
+    assert await result.workspace.read_file('/workspace/chart.png') == BinaryImage(data=b'png', media_type='image/png')
 
 
 async def test_stacked_wrappers_preserve_delegation_identity_and_refs():
@@ -537,7 +585,7 @@ async def test_backend_with_part_of_the_filesystem_protocol_names_what_it_lacks(
             return None  # pragma: no cover
 
         async def working_dir(self) -> str:
-            return '/workspace'  # pragma: no cover
+            return '/workspace'
 
         async def read_bytes(self, path: str) -> bytes:
             raise NotImplementedError
@@ -1420,6 +1468,54 @@ async def test_the_result_carries_the_workspace_the_run_used() -> None:
     assert second.workspace is result.workspace
     assert capability.refs == [None]
     assert capability.backend.create_calls == 1
+
+
+async def test_a_run_has_its_workspace_before_the_first_request() -> None:
+    """`agent_run.workspace` is the run's workspace from the start: the one tools then see and the result carries.
+
+    Not a VCR test: the claim is about the fake workspace's lazy creation and object identity, not any provider
+    exchange, so no cassette is involved.
+    """
+    capability = WorkspaceCapability()
+    observed: list[Workspace] = []
+    agent = Agent(_tool_call_model(), capabilities=[capability])
+
+    @agent.tool
+    async def probe(ctx: RunContext[object]) -> str:
+        observed.append(ctx.workspace)
+        return (await ctx.workspace.run(['true'])).stdout
+
+    async with agent.iter('go') as agent_run:
+        workspace = agent_run.workspace
+        # Chosen, but nothing created yet: the first operation creates the environment.
+        assert workspace.ref is None
+        assert capability.backend.create_calls == 0
+        async for _ in agent_run:
+            pass
+
+    assert len(observed) == 1
+    assert observed[0] is workspace
+    assert agent_run.result is not None
+    assert agent_run.result.workspace is workspace
+    assert workspace.ref == WorkspaceRef(provider='fake', id='fake-capability')
+
+
+async def test_a_run_without_a_workspace_has_its_placeholder_from_the_start() -> None:
+    """A run that chooses no workspace has the unattached placeholder, the same one its result carries.
+
+    Not a VCR test: it checks which workspace object the run holds, with no provider exchange.
+    """
+    agent = Agent(TestModel())
+
+    async with agent.iter('go') as agent_run:
+        workspace = agent_run.workspace
+        assert not workspace.attached
+        assert isinstance(workspace.backend, UnavailableWorkspace)
+        async for _ in agent_run:
+            pass
+
+    assert agent_run.result is not None
+    assert agent_run.result.workspace is workspace
 
 
 async def test_workspace_ref_is_persisted_and_reused_from_agent_history() -> None:

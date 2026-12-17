@@ -299,6 +299,19 @@ def test_retry_recovers_from_an_incomplete_stream(
     assert json.loads((detection_dir / 'detection_result.json').read_text()) == CLEAN
 
 
+def test_default_chain_starts_detection_on_refuseless(detection_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the Refuseless key and no configured chain, detection starts on Refuseless."""
+    monkeypatch.setenv('REFUSELESS_API_KEY', 'refuseless-key')
+    invoked = answer(monkeypatch, 'THREAT_DETECTION_RESULT:' + json.dumps(CLEAN))
+
+    gh_aw_opencode_detect.main()
+
+    (refuseless,) = invoked
+    assert isinstance(refuseless['args'], list)
+    assert refuseless['args'][4] == 'refuseless/deepseek-v4.1-flash-fast'
+    assert json.loads((detection_dir / 'detection_result.json').read_text()) == CLEAN
+
+
 def test_go_refusal_runs_detection_on_refuseless(detection_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Detection that Go refused before its first step runs on Refuseless within the same attempt and deadline."""
     monkeypatch.setenv('REFUSELESS_API_KEY', 'refuseless-key')

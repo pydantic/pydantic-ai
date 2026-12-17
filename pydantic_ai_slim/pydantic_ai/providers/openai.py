@@ -13,8 +13,9 @@ from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
 from pydantic_ai.profiles.meta import _is_muse_model  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.profiles.openai import (
-    _GPT_6_2_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     _GPT_6_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _RESPONSES_AUDIO_INPUT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     OpenAIJsonSchemaTransformer,
     OpenAIModelProfile,
     # Keep the provider-specific specialization private; the provider only selects it.
@@ -54,6 +55,9 @@ class OpenAIProvider(_OpenAISDKProvider):
     [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider].
     See [OpenAI-compatible models](https://pydantic.dev/docs/ai/models/openai/#openai-compatible-models).
     """
+
+    # Not read through `credential_from_env()`: the OpenAI SDK reads the variable itself, as it always has.
+    credential_env_vars = ('OPENAI_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -105,6 +109,12 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # WebP (checked live with `gpt-5-mini` on Chat Completions and Responses, 2026-11-04). Set here
                 # rather than in `openai_model_profile`, which OpenAI-compatible servers that read more types share.
                 supported_image_media_types=KNOWN_IMAGE_MEDIA_TYPES,
+                # A `system` message after a tool result is accepted and followed on Chat Completions and Responses
+                # (checked live with `gpt-4.1-mini` and `gpt-6.1-terra`, 2026-11-23). Set here rather than in
+                # `openai_model_profile`, which OpenAI-compatible endpoints share, and strict ones reject a
+                # mid-conversation `system` message with a 400 (https://github.com/pydantic/pydantic-ai/issues/14135).
+                # gpt-oss and GPT-6.1 Sol keep the `<system>` blocks their own profile asks for (see `openai_model_profile`).
+                supports_inline_system_prompts=profile.get('supports_inline_system_prompts') is not False,
                 # Fine-tuned models keep the conservative string-bound behavior.
                 json_schema_transformer=(
                     OpenAIJsonSchemaTransformer if model_name.startswith('ft:') else _OpenAIJsonSchemaTransformer
@@ -151,24 +161,29 @@ class OpenAIProvider(_OpenAISDKProvider):
                 ),
                 # Only OpenAI's audio models (`gpt-audio*`, `gpt-4o-audio-preview`, `gpt-4o-mini-audio-preview`) take
                 # `input_audio` on Chat Completions; the others reject it with a 400, so a tool-returned audio file
-                # would end the run instead of becoming a note. Responses takes no audio input on any model, which
-                # `OpenAIResponsesModel` already declares. Set here rather than in `openai_model_profile`, which is
-                # the fallback for unknown models on OpenAI-compatible endpoints, some of which serve audio models.
+                # would end the run instead of becoming a note. Set here rather than in `openai_model_profile`, which
+                # is the fallback for unknown models on OpenAI-compatible endpoints, some of which serve audio models.
                 # https://developers.openai.com/api/docs/guides/audio
                 supports_audio_file_input='audio' in model_name,
+                # On Responses, only GPT-6.3 Astra takes `input_audio` (live-verified 2026-12-12; GPT-6.2 and GPT-5.6
+                # answer "Audio input is not supported by this model").
+                # https://developers.openai.com/api/docs/guides/audio-understanding
+                openai_responses_supports_audio_input=model_name.startswith(_RESPONSES_AUDIO_INPUT_MODEL_PREFIXES),
                 # Measured live: every model from `gpt-4o-mini` through `gpt-5.5` rejects a `tool_choice` naming a tool
                 # that only an `additional_tools` item declares, and GPT-5.6 and GPT-6 accept it. Those are the models
                 # with explicit cache breakpoints. Set here with `tool_addition_mode`, since the item is first-party.
                 openai_responses_tool_choice_accepts_additional_tools=bool(
                     profile.get('openai_supports_prompt_cache_breakpoints')
                 ),
-                # `gpt-6.2-sol` and `gpt-6.2-astra` put the top-level `instructions` after `input` and bill them at
-                # the uncached rate, and OpenAI recommends leading input messages for reusable instructions
+                # `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra` put the top-level `instructions` after `input`
+                # and bill them at the uncached rate, and OpenAI recommends leading input messages for reusable instructions
                 # (measured live: https://github.com/pydantic/pydantic-ai/pull/14095). Set here rather than in
                 # `openai_model_profile` because OpenAI-compatible endpoints that share it may render instructions
                 # differently.
                 # https://developers.openai.com/api/docs/guides/latest-model
-                openai_responses_stable_instructions_as_input=model_name.startswith(_GPT_6_2_MODEL_PREFIXES),
+                openai_responses_stable_instructions_as_input=model_name.startswith(
+                    _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES
+                ),
                 # GPT-5.6 and later, the models with explicit cache breakpoints, accept `reasoning.effort='max'`
                 # (verified live). Set here rather than in `openai_model_profile` because `max` is unverified on
                 # the OpenAI-compatible endpoints that share it.

@@ -172,7 +172,7 @@ async def _run_search(
     result = await agent.run(
         'recall',
         conversation_id=host.conversation.conversation_id,
-        capabilities=[*loaded.capabilities, LocalWorkspace(host.workspace)],
+        capabilities=[*loaded.capabilities, LocalWorkspace(host.directory)],
     )
     [tool_return] = [
         part
@@ -205,7 +205,7 @@ def _coder_host(
         settings=settings,
         conversation=transcript,
         sessions=sessions,
-        workspace=lambda: workspace,
+        directory=lambda: workspace,
     )
 
 
@@ -819,7 +819,7 @@ async def test_step_cache_stays_bounded_across_uncompacted_turns_and_new_convers
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Cumulative per-run histories don't pile up in the source across searches and `/new`."""
-    monkeypatch.setattr(coder_recall, '_STEP_CACHE_MAX_MESSAGES', 50)
+    monkeypatch.setattr(coder_recall, '_CACHE_MAX_MESSAGES', 50)
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
     repo = _init_repo(tmp_path / 'repo')
@@ -1030,9 +1030,9 @@ async def test_real_sessions_catalog_searches_without_triggering_namer_backfill(
         sessions.close()
 
 
-async def test_session_recall_setting_disables_tool_when_false(tmp_path: Path) -> None:
-    """`CoderSettings.session_recall` defaults to `True`; setting it to `False` omits `search_conversation_history`."""
-    assert CoderSettings().session_recall is True
+async def test_conversation_search_setting_disables_tool_when_false(tmp_path: Path) -> None:
+    """`CoderSettings.conversation_search` defaults to `True`; saving `session_recall: false` omits `search_conversation_history`."""
+    assert CoderSettings().conversation_search is True
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
     catalog = _StoreCatalog(store)
@@ -1172,3 +1172,21 @@ async def test_step_store_without_sessions_uses_conversation_scope_and_stock_age
     assert 'search_conversation_history' not in {
         tool.name for tool in stock_model.last_model_request_parameters.function_tools
     }
+
+
+async def test_saved_history_cache_stays_within_its_message_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: the cache's message budget is internal memory behavior that no provider exchange shows."""
+    monkeypatch.setattr(coder_recall, '_CACHE_MAX_MESSAGES', 10)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    repo = _init_repo(tmp_path / 'repo')
+    source = RepoHistorySource(
+        step_store=None, sessions=_StoreCatalog(store), workspace=lambda: repo, conversation_id=lambda: 'current'
+    )
+    for n in range(5):
+        history = [message for turn in range(4) for message in _exchange(f'conv-{n}-{turn}', 'ok')]
+        await store.save(summary=ConversationSummary(id=f'conv-{n}', workspace=str(repo)), messages=history)
+    assert len(await _search(source)) == 5
+    cached = source._saved_cache.values()  # pyright: ignore[reportPrivateUsage]
+    assert 0 < sum(len(messages) for _, messages in cached) <= 10

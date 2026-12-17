@@ -68,6 +68,36 @@ class TestShellOnWindows:
         assert results[2] == '[1 matching line in 1 file]\napp.py:1:def main():'
         assert results[3].startswith('[app.py | 2 lines]')
 
+    @pytest.mark.parametrize('command, code', [('exit 3', 3), ("throw 'boom'", 1)])
+    async def test_a_failing_foreground_command_reports_its_exit_code(
+        self, project: Path, command: str, code: int
+    ) -> None:
+        """The exit code comes from the launcher's own exit status, so a failing command is never reported as a pass."""
+        output = await call_tool(
+            [Shell[None](tools=['shell']), WindowsWorkspace[None](project)], 'shell', {'command': command}
+        )
+        assert output.endswith(f'"exit_code": {code}}}')
+
+    async def test_a_foreground_command_still_running_at_the_timeout_reports_no_exit_code(self, project: Path) -> None:
+        output = await call_tool(
+            [Shell[None](tools=['shell']), WindowsWorkspace[None](project)],
+            'shell',
+            {'command': 'Start-Sleep -Seconds 5', 'timeout': 0.5},
+        )
+        assert output.endswith('"exit_code": null}')
+
+    async def test_a_foreground_command_cannot_replace_the_supervisor_script(self, project: Path) -> None:
+        """The launcher holds the job's scripts open while it waits, so the command cannot swap the supervisor."""
+        command = (
+            '$f = Get-ChildItem -Path .pydantic-ai-harness/shell -Recurse -Filter supervisor.ps1 | Select-Object -First 1; '
+            "if (-not $f) { 'missing' } else { "
+            "try { Set-Content -LiteralPath $f.FullName -Value 'exit 0' -ErrorAction Stop; 'swapped' } catch { 'refused' } }"
+        )
+        output = await call_tool(
+            [Shell[None](tools=['shell']), WindowsWorkspace[None](project)], 'shell', {'command': command}
+        )
+        assert 'refused' in output and 'swapped' not in output and 'missing' not in output
+
     async def test_working_dir_brings_a_windows_workspace(self, project: Path) -> None:
         (project / 'app.py').write_bytes(b'x = 1\n')
         results = await call_tools(

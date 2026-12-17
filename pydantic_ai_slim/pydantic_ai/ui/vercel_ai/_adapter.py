@@ -87,8 +87,10 @@ from .._adapter import (
     tool_availability_delta_payload,
     tool_retry_payload,
 )
+from .._event_stream import DEFAULT_KEEPALIVE_INTERVAL
 from .._utils import (
     client_error_text,
+    client_file_error,
     client_view,
     custom_file_identifier,
     get_ui_message_id,
@@ -270,6 +272,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         allow_uploaded_files: bool = False,
         preserve_file_data: bool | None = None,
         allowed_content_types: frozenset[str] | None = DEFAULT_ALLOWED_CONTENT_TYPES,
+        keepalive_interval: float | None = DEFAULT_KEEPALIVE_INTERVAL,
         **kwargs: Any,
     ) -> VercelAIAdapter[AgentDepsT, OutputDataT]:
         """Extends [`from_request`][pydantic_ai.ui.UIAdapter.from_request] with Vercel AI-specific parameters.
@@ -291,6 +294,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             allowed_file_url_force_download=allowed_file_url_force_download,
             allow_uploaded_files=allow_uploaded_files,
             allowed_content_types=allowed_content_types,
+            keepalive_interval=keepalive_interval,
             **kwargs,
         )
 
@@ -330,6 +334,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         allow_uploaded_files: bool = False,
         preserve_file_data: bool | None = None,
         allowed_content_types: frozenset[str] | None = DEFAULT_ALLOWED_CONTENT_TYPES,
+        keepalive_interval: float | None = DEFAULT_KEEPALIVE_INTERVAL,
         **kwargs: Any,
     ) -> Response:
         """Extends [`dispatch_request`][pydantic_ai.ui.UIAdapter.dispatch_request] with Vercel AI-specific parameters.
@@ -369,6 +374,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             allowed_file_url_force_download=allowed_file_url_force_download,
             allow_uploaded_files=allow_uploaded_files,
             allowed_content_types=allowed_content_types,
+            keepalive_interval=keepalive_interval,
             **kwargs,
         )
 
@@ -521,10 +527,11 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             case FileUIPart():
                 try:
                     file = BinaryContent.from_data_uri(part.url)
-                except ValueError as e:  # pragma: no cover
+                except ValueError as e:
                     # We don't yet handle non-data-URI file URLs returned by assistants, as no Pydantic AI models do this.
-                    raise ValueError(
-                        'Vercel AI integration can currently only handle assistant file parts with data URIs.'
+                    raise client_file_error(
+                        f'Vercel AI integration can currently only handle assistant file parts with base64 data URIs: {e}',
+                        part.url,
                     ) from e
                 provider_meta = load_provider_metadata(part.provider_metadata)
                 vendor_metadata = provider_meta.get('vendor_metadata')

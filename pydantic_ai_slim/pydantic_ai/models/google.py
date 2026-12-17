@@ -1552,9 +1552,8 @@ class GoogleModel(Model[Client]):
     ) -> list[ContentDict]:
         """Map a request to user contents, and add its system prompts to `system_parts`."""
         message_parts: list[PartDict] = []
-        # Held back so the split below can't leave framed tool media sharing a `Content` with
-        # a `function_response`, which Gemini reads as model-authored (#4210) — the opposite
-        # of the attribution the framing exists to give it.
+        # Held back so the media stays together after the last `function_response`, rather than
+        # being interleaved between the returns.
         tool_return_media: list[PartDict] = []
 
         for part in _sendable_request_parts(m.parts):
@@ -1582,8 +1581,6 @@ class GoogleModel(Model[Client]):
             # After the last `function_response`, not after every part: a `ToolReturn.content`
             # user part trails the tool returns in the same request, and appending to the end
             # would put the developer's message between a call and the file it produced.
-            # Anywhere earlier and the split below would leave media sharing a `Content` with
-            # a later `function_response`.
             after_last_response = max(i for i, p in enumerate(message_parts) if 'function_response' in p) + 1
             message_parts[after_last_response:after_last_response] = tool_return_media
 
@@ -1974,14 +1971,7 @@ class GeminiStreamedResponse(StreamedResponse):
         elif part.function_call and (computer_call := _map_computer_call(part, self._computer, self.provider_name)):
             yield self._parts_manager.handle_part(vendor_part_id=uuid4(), part=computer_call)
         elif part.function_call:
-            yield from self._parts_manager.handle_tool_call_delta_events(
-                vendor_part_id=uuid4(),
-                tool_name=part.function_call.name,
-                args=part.function_call.args,
-                tool_call_id=part.function_call.id,
-                provider_name=self.provider_name if provider_details else None,
-                provider_details=provider_details,
-            )
+            yield from self._map_function_call(part, provider_details)
         elif part.inline_data is not None:
             yield from self._map_inline_data(part.inline_data, part.thought, provider_details)
         elif part.tool_call:
@@ -2000,15 +1990,30 @@ class GeminiStreamedResponse(StreamedResponse):
             # See the signature-only media-processing comment in `_map_response_part`.
             pass
         else:
-            assert part.function_response is not None, f'Unexpected part: {part}'
+            raise UnexpectedModelBehavior(f'Unsupported response from Gemini: {part!r}')
+
+    def _map_function_call(
+        self, part: Part, provider_details: dict[str, Any] | None
+    ) -> Iterator[ModelResponseStreamEvent]:
+        assert part.function_call is not None
+        if part.function_call.name is None:
+            raise UnexpectedModelBehavior(f'Unsupported response from Gemini: {part!r}')
+        yield from self._parts_manager.handle_tool_call_delta_events(
+            vendor_part_id=uuid4(),
+            tool_name=part.function_call.name,
+            args=part.function_call.args,
+            tool_call_id=part.function_call.id,
+            provider_name=self.provider_name if provider_details else None,
+            provider_details=provider_details,
+        )
 
     def _track_text_run(self, part: Part) -> None:
         # A new request's first text starts a new part, like any text after a non-text part.
         is_text = part.text is not None and not part.thought
         if is_text and (not self._continue_text_run or self._new_request_vendor_part_id is not None):
             self._text_runs.append(_GoogleStreamTextRun(part_id=uuid4()))
-        # Parts that make no part of their own, such as function responses, leave the text run going.
-        if is_text or not (_is_signature_only_part(part) or part.function_response is not None):
+        # Signature-only parts make no part of their own, so they leave the text run going.
+        if is_text or not _is_signature_only_part(part):
             self._continue_text_run = is_text
 
     def _map_text(
@@ -2182,7 +2187,7 @@ def _apply_tool_choice(
 
 
 def _split_function_responses(message_parts: list[PartDict]) -> list[ContentDict]:
-    """Split a request's parts into user contents wherever `function_response` parts give way to other parts.
+    """Split a request's parts into user contents at every boundary between `function_response` parts and other parts.
 
     This works around a Gemini bug where content objects containing functionResponse parts are treated as
     role=model even when role=user is explicitly specified.
@@ -2193,7 +2198,7 @@ def _split_function_responses(message_parts: list[PartDict]) -> list[ContentDict
     contents: list[ContentDict] = []
     content_parts: list[PartDict] = []
     for part in message_parts:
-        if content_parts and 'function_response' in content_parts[-1] and 'function_response' not in part:
+        if content_parts and ('function_response' in content_parts[-1]) != ('function_response' in part):
             contents.append({'role': 'user', 'parts': content_parts})
             content_parts = []
 
@@ -2558,8 +2563,7 @@ def _map_response_part(part: Part, provider_name: str) -> ModelResponsePart | No
         if part.thought:
             return ThinkingPart(content=part.text)
         return TextPart(content=part.text)
-    if part.function_call:
-        assert part.function_call.name is not None
+    if part.function_call and part.function_call.name is not None:
         item = ToolCallPart(tool_name=part.function_call.name, args=part.function_call.args)
         if part.function_call.id is not None:
             item.tool_call_id = part.function_call.id

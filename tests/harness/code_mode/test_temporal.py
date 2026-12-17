@@ -99,6 +99,10 @@ from pydantic_ai_harness.plan_mode import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.harness.code_mode.grpc_relay import serve_monty_relay
+from tests.harness.code_mode.main_recorded_temporal_sequential_call import (
+    MAIN_RECORDED_SEQUENTIAL_CALL_HISTORY,
+    MainRecordedSequentialCallWorkflow,
+)
 from tests.harness.code_mode.stored_sessions import SERVER, stored_session_pool
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -314,6 +318,10 @@ storing_code_mode_agent = _code_mode_agent('storing', CodeMode(monty_sandbox=sto
 not_storing_code_mode_agent = _code_mode_agent(
     'not_storing', CodeMode(id='code', monty_sandbox=partial(stored_session_pool, stores=False))
 )
+limited_storing_code_mode_agent = _code_mode_agent(
+    'limited_storing',
+    CodeMode(id='code', monty_sandbox=stored_session_pool, resource_limits={'max_duration_seconds': 5}),
+)
 
 # Runs that keep the workflow-side path although the server stores sessions.
 workflow_side_code_mode_agents = {
@@ -385,13 +393,13 @@ _CALL_SITE_SNIPPETS = [
     # into. Going over it resets the session, as running out of memory does.
     'import time\nfor _ in range(3):\n    print("x" * 80)\n    time.sleep(0)',
     'n = await add(a=1, b=1)\nn',
-    # A sequential tool, an error raised at a call site, an undefined name, and a mounted file read
-    # each resume the paused call directly instead of deferring it.
+    # An error raised at a call site, an undefined name, and a mounted file read each resume the paused
+    # call directly instead of deferring it. A sequential tool settles at its call but resumes with a future.
     'from pathlib import Path\n'
     'try:\n    add(3, 4)\nexcept TypeError as e:\n    error = str(e)\n'
     'try:\n    missing_name\nexcept NameError:\n    error += " / NameError"\n'
     'line = Path("/tests/stored_sessions.py").read_text().splitlines()[0]\n'
-    'f"{double(n=n)} | {error} | {line}"',
+    'doubled = await double(n=n)\nf"{doubled} | {error} | {line}"',
     'def broken(:',
     # An argument with no JSON form raises at the call site; a result with none comes back as its `repr`.
     'from dataclasses import dataclass\n'
@@ -855,6 +863,7 @@ AGENTS = {
     for agent in [
         storing_code_mode_agent,
         not_storing_code_mode_agent,
+        limited_storing_code_mode_agent,
         *workflow_side_code_mode_agents.values(),
         *call_site_agents.values(),
         refusing_code_mode_agent,
@@ -1462,10 +1471,30 @@ async def test_plan_mode_approved_mid_run_uses_durable_turns_and_replays(client:
         probe.unlink(missing_ok=True)
 
 
+async def test_history_recorded_before_async_sequential_tools_replays_on_the_old_rendering(workflow_id: str) -> None:
+    """A workflow recorded when a `sequential` tool was `def` replays its un-awaited call, which the new rendering rejects.
+
+    The history was recorded on `main` at 2b20c9307237 with `main_recorded_temporal_sequential_call.py`: the snippet
+    `double(n=3)` runs the tool at the call, and `main` records no marker for the change. The gate keeps that path on
+    replay. Without it the type check rejects the bare call, so the replay schedules a model request where the history
+    has the tool's activity.
+    """
+    history = WorkflowHistory.from_json(workflow_id, MAIN_RECORDED_SEQUENTIAL_CALL_HISTORY.read_text())
+    replay = await Replayer(
+        workflows=[MainRecordedSequentialCallWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=_workflow_runner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
 async def test_remote_turns_resume_calls_in_place(
     client: Client, workflow_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Calls resolved at the call site resume the stored snapshot with their result, errors included.
+
+    A sequential tool is the exception: it settles at its call and resumes with a future, so its result
+    arrives at the `await`, one turn later.
 
     Every snippet returns what it returns on the workflow-side path, which a `CodeMode` without `id`
     takes, except for an argument with no JSON form, which raises `TypeError` at the call site.
@@ -1515,15 +1544,16 @@ async def test_remote_turns_resume_calls_in_place(
         # Each sleep ends a turn; the third turn's print goes over the cap.
         *['model_request', 'monty_turn', 'monty_turn', 'monty_turn'],
         *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn'],
-        *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn'],
+        # `double` is sequential: it resumes with a settled future, whose `await` takes one more turn.
+        *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn', 'monty_turn'],
         *['model_request', 'monty_turn'],
         *['model_request', 'monty_turn'],
         *['model_request', 'monty_turn', 'monty_turn', 'call_tool', 'monty_turn'],
         *['monty_turn', 'call_tool', 'monty_turn'],
         # The non-UTF-8 argument fails before the tool's activity starts.
         *['model_request', 'monty_turn', 'monty_turn', 'monty_turn'],
-        # Three sleeps use the session's last pauses, and the fourth goes over `max_suspensions`.
-        *['model_request', 'monty_turn', 'monty_turn', 'monty_turn', 'monty_turn', 'model_request'],
+        # Two sleeps use the session's last pauses, and the third goes over `max_suspensions`.
+        *['model_request', 'monty_turn', 'monty_turn', 'monty_turn', 'model_request'],
     ]
 
 
@@ -1758,6 +1788,63 @@ async def test_remote_turns_stay_in_the_workflow_under_temporal_agent(client: Cl
     assert output == 'done: 70'
     history = await _history(client, workflow_id)
     assert 'monty_turn' not in _activity_types(history)
+
+
+with warnings.catch_warnings():
+    warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
+    legacy_limited_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+        Agent(
+            FunctionModel(_code_mode_model),
+            name='code_mode_temporal_legacy_limited_agent',
+            toolsets=[FunctionToolset(tools=[add], id='math')],
+            capabilities=[CodeMode(id='code', resource_limits={'max_duration_seconds': 5})],
+        ),
+        activity_config=BASE_ACTIVITY_CONFIG,
+    )
+
+
+@workflow.defn
+class LegacyLimitedWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        result = await legacy_limited_agent.run('Calculate 3 + 4')
+        return result.output
+
+
+async def test_ignored_time_limit_warns_under_temporal_agent(client: Client, workflow_id: str) -> None:
+    """The deprecated `TemporalAgent` attaches no durability capability, yet its workflow drops the limit and says so.
+
+    The warning names the engine and what it calls its code as Temporal's spec declares them, as under
+    `TemporalDurability`.
+    """
+    spec = TemporalDurability.engine_spec
+    message = (
+        f'`max_duration_seconds` is ignored under {re.escape(spec.engine_name)}: '
+        f'Code Mode runs in {re.escape(spec.durable_container_noun)} code there'
+    )
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[LegacyLimitedWorkflow],
+        activities=legacy_limited_agent.temporal_activities,
+        workflow_runner=_workflow_runner(),
+    ):
+        with pytest.warns(UserWarning, match=message):
+            await client.execute_workflow(
+                LegacyLimitedWorkflow.run,
+                id=workflow_id,
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+
+
+async def test_time_limit_kept_by_turns_that_run_as_activities_does_not_warn(client: Client, workflow_id: str) -> None:
+    """Turns run in activities, where `max_duration_seconds` applies, so the limit is kept and the run stays silent.
+
+    The suite turns warnings into errors, so a warning that the limit is ignored would fail this test.
+    """
+    assert await _run(client, workflow_id, limited_storing_code_mode_agent) == 'done: 70'
+    assert 'monty_turn' in _activity_types(await _history(client, workflow_id))
 
 
 async def test_remote_turns_refuse_results_too_large_for_one_turn(

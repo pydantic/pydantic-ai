@@ -168,6 +168,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'cdp-browser.md',
         'compaction.md',
         'computer-use.md',
+        'dbos.md',
         'deny-unanswered.md',
         'detect-loops.md',
         'firecrawl-search.md',
@@ -177,10 +178,12 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'peers.md',
         'permissions.md',
         'plan-mode.md',
+        'prefect.md',
         'report-remaining-budget.md',
         'report-tool-errors.md',
         'skills.md',
         'smart-search.md',
+        'temporal.md',
         'timers.md',
         'tool-budgets.md',
         'wrap-up-at-limits.md',
@@ -967,6 +970,8 @@ class MockMCPServer(AbstractToolset[Any]):
 
 
 text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
+    # docs/agent.md
+    'Find and fix the failing tests.': 'Fixed the two failing tests in `test_parser.py`.',
     'Write to me at [email].': 'I will.',
     # docs/models/openai.md
     'Where is order 1234?': 'Order 1234 shipped yesterday and arrives on Friday.',

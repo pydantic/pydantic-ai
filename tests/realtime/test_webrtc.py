@@ -1252,3 +1252,26 @@ def test_chaining_a_hang_up_error_never_repeats_or_loops() -> None:
     looped.__context__, inner.__context__ = inner, looped
     _chain_context(looped, session_error)
     assert looped.__context__ is inner and inner.__context__ is looped
+
+
+async def test_azure_hang_up_redacts_echoed_header_value() -> None:
+    """The HTTP client echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+    Not a VCR test: a cassette can't replay a raised exception, so a mock transport raises it.
+    """
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    provider = AzureProvider(
+        azure_endpoint='https://example.openai.azure.com/openai/v1',
+        api_key='k',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    )
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await AzureRealtimeModel('gpt-realtime', provider=provider).hang_up(
+            WebRTCSession(provider_name='azure', session_id='rtc_x')
+        )
+
+    assert exc_info.value.message == "Illegal header value '[redacted]'"
+    assert isinstance(exc_info.value.__cause__, httpx2.LocalProtocolError)

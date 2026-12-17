@@ -87,7 +87,7 @@ with try_import() as cohere_imports_successful:
 
 with try_import() as bedrock_imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
-    from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
+    from botocore.exceptions import ClientError, EndpointConnectionError, HTTPClientError, ReadTimeoutError
     from urllib3 import HTTPResponse
 
     from pydantic_ai.embeddings.bedrock import (
@@ -1704,6 +1704,22 @@ class TestBedrock:
                 await model.embed(['test'], input_type='query')
         assert exc_info.value.__cause__ is error
 
+    async def test_transport_error_redacts_echoed_header_value(self, bedrock_provider: BedrockProvider):
+        """`http.client` echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+        Not a VCR test: a cassette can't replay a botocore error raised before any request, so `invoke_model` is patched.
+        """
+        model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
+        error = HTTPClientError(error=ValueError("Invalid header value b'Bearer sk-SECRET-KEY-1234\\n'"))
+
+        with patch.object(model.client, 'invoke_model', side_effect=error):
+            with pytest.raises(ModelConnectionError) as exc_info:
+                await model.embed(['test'], input_type='query')
+        assert (
+            exc_info.value.message == "An HTTP Client raised an unhandled exception: Invalid header value '[redacted]'"
+        )
+        assert exc_info.value.__cause__ is error
+
     async def test_count_tokens_not_implemented(self, bedrock_provider: BedrockProvider):
         """Test that count_tokens raises NotImplementedError (Bedrock doesn't support it)."""
         model = BedrockEmbeddingModel('amazon.titan-embed-text-v2:0', provider=bedrock_provider)
@@ -2341,38 +2357,40 @@ class TestCloudflare:
         assert body['model'] == model_name
 
 
+def _load_stsb_bert_tiny_model():
+    from sentence_transformers import SentenceTransformer
+
+    # The pinned commit revision lets huggingface_hub serve every model file
+    # straight from a warm cache without revalidating it against the Hub.
+    # Construction still fires a few metadata requests (model card, repo tree,
+    # adapter probe); those tolerate Hub HTTP errors, and connection-level
+    # failures fall through to the skip below. CI warms the cache out-of-band
+    # (see ci.yml); a cold cache downloads the model here on first use.
+    try:
+        model = SentenceTransformer(STSB_BERT_TINY_MODEL, revision=STSB_BERT_TINY_REVISION)
+    except (OSError, RuntimeError, httpx.HTTPError) as e:
+        # Skip only when the Hub is unavailable (see `_hf_hub_unavailable`) so a
+        # HF outage never reds the whole suite; anything else (bad pin, auth
+        # problem, corrupt cache, dependency mismatch) fails loudly.
+        if not _hf_hub_unavailable(e):
+            raise
+        pytest.skip(f'sentence-transformers test model unavailable (HF Hub): {e}')
+    # If the model card didn't load, `model_id` is unset and the model reports
+    # its name as 'unknown'. Set it explicitly so the reported name is
+    # deterministic (a no-op when the card did load).
+    model.model_card_data.model_id = STSB_BERT_TINY_MODEL
+    model.model_card_data.generate_widget_examples = False  # Disable widget examples generation for testing
+    return model
+
+
+@pytest.fixture(scope='session')
+def stsb_bert_tiny_model():
+    return _load_stsb_bert_tiny_model()
+
+
 @pytest.mark.skipif(not sentence_transformers_installed, reason='SentenceTransformers not installed')
 @pytest.mark.usefixtures('sentence_transformers_imported')
 class TestSentenceTransformers:
-    def _load_stsb_bert_tiny_model(self):
-        from sentence_transformers import SentenceTransformer
-
-        # The pinned commit revision lets huggingface_hub serve every model file
-        # straight from a warm cache without revalidating it against the Hub.
-        # Construction still fires a few metadata requests (model card, repo tree,
-        # adapter probe); those tolerate Hub HTTP errors, and connection-level
-        # failures fall through to the skip below. CI warms the cache out-of-band
-        # (see ci.yml); a cold cache downloads the model here on first use.
-        try:
-            model = SentenceTransformer(STSB_BERT_TINY_MODEL, revision=STSB_BERT_TINY_REVISION)
-        except (OSError, RuntimeError, httpx.HTTPError) as e:
-            # Skip only when the Hub is unavailable (see `_hf_hub_unavailable`) so a
-            # HF outage never reds the whole suite; anything else (bad pin, auth
-            # problem, corrupt cache, dependency mismatch) fails loudly.
-            if not _hf_hub_unavailable(e):
-                raise
-            pytest.skip(f'sentence-transformers test model unavailable (HF Hub): {e}')
-        # If the model card didn't load, `model_id` is unset and the model reports
-        # its name as 'unknown'. Set it explicitly so the reported name is
-        # deterministic (a no-op when the card did load).
-        model.model_card_data.model_id = STSB_BERT_TINY_MODEL
-        model.model_card_data.generate_widget_examples = False  # Disable widget examples generation for testing
-        return model
-
-    @pytest.fixture(scope='session')
-    def stsb_bert_tiny_model(self):
-        return self._load_stsb_bert_tiny_model()
-
     def test_model_unavailable(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(
             'sentence_transformers.SentenceTransformer', MagicMock(side_effect=httpx.ConnectTimeout('offline'))
@@ -2381,8 +2399,21 @@ class TestSentenceTransformers:
         monkeypatch.setattr(pytest, 'skip', skip)
 
         with pytest.raises(RuntimeError, match='skipped'):
-            self._load_stsb_bert_tiny_model()
+            _load_stsb_bert_tiny_model()
         skip.assert_called_once_with('sentence-transformers test model unavailable (HF Hub): offline')
+
+    def test_model_load_failure_is_not_a_skip(self, monkeypatch: pytest.MonkeyPatch):
+        """The model load is local, so there is no provider request to record: patching `SentenceTransformer` is the only way to reach the re-raise branch."""
+        monkeypatch.setattr(
+            'sentence_transformers.SentenceTransformer', MagicMock(side_effect=OSError('Unable to load weights'))
+        )
+
+        skip = MagicMock(side_effect=AssertionError('a load failure must not skip'))
+        monkeypatch.setattr(pytest, 'skip', skip)
+
+        with pytest.raises(OSError, match='Unable to load weights'):
+            _load_stsb_bert_tiny_model()
+        skip.assert_not_called()
 
     @pytest.fixture
     def embedder(self, stsb_bert_tiny_model: Any) -> Embedder:

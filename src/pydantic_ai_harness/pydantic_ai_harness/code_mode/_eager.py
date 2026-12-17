@@ -16,6 +16,7 @@ from pydantic_ai.in_flight import InFlightWork
 from pydantic_ai.messages import AgentStreamEvent, PartDeltaEvent, PartStartEvent, ToolCallPart, ToolCallPartDelta
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets.abstract import ToolsetTool
+from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
 
 from ._parts import RUN_CODE_TOOL_NAME
 from ._streaming import (
@@ -279,8 +280,17 @@ class EagerCoordinator(Generic[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         executor: EagerCodeModeToolset[AgentDepsT],
     ) -> None:
-        """Feed a streamed call's queued statements in program order."""
+        """Feed a streamed call's queued statements in program order.
+
+        Nothing is fed before a parallel `InputGuardrail` has allowed the prompt: a statement can write
+        to a mount or call `os_access` without going through a tool. Without the verdict the queued
+        statements go back to the tail, which normal dispatch runs only after the guard allowed it.
+        """
         try:
+            if not await input_guardrails_allow(ctx):
+                call.halted = True
+                self.drop_queued(call)
+                return
             while call.queue and call.error is None:
                 source = call.queue.popleft()
                 feed_ctx = replace(ctx, tool_call_id=call.tool_call_id, tool_name=RUN_CODE_TOOL_NAME)

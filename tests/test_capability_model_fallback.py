@@ -6,7 +6,9 @@ The attempt loop it drives (`prepare_model_request`, `RetryModelRequest`) is tes
 These are offline tests with `FunctionModel` rather than recorded requests to providers: which model is attempted
 next, and what each attempt is sent and records, doesn't depend on the provider, and scripted models can fail, reject
 or suspend on cue. A few read internals no request shows, such as a model's provider name, the post-compaction window
-tool dispatch uses, and a run's cancellation.
+tool dispatch uses, and a run's cancellation. The exception is
+`test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_models`, which replays one recorded OpenAI
+(`gpt-5.6-sol`) stream to show that a real provider's streamed response is judged and followed in the same order.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, cast, get_args
+from typing import Any, Literal, cast, get_args
 
 import anyio
 import pytest
@@ -31,7 +33,9 @@ from pydantic_ai import (
     Agent,
     AgentInstructionSource,
     AgentRunResult,
+    AgentRunResultEvent,
     AgentStreamEvent,
+    FinalResultEvent,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionId,
@@ -39,7 +43,10 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseRejectedEvent,
     NativeOutput,
+    PartEndEvent,
+    PartStartEvent,
     PendingModelResponse,
     RunContext,
     TextPart,
@@ -50,7 +57,7 @@ from pydantic_ai import (
     exceptions,
     messages as _messages,
 )
-from pydantic_ai._fallback import FALLBACK_MODEL_PIN_KEY, SpecModelError, stamp_continuation_pin
+from pydantic_ai._fallback import FALLBACK_MODEL_PIN_KEY, SpecFallbackError, SpecModelError, stamp_continuation_pin
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -65,7 +72,8 @@ from pydantic_ai.capabilities import (
     WrapModelRequestHandler,
     WrapperCapability,
 )
-from pydantic_ai.capabilities.model_fallback import _SpecFallbackError  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.capabilities.conformance import CALLS
+from pydantic_ai.durable_exec import conformance as durable_conformance
 from pydantic_ai.exceptions import (
     ContentFilterError,
     FallbackExceptionGroup,
@@ -114,12 +122,17 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
 from .batch_utils import FAST_BATCH_SETTINGS, FailingBatchTestModel, SlowBatchTestModel
-from .conftest import try_import
+from .conftest import IsDatetime, IsInstance, IsStr, try_import
 from .continuation_utils import ScriptedContinuationModel, StreamSegment
 from .model_lifecycle_utils import LifecycleTrackingModel
+from .rejected_response_utils import CompletedStreamModel
 
 with try_import() as logfire_imports_successful:
     from logfire.testing import CaptureLogfire
+
+with try_import() as openai_imports_successful:
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.providers.openai import OpenAIProvider
 
 
 def failure(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -513,6 +526,118 @@ async def test_a_task_cancelled_while_its_stream_is_primed_closes_what_priming_o
         ('ModelRequest', 'complete'),
         ('ModelResponse', 'interrupted'),
     ]
+
+
+@pytest.mark.parametrize('stop', ['cancel_task', 'cancel_run'])
+async def test_a_run_stopped_while_the_next_attempt_is_primed_records_what_it_was_billed(stop: str):
+    """Stopping the run while the stream of the attempt after a rejected response is primed keeps that attempt's usage.
+
+    The rejected response stays out of history, so the attempt that was stopped is the step's only response, recorded
+    as interrupted with what the provider billed for its silent suspended segment, as for a first attempt.
+    """
+
+    async def rejected_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'nope'
+
+    continuing = asyncio.Event()
+    agent = Agent(
+        FunctionModel(stream_function=rejected_stream, model_name='primary'),
+        capabilities=[ModelFallback(_SilentlySuspendsThenHangs(continuing), fallback_on=reject_nope)],
+    )
+    contexts: list[RunContext[object]] = []
+
+    @agent.instructions
+    def capture_context(ctx: RunContext[object]) -> None:
+        contexts.append(ctx)
+
+    async def consume(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        [event async for event in events]
+
+    usage = RunUsage()
+    run = asyncio.create_task(agent.run('x', usage=usage, event_stream_handler=consume))
+    await continuing.wait()
+    if stop == 'cancel_task':
+        run.cancel()
+    else:
+        contexts[-1].cancel()
+    with pytest.raises((asyncio.CancelledError, RunCancelled)) as exc_info:
+        await run
+    stopped = (
+        RunCancelled.from_cancellation(exc_info.value)
+        if isinstance(exc_info.value, asyncio.CancelledError)
+        else exc_info.value
+    )
+    assert stopped is not None
+    assert [(type(message).__name__, getattr(message, 'state', None)) for message in stopped.all_messages()] == [
+        ('ModelRequest', 'complete'),
+        ('ModelResponse', 'interrupted'),
+    ]
+    # The primary's usage and the fallback's billed suspended segment. A response without parts counts no request.
+    assert usage == RunUsage(input_tokens=150, output_tokens=11)
+
+
+@pytest.mark.parametrize('stop', ['cancel_task', 'cancel_run'])
+async def test_a_run_stopped_before_the_next_attempt_offers_its_stream_does_not_commit_the_rejected_one(stop: str):
+    """Stopping the run while the next attempt is still preparing its request leaves the step without a response.
+
+    The rejected first attempt was already recorded, usage included, when it was handed over, so stopping before the
+    next attempt's stream is offered must not commit it again as an interrupted response.
+
+    Not a VCR test: the stop lands in a hook between two attempts, which no recording reaches.
+    """
+    preparing = asyncio.Event()
+
+    @dataclass
+    class HangOnTheFallback(AbstractCapability[Any]):
+        async def prepare_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if request_context.model.model_name == 'fallback':
+                preparing.set()
+                await asyncio.Event().wait()
+            return request_context
+
+    async def rejected_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'nope'
+
+    agent = Agent(
+        FunctionModel(stream_function=rejected_stream, model_name='primary'),
+        capabilities=[
+            ModelFallback(
+                FunctionModel(stream_function=rejected_stream, model_name='fallback'), fallback_on=reject_nope
+            ),
+            HangOnTheFallback(),
+        ],
+    )
+    contexts: list[RunContext[object]] = []
+
+    @agent.instructions
+    def capture_context(ctx: RunContext[object]) -> None:
+        contexts.append(ctx)
+
+    async def consume(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        [event async for event in events]
+
+    usage = RunUsage()
+    run = asyncio.create_task(agent.run('x', usage=usage, event_stream_handler=consume))
+    await preparing.wait()
+    if stop == 'cancel_task':
+        run.cancel()
+    else:
+        contexts[-1].cancel()
+    with pytest.raises((asyncio.CancelledError, RunCancelled)) as exc_info:
+        await run
+    stopped = (
+        RunCancelled.from_cancellation(exc_info.value)
+        if isinstance(exc_info.value, asyncio.CancelledError)
+        else exc_info.value
+    )
+    assert stopped is not None
+    assert [(type(message).__name__, getattr(message, 'state', None)) for message in stopped.all_messages()] == [
+        ('ModelRequest', 'complete')
+    ]
+    # The rejected primary's usage, counted once.
+    assert usage == RunUsage(input_tokens=50, output_tokens=1)
 
 
 async def test_suspended_response_is_pinned_to_the_model_that_served_it():
@@ -1324,19 +1449,206 @@ async def test_a_wrapped_fallback_default_is_still_outranked():
     assert (await agent.run('x')).output == 'hello'
 
 
-async def test_response_handlers_are_not_consulted_for_a_streamed_response():
-    async def nope_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        yield 'nope'
+@pytest.mark.parametrize(
+    ('text', 'output', 'failed'),
+    [pytest.param('nope', 'hello', ['primary'], id='rejected'), pytest.param('fine', 'fine', [], id='accepted')],
+)
+async def test_response_handlers_judge_a_streamed_response(text: str, output: str, failed: list[str]):
+    """A streamed response the handlers reject falls back to the next model, which streams after it, with no warning.
+
+    One they accept is the output, as without `ModelFallback`.
+    """
+
+    async def primary_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield text
 
     agent = Agent(
-        FunctionModel(stream_function=nope_stream),
-        capabilities=[ModelFallback(FunctionModel(stream_function=success_stream), fallback_on=reject_nope)],
+        FunctionModel(stream_function=primary_stream, model_name='primary'),
+        capabilities=[
+            ModelFallback(FunctionModel(stream_function=success_stream, model_name='success'), fallback_on=reject_nope)
+        ],
     )
-    with pytest.warns(
-        UserWarning, match='`ModelFallback` response handlers in `fallback_on` are not applied to streamed'
-    ):
-        async with agent.run_stream('x') as stream:
-            assert await stream.get_output() == 'nope'
+    async with agent.run_stream_events('x') as stream:
+        events = [event async for event in stream]
+    result = events[-1]
+    assert isinstance(result, AgentRunResultEvent)
+    assert result.result.output == output
+    assert [attempt.model_name for attempt in result.result.response.failed_attempts or []] == failed
+
+
+@pytest.mark.parametrize('finish_reason', ['content_filter', 'length'])
+async def test_a_streamed_refusal_or_cut_off_response_is_accepted(finish_reason: Literal['content_filter', 'length']):
+    """A streamed refusal or cut-off response doesn't fall back, though both are in the default `fallback_on`.
+
+    Only the response handlers judge a streamed response, so falling back on a streamed refusal or cut-off response
+    stays a separate decision (#13175). It reads the stream with `run_stream_events()`, which takes another attempt
+    after a rejected response, so the response is accepted because `ContentFilterError` and
+    `OutputTokenLimitExceeded` aren't consulted, not because the stream couldn't be re-attempted.
+    """
+    asked: list[str] = []
+
+    async def fallback_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        asked.append('fallback')  # pragma: no cover
+        yield 'hello'  # pragma: no cover
+
+    refusal = ModelResponse(
+        parts=[TextPart('I cannot help with that.')], finish_reason=finish_reason, model_name='refusing'
+    )
+    agent = Agent(
+        CompletedStreamModel(refusal),
+        capabilities=[ModelFallback(FunctionModel(stream_function=fallback_stream, model_name='fallback'))],
+    )
+    async with agent.run_stream_events('x') as stream:
+        events = [event async for event in stream]
+    result = events[-1]
+    assert isinstance(result, AgentRunResultEvent)
+    assert result.result.output == 'I cannot help with that.'
+    assert result.result.response.finish_reason == finish_reason
+    assert result.result.response.failed_attempts is None
+    assert asked == []
+
+
+@pytest.mark.vcr
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+async def test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_models(
+    allow_model_requests: None, openai_api_key: str
+):
+    """A provider's streamed response the handlers reject is reported, then the next model's response streams after it.
+
+    The rejected response is a real provider stream, with its own parts, usage and finish reason, read to the end before
+    the handlers judge it.
+    """
+
+    def not_from_the_fallback(response: ModelResponse) -> bool:
+        return response.model_name != 'success'
+
+    agent = Agent(
+        OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(api_key=openai_api_key)),
+        capabilities=[
+            ModelFallback(
+                FunctionModel(stream_function=success_stream, model_name='success'), fallback_on=not_from_the_fallback
+            )
+        ],
+    )
+    async with agent.run_stream_events('Reply with the single word "hi".') as stream:
+        events = [event async for event in stream]
+
+    rejected = next(event for event in events if isinstance(event, ModelResponseRejectedEvent))
+    position = events.index(rejected)
+    # Every event of the provider's response comes before the rejection, and the fallback's after it.
+    assert {
+        event.origin.attempt for event in events[:position] if isinstance(event, PartStartEvent) and event.origin
+    } == {1}
+    assert [
+        event.origin.attempt for event in events[position:] if isinstance(event, PartStartEvent) and event.origin
+    ] == [2]
+    assert (rejected.response.provider_name, rejected.response.finish_reason) == snapshot(('openai', 'stop'))
+    assert isinstance(rejected.reason, ModelRequestAttempt)
+    assert rejected.reason.model_name == rejected.response.model_name
+    run_result = events[-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+    assert run_result.result.output == 'hello'
+    assert run_result.result.response.failed_attempts == [rejected.reason]
+    assert events == snapshot(
+        [
+            PartStartEvent(
+                index=0,
+                part=TextPart(
+                    content='hi',
+                    id='msg_0ab9b8ea8c271785006b114b1c320887d293ca7974bcc5b5a5',
+                    provider_name='openai',
+                    provider_details={'phase': 'final_answer'},
+                ),
+                canonical_system='openai',
+            ),
+            FinalResultEvent(tool_name=None, tool_call_id=None),
+            PartEndEvent(
+                index=0,
+                part=TextPart(
+                    content='hi',
+                    id='msg_0ab9b8ea8c271785006b114b1c320887d293ca7974bcc5b5a5',
+                    provider_name='openai',
+                    provider_details={'phase': 'final_answer'},
+                ),
+                canonical_system='openai',
+            ),
+            ModelResponseRejectedEvent(
+                response=ModelResponse(
+                    parts=[
+                        TextPart(
+                            content='hi',
+                            id='msg_0ab9b8ea8c271785006b114b1c320887d293ca7974bcc5b5a5',
+                            provider_name='openai',
+                            provider_details={'phase': 'final_answer'},
+                        )
+                    ],
+                    usage=RequestUsage(
+                        details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.000156')
+                    ),
+                    model_name='gpt-5.6-sol',
+                    model_id='openai:gpt-5.6-sol',
+                    timestamp=IsDatetime(),
+                    provider_name='openai',
+                    provider_url='https://api.openai.com/v1/',
+                    canonical_system='openai',
+                    provider_details={
+                        'timestamp': IsDatetime(),
+                        'service_tier': 'default',
+                        'finish_reason': 'completed',
+                    },
+                    provider_response_id='resp_0ab9b8ea8c271785006b114b1b7bc087d2862ebc3b0f73ee41',
+                    finish_reason='stop',
+                ),
+                reason=ModelRequestAttempt(
+                    model_name='gpt-5.6-sol',
+                    provider_name='openai',
+                    outcome='rejected',
+                    timestamp=IsDatetime(),
+                    duration=IsInstance(timedelta),
+                    usage=RequestUsage(
+                        details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.000156')
+                    ),
+                ),
+                run_step=1,
+                attempt=1,
+            ),
+            PartStartEvent(index=0, part=TextPart(content='hello')),
+            FinalResultEvent(tool_name=None, tool_call_id=None),
+            PartEndEvent(index=0, part=TextPart(content='hello')),
+            AgentRunResultEvent(result=AgentRunResult(output='hello')),
+        ]
+    )
+    assert run_result.result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Reply with the single word "hi".', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='hello')],
+                usage=RequestUsage(output_tokens=1, input_tokens=50),
+                model_name='success',
+                model_id='function:success',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+                failed_attempts=[
+                    ModelRequestAttempt(
+                        model_name='gpt-5.6-sol',
+                        provider_name='openai',
+                        outcome='rejected',
+                        timestamp=IsDatetime(),
+                        duration=IsInstance(timedelta),
+                        usage=RequestUsage(
+                            details={'reasoning_tokens': 0}, output_tokens=5, input_tokens=14, cost=Decimal('0.000156')
+                        ),
+                    )
+                ],
+            ),
+        ]
+    )
 
 
 async def failure_before_first_event_stream(
@@ -2642,7 +2954,7 @@ def test_spec_fallback_on_names_every_public_model_api_error():
         for name in exceptions.__all__
         if isinstance(cls := getattr(exceptions, name), type) and issubclass(cls, ModelAPIError)
     }
-    assert set(get_args(_SpecFallbackError)) == public_errors | {
+    assert set(get_args(SpecFallbackError)) == public_errors | {
         'ContentFilterError',
         'OutputTokenLimitExceeded',
         'UnsupportedSettingWarning',
@@ -3059,7 +3371,9 @@ class _StreamEndsWithError(WrapperModel):
 async def test_a_streamed_empty_error_response_is_not_fallen_back_from():
     """A stream's finish reason is only known once it was streamed, so an empty error response gets the retry prompt.
 
-    There's no warning, as for a streamed refusal: there's no response handler to warn about.
+    There's no warning, as for a streamed refusal: there's no response handler to warn about. It reads the stream with
+    `run_stream_events()`, which takes another attempt after a rejected response, so the response is accepted because
+    `ModelEmptyResponseError` isn't consulted, not because the stream couldn't be re-attempted.
     """
     calls: list[str] = []
 
@@ -3076,8 +3390,11 @@ async def test_a_streamed_empty_error_response_is_not_fallen_back_from():
     )
     with warnings.catch_warnings():
         warnings.simplefilter('error')
-        async with agent.run_stream('x') as result:
-            assert await result.get_output() == 'primary answered'
+        async with agent.run_stream_events('x') as run_events:
+            events = [event async for event in run_events]
+    run_result = events[-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+    assert run_result.result.output == 'primary answered'
     assert calls == ['primary', 'primary']
 
 
@@ -4089,6 +4406,22 @@ Attempt 3.\
 """,
         ]
     )
+
+
+async def test_the_model_fallback_case_falls_back_without_an_engine(tmp_path: Path) -> None:
+    """Outside an engine, and unstreamed, the `ModelFallback` case's fallback makes the call and the step model answers.
+
+    It runs the case's own stand-ins offline, with no provider exchange to record, so it isn't a VCR test.
+    """
+    calls = CALLS['ModelFallback']
+    model = durable_conformance._scripted_model(calls.made, calls.model_profile)  # pyright: ignore[reportPrivateUsage]
+    capabilities = [part for part in calls.build(tmp_path) if isinstance(part, AbstractCapability)]
+    result = await Agent(model, deps_type=type(None), capabilities=capabilities).run(durable_conformance.PROMPT)
+    assert result.output == durable_conformance.ANSWER
+    assert [message.model_name for message in result.all_messages() if isinstance(message, ModelResponse)] == [
+        'conformance:fallback',
+        model.model_name,
+    ]
 
 
 # --- `passes`: going through the whole chain again ---
