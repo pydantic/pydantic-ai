@@ -621,9 +621,9 @@ _DIFF_SOURCE_BYTES = 4 * MAX_DIFF_SOURCE_CHARS
 """Bytes that can hold `MAX_DIFF_SOURCE_CHARS` of UTF-8; a longer file is past the bound whatever it holds."""
 
 
-def _too_large_to_guard(path: str) -> str:
-    """The conflict a change is refused with when its target is now too large to check against what it held."""
-    return f'Conflict: file {path!r} is now over {_MAX_READ_FILE_BYTES} bytes, too large to check it is unchanged.'
+def _over_read_cap(entry: FileEntry) -> bool:
+    """Whether `entry` is a file too large to read for a change: `read_file` never reports a hash past this size."""
+    return entry.size is not None and entry.size > _MAX_READ_FILE_BYTES
 
 
 def _hidden_found(scope: _Scope, walked: Sequence[FileEntry], resolved: str, parts: Sequence[str]) -> int:
@@ -1237,16 +1237,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         while an `expected_hash` it cannot check propagates the error; past
         `MAX_DIFF_SOURCE_CHARS` it would not be diffed. A file `entry` shows is past
         `_MAX_READ_FILE_BYTES` is not read: it is announced and written the same way
-        as one the workspace refuses to read, and an `expected_hash` for it is refused.
+        as one the workspace refuses to read.
         """
         if entry is None:
             return '', _ABSENT_HASH
-        if entry.size is not None and entry.size > _MAX_READ_FILE_BYTES:
-            if expected_hash is not None:
-                raise ValueError(
-                    f'Conflict: file {path!r} is over {_MAX_READ_FILE_BYTES} bytes, too large to check '
-                    '`expected_hash` against. Omit `expected_hash` for this file.'
-                )
+        if _over_read_cap(entry):
             return None, None
         try:
             raw = await scope.workspace.read_bytes(resolved)
@@ -1267,28 +1262,12 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
 
         A file that appeared where none was announced fails against `_ABSENT_HASH`;
         a file that vanished meanwhile is written as a create, as with no guard at all.
-        A file past `_MAX_READ_FILE_BYTES` fails unread: it can't hold content a model was told the hash of.
         """
         try:
-            raw = await self._read_guarded(scope, resolved)
+            current = bytes_hash(await scope.workspace.read_bytes(resolved))
         except FileNotFoundError:
             return
-        if raw is None:
-            raise ValueError(_too_large_to_guard(path))
-        check_expected_hash(path, bytes_hash(raw), guard)
-
-    async def _read_guarded(self, scope: _Scope, resolved: str) -> bytes | None:
-        """The file's content to hash for a change, or `None` past `_MAX_READ_FILE_BYTES`, without reading it.
-
-        `read_file` and `file_info` never report a hash past that size, so a model can't hold one to check, and
-        reading a file that large would hold all of it in memory and pull it across from a remote workspace. The
-        workspace has no bounded read, so a file that grows between the size check and the read is read whole, as
-        `read_file` does.
-        """
-        entry = await scope.workspace.stat(resolved)
-        if entry.size is not None and entry.size > _MAX_READ_FILE_BYTES:
-            return None
-        return await scope.workspace.read_bytes(resolved)
+        check_expected_hash(path, current, guard)
 
     @_recoverable
     async def _write_file(
@@ -1321,6 +1300,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             if not parent_entry.is_dir:
                 raise ModelRetry(f'Path {path!r} has a parent that is not a directory.')
 
+            if expected_hash is not None and entry is not None and _over_read_cap(entry):
+                raise ValueError(
+                    f'Conflict: file {path!r} is over {_MAX_READ_FILE_BYTES} bytes, too large to check '
+                    '`expected_hash` against. Omit `expected_hash` for this file.'
+                )
             # Outside a run nothing is announced: the diff is for listeners, and the
             # check of `expected_hash` just before the write is the whole contract.
             guard = expected_hash if entry is not None else None
@@ -1458,7 +1442,14 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
     ) -> str:
         resolved, real = await self._safe_resolve_real(scope, path, write=True)
         async with self._changing(scope, real):
-            raw = await self._read_to_edit(scope, resolved, path)
+            entry = await self._stat(scope, resolved)
+            if entry is None or entry.is_dir:
+                raise FileNotFoundError(f'File not found: {path}')
+            if _over_read_cap(entry):
+                raise ValueError(f'{path} is over {_MAX_READ_FILE_BYTES} bytes, too large for edit_file to edit.')
+            raw = await scope.workspace.read_bytes(resolved)
+            if is_binary(raw):
+                raise ValueError(f'{path} is a binary file; edit_file only edits text files.')
             current_hash = bytes_hash(raw)
 
             if expected_hash is not None:
@@ -1495,29 +1486,15 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 # edit was computed from `text`, so the write checks that the file
                 # still holds it, and reports a file deleted in the meantime as missing.
                 try:
-                    now = await self._read_guarded(scope, resolved)
+                    now = await scope.workspace.read_bytes(resolved)
                 except FileNotFoundError as exc:
                     raise FileNotFoundError(f'File not found: {path}') from exc
-                if now is None:
-                    raise ValueError(_too_large_to_guard(path))
                 check_expected_hash(path, bytes_hash(now), current_hash)
             await scope.workspace.write_bytes(resolved, new_raw)
         new_hash = bytes_hash(new_raw)
         if ctx is not None:
             await ctx.emit(change.edited(content_hash=new_hash))
         return f'Edited {path}.{self._hash_suffix(new_hash)}'
-
-    async def _read_to_edit(self, scope: _Scope, resolved: str, path: str) -> bytes:
-        """The content of the text file `edit_file` edits, refused unread past `_MAX_READ_FILE_BYTES`."""
-        entry = await self._stat(scope, resolved)
-        if entry is None or entry.is_dir:
-            raise FileNotFoundError(f'File not found: {path}')
-        if entry.size is not None and entry.size > _MAX_READ_FILE_BYTES:
-            raise ValueError(f'{path} is over {_MAX_READ_FILE_BYTES} bytes, too large for edit_file to edit.')
-        raw = await scope.workspace.read_bytes(resolved)
-        if is_binary(raw):
-            raise ValueError(f'{path} is a binary file; edit_file only edits text files.')
-        return raw
 
     async def list_directory(self, path: str = '.', *, workspace: WorkspaceBackend) -> str:
         """List a directory in `workspace` directly, outside an agent run."""

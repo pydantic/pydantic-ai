@@ -13,7 +13,7 @@ import anyio
 import anyio.to_thread
 import pytest
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, on_event
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -962,6 +962,22 @@ class TestFileChangeRequests:
         assert workspace.reads == []
         assert (tmp_path / 'huge.bin').read_text() == 'x' * 11
 
+    async def test_expected_hash_past_the_read_cap_is_refused_on_a_direct_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Outside a run, with nothing announced, the refusal is the same."""
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_READ_FILE_BYTES', 10)
+        (tmp_path / 'huge.bin').write_text('x' * 11)
+        workspace = ReadRecordingWorkspace(tmp_path)
+        toolset = FileSystem[None](root_dir=tmp_path).get_toolset()
+        assert isinstance(toolset, FileSystemToolset)
+
+        with pytest.raises(ModelRetry, match='too large to check `expected_hash`'):
+            await toolset.write_file('huge.bin', 'new\n', expected_hash=_hash('x' * 11), workspace=workspace)
+
+        assert workspace.reads == []
+        assert (tmp_path / 'huge.bin').read_text() == 'x' * 11
+
     async def test_edit_past_the_read_cap_is_refused_unread(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1007,34 +1023,6 @@ class TestFileChangeRequests:
         assert any(isinstance(event, FileWrittenEvent) for event in events)
         assert workspace.reads
         assert (tmp_path / 'big.txt').read_text() == after
-
-    @pytest.mark.parametrize(
-        ('tool_name', 'json_args'),
-        [
-            ('write_file', '{"path":"target.txt","content":"new\\n"}'),
-            ('edit_file', '{"path":"target.txt","old_text":"old","new_text":"new"}'),
-        ],
-    )
-    async def test_target_grown_past_the_read_cap_while_announced_is_refused(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_name: str, json_args: str
-    ) -> None:
-        """A file that grew past the cap during the announcement has changed; the guard refuses it without reading it."""
-        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_READ_FILE_BYTES', 10)
-        target = tmp_path / 'target.txt'
-        target.write_text('old\n')
-        workspace = ReadRecordingWorkspace(tmp_path)
-
-        events = await _run_and_collect(
-            tmp_path,
-            tool_name,
-            json_args,
-            listeners=[MeddlingListener(act=lambda: target.write_text('x' * 11))],
-            workspace=workspace,
-        )
-
-        assert 'is now over 10 bytes, too large to check it is unchanged' in _retry_reason(events)
-        assert len(workspace.reads) == 1
-        assert target.read_text() == 'x' * 11
 
     @pytest.mark.parametrize(
         ('tool_name', 'json_args'),
