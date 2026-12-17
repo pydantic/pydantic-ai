@@ -368,6 +368,7 @@ main()
 
 
 def test_commands_do_not_inherit_variables_loaded_from_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Commands' environment leaves out names the startup `.env` set; not a VCR test, as no model request is sent."""
     (tmp_path / '.env').write_text(
         'MISTRAL_API_KEY=m\nHF_TOKEN=h\nFOO=bar\nCLAI_NO_SPLASH=1\nSHELL_EXPORTED=from dotenv\n'
     )
