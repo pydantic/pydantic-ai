@@ -794,6 +794,13 @@ def test_a_fill_needs_room_for_100_characters_of_text(keep: Literal['tail', 'hea
     assert unfilled == (f'{marker}\n{whole}' if keep == 'tail' else f'{whole}\n{marker}')
 
 
+def test_a_prompt_with_a_description_is_filtered_once_even_when_cut() -> None:
+    messages = _with_described_audio('a' * 300, then=[])
+    calls = iter([True])
+    rendered = render_history_as_data(messages, tag=ENTRY, include=lambda _: next(calls), max_chars=180)
+    assert 'omitted="audio"' in rendered
+
+
 def test_a_prompt_whose_file_descriptions_do_not_fit_fills_what_is_left_naming_its_files() -> None:
     messages = _with_described_audio(
         'I approve under the attached terms. ' * 10, then=[ModelRequest(parts=[UserPromptPart('Go ahead.')])]

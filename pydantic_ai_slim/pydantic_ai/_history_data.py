@@ -244,15 +244,9 @@ def _elements(
         if isinstance(message, ModelResponse):
             step += 1
         for part in message.parts:
-            element = _element(part, tag, step, include_system, include, part_max_chars, describe, descriptions)
-            if element is None:
-                continue
-            files = _file_elements(part, tag, step, part_max_chars, descriptions)
-            alone = element
-            if files:
-                # Rendered as if no file had a description, so a cut that keeps only the prompt says what it doesn't show.
-                alone = _element(part, tag, step, include_system, include, part_max_chars, describe, {}) or element
-            groups.append((index, _Group([element, *files], alone)))
+            group = _group(part, tag, step, include_system, include, part_max_chars, describe, descriptions)
+            if group is not None:
+                groups.append((index, group))
     return groups
 
 
@@ -277,7 +271,7 @@ def _opening_request(messages: Sequence[ModelMessage]) -> range:
     return range(start, end)
 
 
-def _element(
+def _group(
     part: ModelRequestPart | ModelResponsePart,
     tag: DataTag | RegisteredTag,
     step: int,
@@ -286,13 +280,21 @@ def _element(
     part_max_chars: int | None,
     describe: PartDescriber | None,
     descriptions: Mapping[str, str],
-) -> str | None:
-    """The element for `part`, or `None` when the reader isn't shown it."""
+) -> _Group | None:
+    """Render both budget choices with the same inclusion decision and label."""
     if include is not None and not include(part):
         return None
     if (described := _describe(part, include_system=include_system, descriptions=descriptions)) is None:
         return None
-    return _finished(tag, step, *_relabeled(part, described, describe), part_max_chars)
+    role, text, attributes = _relabeled(part, described, describe)
+    element = _finished(tag, step, role, text, attributes, part_max_chars)
+    files = _file_elements(part, tag, step, part_max_chars, descriptions)
+    alone = element
+    if files:
+        assert isinstance(part, UserPromptPart)
+        omitted = ', '.join(_file_kind(item) for item in _files(part))
+        alone = _finished(tag, step, role, text, {**attributes, 'omitted': omitted}, part_max_chars)
+    return _Group([element, *files], alone)
 
 
 def _finished(
