@@ -923,7 +923,7 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
         text = text[: _QUESTION_LENGTH - 1] + '…'
     noun = {'command': 'command', 'write': 'file', 'tool': 'tool call'}[request.action]
     options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
-    if not isinstance(request, _ToolCallRequest) and not request.person_only and request.can_remember:
+    if not isinstance(request, _ToolCallRequest) and not request.person_only:
         options.append(
             QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
         )

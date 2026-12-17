@@ -4083,18 +4083,6 @@ def _send(payload: _Payload) -> str:
     return f'sent to {payload.recipient}'
 
 
-def _mutate_many(targets: list[dict[str, int]]) -> str:
-    return f'mutated {targets}'
-
-
-def _mutate_tuple(targets: tuple[str, ...]) -> str:
-    return f'mutated {targets}'
-
-
-def _mutate_by_id(targets: dict[int, str]) -> str:
-    return f'mutated {targets}'
-
-
 class TestNotReadOnlyTools:
     async def test_auto_asks_the_person_and_remembering_covers_the_same_call(self) -> None:
         person = _Person(PermissionDecision(approved=True, remember=True))
@@ -4219,8 +4207,8 @@ class TestNotReadOnlyTools:
         )
         assert result.output == 'mutated x'
 
-    async def test_remembering_does_not_cover_a_call_whose_arguments_are_not_json(self) -> None:
-        """A dataclass field hidden from `repr` must not let a remembered approval cover a different recipient."""
+    async def test_the_subject_shows_a_field_repr_hides_so_remembering_covers_only_that_call(self) -> None:
+        """A dataclass field hidden from `repr` still shows, so remembering one recipient doesn't cover another."""
         person = _Person(PermissionDecision(approved=True, remember=True))
         agent = Agent[None, 'str | DeferredToolRequests'](
             _calls(
@@ -4235,49 +4223,50 @@ class TestNotReadOnlyTools:
 
         result = await agent.run('go')
 
-        assert [request.can_remember for request in person.asked] == [False, False]
-        assert person.asked[0].subject == person.asked[1].subject
+        assert [request.subject for request in person.asked] == [
+            'send({"payload": {"message": "hi", "recipient": "alice"}})',
+            'send({"payload": {"message": "hi", "recipient": "bob"}})',
+        ]
         assert result.output == 'sent to bob'
 
-    @pytest.mark.parametrize(
-        ('tool', 'args', 'can_remember'),
-        [
-            pytest.param(
-                Tool(_mutate_many, name='mutate', annotations=ToolAnnotations(read_only=False)),
-                {'targets': [{'x': 1}]},
-                True,
-                id='json-values',
-            ),
-            pytest.param(
-                Tool(_mutate_tuple, name='mutate', annotations=ToolAnnotations(read_only=False)),
-                {'targets': ['x']},
-                False,
-                id='tuple-renders-as-a-list',
-            ),
-            pytest.param(
-                Tool(_mutate_by_id, name='mutate', annotations=ToolAnnotations(read_only=False)),
-                {'targets': {'1': 'x'}},
-                False,
-                id='int-keys-render-as-strings',
-            ),
-        ],
-    )
-    async def test_only_json_arguments_can_be_remembered(
-        self, tool: Tool[None], args: dict[str, object], can_remember: bool
-    ) -> None:
+    @pytest.mark.parametrize('person', ['auto', 'full'])
+    async def test_an_auto_ceiling_reviews_it_as_the_persons_own_auto_does(self, person: PermissionMode) -> None:
+        reviewed: list[str] = []
+
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            reviewed.append(part.tool_name)
+            return True
+
         agent = Agent[None, 'str | DeferredToolRequests'](
-            _calls(('mutate', args)),
+            _calls(('mutate', {'target': 'x'})),
             deps_type=type(None),
             output_type=[str, DeferredToolRequests],
-            tools=[tool],
-            capabilities=[Permissions('auto')],
+            tools=[_MUTATING_TOOL],
+            capabilities=[Permissions(person, max_mode='auto', review=review)],
         )
 
-        output = (await agent.run('go')).output
+        assert (await agent.run('go')).output == 'mutated x'
+        assert reviewed == ['mutate']
 
-        assert isinstance(output, DeferredToolRequests)
-        [request] = permission_requests(output)
-        assert request.can_remember is can_remember
+    async def test_an_auto_ceiling_asks_a_person_who_can_remember_it(self) -> None:
+        person = _Person(PermissionDecision(approved=True, remember=True))
+        call = ('mutate', {'target': 'x'})
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(call, call),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[_MUTATING_TOOL],
+            capabilities=[Permissions('full', max_mode='auto'), HandleDeferredToolCalls[None](approval_ask(person))],
+        )
+
+        result = await agent.run('go')
+
+        [request] = person.asked
+        assert (request.person_only, request.reason) == (
+            False,
+            "The maximum permission mode, 'auto', asks before a tool that is not read-only.",
+        )
+        assert result.output == 'mutated x'
 
 
 _WRITE_THROUGH_MOUNT = """

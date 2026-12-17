@@ -1462,20 +1462,6 @@ async def test_a_denied_tool_call_asks_again_without_a_review(target: str, asks:
     assert bool(reviewed) is not asks
 
 
-async def test_a_call_that_cannot_be_remembered_offers_no_session_approval() -> None:
-    held = PermissionRequest(
-        call=ToolCallPart('mutate', {'target': 'x'}, tool_call_id='call1'),
-        action='tool',
-        subject='mutate({"target": "x"})',
-        reason='Asks.',
-        can_remember=False,
-    )
-
-    question = approval_question(held)
-
-    assert [option.label for option in question.questions[0].options] == [APPROVE, DENY]
-
-
 async def test_web_browser_answerer_sends_tool_action_and_two_options() -> None:
     """`BrowserAnswerer` sends `action='tool'` and `[Approve, Deny]` for a held `require_tool_approval` call."""
     asked: list[QuestionAsked] = []
