@@ -138,6 +138,10 @@ def test_a_capability_that_reads_authority_off_a_source_is_a_site():
         ("_TAG = register_tag('note')\ndef f(text):\n    return _TAG in text", {('m.py', 'f', FRAME_MATCH)}),
         ("_TAG: Final = register_tag('note')\ndef f(text):\n    return _TAG in text", {('m.py', 'f', FRAME_MATCH)}),
         ("_OPEN = '<pyai:tool_result'\ndef f(text):\n    return _OPEN in text", {('m.py', 'f', FRAME_MATCH)}),
+        (
+            'def f(text):\n    opener = open_tag(TOOL_RESULT_TAG)\n    return opener in text',
+            {('m.py', 'f', FRAME_MATCH)},
+        ),
         ("def f(text):\n    return re.search(pattern='<system', string=text)", {('m.py', 'f', FRAME_MATCH)}),
         (
             "from re import search as find\ndef f(text):\n    return find('<pyai:', text)",

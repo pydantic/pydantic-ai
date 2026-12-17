@@ -341,8 +341,8 @@ built with `WorkspaceSource.from_workspace` when it read a file. It never reads
 `.authority` off another object's source, and never looks for a frame tag such
 as `<pyai:...>` or `<system>` in text: the text, or a lower-authority author,
 can shape both. `tests/test_capability_decides_from_the_record.py` finds those
-sites in every capability module; a new one fails until it is listed in
-`DECISION_SITES` with the reason it is safe.
+sites in core's `capabilities/`, the Harness and Pax's `builtin_plugins/`; a new
+one fails until it is listed in `DECISION_SITES` with the reason it is safe.
 
 ## Telemetry
 

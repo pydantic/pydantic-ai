@@ -7,11 +7,11 @@ allowlist. The scan only parses source files. It finds two kinds of site:
   configured level;
 - a frame match: a comparison, `match` case, string method or regex over a frame tag, or a call to one of core's
   frame detectors. A frame tag is a literal naming a `pyai:` frame or the `<system>` voice tag, a module-level name
-  holding one (imported from core's framing modules, assigned from `register_tag` or assigned such a literal), or
-  the result of a tag renderer such as `open_tag`.
+  holding one (imported from core's framing modules, or assigned such a literal, a `register_tag` result or a tag
+  renderer's result such as `open_tag(...)`, at any level), or a tag renderer's result itself.
 
-It reads one module at a time, so a tag that reaches a comparison through another module's constant, a function's
-return value or a local variable is not followed.
+It reads one module at a time, so a tag that reaches a comparison through another module's constant or a function's
+return value is not followed.
 """
 
 from __future__ import annotations
@@ -69,12 +69,16 @@ def _is_authority(node: ast.expr) -> bool:
 
 def _is_tag_value(node: ast.expr | None) -> bool:
     if isinstance(node, ast.Call):
-        return call_name(node.func) in _TAG_FACTORIES
+        return call_name(node.func) in _TAG_FACTORIES | _TAG_RENDERERS
     return isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(_FRAME_TAG_TEXT.search(node.value))
 
 
 class _ModuleNames:
-    """The names in a module that hold a frame tag, and those that refer to `re` or to one of its functions."""
+    """The names in a module that hold a frame tag, and those that refer to `re` or to one of its functions.
+
+    Names aren't scoped: a name assigned a tag anywhere in the module counts as a tag everywhere in it, which can only
+    add sites, never hide one.
+    """
 
     def __init__(self, tree: ast.Module) -> None:
         self.tags: set[str] = set()
@@ -87,7 +91,6 @@ class _ModuleNames:
                 self.re_functions.update(
                     alias.asname or alias.name for alias in node.names if alias.name in _REGEX_FUNCTIONS
                 )
-        for node in tree.body:
             if isinstance(node, ast.ImportFrom) and node.module in _FRAMING_MODULES:
                 self.tags.update(alias.asname or alias.name for alias in node.names if alias.name.isupper())
             if isinstance(node, ast.Assign):
