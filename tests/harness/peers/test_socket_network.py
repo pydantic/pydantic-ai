@@ -555,9 +555,16 @@ class TestServer:
     ) -> None:
         async with network.join(handle='bob', inbox=LocalPeerInbox()), network.join(handle='alice') as alice:
             recipient = await only_peer(alice)
-            monkeypatch.setattr('pydantic_ai_harness.peers._socket.peer_uid', lambda connection: os.geteuid() + 1)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+
+            def spoofed(connection: socket.socket) -> int:
+                # A client socket is unnamed, so only the connecting side sees another user.
+                return os.geteuid() + 1 if not connection.getsockname() else os.geteuid()
+
+            monkeypatch.setattr('pydantic_ai_harness.peers._socket.peer_uid', spoofed)
             with pytest.raises(LookupError, match='not reachable'):
                 await alice.send(recipient, 'hi', key='k')
+            monkeypatch.undo()
+            assert (await alice.send(recipient, 'hi', key='k')).status == 'delivered'
 
     async def test_a_platform_without_peer_credentials_fails_closed(
         self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
