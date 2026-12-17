@@ -1,12 +1,17 @@
 """Fields requested through `bedrock_additional_model_response_fields_paths` reach `provider_details`.
 
-The `test_bedrock_additional_model_response_fields_*` tests are VCR tests: they record what Bedrock
-actually returns for a `/stop_sequence` path on both the `Converse` and `ConverseStream` paths.
+No recorded stream cassette exists for this response field: no current model on the vaulted AWS account
+returns it on a stream (Haiku 5.5 is not enabled there — `AccessDeniedException` — and Mistral Large 3
+rejects `stop_sequences`). The stream wire shape is verified from the AWS API reference instead:
+`ConverseStream` returns requested fields in `additionalModelResponseFields`, carried by the `messageStop`
+event's `MessageStopEvent.additionalModelResponseFields` (JSON value) — see
+https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html and
+https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_MessageStopEvent.html
 
-The gateway-filtering test is synthetic, not a VCR test, because real Bedrock never emits the gateway's
-cost blocks (`logfire_ai_gateway`, `pydantic_ai_gateway`) — only the Pydantic AI Gateway injects them into
-`additionalModelResponseFields`, and no cassette can record Bedrock producing them. Those cases therefore
-use a stubbed client; the real-botocore versions live in
+The synthetic-event test below feeds events in exactly that shape. It is synthetic rather than a VCR test
+for a second reason too: real Bedrock never emits the gateway's cost blocks (`logfire_ai_gateway`,
+`pydantic_ai_gateway`) — only the Pydantic AI Gateway injects them into `additionalModelResponseFields`,
+and no cassette can record Bedrock producing them. The real-botocore versions of the gateway cases live in
 `tests/providers/test_gateway_cost.py::test_gateway_reported_cost_bedrock_stream`.
 """
 
@@ -18,7 +23,6 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent
 from pydantic_ai.messages import ModelRequest
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.profiles import DEFAULT_PROFILE
@@ -30,14 +34,9 @@ with try_import() as imports_successful:
     from botocore.hooks import HierarchicalEmitter
 
     from pydantic_ai.models.bedrock import BedrockConverseModel, BedrockModelSettings
-    from pydantic_ai.providers.bedrock import BedrockProvider
 
-pytestmark = [
-    pytest.mark.vcr,
-    pytest.mark.skipif(not imports_successful(), reason='bedrock not installed'),
-]
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='bedrock not installed')
 
-_HAIKU_5_5 = 'global.anthropic.claude-haiku-5-5'
 _SETTINGS = BedrockModelSettings(
     stop_sequences=['four'],
     bedrock_additional_model_response_fields_paths=['/stop_sequence'],
@@ -47,27 +46,6 @@ _EXPECTED_DETAILS = {
     'finish_reason': 'stop_sequence',
     'additional_model_response_fields': {'stop_sequence': 'four'},
 }
-
-
-async def test_bedrock_additional_model_response_fields_returned(
-    allow_model_requests: None, bedrock_provider: BedrockProvider
-):
-    """`agent.run` (Converse) exposes the requested stop sequence in `provider_details`."""
-    model = BedrockConverseModel(_HAIKU_5_5, provider=bedrock_provider)
-    agent = Agent(model, model_settings=_SETTINGS)
-    result = await agent.run(_PROMPT)
-    assert result.response.provider_details == _EXPECTED_DETAILS
-
-
-async def test_bedrock_additional_model_response_fields_returned_streamed(
-    allow_model_requests: None, bedrock_provider: BedrockProvider
-):
-    """`agent.run_stream` (ConverseStream) exposes the requested stop sequence in `provider_details`."""
-    model = BedrockConverseModel(_HAIKU_5_5, provider=bedrock_provider)
-    agent = Agent(model, model_settings=_SETTINGS)
-    async with agent.run_stream(_PROMPT) as result:
-        assert await result.get_output()
-    assert result.response.provider_details == _EXPECTED_DETAILS
 
 
 class _FakeEventStream:
@@ -103,6 +81,8 @@ class _GatewayFieldsClient:
             {'messageStart': {'role': 'assistant'}},
             {'contentBlockDelta': {'contentBlockIndex': 0, 'delta': {'text': 'one two three'}}},
             {'contentBlockStop': {'contentBlockIndex': 0}},
+            # Per the AWS API reference, `MessageStopEvent` carries `additionalModelResponseFields`:
+            # https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_MessageStopEvent.html
             {
                 'messageStop': {
                     'stopReason': 'stop_sequence',
