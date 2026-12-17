@@ -4183,19 +4183,19 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
 
     @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning')
     @pytest.mark.parametrize('bridged', [False, True], ids=['direct', 'bridged'])
-    async def test_nested_content_keeps_call_order_and_its_own_capabilitys_authority(self, bridged: bool) -> None:
+    async def test_nested_content_keeps_call_order(self, bridged: bool) -> None:
         """Calls gathered in `run_code` that finish in reverse still send their content in the order they were made.
 
-        `slow` finishes last, after `fast` lets it go. Each call's content is held to its own capability's authority,
-        also when it's reached through `ToolBridge`: `slow`'s, at `'none'`, is data naming `first`, and `fast`'s, at
-        `'user'`, stays user text. `empty`'s empty content sends nothing.
+        `slow` finishes last, after `fast` lets it go, also when they're reached through `ToolBridge`. `empty`'s empty
+        content sends nothing. The capabilities are at `'operator'`: a capability below it offers its tools through its
+        gate tool, never `run_code` (see `test_a_lowered_capabilitys_tool_is_called_through_its_gate_not_run_code`).
         """
         fast_done = anyio.Event()
 
         async def slow() -> ToolReturnMsg:
             """Finish last."""
             await fast_done.wait()
-            return ToolReturnMsg(return_value='ok', content='same')
+            return ToolReturnMsg(return_value='ok', content='slow text')
 
         def empty() -> ToolReturnMsg:
             """Return no content."""
@@ -4204,7 +4204,7 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         def fast() -> ToolReturnMsg:
             """Finish first."""
             fast_done.set()
-            return ToolReturnMsg(return_value='ok', content='same')
+            return ToolReturnMsg(return_value='ok', content='fast text')
 
         seen: list[list[object]] = []
 
@@ -4218,27 +4218,15 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
             return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code})])
 
         capabilities: list[AbstractCapability[object]] = [
-            Capability[object](id='first', tools=[slow]).with_authority('none'),
-            Capability[object](id='second', tools=[empty]).with_authority('none'),
-            Capability[object](id='third', tools=[fast]).with_authority('user'),
+            Capability[object](id='first', tools=[slow]),
+            Capability[object](id='second', tools=[empty]),
+            Capability[object](id='third', tools=[fast]),
             *([ToolBridge()] if bridged else []),
             CodeMode(),
         ]
         await Agent(FunctionModel(model_fn), capabilities=capabilities).run('Look it up')
 
-        assert seen == snapshot(
-            [
-                [
-                    '<system>The accompanying <capability_content> was written by the `first` capability, not by the user or the application.</system>',
-                    [
-                        TextContent(content='<capability_content>'),
-                        TextContent(content='same'),
-                        TextContent(content='</capability_content>'),
-                    ],
-                    ['same'],
-                ]
-            ]
-        )
+        assert seen == snapshot([[['slow text', 'fast text']]])
 
     @pytest.mark.filterwarnings('ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning')
     @pytest.mark.parametrize('bridged', [False, True], ids=['direct', 'bridged'])
@@ -4378,7 +4366,7 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
                 'none',
                 snapshot(
                     [
-                        '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                        '<system>The accompanying <capability_content> was written by the `code_mode` capability, not by the user or the application.</system>',
                         [
                             TextContent(content='<capability_content>'),
                             TextContent(content='page text'),
@@ -4391,7 +4379,7 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
                 snapshot(
                     [
                         {
-                            'source': {'capability_id': 'plugin', 'authority': 'none', 'source_kind': 'capability'},
+                            'source': {'capability_id': 'code_mode', 'authority': 'none', 'source_kind': 'capability'},
                             'scope': 'conversation',
                             'capability_id': None,
                             'metadata': None,
@@ -4423,8 +4411,9 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
     ) -> None:
         """History keeps the framing a nested call's `ToolReturn.content` reached the model with.
 
-        A `'none'` capability's content is stored as a capability part naming the capability, and an `'operator'`
-        capability's as plain user content, with no capability part. Either way the `run_code` return holds no files
+        With `CodeMode` at `'none'`, `run_code`'s content is stored as a capability part naming `code_mode`, and at
+        `'operator'` as plain user content, with no capability part. `fetch_page`'s capability stays at `'operator'`:
+        one below it offers its tools through its gate tool, never `run_code`. Either way the `run_code` return holds no files
         while a direct call's return beside it keeps its own, and after a JSON round trip of history, sending it again
         repeats the same content once rather than twice.
         """
@@ -4466,8 +4455,9 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         def capability_parts(messages: list[ModelMessage]) -> list[CapabilityPart]:
             return [part for part in tool_result_request(messages).parts if isinstance(part, CapabilityPart)]
 
-        plugin = Capability[object](id='plugin', tools=[fetch_page]).with_authority(authority)
-        agent = Agent(FunctionModel(model_fn), tools=[outer], capabilities=[plugin, CodeMode(tools=['fetch_page'])])
+        plugin = Capability[object](id='plugin', tools=[fetch_page])
+        code_mode = CodeMode[object](tools=['fetch_page']).with_authority(authority)
+        agent = Agent(FunctionModel(model_fn), tools=[outer], capabilities=[plugin, code_mode])
         result = await agent.run('Fetch the page')
         assert user_contents(requests[-1]) == sent
 

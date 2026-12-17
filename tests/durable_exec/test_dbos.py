@@ -1217,25 +1217,25 @@ wrapper_relay_agent = Agent(
 _relay_crash_armed = threading.Event()
 # Lowered with the container, the MCP server's tools are offered through a gate tool, and their catalog is stated in the
 # container's block. It's built from the tool list the workflow already asks for, so even a workflow recorded before the
-# relay states it. Its tools are listed by name.
+# relay states it. Its tools are listed by name, sorted, as the catalog lists them.
 _RELAY_CHILD_CATALOG = {
     'gate_tool': gate_tool_name('relay_child', GateWording()),
     'toolset': 'relay_child',
     'tools': [
         'celsius_to_fahrenheit',
-        'get_weather_forecast',
-        'get_image_resource',
-        'get_image_resource_link',
         'get_audio_resource',
         'get_audio_resource_link',
+        'get_dict',
+        'get_error',
+        'get_image',
+        'get_image_resource',
+        'get_image_resource_link',
+        'get_multiple_items',
+        'get_none',
         'get_product_name',
         'get_product_name_link',
-        'get_image',
-        'get_dict',
         'get_unstructured_dict',
-        'get_error',
-        'get_none',
-        'get_multiple_items',
+        'get_weather_forecast',
     ],
 }
 

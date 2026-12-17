@@ -1284,13 +1284,15 @@ async def test_the_content_of_a_tool_behind_a_shared_gate_is_held_to_its_own_cap
     assert gate_def.name == gate and gate_def.capability_id is None
     request = result.all_messages()[-2]
     assert isinstance(request, ModelRequest)
-    content = [part for part in request.parts if not isinstance(part, ToolReturnPart)]
+    [user_text, framed] = [part for part in request.parts if not isinstance(part, ToolReturnPart)]
     # The `'user'` capability's text is user text, and the `'none'` one's is data, not held to the first one's authority.
-    assert [(type(part).__name__, part.content) for part in content] == [
-        ('UserPromptPart', ['trusted text']),
-        ('_CapabilityContentPart', 'plugin text'),
-    ]
-    assert isinstance(framed := content[1], CapabilityPart) and framed.source.authority == 'none'
+    assert isinstance(user_text, UserPromptPart) and user_text.content == ['trusted text']
+    assert isinstance(framed, CapabilityPart)
+    assert (framed.kind, framed.model_content(), framed.source.authority) == (
+        'pydantic_ai.capability_content',
+        'plugin text',
+        'none',
+    )
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)

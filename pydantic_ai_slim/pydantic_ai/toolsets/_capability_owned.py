@@ -149,17 +149,16 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     async def _unloaded_tools_get_gate(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether this deferred capability, not yet loaded, will offer tools through a gate tool once loaded.
 
-        Known without entering, as `_unloaded_tool_kinds` knows kinds: from a `DefinitionAuthorityToolset` below
-        `'operator'` beneath it, as a lowered `MCP` has, else from the definitions of a toolset that lists without
-        entering. Definitions only a `prepare_tools` hook or a wrapper toolset outside the capability lowers, or that a
-        toolset which needs entering lowers itself, aren't known until the load.
+        Known without entering, as `_unloaded_tool_kinds` knows kinds: from the definitions of a toolset that lists
+        without entering, so a lowered capability with no tools gets no gate, else from a `DefinitionAuthorityToolset`
+        below `'operator'` beneath it, as a lowered `MCP` has. Definitions only a `prepare_tools` hook or a wrapper
+        toolset outside the capability lowers, or that a toolset which needs entering lowers itself, aren't known until
+        the load.
         """
         if self._gate is None or self._is_active(ctx):
             return False
-        if _lowered_beneath(self.wrapped):
-            return True
         if not self._lists_without_entering():
-            return False
+            return _lowered_beneath(self.wrapped)
         tools = await self.list_tools(ctx)
         return any(_gets_gate(tool.tool_def) for tool in tools.values())
 
