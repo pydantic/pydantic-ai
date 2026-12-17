@@ -163,7 +163,7 @@ async def show(ctx, event):
     print(f'{event.model} cost ${event.usd}')
 ```
 
-`SpendRecordedEvent` carries the response usage and serializable budget readings. It is emitted after each response `SpendLimits` records, including one `on_unpriced='raise'` is about to reject. A response a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] or the `ModelFallback` capability rejected gets its own event (`failed_attempt=True`) with that attempt's model and usage; see [Composition](#composition). Under durable execution an event can be delivered again although the journaled accrual ran once, so keep listeners that write audit or billing records idempotent.
+`SpendRecordedEvent` carries the response usage and serializable budget readings. It is emitted after each response `SpendLimits` records, except one `on_unpriced='raise'` rejects: that response is still recorded in the store, but its event doesn't reach listeners yet ([#18469](https://github.com/pydantic/pydantic-ai/issues/18469)). A response a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] or the `ModelFallback` capability rejected gets its own event (`failed_attempt=True`) with that attempt's model and usage; see [Composition](#composition). Under durable execution an event can be delivered again although the journaled accrual ran once, so keep listeners that write audit or billing records idempotent.
 
 `status()` reads the same numbers outside a run, for a cost display in a UI:
 
