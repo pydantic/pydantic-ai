@@ -383,7 +383,7 @@ The outcomes map onto Pydantic AI control flow:
 | **retry** | ask the model to redo the call (`ModelRetry`) | same, but the tool has already run, so its side effects happened and the retry runs it again |
 | **approve** | defer the call for human approval (`ApprovalRequired`) | not valid (the tool has already run) |
 
-`block` is graceful at both stages: the agent sees the refusal as the tool result and can explain or try another approach. To fail the run, raise `ToolBlocked`.
+`block` is graceful at both stages: the agent sees the refusal as the tool result and can explain or try another approach. To fail the run, raise `ToolBlocked`. This holds for tools called from [`CodeMode`](code-mode.md) or [`IPythonCodeMode`](ipython-code-mode.md) code too: the code gets only a short error, even if it catches it, and the run ends with the `ToolBlocked` once the code stops.
 
 Both guards get `args` as a read-only `MappingProxyType` over a deep copy made per guard call, so large arguments are copied every time. For several tool checks, stack `ToolGuardrail` capabilities: they share the innermost tier in list order, so argument guards run first to last and result guards last to first.
 
