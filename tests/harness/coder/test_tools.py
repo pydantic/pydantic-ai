@@ -881,6 +881,43 @@ Available sub-agents:
         assert (_NOT_LOADED in text) is noted
         assert _SOME_LOADED not in text
 
+    @pytest.mark.parametrize(
+        ('config', 'files'),
+        [
+            ('bundled', "instruction files (AGENTS.md, CLAUDE.md), including a subdirectory's,"),
+            ('walk_up_only', 'instruction files (AGENTS.md, CLAUDE.md)'),
+            ('nested_pointer', 'instruction files (AGENTS.md, CLAUDE.md)'),
+            ('no_autoload', "a subdirectory's instruction files (AGENTS.md, CLAUDE.md)"),
+            ('neither', None),
+        ],
+    )
+    async def test_the_note_below_operator_authority_names_the_files_the_repo_context_loads(
+        self, tmp_path: Path, config: str, files: str | None
+    ) -> None:
+        """The note covers the files its sentences do: the project's, a subdirectory's, or both, and is left out when
+        there are no sentences to qualify."""
+        model = TestModel(call_tools=[])
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user')
+        repo_context = {
+            'bundled': RepoContext(),
+            'walk_up_only': RepoContext(nested_traversal=False),
+            'nested_pointer': RepoContext(nested_inject='pointer'),
+            'no_autoload': RepoContext(autoload_instructions=False),
+            'neither': RepoContext(autoload_instructions=False, nested_traversal=False),
+        }[config]
+        await Agent(model, capabilities=[Coder(repo_context=repo_context)]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        parts = model.last_model_request_parameters.instruction_parts or []
+        notes = [part.content for part in parts if part.name == 'instruction_files']
+        if files is None:
+            assert notes == []
+        else:
+            [note] = notes
+            assert (
+                f"At this workspace's authority, {files} aren't loaded as instructions, so they aren't in your context "
+                'as instructions, whatever the guidance above says.'
+            ) in note
+
     async def test_an_operator_run_that_loads_every_instruction_file_gets_no_note(self, tmp_path: Path) -> None:
         """The instructions, and so the cached prefix, are unchanged when nothing is withheld."""
         model = TestModel(call_tools=[])
