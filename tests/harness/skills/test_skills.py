@@ -1581,12 +1581,9 @@ class TestSkillScanning:
             '(html_comment (html_comment), injection (ignore_instructions)).',
             f'Skipping {library}/persona/SKILL.md: an artifact scan flagged it (role_override (new_identity)).',
         ]
-        spans = exporter.get_finished_spans()
-        # Recorded from `before_run`, inside the run's span, where the run's content setting is final.
-        run_span = next(span for span in spans if span.name.startswith('invoke_agent'))
-        flagged_spans = [span for span in spans if span.name == 'artifact_scan flagged']
-        assert run_span.context is not None
-        assert {span.parent.span_id for span in flagged_spans if span.parent} == {run_span.context.span_id}
+        # Recorded from `for_run`, where the libraries are read, before the run's span opens.
+        flagged_spans = [span for span in exporter.get_finished_spans() if span.name == 'artifact_scan flagged']
+        assert [span.parent for span in flagged_spans] == [None, None]
         flagged = [dict(span.attributes or {}) for span in flagged_spans]
         assert flagged == [
             {
