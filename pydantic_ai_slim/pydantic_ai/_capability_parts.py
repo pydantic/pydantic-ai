@@ -132,6 +132,18 @@ def operator_voice_lookalike(part: CapabilityPart) -> bool:
     return effective_authority(part) == 'operator' and isinstance(content, str) and resembles_frame(content)
 
 
+def demote_operator_lookalike_state(part: StatePart, capability_id: str) -> StatePart:
+    """`part`, as data with no authority from `capability_id` if it would look like a frame in the application's voice.
+
+    A value a capability reads at run time, such as a file's contents, can hold such text. It's stated as framed data
+    with a note saying so, as text a user or a tool wrote that looks like a frame is, rather than raising mid-run. Both
+    ways a capability states a value, `get_state()` and `ctx.enqueue`, go through this, so they can't drift apart.
+    """
+    if not operator_voice_lookalike(part):
+        return part
+    return replace(part, source=CapabilitySource(capability_id, authority='none'))
+
+
 class LookalikeNaming(TypedDict, total=False):
     """The arguments of `lookalike_frame_note` that name a capability part's body and its author."""
 

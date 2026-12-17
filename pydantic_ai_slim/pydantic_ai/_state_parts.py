@@ -34,7 +34,7 @@ import pydantic_core
 from pydantic import BaseModel, TypeAdapter
 
 from . import _state
-from ._capability_parts import effective_authority, operator_voice_lookalike, render_capability_part
+from ._capability_parts import demote_operator_lookalike_state, effective_authority, render_capability_part
 from ._framing import resembles_frame
 from ._instructions import loaded_window_parts
 from ._utils import now_utc
@@ -670,12 +670,7 @@ def _statement_part(statement: StateStatement) -> StatePart:
             base_hash=None,
             change=None,
         )
-    if operator_voice_lookalike(part):
-        # Text that looks like a framework frame can't go out in the application's voice, and a value read at run time,
-        # such as a file's contents, can hold some: it's stated as framed data with no authority instead, with a note
-        # saying so, as text a user or a tool wrote that looks like a frame is.
-        part = replace(part, source=CapabilitySource(statement.capability_id, authority='none'))
-    return part
+    return demote_operator_lookalike_state(part, statement.capability_id)
 
 
 def _needs_statement(

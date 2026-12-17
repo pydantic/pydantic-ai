@@ -51,6 +51,7 @@ from .abstract import (
     _history_processed,  # pyright: ignore[reportPrivateUsage]
     _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+    _ModelRequestHook,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
@@ -293,6 +294,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # `CustomEvent`s.
         return self.wrapped._emits_app_events
 
+    def _runs_app_callbacks(self, hook: _ModelRequestHook) -> bool:
+        # Only a hook the wrapper hands on runs the application's functions: an override of its own is its code, held to
+        # its authority, even around `Hooks`.
+        return getattr(type(self), hook) is getattr(WrapperCapability, hook) and self.wrapped._runs_app_callbacks(hook)
+
     @property
     def _effective_authority(self) -> Authority:
         # What the wrapped capability enqueues may reach `RunContext.enqueue` through the wrapper, so the wrapper
@@ -334,6 +340,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def _durable_container_spec(self) -> DurabilityEngineSpec | None:
         return self.wrapped._durable_container_spec()
+
+    def _needs_replay_patch(self, patch_id: str) -> bool:
+        return self.wrapped._needs_replay_patch(patch_id)
 
     def durable_traits(self) -> DurableTraits:
         # `safe_at_runtime` covers what the wrapper itself contributes, so a wrapper that is safe overrides this.
