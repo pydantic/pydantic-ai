@@ -36,8 +36,8 @@ from pydantic_ai.workspaces import WorkspaceError, WorkspaceReadOnlyError
 from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, ReadUnit
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
-from pydantic_ai_harness._usage import reserved_usage_limits
-from pydantic_ai_harness._warn import positional_args_deprecated, renamed_selector
+from pydantic_ai_harness._usage import limits_before_parent_request
+from pydantic_ai_harness._warn import renamed_selector
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness._workspace import METADATA_DIR, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
@@ -137,17 +137,6 @@ class _Unit:
     suffix: str
 
 
-@positional_args_deprecated(
-    'bands',
-    'per_tool',
-    'tool_filter',
-    'over_tokens',
-    'tokenizer',
-    'store',
-    'strip_ansi',
-    'summary_prompt',
-    'serializer',
-)
 @dataclass
 class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Reduce oversized tool returns when they are produced, persisting the reduction.
@@ -744,7 +733,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 prompt,
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
-                usage_limits=reserved_usage_limits(ctx.usage_limits),
+                usage_limits=limits_before_parent_request(ctx.usage_limits),
             )
         return run.output.strip()
 
