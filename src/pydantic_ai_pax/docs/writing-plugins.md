@@ -1006,6 +1006,17 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins`) has:
   that computes its keys when read gives that row its menu at once.
 - `searchable`, whether the terminal list can be filtered (default `True`): `/`
   starts search when the list offers Space cycling; otherwise, typing filters.
+- `on_open` and `on_close`, async functions that take nothing and return lines to
+  show, like an action's, for code that runs around the menu rather than for one
+  row: filling in a setting before the rows are read, or saving that the menu was
+  seen. They run wherever the menu is edited. The terminal runs `on_open` as the
+  menu opens, before its rows are read, and `on_close` as the user leaves it; if
+  `on_open` raises, the menu does not open. The web UI keeps no menu open between
+  edits, so it runs both around each change or action made through the menu, and
+  neither when the panel only shows the rows. `on_close` runs even when the change
+  or action failed, such as a value the row rejected; its lines are not shown then,
+  the error is. A menu a row opens runs its own, inside this one's. They replace
+  overriding `configure()` to run code around the menu.
 
 `Dialogs` asks the user wherever the menu was opened, and every method waits for the
 answer. Backing out returns `None` or `False`, never raises:

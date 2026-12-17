@@ -5,7 +5,7 @@ import io
 import re
 import sys
 import threading
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from functools import partial
 
@@ -497,6 +497,72 @@ async def test_settings_menu_runs_actions_with_terminal_dialogs_under_one_hold()
     # The outer hold spans the whole menu; each widget's own hold nests inside it.
     assert held[0] == 'hold leave_screen=True' and held[-1] == 'release'
     assert held.count('release') == len(script.opened) + 1
+
+
+Hook = Callable[[], Awaitable[Sequence[str]]]
+
+
+def hooks(events: list[str], name: str, fields: Fields) -> tuple[Hook, Hook]:
+    """`on_open` and `on_close` that record when they ran, and whether `fields`' rows were read before `on_open`."""
+
+    async def on_open() -> Sequence[str]:
+        events.append(f'open {name}, rows read: {bool(fields.read_on_loop)}')
+        return [f'Opened {name}.']
+
+    async def on_close() -> Sequence[str]:
+        events.append(f'close {name}')
+        return [f'Closed {name}.']
+
+    return on_open, on_close
+
+
+async def test_each_menu_runs_its_open_and_close_hooks_around_its_list() -> None:
+    events: list[str] = []
+    outer, inner = Fields(), Fields()
+    on_open, on_close = hooks(events, 'inner', inner)
+    submenu = SettingsMenu(source=inner, on_open=on_open, on_close=on_close)
+    on_open, on_close = hooks(events, 'outer', outer)
+    menu = SettingsMenu(source=outer, menus={'token': lambda: submenu}, on_open=on_open, on_close=on_close)
+    script = Script([pick('token'), pick('name'), CLOSED, CLOSED], [], [typed('grace')])
+    messages = await run_settings_menu(menu, script.runners)
+    # Each opens before its rows are read and closes as it is left; the menu a row opens nests inside.
+    assert events == ['open outer, rows read: False', 'open inner, rows read: False', 'close inner', 'close outer']
+    assert messages == ['Opened outer.', 'Opened inner.', 'Saved Name.', 'Closed inner.', 'Closed outer.']
+    assert (outer.value, inner.value) == ('ada', 'grace')
+
+
+async def test_a_menu_whose_open_hook_fails_does_not_open_or_close() -> None:
+    events: list[str] = []
+    fields = Fields()
+
+    async def refuse() -> Sequence[str]:
+        raise RuntimeError('cannot open')
+
+    _, on_close = hooks(events, 'menu', fields)
+    menu = SettingsMenu(source=fields, on_open=refuse, on_close=on_close)
+    script = Script([], [], [])
+    with pytest.raises(RuntimeError, match='cannot open'):
+        await run_settings_menu(menu, script.runners)
+    assert (script.opened, events, fields.read_on_loop) == ([], [], [])
+
+
+async def test_configure_shows_what_the_hooks_return(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    fields = Fields()
+
+    class Hooked(Plugin[Settings]):
+        def settings_menu(self) -> SettingsMenu:
+            on_open, on_close = hooks(events, 'menu', fields)
+            return SettingsMenu(source=fields, on_open=on_open, on_close=on_close)
+
+    hooked = plugin(Hooked, terminal=True)
+    monkeypatch.setattr(dialogs, 'RUNNERS', Script([CLOSED], [], []).runners)
+    assert await hooked.configure() == 'Opened menu.\nClosed menu.'
+    # Outside a terminal the menu does not open, so neither hook runs.
+    assert await plugin(Hooked, terminal=False).configure() == (
+        'Configure Sample settings from a terminal: /plugins configure sample'
+    )
+    assert events == ['open menu, rows read: False', 'close menu']
 
 
 class Settings(BaseModel):
