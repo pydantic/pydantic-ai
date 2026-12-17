@@ -676,8 +676,36 @@ def _idna_ascii(host: str) -> str:
     return idna.encode(host.rstrip('.'), uts46=True, transitional=False).decode('ascii')
 
 
-def _domain_key(host: str) -> str:
+_INET_ATON_PART = r'(?:0[xX][0-9a-fA-F]*|[0-9]+)'
+_INET_ATON_HOST = re.compile(rf'{_INET_ATON_PART}(?:\.{_INET_ATON_PART}){{0,3}}')
+"""The shapes of an IPv4 address that `inet_aton` reads: one to four decimal, octal or hexadecimal parts."""
+
+
+def _ip_literal_key(address: str) -> str | None:
+    """The canonical spelling of an IP address literal, or `None` when `address` is not one.
+
+    An IPv4 address is spelled as the resolver reads it, so `127.1`, `2130706433` and `0x7f.0.0.1` all give
+    `127.0.0.1`. An IPv6 address is written in its compressed form, and an IPv4-mapped one as the IPv4 address it wraps.
+    """
+    if ':' in address:
+        try:
+            ip = ipaddress.IPv6Address(address)
+        except ValueError:
+            return None
+        return str(ip.ipv4_mapped or ip)
+    if _INET_ATON_HOST.fullmatch(address):
+        try:
+            return socket.inet_ntoa(socket.inet_aton(address))
+        except OSError:
+            return None
+    return None
+
+
+def _domain_key(host: str, *, canonical_ip: bool = False) -> str:
     """The form a hostname and a domain-list entry are compared in.
+
+    With `canonical_ip`, a host that is an IP address literal is keyed by its address alone, whatever its
+    spelling or IPv6 zone (see `_ip_literal_key`), so one entry covers every spelling of that address.
 
     `extract_host_and_port` encodes a non-ASCII hostname before it is resolved, and that encoding
     folds spellings that a comparison on the raw string reads as different domains:
@@ -708,17 +736,22 @@ def _domain_key(host: str) -> str:
     # and must not collapse to one key -- an `allowed_domains` entry for one would
     # otherwise authorize the other.
     host = address.lower() + separator + zone
+    # An IP literal is keyed even where the encoder below gives up on its length.
+    unencodable_key = (_ip_literal_key(address.lower()) if canonical_ip else None) or host
     try:
         key = _idna_ascii(host)
     except UnicodeError:
         if len(host) > _MAX_HOST_LENGTH:
-            return host
+            return unencodable_key
         try:
             key = host.encode('idna').decode('ascii')
         except UnicodeError:
-            return host
+            return unencodable_key
     # A zone identifier may itself end in `.`, and `_normalized_host` already stripped the address's root label.
-    return key if separator else key.rstrip('.')
+    key = key if separator else key.rstrip('.')
+    if canonical_ip and (ip_key := _ip_literal_key(key.partition('%')[0])) is not None:
+        return ip_key
+    return key
 
 
 def _check_domain(hostname: str, *, allowed_domains: list[str] | None, blocked_domains: list[str] | None) -> None:
@@ -730,8 +763,18 @@ def _check_domain(hostname: str, *, allowed_domains: list[str] | None, blocked_d
     key = _domain_key(hostname)
     if allowed_domains is not None and key not in {_domain_key(d) for d in allowed_domains}:
         raise ValueError(f'Domain {hostname!r} is not in the allowed domains list. Allowed: {allowed_domains}')
-    if blocked_domains is not None and key in {_domain_key(d) for d in blocked_domains}:
-        raise ValueError(f'Domain {hostname!r} is blocked.')
+    if blocked_domains is not None:
+        blocked_key = _domain_key(hostname, canonical_ip=True)
+        host_keys = {blocked_key}
+        try:
+            ip = ipaddress.IPv6Address(blocked_key)
+        except ValueError:
+            pass
+        else:
+            # An IPv6 literal that embeds an IPv4 address also names that address, as `_embedded_ipv4s` explains.
+            host_keys.update(str(ipv4) for ipv4 in _embedded_ipv4s(ip, exhaustive=False))
+        if not host_keys.isdisjoint(_domain_key(d, canonical_ip=True) for d in blocked_domains):
+            raise ValueError(f'Domain {hostname!r} is blocked.')
 
 
 def _origin(url: str) -> tuple[str, str, int]:
@@ -849,7 +892,8 @@ async def safe_download(
                 `fass.de`). Checked on every hop including redirects.
         blocked_domains: If set, these hostnames are rejected (exact match, ignoring case,
                 a trailing dot, and IDNA spelling as browsers encode it, so `fa\u00df.de` matches `xn--fa-hia.de` but not
-                `fass.de`). Checked on every hop including redirects.
+                `fass.de`). An IP address matches in any spelling of it, such as `127.1` or `[::ffff:127.0.0.1]`
+                for `127.0.0.1`. Checked on every hop including redirects.
         per_request_headers: A sync or async function that returns headers to add to one request,
                 for headers that must be computed per request, such as an HTTP message signature.
                 It is called before each request, redirects included, once the request's host has

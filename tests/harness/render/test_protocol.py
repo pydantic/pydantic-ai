@@ -525,6 +525,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_in_flight',  # live registry holding the run's in-flight tasks
         '_durable_operations',  # workflow-side callables; worker dispatch is pre-registered
         '_run_capabilities_by_id',  # live per-run capability instances are recovered from the worker's agent
+        '_activated_capabilities',  # live capability instances `on_activate` ran for, tracked workflow-side only
         '_capability_resolutions',  # what binding and `for_run` replaced, read only by the run span in the host
         'workspace',  # live facade; only its ref crosses, as `workspace_ref`
         'network',  # the egress proxy carries credentials, so only its fingerprint crosses; the worker rebuilds it
@@ -542,6 +543,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
         '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
         '_permission_layers',  # set only when a tool call carries a managed permission layer; defaults to empty
+        '_tool_refusal',  # set only for a call the run refused but must still dispatch; defaults to `None`
     }
     carried: set[str] = set()
     runtime = RenderWorkflows[None](Workflows())

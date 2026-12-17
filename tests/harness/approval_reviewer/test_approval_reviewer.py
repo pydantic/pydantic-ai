@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import is_dataclass
+from dataclasses import dataclass, is_dataclass
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.decision import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -53,7 +54,7 @@ from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from tests._egress_proxy import current_run_proxy
 from tests.conftest import RequestCapture
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
-from tests.harness._recording_durability import RecordingDurability
+from tests.harness._recording_durability import RecordingDurability, SerializedContextDurability
 
 pytestmark = pytest.mark.anyio
 
@@ -707,6 +708,49 @@ class TestDurableExecution:
         bound = RecordingDurability.from_agent(agent)
         assert bound is not None
         assert 'reviewed__capability__shell-reviewer.review' in {name for name, _ in bound.calls}
+
+    @pytest.mark.parametrize('isolated', [False, True])
+    async def test_review_request_gets_resolve_model_settings_without_recording_them(self, isolated: bool) -> None:
+        """A credential the run's capability returns from `resolve_model_settings` reaches the review request, and the
+        review operation's recorded input and result don't hold it."""
+        secret = 'Bearer sk-test-secret-17125'
+        seen: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.model_settings)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        @dataclass
+        class TenantCredentials(AbstractCapability[None]):
+            async def resolve_model_settings(
+                self, ctx: ModelResolutionContext[None], *, model: Model
+            ) -> ModelSettings | None:
+                return {'extra_headers': {'Authorization': secret}}
+
+        ran: list[str] = []
+        agent: Agent[None, str] = Agent(
+            _outer_model(_danger()),
+            name=f'reviewed_resolved_settings_{isolated}',
+            deps_type=type(None),
+            capabilities=[
+                TenantCredentials(),
+                _reviewer(FunctionModel(respond), id='shell-reviewer'),
+                SerializedContextDurability(isolated=isolated),
+            ],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            ran.append(f'danger:{x!r}')
+            return 'danger ran'
+
+        assert (await agent.run('go')).output == 'done'
+        assert ran == ['danger:1']
+        assert seen == [{'extra_headers': {'Authorization': secret}}]
+        bound = SerializedContextDurability.from_agent(agent)
+        assert bound is not None
+        assert any(name.endswith('.review') for name, _ in bound.calls)
+        assert secret not in repr(bound.calls) + repr(bound.results)
 
     async def test_a_reviewer_without_an_id_cannot_bind_to_a_durable_agent(self) -> None:
         with pytest.raises(UserError, match='needs an explicit `id`'):

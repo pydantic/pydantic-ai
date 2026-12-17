@@ -292,7 +292,10 @@ class LoopJudge(LoopDetector[AgentDepsT]):
             raise
         # Any other failure, a timeout included, falls back to the heuristic: the judge is optional, the run isn't.
         except Exception as error:
-            ctx.tracer.start_span('loop judge failed', attributes={'error.type': type(error).__qualname__}).end()
+            # The run goes on, so the span's status stays unset and the failure is not its `error.type`.
+            ctx.instrumentation.record_decision(
+                'loop judge failed', attributes={'pydantic_ai.detect_loops.judge_error': type(error).__qualname__}
+            )
             return suspected
         if not verdict.looping:
             return None
