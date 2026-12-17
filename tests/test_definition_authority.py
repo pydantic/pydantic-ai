@@ -881,6 +881,9 @@ async def test_reading_the_catalogs_before_the_steps_collection_raises_rather_th
 
     gate: DefinitionGate[None] = DefinitionGate(docs_toolset('none').prepared(stamp_toolset_id))
     ctx = run_context()
+    with pytest.raises(RuntimeError, match='before its tools were collected'):
+        await gate.catalogs(ctx)
+
     await gate.get_tools(ctx)
     assert [group.name for group, _, _ in await gate.catalogs(ctx)] == ['docs']
 
