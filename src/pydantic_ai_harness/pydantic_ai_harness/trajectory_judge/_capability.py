@@ -43,6 +43,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._judge import claim_offset_limits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
 from pydantic_ai_harness._usage import claimed_request
@@ -412,7 +413,12 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
             self.on_verdict(verdict)
 
     @durable_operation('evaluate')
-    async def _judge_verdict(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[TrajectoryVerdict, str]:
+    async def _judge_verdict(
+        self,
+        ctx: RunContext[AgentDepsT],
+        prompt: str,
+        usage_limits: UsageLimits | None = None,  # unused: keeps `evaluate` calls scheduled before the upgrade valid
+    ) -> tuple[TrajectoryVerdict, str]:
         """Run the judge, as a durable operation inside a workflow or flow, returning its verdict and a steering `ref`.
 
         The random `ref` is made here so a replay reuses the recorded one and delivers the same steering.

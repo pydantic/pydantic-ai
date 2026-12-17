@@ -21,6 +21,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Instrumentation
+from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
@@ -1960,6 +1961,20 @@ class TestTranscript:
 
 
 class TestUsageCoordination:
+    def test_evaluate_operation_accepts_an_input_scheduled_before_the_upgrade(self) -> None:
+        """An `evaluate` the previous release scheduled carries `usage_limits`, and the operation still validates it.
+
+        Not a VCR test: it validates a persisted operation input against the operation's schema, which forbids extra
+        keys, and no request shows that. A durable engine replays or retries such inputs after a deploy.
+        """
+        declaration = collect_capability_operations(TrajectoryJudge(model='test', id='judge'))['evaluate']
+
+        arguments = declaration.schema.validator.validate_python(
+            {'prompt': 'review', 'usage_limits': {'request_limit': 5}}
+        )
+
+        assert arguments['usage_limits'] == UsageLimits(request_limit=5)
+
     async def test_parent_preflight_accounts_for_in_flight_judge(self) -> None:
         """A blocked judge's claimed request stops the parent's next call at the shared limit.
 
