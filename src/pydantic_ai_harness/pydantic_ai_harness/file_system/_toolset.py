@@ -1281,7 +1281,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         """The file's content to hash for a change, or `None` past `_MAX_READ_FILE_BYTES`, without reading it.
 
         `read_file` and `file_info` never report a hash past that size, so a model can't hold one to check, and
-        reading a file that large would hold all of it in memory and pull it across from a remote workspace.
+        reading a file that large would hold all of it in memory and pull it across from a remote workspace. The
+        workspace has no bounded read, so a file that grows between the size check and the read is read whole, as
+        `read_file` does.
         """
         entry = await scope.workspace.stat(resolved)
         if entry.size is not None and entry.size > _MAX_READ_FILE_BYTES:
