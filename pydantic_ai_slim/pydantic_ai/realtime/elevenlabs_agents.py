@@ -50,6 +50,8 @@ from typing_extensions import TypedDict
 try:
     import websockets
     from websockets.asyncio.client import ClientConnection
+
+    from . import _websocket
 except ImportError as _import_error:  # pragma: no cover
     raise ImportError(
         'Please install the `websockets` package to use the ElevenLabs realtime model, '
@@ -1734,7 +1736,7 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         # Dialed through the context manager protocol (not by awaiting `connect(...)` directly) so
         # tests can substitute a plain async context manager for the transport, matching the sibling
         # providers.
-        opening = websockets.connect(url, additional_headers=headers)
+        opening = _websocket.RealtimeConnect(url, additional_headers=headers)
         try:
             with _map_connect_errors(self.agent_id):
                 ws = await opening.__aenter__()

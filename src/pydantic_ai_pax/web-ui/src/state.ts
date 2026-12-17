@@ -54,7 +54,7 @@ export interface Chat {
   queue: QueuedItem[]
 }
 
-export const initialChat: Chat = {
+const initialChat: Chat = {
   session: null,
   entries: [],
   running: false,
@@ -182,7 +182,7 @@ function update(entries: Entry[], id: string, change: (item: Item) => Item): Ent
 }
 
 /** Apply one message to a transcript's entries, the session's or a delegated task's. */
-export function applyItem(entries: Entry[], message: ItemMessage): Entry[] {
+function applyItem(entries: Entry[], message: ItemMessage): Entry[] {
   if (message.type === 'item') return [...entries, message.item]
   const change = (edit: (item: Item) => Item) => update(entries, message.id, edit)
   switch (message.type) {
@@ -242,7 +242,7 @@ function taskChanged(chat: Chat, task: TaskEntry): Chat {
  * Apply one message about a conversation; every change makes new objects, so memoized rows re-render only when theirs
  * changed.
  */
-export function reduceChat(chat: Chat, message: SessionMessage): Chat {
+function reduceChat(chat: Chat, message: SessionMessage): Chat {
   switch (message.type) {
     case 'item':
     case 'text_delta':

@@ -107,6 +107,22 @@ class FieldSource(Protocol):
         ...
 
 
+class ActionFieldSource:
+    """The refusals of a `FieldSource` whose rows are all actions: none takes typed text or resets."""
+
+    def problem(self, row: FieldRow, text: str) -> str | None:
+        """Every row is chosen, not typed."""
+        return f'{row.label} has no value to set; choose it instead.'
+
+    def apply(self, row: FieldRow, raw: str) -> str:
+        """Refuse typed text with `problem`."""
+        raise ValueError(self.problem(row, raw))
+
+    def reset(self, row: FieldRow) -> str:
+        """Refuse a reset with `problem`."""
+        raise ValueError(self.problem(row, ''))
+
+
 def first_error(exc: ValueError) -> str:
     """The first validation message, which is all a one-line hint has room for."""
     return exc.errors()[0]['msg'] if isinstance(exc, ValidationError) else str(exc)

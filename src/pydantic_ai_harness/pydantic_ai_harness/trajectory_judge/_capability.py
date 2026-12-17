@@ -45,7 +45,8 @@ from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._judge import claim_offset_limits
-from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
+from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
+from pydantic_ai_harness._usage import claimed_request
 from pydantic_ai_harness._warn import warn_deferred_control
 
 if TYPE_CHECKING:
@@ -338,13 +339,11 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         if self._steps % self.every == 0 and not busy and self._claim_request(ctx):
             prompt = _judge_prompt(self._record, self.window, ctx.run_id)
             if ctx.durability.active:
-                # The claim stands in for the parent's request, committed only after this hook returns.
-                await self._evaluate(ctx, prompt, ctx.usage_limits)
+                await self._evaluate(ctx, prompt)
             else:
-                limits = claim_offset_limits(ctx.usage_limits)
                 name = self._judge_name()
                 self._work = ctx.in_flight.start(
-                    lambda: self._evaluate(ctx, prompt, limits),
+                    lambda: self._evaluate(ctx, prompt),
                     kind=_IN_FLIGHT_KIND,
                     name=name,
                     id=_work_id(ctx.in_flight, f'{name}@{ctx.run_step}'),
@@ -387,7 +386,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         ctx.usage.requests += 1
         return True
 
-    async def _evaluate(self, ctx: RunContext[AgentDepsT], prompt: str, usage_limits: UsageLimits | None) -> None:
+    async def _evaluate(self, ctx: RunContext[AgentDepsT], prompt: str) -> None:
         """Run the judge once and enqueue attributed steering when it says to steer.
 
         `output_type=[AllGood, Steer]` is set here, at the run boundary, so the verdict
@@ -404,7 +403,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         durable execution.
         """
         try:
-            verdict, ref = await self._judge_verdict(ctx, prompt, usage_limits)
+            with claimed_request(ctx.usage):
+                verdict, ref = await self._judge_verdict(ctx, prompt)
         finally:
             ctx.usage.requests -= 1
         if isinstance(verdict, Steer):
@@ -414,7 +414,13 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
 
     @durable_operation('evaluate')
     async def _judge_verdict(
-        self, ctx: RunContext[AgentDepsT], prompt: str, usage_limits: UsageLimits | None
+        self,
+        ctx: RunContext[AgentDepsT],
+        prompt: str,
+        # Never read. Keeps an `evaluate` scheduled before the upgrade valid, since its schema forbids extra keys. The
+        # judge runs under `claim_offset_limits(ctx.usage_limits)` instead: on such a call that is one request looser
+        # than before, which only matters for a second judge request on an evaluation pending across the upgrade.
+        usage_limits: UsageLimits | None = None,
     ) -> tuple[TrajectoryVerdict, str]:
         """Run the judge, as a durable operation inside a workflow or flow, returning its verdict and a steering `ref`.
 
@@ -427,7 +433,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                 output_type=[AllGood, Steer],
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
-                usage_limits=usage_limits,
+                usage_limits=claim_offset_limits(ctx.usage_limits),
                 # The built-in judge is traced under the run's instrumentation; a caller-supplied `agent` keeps its own.
                 capabilities=parent_instrumentation(ctx) if self.agent is None else None,
             )
@@ -622,13 +628,13 @@ def _render_transcript(
 
     This run starts at the first request carrying `run_id`. Messages before it come from earlier
     runs passed as history; when no message carries `run_id` (history without run ids), the whole
-    history is treated as this run. The request is the user prompts and user speech sent before
-    the agent's first response or tool activity in this run, including responses that render
-    nothing (thinking only). System prompts and thinking parts are omitted: the judge evaluates
-    observable behavior (what was asked, said, called, and returned), not the agent's
-    configuration or private reasoning. A judge's steering is found by its type or metadata and
-    rendered as steering rather than as a user message, so the judge can tell whether the agent
-    followed it.
+    history is treated as this run. The request is the user prompts and user speech, and a
+    sub-agent's task in the delegating agent's words, sent before the agent's first response or
+    tool activity in this run, including responses that render nothing (thinking only). System
+    prompts and thinking parts are omitted: the judge evaluates observable behavior (what was
+    asked, said, called, and returned), not the agent's configuration or private reasoning. A
+    judge's steering is found by its type or metadata and rendered as steering rather than as a
+    user message, so the judge can tell whether the agent followed it.
     """
     start = _run_start(messages, run_id)
     earlier_request, earlier_rest = _render_entries(messages[:start])
@@ -686,6 +692,9 @@ def _part_entry(part: ModelRequestPart | ModelResponsePart) -> _Entry | None:
             return {'native_tool_call': {'name': part.tool_name, 'args': part.args_as_dict()}}
         case SpeechPart() if part.transcript:
             return {part.speaker: part.transcript}
+        case _ if is_parent_message(part):
+            # Keyed as the delegating agent's, so the judge never reads a sub-agent's task as its user's words.
+            return {'delegating_agent': part.content} if part.content else None
         case CompactionPart():
             return {'compaction': part.content or ''}
         case _:
@@ -721,5 +730,7 @@ def _render_part_entry(
     # A tool return or retry is the agent's activity, so it ends the opening request.
     if isinstance(part, ToolReturnPart | RetryFeedbackPart | RetryPromptPart):  # pyright: ignore[reportDeprecated]
         user_entries = entries
-    (user_entries if isinstance(part, SpeechPart) and part.speaker == 'user' else entries).append(entry)
+    # The delegating agent's task for a sub-agent is part of what it was asked to do, in that agent's words.
+    opens = (isinstance(part, SpeechPart) and part.speaker == 'user') or is_parent_message(part)
+    (user_entries if opens else entries).append(entry)
     return user_entries

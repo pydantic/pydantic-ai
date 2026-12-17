@@ -20,6 +20,7 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileWritte
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_pax import DEFAULT_PLUGINS, StreamRenderer
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
+from pydantic_ai_pax.builtin_plugins.browser import BrowserSettings
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderSettings
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin, CompactionSettings
 from pydantic_ai_pax.builtin_plugins.day_ai import DayAISource
@@ -1069,6 +1070,23 @@ def test_saved_coder_declarations_keep_delegation_off(tmp_path: Path) -> None:
         'mine': {'sub_agents': True},
         'other': {},
     }
+
+
+@pytest.mark.parametrize('domains', [[], ['']])
+def test_saved_blank_browser_domains_fail_closed_and_are_kept(tmp_path: Path, domains: list[str]) -> None:
+    """A `browser` saved with no domains, which allowed no host, fails to load with a fix instead of allowing every host.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    store = SettingsStore(tmp_path / 'settings.db')
+    settings = {'allowed_domains': domains}
+    declaration = {'id': 'browser', 'factory': 'pydantic_ai_pax.builtin_plugins.browser', 'settings': settings}
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('browser', json.dumps(declaration)))
+    [saved] = [plugin for plugin in store.plugins() if plugin.id == 'browser']
+    assert saved.settings == settings
+    with pytest.raises(ValidationError, match='Name at least one domain, or reset to allow every public host'):
+        BrowserSettings.model_validate(saved.settings)
 
 
 def test_database_without_requirement_tags_loads_unchanged(tmp_path: Path) -> None:

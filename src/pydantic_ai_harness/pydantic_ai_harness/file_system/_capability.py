@@ -11,12 +11,6 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FilteredToolset
-from pydantic_ai_harness._warn import (
-    PASS_WORKING_DIR,
-    positional_args_deprecated,
-    warn_argument_ignored,
-    warn_argument_renamed,
-)
 from pydantic_ai_harness._workspace import WorkingDirWorkspace, require_workspace, working_dir_workspace
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
 from pydantic_ai_harness.file_system._content import MAX_MEDIA_BYTES, require_pillow
@@ -41,21 +35,6 @@ _DEFAULT_READ_ONLY: tuple[str, ...] = (
 )
 
 
-@positional_args_deprecated(
-    'root_dir',
-    'cwd',
-    'allowed_patterns',
-    'denied_patterns',
-    'read_only_patterns',
-    'max_read_lines',
-    'max_read_chars',
-    'max_list_results',
-    'max_search_results',
-    'max_find_results',
-    'read_only',
-    'content_hashes',
-    'tools',
-)
 @dataclass
 class FileSystem(AbstractCapability[AgentDepsT]):
     """File system access to the run's workspace, scoped to a root directory.
@@ -92,12 +71,6 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     """A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace` on Windows) of its own.
 
     For when the agent has no other workspace: a run that also has one fails at its start.
-    """
-
-    cwd: str | Path | None = None
-    """Deprecated and ignored: relative paths resolve from the workspace's working directory.
-
-    Pass `working_dir='./repo'` instead, or set it on the workspace, e.g. `LocalWorkspace('./repo')`.
     """
 
     allowed_patterns: Sequence[str] = field(default_factory=list[str])
@@ -202,22 +175,12 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     to retry; a success resets the count. `None` (the default) uses the agent's tool retry budget.
     """
 
-    protected_patterns: Sequence[str] | None = field(default=None, kw_only=True)
-    """Deprecated: renamed to `read_only_patterns`."""
-
     _toolset: FileSystemToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one toolset, built on first use; it resolves the boundary per workspace on its first operation there."""
 
     _workspace: WorkingDirWorkspace[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self.cwd is not None:
-            warn_argument_ignored('FileSystem', 'cwd', PASS_WORKING_DIR)
-        if self.protected_patterns is not None:
-            if self.read_only_patterns is not _DEFAULT_READ_ONLY:
-                raise TypeError('Pass `read_only_patterns` only: `protected_patterns` is its deprecated name.')
-            warn_argument_renamed('FileSystem', 'protected_patterns', 'read_only_patterns', stacklevel=4)
-            self.read_only_patterns, self.protected_patterns = self.protected_patterns, None
         root_spelling(None if self.root_dir is None else Path(self.root_dir))
         self._workspace, self.working_dir = working_dir_workspace('FileSystem', self.working_dir)
         # Runtime validation: dataclass field annotations are advisory, not enforced.

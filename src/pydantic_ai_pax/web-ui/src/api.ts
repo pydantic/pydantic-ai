@@ -1,5 +1,6 @@
 import { createContext } from 'react'
 import type { Snapshot } from './state'
+import { errorMessage } from './format'
 import { PROTOCOL } from './protocol'
 import type {
   AddedWorktree,
@@ -235,7 +236,7 @@ export async function interrupt(onError: (message: string) => void, stop: () => 
   try {
     await stop()
   } catch (error) {
-    onError(error instanceof Error ? error.message : String(error))
+    onError(errorMessage(error))
   }
 }
 

@@ -36,6 +36,7 @@ from pydantic_ai_pax.builtin_plugins.web.workers import Workers
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress
 from pydantic_ai_pax.runtime.tasks import resume_prompt
+from tests.harness.sub_agents._sent import sent_texts, sent_voices
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, Web, make_web, receive_until
 
 __all__ = ['make_web']
@@ -47,13 +48,8 @@ ORIGIN = {'origin': 'http://testserver'}
 
 
 def prompts(messages: list[ModelMessage]) -> list[str]:
-    return [
-        part.content
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
-    ]
+    """What a task was sent: its task from the delegating agent, and what the user sent it since."""
+    return sent_texts(messages)
 
 
 def delegate(task: str, *, background: bool = False) -> DeltaToolCalls:
@@ -180,7 +176,9 @@ def test_workers_stream_steer_and_control(make_web: MakeWeb) -> None:
         assert (restarted.status, restarted.prompt, restarted.background) == ('running', 'and the docs?', False)
         assert (again.id, again.outcome) == (task_id, 'ok')
         [history] = continued
-        assert prompts(history) == ['child', 'focus on tests', 'and the docs?'], 'the model sees what it did before'
+        assert sent_voices(history) == [('agent', 'child'), ('user', 'focus on tests'), ('user', 'and the docs?')], (
+            "the model sees what it did before, and the user's messages as the user's"
+        )
         live = [
             message.item.text
             for task_items in messages
@@ -266,7 +264,8 @@ def test_a_prompted_task_runs_beside_a_turn_with_code_mode_on(make_web: MakeWeb)
         messages, finished = until_finished(socket)
         assert finished.outcome == 'ok', record.output
         assert not [message for message in messages if isinstance(message, TurnEnded)], 'the turn still runs'
-        assert prompts(web_.shell.tasks.history(record.id)) == ['child', 'and the docs?']
+        # The saved task predates agent voice, so its prompt is a plain user prompt; the user's own message stays theirs.
+        assert sent_voices(web_.shell.tasks.history(record.id)) == [('user', 'child'), ('user', 'and the docs?')]
         web_.portal.call(release.set)
         receive_until(socket, TurnEnded)
         assert prompts(web_.shell.session.messages) == ['hold']
@@ -294,7 +293,7 @@ def test_a_task_takes_no_prompt_once_its_agent_delegates_no_more(make_web: MakeW
             'This agent delegates no tasks now, so its tasks take no prompts. Turn sub-agents on first.'
         )
         assert record.user_stopped and record.status == 'finished', 'left as it was'
-        assert prompts(web_.shell.tasks.history(record.id)) == ['child']
+        assert sent_voices(web_.shell.tasks.history(record.id)) == [('user', 'child')]
         assert web_.shell.session.messages == conversation
         assert web_.post('/api/input', {'text': '/exit'}).json() == {'menu': None}
 
@@ -329,7 +328,7 @@ def test_workers_echo_steering_only_for_a_live_task() -> None:
         activity='starting',
         usage=RunUsage(),
     )
-    start = DelegationStartedEvent(agent_name='Explore', task='look', truncated=False, inherits_tools=False, model=None)
+    start = DelegationStartedEvent(agent_name='Explore', task='look', truncated=False, model=None)
     workers.observe(TaskProgress(task=task, event=start))
     workers.observe(TaskProgress(task=task))
     assert [type(message) for message in published] == [TaskChanged, TaskItems], 'an unchanged row is not sent again'
@@ -366,9 +365,7 @@ def test_a_resumed_or_joined_run_starts_from_the_tasks_history() -> None:
     question = TaskQuestionAskedEvent(task_id='t', agent_name='self', question_id='q', question='Which?')
     workers.observe(TaskProgress(task=task, event=question))
     assert workers.items() == {}, 'nor does its question, a task-control message'
-    start = DelegationStartedEvent(
-        agent_name='self', task='look again', truncated=False, inherits_tools=True, model=None
-    )
+    start = DelegationStartedEvent(agent_name='self', task='look again', truncated=False, model=None)
     start.task_id = 't'
     workers.observe(TaskProgress(task=task, event=start))
     assert [item.text for item in workers.items()['t']] == ['look', 'first run', 'look again'], (

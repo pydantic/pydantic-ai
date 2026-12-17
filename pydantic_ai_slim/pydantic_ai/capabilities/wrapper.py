@@ -123,6 +123,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # that happens to equal the wrapped capability's.
         return self.wrapped._derived_id_source() if self._adopted_wrapped_id else None
 
+    def _id_is_content(self) -> bool:
+        # Likewise, an adopted `id` is content when the wrapped capability's is.
+        return self._adopted_wrapped_id and self.wrapped._id_is_content()
+
     def apply(self, visitor: Callable[[AbstractCapability[AgentDepsT]], None]) -> None:
         visitor(self)
         # Collected once and replayed rather than walking the subtree twice: two walks per level
@@ -332,6 +336,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         return replace(self.wrapped.durable_traits(), safe_at_runtime=False)
 
     # --- Get methods ---
+
+    def is_bundled_default(self) -> bool:
+        return self.wrapped.is_bundled_default()
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self.wrapped.get_instructions()
