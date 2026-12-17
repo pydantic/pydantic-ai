@@ -429,6 +429,15 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         """Conversation ID from the top-level `id` field of the Vercel AI request body (the chat ID)."""
         return self.run_input.id
 
+    @cached_property
+    def conversation_entry_id(self) -> str | None:
+        """The stored entry the client's history ends with, from an `entryId` field the client adds to the request body.
+
+        See [`UIAdapter.conversation_entry_id`][pydantic_ai.ui.UIAdapter.conversation_entry_id].
+        """
+        entry_id = (self.run_input.model_extra or {}).get('entryId')
+        return entry_id if isinstance(entry_id, str) else None
+
     def _regenerates(self) -> bool:
         return isinstance(self.run_input, RegenerateMessage)
 
