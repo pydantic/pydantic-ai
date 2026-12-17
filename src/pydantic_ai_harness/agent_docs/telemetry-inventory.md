@@ -53,7 +53,7 @@ From `capability-authoring.md` "Telemetry" and `review-checklist.md`; nothing ne
 | `ArtifactScanning` | none | `artifact_scan flagged`, shared `record_flagged` helper | `artifact_scan.*` | #17186 |
 | `Memory` | none | `memory.inject`, `memory.write/read/delete/search`; artifact scan | `memory.*`, `artifact_scan.*` | |
 | `Skills` | none | Artifact scan only, recorded from `for_run` | `artifact_scan.*` | Its library reads, also in `for_run`, run before the run context exists, so they open no `workspace {operation}` span |
-| `Compaction` | none | `compact_messages`, `select compaction steps` | `compaction.*`, `relevance_compaction.*` | Page heading is `## Tracing`. #13585 |
+| `Compaction` | none | `compact_messages`, `select compaction steps` | `compaction.*`, `relevance_compaction.*` | Heading is `## Tracing`. #13585 |
 | `Playwright` | none | `browser {action}` | `browser.*` | No heading. Tracer stored on the session; `browser.` is an OpenTelemetry-reserved prefix. #13585 |
 | `CDPBrowser` | none | `cdp_browser.drive` | `cdp_browser.drive.*` | |
 | `ConvertFiles` | none | `convert_file` | `convert_files.*` | |
