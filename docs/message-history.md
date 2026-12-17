@@ -742,7 +742,7 @@ print(request.instructions)
 #> This conversation is getting long: wrap up.
 ```
 
-The count is the number of [`ModelResponse`][pydantic_ai.messages.ModelResponse]s in the history before the current request, plus one. So merging consecutive requests doesn't change it, and neither does a request that's attempted again within a step, by a [fallback model](models/overview.md#fallback-model) or a retry on a model error. A [compaction](capabilities/compaction.md) records in the compacted history how many requests it replaced, so the count carries on past it. A history processor or hook that drops responses from the history in another way makes the count go back, and so does editing the history by hand.
+The count is the number of [`ModelResponse`][pydantic_ai.messages.ModelResponse]s in the history before the current request, plus one. So merging consecutive requests doesn't change it, and neither does a request that's attempted again within a step, by a [fallback model](models/overview.md#fallback-model) or a retry on a model error. A [compaction](capabilities/compaction.md) records in the compacted history how many requests it replaced, so the count carries on past it in history your application keeps. [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops that record from a client's history, so there the count goes back after a compaction. A history processor or hook that drops responses from the history in another way makes the count go back, and so does editing the history by hand.
 
 ### Which model answered
 
