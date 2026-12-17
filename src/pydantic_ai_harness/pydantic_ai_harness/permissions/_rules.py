@@ -74,8 +74,8 @@ class PermissionRule(Generic[AgentDepsT]):
     """Globs for string arguments by name, such as `{'path': 'docs/*'}`; a missing or non-string argument doesn't match.
 
     An `'ask'` or `'deny'` rule whose `tools` is a list of names raises `UserError` when the agent prepares its tools
-    if one of those tools is offered and doesn't take all of these arguments as strings, since it would match none of
-    that tool's calls.
+    if one of those tools is offered and its schema types one of these arguments as something other than a string,
+    since it would match none of that tool's calls.
 
     An `'allow'` rule that globs a shell tool's command argument never matches: use `command` to allow commands.
 

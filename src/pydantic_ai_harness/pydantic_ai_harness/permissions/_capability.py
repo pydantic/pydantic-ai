@@ -379,11 +379,12 @@ class Permissions(AbstractCapability[AgentDepsT]):
         return self.mode_for(ctx) == 'read-only'
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        """Raise `UserError` for an ask or deny rule naming an offered tool that doesn't take all its `args` as strings.
+        """Raise `UserError` for an ask or deny rule naming an offered tool that takes one of its `args` as a non-string.
 
         Such a rule matches no call to that tool, so those calls would follow the mode instead. A rule selecting tools
         by `'all'`, metadata or a predicate isn't checked: its `args` may be what picks among the tools it covers, and
-        which of those a step offers can change from step to step.
+        which of those a step offers can change from step to step. Nor is an argument the schema doesn't declare: a
+        function tool's arguments are matched by their Python names, which an alias keeps out of the schema.
         """
         named = [
             rule
@@ -658,25 +659,18 @@ async def _decided(
 
 
 def _check_args(rule: PermissionRule[Any], tool_def: ToolDefinition) -> None:
-    """Raise `UserError` unless `tool_def` takes all of `rule.args` as strings, as a call must for the rule to match."""
-    if all(_takes_string(tool_def, name) for name in rule.args):
+    """Raise `UserError` when `tool_def`'s schema types one of `rule.args` as something other than a string."""
+    properties = tool_def.parameters_json_schema.get('properties')
+    if not is_str_keyed_dict(properties):
         return
-    single = len(rule.args) == 1
-    names = ', '.join(f'`{name}`' for name in rule.args)
-    raise UserError(
-        f'A permission rule that {"denies" if rule.verdict == "deny" else "asks about"} calls to `{tool_def.name}` '
-        f"globs the argument{'' if single else 's'} {names}, but `{tool_def.name}` doesn't take "
-        f'{"it as a string" if single else "all of them as strings"}, so the rule would match none of its calls.'
-    )
-
-
-def _takes_string(tool_def: ToolDefinition, name: str) -> bool:
-    """Whether `tool_def` takes an argument `name` that may be a string, as `PermissionRule.args` globs need."""
-    schema = tool_def.parameters_json_schema
-    properties = schema.get('properties')
-    if is_str_keyed_dict(properties) and name in properties:
-        return _may_be_string(properties[name])
-    return _may_be_string(schema.get('additionalProperties'))
+    typed = [name for name in rule.args if name in properties and not _may_be_string(properties[name])]
+    if typed:
+        names = ', '.join(f'`{name}`' for name in typed)
+        raise UserError(
+            f'A permission rule that {"denies" if rule.verdict == "deny" else "asks about"} calls to '
+            f'`{tool_def.name}` globs {names}, which `{tool_def.name}` takes as something other than a string, so '
+            'the rule would match none of its calls.'
+        )
 
 
 def _may_be_string(schema: object) -> bool:

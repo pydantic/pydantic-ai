@@ -11,13 +11,14 @@ from collections import UserList
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import pytest
 from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic import Field
 from pydantic_monty import MountDir
 
 from pydantic_ai import Agent, DeferredToolRequests, Tool
@@ -931,45 +932,35 @@ class TestPermissionRules:
         [
             (
                 PermissionRule('deny', tools=['refund'], args={'amount': '5*'}),
-                'A permission rule that denies calls to `refund` globs the argument `amount`, but `refund` '
-                "doesn't take it as a string, so the rule would match none of its calls.",
+                'A permission rule that denies calls to `refund` globs `amount`, which `refund` takes as something '
+                'other than a string, so the rule would match none of its calls.',
             ),
             (
-                PermissionRule('ask', tools=['refund'], args={'memo': '*'}),
-                'A permission rule that asks about calls to `refund` globs the argument `memo`, but `refund` '
-                "doesn't take it as a string, so the rule would match none of its calls.",
+                PermissionRule('ask', tools=['refund'], args={'tags': 'vip'}),
+                'A permission rule that asks about calls to `refund` globs `tags`, which `refund` takes as something '
+                'other than a string, so the rule would match none of its calls.',
             ),
             (
-                PermissionRule('deny', tools=['refund'], args={'tags': 'vip'}),
-                'A permission rule that denies calls to `refund` globs the argument `tags`, but `refund` '
-                "doesn't take it as a string, so the rule would match none of its calls.",
-            ),
-            (
-                PermissionRule('deny', tools=['lookup', 'refund'], args={'path': 'secrets/*'}),
-                'A permission rule that denies calls to `refund` globs the argument `path`, but `refund` '
-                "doesn't take it as a string, so the rule would match none of its calls.",
-            ),
-            (
-                PermissionRule('deny', tools=['refund'], args={'reason': '*', 'amount': '5*'}),
-                'A permission rule that denies calls to `refund` globs the arguments `reason`, `amount`, but `refund` '
-                "doesn't take all of them as strings, so the rule would match none of its calls.",
+                PermissionRule('deny', tools=['refund'], args={'reason': '*', 'amount': '5*', 'tags': 'vip'}),
+                'A permission rule that denies calls to `refund` globs `amount`, `tags`, which `refund` takes as something '
+                'other than a string, so the rule would match none of its calls.',
             ),
             (
                 PermissionRule('deny', tools=['raw'], args={'count': '1*'}),
-                'A permission rule that denies calls to `raw` globs the argument `count`, but `raw` '
-                "doesn't take it as a string, so the rule would match none of its calls.",
+                'A permission rule that denies calls to `raw` globs `count`, which `raw` takes as something '
+                'other than a string, so the rule would match none of its calls.',
             ),
             (
                 PermissionRule('deny', tools=['raw'], args={'size': '1*'}),
-                'A permission rule that denies calls to `raw` globs the argument `size`, but `raw` '
-                "doesn't take it as a string, so the rule would match none of its calls.",
+                'A permission rule that denies calls to `raw` globs `size`, which `raw` takes as something '
+                'other than a string, so the rule would match none of its calls.',
             ),
         ],
     )
-    async def test_ask_or_deny_rule_naming_a_tool_that_doesnt_take_its_args_as_strings_raises(
+    async def test_ask_or_deny_rule_on_a_named_tools_non_string_argument_raises(
         self, rule: PermissionRule, message: str, managed: bool
     ) -> None:
-        """A missing or non-string argument matches no glob, so the calls the rule names would follow the mode."""
+        """A non-string argument matches no glob, so the calls the rule names would follow the mode."""
 
         def refund(amount: float, reason: str, tags: list[str]) -> str:
             raise NotImplementedError
@@ -1008,11 +999,16 @@ class TestPermissionRules:
             PermissionRule('deny', tools=['charge'], args={'amount': '5*'}),
             PermissionRule('deny', args={'reason': 'x*'}),
             PermissionRule('deny', args={'nope': 'x*'}),
-            PermissionRule('deny', tools={'code_arg_language': 'shell'}, args={'nope': 'x*'}),
+            PermissionRule('deny', tools={'code_arg_language': 'shell'}, args={'amount': 'x*'}),
+            PermissionRule('deny', tools=['refund'], args={'memo': 'x*'}),
+            PermissionRule('deny', tools=['bare'], args={'memo': 'x*'}),
         ],
     )
     async def test_rules_that_can_match_a_string_argument_dont_raise(self, rule: PermissionRule) -> None:
-        """Allow rules, string-typed, untyped or extra parameters, absent tools, and rules not naming tools pass."""
+        """Allow rules, string, untyped or undeclared parameters, absent tools, and rules not naming tools pass.
+
+        An undeclared name may be the Python name of an aliased parameter.
+        """
 
         def refund(
             amount: float,
@@ -1033,11 +1029,25 @@ class TestPermissionRules:
                 Tool(refund),
                 Tool(tag),
                 Tool.from_schema(tag, 'raw', None, {'type': 'object', 'properties': _STRING_PROPERTIES}),
+                Tool.from_schema(tag, 'bare', None, {'type': 'object'}),
             ],
             capabilities=[Permissions(rules=[rule])],
         )
 
         assert (await agent.run('go')).output == 'done'
+
+    async def test_a_rule_on_an_aliased_parameter_matches_its_python_name(self) -> None:
+        """A function tool's arguments reach the rules by Python name, though the schema shows the alias."""
+
+        def read(file_path: Annotated[str, Field(alias='filePath')]) -> str:
+            raise NotImplementedError
+
+        rules = [PermissionRule('deny', tools=['read'], args={'file_path': 'secrets/*'})]
+        agent = _rules_agent(_calls(('read', {'filePath': 'secrets/key'})), rules, 'full', Tool(read))
+
+        result = await agent.run('go')
+
+        assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
 
     @pytest.mark.parametrize('tools', ['all', ['lookup']])
     async def test_a_rule_whose_tool_a_step_hides_doesnt_raise(self, tools: Literal['all'] | list[str]) -> None:
@@ -3552,12 +3562,12 @@ class TestInheritedBySubAgents:
             await parent.run('go')
 
     async def test_a_managed_args_rule_isnt_checked_against_a_delegates_tools(self) -> None:
-        """The parent checks its managed rules against its own tools, so a delegate's own `lookup` without `path` runs."""
+        """The parent checks its managed rules against its own tools, so a delegate's own `lookup` runs."""
 
         def lookup(path: str) -> str:
             raise NotImplementedError
 
-        def other_lookup() -> str:
+        def other_lookup(path: int) -> str:
             raise NotImplementedError
 
         child = Agent[None, str](
