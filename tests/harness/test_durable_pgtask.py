@@ -6,9 +6,7 @@ agent in a task on a real pgtask schema (`PGTASK_TEST_DATABASE_URL`, as in `test
 fails once the agent has finished, so pgtask retries it, the way it retries a task whose worker crashed. Recovering the
 run lets that retry run, from all of the stored checkpoints or only the first few of them, so the steps after the cut run
 live. `pydantic_ai_harness.pgtask._conformance` declares the cells that aren't `supported`.
-`tests/harness/test_durable_tool_io.py` runs the same suite under DBOS, `tests/harness/test_durable_prefect.py` under
-Prefect, `tests/harness/test_durable_aws_lambda.py` under AWS Lambda, and `tests/harness/test_durable_absurd.py` under
-Absurd.
+`tests/harness/_durable_cases.py` lists the same suite under the other engines.
 """
 
 from __future__ import annotations
@@ -36,6 +34,7 @@ from psycopg import AsyncConnection
 
 from pydantic_ai_harness.pgtask import PGTaskDurability
 
+from .pgtask._task import StepKey
 from .pgtask.conftest import pgtask_dsn  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
 # A sequential engine runs `BackgroundTools`' calls in the foreground, which it warns about; its cell says so.
@@ -44,9 +43,6 @@ pytestmark = pytest.mark.filterwarnings('ignore:`BackgroundTools` runs .* in the
 _TASK = 'suite'
 _RAN_AGAIN = ' (ran again)'
 """What a recovered run's unit is suffixed with when its step's body ran instead of returning its checkpoint."""
-
-StepKey = tuple[str, int]
-"""A checkpoint's step name and occurrence."""
 
 _FAILED: dict[str, list[str]] = {}
 """The steps whose body raised in a task's latest attempt, by task id. pgtask stores no checkpoint for a step that
@@ -107,8 +103,10 @@ class PGTaskEngine:
     open, one per such attempt, until the server runs out of connections.
     """
 
-    dsn: str
-    client: Client
+    dsn: str = field(repr=False)
+    """Kept out of the repr, so a password in it never reaches a failing test's traceback."""
+    client: Client = field(repr=False)
+    """Kept out of the repr too, as it holds the same DSN."""
     registry: TaskRegistry
     name: str = 'pgtask'
     runs: dict[str, _Run] = field(default_factory=dict[str, _Run])
