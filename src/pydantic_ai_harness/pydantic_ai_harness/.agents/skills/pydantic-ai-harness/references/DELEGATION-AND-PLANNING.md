@@ -392,6 +392,14 @@ A host network instead gives each peer a `PeerConnection` for discovery and deli
 `InMemoryPeerNetwork.join(handle=..., inbox=..., workspace=..., title=...)` yourself to set the workspace
 or title `list_peers` shows; pass the returned connection and the same inbox to `Peers`.
 
+Agents in separate processes of one user on one machine use `LocalSocketPeerNetwork(directory)` instead.
+The directory is the group: it must be owned by the current user with mode `0700` (a missing one is created),
+and a socket path over 103 bytes is refused. Each process joins with
+`async with network.join(handle=..., inbox=inbox) as connection:` and passes
+`Peers(connection, inbox=inbox)`; `Peers(network)` with this network raises `UserError`. Unix only. A handle held by
+a live peer raises `UserError`; a send to a peer that cannot be reached raises `LookupError`. The socket checks the
+connecting user ID, not the process, so agents that must not trust each other need separate users or directories.
+
 - Tools: `list_peers(query='')` lists other sessions, filtering handle, title, workspace,
   or branch; `send_message(to, text, reply_to=None)` addresses a listed handle or ID.
 - `Peers` defaults: `max_messages_per_run=10`, `max_message_bytes=16384` UTF-8 bytes,

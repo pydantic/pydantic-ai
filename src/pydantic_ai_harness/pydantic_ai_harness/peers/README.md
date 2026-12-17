@@ -75,9 +75,43 @@ connection = network.join(handle='alice', inbox=inbox, workspace='/work/api', ti
 alice = Agent('anthropic:claude-opus-5-5', capabilities=[Peers(connection, inbox=inbox)])
 ```
 
-`InMemoryPeerNetwork` is an in-process example, not a cross-process transport. Its members stay joined, and their handles taken, for the network's lifetime; to retire a session, set its inbox's `accepting` to `False`.
+`InMemoryPeerNetwork` is an in-process example, not a cross-process transport; `LocalSocketPeerNetwork` connects processes on one machine. Its members stay joined, and their handles taken, for the network's lifetime; to retire a session, set its inbox's `accepting` to `False`.
 
-For sessions across processes or machines, implement `PeerConnection` in the host. The host owns peer identity, routing, authentication, and user-visible notifications; the model supplies only the recipient, text, and optional `reply_to` ID. Implement:
+### Across processes on one machine
+
+`LocalSocketPeerNetwork` connects agents that run as separate processes of one user on one machine. Each process calls `join()` and keeps the block open while the peer is reachable; pass the connection and the same inbox to `Peers`. The group is a directory the host chooses, and every process of the group passes the same one.
+
+```python
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from pydantic_ai import Agent
+from pydantic_ai_harness import Peers
+from pydantic_ai_harness.peers import LocalPeerInbox, LocalSocketPeerNetwork
+
+
+async def main():
+    with TemporaryDirectory(prefix='peers-', dir='/tmp') as directory:
+        network = LocalSocketPeerNetwork(Path(directory))
+        inbox = LocalPeerInbox()
+        async with network.join(handle='alice', inbox=inbox, workspace='/work/api') as connection:
+            alice = Agent('anthropic:claude-opus-5-5', name='alice', capabilities=[Peers(connection, inbox=inbox)])
+            assert alice.name == 'alice' and await connection.peers() == []  # no other peer has joined
+
+
+asyncio.run(main())
+```
+
+- **Group:** whoever can open the directory. It must be owned by the current user with no group or world access (mode `0700`); a missing directory is created that way, and any other mode is refused with `UserError`. Keep its path short: a socket path over 103 bytes is refused. Unix only: `join()` raises `UserError` on other platforms.
+- **Endpoints:** a joined peer serves a socket (`0600`) and a registration file in the directory. It owns both until the `async with` block ends, which removes them, also when the block is cancelled. A process that crashes leaves them behind, and the next listing by another peer removes a registration whose socket refuses connections or is gone. A peer that rejoins gets a new ID, so a send to its old ID raises `LookupError`.
+- **Handles:** `join()` raises `UserError` while a live peer holds the handle. A handle left by a crashed peer can be taken again.
+- **Delivery:** a message goes to the recipient's `LocalPeerInbox`, so the delivery statuses, `max_pending`, the size limit and the idempotent `key` are the ones `InMemoryPeerNetwork` gives. An incoming message never starts a run: a recipient with no active run holds it as `queued`. `join()` without an inbox is send-only. A send to a peer that cannot be reached raises `LookupError` after one retry.
+- **Limits:** `LocalSocketPeerNetwork(directory, max_message_bytes=..., timeout=...)` sets the message size limit (default `MAX_MESSAGE_BYTES`) and the per-request deadline in seconds (default `0.5`). Set the same `max_message_bytes` on each peer's inbox.
+
+Each socket accepts only connections whose process runs as the same user. It checks that user ID, not which process connected, so any process of that user with access to the directory can join the group and claim a registered peer's sender ID. A receiving peer rebuilds each message's sender from the sender's registration, and refuses a message whose sender is not registered by a running process. Run agents that must not trust each other under separate users or in separate directories.
+
+For sessions on other machines, or to authenticate peers beyond the user ID, implement `PeerConnection` in the host. The host owns peer identity, routing, authentication, and user-visible notifications; the model supplies only the recipient, text, and optional `reply_to` ID. Implement:
 
 - `peers()` returns other peers as `PeerInfo` objects.
 - `send()` builds a `PeerMessage` whose `sender` is a `PeerSender` taken from the host's authenticated identity, never from the model's tool arguments. It delivers the message, returns a `PeerDelivery` (`delivered`, `queued`, or `refused`), and raises `LookupError` for a peer that disappeared.
@@ -122,4 +156,4 @@ Unlike [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/), `Peers` d
 
 ## Telemetry
 
-`Peers` emits no spans of its own. Its tools are ordinary tool calls in core's tool spans. Delivered peer messages are enqueued into the conversation, which core reports as an `EnqueuedMessagesEvent`, and follow core's content-capture setting. It adds no per-message or persistence spans, and makes no model or network calls of its own: transport admission and inbox telemetry are left to the host.
+`Peers` emits no spans of its own. Its tools are ordinary tool calls in core's tool spans. Delivered peer messages are enqueued into the conversation, which core reports as an `EnqueuedMessagesEvent`, and follow core's content-capture setting. It adds no per-message or persistence spans, and makes no model calls of its own. `LocalSocketPeerNetwork` exchanges frames over local Unix sockets and emits no spans either: transport admission and inbox telemetry are left to the host.
