@@ -11,7 +11,7 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Literal, Protocol, cast
+from typing import Literal, Protocol, cast, overload
 
 import anyio
 from opentelemetry.trace import INVALID_SPAN, Span
@@ -555,6 +555,28 @@ class Workspace(WorkspaceBackend):
         written = await self.resolve(path)
         target = await self.realpath(written)
         return await self._authority_at(written, target, root, layers)
+
+    @overload
+    async def load_text(
+        self,
+        path: str,
+        *,
+        require: Literal['none'] = 'none',
+        configured_roots: Sequence[str] = (),
+        label: str | None = None,
+        encoding: str = 'utf-8',
+    ) -> LoadedText: ...
+
+    @overload
+    async def load_text(
+        self,
+        path: str,
+        *,
+        require: Authority,
+        configured_roots: Sequence[str] = (),
+        label: str | None = None,
+        encoding: str = 'utf-8',
+    ) -> LoadedText | RefusedText: ...
 
     async def load_text(
         self,
