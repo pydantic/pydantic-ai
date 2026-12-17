@@ -605,8 +605,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
     _run_state: CapabilityStateValues | None = field(default=None, repr=False)
     """The run's [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] values, for internal use only.
 
-    Shared by reference by every copy of the run's context, like `_activated_capabilities`. `None` outside a run, and a
-    guard that refuses every read inside a durable unit.
+    Shared by reference by every copy of the run's context, like `_activated_capabilities`. `None` outside a run, and
+    inside a durable unit a `UnitCapabilityState` that works on a copy of `tool_access='copy'` state and refuses the
+    rest.
     """
 
     _capability: AbstractCapability[RunContextAgentDepsT] | None = field(default=None, repr=False)
