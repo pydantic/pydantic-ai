@@ -3192,7 +3192,7 @@ class TestRunningCalls:
         assert calls.live() == ()
         assert calls.background('call_1') is False
 
-    async def test_backgrounded_call_failure_and_retry_follow_background_path(self) -> None:
+    async def test_backgrounded_call_failure_follows_background_path(self) -> None:
         calls = RunningCalls()
         started = asyncio.Event()
         release = asyncio.Event()
@@ -3220,6 +3220,57 @@ class TestRunningCalls:
         assert len(delivered) == 1
         assert delivered[0].outcome == 'failed'
         assert delivered[0].content == 'cannot continue'
+        assert calls.live() == ()
+
+    async def test_backgrounded_call_retry_consumes_budget_and_succeeds_on_second_call(self) -> None:
+        calls = RunningCalls()
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        ack_seen = asyncio.Event()
+        attempts: list[tuple[int, bool]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = [
+                part
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.content == 'recovered'
+            ]
+            if returns:
+                return ModelResponse(parts=[TextPart(content='done')])
+            if _follow_up_seen(messages, '<tool_result tool_name="flaky"'):
+                return ModelResponse(parts=[ToolCallPart(tool_name='flaky', args='{}', tool_call_id='call_r2')])
+            if _ack_seen(messages):
+                ack_seen.set()
+                return ModelResponse(parts=[TextPart(content='waiting')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='flaky', args='{}', tool_call_id='call_r1')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(calls=calls)])
+
+        @agent.tool(retries=1)
+        async def flaky(ctx: RunContext[object]) -> str:
+            attempts.append((ctx.retry, ctx.last_attempt))
+            if len(attempts) == 1:
+                first_started.set()
+                await release_first.wait()
+                raise ModelRetry('try again')
+            return 'recovered'
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert calls.background('call_r1') is True
+        await asyncio.wait_for(ack_seen.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        release_first.set()
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+
+        assert result.output == 'done'
+        # The adopted call's `ModelRetry` charged the retry budget before the second invocation ran.
+        assert attempts == [(0, False), (1, True)]
+        delivered = _results(result.all_messages())
+        assert len(delivered) == 1
+        assert delivered[0].outcome == 'failed'
+        assert delivered[0].content == 'try again'
         assert calls.live() == ()
 
     async def test_cancellation_while_foreground_cancels_task_under_anyio_and_native_cancel(self) -> None:
@@ -3679,12 +3730,14 @@ class TestRunningCalls:
         assert result.output == 'done'
         assert calls.live() == ()
 
-        # Spec loading leaves `calls` unset.
+        # Spec loading forwards arguments like `tools` and leaves `calls` unset.
         spec_agent = Agent.from_spec(
-            {'model': 'test', 'capabilities': [{'BackgroundTools': {}}]},
+            {'model': 'test', 'capabilities': [{'BackgroundTools': {'tools': ['slow_fetch']}}]},
             custom_capability_types=[BackgroundTools],
         )
-        assert spec_agent is not None
+        [spec_cap] = [cap for cap in spec_agent.root_capability.capabilities if isinstance(cap, BackgroundTools)]
+        assert spec_cap.calls is None
+        assert spec_cap.tools == ['slow_fetch']
 
     @pytest.mark.parametrize('yield_before_cancel', [False, True])
     async def test_cancel_adopted_work_before_first_await(self, yield_before_cancel: bool) -> None:

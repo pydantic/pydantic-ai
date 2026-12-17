@@ -325,18 +325,22 @@ async def test_background_picker_menu_and_actions(monkeypatch: pytest.MonkeyPatc
 
     # Edge cases on `background_candidate` and `background_all`: already-gone or stale-generation task/tool.
     stale_task = BackgroundCandidate(kind='task', id='missing', name='worker', label='Task: worker', detail='')
-    stale_gen_task = BackgroundCandidate(
-        kind='task', id='missing', name='worker', label='Task: worker', detail='', token=1
-    )
+    running_record = task(task_id='live-gen-1')
+    ui_all.owner.records[running_record.id] = running_record
+    [stale_gen_task] = [c for c in ui_all.background_candidates() if c.id == running_record.id]
+    assert stale_gen_task.token == running_record.generation
+    running_record.generation += 1
     stale_tool = BackgroundCandidate(
         kind='tool', id='missing', name='run_command', label='Tool: run_command', detail=''
     )
     assert ui_all.background_candidate(stale_task) == 'No foreground tasks. /tasks opens the task inspector.'
     assert ui_all.background_candidate(stale_gen_task) == 'No foreground tasks. /tasks opens the task inspector.'
+    assert running_record.background is False
     assert ui_all.background_candidate(stale_tool) == 'No foreground tasks. /tasks opens the task inspector.'
     assert ui_all.background_all([stale_task, stale_gen_task, stale_tool]) == (
         'No foreground tasks. /tasks opens the task inspector.'
     )
+    assert running_record.background is False
 
     # `background_all` with only tasks.
     started2 = asyncio.Event()
