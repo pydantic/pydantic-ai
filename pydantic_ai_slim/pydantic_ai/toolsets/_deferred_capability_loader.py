@@ -76,6 +76,10 @@ LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE = (
     f'The `{LOAD_CAPABILITY_TOOL_NAME}` call for {{named_id!r}} was changed to load {{capability_id!r}} before it ran, '
     'so nothing was loaded. Call it again for the capability you want.'
 )
+LOAD_CAPABILITY_SHARED_CALL_ID_MESSAGE = (
+    f'This `{LOAD_CAPABILITY_TOOL_NAME}` call has the same tool call id as another call in your response, so nothing '
+    'was loaded. Call it again on its own.'
+)
 
 _load_capability_args_ta = TypeAdapter(LoadCapabilityArgs)
 _LOAD_CAPABILITY_SCHEMA = _load_capability_args_ta.json_schema()
@@ -151,6 +155,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             raise ModelRetry(
                 LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE.format(named_id=named_id, capability_id=capability_id)
             )
+        if _call_id_is_shared(ctx):
+            raise ModelRetry(LOAD_CAPABILITY_SHARED_CALL_ID_MESSAGE)
         if capability_id in ctx.active_capability_ids:
             # A load of an already-active capability is a success-shaped no-op, not a
             # retry (#8096): the call cannot change anything, so spending the run's
@@ -478,6 +484,16 @@ def _id_changed_past_approval(ctx: RunContext[Any], capability_id: str) -> str |
         ctx.capabilities[capability_id]
     )
     return named_id if ctx.tool_call_approved or gated else None
+
+
+def _call_id_is_shared(ctx: RunContext[Any]) -> bool:
+    """Whether another call in the response being executed has this call's tool call id.
+
+    History pairs a load's return with its call by id, so with a shared id it could record one call's load as a load
+    of the capability another call named, one that may need approval.
+    """
+    response = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), ModelResponse(parts=[]))
+    return sum(isinstance(part, ToolCallPart) and part.tool_call_id == ctx.tool_call_id for part in response.parts) > 1
 
 
 def _named_capability_id(ctx: RunContext[Any]) -> str | None:

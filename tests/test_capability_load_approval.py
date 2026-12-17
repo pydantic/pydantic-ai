@@ -577,3 +577,31 @@ def test_require_approval_round_trips_through_a_spec() -> None:
     )
     children = agent.root_capability.capabilities
     assert next(c for c in children if isinstance(c, MCP)).defer_loading == 'require_approval'
+
+
+async def test_load_sharing_its_call_id_with_another_call_loads_nothing() -> None:
+    """Two calls with the same id in one response can't make a plain load count as the gated one's.
+
+    History pairs a load's return with its call by id, so a shared id would record the plain capability's load as a
+    load of the `'require_approval'` one.
+    """
+    seen_tools: list[set[str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_tools.append({tool.name for tool in info.function_tools})
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'reader'}, tool_call_id='dup'),
+                    ToolCallPart('final_result', {'nope': 1}, tool_call_id='dup'),
+                    ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'browser'}, tool_call_id='dup'),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart('final_result', {'response': 1}, tool_call_id='out')])
+
+    reader = Capability[object](id='reader', description='Reads.', defer_loading=True)
+    agent = Agent(FunctionModel(model), capabilities=[_browser(), reader], output_type=[int, DeferredToolRequests])
+    result = await agent.run('Browse.')
+
+    assert 'open_page' not in seen_tools[-1]
+    assert parse_loaded_capabilities(result.all_messages()) == set()
