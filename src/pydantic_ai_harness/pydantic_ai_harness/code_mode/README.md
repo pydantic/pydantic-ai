@@ -317,7 +317,7 @@ In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, 
 or pgtask workflow, or a workflow of a
 [custom engine](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/) that doesn't
 declare `replays_orchestrator_code`, `CodeMode` disables `max_duration_seconds`, even an explicit
-override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
+override (which warns once per engine per process that it's ignored), because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
 Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns
 as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, suspension, and recursion caps still apply,
 but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's
@@ -382,6 +382,14 @@ A `sequential=True` tool renders as `async def` and is awaited like every other 
 every mode: when the code calls it, after the calls started before it finish and before any later
 call starts. Its result and any error arrive at the `await`, which is a second pause for the host, so
 each sequential call uses two entries from `max_suspensions`.
+
+A call the code doesn't `await` still runs (in `'sequential'` mode, only if it's a `sequential=True`
+tool's call, or once the code calls a `sequential=True` tool or awaits another call), but the code only
+gets an unresolved future for it. Once the code finishes, Code Mode stops any such call still running,
+and the `run_code` output lists the calls whose results never reached the code, with what each
+returned, or that it was stopped and may already have applied its change, so the model doesn't repeat
+them. A call left unawaited before the code awaits another call isn't listed, because that `await`
+settles it too.
 
 Durable engines that record nested calls as steps number them as they start, so if a tool or a hook
 such as `before_tool_execute` awaits before its step starts, concurrent calls can start steps in a
@@ -778,7 +786,7 @@ agent = Agent(
 ```
 
 Follow the [Pydantic AI Temporal
-guide](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/) to call the plain
+guide](https://pydantic.dev/docs/ai/harness/temporal/) to call the plain
 agent from a workflow and register its activities with `PydanticAIPlugin` and either
 `__pydantic_ai_agents__` or `AgentPlugin`.
 
