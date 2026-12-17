@@ -238,7 +238,7 @@ Static note.
 
 The count is 1.
 
-{"bridge_tool": "call_toolset_ab5aa970_tool", "toolset": "notes", "tools": [{"name": "note", "description": "Add a note.", "input_schema": {"additionalProperties": false, "properties": {"text": {"type": "string"}}, "required": ["text"], "type": "object"}}]}\
+{"gate_tool": "call_toolset_ab5aa970_tool", "toolset": "notes", "tools": [{"name": "note", "description": "Add a note.", "input_schema": {"additionalProperties": false, "properties": {"text": {"type": "string"}}, "required": ["text"], "type": "object"}}]}\
 """,
                 source=CapabilitySource(capability_id='notes', authority='none'),
             )

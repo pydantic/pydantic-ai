@@ -1171,12 +1171,12 @@ def _gate_tool_for(name: str, messages: list[ModelMessage]) -> str | None:
     """The gate tool whose catalog, stated in `messages` as data, lists the tool `name`, if any."""
     decoder = json.JSONDecoder()
     for text in _request_texts(messages):
-        start = text.find('{"bridge_tool"')
+        start = text.find('{"gate_tool"')
         while start != -1:
             catalog, end = decoder.raw_decode(text, start)
             if any(tool['name'] == name for tool in catalog['tools']):
-                return catalog['bridge_tool']
-            start = text.find('{"bridge_tool"', end)
+                return catalog['gate_tool']
+            start = text.find('{"gate_tool"', end)
     return None
 
 

@@ -732,6 +732,46 @@ async def test_a_gated_tool_a_deferred_capability_will_supersede_is_not_callable
     assert 'read_notes' not in (statement.content or '')
 
 
+async def test_the_gate_passes_operator_tools_through_without_resolving_superseded_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With every definition the operator's, the gate returns the listed tools as they are and gates nothing.
+
+    A unit test: the agent's own tool list is the same either way, since `ToolManager` drops a superseded tool after
+    the gate. What this pins is that the gate leaves that work to it, rather than listing deferred capabilities again.
+    """
+
+    def read_notes() -> str:
+        """Read the notes."""
+        return 'notes'  # pragma: no cover
+
+    def read_file(path: str) -> str:
+        """Read a file."""
+        return f'contents of {path}'  # pragma: no cover
+
+    toolset = FunctionToolset[None](id='docs')
+    toolset.add_function(read_notes)
+    toolset.add_function(read_file, tool_kind=FILE_READ)
+
+    def step_aside(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [replace(td, unless_tool_kind=FILE_READ) if td.name == 'read_notes' else td for td in tool_defs]
+
+    async def unreachable(*args: object) -> list[str]:
+        raise AssertionError('an all-operator toolset has nothing to gate')  # pragma: no cover
+
+    monkeypatch.setattr(definition_gate, '_unloaded_tool_kinds', unreachable)
+    prepared = toolset.prepared(step_aside)
+    gate: DefinitionGate[None] = DefinitionGate(prepared)
+    ctx = run_context()
+
+    tools = await gate.get_tools(ctx)
+
+    assert tools == await prepared.get_tools(ctx)
+    assert list(tools) == ['read_notes', 'read_file']
+    assert all(tool.toolset is not gate for tool in tools.values())
+    assert await gate.catalogs(ctx) == []
+
+
 async def test_a_below_operator_local_fallback_is_not_offered_beside_its_native_tool() -> None:
     """A fallback steps aside for its native tool per model, which a catalog in history can't, so the gate leaves it out.
 
@@ -900,7 +940,7 @@ async def test_a_lowered_capabilitys_tools_are_offered_through_its_gate_with_the
     [statement] = statements(result.all_messages())
     assert statement.authority == authority
     assert json.loads(statement.content or '') == {
-        'bridge_tool': gate,
+        'gate_tool': gate,
         'toolset': namespace,
         'tools': [LOOKUP_CATALOG_ENTRY],
     }
@@ -1009,7 +1049,7 @@ async def test_a_lowered_capability_and_toolset_without_an_id_are_gated_under_th
     assert [[tool.name for tool in tools] for tools in seen.tools] == [[gate], [gate]]
     [statement] = statements(result.all_messages())
     assert json.loads(statement.content or '') == {
-        'bridge_tool': gate,
+        'gate_tool': gate,
         'toolset': ':toolset',
         'tools': [LOOKUP_CATALOG_ENTRY],
     }

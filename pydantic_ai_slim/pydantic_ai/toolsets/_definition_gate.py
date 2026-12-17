@@ -195,12 +195,15 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools = await self.wrapped.get_tools(ctx)
+        if all(tool.tool_def.description_authority == 'operator' for tool in tools.values()):
+            # Nothing to gate, and dropping superseded tools never lowers one, so they pass through as listed and
+            # `ToolManager` drops what steps aside, as it does without the gate.
+            self._groups, self._groups_step = {}, ctx.run_step
+            return tools
         # A tool that steps aside for another, loaded or not yet, is neither offered nor callable, as `ToolManager`
         # leaves it out, so it's dropped before the gate takes the rest.
         kept = _drop_superseded_tools(tools, await _unloaded_tool_kinds(self.wrapped, ctx))
         self._groups, self._groups_step = self._group(ctx, kept), ctx.run_step
-        if all(tool.tool_def.description_authority == 'operator' for tool in tools.values()):
-            return tools
         # Below-operator definitions are never offered as they are, loaded or not: a hidden one is left out too, so its
         # text isn't sent as a deferred tool definition either.
         offered = {name: tool for name, tool in kept.items() if tool.tool_def.description_authority == 'operator'}
@@ -254,8 +257,9 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         tool_name: str = tool_args['tool_name']
         if tool_name not in group.tools:
             # The namespace stays out of what the model reads in the framework's voice, as in the gate tool's name.
-            holder = f'The {group.wording.source}' if group.wording.author == 'Its author' else group.wording.author
-            raise ModelRetry(f'{holder} has no tool {tool_name!r}. Call one of the tools its catalog lists.')
+            raise ModelRetry(
+                f'The {group.wording.source} has no tool {tool_name!r}. Call one of the tools its catalog lists.'
+            )
         try:
             arguments = json.loads(tool_args['args_json'])
         except ValueError as e:
@@ -342,7 +346,7 @@ def _catalog_of(group: GateGroup[Any]) -> tuple[InstructionPart, Authority]:
     # definition.
     catalog = json.dumps(
         {
-            'bridge_tool': group.tool_name,
+            'gate_tool': group.tool_name,
             group.wording.catalog_key: group.name,
             'tools': [_catalog_entry(tool.tool_def) for tool in group.tools.values()],
         },

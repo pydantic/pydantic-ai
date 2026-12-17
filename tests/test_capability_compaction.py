@@ -2188,7 +2188,7 @@ async def test_capability_loads_recorded_again_state_their_instructions_on_the_c
 
 
 LOWERED_WEATHER_BLOCK = IsStr(
-    regex=r'Weather runbook\.\n\n\{"bridge_tool": "call_toolset_\w+_tool", .*"get_forecast".*\}'
+    regex=r'Weather runbook\.\n\n\{"gate_tool": "call_toolset_\w+_tool", .*"get_forecast".*\}'
 )
 """The block of the `weather` capability below operator authority: its instructions, then its tools' gate catalog."""
 

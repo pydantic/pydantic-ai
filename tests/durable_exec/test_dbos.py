@@ -1215,7 +1215,7 @@ _relay_crash_armed = threading.Event()
 # Lowered with the container, the MCP server's tools are offered through a gate tool, and their catalog is stated in the
 # container's block. It's built from the tool list the workflow already asks for, so even a workflow recorded before the
 # relay states it.
-_RELAY_CHILD_CATALOG = IsStr(regex=r'\{"bridge_tool": "call_toolset_[0-9a-f]{8}_tool", "toolset": "relay_child", .*')
+_RELAY_CHILD_CATALOG = IsStr(regex=r'\{"gate_tool": "call_toolset_[0-9a-f]{8}_tool", "toolset": "relay_child", .*')
 
 
 @DBOS.workflow()
