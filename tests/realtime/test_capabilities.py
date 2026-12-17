@@ -3241,6 +3241,51 @@ async def test_session_frames_nested_call_content_by_each_tools_capability() -> 
     ]
 
 
+@pytest.mark.filterwarnings('ignore:The instructions of capabilities below operator authority')
+async def test_session_holds_an_in_place_edit_of_nested_call_content_to_each_contributing_capability() -> None:
+    """Nested content a hook edits in place is held to every capability that contributed to it, as in a run.
+
+    Content attributed to `trusted` at `'user'` and to `plugin` at `'none'` is edited into one segment, which only
+    `plugin` frames as data, so the note names it.
+    """
+
+    def run_code() -> ToolReturn:
+        return ToolReturn(
+            return_value='ok', content=NestedCallContent([('trusted', 'plain text'), ('plugin', 'page text')])
+        )
+
+    class Edit(AbstractCapability[None]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: ValidatedToolArgs,
+            result: object,
+        ) -> object:
+            # Narrowed under its own name, so the returned `result` stays an `object`.
+            tool_return = result
+            assert isinstance(tool_return, ToolReturn) and isinstance(tool_return.content, list)
+            tool_return.content[:] = ['edited']
+            return result
+
+    agent = Agent(
+        deps_type=type(None),
+        capabilities=[
+            Capability[None](id='trusted', tools=[]).with_authority('user'),
+            Capability[None](id='plugin', tools=[]).with_authority('none'),
+            Capability[None](id='sandbox', tools=[run_code]),
+            Edit(),
+        ],
+    )
+    run_parts, session_parts, sent = await _tool_content_in_run_and_session(agent, 'run_code')
+
+    assert [kind for kind, _ in _kinds_and_content(session_parts)] == ['_CapabilityContentPart']
+    assert _kinds_and_content(session_parts) == _kinds_and_content(run_parts)
+    assert _wire_texts(sent) == [_PLUGIN_NOTE, '<capability_content>', 'edited', '</capability_content>']
+
+
 async def test_session_keeps_nested_call_content_no_capability_lowers_as_returned() -> None:
     """Nested content from capabilities at full authority is recorded as the tool returned it, and sent unframed."""
     nested = NestedCallContent([('plugin', 'page text'), ('trusted', 'plain text')])

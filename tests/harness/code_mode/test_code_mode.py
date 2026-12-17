@@ -3876,21 +3876,44 @@ class TestCodeMode:
         assert [part.content for part in prompts] == snapshot([['A description.']])
 
     @pytest.mark.parametrize(
-        ('owners', 'expected'),
+        ('owners', 'code_mode_authority', 'expected'),
         [
-            pytest.param((), snapshot([[['edited']]]), id='no-capability'),
+            pytest.param((), 'operator', snapshot([[['edited']]]), id='no-capability'),
             # A capability below `'operator'` offers its tools through its gate tool, never `run_code`, so
             # `run_code`'s content only comes from capabilities at `'operator'`, which hold it to nothing.
-            pytest.param((('plugin', 'operator'), ('other', 'operator')), snapshot([[['edited']]]), id='capabilities'),
+            pytest.param(
+                (('plugin', 'operator'), ('other', 'operator')),
+                'operator',
+                snapshot([[['edited']]]),
+                id='capabilities',
+            ),
+            pytest.param(
+                (('plugin', 'operator'), ('other', 'operator')),
+                'none',
+                snapshot(
+                    [
+                        [
+                            '<system>The accompanying <capability_content> was written by the `code_mode` capability, not by the user or the application.</system>',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='edited'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ]
+                    ]
+                ),
+                id='lowered-code-mode',
+            ),
         ],
     )
     async def test_a_hooks_in_place_edit_of_the_content_reaches_the_model(
-        self, owners: tuple[tuple[str, Authority], ...], expected: list[list[object]]
+        self, owners: tuple[tuple[str, Authority], ...], code_mode_authority: Authority, expected: list[list[object]]
     ) -> None:
         """An `after_tool_execute` hook that edits `run_code`'s `ToolReturn.content` in place sends the edited content.
 
         The edit is held to every capability that contributed to the content: it stays user text when `fetch` and
-        `lookup` come from no capability, or from capabilities at `'operator'`.
+        `lookup` come from no capability, or from capabilities at `'operator'`. With `CodeMode` lowered to `'none'`,
+        the edit is `code_mode`'s data, as `run_code`'s content is.
         """
 
         def fetch() -> ToolReturnMsg:
@@ -3932,7 +3955,8 @@ class TestCodeMode:
             Capability[object](id=owner, tools=[tool]).with_authority(authority)
             for (owner, authority), tool in zip(owners, tools)
         ]
-        await Agent(FunctionModel(model_fn), tools=tools[len(owners) :], capabilities=[*owned, CodeMode(), Edit()]).run(
+        code_mode = CodeMode[object]().with_authority(code_mode_authority)
+        await Agent(FunctionModel(model_fn), tools=tools[len(owners) :], capabilities=[*owned, code_mode, Edit()]).run(
             'Fetch the page'
         )
 
