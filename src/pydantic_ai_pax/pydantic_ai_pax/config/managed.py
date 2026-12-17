@@ -116,7 +116,7 @@ class LoadedManaged:
 
     On POSIX, a user who is not root can write the file or its folder. On Windows, an account other than
     `Administrators`, `SYSTEM` and `TrustedInstaller` owns the file or can write, delete or take over it or its folder,
-    or the file or its folder is reached through a junction or link.
+    or the path leads somewhere else, such as through a junction or symbolic link.
     """
     managed_rules: list['PermissionRule[Any]'] = field(default_factory=list['PermissionRule[Any]'])
     """`requirements.permission_rules`, compiled."""
