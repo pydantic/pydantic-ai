@@ -47,7 +47,17 @@ _Binding = Literal['direct', 'package'] | None
 """What a name is bound to in a scope: a `pydantic_ai.direct` request function or the module itself, the
 `pydantic_ai` package, or anything else."""
 _Scope = ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda
-_SCOPE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+_Comprehension = ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
+_SCOPE_TYPES = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
 
 
 @dataclass(frozen=True)
@@ -84,6 +94,25 @@ class _Finder(ast.NodeVisitor):
             self._scope.pop()
 
     visit_Module = visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = visit_Lambda = _visit_scope
+
+    def _visit_comprehension(self, node: _Comprehension) -> None:
+        """A comprehension is its own scope: its targets don't bind in the enclosing function, but its first
+        iterable is evaluated there."""
+        first = node.generators[0]
+        self.visit(first.iter)
+        targets = (target for generator in node.generators for target in ast.walk(generator.target))
+        self._bindings.append((False, {target.id: None for target in targets if isinstance(target, ast.Name)}))
+        for generator in node.generators:
+            self.visit(generator.target)
+            if generator is not first:
+                self.visit(generator.iter)
+            for condition in generator.ifs:
+                self.visit(condition)
+        for element in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
+            self.visit(element)
+        self._bindings.pop()
+
+    visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _visit_comprehension
 
     def _binding(self, name: str) -> _Binding:
         """What `name` refers to here, following Python's scoping: a class body's names aren't seen by its methods."""
@@ -313,6 +342,14 @@ def test_no_direct_model_calls():
             id='global-lambda-and-star-args',
         ),
         pytest.param('def f(pydantic_ai):\n    return pydantic_ai.direct', [], id='other-name-pydantic-ai'),
+        pytest.param(
+            'from pydantic_ai import direct\n'
+            'def f():\n    names = [direct for direct in ()]\n    return direct.model_request_sync("test", [])\n'
+            'def g():\n    return {k: v for direct in direct.x for k, v in direct if direct}\n'
+            'def h():\n    return set(direct for direct in ())',
+            [('f', 'direct'), ('g', 'direct')],
+            id='comprehension-scope',
+        ),
     ],
 )
 def test_find_direct_calls(source: str, found: list[tuple[str, str]]):
