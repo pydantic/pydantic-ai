@@ -275,7 +275,8 @@ async def test_oversized_new_tool_call_is_refused_before_it_runs(provider: str) 
     replayed: list[int] = []
     wrapper = len('{"code":""}')
 
-    async def run_code(code: str) -> str:
+    # A plain tool, not Code Mode's `run_code`, so the eager check finds no Code Mode in the run.
+    async def shell(code: str) -> str:
         ran.append(len(code))
         return 'done'
 
@@ -291,14 +292,14 @@ async def test_oversized_new_tool_call_is_refused_before_it_runs(provider: str) 
             size = reported if calls == 0 else limit
             arguments = to_json({'code': 'x' * (size - wrapper)}).decode()
             assert len(arguments) == size
-            yield {0: DeltaToolCall(name='run_code', json_args=arguments, tool_call_id=f'call_{calls + 1}')}
+            yield {0: DeltaToolCall(name='shell', json_args=arguments, tool_call_id=f'call_{calls + 1}')}
         else:
             yield 'continuing'
 
     agent = Agent(
         FunctionModel(stream_function=responses),
         deps_type=type(None),
-        tools=[run_code],
+        tools=[shell],
         capabilities=[_AnsweredBy(provider)],
     )
     session = Session(agent, deps=None)
