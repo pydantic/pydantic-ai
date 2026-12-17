@@ -9,9 +9,11 @@ import ntpath
 import posixpath
 import shlex
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, ClassVar, Concatenate, Literal, ParamSpec, Protocol, TypeVar, cast
 
 import anyio
@@ -21,11 +23,7 @@ from typing_extensions import get_protocol_members
 
 from pydantic_ai._media_types import media_type_for_file_name
 from pydantic_ai._run_context import RunContext, get_current_run_context
-from pydantic_ai._telemetry import (
-    _traced_run_of,  # pyright: ignore[reportPrivateUsage]
-    core_span_records_content,
-    open_core_span,
-)
+from pydantic_ai._telemetry import core_span_records_content, open_core_span, traces_core_spans
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, BinaryContent
 
@@ -53,6 +51,42 @@ from .unavailable import UnavailableWorkspace
 # Set while a workspace call's span is open, so the calls it makes in turn, through wrapped layers or for its own
 # checks (a `run`'s `stat` of its `cwd`, a `move`'s `realpath`s), add no spans of their own.
 _IN_TRACED_CALL: ContextVar[bool] = ContextVar('_IN_TRACED_CALL', default=False)
+
+
+@dataclass
+class _PendingPath:
+    """A traced call's relative path, until the call's own `resolve` of it gives the span its `file.path`."""
+
+    span: Span
+    workspace: Workspace
+    path: str
+    recorded: bool = False
+
+
+# Set while a traced call with a relative path runs, so `Workspace.resolve` records the full path the call resolved:
+# on its span whatever the call's outcome, with no backend call made only for telemetry.
+_PENDING_PATH: ContextVar[_PendingPath | None] = ContextVar('_PENDING_PATH', default=None)
+
+# The operations `_traced` made, so `Workspace.__init_subclass__` wraps only the overrides it hasn't.
+_TRACED_METHODS: weakref.WeakSet[Callable[..., Any]] = weakref.WeakSet()
+
+
+def _note_resolved(workspace: Workspace, path: str, resolved: str) -> None:
+    """Record `resolved` on the traced call's span if it's the call's path, resolved by the call's workspace.
+
+    That's the workspace traced, or a layer it wraps: a wrapper can also look the same name up in another workspace.
+    """
+    pending = _PENDING_PATH.get()
+    if pending is None or pending.recorded or path != pending.path:
+        return
+    layer: object = pending.workspace
+    while isinstance(layer, Workspace):
+        if layer is workspace:
+            pending.span.set_attribute('file.path', resolved)
+            pending.recorded = True
+            return
+        layer = layer._backend  # pyright: ignore[reportPrivateUsage]
+
 
 _TRACED_OPERATIONS = (
     'run',
@@ -93,7 +127,10 @@ def _command_content(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> dict[s
     # `process.command_args`, never joined into a line just for telemetry.
     if isinstance(command, str):
         return {'process.command_line': command}
-    return {'process.command_args': tuple(command)}
+    if isinstance(command, Sequence):
+        return {'process.command_args': tuple(cast(Sequence[str], command))}
+    # Anything else, such as an iterator, is the call's to read: reading it here would use it up.
+    return {}
 
 
 def _call_content(
@@ -110,38 +147,28 @@ def _call_content(
     return {}, path
 
 
-async def _record_relative_path(span: Span, workspace: Workspace, operation: str, path: str | None) -> None:
-    """Record a relative `path` as `file.path`, resolved: only once the backend has answered the call.
-
-    Resolving asks the backend for its working directory, which can start a sandbox: the call has done that already,
-    while a call a wrapper refused never reached the backend, and records no relative path.
-    """
-    if path is not None:
-        with suppress(Exception):  # Telemetry never changes the call's outcome.
-            if operation == 'realpath':
-                full_path = workspace.paths.join(await workspace.working_dir(), path)
-            else:
-                full_path = await workspace.resolve(path)
-            span.set_attribute('file.path', full_path)
-
-
-def _record_result(span: Span, result: object) -> None:
-    if isinstance(result, CommandResult):
+def _record_result(
+    span: Span, result: object, operation: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]
+) -> None:
+    """Record what a call that succeeded did: the size of the file it read or wrote, or the command's exit code."""
+    if operation == 'write_bytes' and isinstance(data := _argument(args, kwargs, 1, 'data'), bytes):
+        span.set_attribute('file.size', len(data))
+    elif isinstance(result, CommandResult):
         span.set_attribute('process.exit.code', result.exit_code)
     elif isinstance(result, bytes):
         span.set_attribute('file.size', len(result))
 
 
-async def _start_backend(workspace: Workspace, operation: str, run: RunContext[Any]) -> None:
+async def _start_backend(workspace: Workspace, operation: str) -> None:
     """Have a sandbox backend get its sandbox ready, in a span of its own, before the call's span opens.
 
-    Then the call's span times the call alone, with startup beside it. Only in a traced run, so an untraced run starts
-    its sandbox inside the operation, as it always has; and not for a call a read-only workspace refuses, which never
-    reaches the backend. `_pydantic_ai_start` is private to the harness sandbox backends: other backends don't have it.
+    Then the call's span times the call alone, with startup beside it. `_traced` calls it only in a traced run, so an
+    untraced run starts its sandbox inside the operation, as it always has; and it skips a call a read-only workspace
+    refuses, which never reaches the backend. `_pydantic_ai_start` is private to the harness sandbox backends: other backends don't have it.
     A wrapper that doesn't trace its own calls, `DurableWorkspace`, ends the search: its durable unit gets the sandbox
     ready, and its `backend` refuses in workflow code.
     """
-    if _traced_run_of(run) is None or (workspace.read_only and operation not in _READ_OPERATIONS):
+    if workspace.read_only and operation not in _READ_OPERATIONS:
         return
     backend: WorkspaceBackend = workspace
     while isinstance(backend, Workspace):
@@ -161,27 +188,30 @@ async def _call_in_span(
     kwargs: Mapping[str, Any],
 ) -> _R:
     """Make `call`, a call to `operation` with `args` and `kwargs`, inside its `workspace {operation}` span."""
-    content, relative_path = (
-        _call_content(workspace, operation, args, kwargs) if core_span_records_content(run) else ({}, None)
-    )
+    content: dict[str, AttributeValue] = {}
+    relative_path: str | None = None
+    if core_span_records_content(run):
+        # An argument it can't read, such as one an override's default fills in, records nothing: telemetry never
+        # fails the call.
+        with suppress(Exception):
+            content, relative_path = _call_content(workspace, operation, args, kwargs)
     token = _IN_TRACED_CALL.set(True)
     try:
-        await _start_backend(workspace, operation, run)
+        await _start_backend(workspace, operation)
         with open_core_span(run, f'workspace {operation}', content=content) as span:
-            if operation == 'write_bytes' and isinstance(data := _argument(args, kwargs, 1, 'data'), bytes):
-                span.set_attribute('file.size', len(data))
+            pending = None if relative_path is None else _PendingPath(span, workspace, relative_path)
+            pending_token = _PENDING_PATH.set(pending)
             try:
                 result = await call()
-                await _record_relative_path(span, workspace, operation, relative_path)
-                _record_result(span, result)
+                _record_result(span, result, operation, args, kwargs)
                 return result
             except FileNotFoundError as error:
                 # A missing file is an answer, often to a probe for a file that may not exist, not a failure: it
                 # leaves the status unset, like a non-zero exit code. Raised once the span ends.
                 span.set_attribute('error.type', 'FileNotFoundError')
-                await _record_relative_path(span, workspace, operation, relative_path)
                 missing = error
             finally:
+                _PENDING_PATH.reset(pending_token)
                 # Read at the end: a sandbox backend creates its environment, and gets its ref, on its first call.
                 # The outermost layer's, as on the run span.
                 if span.is_recording() and (ref := workspace.ref) is not None:
@@ -210,13 +240,15 @@ def _traced(
     ) -> Callable[Concatenate[_W, _P], Coroutine[Any, Any, _R]]:
         @functools.wraps(method)
         async def traced(self: _W, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+            # Uninstrumented, the call is just the method's: nothing about `self` is read.
             run = get_current_run_context()
-            if run is None or _IN_TRACED_CALL.get() or not self.attached:
+            if run is None or not traces_core_spans(run) or _IN_TRACED_CALL.get() or not self.attached:
                 return await method(self, *args, **kwargs)
             return await _call_in_span(
                 self, operation, run, functools.partial(method, self, *args, **kwargs), args, kwargs
             )
 
+        _TRACED_METHODS.add(traced)
         return traced
 
     return decorate
@@ -605,11 +637,13 @@ class Workspace(WorkspaceBackend):
             return
         # A subclass that overrides an operation, such as a wrapper that calls `self.wrapped` instead of `super()`,
         # still opens the call's one span, so what it calls in turn nests under it instead of showing as calls of
-        # their own.
+        # their own. Only a plain `async def` is wrapped, here or from a mixin: any other form (a `staticmethod`,
+        # `classmethod`, callable object, or a sync function returning an awaitable) is left exactly as it is, and
+        # the layers it calls trace the call.
         for operation in _TRACED_OPERATIONS:
-            method = cls.__dict__.get(operation)
-            if inspect.iscoroutinefunction(method):
-                setattr(cls, operation, _traced(operation)(method))
+            method = inspect.getattr_static(cls, operation, None)
+            if inspect.isfunction(method) and inspect.iscoroutinefunction(method) and method not in _TRACED_METHODS:
+                setattr(cls, operation, _traced(operation)(cast(Any, method)))
 
     @property
     def backend(self) -> WorkspaceBackend:
@@ -875,7 +909,10 @@ class Workspace(WorkspaceBackend):
             raise ValueError(f'base must be an absolute path, got {base!r}')
         if self._is_absolute(path):
             return paths.normpath(path)
-        return paths.normpath(paths.join(base or await self.working_dir(), path))
+        resolved = paths.normpath(paths.join(base or await self.working_dir(), path))
+        if base is None:
+            _note_resolved(self, path, resolved)
+        return resolved
 
     def _is_absolute(self, path: str) -> bool:
         r"""Whether `path` names a location without the working directory: on Windows, with its drive.
@@ -1236,7 +1273,9 @@ class Workspace(WorkspaceBackend):
         paths = self.paths
         if not self._is_absolute(path):
             # Joined, not normalized: `link/..` must climb from the link's target, not cancel out.
-            path = paths.join(await self.working_dir(), path)
+            joined = paths.join(await self.working_dir(), path)
+            _note_resolved(self, path, joined)
+            path = joined
         backend = self._backend
         if isinstance(backend, SupportsRealpath):
             return await backend.realpath(path)
