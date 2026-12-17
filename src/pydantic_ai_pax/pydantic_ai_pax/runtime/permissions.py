@@ -6,13 +6,14 @@ plugin answers questions binds `approval_handler` with its answerer, an `Approva
 harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
 `full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks: see `protected_paths`.
-In `auto`, `review_call` puts the calls no rule decides to the run's model first.
+In `auto`, `review_call` puts the calls no rule decides to the provider's small model first.
 """
 
 import copy
 import difflib
 import glob
 import inspect
+import sys
 import unicodedata
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
@@ -55,7 +56,6 @@ from pydantic_ai.tools import (
     ToolDenied,
 )
 from pydantic_ai_harness._capability_tree import capabilities_of_type
-from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._shell_command import shell_command
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
@@ -344,6 +344,7 @@ def session_permissions(
     With `managed`, its `max_permission_mode` is the ceiling over `mode` and its rules are `managed_rules`. Since
     `SubAgents` carries that layer to every delegate, `KeepDelegatesChecked` needs no change for it.
     """
+    reviewers: dict[str, ApprovalReviewer[AgentDepsT]] = {}
     cells: _CellVerdicts = {}
     denials = _Denials()
     # One review at a time: each claims its request before the call, but not its tokens, so parallel reviews could
@@ -358,7 +359,9 @@ def session_permissions(
         typed, planning = typed_prompt(), plan_mode()
         async with one_at_a_time:
             with capture_run_messages() as reviewed:
-                cleared = await review_call(ctx, call, typed if mine else None, cells=cells, denials=denials)
+                cleared = await review_call(
+                    ctx, call, typed if mine else None, reviewers=reviewers, cells=cells, denials=denials
+                )
         if reviewed and record_usage is not None:
             await record_usage(ctx.conversation_id, reviewed)
         # A steer during the review may withdraw what the user asked for in this conversation.
@@ -384,6 +387,7 @@ async def review_call(
     call: ToolCallPart,
     prompt: str | Sequence[UserContent] | None = None,
     *,
+    reviewers: dict[str, ApprovalReviewer[AgentDepsT]] | None = None,
     cells: _CellVerdicts | None = None,
     denials: _Denials | None = None,
 ) -> bool:
@@ -412,13 +416,7 @@ async def review_call(
     key = (ctx.run_id or '', ctx.run_step, made.tool_call_id, made.args_as_json_str(), prompt)
     if made is not call and cells is not None and key in cells:
         return cells[key]
-    reviewer = ApprovalReviewer[AgentDepsT](
-        None,
-        question=REVIEW_QUESTION if prompt else HARM_QUESTION,
-        include_conversation=True,
-        # Room for the whole prompt, so nothing the user wrote is cut.
-        conversation_window=len(prompt or '') // CHARS_PER_TOKEN + 1_000,
-    )
+    reviewer = _reviewer_for_prompt(reviewers, prompt)
     messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
     cleared = (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
     if made is not call and cells is not None:
@@ -426,6 +424,20 @@ async def review_call(
         cells.clear()
         cells[key] = cleared
     return cleared
+
+
+def _reviewer_for_prompt(
+    reviewers: dict[str, ApprovalReviewer[AgentDepsT]] | None, prompt: str | None
+) -> ApprovalReviewer[AgentDepsT]:
+    # The reviewer binds its question when constructed. Delegates must not be judged against the user's intent.
+    question = REVIEW_QUESTION if prompt else HARM_QUESTION
+    if reviewers is None:
+        reviewers = {}
+    if question not in reviewers:
+        reviewers[question] = ApprovalReviewer[AgentDepsT](
+            None, question=question, include_conversation=True, conversation_window=sys.maxsize
+        )
+    return reviewers[question]
 
 
 def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart | None:
