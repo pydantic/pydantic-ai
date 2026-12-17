@@ -37,6 +37,7 @@ from pydantic_ai._ssrf import (
     OutgoingRequest,
     PerRequestHeadersFunc,
     ResolvedUrl,
+    _check_domain,  # pyright: ignore[reportPrivateUsage]
     _domain_key,  # pyright: ignore[reportPrivateUsage]
     build_url_with_ip,
     extract_host_and_port,
@@ -2229,6 +2230,68 @@ class TestSafeDownload:
         """UTS 46 rejects a symbol label, which the stdlib codec encodes: its punycode URL must stay blocked."""
         with pytest.raises(ValueError, match='is blocked'):
             await safe_download('http://xn--n3h.net/', blocked_domains=[entry])
+
+    @pytest.mark.parametrize(
+        ('entry', 'host'),
+        [
+            ('127.0.0.1', '127.1'),
+            ('127.0.0.1', '2130706433'),
+            ('127.0.0.1', '0x7f.0.0.1'),
+            ('127.0.0.1', '0x7f.1'),
+            ('127.0.0.1', '0177.0.0.1'),
+            ('127.0.0.1', '[::ffff:127.0.0.1]'),
+            ('127.0.0.1', '[::ffff:7f00:1]'),
+            ('::ffff:127.0.0.1', '127.0.0.1'),
+            ('2130706433', '127.0.0.1'),
+            ('::1', '[0::1]'),
+            ('::1', '[0:0:0:0:0:0:0:1]'),
+            ('::1', '[::1%25lo0]'),
+            ('::1%25lo0', '[::1]'),
+        ],
+    )
+    async def test_blocked_ip_entry_covers_every_spelling_of_the_address(
+        self, entry: str, host: str, mock_dns: AsyncMock
+    ) -> None:
+        with pytest.raises(ValueError, match='is blocked'):
+            _check_domain(host.strip('[]'), allowed_domains=None, blocked_domains=[entry])
+        with pytest.raises(ValueError, match='is blocked'):
+            await safe_download(f'http://{host}/', allow_local=True, blocked_domains=[entry])
+
+    @pytest.mark.parametrize(
+        ('entry', 'host'),
+        [
+            ('127.0.0.1', '127.1'),
+            ('127.0.0.1', '[::ffff:127.0.0.1]'),
+            ('::1', '[0::1]'),
+            ('::1', '[::1%25lo0]'),
+            ('::1%25lo0', '[::1]'),
+        ],
+    )
+    async def test_allowed_ip_entry_matches_only_its_own_spelling(
+        self, entry: str, host: str, mock_dns: AsyncMock
+    ) -> None:
+        with pytest.raises(ValueError, match='is not in the allowed domains list'):
+            _check_domain(host.strip('[]'), allowed_domains=[entry], blocked_domains=None)
+        with pytest.raises(ValueError, match='is not in the allowed domains list'):
+            await safe_download(f'http://{host}/', allow_local=True, allowed_domains=[entry])
+
+    async def test_blocked_ip_entry_wins_over_an_allowed_spelling(self, mock_dns: AsyncMock) -> None:
+        with pytest.raises(ValueError, match='is blocked'):
+            _check_domain('127.0.0.1', allowed_domains=['127.0.0.1'], blocked_domains=['127.1'])
+
+    @pytest.mark.parametrize(
+        ('entry', 'host'),
+        [
+            ('127.0.0.1', '127.0.0.2'),
+            ('127.0.0.1', '1.0.0.1'),
+            ('::1', '::2'),
+            ('0x7f.example', '0x7f.example2'),
+            ('127.example.com', '127.1'),
+            ('1.2.3.4.5', '1.2.3.4.6'),
+        ],
+    )
+    def test_blocked_ip_entry_leaves_other_hosts_alone(self, entry: str, host: str) -> None:
+        _check_domain(host, allowed_domains=None, blocked_domains=[entry])
 
     async def test_host_longer_than_a_dns_name_is_not_encoded(self, mock_dns: AsyncMock) -> None:
         """A host longer than a DNS name is compared as written and refused as a URL, without reaching the encoder."""
