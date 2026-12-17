@@ -1019,7 +1019,8 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
         # where a replay that returns this unit's recorded result without running it would lose it. Its hooks, such
         # as `ToolBudgets` counting the call, read and change `tool_access='refuse'` state on the run's values, as
         # they did before such state existed: the unit is in the run's process, and the state is the hooks' own. A
-        # tool the call dispatches in a unit of its own is still refused that state.
+        # tool the call dispatches in a unit of its own is still refused that state. Both states work on the same
+        # copies of `tool_access='copy'` state: the unit's recording holds them (see `unit_state_copies`), not the state.
         run_values = store.run_values if isinstance(store, UnitCapabilityState) else store
         unit_ctx = replace(
             tool_manager.ctx,

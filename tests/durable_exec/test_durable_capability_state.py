@@ -692,3 +692,66 @@ async def test_hooks_of_a_tool_call_made_inside_a_unit_change_the_runs_refused_s
     replayed = _HookCounts()
     await build(replayed).run('Go')
     assert replayed.reports == [['outer']]
+
+
+@dataclass
+class _HookLedger(Ledger):
+    """A `Ledger` whose `after_tool_execute` hook records what the nested `inner` call sees, and adds to it."""
+
+    seen_by_hook: list[list[str]] = field(default_factory=list[list[str]])
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: object,
+    ) -> object:
+        if call.tool_name == 'inner':
+            entries = self.entries(ctx)
+            self.seen_by_hook.append(list(entries.items))
+            entries.items.append('hook')
+        return result
+
+
+async def test_hooks_of_a_tool_call_made_inside_a_unit_change_copy_state_in_that_unit():
+    """The hooks of a unit's tool call through the run's tool manager run in the unit's code, without a unit of their
+    own: they see the outer tool's change and the nested tool's, and what they change is recorded in the outer unit's
+    result, so a replay that returns it without running the unit has it too.
+    """
+    journal: dict[tuple[str, int], object] = {}
+
+    def build(ledger: _HookLedger) -> Agent[None, str]:
+        agent = _ledger_agent(journal, ledger, FunctionModel(_sequential_calls('outer')))
+
+        @agent.tool
+        async def outer(ctx: RunContext[None]) -> str:
+            ledger.entries(ctx).items.append('outer')
+            assert ctx.tool_manager is not None
+            await ctx.tool_manager.handle_call(ToolCallPart('inner', {}, tool_call_id='nested'))
+            return 'outer done'
+
+        @agent.tool
+        async def inner(ctx: RunContext[None]) -> str:
+            ledger.entries(ctx).items.append('inner')
+            return 'inner done'
+
+        return agent
+
+    first = _HookLedger()
+    await build(first).run('Go')
+    assert first.seen_by_hook == [['outer', 'inner']]
+    assert first.reports == [['outer', 'inner', 'hook']]
+    [outer_key] = [key for key in journal if key[0].endswith('call_tool:outer')]
+    effects = JSON_CODEC.load(CallToolResult, journal[outer_key]).side_effects
+    assert effects is not None
+    assert effects.capability_state == {
+        'Ledger.entries': CapabilityStateWrite(base={'items': []}, value={'items': ['outer', 'inner', 'hook']})
+    }
+
+    replayed = _HookLedger()
+    await build(replayed).run('Go')
+    assert replayed.seen_by_hook == []
+    assert replayed.reports == [['outer', 'inner', 'hook']]
