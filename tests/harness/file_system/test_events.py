@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import anyio
@@ -22,7 +22,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai.workspaces import FileEntry, LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import (
     MAX_DIFF_SOURCE_CHARS,
     MAX_EVENT_DIFF_CHARS,
@@ -981,6 +981,32 @@ class TestFileChangeRequests:
         assert listener.requests == []
         assert 'too large for edit_file to edit' in _retry_reason(events)
         assert workspace.reads == []
+
+    @pytest.mark.parametrize(
+        ('tool_name', 'json_args', 'after'),
+        [
+            ('write_file', '{"path":"big.txt","content":"new\\n"}', 'new\n'),
+            ('edit_file', '{"path":"big.txt","old_text":"xy","new_text":"z"}', 'x' * 10 + 'z'),
+        ],
+    )
+    async def test_target_without_a_reported_size_is_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_name: str, json_args: str, after: str
+    ) -> None:
+        """A workspace that reports no size can't show a file is over the cap, so the file is read as before."""
+
+        class SizelessWorkspace(ReadRecordingWorkspace):
+            async def stat(self, path: str) -> FileEntry:
+                return replace(await super().stat(path), size=None)
+
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_READ_FILE_BYTES', 10)
+        (tmp_path / 'big.txt').write_text('x' * 11 + 'y')
+        workspace = SizelessWorkspace(tmp_path)
+
+        events = await _run_and_collect(tmp_path, tool_name, json_args, workspace=workspace)
+
+        assert any(isinstance(event, FileWrittenEvent) for event in events)
+        assert workspace.reads
+        assert (tmp_path / 'big.txt').read_text() == after
 
     @pytest.mark.parametrize(
         ('tool_name', 'json_args'),
