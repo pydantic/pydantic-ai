@@ -354,9 +354,11 @@ def _owned_by_called_tool(result: Any, group: GateGroup[Any], tool_name: str) ->
     """
     from .._tool_execution import NestedCallContent, NestedCallSegment
 
-    tool_return = cast(ToolReturn[Any], result) if isinstance(result, ToolReturn) else None
-    if tool_return is None or not (content := tool_return.content) or not group.shared:
+    if not isinstance(result, ToolReturn):
         return result
+    tool_return = cast(ToolReturn[Any], result)
+    if not (content := tool_return.content) or not group.shared:
+        return tool_return
     capability_id = group.tools[tool_name].tool_def.capability_id
     segment = NestedCallSegment(capability_id=capability_id, content=content)
     return replace(tool_return, content=NestedCallContent([segment]))
