@@ -2775,11 +2775,11 @@ async def test_resuming_a_session_saved_before_imported_parts_sends_its_context_
         if isinstance(item, TextContent)
     )
     for tag in (
-        '<claude_code_notice type="import_start">',
-        '<claude_code_reminder type="plan_mode">',
-        '<claude_code_task_notification type="queued_command:task-notification">',
-        '<codex_developer type="developer">',
-        '<codex_context type="import_end">',
+        '<pyai:data kind="claude_code.notice" type="import_start">',
+        '<pyai:data kind="claude_code.reminder" type="plan_mode">',
+        '<pyai:data kind="claude_code.task_notification" type="queued_command:task-notification">',
+        '<pyai:data kind="codex.developer" type="developer">',
+        '<pyai:data kind="codex.context" type="import_end">',
     ):
         assert tag in framed_text
     assert all(kept in sent for kept in (typed_before_compaction, old_summary, own))
