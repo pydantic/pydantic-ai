@@ -8,7 +8,7 @@ import asyncio
 import io
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Literal, Self, cast
+from typing import Literal, Self
 
 import anyio.lowlevel
 import pytest
@@ -20,7 +20,7 @@ from termflow.tui.keys import Key
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, FunctionToolset, ToolAnnotations
-from pydantic_ai.capabilities import Capability, CombinedCapability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability, Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -47,7 +47,6 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnStart, prepare_plugin
-from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.tasks import (
     TOOL_HINT_DELAY,
@@ -72,12 +71,12 @@ def _feed(monkeypatch: pytest.MonkeyPatch, *keys: str) -> io.StringIO:
     return output
 
 
-def _walk(capabilities: Iterable[object]) -> Iterator[object]:
+def _walk(capabilities: Iterable[AbstractCapability[None]]) -> Iterator[AbstractCapability[None]]:
     """Every capability under `capabilities`, descending into combined groups (an agent's root is always one)."""
     for capability in capabilities:
         yield capability
         if isinstance(capability, CombinedCapability):
-            yield from _walk(cast('CombinedCapability[None]', capability).capabilities)
+            yield from _walk(capability.capabilities)
 
 
 async def test_coder_plugin_and_open_stock_agent_do_not_bind_background_tools(tmp_path: Path) -> None:
@@ -90,11 +89,11 @@ async def test_coder_plugin_and_open_stock_agent_do_not_bind_background_tools(tm
         can_wake=lambda: True,
     )
     loaded = await prepare_plugin(CoderPlugin, standalone_host)
-    assert not any(isinstance(cap, BackgroundTools) for cap in _walk(loaded.capabilities))
+    assert not any(isinstance(cap, BackgroundTools) for cap in loaded.capabilities)
 
     # `open_stock_agent` (used by programmatic callers and `pax acp`): no `BackgroundTools`.
     async with open_stock_agent(workspace=tmp_path) as stock_agent:
-        assert not any(isinstance(cap, BackgroundTools) for cap in _walk(agent_capabilities(stock_agent) or ()))
+        assert not any(isinstance(cap, BackgroundTools) for cap in _walk([stock_agent.root_capability]))
 
 
 async def test_background_picker_menu_and_actions(monkeypatch: pytest.MonkeyPatch) -> None:
