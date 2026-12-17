@@ -1525,7 +1525,8 @@ class OpaqueFilter(AbstractToolset[None]):
 
     @property
     def id(self) -> str | None:
-        return None  # pragma: no cover -- only a durable engine asks.
+        # Only a durable engine asks.
+        return None  # pragma: no cover
 
     async def __aenter__(self) -> OpaqueFilter:
         await self.inner.__aenter__()
@@ -1543,7 +1544,8 @@ class OpaqueFilter(AbstractToolset[None]):
     async def call_tool(
         self, name: str, tool_args: dict[str, object], ctx: RunContext[None], tool: ToolsetTool[None]
     ) -> object:
-        return await self.inner.call_tool(name, tool_args, ctx, tool)  # pragma: no cover -- the run fails first.
+        # The run fails first.
+        return await self.inner.call_tool(name, tool_args, ctx, tool)  # pragma: no cover
 
 
 @dataclass
