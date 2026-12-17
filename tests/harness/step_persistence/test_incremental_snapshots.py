@@ -6,7 +6,9 @@ counted through a media store with a 1-byte threshold, which receives every text
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -22,6 +24,7 @@ from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     TextPart,
@@ -31,12 +34,14 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.run import AgentRunResult
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     InMemoryStepStore,
     SqliteStepStore,
     StepPersistence,
 )
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness.step_persistence._histories import CountingMediaStore, growing_histories, lookup_twice
 
 
@@ -56,7 +61,7 @@ class Mirrored(SqliteStepStore):
     `mirror` gets no incremental save hint, so it serializes every history in full, independently of this store.
     """
 
-    mirror: SqliteStepStore
+    mirror: SqliteStepStore | InMemoryStepStore
 
     async def save_snapshot(self, snapshot: ContinuableSnapshot) -> None:
         await self.mirror.save_snapshot(replace(snapshot, messages=deepcopy(snapshot.messages)))
@@ -72,6 +77,99 @@ def _rows(db: Path) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]
 
 def _snapshot(messages: list[ModelMessage], step: int = 0, run_id: str = 'r1') -> ContinuableSnapshot:
     return ContinuableSnapshot(run_id=run_id, step_index=step, messages=messages)
+
+
+def _mirrored(db: Path, max_snapshots_per_run: int | None = None) -> Mirrored:
+    """A store whose `mirror` keeps every snapshot whole, to compare what the store reads back against."""
+    store = Mirrored(database=db, media_store=None, max_snapshots_per_run=max_snapshots_per_run)
+    store.mirror = InMemoryStepStore(max_snapshots_per_run=max_snapshots_per_run)
+    return store
+
+
+async def _saved(store: Mirrored) -> list[ContinuableSnapshot]:
+    """Every snapshot the store was given, as it was when saved."""
+    return await store.mirror.list_snapshots(run_id='r1', include_interrupted=True)
+
+
+def _call_lookup(times: int) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
+    """A `FunctionModel` function calling `lookup` `times` times, then finishing."""
+    calls = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        if calls == times:
+            return ModelResponse(parts=[TextPart('done')])
+        calls += 1
+        return ModelResponse(parts=[ToolCallPart('lookup', {'q': f'q-{calls}'}, tool_call_id=f'call-{calls}')])
+
+    return respond
+
+
+async def _run(
+    store: Mirrored,
+    *,
+    steps: int,
+    history: list[ModelMessage] | None = None,
+    capture_frontier: bool = False,
+    compact_at: int | None = None,
+    run_id: str = 'r1',
+) -> list[ModelMessage]:
+    agent = Agent(
+        FunctionModel(_call_lookup(steps)),
+        deps_type=type(None),
+        capabilities=[StepPersistence(store=store, run_id=run_id, capture_frontier=capture_frontier)],
+    )
+
+    @agent.tool
+    def lookup(ctx: RunContext[None], q: str) -> str:
+        if q == f'q-{compact_at}':
+            # Compaction: the history is replaced by a summary and the pending tool call.
+            ctx.messages[:] = [ModelRequest(parts=[UserPromptPart(content='summary')]), ctx.messages[-1]]
+        return q
+
+    result = await agent.run('start', message_history=history, usage_limits=UsageLimits(request_limit=None))
+    return result.all_messages()
+
+
+async def _assert_reads_match(
+    store: SqliteStepStore, expected: InMemoryStepStore | SqliteStepStore, run_id: str = 'r1'
+) -> None:
+    for include_interrupted in (False, True):
+        assert await store.list_snapshots(run_id=run_id, include_interrupted=include_interrupted) == (
+            await expected.list_snapshots(run_id=run_id, include_interrupted=include_interrupted)
+        )
+        assert await store.latest_snapshot(run_id=run_id, include_interrupted=include_interrupted) == (
+            await expected.latest_snapshot(run_id=run_id, include_interrupted=include_interrupted)
+        )
+
+
+def _ref_count(db: Path) -> int:
+    with closing(sqlite3.connect(db)) as conn:
+        return conn.execute('SELECT COUNT(*) FROM snapshot_message_refs').fetchone()[0]
+
+
+def _whole_snapshots(db: Path) -> dict[int, bool]:
+    """Whether each snapshot row references every message it stored, as builds without deltas need to read it."""
+    with closing(sqlite3.connect(db)) as conn:
+        return {
+            seq: json.loads(messages)['stored_messages'] == count
+            for seq, messages, count in conn.execute(
+                'SELECT s.seq, s.messages, (SELECT COUNT(*) FROM snapshot_message_refs r WHERE r.snapshot_seq = s.seq) '
+                "FROM snapshots s WHERE s.messages LIKE '{%' ORDER BY s.seq"
+            )
+        }
+
+
+def _newest_seqs(db: Path) -> set[int]:
+    """The newest snapshot of each run, and its newest `complete` one: the rows `latest_snapshot` reads."""
+    with closing(sqlite3.connect(db)) as conn:
+        return {
+            seq
+            for (seq,) in conn.execute(
+                'SELECT MAX(seq) FROM snapshots GROUP BY run_id UNION '
+                "SELECT MAX(seq) FROM snapshots WHERE state = 'complete' GROUP BY run_id"
+            )
+        }
 
 
 class TestIncrementalSnapshots:
@@ -715,3 +813,147 @@ async def test_in_memory_checkpoints_do_not_share_messages() -> None:
     first = snapshots[0].messages[0]
     assert isinstance(first, ModelRequest) and isinstance(first.parts[0], UserPromptPart)
     assert first.parts[0].content == 'start'
+
+
+async def _whole(snapshots: list[ContinuableSnapshot], max_snapshots_per_run: int | None = None) -> InMemoryStepStore:
+    store = InMemoryStepStore(max_snapshots_per_run=max_snapshots_per_run)
+    for snapshot in snapshots:
+        await store.save_snapshot(snapshot)
+    return store
+
+
+class TestSnapshotDeltas:
+    """Deltas only appear on the hinted incremental-save path.
+
+    Every test checks what the store reads back against `Mirrored`'s `InMemoryStepStore`, which keeps each snapshot
+    whole, as it was when saved.
+    """
+
+    async def test_references_grow_with_history_not_snapshots_times_history(self, tmp_path: Path) -> None:
+        db = tmp_path / 'runs.db'
+        store = _mirrored(db)
+        history = growing_histories(225)[-1]
+        messages = await _run(store, steps=49, history=history)
+
+        saved = await _saved(store)
+        # A snapshot after each of the 49 tool calls, and one of the final history.
+        assert len(saved) == 50
+        assert len(messages) == 550
+        full_copies = sum(len(snapshot.messages) for snapshot in saved)
+        assert full_copies == 25_099
+        # The newest snapshot's 550 references, plus the one message each earlier snapshot doesn't share:
+        # the pending request, which the run stamps before sending.
+        assert _ref_count(db) == 599
+        await _assert_reads_match(store, store.mirror)
+        assert (await store.latest_snapshot(run_id='r1')) == saved[-1]
+
+    @pytest.mark.parametrize('max_snapshots_per_run', [None, 1, 3])
+    async def test_interrupted_frontier_snapshots_keep_every_read_whole(
+        self, tmp_path: Path, max_snapshots_per_run: int | None
+    ) -> None:
+        db = tmp_path / 'runs.db'
+        store = _mirrored(db, max_snapshots_per_run)
+        await _run(store, steps=8, capture_frontier=True)
+
+        # `Mirrored`'s mirror applies the same cap, so compare the states of an uncapped run.
+        if max_snapshots_per_run is None:
+            assert {snapshot.state for snapshot in await _saved(store)} == {'complete', 'interrupted'}
+        await _assert_reads_match(store, store.mirror)
+        whole = _whole_snapshots(db)
+        # Builds that predate deltas read only these rows through `latest_snapshot`.
+        assert all(whole[seq] for seq in _newest_seqs(db))
+        if max_snapshots_per_run is None:
+            assert not all(whole.values())
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_snapshots_from_before_a_compaction_keep_their_messages(self, tmp_path: Path) -> None:
+        db = tmp_path / 'runs.db'
+        store = _mirrored(db)
+        await _run(store, steps=6, history=growing_histories(3)[-1], compact_at=4)
+
+        await _assert_reads_match(store, store.mirror)
+        snapshots = await store.list_snapshots(run_id='r1')
+        texts = [
+            [
+                part.content
+                for message in snapshot.messages
+                for part in message.parts
+                if isinstance(part, UserPromptPart)
+            ]
+            for snapshot in snapshots
+        ]
+        assert texts[0] == ['question 0', 'question 1', 'question 2', 'start']
+        assert texts[-1] == ['summary']
+
+    async def test_deleting_a_snapshot_others_build_on_keeps_them_whole(self, tmp_path: Path) -> None:
+        db = tmp_path / 'runs.db'
+        store = _mirrored(db)
+        await _run(store, steps=6, capture_frontier=True)
+        saved = await _saved(store)
+        whole = _whole_snapshots(db)
+        assert not all(whole.values())
+
+        # Another process deletes a snapshot the one before it is a delta of.
+        with closing(sqlite3.connect(db)) as conn:
+            seqs = [seq for (seq,) in conn.execute('SELECT seq FROM snapshots ORDER BY seq')]
+            middle = seqs[len(seqs) // 2]
+            conn.execute('DELETE FROM snapshots WHERE seq = ?', (middle,))
+            conn.commit()
+        kept = [snapshot for seq, snapshot in zip(seqs, saved) if seq != middle]
+        await _assert_reads_match(store, await _whole(kept))
+
+        # Then the rest but the first, newest first, so each delta's base goes before it does.
+        with closing(sqlite3.connect(db)) as conn:
+            for seq in reversed(seqs[1:]):
+                conn.execute('DELETE FROM snapshots WHERE seq = ?', (seq,))
+            conn.commit()
+        await _assert_reads_match(store, await _whole(saved[:1]))
+        assert _ref_count(db) == len(saved[0].messages)
+
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute('DELETE FROM snapshots')
+            conn.commit()
+            assert conn.execute('SELECT COUNT(*) FROM snapshot_messages').fetchone()[0] == 0
+        assert _ref_count(db) == 0
+
+    async def test_rows_written_before_deltas_still_read_beside_new_ones(self, tmp_path: Path) -> None:
+        db = tmp_path / 'runs.db'
+        old = _mirrored(db)
+        for snapshot in growing_histories(3):
+            # A direct save references the whole history, as every save did before deltas.
+            await old.save_snapshot(ContinuableSnapshot(run_id='old', step_index=len(snapshot), messages=snapshot))
+        old_snapshots = await old.mirror.list_snapshots(run_id='old')
+        inline_history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='inline')])]
+        # Make the database look like one an older build created: no delta columns, index or trigger.
+        with closing(sqlite3.connect(db)) as conn:
+            conn.executescript(
+                """
+                DROP TRIGGER snapshots_rebase_dependents;
+                DROP INDEX idx_snapshots_base;
+                ALTER TABLE snapshots DROP COLUMN base_seq;
+                ALTER TABLE snapshots DROP COLUMN prefix_len;
+                """
+            )
+            # A row written before messages were stored once holds its history inline.
+            conn.execute(
+                'INSERT INTO snapshots (run_id, step_index, timestamp, state, messages) VALUES (?, ?, ?, ?, ?)',
+                (
+                    'inline',
+                    0,
+                    old_snapshots[0].timestamp.isoformat(),
+                    'complete',
+                    ModelMessagesTypeAdapter.dump_json(inline_history).decode(),
+                ),
+            )
+            conn.commit()
+
+        store = _mirrored(db)
+        await _run(store, steps=4, capture_frontier=True, run_id='new')
+        # Opening the database again finds the columns already there.
+        again = SqliteStepStore(database=db, media_store=None)
+        await _assert_reads_match(again, old.mirror, run_id='old')
+        await _assert_reads_match(again, store.mirror, run_id='new')
+        inline = await again.list_snapshots(run_id='inline')
+        assert [snapshot.messages for snapshot in inline] == [inline_history]
+        whole = _whole_snapshots(db)
+        assert [whole[seq] for seq in sorted(whole)[:3]] == [True, True, True]
