@@ -553,72 +553,135 @@ async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
                 assert all(not notice for notice in notices_painted)
 
 
-async def test_create_shell_interactive_vs_headless_background_tools(tmp_path: Path) -> None:
+def _collect_turn_returns(messages: list[ModelMessage]) -> tuple[dict[str, object], bool]:
+    returns: dict[str, object] = {}
+    saw_bg_followup = False
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            for part in message.parts:
+                if isinstance(part, ToolReturnPart):
+                    returns[part.tool_name] = part.content
+                elif '<tool_result tool_name="slow_tool"' in str(part):
+                    saw_bg_followup = True
+    return returns, saw_bg_followup
+
+
+@pytest.mark.parametrize(
+    ('mode', 'headless', 'force_terminal'),
+    [('interactive', False, True), ('line', False, False), ('headless', True, False)],
+)
+async def test_create_shell_interactive_vs_headless_background_tools(
+    tmp_path: Path, mode: Literal['interactive', 'line', 'headless'], headless: bool, force_terminal: bool
+) -> None:
     coder_decl = PluginSettings(
         id='coder', factory='pydantic_ai_pax.builtin_plugins.coder', settings={'repo_context': False}
     )
+    toolset: FunctionToolset[None] = FunctionToolset()
+    slow_started = asyncio.Event()
+    release_slow = asyncio.Event()
+    seen_instructions: list[str | None] = []
+    seen_tools: list[list[ToolDefinition]] = []
+    seen_live: list[tuple[RunningCall, ...]] = []
+    seen_returns: dict[str, object] = {}
+    saw_bg_followup = False
 
-    # Interactive TTY shell (`headless=False`, `force_terminal=True`): `_bind_prompt` adds calls-only `BackgroundTools`.
-    interactive_shell = create_shell(
-        create_stock_agent(),
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        nonlocal saw_bg_followup
+        seen_instructions.append(info.instructions)
+        seen_tools.append(list(info.function_tools))
+        returns, followup = _collect_turn_returns(messages)
+        seen_returns.update(returns)
+        saw_bg_followup = saw_bg_followup or followup
+        if saw_bg_followup:
+            yield 'done'
+            return
+        if seen_returns:
+            if 'running in background' in str(seen_returns.get('slow_tool', '')):
+                release_slow.set()
+                yield 'waiting'
+                return
+            yield 'done'
+            return
+        yield {
+            0: DeltaToolCall(name='marked', json_args='{}', tool_call_id='c_marked'),
+            1: DeltaToolCall(name='opt_tool', json_args='{}', tool_call_id='c_opt'),
+            2: DeltaToolCall(name='slow_tool', json_args='{}', tool_call_id='c_slow'),
+        }
+
+    agent = create_stock_agent(FunctionModel(stream_function=stream_fn))
+    shell = create_shell(
+        agent,
         deps=None,
-        plugins=(),
+        plugins=(Capability[None](toolsets=[toolset]),),
         usage_limits=None,
-        console=Console(file=io.StringIO(), force_terminal=True),
+        console=Console(file=io.StringIO(), force_terminal=force_terminal),
         settings=Settings(model=None, permissions='full'),
-        store=SettingsStore(tmp_path / 'int.db'),
+        store=SettingsStore(tmp_path / f'{mode}.db'),
         builtin_plugins=(coder_decl,),
         project=ProjectSettings(),
         workspace=tmp_path,
-        headless=False,
+        headless=headless,
     )
-    await interactive_shell.loader.load('coder', reason='startup')
-    assert not any(isinstance(cap, BackgroundTools) for cap in interactive_shell.loader.run_capabilities())
-    _, _, bound_caps, _ = await interactive_shell.session._bind_prompt('hi', ())  # pyright: ignore[reportPrivateUsage]
-    bg_info = [
-        (cap.calls, cap.id, cap.get_instructions() is None) for cap in bound_caps if isinstance(cap, BackgroundTools)
-    ]
-    assert bg_info == [(interactive_shell.tasks.calls, None, True)]
-    await interactive_shell.close('exit')
+    assert shell.tasks.calls is not None
+    calls = shell.tasks.calls
 
-    # Non-TTY line-mode shell (`force_terminal=False`): `can_wake` is False, so no `BackgroundTools`.
-    line_shell = create_shell(
-        create_stock_agent(),
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=io.StringIO(), force_terminal=False),
-        settings=Settings(model=None, permissions='full'),
-        store=SettingsStore(tmp_path / 'line.db'),
-        builtin_plugins=(coder_decl,),
-        project=ProjectSettings(),
-        workspace=tmp_path,
-        headless=False,
-    )
-    await line_shell.loader.load('coder', reason='startup')
-    assert line_shell.can_wake is False
-    _, _, line_caps, _ = await line_shell.session._bind_prompt('hi', ())  # pyright: ignore[reportPrivateUsage]
-    assert not any(isinstance(cap, BackgroundTools) for cap in line_caps)
-    await line_shell.close('exit')
+    @toolset.tool_plain(metadata={'background': True})
+    async def marked() -> str:
+        return 'marked-fg'
 
-    # Headless shell (`headless=True`): no `BackgroundTools`.
-    headless_shell = create_shell(
-        create_stock_agent(),
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=io.StringIO(), force_terminal=False),
-        settings=Settings(model=None, permissions='full'),
-        store=SettingsStore(tmp_path / 'head.db'),
-        builtin_plugins=(coder_decl,),
-        project=ProjectSettings(),
-        workspace=tmp_path,
-        headless=True,
+    @toolset.tool_plain(metadata={'background': 'optional'})
+    async def opt_tool() -> str:
+        return 'opt-fg'
+
+    @toolset.tool_plain
+    async def slow_tool() -> str:
+        seen_live.append(calls.live())
+        slow_started.set()
+        if mode == 'interactive':
+            await release_slow.wait()
+            return 'slow-bg'
+        return 'slow-fg'
+
+    await shell.loader.load('coder', reason='startup')
+    assert not any(isinstance(cap, BackgroundTools) for cap in shell.loader.run_capabilities())
+
+    async with shell.process, agent:
+        if mode == 'interactive':
+
+            async def trigger_ctrl_b() -> str:
+                await asyncio.wait_for(slow_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+                return shell.tasks.promote()
+
+            promote_task = asyncio.create_task(trigger_ctrl_b())
+            outcome = await shell.run_turn(TurnStart(text='go'))
+            assert outcome.outcome == 'completed', outcome.error
+            assert await asyncio.wait_for(promote_task, timeout=READINESS_WAIT_TIMEOUT) == (
+                'Moved `slow_tool` to background.'
+            )
+        else:
+            outcome = await shell.run_turn(TurnStart(text='go'))
+            assert outcome.outcome == 'completed', outcome.error
+    await shell.close('exit')
+
+    # None of the three shells injects background instructions, adds `run_in_background`, or auto-backgrounds marked tools.
+    assert all('running in the background' not in (inst or '') for inst in seen_instructions)
+    assert all(
+        'run_in_background' not in tool_def.parameters_json_schema.get('properties', {})
+        for step_tools in seen_tools
+        for tool_def in step_tools
     )
-    await headless_shell.loader.load('coder', reason='startup')
-    _, _, headless_caps, _ = await headless_shell.session._bind_prompt('hi', ())  # pyright: ignore[reportPrivateUsage]
-    assert not any(isinstance(cap, BackgroundTools) for cap in headless_caps)
-    await headless_shell.close('exit')
+    assert seen_returns['marked'] == 'marked-fg'
+    assert seen_returns['opt_tool'] == 'opt-fg'
+
+    if mode == 'interactive':
+        assert any(call.tool_name == 'slow_tool' for snap in seen_live for call in snap)
+        assert saw_bg_followup is True
+    else:
+        assert (shell.can_wake is False) == (mode == 'line')
+        assert seen_live == [()]
+        assert seen_returns['slow_tool'] == 'slow-fg'
+        assert saw_bg_followup is False
+    assert calls.live() == ()
 
 
 async def test_stock_interactive_turn_instructions_and_tools_unchanged_by_background_tools(tmp_path: Path) -> None:
