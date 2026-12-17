@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import math
 import os
 import shlex
+import shutil
 import signal
+import stat
 import threading
 from asyncio import base_subprocess
 from contextlib import suppress
@@ -755,3 +758,378 @@ async def test_parallel_access_to_one_file_waits_for_an_in_progress_write(
     else:
         assert read == [b'first']
     assert backend._file_locks == {}  # pyright: ignore[reportPrivateUsage]
+
+
+def _tree(root: Path) -> dict[str, str | None]:
+    """Every entry under `root`, hidden ones included, with a file's text and `None` for a directory."""
+    return {
+        path.relative_to(root).as_posix(): path.read_text() if path.is_file() else None
+        for path in sorted(root.rglob('*'))
+    }
+
+
+async def test_move_and_copy_keep_a_symlink_a_symlink(tmp_path: Path) -> None:
+    (tmp_path / 'target.txt').write_text('t')
+    (tmp_path / 'link').symlink_to('target.txt')
+    workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+
+    await workspace.copy('link', 'copied')
+    await workspace.move('link', 'moved')
+
+    assert [os.readlink(tmp_path / name) for name in ('copied', 'moved')] == ['target.txt', 'target.txt']
+    assert not (tmp_path / 'link').is_symlink()
+
+
+async def test_copy_onto_a_link_to_its_source_takes_one_lock(tmp_path: Path) -> None:
+    """Both paths lead to one file, so the backend takes one lock for them, not the same lock twice."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'link').symlink_to('a.txt')
+    backend = LocalWorkspaceBackend(tmp_path)
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await Workspace(backend).copy('a.txt', 'link')
+
+    assert not (tmp_path / 'link').is_symlink()
+    assert _tree(tmp_path) == {'a.txt': 'a', 'link': 'a'}
+    assert backend._file_locks == {}  # pyright: ignore[reportPrivateUsage]
+
+
+def _cross_device_for(monkeypatch: pytest.MonkeyPatch, *sources: Path) -> None:
+    """Make `os.replace` from any of `sources` fail as a move across filesystems does."""
+    replace = os.replace
+
+    def cross_device(src: str | Path, dst: str | Path) -> None:
+        if Path(src) in sources:
+            raise OSError(errno.EXDEV, 'Invalid cross-device link')
+        replace(src, dst)
+
+    monkeypatch.setattr(os, 'replace', cross_device)
+
+
+@pytest.mark.parametrize('source', ['a.txt', 'dir'])
+async def test_move_across_filesystems_copies_then_removes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'dir').mkdir()
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+    _cross_device_for(monkeypatch, tmp_path / source)
+
+    await Workspace(LocalWorkspaceBackend(tmp_path)).move(source, 'moved')
+
+    assert not (tmp_path / source).exists()
+    assert (tmp_path / 'moved').exists()
+
+
+async def test_move_across_filesystems_moves_a_directory_symlink_as_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The link is copied as a link and then unlinked, never followed into `shutil.rmtree`."""
+    (tmp_path / 'dir').mkdir()
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+    (tmp_path / 'link').symlink_to('dir', target_is_directory=True)
+    _cross_device_for(monkeypatch, tmp_path / 'link')
+
+    await Workspace(LocalWorkspaceBackend(tmp_path)).move('link', 'moved')
+
+    assert os.readlink(tmp_path / 'moved') == 'dir'
+    assert not (tmp_path / 'link').is_symlink()
+    assert _tree(tmp_path / 'dir') == {'x.txt': 'x'}
+
+
+async def test_move_across_filesystems_replaces_a_symlink_at_the_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As within one filesystem, a link at `dst` is replaced, never written through to its target."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'other.txt').write_text('other')
+    (tmp_path / 'link').symlink_to('other.txt')
+    _cross_device_for(monkeypatch, tmp_path / 'a.txt')
+
+    await Workspace(LocalWorkspaceBackend(tmp_path)).move('a.txt', 'link')
+
+    assert not (tmp_path / 'link').is_symlink()
+    assert _tree(tmp_path) == {'link': 'a', 'other.txt': 'other'}
+
+
+@pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='needs FIFOs')
+@pytest.mark.parametrize('source', ['fifo', 'dir'])
+async def test_copy_refuses_a_file_that_is_not_regular(tmp_path: Path, source: str) -> None:
+    """Reading a device or FIFO may never end, so `copy` refuses one, as `read_bytes` does, inside a tree too."""
+    os.mkfifo(tmp_path / 'fifo')
+    (tmp_path / 'dir').mkdir()
+    os.mkfifo(tmp_path / 'dir' / 'fifo')
+    before = sorted(path.name for path in tmp_path.iterdir())
+
+    with pytest.raises(OSError, match='not a regular file'):
+        await Workspace(LocalWorkspaceBackend(tmp_path)).copy(source, 'copy')
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
+
+
+async def test_backend_move_raises_for_a_missing_source(tmp_path: Path) -> None:
+    backend = LocalWorkspaceBackend(tmp_path)
+
+    with pytest.raises(FileNotFoundError):
+        await backend.move(str(tmp_path / 'missing.txt'), str(tmp_path / 'b.txt'))
+
+
+@pytest.mark.parametrize('source', ['file.txt', 'dir'])
+async def test_copy_leaves_no_partial_copy_when_it_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    (tmp_path / 'file.txt').write_text('f')
+    (tmp_path / 'dir').mkdir()
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+    before = _tree(tmp_path)
+
+    def refuse(src: str, dst: str) -> None:
+        raise PermissionError(errno.EACCES, 'Permission denied', dst)
+
+    monkeypatch.setattr(os, 'replace', refuse)
+    with pytest.raises(PermissionError):
+        await Workspace(LocalWorkspaceBackend(tmp_path)).copy(source, 'copy')
+
+    assert _tree(tmp_path) == before
+
+
+@pytest.mark.parametrize('operation', ['copy', 'move across filesystems'])
+async def test_a_private_file_is_never_copied_where_others_can_read_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """The copy is written with the umask's mode before the source's is copied, so it's written somewhere private."""
+    secret = tmp_path / 'secret.txt'
+    secret.write_text('s')
+    secret.chmod(0o600)
+    if operation != 'copy':
+        _cross_device_for(monkeypatch, secret)
+    copyfile = shutil.copyfile
+    staging_modes: list[int] = []
+
+    def spy(src: Path, dst: Path) -> object:
+        staging_modes.append(stat.S_IMODE(Path(dst).parent.stat().st_mode))
+        return copyfile(src, dst)
+
+    monkeypatch.setattr(shutil, 'copyfile', spy)
+    workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+    await (workspace.copy if operation == 'copy' else workspace.move)('secret.txt', 'out/copied.txt')
+
+    assert staging_modes == [0o700]
+    assert stat.S_IMODE((tmp_path / 'out' / 'copied.txt').stat().st_mode) == 0o600
+    assert sorted(path.name for path in (tmp_path / 'out').iterdir()) == ['copied.txt']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='needs POSIX modes')
+@pytest.mark.parametrize('operation', ['copy', 'move across filesystems'])
+async def test_a_copy_drops_setuid_and_setgid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
+    """As with `cp`, a setuid program copied must not run as this process, which owns the copy."""
+    (tmp_path / 'tool').write_text('t')
+    (tmp_path / 'tool').chmod(0o6755)
+    (tmp_path / 'dir' / 'sub').mkdir(parents=True)
+    (tmp_path / 'dir' / 'sub').chmod(0o2755)
+    (tmp_path / 'dir' / 'sub' / 'tool').write_text('t')
+    (tmp_path / 'dir' / 'sub' / 'tool').chmod(0o7755)
+    if stat.S_IMODE((tmp_path / 'tool').stat().st_mode) != 0o6755:
+        pytest.skip('the filesystem drops setuid and setgid')
+    if operation != 'copy':
+        _cross_device_for(monkeypatch, tmp_path / 'tool', tmp_path / 'dir')
+    workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+    transfer = workspace.copy if operation == 'copy' else workspace.move
+
+    await transfer('tool', 'tool-copy')
+    await transfer('dir', 'dir-copy')
+
+    modes = {
+        name: stat.S_IMODE((tmp_path / name).stat().st_mode)
+        for name in ('tool-copy', 'dir-copy/sub', 'dir-copy/sub/tool')
+    }
+    assert modes == {'tool-copy': 0o755, 'dir-copy/sub': 0o755, 'dir-copy/sub/tool': 0o755}
+
+
+def _other_group() -> int | None:
+    """A group of this process other than its own, which it may give its files."""
+    return next((group for group in os.getgroups() if group != os.getgid()), None)
+
+
+@pytest.mark.skipif(os.name != 'posix' or _other_group() is None, reason='needs a second group')
+@pytest.mark.parametrize('source', ['a.txt', 'dir'])
+async def test_a_move_across_filesystems_keeps_the_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A copy gets this process's group, which could let another group read a `0640` file once it's moved."""
+    group = _other_group()
+    assert group is not None
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'dir' / 'sub').mkdir(parents=True)
+    (tmp_path / 'dir' / 'sub' / 'x.txt').write_text('x')
+    for path in (tmp_path / 'a.txt', tmp_path / 'dir', tmp_path / 'dir' / 'sub', tmp_path / 'dir' / 'sub' / 'x.txt'):
+        os.chown(path, -1, group)
+    _cross_device_for(monkeypatch, tmp_path / source)
+
+    await Workspace(LocalWorkspaceBackend(tmp_path)).move(source, 'moved')
+
+    moved = tmp_path / 'moved'
+    entries = [moved, *moved.rglob('*')]
+    assert {entry.lstat().st_gid for entry in entries} == {group}
+
+
+@pytest.mark.skipif(not hasattr(os, 'chown'), reason='needs POSIX groups')
+async def test_a_move_across_filesystems_that_cannot_keep_the_group_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / 'a.txt').write_text('a')
+    _cross_device_for(monkeypatch, tmp_path / 'a.txt')
+    lstat = Path.lstat
+    copied: list[Path] = []
+
+    def other_group(self: Path) -> os.stat_result:
+        # The source's group differs from the copy's, as when a file of another group is moved.
+        result = lstat(self)
+        if self == tmp_path / 'a.txt':
+            fields = list(result)
+            fields[stat.ST_GID] = result.st_gid + 1
+            return os.stat_result(fields)
+        return result
+
+    def refuse(path: Path, uid: int, gid: int, *, follow_symlinks: bool = True) -> None:
+        copied.append(Path(path))
+        raise PermissionError(errno.EPERM, 'Operation not permitted', str(path))
+
+    monkeypatch.setattr(Path, 'lstat', other_group)
+    monkeypatch.setattr(os, 'chown', refuse)
+    with pytest.raises(PermissionError):
+        await Workspace(LocalWorkspaceBackend(tmp_path)).move('a.txt', 'moved.txt')
+
+    assert len(copied) == 1
+    assert _tree(tmp_path) == {'a.txt': 'a'}
+
+
+async def test_a_copied_directory_symlink_stays_a_directory_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows makes a file symlink unless told otherwise, and `target` doesn't exist from where the copy goes."""
+    (tmp_path / 'target').mkdir()
+    (tmp_path / 'link').symlink_to('target', target_is_directory=True)
+    symlink_to = Path.symlink_to
+    kinds: list[bool] = []
+
+    def spy(self: Path, target: str, target_is_directory: bool = False) -> None:
+        kinds.append(target_is_directory)
+        symlink_to(self, target, target_is_directory)
+
+    monkeypatch.setattr(Path, 'symlink_to', spy)
+    await Workspace(LocalWorkspaceBackend(tmp_path)).copy('link', 'sub/link')
+
+    assert kinds == [True]
+    assert os.readlink(tmp_path / 'sub' / 'link') == 'target'
+
+
+async def test_a_copy_is_staged_under_a_fixed_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Windows, joining a name such as `C:report.txt` onto the staging directory would leave it."""
+    (tmp_path / 'a.txt').write_text('a')
+    replace = os.replace
+    staged: list[Path] = []
+
+    def spy(src: str | Path, dst: str | Path) -> None:
+        staged.append(Path(src))
+        replace(src, dst)
+
+    monkeypatch.setattr(os, 'replace', spy)
+    await Workspace(LocalWorkspaceBackend(tmp_path)).copy('a.txt', 'C:report.txt')
+
+    assert [(path.name, path.parent.parent.resolve()) for path in staged] == [('payload', tmp_path.resolve())]
+    assert _tree(tmp_path) == {'C:report.txt': 'a', 'a.txt': 'a'}
+
+
+def _supports_user_xattrs(directory: Path) -> bool:
+    """Whether files in `directory` can have `user.*` extended attributes."""
+    if not hasattr(os, 'setxattr'):  # pragma: no cover
+        return False
+    probe = directory / 'probe'
+    probe.write_text('')
+    try:
+        os.setxattr(probe, 'user.pydantic_ai', b'x')
+    except OSError:  # pragma: no cover
+        return False
+    finally:
+        probe.unlink()
+    return True
+
+
+@pytest.mark.parametrize('operation', ['copy', 'move across filesystems'])
+async def test_a_copy_has_no_extended_attributes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """Such as Linux file capabilities, with which a program copied from a `nosuid` mount could gain privileges."""
+    if not _supports_user_xattrs(tmp_path):  # pragma: no cover
+        pytest.skip('the filesystem has no user extended attributes')
+    (tmp_path / 'tool').write_text('t')
+    (tmp_path / 'dir' / 'sub').mkdir(parents=True)
+    (tmp_path / 'dir' / 'sub' / 'tool').write_text('t')
+    for path in (tmp_path / 'tool', tmp_path / 'dir', tmp_path / 'dir' / 'sub', tmp_path / 'dir' / 'sub' / 'tool'):
+        os.setxattr(path, 'user.pydantic_ai', b'x')
+    if operation != 'copy':
+        _cross_device_for(monkeypatch, tmp_path / 'tool', tmp_path / 'dir')
+    workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+    transfer = workspace.copy if operation == 'copy' else workspace.move
+
+    await transfer('tool', 'tool-copy')
+    await transfer('dir', 'dir-copy')
+
+    copies = ('tool-copy', 'dir-copy', 'dir-copy/sub', 'dir-copy/sub/tool')
+    user_attributes = {
+        name: [attribute for attribute in os.listxattr(tmp_path / name) if attribute.startswith('user.')]
+        for name in copies
+    }
+    assert user_attributes == {name: [] for name in copies}
+    assert _tree(tmp_path)['dir-copy/sub/tool'] == 't'
+
+
+@pytest.mark.parametrize('acl', [None, b'acl', 'unreadable', 'unremovable'])
+async def test_a_move_across_filesystems_keeps_the_access_acl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acl: bytes | str | None
+) -> None:
+    """The copy gets an access ACL from a default ACL of its new directory, which may let others read it."""
+    (tmp_path / 'a.txt').write_text('a')
+    _cross_device_for(monkeypatch, tmp_path / 'a.txt')
+    calls: list[tuple[str, str, str]] = []
+
+    def getxattr(path: str | Path, name: str, *, follow_symlinks: bool = True) -> bytes:
+        calls.append(('get', Path(path).name, name))
+        if isinstance(acl, bytes):
+            return acl
+        if acl == 'unreadable':
+            raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+        raise OSError(errno.ENODATA, 'No data available')
+
+    def removexattr(path: str | Path, name: str, *, follow_symlinks: bool = True) -> None:
+        calls.append(('remove', Path(path).name, name))
+        if acl == 'unremovable':
+            raise PermissionError(errno.EPERM, 'Operation not permitted', str(path))
+        raise OSError(errno.ENODATA, 'No data available')
+
+    def setxattr(path: str | Path, name: str, value: bytes, flags: int = 0, *, follow_symlinks: bool = True) -> None:
+        calls.append(('set', Path(path).name, f'{name}={value!r}'))
+
+    monkeypatch.setattr(os, 'getxattr', getxattr, raising=False)
+    monkeypatch.setattr(os, 'removexattr', removexattr, raising=False)
+    monkeypatch.setattr(os, 'setxattr', setxattr, raising=False)
+    workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+    acl_name = 'system.posix_acl_access'
+
+    if acl in ('unreadable', 'unremovable'):
+        with pytest.raises(PermissionError):
+            await workspace.move('a.txt', 'moved.txt')
+        assert _tree(tmp_path) == {'a.txt': 'a'}
+    else:
+        await workspace.move('a.txt', 'moved.txt')
+        assert _tree(tmp_path) == {'moved.txt': 'a'}
+
+    get = ('get', 'a.txt', acl_name)
+    expected = {
+        None: [get, ('remove', 'payload', acl_name)],
+        b'acl': [get, ('set', 'payload', f"{acl_name}=b'acl'")],
+        'unreadable': [get],
+        'unremovable': [get, ('remove', 'payload', acl_name)],
+    }
+    assert calls == expected[acl]

@@ -1,8 +1,9 @@
 """What cassetter records, and how a request is matched, across the whole suite.
 
 `before_record_request` / `before_record_response` run on live traffic before it is written to a cassette:
-they drop noisy headers, scrub credentials the built-in filters don't know about, and normalize the smart
-quotes LLM APIs return so cassettes and the snapshots built from them stay ASCII. `normalize_uri` runs on
+they drop noisy headers, scrub credentials the built-in filters don't know about, anonymize account and
+project identifiers, and normalize the smart quotes LLM APIs return so cassettes and the snapshots built
+from them stay ASCII. `normalize_uri` runs on
 both recorded and incoming URIs at match time, so a cassette recorded against one AWS account, GCP
 project or Anthropic SDK version replays for another.
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import re
 import unicodedata
 import urllib.parse
@@ -119,10 +121,33 @@ SKIPPED_ENDPOINTS = {
 
 _AWS_ACCOUNT_ID_IN_ARN = re.compile(r'(arn(?:%3A|:)aws(?:%3A|:)bedrock(?:%3A|:)[^:%]*(?:%3A|:))\d{12}((?:%3A|:))')
 _SCRUBBED_AWS_ACCOUNT_ID = r'\g<1>123456789012\2'
+_CLOUDFLARE_ACCOUNT_ID_IN_PATH = re.compile(r'/accounts/[^/]+/')
 _BEDROCK_HOST = re.compile(r'bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com')
 _VERTEX_HOST = re.compile(r'[a-z0-9-]+-aiplatform\.googleapis\.com')
 _VERTEX_LOCATION = re.compile(r'/locations/[a-z0-9-]+/')
 _VERTEX_PROJECT = re.compile(r'/projects/[a-z0-9-]+/')
+# A Google Cloud URI names the project in its path, or in a `project` or billing `userProject` query parameter. Cloud Storage writes `_` for
+# "any project", which the character class leaves alone.
+_GOOGLE_PROJECT_IN_URI = re.compile(
+    r'(/projects(?:/|%2[Ff])|[?&](?:project|(?:\$|%24)?userProject)=)(?!123456789012)[a-z0-9-]+'
+)
+# Project numbers, as resource names, error messages and storage metadata spell them.
+_GOOGLE_PROJECT_NUMBER = re.compile(
+    r"""((?<![a-zA-Z])(?:projects(?:/|%2[Ff])|[Pp]roject(?:_number|Number)?["']?\s*[ :=#]\s*["']?))\d{9,}"""
+)
+# Service account addresses carry the project number, or the project id as their domain. `gcp-sa-*` domains are Google's.
+_GOOGLE_SERVICE_ACCOUNT_NUMBER = re.compile(
+    r'(?<=service-)\d{9,}(?=@[a-z0-9.-]*gserviceaccount\.com)|(?<!\d)\d{9,}(?=-compute@developer\.gserviceaccount\.com)'
+)
+_GOOGLE_SERVICE_ACCOUNT_PROJECT = re.compile(r'(?<=@)(?!gcp-sa-)[a-z0-9-]+(?=\.iam\.gserviceaccount\.com)')
+# Response hooks aren't told the host, so these only match shapes that are Google's own.
+_GOOGLE_PROJECT_IN_TEXT = re.compile(
+    r"""(googleapis\.com/projects/|\.google\.com/[^\s"']*[?&]project="""
+    r'|projects(?:/|%2[Ff])(?=[a-z0-9-]+(?:/|%2[Ff])(?:locations|global|buckets|topics|subscriptions|secrets|serviceAccounts)\b))'
+    r'(?!123456789012)[a-z0-9-]+'
+)
+# The shape of the project ids Google AI Studio generates, recognizable wherever it appears.
+_AI_STUDIO_PROJECT = re.compile(r'gen-lang-client-\d+')
 # Anthropic SDKs before 2.3.0 hardcode `?beta=true` into beta endpoint paths; 2.3.0 stopped sending it,
 # since the `anthropic-beta` header alone selects the beta API.
 _ANTHROPIC_BETA_QUERY = re.compile(r'\?beta=true(&|$)')
@@ -136,6 +161,51 @@ def scrub_aws_account_id(uri: str) -> str:
     return _AWS_ACCOUNT_ID_IN_ARN.sub(_SCRUBBED_AWS_ACCOUNT_ID, uri)
 
 
+def scrub_cloudflare_account_id(uri: str) -> str:
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.hostname == 'api.cloudflare.com':
+        return _CLOUDFLARE_ACCOUNT_ID_IN_PATH.sub('/accounts/ACCOUNT/', uri)
+    return uri
+
+
+def scrub_vertex_project(uri: str) -> str:
+    """Record a Google Cloud request under the `pydantic-ai` project, the `vertex_provider` fixture's default."""
+    if (urllib.parse.urlparse(uri).hostname or '').endswith('.googleapis.com'):
+        uri = _GOOGLE_PROJECT_NUMBER.sub(r'\g<1>123456789012', uri)
+        return _GOOGLE_PROJECT_IN_URI.sub(r'\1pydantic-ai', uri)
+    return uri
+
+
+def scrub_vertex_project_in_text(text: str) -> str:
+    """Anonymize the Google Cloud project ids and numbers that a recorded body, header or frame names.
+
+    An id written in prose has no shape to match on, so the one the recording environment is configured with is
+    also replaced where the word `project` labels it. A bucket of the same name keeps its name.
+    """
+    text = _GOOGLE_PROJECT_NUMBER.sub(r'\g<1>123456789012', text)
+    text = _GOOGLE_PROJECT_IN_TEXT.sub(r'\1pydantic-ai', text)
+    text = _AI_STUDIO_PROJECT.sub('pydantic-ai', text)
+    text = _GOOGLE_SERVICE_ACCOUNT_NUMBER.sub('123456789012', text)
+    text = _GOOGLE_SERVICE_ACCOUNT_PROJECT.sub('pydantic-ai', text)
+    for variable in ('GOOGLE_PROJECT', 'GOOGLE_CLOUD_PROJECT'):
+        if project := os.getenv(variable):
+            label = r"""((?<![a-zA-Z])[Pp]roject(?:_?[Ii][Dd])?["']?\s*[ :=]\s*["']?)"""
+            text = re.sub(rf'{label}{re.escape(project)}(?![\w-])', r'\1pydantic-ai', text)
+    return text
+
+
+def _scrub_vertex_project_in_headers(headers: dict[str, list[str]]) -> dict[str, list[str]]:
+    return {name: [scrub_vertex_project_in_text(value) for value in values] for name, values in headers.items()}
+
+
+def _scrub_vertex_project_in_body(body: bytes | None) -> bytes | None:
+    if not body:
+        return body
+    # `surrogateescape` round-trips the bytes of a binary body.
+    text = body.decode('utf-8', 'surrogateescape')
+    return scrub_vertex_project_in_text(text).encode('utf-8', 'surrogateescape')
+
+
 def normalize_uri(uri: str) -> str:
     """Erase the region, project, account and SDK version a cassette was recorded with before matching.
 
@@ -144,6 +214,8 @@ def normalize_uri(uri: str) -> str:
     cassettes recorded on an SDK that sends the `beta=true` query replay for one that doesn't.
     """
     uri = scrub_aws_account_id(uri)
+    uri = scrub_cloudflare_account_id(uri)
+    uri = scrub_vertex_project(uri)
     uri = _BEDROCK_HOST.sub('bedrock-runtime.REGION.amazonaws.com', uri)
     uri = _VERTEX_HOST.sub('aiplatform.googleapis.com', uri)
     uri = _VERTEX_LOCATION.sub('/locations/REGION/', uri)
@@ -304,15 +376,15 @@ def before_record_request(request: RawRequest) -> RawRequest:
     if (parsed.hostname, parsed.path) in SKIPPED_ENDPOINTS:
         raise SkipRecording
     request.uri = scrub_aws_account_id(request.uri)
-    request.headers = filter_headers(request.headers)
-    request.body = scrub_body(request.body, request.headers)
+    request.uri = scrub_cloudflare_account_id(request.uri)
+    request.uri = scrub_vertex_project(request.uri)
+    request.headers = _scrub_vertex_project_in_headers(filter_headers(request.headers))
+    request.body = _scrub_vertex_project_in_body(scrub_body(request.body, request.headers))
     return request
 
 
 def before_record_response(response: RawResponse) -> RawResponse:
-    response.headers = filter_headers(response.headers)
-    response.body = clear_access_programs(
-        scrub_body(response.body, response.headers, SCRUBBED_JSON_FIELDS + SCRUBBED_RESPONSE_JSON_FIELDS),
-        response.headers,
-    )
+    response.headers = _scrub_vertex_project_in_headers(filter_headers(response.headers))
+    body = scrub_body(response.body, response.headers, SCRUBBED_JSON_FIELDS + SCRUBBED_RESPONSE_JSON_FIELDS)
+    response.body = _scrub_vertex_project_in_body(clear_access_programs(body, response.headers))
     return response

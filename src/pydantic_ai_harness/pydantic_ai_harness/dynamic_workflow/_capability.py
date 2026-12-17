@@ -8,10 +8,9 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic_ai import RunContext
 from pydantic_ai.agent.abstract import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness._warn import renamed_duration_limit
 from pydantic_ai_harness.dynamic_workflow._toolset import (
     DynamicWorkflowToolset,
     WorkflowAgent,
@@ -137,8 +136,11 @@ class DynamicWorkflow(AbstractCapability[AgentDepsT]):
         # Not spec-serializable: `agents` holds live Agent objects, not YAML-expressible config.
         return None
 
+    def durable_traits(self) -> DurableTraits:
+        # Sub-agent calls run alongside each other.
+        return DurableTraits(runs_concurrent_work=True)
+
     def __post_init__(self) -> None:
-        self.resource_limits = renamed_duration_limit(self.resource_limits, 'DynamicWorkflow')
         validate_workflow_settings(
             max_agent_calls=self.max_agent_calls, resource_limits=self.resource_limits, monty_sandbox=self.monty_sandbox
         )

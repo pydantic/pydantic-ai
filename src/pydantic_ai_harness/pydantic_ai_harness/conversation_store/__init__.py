@@ -2,7 +2,7 @@
 
 `MongoConversationStore` needs the `mongodb` extra (`pip install pydantic-ai-harness[mongodb]`); it is
 imported lazily so the rest of this module stays usable without `pymongo` installed.
-`PostgresConversationStore` imports no driver (it takes a caller-owned asyncpg-compatible pool), so it is
+`PostgresConversationStore` imports no driver (it takes a caller-owned asyncpg-compatible pool or connection), so it is
 exported eagerly.
 """
 

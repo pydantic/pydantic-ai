@@ -20,10 +20,19 @@ See [Framing data in prompt text](../capabilities/custom.md#framing-data-in-prom
 from __future__ import annotations as _annotations
 
 from . import _framing
-from ._framing import DataTag, RegisteredTag, neutralize_tags, register_tag
+from ._framing import DataTag, RegisteredTag, neutralize_tags, register_tag, second_model_prompt
 from .exceptions import UserError
 
-__all__ = ('DataTag', 'RegisteredTag', 'close_tag', 'neutralize_tags', 'open_tag', 'register_tag', 'wrap')
+__all__ = (
+    'DataTag',
+    'RegisteredTag',
+    'close_tag',
+    'neutralize_tags',
+    'open_tag',
+    'register_tag',
+    'second_model_prompt',
+    'wrap',
+)
 
 
 def _refuse_framework_tag(tag: str) -> None:

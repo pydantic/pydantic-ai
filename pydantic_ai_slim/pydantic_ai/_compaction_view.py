@@ -24,7 +24,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, TypeAlias, TypeVar
 
-from .messages import ModelMessage, ModelRequest, ModelResponse
+from .messages import ModelMessage, ModelRequest, ModelResponse, SystemPromptPart
+from .models import _leading_standing_system_prompt  # pyright: ignore[reportPrivateUsage]
 
 T = TypeVar('T')
 
@@ -146,6 +147,24 @@ def _shown_parts(original: Sequence[T], copy: Sequence[T]) -> list[T] | None:
     return parts
 
 
+def _standing_originals(
+    history: Sequence[ModelMessage], messages: Sequence[ModelMessage]
+) -> dict[int, SystemPromptPart]:
+    """The standing system prompt parts of `history` that `messages` shows a substitute for, by the substitute's `id`.
+
+    A compaction keeps the standing system prompt ahead of its part in a request of its own, so it can't be told
+    apart by the message holding it, only by its parts.
+    """
+    originals = _leading_standing_system_prompt(history)
+    shown = _leading_standing_system_prompt(messages)
+    aligned = _align(originals, shown)
+    return {
+        id(part): originals[item.start]
+        for part, item in zip(shown, aligned)
+        if item.kind == 'substitute' and item.end - item.start == 1 and aligned.count(item) == 1
+    }
+
+
 @dataclass
 class CompactionView:
     """A request's view of the history, split into what a compaction is made from and what only this request has."""
@@ -164,6 +183,8 @@ class CompactionView:
     """The persistent original of a message in `messages` that stands for one history message, by `id`."""
     _sent: dict[int, ModelMessage]
     """This request's version of a message in `messages` that stands for one history message, by `id`."""
+    _standing: dict[int, SystemPromptPart]
+    """The persistent original of a standing system prompt part this request substituted, by the substitute's `id`."""
 
     @classmethod
     def of(cls, history: Sequence[ModelMessage], view: Sequence[ModelMessage]) -> CompactionView:
@@ -201,7 +222,7 @@ class CompactionView:
                     messages.append(substitute)
                     origins.append((item.start, item.end))
             index = run_end
-        return cls(history, view, messages, origins, aligned, persistent, sent)
+        return cls(history, view, messages, origins, aligned, persistent, sent, _standing_originals(history, messages))
 
     def _kept_start(self, kept: int) -> int:
         """Where in `history` the originals of the last `kept` of `messages` start.
@@ -219,11 +240,19 @@ class CompactionView:
         """The history to commit: `compacted`, with the persistent originals of everything it kept.
 
         `compacted[kept_from:]` are the last messages of `messages`; their originals start at the same index of the
-        result. A message of `messages` kept elsewhere is replaced by its original too.
+        result. A message of `messages` kept elsewhere is replaced by its original too, and so is a part of the
+        standing system prompt this request substituted, kept in a request of the compaction's own.
         """
         start = self._kept_start(len(compacted) - kept_from)
-        prefix = [self._persistent.get(id(message), message) for message in compacted[:kept_from]]
+        prefix = [self._persistent_original(message) for message in compacted[:kept_from]]
         return [*prefix, *self.history[start:]]
+
+    def _persistent_original(self, message: ModelMessage) -> ModelMessage:
+        if (original := self._persistent.get(id(message))) is not None:
+            return original
+        if isinstance(message, ModelRequest) and any(id(part) in self._standing for part in message.parts):
+            return replace(message, parts=[self._standing.get(id(part), part) for part in message.parts])
+        return message
 
     def sent(self, compacted: Sequence[ModelMessage], kept_from: int) -> list[ModelMessage]:
         """The messages to send: `compacted`, with this request's edits to everything it kept.

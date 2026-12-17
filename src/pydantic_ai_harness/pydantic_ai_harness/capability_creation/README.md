@@ -32,8 +32,8 @@ flowchart TB
 ## The problem
 
 A coding agent often discovers, mid-task, that it wants a behavior its host does not
-yet have: a guardrail, an extra instruction, a tool, a request hook. The capability
-surface to express that already exists -- but only a developer can write a capability
+yet have: a guardrail, an extra instruction, a tool, a request hook. A capability can
+already express each of these, but normally only a developer can write a capability
 class, wire it into the agent, and restart. Without runtime capability creation, the
 agent cannot author that extension during a run and make it available to the next run.
 
@@ -41,19 +41,19 @@ agent cannot author that extension during a run and make it available to the nex
 
 `CapabilityCreation` exposes three tools:
 
-- `author_capability(name, code)` -- write `code` to `<directory>/<name>.py`, import it,
+- `author_capability(name, code)`: write `code` to `<directory>/<name>.py`, import it,
   and validate it. Validation requires exactly one
   `pydantic_ai.capabilities.AbstractCapability` subclass that constructs with no
   arguments. It calls the static getters (`get_instructions`, `get_toolset`,
   `get_native_tools`, `get_model_settings`, `get_serialization_name`) and checks that the
-  agent can use what they return. The async lifecycle hooks are not run -- they need a
-  live `RunContext`.
-- `list_authored_capabilities()` -- list authored capabilities with status and any
+  agent can use what they return. The async lifecycle hooks are not run, because they
+  need a live `RunContext`.
+- `list_authored_capabilities()`: list authored capabilities with status and any
   validation error.
-- `disable_authored_capability(name)` -- mark a capability disabled, so `load_active()`
+- `disable_authored_capability(name)`: mark a capability disabled, so `load_active()`
   skips it.
 
-A "hook" is not a standalone object in pydantic-ai -- it is a method on a capability. So
+A "hook" is not a standalone object in Pydantic AI; it is a method on a capability. So
 authoring a hook means authoring a capability that overrides one lifecycle method.
 
 ```python
@@ -125,7 +125,7 @@ Because the capabilities also persist to disk (`<directory>/<name>.py` plus a
 `CapabilityCreation` over the same `directory` and calling `load_active()`.
 
 `manifest.json` records each capability's name, module file, class name, status, and last
-validation error -- the surface a UI can read to show what the agent has authored. The
+validation error, so a UI can read it to show what the agent has authored. The
 manifest is written atomically. A manifest that cannot be read (malformed JSON, or a field
 value this version does not accept) is read as empty, and `author_capability` and
 `disable_authored_capability` raise `UserError` instead of replacing it, so its entries are
@@ -172,8 +172,8 @@ model that it changes nothing.
 
 `directory` must hold only code the operator wrote or this capability authored, not a cloned
 repository or a user's upload. A run therefore also refuses to start unless
-[`authority_of`](https://pydantic.dev/docs/ai/core-concepts/workspace/) gives `directory`
-`'operator'` authority:
+[`authority_of`](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority)
+gives `directory` `'operator'` authority:
 
 - A workspace with `authority='user'` or `authority='none'` is refused, unless `path_authority`
   gives `directory` `'operator'`.
@@ -221,18 +221,16 @@ operates under. Do not point it at a directory whose
 contents you would not run yourself, and treat authored capabilities as code the agent is
 executing on your host.
 
-Authored code first runs when the model calls `author_capability`, not on the next run:
-validation executes the module body, the constructor, and the static getters in the current
+Authored code first runs when the model calls `author_capability`, not on the next run.
+Validation executes the module body, the constructor, and the static getters in the current
 run, with the agent process's environment and permissions, even when validation then
-rejects the code. If that code blocks, cancelling the run stops waiting for it, but its
-worker thread runs until the code returns and then finishes the write, so code that passes
-validation is still saved and loaded by the next `load_active()`; disable it if you did not
-want it. Other authoring, listing, and disabling calls are not held up by it.
-`store.load_active()` runs authored code in its calling thread, so an authored module that
-blocks also blocks that call. `creation.load_active()` runs it in a worker thread: cancelling
-it stops waiting, but the thread runs until the code returns. Loads of the same source from
-different threads run one at a time, so it also holds up every other load of that source,
-such as a `load_active()` call in another thread.
+rejects the code.
+
+If authored code blocks, cancelling the run or a `creation.load_active()` call stops waiting
+for it, but the code keeps running until it returns. A blocked `author_capability` call then
+finishes its write, so code that passes validation is still loaded by the next
+`load_active()`; disable it if you did not want it. `store.load_active()` runs authored code
+in the calling thread, so a module that blocks also blocks that call.
 
 To have a person approve authored code before any of it runs, require approval for
 `author_capability` with a

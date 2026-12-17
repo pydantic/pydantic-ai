@@ -6,6 +6,27 @@ Tell the model today's date, or the current hour, in a time zone you pick. Use i
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Announce Current Time: tell the model the date
+    accDescr: For each model request, AnnounceCurrentTime reads the timestamp the run gives the request and states the date, or the hour, in the configured time zone. On the first request the line goes in the instructions. When the date or hour moves on, the new value is appended to the message history and the earlier instructions are not rewritten, so the provider can keep serving the conversation so far from its prompt cache.
+    req["model request<br/>timestamp"]
+    ct["AnnounceCurrentTime(<br/>timezone=...)<br/>date or hour in that zone"]:::capability
+    instr["instructions<br/>Today's date is ..."]
+    hist["message history<br/>new value appended"]
+    rewrite["rewrite earlier<br/>instructions"]:::blocked
+    model(["model, prompt cache"]):::external
+    req --> ct
+    ct -->|"first request"| instr
+    ct -->|"date or hour moved on"| hist
+    ct -.-x rewrite
+    instr --> model
+    hist --> model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Usage
 
 uv:
@@ -55,6 +76,6 @@ Two `AnnounceCurrentTime` on one agent share the default `id` and merge into one
 
 ## Renamed from `CurrentTime`
 
-This capability was `CurrentTime`, in `pydantic_ai_harness.current_time`. It was renamed to follow the harness naming convention, which names a capability that acts on the run with a verb phrase. The old name still imports, from `pydantic_ai_harness` and `pydantic_ai_harness.current_time`, with a `HarnessDeprecationWarning`, until a future release removes it. Its default `id` is still `current_time`, so conversations recorded before the rename keep their instruction key.
+This capability was `CurrentTime`, in `pydantic_ai_harness.current_time`. It was renamed to follow the harness naming convention, which names a capability that acts on the run with a verb phrase. The old name is removed. Its default `id` is still `current_time`, so conversations recorded before the rename keep their instruction key.
 
-Specs saved before the rename use the `CurrentTime` block name. To keep loading them, pass the deprecated `CurrentTime` class in `custom_capability_types`, alongside or instead of `AnnounceCurrentTime`: its class name is the block name. To migrate a spec, rename its `CurrentTime` block to `AnnounceCurrentTime`; the options are unchanged.
+Specs saved before the rename use the `CurrentTime` block name. Rename the block to `AnnounceCurrentTime` to load them; the options are unchanged.

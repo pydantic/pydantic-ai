@@ -205,6 +205,9 @@ class ConversationStore(ABC):
 
     Pass `scope=` to the methods that read or change a stored conversation to keep it to its owner: a
     conversation saved with another scope is treated as one the store doesn't have.
+    [`fork`][pydantic_ai.conversation_store.ConversationStore.fork] also checks the owner: its `scope=`
+    is the scope of the new conversation, and it only forks a conversation saved with that scope,
+    unless you pass `source_scope=` for a different owner or `source_scope=None` for any.
 
     A backend implements the five storage primitives below, plus the optional
     [`write_details`][pydantic_ai.conversation_store.ConversationStore.write_details] to support
@@ -542,7 +545,9 @@ class ConversationStore(ABC):
         self, record: ConversationRecord, history: list[ConversationEntry], from_entry: str
     ) -> list[ConversationEntry]:
         for tip in [None, *reversed(record.branches)]:
-            line = history if tip is None else await self.read_history(tip)
+            line = history if tip is None else await self._history_of(record, up_to=tip)
+            if line is None:
+                raise ConversationConflict(record.conversation_id)
             for index, entry in enumerate(line):
                 if entry.id == from_entry:
                     return line[: index + 1]
@@ -558,7 +563,7 @@ class ConversationStore(ABC):
         from_entry: str | None = None,
         new_conversation_id: str | None = None,
         scope: str | None = None,
-        source_scope: str | None = None,
+        source_scope: str | None | Unset = UNSET,
     ) -> Conversation:
         """Start a new conversation from a stored one's history, sharing its entries rather than copying them.
 
@@ -571,14 +576,17 @@ class ConversationStore(ABC):
             from_entry: The entry to fork from instead: one in its history, or in a branch it left.
             new_conversation_id: The fork's identifier. Defaults to a new one.
             scope: The fork's scope. Defaults to the forked conversation's.
-            source_scope: Only fork the conversation if it was saved with this scope.
+            source_scope: Only fork the conversation if it was saved with this scope. Defaults to `scope`,
+                so a fork for an owner only copies that owner's conversation. Pass `None` to fork a
+                conversation saved with any scope, such as to copy one into another owner's scope.
 
         Raises:
             UserError: If the store doesn't have the conversation, `at` is out of range, `from_entry`
                 isn't in its history or a branch it left, or both `at` and `from_entry` are given.
-            ConversationConflict: If a conversation with `new_conversation_id` is already stored.
+            ConversationConflict: If a conversation with `new_conversation_id` is already stored, or the source
+                was deleted while it was forked and the history to keep went with it.
         """
-        loaded = await self._read(conversation_id, scope=source_scope)
+        loaded = await self._read(conversation_id, scope=scope if isinstance(source_scope, Unset) else source_scope)
         if loaded is None:
             raise UserError(f'Conversation {conversation_id!r} is not in the store.')
         record, history = loaded
@@ -709,7 +717,9 @@ class ConversationStore(ABC):
     async def _history_of(
         self, record: ConversationRecord, *, limit: int | None = None, up_to: str | None = None
     ) -> list[ConversationEntry] | None:
-        """`record`'s history, or the part of it up to the entry `up_to`, or `None` if another writer replaced or deleted the record while it was read.
+        """`record`'s history, or `None` if another writer replaced or deleted the record while it was read.
+
+        With `up_to`, the history up to that entry instead, on any branch the record keeps.
 
         A backend that reads the record and its history separately can find entries gone that a
         concurrent save or delete released. That is only an error when the record is unchanged.
