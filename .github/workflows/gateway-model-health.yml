@@ -34,6 +34,7 @@ jobs:
           python-version: "3.12"
           enable-cache: true
           cache-suffix: gateway-model-health
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies
         run: uv sync --all-extras

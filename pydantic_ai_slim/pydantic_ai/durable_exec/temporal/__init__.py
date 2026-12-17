@@ -38,6 +38,7 @@ from ._event_stream import (
     workflow_stream_event_handler,
 )
 from ._external_events import fail_external_event, resolve_external_event
+from ._keep_partial import KeepPartialInterceptor
 from ._logfire import LogfirePlugin
 from ._operation_names import TemporalOperationNamer
 from ._payload_converter import PydanticAIPayloadConverter
@@ -188,6 +189,13 @@ def _workflow_runner(runner: WorkflowRunner | None) -> WorkflowRunner:
             # Imported inside `logfire._internal.json_schema` when running `logfire.info` inside an activity with attributes to serialize
             'numpy',
             'pandas',
+            # `StructuredDict(validate=True)` imports `jsonschema` and its dependencies lazily, which happens in
+            # workflow code when an agent's output type is built there; `jsonschema_specifications` also reads
+            # its bundled metaschemas from disk at import.
+            'jsonschema',
+            'jsonschema_specifications',
+            'referencing',
+            'rpds',
             # `response.cost()` lazily imports `genai_prices` (and its httpx2 dependencies) on first call.
             # When cost is calculated or an httpx2-backed model is constructed inside a workflow, the sandbox
             # re-imports that chain and touches restricted request/lock types unless these modules are passed
@@ -235,6 +243,11 @@ class PydanticAIPlugin(SimplePlugin):
 
     def configure_worker(self, config: WorkerConfig) -> WorkerConfig:
         config = super().configure_worker(config)
+        # Tells a streamed model activity configured to keep its partial on a cancellation that it should. Added here
+        # rather than through `SimplePlugin(interceptors=...)`, which needs the worker config's client to dedupe
+        # against the client's interceptors, while this one is worker-only. Applying the plugin twice only sets the
+        # same header twice.
+        config['interceptors'] = [*config.get('interceptors', []), KeepPartialInterceptor()]  # pyright: ignore[reportUnknownMemberType]
 
         workflows = list(config.get('workflows', []))  # pyright: ignore[reportUnknownMemberType]
         activities = list(

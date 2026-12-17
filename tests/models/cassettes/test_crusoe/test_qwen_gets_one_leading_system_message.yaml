@@ -1,0 +1,76 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.inference.crusoecloud.com/v1/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "182"
+      content-type:
+      - application/json
+      host:
+      - api.inference.crusoecloud.com
+    body:
+      type: json
+      content:
+        model: Qwen/Qwen3.8-27B
+        stream: false
+        messages:
+        - role: system
+          content: |-
+            You are a travel assistant. Answer briefly.
+
+            Reply in English.
+        - role: user
+          content: Hi
+  response:
+    status: 200
+    headers:
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 8ea5e83d30f34824bd327e9952ae9558
+        object: chat.completion
+        created: 1796073055
+        model: Qwen/Qwen3.8-27B
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: |-
+
+
+              Hi! How can I help with your travel plans?
+            reasoning_content: |
+              We need to respond to user "Hi". Developer: travel assistant, answer briefly, reply in English. So just "Hi! How can I help you with your travel plans?" Keep brief.
+          logprobs: null
+          finish_reason: stop
+          matched_stop: 248046
+        usage:
+          prompt_tokens: 68
+          total_tokens: 122
+          completion_tokens: 54
+          prompt_tokens_details:
+            cached_tokens: 0
+          reasoning_tokens: 41
+        metadata:
+          weight_version: default
+          weight_versions:
+          - version: default
+            start: 0
+            end: 54
+  recorded_at: 2026-11-30T21:10:55.777500+00:00

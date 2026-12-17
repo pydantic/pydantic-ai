@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Literal
@@ -22,7 +22,9 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
-from pydantic_ai_harness._warn import warn_argument_ignored
+from pydantic_ai_harness._background_completion import BackgroundToolResultPart
+from pydantic_ai_harness._run_capability import find_run_capability
+from pydantic_ai_harness._typeguards import is_object_dict, is_object_list_or_tuple
 from pydantic_ai_harness.planning._store import InMemoryPlanStore, PlanStore
 from pydantic_ai_harness.planning._toolset import (
     PLAN_ORIGIN,
@@ -103,18 +105,13 @@ class Planning(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    _: KW_ONLY
     guidance: str | None = None
     """Static planning guidance for the system prompt. Cache-stable.
 
     - `None` (the default): use the built-in guidance.
     - `''`: no guidance at all.
     - any other string: use it instead of the built-in guidance.
-    """
-
-    cache_ttl: Literal['5m', '1h'] | None = None
-    """Deprecated, and has no effect; configure caching on the model instead.
-
-    Use a model setting such as `anthropic_cache_messages`. Set to `'5m'` or `'1h'`, it warns that it's ignored.
     """
 
     store: PlanStore | None = None
@@ -145,26 +142,19 @@ class Planning(AbstractCapability[AgentDepsT]):
     trimming within a group is better paired with a `guidance` string of your own.
     """
 
-    descriptions: dict[str, str] | None = None
+    descriptions: Mapping[str, str] | None = None
     """Optional per-tool description overrides, keyed by tool name. Unknown names raise `ValueError`."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'planning'
 
     _resolved_store: PlanStore | None = field(default=None, init=False, repr=False, compare=False)
 
+    _plan_calls: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
+    """The ids of this run's plan tool calls that are running or replied with the plan."""
+
     _toolset: PlanningToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `planning` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
-
-    def __post_init__(self) -> None:
-        if self.cache_ttl is not None:
-            warn_argument_ignored(
-                'Planning',
-                'cache_ttl',
-                '`Planning` no longer places a cache breakpoint of its own: configure caching on the model instead '
-                '(such as `anthropic_cache_messages`).',
-            )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Planning[AgentDepsT]:
         """Return a clone with this run's store resolved and cached (per-run isolation)."""
@@ -172,6 +162,7 @@ class Planning(AbstractCapability[AgentDepsT]):
         self.get_toolset()
         clone = copy(self)
         clone._resolved_store = clone._resolve_store(ctx)
+        clone._plan_calls = set()
         return clone
 
     def resolve_store(self, ctx: RunContext[AgentDepsT]) -> PlanStore:
@@ -202,6 +193,7 @@ class Planning(AbstractCapability[AgentDepsT]):
                 add_item=self._add_item,
                 update_item=self._update_item,
                 remove_item=self._remove_item,
+                plan_calls=self._run_plan_calls,
             )
             self._toolset = PlanningToolset[AgentDepsT](self, operations=operations)
         return self._toolset
@@ -213,6 +205,11 @@ class Planning(AbstractCapability[AgentDepsT]):
         if (store := tool_call_store()) is not None:
             return store
         return await resolve_run_store(ctx, self, self._planning_toolset)
+
+    def _run_plan_calls(self, ctx: RunContext[AgentDepsT]) -> set[str]:
+        """The run copy's tracked plan calls; none for a capability a durable worker shares, which wouldn't prune them."""
+        run_capability = find_run_capability(ctx, self, self._planning_toolset)
+        return set() if run_capability is None or run_capability is self else run_capability._plan_calls
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         """Provide static, cache-stable guidance on using the planning tools, and on the plan reminder.
@@ -262,6 +259,10 @@ class Planning(AbstractCapability[AgentDepsT]):
         # provider verbatim to continue the turn, so only a request whose tail is a `ModelRequest` gets a reminder.
         if not messages or not isinstance(messages[-1], ModelRequest):
             return request_context
+        # Only a call whose reply hasn't arrived yet needs tracking.
+        self._plan_calls.intersection_update(_awaited_background_replies(messages, self._plan_calls))
+        if self._plan_calls:
+            return request_context
         items = await self._read_plan(ctx)
         # Compaction replaces what came before its boundary, so a plan there is no longer seen by the model.
         latest = _latest_plan(post_compaction_window(messages))
@@ -309,7 +310,6 @@ class Planning(AbstractCapability[AgentDepsT]):
         enable_subtasks: bool = False,
         inject: bool = True,
         guidance: str | None = None,
-        cache_ttl: Literal['5m', '1h'] | None = None,
         tools: list[str] | None = None,
         id: str | None = 'planning',
         description: str | None = None,
@@ -334,7 +334,6 @@ class Planning(AbstractCapability[AgentDepsT]):
             enable_subtasks=enable_subtasks,
             inject=inject,
             guidance=guidance,
-            cache_ttl=cache_ttl,
             tools=tools,
             id=id,
             description=description,
@@ -359,38 +358,92 @@ def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
     """The latest plan visible in `messages`, in its frame: one a plan tool returned or `Planning` recorded.
 
     Found by metadata or by type. A plan tool's return counts only while its content still holds the plan its metadata
-    names.
+    names, as does a `BackgroundTools` result's.
     """
     for message in reversed(messages):
         if not isinstance(message, ModelRequest):
             continue
         for part in reversed(message.parts):
-            if isinstance(part, ToolReturnPart):
-                plan = _returned_plan(part)
-            elif isinstance(part, PlanReminderPart):
-                plan = frame_plan_text(part.content)
-            elif isinstance(part, UserPromptPart) and not isinstance(part.content, str):
-                plan = _recorded_plan(part.content)
-            else:
-                continue
+            match part:
+                case ToolReturnPart():
+                    plan = _plan_from_metadata(part.metadata, part.content) or _nested_plan(part)
+                case PlanReminderPart():
+                    plan = frame_plan_text(part.content)
+                case BackgroundToolResultPart():
+                    plan = _plan_from_metadata(part.metadata, part.content)
+                case UserPromptPart() if not isinstance(part.content, str):
+                    plan = _recorded_plan(part.content)
+                case _:
+                    continue
             if plan is not None:
                 return plan
     return None
 
 
-def _returned_plan(part: ToolReturnPart) -> str | None:
-    """The plan a plan tool's return holds, by its metadata."""
-    metadata = part.metadata
+def _awaited_background_replies(messages: Sequence[ModelMessage], plan_calls: set[str]) -> set[str]:
+    """The ids of the plan tool calls `BackgroundTools` runs whose replies, which will show the plan, haven't arrived."""
+    # A background call's own return is the "running in background" note, without the plan's metadata.
+    pending: set[str] = set()
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if isinstance(part, BackgroundToolResultPart):
+                pending.discard(part.tool_call_id)
+            elif (
+                isinstance(part, ToolReturnPart)
+                and part.tool_call_id in plan_calls
+                and not (is_str_dict(part.metadata) and part.metadata.get('origin') == PLAN_ORIGIN)
+            ):
+                pending.add(part.tool_call_id)
+    return pending
+
+
+def _plan_from_metadata(metadata: object, content: object) -> str | None:
+    """The plan named by `metadata`, while `content` still shows it to the model."""
     # A result compaction cleared keeps its metadata, so the plan only counts while its content shows it.
     if (
         is_str_dict(metadata)
         and metadata.get('origin') == PLAN_ORIGIN
         and isinstance(plan := metadata.get('plan'), str)
-        and isinstance(part.content, str)
-        and plan in part.content
+        and isinstance(content, str)
+        and plan in content
     ):
         return plan
     return None
+
+
+def _nested_plan(part: ToolReturnPart) -> str | None:
+    """The latest plan a plan tool returned inside another tool, such as Code Mode's `run_code`.
+
+    The carrier keeps its nested returns in `metadata['tool_returns']` (as `ToolReturnPart`s in memory, or dicts after
+    JSON round-trip). A plan there counts only while the carrier's own content shows it to the model, as a direct plan
+    tool return's does.
+    """
+    metadata = part.metadata
+    if not is_str_dict(metadata) or not is_object_dict(returns := metadata.get('tool_returns')):
+        return None
+    for nested in reversed(list(returns.values())):
+        if isinstance(nested, ToolReturnPart):
+            plan = _plan_from_metadata(nested.metadata, nested.content)
+        elif is_str_dict(nested):
+            plan = _plan_from_metadata(nested.get('metadata'), nested.get('content'))
+        else:
+            continue
+        if plan is not None and _content_contains(part.content, plan):
+            return plan
+    return None
+
+
+def _content_contains(content: object, plan: str) -> bool:
+    """Whether `plan` appears in `content`, directly or inside a carrier's structured return."""
+    if isinstance(content, str):
+        return plan in content
+    if is_object_dict(content):
+        return any(_content_contains(value, plan) for value in content.values())
+    if is_object_list_or_tuple(content):
+        return any(_content_contains(item, plan) for item in content)
+    return False
 
 
 def _recorded_plan(content: Sequence[UserContent]) -> str | None:

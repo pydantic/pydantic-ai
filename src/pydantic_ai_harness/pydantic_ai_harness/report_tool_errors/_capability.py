@@ -20,6 +20,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.workspaces import WorkspaceUnavailableError
 
 __all__ = ['ReportToolErrors', 'ToolErrorInfo']
 
@@ -33,6 +34,7 @@ _PASS_THROUGH = (
     RunCancelled,
     UsageLimitExceeded,
     UserError,
+    WorkspaceUnavailableError,
 )
 """Signals a tool raises on purpose, a cancellation core already reports, and errors no retry can fix."""
 
@@ -75,8 +77,8 @@ class ReportToolErrors(AbstractCapability[AgentDepsT]):
     The exception becomes a `ToolFailed`, as if the tool had raised one itself. The model sees the tool name and the
     exception type, and decides whether to call the tool again, try another way, or give up. There
     is no limit of its own: `UsageLimits.request_limit` stops a model that keeps calling a failing tool. `ModelRetry`,
-    `ToolFailed`, `ApprovalRequired`, `CallDeferred`, `SkipToolExecution`, `RunCancelled`, `UsageLimitExceeded` and
-    `UserError` keep their usual meaning.
+    `ToolFailed`, `ApprovalRequired`, `CallDeferred`, `SkipToolExecution`, `RunCancelled`, `UsageLimitExceeded`,
+    `UserError` and `WorkspaceUnavailableError` keep their usual meaning.
 
     ```python
     from pydantic_ai import Agent

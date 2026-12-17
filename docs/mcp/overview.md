@@ -27,7 +27,7 @@ Some examples of what this means:
 
 The recommended way to give an agent access to an MCP server is the [`MCP` capability](../capabilities/mcp.md). It runs the MCP server locally by default — keeping credentials, hooks, and tracing under your control — and lets you opt into the model provider's [native MCP support](../native-tools.md#mcp-server-tool) with a single `native=True` flag, so the same agent works across providers without code changes:
 
-```python {title="mcp_capability.py" test="skip"}
+```python {title="mcp_capability.py"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import MCP
 
@@ -35,10 +35,10 @@ agent = Agent(
     '{{ openai:medium }}',
     capabilities=[
         # Runs the MCP server locally by default
-        MCP(url='https://mcp.example.com/api'),
+        MCP(url='https://mcp.example.com/api', id='api'),
 
         # Opt into native MCP — falls back to local if the model doesn't support it
-        MCP(url='https://mcp.example.com/other', native=True),
+        MCP(url='https://mcp.example.com/other', id='other', native=True),
     ],
 )
 ```

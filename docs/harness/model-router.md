@@ -11,6 +11,26 @@ Choose the model for an agent run from a named menu, using another Pydantic AI m
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Model Router: choose a model from a named menu
+    accDescr: Before a model request, once per run or per step, ModelRouter sends the message history and choice descriptions to router_model and receives a choice key. An accepted pick runs the request on the chosen model. A low-probability pick or a failed router request other than UserError is rejected and falls back to the default choice.
+    trigger["model request<br/>once per run or per step"]
+    router["ModelRouter()<br/>named menu"]:::capability
+    rmodel(["router_model"]):::external
+    chosen(["chosen model<br/>runs the request"])
+    rejected["low probability or<br/>router error"]:::blocked
+    fallback(["default choice<br/>runs the request"])
+    trigger --> router
+    router <-->|"history and descriptions,<br/>choice key"| rmodel
+    router -->|"accepted pick"| chosen
+    router -.-x|"rejected"| rejected
+    rejected -->|"fallback"| fallback
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Usage
 
 Declare each model with a stable key and a description of when it should be used. `default` is the choice used if routing fails:
@@ -57,7 +77,7 @@ The router agent is given the run's message history as its own `message_history`
 
 That input is not bounded. In `'per_step'` mode each routing request grows with the conversation, so a long run eventually spends more on routing than the choice is worth, and a history that outgrows the router's context window fails the request and falls back to `default`. Pair `'per_step'` routing with [compaction](compaction.md) to bound it: the compacted history is what the router reads, which is usually what you wanted it to read anyway.
 
-Routing reads that history one step behind compaction. Pydantic AI selects the step's model before `before_model_request` runs, and `before_model_request` is where compaction rewrites the history, so on the step that compacts, the router is handed the history compaction is about to replace -- the largest the history ever gets. Size the router's context window against the point compaction triggers, not against the compacted result.
+Routing reads that history one step behind compaction. Pydantic AI selects the step's model before `before_model_request` runs, and `before_model_request` is where compaction rewrites the history, so on the step that compacts, the router is handed the history compaction is about to replace (the largest the history ever gets). Size the router's context window against the point compaction triggers, not against the compacted result.
 
 ## When routing runs
 
@@ -94,7 +114,7 @@ Configuration mistakes do not fall back. An empty menu, an unknown `default`, a 
 
 Both the router and choice models may be model names or configured `Model` instances. Model instances preserve their clients, credentials, base URLs, and instrumentation.
 
-## Observability
+## Telemetry
 
 Each routing decision emits a `model_router.select` span on the parent run's tracer. It has these attributes:
 
@@ -107,7 +127,7 @@ Each routing decision emits a `model_router.select` span on the parent run's tra
 | `model_router.run_step` | Logical request step being routed. |
 | `model_router.error.type` | Exception class when the router request failed, whether the default handled it or, for a `UserError`, it propagated. |
 
-The router run is instrumented with the parent run's instrumentation settings, from `Agent.instrument_all()`, `agent.instrument`, or an `Instrumentation` capability, so its `invoke_agent` and model request spans nest under `model_router.select` when the parent run is traced and are not emitted when it is not. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the router run follows the worker's own instrumentation. The internal agent name `model_router` also lets Logfire group its requests, token use, cost, and latency separately from the main agent.
+The router run is instrumented with the parent run's instrumentation settings, from `Agent.instrument_all()`, `agent.instrument`, or an `Instrumentation` capability, so its `invoke_agent` and model request spans nest under `model_router.select` when the parent run is traced and are not emitted when it is not. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the router run follows the worker's own instrumentation, recording content only if the run allowed it. The internal agent name `model_router` also lets Logfire group its requests, token use, cost, and latency separately from the main agent.
 
 ## Composition and execution constraints
 
@@ -120,10 +140,6 @@ The router request shares the parent run's `RunUsage` and usage limits, so its t
 Under a durable execution capability such as `TemporalDurability` or `DBOSDurability`, the router request is a durable operation: it runs in the engine's activity or step, and replay restores the recorded choice instead of asking the router again and possibly choosing another model. A failed router request is recorded as the `default` fallback rather than retried under the engine's retry policy. Register the model of every `ModelChoice` in the durability capability's `models=`, like any model a durable run selects. The durability capability also needs the agent to have a `model` of its own. `ModelRouter` carries the stable default `id='model_router'`, so durable recovery works without configuration.
 
 `ModelRouter` is configured in Python and does not publish an AgentSpec entry. Its choice and router fields can contain live `Model` instances, and the output type depends on the runtime choice keys.
-
-## Why this is in Harness
-
-Pydantic AI core owns the selection mechanism: `ModelSelectionContext`, `ModelSelector`, the `get_model()` hook, and `SelectModel`. `ModelRouter` composes those primitives with an internal typed agent, a named menu, decision cadence, probability fallback, error fallback, and telemetry. Those are routing policy and reusable agent behavior, so the composition belongs in Harness. Moving it into core would duplicate `SelectModel` with one opinionated way to implement its callable.
 
 ## Pydantic AI references
 

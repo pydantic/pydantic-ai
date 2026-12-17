@@ -739,6 +739,35 @@ async def test_evaluate_with_failing_evaluator(example_dataset: Dataset[TaskInpu
     assert report.failures == snapshot([])
 
 
+@needs_logfire
+async def test_failing_evaluator_span_keeps_the_exception_message(capfire: CaptureLogfire):
+    """`Dataset.evaluate` records a failing evaluator's exception message and stack trace on its `evaluator` span.
+
+    Not a VCR test: it checks the telemetry this process emits, and no provider request is made for a cassette to record.
+    """
+
+    class QuotingEvaluator(Evaluator[str, str, None]):
+        def evaluate(self, ctx: EvaluatorContext[str, str, None]) -> bool:
+            raise ValueError(f'could not judge {ctx.inputs}')
+
+    async def task(inputs: str) -> str:
+        return 'output-sentinel'
+
+    dataset = Dataset[str, str, None](
+        name='content', cases=[Case(inputs='prompt-sentinel')], evaluators=[QuotingEvaluator()]
+    )
+    await dataset.evaluate(task, progress=False)
+
+    assert [
+        (attributes.get('exception.message'), 'exception.stacktrace' in attributes)
+        for span in capfire.exporter.exported_spans
+        if span.name == 'evaluator: {evaluator_name}'
+        for event in span.events
+        if event.name == 'exception'
+        for attributes in [event.attributes or {}]
+    ] == snapshot([('could not judge prompt-sentinel', True)])
+
+
 async def test_increment_eval_metric(example_dataset: Dataset[TaskInput, TaskOutput, TaskMetadata]):
     """Test the increment_eval_metric function."""
 
@@ -1252,10 +1281,10 @@ async def test_from_text_failure():
                 '2 error(s) loading evaluators from registry',
                 [
                     ValueError(
-                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument."
+                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'StructuredJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument."
                     ),
                     ValueError(
-                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument."
+                        "Evaluator 'NotAnEvaluator' is not in the provided `custom_evaluator_types`. Valid choices: ['Equals', 'EqualsExpected', 'Contains', 'IsInstance', 'MaxDuration', 'LLMJudge', 'StructuredJudge', 'HasMatchingSpan', 'ToolCorrectness', 'TrajectoryMatch', 'ArgumentCorrectness', 'MaxToolCalls', 'MaxModelRequests', 'GEval']. If you are trying to use a custom evaluator, you must include it in the `custom_evaluator_types` argument."
                     ),
                 ],
             )

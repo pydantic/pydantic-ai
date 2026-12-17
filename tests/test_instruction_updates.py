@@ -884,6 +884,88 @@ async def test_instruction_updates_removed_source_withdraws_its_blocks():
     assert request.instructions == 'A'
 
 
+def _state_agent() -> Agent[InstructionPart | None, str]:
+    """An agent whose `state` block is what its deps say: a part, or `None` for no part."""
+    agent = Agent(TestModel(custom_output_text='ok'), instructions='Base', deps_type=InstructionPart | None)
+
+    @agent.instructions(name='state')
+    def state(ctx: RunContext[InstructionPart | None]) -> InstructionPart | None:
+        return ctx.deps
+
+    return agent
+
+
+@pytest.mark.moves_cache_prefix(reason='an empty rewrite-mode part removes its block from the prefix')
+async def test_instruction_updates_empty_rewrite_part_removes_its_block():
+    """An empty rewrite-mode part with an id takes an appended block out of a new window, with no withdrawal."""
+    agent = _state_agent()
+    first = await agent.run('Hi', deps=InstructionPart(content='A', on_change='append'))
+    result = await agent.run(
+        'Again', message_history=first.all_messages(), deps=InstructionPart(content='', on_change='rewrite')
+    )
+    request = result.new_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert not any(isinstance(part, InstructionDeltaPart) for part in request.parts)
+    assert baseline_of(request) == []
+    assert request.instructions == 'Base'
+
+
+@pytest.mark.parametrize(
+    'deps',
+    [
+        pytest.param(None, id='no-part'),
+        pytest.param(InstructionPart(content='', on_change='append'), id='empty-append'),
+    ],
+)
+async def test_instruction_updates_left_out_block_is_withdrawn(deps: InstructionPart | None):
+    """A block that's left out, or emptied in append mode, is withdrawn: the prefix keeps its earlier text."""
+    agent = _state_agent()
+    first = await agent.run('Hi', deps=InstructionPart(content='A', on_change='append'))
+    result = await agent.run('Again', message_history=first.all_messages(), deps=deps)
+    request = result.new_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert [(p.id, p.content) for p in request.parts if isinstance(p, InstructionDeltaPart)] == [(STATE_ID, None)]
+    assert request.instructions == 'Base\n\nA'
+
+
+async def test_instruction_updates_empty_rewrite_part_never_sent_keeps_the_window():
+    """An empty rewrite-mode part whose block the window doesn't hold leaves the window and the instructions as they were."""
+    agent = _state_agent()
+
+    @agent.instructions(name='date', on_change='append')
+    def date() -> str:
+        return 'Monday'
+
+    empty = InstructionPart(content='', on_change='rewrite')
+    first = await agent.run('Hi', deps=empty)
+    result = await agent.run('Again', message_history=first.all_messages(), deps=empty)
+    request = result.new_messages()[0]
+    assert baseline_of(request) is None
+    assert isinstance(request, ModelRequest)
+    assert request.instructions == 'Base\n\nMonday'
+
+
+async def test_instruction_updates_empty_rewrite_part_is_not_an_instruction_part():
+    """An empty rewrite-mode part with an id is left out of the parts hooks and models get, as any empty part is."""
+    seen: list[list[InstructionPart] | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info.model_request_parameters.instruction_parts)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None))
+
+    @agent.instructions(name='state')
+    def state() -> InstructionPart:
+        return InstructionPart(content='', on_change='rewrite')
+
+    result = await agent.run('Hi')
+    assert seen == [None]
+    request = result.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions is None
+
+
 async def test_instruction_updates_empty_baseline_keeps_other_block_positions():
     agent = Agent(
         TestModel(custom_output_text='ok'),
@@ -1656,6 +1738,33 @@ async def test_instruction_updates_named_run_instructions_append_across_runs(str
     assert [(str(p.id), p.content) for p in second_request.parts if isinstance(p, InstructionDeltaPart)] == [
         ('run:page', 'The user is on /settings.')
     ]
+
+
+async def test_instruction_updates_literal_capability_part_appends_across_runs():
+    """A reloaded capability with new literal text extends the history on a continued conversation."""
+    history: list[ModelMessage] = []
+    sent: list[list[str | None]] = []
+    for text in ['Use tabs.', 'Use tabs.', 'Use spaces.']:
+        agent = Agent(
+            TestModel(custom_output_text='ok'),
+            capabilities=[
+                Capability[object](id='plugin', instructions=InstructionPart(text, name='style', on_change='append'))
+            ],
+        )
+        result = await agent.run('Go.', message_history=history)
+        sent.append([m.instructions for m in result.new_messages() if isinstance(m, ModelRequest)])
+        history = result.all_messages()
+
+    deltas = [
+        (str(part.id), part.content)
+        for message in history
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+    assert deltas == [('capability:plugin:style', 'Use spaces.')]
+    # The system prompt the first request sent is what every later request still starts with.
+    assert sent[0] == sent[1] == sent[2] and sent[0][0] is not None and 'Use tabs.' in sent[0][0]
 
 
 async def test_instruction_updates_unnamed_run_instructions_rewrite():

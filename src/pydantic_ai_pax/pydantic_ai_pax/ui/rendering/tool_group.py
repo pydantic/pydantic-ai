@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 from collections.abc import Sequence
 
 from rich.console import Console
@@ -11,7 +10,7 @@ from rich.text import Text
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.tool_output import ColorSystemName, terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import ColorSystemName, render_to_ansi, terminal_text
 
 _Streak = tuple[str, int]
 """A tool name and how many consecutive calls it received."""
@@ -56,12 +55,18 @@ class ToolCallGroup:
         self.colors: ColorSystemName | None = colors
         self._rows: list[list[_Streak]] = [[]]
         self._block: MarkdownBlock | None = None
+        self._surface: PromptSurface | None = None
 
     def add(self, name: str) -> None:
         """Count one call, extending the last streak when it is the same tool."""
         name = terminal_text(name, keep='')
-        if not self._rows[-1] and self.console.is_terminal and isinstance(self.console.file, PromptSurface):
-            self._block = self.console.file.markdown(render=self._render, width=self.console.width)
+        surface = self.console.file
+        if self._block is not None and surface is not self._surface:
+            # The terminal shows another session now; the group so far stays in the transcript it started in.
+            self.close()
+        if not self._rows[-1] and self.console.is_terminal and isinstance(surface, PromptSurface):
+            self._block = surface.markdown(render=self._render, width=self.console.width)
+            self._surface = surface
         if self._block is not None:
             # One `+name` line per call, so an empty name stays distinct from the empty line `close` adds.
             self._block.extend(f'+{name}\n')
@@ -83,7 +88,7 @@ class ToolCallGroup:
                 self._block.extend('\n')
                 self._write('\n')
             self._rows = [[]]
-            self._block = None
+            self._block = self._surface = None
 
     def _end_line(self, row: list[_Streak]) -> None:
         """A terminal already shows the line, so only move past it."""
@@ -96,17 +101,20 @@ class ToolCallGroup:
 
     def _ansi(self, row: list[_Streak], *, width: int, end: str = '\n') -> str:
         """Style on a console of our own: a replay can run while the stream's console is mid-print."""
-        output = io.StringIO()
-        console = Console(file=output, force_terminal=True, color_system=self.colors, width=width)
         line = _line(row)
         if line.cell_len > width:
             # Only the last streak can outgrow the row; cut its name, never its count.
             *rest, (name, count) = row
+            room = width - _line([*rest, ('', count)]).cell_len
             short = Text(name)
-            short.truncate(width - _line([*rest, ('', count)]).cell_len, overflow='ellipsis')
-            line = _line([*rest, (short.plain, count)])
-        console.print(line, end=end, overflow='ellipsis', no_wrap=True)
-        return output.getvalue()
+            short.truncate(room, overflow='ellipsis')
+            # Rich cuts from the end for a width below one, so a name with no room goes whole.
+            line = _line([*rest, (short.plain if room > 0 else '', count)])
+        return render_to_ansi(
+            lambda console: console.print(line, end=end, overflow='ellipsis', no_wrap=True),
+            width=width,
+            colors=self.colors,
+        )
 
     def _render(self, *, source: str, width: int) -> str:
         """The whole group again, for a width or theme it was not drawn at; `source` holds one `+name` line per call."""

@@ -12,13 +12,14 @@ from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT, Tool
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest, retry_as_result
+from pydantic_ai_harness._output import validated_budget
 from pydantic_ai_harness.keenable._toolset import (
+    KEENABLE_DEFAULT_MAX_RESULTS,
     KEENABLE_MAX_RESULTS,
     HttpKeenableClient,
     KeenableClient,
     KeenableSearchOperations,
     KeenableSearchToolset,
-    validated_budget,
 )
 
 if TYPE_CHECKING:
@@ -60,11 +61,8 @@ class KeenableSearch(AbstractCapability[AgentDepsT]):
 
     _: KW_ONLY
 
-    num_results: int = 5
-    """Number of results `web_search` returns per query, from 1 to 50.
-
-    Sent to Keenable as `max_results`, the API's own limit.
-    """
+    max_results: int = KEENABLE_DEFAULT_MAX_RESULTS
+    """Number of results `web_search` returns per query, from 1 to 50."""
 
     max_snippet_chars: int = 500
     """Maximum characters of excerpt `web_search` returns per result.
@@ -105,7 +103,7 @@ class KeenableSearch(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         """Validate the output budgets, so a bad one fails here and not mid-run."""
-        validated_budget('num_results', self.num_results, limit=KEENABLE_MAX_RESULTS)
+        validated_budget('max_results', self.max_results, limit=KEENABLE_MAX_RESULTS)
         validated_budget('max_snippet_chars', self.max_snippet_chars)
         validated_budget('max_page_chars', self.max_page_chars)
 
@@ -134,6 +132,10 @@ class KeenableSearch(AbstractCapability[AgentDepsT]):
         """Keenable's `web_search` on its own, configured from this capability, to pass as `WebSearch(local=...)`."""
         return Tool[AgentDepsT](self.get_toolset().web_search, name='web_search')
 
+    def web_fetch_tool(self) -> Tool[AgentDepsT]:
+        """Keenable's `get_page` as a `web_fetch` tool, configured from this capability, to pass as `WebFetch(local=...)`."""
+        return Tool[AgentDepsT](self.get_toolset().get_page, name='web_fetch')
+
     @durable_operation('web_search')
     async def _web_search(self, query: str) -> ToolReturn[str] | RetryRequest:
         return await retry_as_result(self._requests.web_search(query))
@@ -156,7 +158,7 @@ class KeenableSearch(AbstractCapability[AgentDepsT]):
     ) -> KeenableSearchToolset[AgentDepsT]:
         return KeenableSearchToolset[AgentDepsT](
             client=self._client,
-            num_results=self.num_results,
+            max_results=self.max_results,
             max_snippet_chars=self.max_snippet_chars,
             max_page_chars=self.max_page_chars,
             id=id,
@@ -167,7 +169,7 @@ class KeenableSearch(AbstractCapability[AgentDepsT]):
     def from_spec(
         cls,
         *,
-        num_results: int = 5,
+        max_results: int = KEENABLE_DEFAULT_MAX_RESULTS,
         max_snippet_chars: int = 500,
         max_page_chars: int = 10_000,
         guidance: str | None = None,
@@ -181,7 +183,7 @@ class KeenableSearch(AbstractCapability[AgentDepsT]):
         always build the default `HttpKeenableClient`.
         """
         return cls(
-            num_results=num_results,
+            max_results=max_results,
             max_snippet_chars=max_snippet_chars,
             max_page_chars=max_page_chars,
             guidance=guidance,

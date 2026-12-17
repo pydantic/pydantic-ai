@@ -74,6 +74,7 @@ def test_host_rejects_a_malformed_prefix(prefix: str) -> None:
     'prefix',
     [
         *('anthropic', 'openai', 'openai-codex', 'github-copilot', 'openrouter', 'vllm'),
+        *('deepinfra', 'orcarouter', 'refuseless', 'synthetic'),
         # Aliases `infer_model` accepts that `known_model_names()` has no IDs for.
         *('openai-chat', 'openai-responses', 'azure', 'azure-responses', 'google-cloud', 'deepseek', 'vercel'),
     ],
@@ -111,7 +112,7 @@ async def test_plugin_models_take_the_settings_from_providers_controls(tmp_path:
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await loader.load_all()
     model = 'claude-test:claude-fable-5-1'
@@ -157,7 +158,7 @@ async def test_loader_merges_providers_and_the_later_plugin_wins(tmp_path: Path)
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await loader.load_all()
     providers = loader.model_providers()

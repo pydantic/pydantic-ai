@@ -7,6 +7,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Final, TypeVar, assert_never, overload
 
+from pydantic import ValidationError
+from pydantic_core import PydanticCustomError
+
 from pydantic_ai import messages as _messages
 from pydantic_ai._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
 from pydantic_ai._utils import is_str_dict
@@ -44,6 +47,26 @@ type. Vercel AI reuses it so both protocols send the same event.
 
 TOOL_INTERRUPTED_BY_ERROR: Final = 'Tool execution was interrupted by an error.'
 """The synthetic result content that closes a pending tool call a run error interrupted."""
+
+
+def load_provider_details(value: object) -> dict[str, Any] | None:
+    """A part's `provider_details` from client-sent metadata, or `None` if it isn't a dict.
+
+    Models read `provider_details` as a dict, so anything else would fail the run.
+    """
+    return value if is_str_dict(value) else None
+
+
+def client_file_error(message: str, value: object) -> ValidationError:
+    """The `ValidationError` for a client file that can't be decoded.
+
+    [`dispatch_request`][pydantic_ai.ui.UIAdapter.dispatch_request] answers a `ValidationError` from loading
+    client-held history with a 422, where a bare `ValueError` would be a 500.
+    """
+    return ValidationError.from_exception_data(
+        'ClientFile',
+        [{'type': PydanticCustomError('invalid_client_file', '{message}', {'message': message}), 'input': value}],
+    )
 
 
 def set_ui_message_id(message: ModelMessage, ui_message_id: str) -> None:
@@ -114,7 +137,8 @@ def client_error_text(part: BaseToolReturnPart[Any]) -> str:
 def custom_file_identifier(item: BinaryContent | FileUrl) -> str | None:
     """The identifier `load_messages` could not compute again from the file's content, if any.
 
-    `_identifier` alone doesn't say: `BinaryContent.narrow_type` and a reload from JSON store the computed hash there.
+    `_identifier` alone doesn't say for a `FileUrl`, which keeps the computed hash there after a reload from JSON.
+    `BinaryContent` clears a hash-equal identifier itself, so for it the comparison only confirms a custom one.
     """
     identifier = item._identifier  # pyright: ignore[reportPrivateUsage]
     if not identifier:
