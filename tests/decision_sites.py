@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 
 from .site_scan import REPO, Site, SiteVisitor, call_name, scan_roots
 
@@ -129,13 +130,11 @@ class _ModuleNames:
         # Repeated until nothing changes, so a name bound from another tag name counts wherever either is bound.
         while True:
             found = {
-                sub.id
+                name
                 for targets, value in bindings
                 if self._holds_tags(value)
                 for target in targets
-                # Every name a target binds, so `opening, closing = frame_tags(...)` makes both tags.
-                for sub in ast.walk(target)
-                if isinstance(sub, ast.Name)
+                for name in _bound_names(target)
             }
             if found <= self.tags:
                 break
@@ -143,11 +142,28 @@ class _ModuleNames:
 
     def _holds_tags(self, node: ast.expr) -> bool:
         """A tag value, a name holding one, a tag read off a framing module, or a collection of those."""
-        if _is_tag_value(node) or (isinstance(node, ast.Name) and node.id in self.tags):
+        if _is_tag_value(node) or (isinstance(node, (ast.Name, ast.Attribute)) and call_name(node) in self.tags):
             return True
         if isinstance(node, ast.Attribute) and node.attr.isupper() and call_name(node.value) in self.framing_modules:
             return True
         return isinstance(node, (ast.Tuple, ast.List, ast.Set)) and any(self._holds_tags(elt) for elt in node.elts)
+
+
+def _bound_names(target: ast.expr) -> Iterator[str]:
+    """The names an assignment target binds, as `_mentions_tag` looks them up.
+
+    Every name in an unpacking, so `opening, closing = frame_tags(...)` gives both, and an attribute's own name, so
+    `self._opener = open_tag(...)` gives `_opener` and not `self`. A subscript binds no name.
+    """
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, ast.Attribute):
+        yield target.attr
+    elif isinstance(target, ast.Starred):
+        yield from _bound_names(target.value)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            yield from _bound_names(elt)
 
 
 class _Visitor(SiteVisitor):

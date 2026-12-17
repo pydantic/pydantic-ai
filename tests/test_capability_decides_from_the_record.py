@@ -187,6 +187,18 @@ def test_a_capability_that_reads_authority_off_a_source_is_a_site():
             "def f(text):\n    match text:\n        case '<system>':\n            return 1\n    return 0",
             {('m.py', 'f', FRAME_MATCH)},
         ),
+        (
+            'class C:\n    def __post_init__(self):\n        self._opener = open_tag(TOOL_RESULT_TAG)\n'
+            '    def f(self, text):\n        return self._opener in text',
+            {('m.py', 'C.f', FRAME_MATCH)},
+        ),
+        # Not sites: an assignment's receiver isn't a tag, nor is a subscript's key.
+        (
+            'class C:\n    def __post_init__(self):\n        self._opener = open_tag(TOOL_RESULT_TAG)\n'
+            '    def f(self, n):\n        return self.limit > n',
+            set[Site](),
+        ),
+        ("cache[key] = '<system>'\ndef f(k):\n    return key == k", set[Site]()),
         # Not sites: building a frame, a docstring that names a tag, and a tag-like name not from framing.
         ("_TAG = register_tag('note')\ndef f(text):\n    return wrap(_TAG, text)", set[Site]()),
         ('def f():\n    """Wraps it in `<pyai:data>`."""\n    return 1', set[Site]()),
