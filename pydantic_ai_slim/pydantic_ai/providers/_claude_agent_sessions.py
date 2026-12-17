@@ -217,8 +217,8 @@ class _Tool(BaseModel):
     name: str
     description: str = ''
     input_schema: dict[str, JsonValue]
-    # Claude Code offers function tools over MCP, which has no strict mode, so a request for one is refused rather than
-    # run without it.
+    # Claude Code offers function tools over MCP, which has no strict mode. `ClaudeAgentModel` leaves `strict` out; a
+    # request from another model that sets it is refused rather than run without it.
     strict: Literal[False] | None = None
 
 

@@ -62,6 +62,7 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.models.claude_agent import ClaudeAgentModel, ClaudeAgentModelSettings
+    from pydantic_ai.profiles.anthropic import AnthropicModelProfile
     from pydantic_ai.providers import _claude_agent_sessions
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
@@ -1339,9 +1340,39 @@ async def test_a_setting_claude_code_would_drop_raises(settings: AnthropicModelS
     assert fake.sessions == []
 
 
-async def test_a_strict_tool_is_refused():
-    """Function tools reach Claude Code over MCP, which has no strict mode, so a strict one isn't run without it."""
-    model, fake = claude_agent()
+async def test_a_strict_tool_runs_with_its_arguments_validated():
+    """Function tools reach Claude Code over MCP, which has no strict mode, so `strict` is left out, as on other models
+    without it, and Pydantic AI still validates the arguments."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'double', {'x': 'two'})], stop_reason='tool_use'),
+        FakeResponse([tool_use('toolu_2', 'double', {'x': 2})], stop_reason='tool_use'),
+        FakeResponse([text('4.')]),
+    )
+    agent = Agent(model)
+
+    @agent.tool_plain(strict=True)
+    def double(x: int) -> int:
+        return x * 2
+
+    result = await agent.run('Double 2.')
+
+    assert result.output == '4.'
+    [session] = fake.sessions
+    # The first call's invalid argument comes back as the call's error result, in the same session.
+    assert [item['isError'] for item in session.tool_results] == [True, False]
+
+
+async def test_the_transport_refuses_a_strict_tool():
+    """Even from an `AnthropicModel` that sends `strict`: Claude Code would run the tool without it."""
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = AnthropicModel(
+        'claude-sonnet-5-5',
+        provider=provider,
+        profile=AnthropicModelProfile(anthropic_supports_strict_tool_definition=True),
+        settings={'max_retries': 0},
+    )
     agent = Agent(model)
 
     @agent.tool_plain(strict=True)
