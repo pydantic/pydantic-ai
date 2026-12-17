@@ -887,6 +887,7 @@ class TestModelErrorsAcrossSteps:
         agent = Agent(
             FallbackModel(FunctionModel(stream_function=primary, model_name='primary')),
             name='a',
+            deps_type=type(None),
             output_type=_Out,
             capabilities=[
                 AWSLambdaDurability(event_stream_handler=handler, step_config={'retry_strategy': RetryPresets.none()})
