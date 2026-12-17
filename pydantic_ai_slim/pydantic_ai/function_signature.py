@@ -300,9 +300,10 @@ class FunctionParam:
     default: str | None = None
     description: str | None = None
     kind: Literal['param', 'variadic'] = 'param'
-    """`'variadic'` stands for the schema's top-level `additionalProperties`: `type` is the type of each
-    extra value and `default` is ignored for it. Its key in `FunctionSignature.params` is its Python name,
-    not a schema property name, so code walking `params` can tell it isn't a schema property."""
+    """Whether this entry is a named schema property (`'param'`) or the schema's top-level
+    `additionalProperties` (`'variadic'`). For `'variadic'`, `type` is the type of each extra value,
+    `default` is ignored, and its key in `FunctionSignature.params` is its Python `name` rather than a
+    schema property name. Code walking `params` distinguishes the two by this `kind`."""
 
     def __str__(self) -> str:
         """Render this parameter as a function parameter string."""
@@ -759,7 +760,7 @@ def _build_params_from_schema(
 
 def _param_for_property(
     prop_name: str,
-    prop_schema_raw: Any,
+    prop_schema_raw: dict[str, Any] | bool,
     defs: dict[str, dict[str, Any]],
     referenced_types: dict[str, TypeSignature],
     tool_name: str,
