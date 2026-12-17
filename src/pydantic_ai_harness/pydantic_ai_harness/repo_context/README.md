@@ -283,6 +283,13 @@ kind of note carries a `WorkspaceSource`: for a workspace the operator doesn't
 control, it has no authority, and a data note also says the file was written by
 its author, not by the user or the application.
 
+Lowering a file's authority mid-conversation, such as adding a `path_authority`
+entry after a note for it went out in the application's voice, doesn't retract
+that earlier system note: it stays in the history as sent. The file is surfaced
+again, as data at its new authority, but the model can still read the earlier
+note. Retracting the earlier note is tracked in
+[#16609](https://github.com/pydantic/pydantic-ai/issues/16609).
+
 Walk-up files are wrapped in `<context-file path="...">` tags in the
 instructions. The `<` of every opening or closing `<context-file>` tag inside a
 file, and of every framing tag Pydantic AI writes (`<system>`, `<pyai:context>`,
