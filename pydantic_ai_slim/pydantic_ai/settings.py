@@ -382,6 +382,8 @@ class ModelSettings(TypedDict, total=False):
 
     A model with a native mid-conversation system role gets a shorter announcement as a system message in the
     first request with a frame or a note, with `'when_needed'` and `'always'` alike, and none with `'never'`. The
+    same goes for the announcement of another provider's native tool calls sent as `<pyai:native_tool_call>`
+    elements ([details](../message-history.md#sending-history-to-another-provider)). The
     setting is applied by Pydantic AI for every model and is not sent to the provider. See
     [When the announcement is sent](../message-history.md#when-the-announcement-is-sent).
     """

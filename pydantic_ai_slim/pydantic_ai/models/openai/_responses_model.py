@@ -57,6 +57,7 @@ from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
+from ..._framing import NATIVE_TOOL_FRAME_ANNOUNCEMENT
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
@@ -205,7 +206,7 @@ from ._errors import (
 from ._model_names import OpenAIModelName
 from ._model_response_streaming import ModelResponseStreamedResponse
 from ._native_tools import (
-    anthropic_search_history,
+    anthropic_web_search_frame,
     map_code_interpreter_tool_call,
     map_code_interpreter_tool_param,
     map_file_search_tool_call,
@@ -3078,6 +3079,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             computer_calls_by_id=server_computer_calls or {},
             held_tool_search_call_ids=server_tool_search_call_ids,
             sends_native_computer=self._native_computer_name(model_request_parameters) is not None,
+            native_tool_frame_announcement=(
+                NATIVE_TOOL_FRAME_ANNOUNCEMENT
+                if self._framing_announcement(model_request_parameters) != 'never'
+                else None
+            ),
         )
         for message_index, message in enumerate(messages):
             if isinstance(message, ModelRequest):
@@ -3590,22 +3596,38 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             item, response_context.message, from_same_provider=from_same_provider
         ):
             self._map_web_search_with_results(item, results, response_context, context)
-        elif should_send_item_id:  # pragma: no branch
+        elif should_send_item_id:
             self._map_stateful_native_tool_call(item, response_context, context)
         else:
-            self._map_prior_search(item, response_context, context)
+            self._map_foreign_native_tool_part(item, response_context, context)
 
-    def _map_prior_search(
+    def _map_foreign_native_tool_part(
         self,
         item: NativeToolCallPart | NativeToolReturnPart,
         response_context: _ResponsesMapModelResponseContext,
         context: _ResponsesMapMessagesContext,
     ) -> None:
-        if self.system != 'openai' or response_context.message.provider_name != 'anthropic':
+        """Send another provider's native tool part this API can't replay as a frame in the assistant turn.
+
+        Only Anthropic's web search on OpenAI's own API for now (https://github.com/pydantic/pydantic-ai/issues/14793);
+        any other such part is left out, as before. The first frame in the history gets the announcement of what the
+        frames are, as a system message right before the response it's in, so it stays in the same place on every later
+        request and a history without frames is sent as before.
+        """
+        if self.system != 'openai' or (text := anthropic_web_search_frame(item)) is None:
             return
-        if text := anthropic_search_history(item, response_context.prior_searches):
-            context.openai_messages.append(responses.EasyInputMessageParam(role='assistant', content=text))
-            response_context.message_item = None
+        if context.native_tool_frame_announcement is not None:
+            context.openai_messages.insert(
+                response_context.response_start,
+                responses.EasyInputMessageParam(
+                    role=self.profile.get('openai_system_prompt_role', None) or 'system',
+                    content=context.native_tool_frame_announcement,
+                ),
+            )
+            context.native_tool_frame_announcement = None
+        context.openai_messages.append(responses.EasyInputMessageParam(role='assistant', content=text))
+        # Text after the frame starts a new message item.
+        response_context.message_item = None
 
     def _map_web_search_with_results(
         self,
@@ -3738,7 +3760,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if should_send_item_id and isinstance(output_id, str):
                 tool_search_output['id'] = output_id
             context.openai_messages.append(tool_search_output)
-        elif should_send_item_id:  # pragma: no branch
+        elif should_send_item_id:
             status = item.content.get('status') if _is_str_dict(item.content) else None
             kind_to_item = {
                 CodeExecutionTool.kind: response_context.code_interpreter_item,
@@ -3754,7 +3776,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 # MCP call result does not need to be sent back, just the fields off of `NativeToolCallPart`.
                 pass
         else:
-            self._map_prior_search(item, response_context, context)
+            self._map_foreign_native_tool_part(item, response_context, context)
 
     def _map_response_thinking_part(
         self,
@@ -4087,6 +4109,8 @@ class _ResponsesMapMessagesContext:
     # parts may name the same revealed tool (duplicated deltas from a UI round-trip, a delta
     # plus a replayed search return), and one declaration per request is enough.
     rendered_additional_tools: set[str] = field(default_factory=set[str])
+    native_tool_frame_announcement: str | None = None
+    """The announcement the first native tool frame gets, until it's sent; `None` once sent or where it isn't."""
     openai_messages: list[responses.ResponseInputItemParam] = field(
         default_factory=list[responses.ResponseInputItemParam]
     )
@@ -4109,7 +4133,6 @@ class _ResponsesMapModelResponseContext:
     file_search_item: responses.ResponseFileSearchToolCallParam | None = None
     code_interpreter_item: responses.ResponseCodeInterpreterToolCallParam | None = None
     carried_thinkings: list[str] = field(default_factory=list[str])
-    prior_searches: dict[str, int] = field(default_factory=dict[str, int])
 
 
 def group_settled_portable_function_calls(
