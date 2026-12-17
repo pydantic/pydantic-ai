@@ -671,6 +671,7 @@ def _lookalike_note(
             genuine_change=genuine_change,
             sealed=sealed,
             user_note_wording=user_note_wording,
+            system_prompts_before_user_turn=system_prompts_before_user_turn,
         )
         return f'{rest} It also contains {clause}.'
     if data and not voice:
