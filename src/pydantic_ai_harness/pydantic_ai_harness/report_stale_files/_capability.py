@@ -74,10 +74,10 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
 
     It records the content hash of every file a `FileSystem` tool reads or writes, from `FileReadEvent` and
     `FileWrittenEvent`, and the model's own deletes, moves and copies from `FileDeletedEvent`, `FileMovedEvent` and
-    `FileCopiedEvent`, so it doesn't report them back. Before each model request it reads the recorded files through the run's workspace,
-    and when one no longer matches, it enqueues a request-scoped `StaleFilesPart` naming it. A changed file is
-    named on every request until the model reads it again; a deleted file is named once. A file that can't
-    be read for another reason, such as a permission error or a workspace failure, or that doesn't fit in
+    `FileCopiedEvent`, so it doesn't report them back. Before each model request it reads the recorded files through
+    the run's workspace, and when one no longer matches, it enqueues a request-scoped `StaleFilesPart` naming it. A
+    changed file is named on every request until the model reads it again; a deleted file is named once. A file that
+    can't be read for another reason, such as a permission error or a workspace failure, or that doesn't fit in
     `max_checked_bytes`, is skipped and checked again on the next request.
 
     Observations are kept per conversation, in memory on the instance the agent was built with, so a run
