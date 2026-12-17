@@ -32,7 +32,6 @@ from . import _output, exceptions, messages as _messages, result
 from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import run_queue, within_ceiling
-from ._tool_call_reservations import ToolCallReservation, reserved_tool_calls
 from ._tool_status import (
     DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
     FINAL_RESULT_PROCESSED,
@@ -44,6 +43,7 @@ from ._tool_status import (
     TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
     pending_output_refusal,
 )
+from ._usage_reservations import ToolCallReservation, reserved_tool_calls
 from .exceptions import ToolFailedError, ToolRetryError
 from .tools import (
     DeferredToolRequests,
