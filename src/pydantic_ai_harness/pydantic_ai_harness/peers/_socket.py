@@ -377,6 +377,9 @@ class LocalSocketPeerNetwork:
         with fail_after(self.timeout):
             reader, writer = await asyncio.open_unix_connection(str(path), limit=limit + 1)
         try:
+            connection = writer.get_extra_info('socket')
+            if connection is None or peer_uid(connection) != os.geteuid():
+                raise ValueError('Unexpected peer user.')
             writer.write(encode_frame(frame))
             with fail_after(self.timeout):
                 await writer.drain()

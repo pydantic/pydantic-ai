@@ -550,10 +550,20 @@ class TestServer:
             monkeypatch.setattr('pydantic_ai_harness.peers._socket.peer_uid', lambda connection: os.geteuid() + 1)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
             assert await request(path, b'{"op":"hello","protocol":1}\n') == b''
 
+    async def test_a_server_of_another_user_is_not_sent_to(
+        self, network: LocalSocketPeerNetwork, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with network.join(handle='bob', inbox=LocalPeerInbox()), network.join(handle='alice') as alice:
+            recipient = await only_peer(alice)
+            monkeypatch.setattr('pydantic_ai_harness.peers._socket.peer_uid', lambda connection: os.geteuid() + 1)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+            with pytest.raises(LookupError, match='not reachable'):
+                await alice.send(recipient, 'hi', key='k')
+
     async def test_a_platform_without_peer_credentials_fails_closed(
         self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async with self.member(network, group) as (path, _, _):
+            monkeypatch.setattr('pydantic_ai_harness.peers._socket.sys.platform', 'linux')
             monkeypatch.delattr(socket, 'SO_PEERCRED', raising=False)
             assert await request(path, b'{"op":"hello","protocol":1}\n') == b''
 
