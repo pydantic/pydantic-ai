@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from review_areas import AREA_IDS, AREAS, floor_areas, label_for, valid_claims
+from review_areas import AREA_IDS, AREA_LANES, AREAS, floor_areas, label_for, valid_claims
 
 EXPECTED = {
     'models-providers',
@@ -33,6 +33,12 @@ def test_the_table_has_exactly_the_fourteen_areas() -> None:
     """The gate and the labeler read these ids, so the set is fixed."""
     assert AREA_IDS == EXPECTED and len(AREAS) == len(EXPECTED)
     assert all(label_for(area.id) == f'area-review:{area.id}' for area in AREAS)
+
+
+def test_every_gate_lane_is_an_area_in_the_table() -> None:
+    """A lane's `area: <id>` status names an area, so its id must be one the table defines."""
+    assert AREA_LANES and {lane.id for lane in AREA_LANES} <= AREA_IDS
+    assert len({lane.id for lane in AREA_LANES}) == len(AREA_LANES)
 
 
 @pytest.mark.parametrize(

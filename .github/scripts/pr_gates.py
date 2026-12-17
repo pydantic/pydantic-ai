@@ -76,6 +76,8 @@ class Verdict:
 
     summary: list[str] = field(default_factory=list[str])
     failures: list[str] = field(default_factory=list[str])
+    # The status description of a passing gate, when `Review requirement satisfied.` would say too little.
+    description: str = ''
 
 
 def _paths(files: Iterable[ChangedFile]) -> set[str]:

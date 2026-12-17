@@ -106,6 +106,10 @@ PROTECTED = [{'filename': 'docs/agents.md'}, {'filename': '.github/workflows/ci.
 RENAMED_OUT = [{'filename': 'tools/ci.yml', 'previous_filename': '.github/workflows/ci.yml'}]
 SECURITY_DOCS = [{'filename': 'THREAT_MODEL.md'}, {'filename': 'SECURITY.md'}]
 NESTED_NAMESAKE = [{'filename': 'docs/THREAT_MODEL.md'}]
+DURABLE_CLASSIFIER = [{'filename': 'scripts/durable_exec_contract.py'}]
+# Ordinary durable-exec pull requests regenerate the manifest.
+DURABLE_MANIFEST = [{'filename': 'scripts/durable_exec_contract.json'}]
+OTHER_SCRIPT = [{'filename': 'scripts/durable_exec_contract_test.py'}]
 
 CASES: list[Case] = [
     Case(id='external-pr-touching-nothing-protected', files=UNRELATED, blocked=False, comments=False),
@@ -123,6 +127,10 @@ CASES: list[Case] = [
         permission='write',
     ),
     Case(id='external-pr-touching-a-nested-namesake', files=NESTED_NAMESAKE, blocked=False, comments=False),
+    # The durable-exec classifier decides what `area: durable-exec` requires.
+    Case(id='external-pr-touching-the-durable-classifier', files=DURABLE_CLASSIFIER, blocked=True, comments=True),
+    Case(id='external-pr-regenerating-the-durable-manifest', files=DURABLE_MANIFEST, blocked=False, comments=False),
+    Case(id='external-pr-touching-another-script', files=OTHER_SCRIPT, blocked=False, comments=False),
     # Dependabot owns the action-pin bumps in `.github/workflows/`; blocking it would freeze
     # them. It holds no repo permission, so the allowlist is what lets it through.
     Case(
