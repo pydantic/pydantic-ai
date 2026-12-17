@@ -386,8 +386,7 @@ async def test_anthropic_replays_web_search_citations_beside_file_links():
         model.prepare_messages(history), ModelRequestParameters(), AnthropicModelSettings()
     )
 
-    [replayed] = cast(list[dict[str, Any]], messages[1]['content'])
-    assert replayed.get('citations') == [_ANTHROPIC_WEB_SEARCH_CITATION]
+    assert messages[1]['content'] == [{'text': content, 'type': 'text', 'citations': [_ANTHROPIC_WEB_SEARCH_CITATION]}]
 
 
 async def test_anthropic_web_search_citations_not_replayed_without_web_search():

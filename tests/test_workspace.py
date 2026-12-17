@@ -181,7 +181,8 @@ def test_file_links_reads_sandbox_links_only():
         '~~~\n~~~ not a closing fence\n[still fenced](sandbox:/work/f.txt)\n~~~~\n'
         '1. Run ```pip install x``` and get [after inline](sandbox:/work/c.txt)\n'
         '   ```\n   [indented fence](sandbox:/work/d.txt)\n   ```\n'
-        '2. Then [after list](sandbox:/work/e.txt)'
+        '2. Then [after list](sandbox:/work/e.txt)\n'
+        '```\n[unclosed fence](sandbox:/work/g.txt)'
     )
 
     assert [
