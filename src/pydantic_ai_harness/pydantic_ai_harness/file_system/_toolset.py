@@ -2745,6 +2745,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         """Check, announce and apply a move or copy; return a listener's refusal, or `None` once it is done."""
         moving = operation == 'move'
         tool = f'{operation}_file'
+        content_hash: str | None = None
         # A move changes its source as much as a delete does, so it is checked as a write; a copy only reads it.
         source_resolved, source_real = await self._safe_resolve_real(scope, source, write=moving)
         resolved, real = await self._safe_resolve_real(scope, destination, write=True)
@@ -2766,24 +2767,19 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     scope, source, (source_resolved, source_real), moving=moving, guards=(expected_hash,)
                 )
                 await self._recheck_path(scope, destination, (resolved, real))
-            if (
-                ctx is not None
-                and (
-                    refusal := await self._request_transfer(
-                        scope,
-                        ctx,
-                        operation,
-                        source,
-                        destination,
-                        source_entry,
-                        (source_resolved, source_real),
-                        (resolved, real),
-                        expected_hash=expected_hash,
-                    )
+                refusal, content_hash = await self._request_transfer(
+                    scope,
+                    ctx,
+                    operation,
+                    source,
+                    destination,
+                    source_entry,
+                    (source_resolved, source_real),
+                    (resolved, real),
+                    expected_hash=expected_hash,
                 )
-                is not None
-            ):
-                return refusal
+                if refusal is not None:
+                    return refusal
             if moving:
                 await scope.workspace.move(source_resolved, resolved)
             else:
@@ -2792,7 +2788,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             event_type = FileMovedEvent if moving else FileCopiedEvent
             await ctx.emit(
                 event_type(
-                    **self._event_location(scope, resolved), source=self._event_location(scope, source_resolved)['path']
+                    **self._event_location(scope, resolved),
+                    source=self._event_location(scope, source_resolved)['path'],
+                    content_hash=content_hash,
                 )
             )
         return None
@@ -2809,14 +2807,17 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         resolution: tuple[str, str],
         *,
         expected_hash: str | None,
-    ) -> str | None:
-        """Announce a move or copy, then recheck it once approved; return a listener's refusal, or `None`."""
+    ) -> tuple[str | None, str | None]:
+        """Announce a move or copy, then recheck it once approved.
+
+        Returns a listener's refusal, or `None`, and the hash of the source when it was read for the announcement.
+        """
         source_resolved, resolved = source_resolution[0], resolution[0]
         change, source_guard, destination_guard = await self._transfer_change(
             scope, operation, source_entry, source_resolved, resolved
         )
         if (refusal := await self._request(scope, ctx, change, path=destination, resolved=resolved)) is not None:
-            return refusal
+            return refusal, None
         # A listener may take a while: the source must still be the file that was checked and announced, and the
         # destination must still hold what the diff was made from.
         await self._recheck_source(
@@ -2828,7 +2829,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             await self._check_guard(scope, resolved, destination, destination_guard)
         # The workspace's move or copy creates a missing parent unannounced, even without `create_parents`, so one
         # removed meanwhile is checked again, as before the announcement.
-        return await self._check_parent(scope, ctx, resolved, destination)
+        return await self._check_parent(scope, ctx, resolved, destination), source_guard
 
     async def _recheck_path(self, scope: _Scope, path: str, resolution: tuple[str, str]) -> None:
         """Refuse a change to `path` once it no longer resolves, through its symlinks, as it was checked."""

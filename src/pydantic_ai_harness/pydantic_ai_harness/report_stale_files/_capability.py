@@ -18,7 +18,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths, WorkspaceRef
-from pydantic_ai_harness.file_system import FileReadEvent, FileWrittenEvent
+from pydantic_ai_harness.file_system import (
+    FileCopiedEvent,
+    FileDeletedEvent,
+    FileMovedEvent,
+    FileReadEvent,
+    FileWrittenEvent,
+)
 from pydantic_ai_harness.file_system._content import bytes_hash
 
 if TYPE_CHECKING:
@@ -67,7 +73,8 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
     """Tell the model when files it read or wrote have since changed or been deleted in the workspace.
 
     It records the content hash of every file a `FileSystem` tool reads or writes, from `FileReadEvent` and
-    `FileWrittenEvent`. Before each model request it reads the recorded files through the run's workspace,
+    `FileWrittenEvent`, and the model's own deletes, moves and copies from `FileDeletedEvent`, `FileMovedEvent` and
+    `FileCopiedEvent`, so it doesn't report them back. Before each model request it reads the recorded files through the run's workspace,
     and when one no longer matches, it enqueues a request-scoped `StaleFilesPart` naming it. A changed file is
     named on every request until the model reads it again; a deleted file is named once. A file that can't
     be read for another reason, such as a permission error or a workspace failure, or that doesn't fit in
@@ -132,9 +139,23 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
                 'in process memory, which a replay or another worker does not have.'
             )
 
-    @on_event(FileReadEvent, FileWrittenEvent)
-    async def _observe(self, ctx: RunContext[AgentDepsT], event: FileReadEvent | FileWrittenEvent) -> None:
+    @on_event(FileDeletedEvent)
+    async def _forget(self, ctx: RunContext[AgentDepsT], event: FileDeletedEvent) -> None:
+        self._observations.pop(await ctx.workspace.resolve(event.path, base=event.root_dir), None)
+
+    @on_event(FileReadEvent, FileWrittenEvent, FileMovedEvent, FileCopiedEvent)
+    async def _observe(
+        self,
+        ctx: RunContext[AgentDepsT],
+        event: FileReadEvent | FileWrittenEvent | FileMovedEvent | FileCopiedEvent,
+    ) -> None:
+        if isinstance(event, FileMovedEvent):
+            self._observations.pop(await ctx.workspace.resolve(event.source, base=event.root_dir), None)
         path = await ctx.workspace.resolve(event.path, base=event.root_dir)
+        if event.content_hash is None:
+            # A move or copy whose source wasn't read: what the file now holds is unknown until it's read again.
+            self._observations.pop(path, None)
+            return
         try:
             realpath = await ctx.workspace.realpath(path)
         except (OSError, WorkspaceError):

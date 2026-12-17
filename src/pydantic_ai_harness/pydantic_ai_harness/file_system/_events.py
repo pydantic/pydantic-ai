@@ -107,6 +107,9 @@ class FileMovedEvent(CapabilityEvent, namespace=FILE_SYSTEM_EVENTS):
     path: str
     root_dir: str
     source: str
+    content_hash: str | None = None
+    """The hash of the file moved, or `None` when it wasn't read to announce the move, such as a file past the diff
+    bound."""
 
 
 @dataclass(kw_only=True)
@@ -116,6 +119,9 @@ class FileCopiedEvent(CapabilityEvent, namespace=FILE_SYSTEM_EVENTS):
     path: str
     root_dir: str
     source: str
+    content_hash: str | None = None
+    """The hash of the file copied, or `None` when it wasn't read to announce the copy, such as a file past the diff
+    bound."""
 
 
 @dataclass(kw_only=True)

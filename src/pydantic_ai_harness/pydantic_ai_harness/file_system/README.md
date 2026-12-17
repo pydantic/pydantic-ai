@@ -323,8 +323,8 @@ lands, without parsing tool arguments:
 | `FileEditedEvent` | stream | `edit_file` | a `FileWrittenEvent` plus `diff`, `truncated` |
 | `DirectoryCreatedEvent` | stream | `create_directory`, and a file tool with `create_parents` | `path`, `root_dir` |
 | `FileDeletedEvent` | stream | `delete_file` | `path`, `root_dir` |
-| `FileMovedEvent` | stream | `move_file` | `path` (the new path), `root_dir`, `source` |
-| `FileCopiedEvent` | stream | `copy_file` | `path` (the copy), `root_dir`, `source` |
+| `FileMovedEvent` | stream | `move_file` | `path` (the new path), `root_dir`, `source`, `content_hash` (`None` when the file wasn't read to announce the move) |
+| `FileCopiedEvent` | stream | `copy_file` | `path` (the copy), `root_dir`, `source`, `content_hash` (`None` when the file wasn't read to announce the copy) |
 | `FilesSearchedEvent` | stream | `search_files`, `find_files`, `list_files`, `grep` | `path`, `root_dir`, `pattern`, `search_kind` (`grep` or `find`), `match_count`, `truncated` |
 
 `FileChangeRequestedEvent` is a decision; the other events are notifications.
