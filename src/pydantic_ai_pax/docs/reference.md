@@ -48,7 +48,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/auto-compact [TOKENS\|PERCENT\|reset]` | Choose when compaction runs automatically in the compaction settings, or set it directly, such as `70%` or `150k` (from the built-in `compaction` plugin) |
 | `/refine [FOCUS]` | Have the model review and revise its last answer (from the built-in `refinement` plugin) |
 | `/reflect [FOCUS]` | Reflect on friction in this session and earlier repo sessions to propose `AGENTS.md`, skill, hook, or plugin edits (from the built-in `refinement` plugin) |
-| `/memory` | Show where this project's memory is kept (from the built-in `memory` plugin, off until enabled) |
+| `/memory [import [approve]]` | Show where this project's memory is kept; `import` previews copying Claude Code's memory of this project in, and `import approve` writes it (from the built-in `memory` plugin, off until enabled) |
 | `/usage` | Tokens and cost per turn and auxiliary source |
 | `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
@@ -3402,6 +3402,31 @@ stays where it was sent, so it doesn't move the cached prompt prefix: a note sav
 reaches the model at the start of the next one. The guidance on using memory is the same in every
 request. Two sessions of one project that save a note at the same moment can lose one of the two
 writes.
+
+After an automatic compaction, and after `--resume`, the conversation keeps the summary and the
+notebook it was sent last. When memory changed since, such as a review you finished or a worktree
+you removed, the next turn adds the current notebook after them, so the model reads the latest
+state last.
+
+#### Importing Claude Code's memory
+
+`/memory import` shows what copying Claude Code's memory of this project into Pax's would change:
+the files it reads, the ones it leaves out and why, and a diff of each file it would write. Nothing
+is written until you enter `/memory import approve`, which writes exactly what the preview showed,
+and refuses, writing nothing, if either side changed since.
+
+- It reads only this project's folder, `~/.claude/projects/<project>/memory/` (under
+  `CLAUDE_CONFIG_DIR` when set), where `<project>` is the repository's main checkout path with
+  every character but a letter or digit replaced by `-`.
+- Claude Code's `MEMORY.md` goes into Pax's between a `## From Claude Code memory` and a
+  `## End of Claude Code memory` heading, after Pax's own notes. Every other `.md` file keeps its
+  name.
+- Run it again to bring in what changed: it replaces the marked section and the copied files.
+  Nothing is deleted, from either side.
+- Files over 65,536 characters, links, hidden files and names a memory file can't have are left
+  out.
+
+The model then reads the imported notes as notes the agent wrote in an earlier run.
 
 ### Task delegation
 
