@@ -786,6 +786,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [definitions written below the operator](../toolsets.md#definition-authority)), so they also stay out of
         Code Mode's catalog. The gate tool is named for the capability's `id`, else its toolset's, else its class.
         It doesn't cover its tools' return values. To keep a capability's tools native, leave it at `'operator'`.
+        On a container or wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own
+        authority and `authority`.
         """
         return _utils.replace_no_init(self, _authority_ceiling=_lower_authority(self._effective_authority, authority))
 
@@ -801,12 +803,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         ceiling = self._authority_ceiling
         return authority if ceiling is None else _lower_authority(authority, ceiling)
 
-    def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
+    def _lowered_instruction_sources(
+        self, *, wrappers_relay: bool = True
+    ) -> list[_LoweredInstructionSource[AgentDepsT]]:
         """The capabilities in this tree whose instructions are below `'operator'` authority, in dispatch order.
 
         Their instructions, their own and their toolsets', never enter the instruction prefix: each is stated in
         history as one block at its authority (see `LoweredInstructions`). A deferred capability's instructions are
-        delivered when it's loaded instead.
+        delivered when it's loaded instead. Without `wrappers_relay`, a wrapper below operator authority that wasn't
+        lowered by its own `with_authority` leaves the lowered capabilities inside what it wraps out, as it did
+        before it relayed them (see `WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH`).
         """
         if self.defer_loading is True or self._effective_authority == 'operator':
             return []

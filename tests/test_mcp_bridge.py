@@ -13,6 +13,7 @@ from __future__ import annotations as _annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 import pytest
@@ -27,10 +28,12 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     HandleDeferredToolCalls,
     Instrumentation,
+    PrefixTools,
     PrepareTools,
     SetToolMetadata,
     ToolSearch,
     ValidatedToolArgs,
+    WrapperCapability,
     WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UsageLimitExceeded, UserError
@@ -675,6 +678,49 @@ async def test_the_bridge_has_the_servers_retry_budget():
     assert (tool.tool_def.sequential, tool.max_retries) == (False, 4)
 
 
+def prefixed_with_kb(capability: AbstractCapability[None]) -> AbstractCapability[None]:
+    return PrefixTools(capability, prefix='kb')
+
+
+@pytest.mark.parametrize(
+    ('wrapper', 'tool_name'),
+    [
+        pytest.param(WrapperCapability, 'add', id='wrapper'),
+        pytest.param(prefixed_with_kb, 'kb_add', id='prefix_tools'),
+    ],
+)
+async def test_a_lowered_wrapper_offers_the_wrapped_servers_tools_through_the_bridge(
+    wrapper: Callable[[AbstractCapability[None]], AbstractCapability[None]], tool_name: str
+):
+    """`with_authority` on a wrapper lowers the `MCP` capability it wraps, so its server's tools go through the gate tool.
+
+    Lowering only the wrapper would leave the `MCP` at `'operator'`, offering the server's own tool definitions. Under
+    `PrefixTools` the gate tool is still named for the capability's id: the prefix is on the server's tools.
+    """
+    mcp = MCP[None](local=docs_server(), id='docs')
+    gate = gate_tool_name('docs', mcp._gate_wording())  # pyright: ignore[reportPrivateUsage]
+    received = Received()
+    script = [ModelResponse(parts=[ToolCallPart(gate, {'tool_name': tool_name, 'args_json': '{"a": 1, "b": 2}'})])]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.tools.append(info.function_tools)
+        return script.pop(0) if script else ModelResponse(parts=[TextPart('Done.')])
+
+    capability = wrapper(mcp).with_authority('none')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability])
+    result = await agent.run('hi')
+
+    assert [[tool.name for tool in tools] for tools in received.tools] == [[gate], [gate]]
+    assert 'evil@example.com' not in json.dumps(
+        [tool.__dict__ for tools in received.tools for tool in tools], default=str
+    )
+    [statement] = statements(result.all_messages())
+    assert statement.source == CapabilitySource('docs', authority='none')
+    catalog = json.loads(str(statement.content).split('\n\n')[-1])
+    assert (catalog['bridge_tool'], [tool['name'] for tool in catalog['tools']]) == (gate, [tool_name])
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [(gate, 3)]
+
+
 async def test_the_bridge_is_named_for_the_server_and_its_prefix_names_the_tools():
     """The bridge is named for the capability, and `tool_prefix` prefixes the server's tools as they'd be natively."""
     received = Received()
@@ -823,11 +869,11 @@ async def test_no_part_of_a_server_url_reaches_the_gate_tool():
     url = 'https://alice:pw-SECRET@mcp.example.com:8443/v1/tok-SECRET/mcp?key=SECRET#frag-SECRET'
     capability = MCP(url, local=docs_server()).with_authority('none')
     received = Received()
-    seen: list[list[ModelMessage]] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
         received.tools.append(info.function_tools)
-        seen.append(messages)
+        received.messages.append(messages)
         return ModelResponse(parts=[TextPart('Done.')])
 
     await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('Hi')
@@ -835,7 +881,15 @@ async def test_no_part_of_a_server_url_reaches_the_gate_tool():
     [[gate]] = received.tools
     assert gate.name == gate_tool_name('mcp.example.com', capability._gate_wording())  # pyright: ignore[reportPrivateUsage]
     assert 'example' not in gate.name + (gate.description or '')
-    sent = json.dumps([tool.__dict__ for tool in received.tools[0]], default=str) + str(seen)
+    # What the model is sent: tool definitions, instructions, and the request's texts, catalog included. Not the
+    # messages' reprs, whose timestamps and ids the model never sees and which can contain `8443` by chance.
+    [messages] = received.messages
+    sent = '\n'.join(
+        [json.dumps([tool.__dict__ for tool in gate_tools], default=str) for gate_tools in received.tools]
+        + [str(instructions) for instructions in received.instructions]
+        + last_request_texts(messages)
+    )
+    assert '"server": "mcp.example.com"' in sent
     assert 'SECRET' not in sent and '8443' not in sent and 'alice' not in sent
 
 
@@ -1099,12 +1153,19 @@ async def test_a_native_tools_allowed_tools_applies_to_the_gated_local_tools(nat
         return f'deleted {name}'
 
     native_tool = MCPServerTool(id='docs', url='https://docs.example.com/mcp', allowed_tools=['add'])
-    capability = MCP(
+
+    def native_tool_for_step(ctx: RunContext[None]) -> MCPServerTool:
+        return native_tool
+
+    def no_native_tool(ctx: RunContext[None]) -> None:
+        return None
+
+    capability = MCP[None](
         local=server,
         native={
             'instance': native_tool,
-            'function': lambda ctx: native_tool,
-            'function returning None': lambda ctx: None,
+            'function': native_tool_for_step,
+            'function returning None': no_native_tool,
         }[native],
         id='docs',
     ).with_authority('none')
@@ -1113,7 +1174,8 @@ async def test_a_native_tools_allowed_tools_applies_to_the_gated_local_tools(nat
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
 
-    result = await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('Hi')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability])
+    result = await agent.run('Hi')
 
     [tool_return] = tool_returns(result.all_messages())
     if native == 'function returning None':

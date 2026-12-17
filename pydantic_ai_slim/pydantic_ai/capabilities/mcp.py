@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     # Imported lazily at runtime: `pydantic_ai.mcp` pulls in `fastmcp` and `mcp`, which would
     # otherwise dominate the time it takes to `import pydantic_ai`.
     from pydantic_ai.mcp import MCPHeadersFunc, MCPToolset, MCPToolsetClient
+    from pydantic_ai.messages import Authority
 
 
 _DEFAULT_PORTS = {'http': 80, 'https': 443}
@@ -369,17 +370,10 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             leave_out='leave the tool out with `allowed_tools`',
         )
 
-    def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
-        authority = self._effective_authority
-        toolset = super().get_toolset()
-        if toolset is None:
-            if authority != 'operator':
-                raise UserError(
-                    f"MCP with {authority!r} authority can't use native MCP alone: the provider fetches the server's "
-                    'tool definitions itself and gives them to the model, which this authority keeps the server out '
-                    'of. Pass `local=` (or `url=` with `local` left unset) so the tools are called through the gate tool.'
-                )
-            return None
+    def _limited_to_allowed_tools(
+        self, toolset: AbstractToolset[AgentDepsT], authority: Authority
+    ) -> AbstractToolset[AgentDepsT]:
+        """`toolset` limited to `allowed_tools`, or below `'operator'` to the allowlist of the native tool it replaces."""
         allowed_tools = self.allowed_tools
         native = self.native
         if allowed_tools is None and authority != 'operator' and isinstance(native, MCPServerTool):
@@ -408,6 +402,20 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
                 return [tool_def for tool_def in tool_defs if tool_def.name in allowed]
 
             toolset = toolset.prepared(allowed_by_native_tool)
+        return toolset
+
+    def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
+        authority = self._effective_authority
+        toolset = super().get_toolset()
+        if toolset is None:
+            if authority != 'operator':
+                raise UserError(
+                    f"MCP with {authority!r} authority can't use native MCP alone: the provider fetches the server's "
+                    'tool definitions itself and gives them to the model, which this authority keeps the server out '
+                    'of. Pass `local=` (or `url=` with `local` left unset) so the tools are called through the gate tool.'
+                )
+            return None
+        toolset = self._limited_to_allowed_tools(toolset, authority)
         # Prefixed last, so `allowed_tools` matches the server's own names. `__init__` only accepts
         # `True` beside an explicit `id`, never one derived from the URL.
         prefix = self.id if self.tool_prefix is True else self.tool_prefix
