@@ -25,7 +25,7 @@ from pydantic_core import SchemaValidator, core_schema
 from typing_extensions import TypedDict
 
 from .._run_context import AgentDepsT, RunContext
-from .._tool_call_reservations import ToolCallReservation, reserved_tool_calls
+from .._usage_reservations import ToolCallReservation, reserved_tool_calls
 from .._utils import is_str_dict
 from ..exceptions import (
     ApprovalRequired,
