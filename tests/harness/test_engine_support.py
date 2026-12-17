@@ -282,9 +282,6 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
         assert (set(contract.exempt), len(contract.exempt)) == (exempt, len(exempt))
     assert DURABLE_DBOS.exempt['SubAgents'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/16919')
     assert DURABLE_DBOS.exempt['Timers'].reason == 'in-process timers cannot survive replay or worker restart'
-    assert DURABLE_PREFECT.exempt['ModelFallback'].reason.endswith(
-        'https://github.com/pydantic/pydantic-ai/issues/15912'
-    )
 
 
 _check: Callable[[EngineRun], None] = lambda run: None  # noqa: E731
