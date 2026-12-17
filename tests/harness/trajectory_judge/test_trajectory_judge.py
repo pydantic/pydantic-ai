@@ -21,6 +21,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, Instrumentation
+from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
@@ -1960,6 +1961,20 @@ class TestTranscript:
 
 
 class TestUsageCoordination:
+    def test_evaluate_operation_accepts_an_input_scheduled_before_the_upgrade(self) -> None:
+        """An `evaluate` the previous release scheduled carries `usage_limits`, and the operation still validates it.
+
+        Not a VCR test: it validates a persisted operation input against the operation's schema, which forbids extra
+        keys, and no request shows that. A durable engine replays or retries such inputs after a deploy.
+        """
+        declaration = collect_capability_operations(TrajectoryJudge(model='test', id='judge'))['evaluate']
+
+        arguments = declaration.schema.validator.validate_python(
+            {'prompt': 'review', 'usage_limits': {'request_limit': 5}}
+        )
+
+        assert arguments['usage_limits'] == UsageLimits(request_limit=5)
+
     async def test_parent_preflight_accounts_for_in_flight_judge(self) -> None:
         """A blocked judge's claimed request stops the parent's next call at the shared limit.
 
@@ -2102,6 +2117,36 @@ class TestUsageCoordination:
         await asyncio.wait_for(wait_for_enqueue(), timeout=_WAIT)
         assert ctx.usage.requests == 1  # the judge's real request; the launch claim was released
 
+    async def test_trajectory_judge_in_flight_leaves_the_parents_next_request(self) -> None:
+        """With `request_limit=3`, an evaluation in flight and the parent's two requests are three requests, not four.
+
+        The judge's claim in `usage.requests` and its nested run's reservation are the same request.
+        """
+        gate = asyncio.Event()  # never set: the run ends first and cancels the evaluation
+        judge_entered = asyncio.Event()
+
+        async def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: lax no cover
+            judge_entered.set()
+            await gate.wait()
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {})])
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('work', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(parent_fn), capabilities=[TrajectoryJudge(model=FunctionModel(judge_fn), every=1)])
+
+        @agent.tool_plain
+        async def work() -> str:
+            await asyncio.wait_for(judge_entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            return 'worked'
+
+        usage = RunUsage()
+        result = await agent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=3))
+        assert result.output == 'done'
+        assert usage.requests == 2
+
 
 @dataclass(kw_only=True)
 class _JudgeSubclass(TrajectoryJudge[None]):
@@ -2186,8 +2231,9 @@ class TestDurableExecution:
         with pytest.raises(UsageLimitExceeded) as exc_info:
             await agent.run('do the thing', usage=usage, usage_limits=UsageLimits(request_limit=2))
         assert (usage.requests, judge_calls) == (1, 1)
+        # The judge's run gets one slot above the configured limit for its own claim, so its error names 3, as the background path's does.
         assert str(exc_info.value) == snapshot(
-            'The next request would exceed the request_limit of 2. Consider raising the limit, or see the docs on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits'
+            'The next request would exceed the request_limit of 3. Consider raising the limit, or see the docs on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits'
         )
 
     async def test_durable_capable_agent_outside_its_container_is_judged(self) -> None:
