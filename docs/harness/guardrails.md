@@ -156,7 +156,7 @@ It checks a string `return_value` and all text in `content`, which core sends as
 
 A non-text result raises by default. `on_other='allow'` skips the whole result, including the `content` of a `ToolReturn` whose `return_value` is not a string; if that `content` may be sensitive, keep the default and apply the detector to a field instead.
 
-On the input side, a multimodal prompt reaches the guard rendered as text, and `InputGuardrail` refuses a `replace` for it rather than drop the attachments (see [Redaction](#redaction-replace)). Guard the output when prompts can carry attachments.
+On the input side, a prompt made of content items reaches the guard as text: its `str` and `TextContent` items as their text, a `StructuredContent` item as its text plus its value as JSON, and any other item, such as an image, as its repr, joined with spaces (a prompt with no text items at all arrives as the list's repr), and `InputGuardrail` refuses a `replace` for it rather than drop the attachments (see [Redaction](#redaction-replace)). Guard the output when prompts can carry attachments.
 
 **Where a shape is not enough.** `email` matches anything shaped like an address:
 
