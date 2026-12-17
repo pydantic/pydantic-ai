@@ -126,11 +126,14 @@ FOREGROUND = 'inline result'
 cells' `ran_in_foreground` check expects."""
 
 RESULT = 'research result'
+SUMMARY = 'summary result'
+WAITING = 'waiting'
 
 
 @dataclass
 class _Gate:
-    """Holds `research` until the approval is asked for, so a background call is still running across the wait."""
+    """Holds `research` until the approval is asked for, so a background call is still running across the wait, or
+    until the model has answered once after calling it, so `summarize` finishes first."""
 
     open: bool
     event: anyio.Event | None = None
@@ -158,23 +161,42 @@ def _returns(messages: Sequence[ModelMessage], tool_name: str) -> list[ToolRetur
 
 
 def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Call `research`, then `delete` if the agent has it, then say how `research`'s result arrived."""
+    """Call `research`, with `summarize` if the agent has it, then `delete` if it has that, then say how the results
+    arrived."""
+    tools = {tool.name for tool in info.function_tools}
     if not _returns(messages, 'research'):
-        return ModelResponse(parts=[ToolCallPart('research', {}, tool_call_id='research-call')])
-    if any(tool.name == 'delete' for tool in info.function_tools) and not _returns(messages, 'delete'):
+        calls = [ToolCallPart('research', {}, tool_call_id='research-call')]
+        if 'summarize' in tools:
+            calls.append(ToolCallPart('summarize', {}, tool_call_id='summarize-call'))
+        return ModelResponse(parts=calls)
+    if 'delete' in tools and not _returns(messages, 'delete'):
         return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id='delete-call')])
-    if any(part.content == RESULT for part in _returns(messages, 'research')):
+    inline = [part.content for name in ('research', 'summarize') for part in _returns(messages, name)]
+    if inline[:1] == [RESULT] and ('summarize' not in tools or SUMMARY in inline):
         return ModelResponse(parts=[TextPart(FOREGROUND)])
-    if any(RESULT in str(part) for message in messages for part in message.parts):
-        return ModelResponse(parts=[TextPart(BACKGROUND)])
+    seen = ''.join(str(part) for message in messages for part in message.parts)
+    if RESULT in seen and ('summarize' not in tools or SUMMARY in seen):
+        in_order = 'summarize' not in tools or seen.index(RESULT) < seen.index(SUMMARY)
+        return ModelResponse(parts=[TextPart(BACKGROUND if in_order else 'results out of call order')])
     # The call is still running: ending the response lets its result start the next one.
-    return ModelResponse(parts=[TextPart('waiting')])
+    return ModelResponse(parts=[TextPart(WAITING)])
 
 
 def _agent(durability: AbstractCapability[None], scenario: Scenario, name: str, gate: _Gate) -> Agent[None, str]:
     async def research() -> str:
         await gate.wait()
         return RESULT
+
+    async def summarize() -> str:
+        return SUMMARY
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # Async, so the gate is released on the event loop that waits on it, not on a worker thread.
+        response = _model(messages, info)
+        if response.text == WAITING:
+            # `summarize` has had the model's whole request to finish while `research` was held.
+            gate.release()
+        return response
 
     def delete() -> str:
         return 'deleted'
@@ -185,12 +207,13 @@ def _agent(durability: AbstractCapability[None], scenario: Scenario, name: str, 
         return requests.build_results(approve_all=True)
 
     approval = scenario == 'BackgroundTools.survives_approval_wait'
+    background = [research, *([summarize] if scenario == 'BackgroundTools.reports_in_call_order' else [])]
     return Agent(
-        FunctionModel(_model),
+        FunctionModel(model),
         name=name,
         deps_type=type(None),
         toolsets=[
-            FunctionToolset([research], id='research', metadata={'background': True}),
+            FunctionToolset(background, id='research', metadata={'background': True}),
             *([FunctionToolset([Tool(delete, requires_approval=True)], id='gated')] if approval else []),
         ],
         capabilities=[
@@ -221,9 +244,9 @@ def _foreground(engine: Engine) -> bool:
 
 
 def _gate_for(scenario: Scenario, engine: Engine) -> _Gate:
-    # A foreground engine runs `research` before the model asks for approval, so the gate can't wait for it. Nor can
-    # Azure's in-memory worker, which runs one activity at a time: a held call would block the whole orchestration.
-    held = scenario == 'BackgroundTools.survives_approval_wait'
+    # A foreground engine runs `research` before the model answers again, so the gate can't wait for that. Nor can Azure's in-memory worker, which runs one activity at a time: a held call would block
+    # the whole orchestration.
+    held = scenario != 'BackgroundTools.runs_in_background'
     return _Gate(open=not held or _foreground(engine) or engine == 'azure_durable_task')
 
 

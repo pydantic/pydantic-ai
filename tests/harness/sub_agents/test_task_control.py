@@ -310,6 +310,75 @@ class TestSubAgentsTaskControl:
         [backgrounded] = recorder.of(TaskBackgroundedEvent)
         assert backgrounded.reason == 'requested'
 
+    async def test_background_reports_from_one_step_arrive_in_call_order(self) -> None:
+        """A task that finishes first still reports after one the model called before it in the same response."""
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        fast = Agent(TestModel(call_tools=[], custom_output_text='fast result'))
+
+        async def after_fast_finishes(messages: list[ModelMessage]) -> ModelResponse:
+            owner = DelegationTasks.current()
+            assert owner is not None
+            while not any(r.agent_name == 'fast' and r.status == 'finished' for r in owner.records.values()):
+                await anyio.lowlevel.checkpoint()
+            gate.opened.set()
+            return text('Waiting for the reports.')
+
+        parent = Agent(
+            scripted(
+                ModelResponse(
+                    parts=[
+                        ToolCallPart('delegate_task', {'agent_name': 'slow', 'task': 'Slow.', 'background': True}),
+                        ToolCallPart('delegate_task', {'agent_name': 'fast', 'task': 'Fast.', 'background': True}),
+                    ]
+                ),
+                after_fast_finishes,
+                text('Done.'),
+            ),
+            capabilities=[controlled(SubAgent(slow, name='slow'), SubAgent(fast, name='fast'))],
+        )
+        with anyio.fail_after(WAIT):
+            result = await parent.run('Go.')
+        reports = task_texts(result.all_messages())
+        assert [('slow result' in report, 'fast result' in report) for report in reports] == [
+            (True, False),
+            (False, True),
+        ]
+
+    async def test_resuming_a_task_whose_report_is_held_delivers_that_report_first(self) -> None:
+        """A message to a task whose report waits behind an earlier call resumes it without losing that report."""
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        fast = Agent(TestModel(call_tools=[], custom_output_text='fast result'))
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            responses = sum(isinstance(message, ModelResponse) for message in messages)
+            if responses == 0:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('delegate_task', {'agent_name': 'slow', 'task': 'Slow.', 'background': True}),
+                        ToolCallPart('delegate_task', {'agent_name': 'fast', 'task': 'Fast.', 'background': True}),
+                    ]
+                )
+            if responses == 1:
+                owner = DelegationTasks.current()
+                assert owner is not None
+                while not any(r.agent_name == 'fast' and r.status == 'finished' for r in owner.records.values()):
+                    await anyio.lowlevel.checkpoint()
+                return call('message_task', task_id=task_id_in(tool_returns(messages)[1]), message='Again.')
+            gate.opened.set()
+            return text('Done.' if len(task_texts(messages)) == 3 else 'Waiting.')
+
+        parent = Agent(
+            FunctionModel(respond),
+            capabilities=[controlled(SubAgent(slow, name='slow'), SubAgent(fast, name='fast'))],
+        )
+        with anyio.fail_after(WAIT):
+            result = await parent.run('Go.')
+        assert result.output == 'Done.'
+        reports = task_texts(result.all_messages())
+        assert sorted('slow result' in report for report in reports) == [False, False, True]
+
     # The engine gate admits it on Temporal, whose replay test is in `test_temporal.py`.
     @pytest.mark.parametrize('durable', [False, True])
     async def test_a_slow_task_moves_to_the_background_after_auto_background_after(self, durable: bool) -> None:

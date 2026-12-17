@@ -208,6 +208,7 @@ def test_pending_engines_keep_their_measured_scenarios() -> None:
         engine: sorted(name for name in SCENARIOS if name in _table(engine).support) for engine in PENDING_ENGINES
     }
     every = [
+        'BackgroundTools.reports_in_call_order',
         'BackgroundTools.runs_in_background',
         'BackgroundTools.survives_approval_wait',
         'FunctionToolset.returns_file_shaped_data',

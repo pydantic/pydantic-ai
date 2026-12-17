@@ -1094,6 +1094,7 @@ UNTESTED_ISSUE = 12291
 Scenario = Literal[
     'BackgroundTools.runs_in_background',
     'BackgroundTools.survives_approval_wait',
+    'BackgroundTools.reports_in_call_order',
     'RunContext.emit_from_tool',
     'RunContext.enqueue_from_tool',
     'RunContext.emit_in_unit',
@@ -1112,6 +1113,8 @@ table has a cell for each that it doesn't support. What each scenario checks:
 - `BackgroundTools.survives_approval_wait`: while that call is still running, the model calls a tool that needs
   approval, which a `HandleDeferredToolCalls` handler that takes a resume token answers mid-run. The call keeps
   running across the wait, without the run suspending, and its result arrives.
+- `BackgroundTools.reports_in_call_order`: the model calls two background tools in one response, and the second
+  finishes first. Their results still arrive in the order the model called them.
 - `RunContext.*`: `ctx.emit` and `ctx.enqueue` from a function tool, from inside a durable unit (a
   `@durable_operation`), and from a hook. What the run observes, its custom and capability events and enqueued
   messages, must be the same after recovery or replay, each once. The public `SCENARIO_RUNS`

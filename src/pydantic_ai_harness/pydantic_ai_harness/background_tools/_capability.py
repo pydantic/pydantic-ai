@@ -36,7 +36,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.in_flight import InFlightWork
-from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturn, ToolReturnPart, UserContent
+from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnPart, UserContent
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -48,6 +48,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AbstractToolset, PreparedToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart, make_background_result
+from pydantic_ai_harness._report_delivery import position_in_response
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities import WrapToolExecuteHandler
@@ -129,14 +130,6 @@ def _refuse_if_suspending_by_ending_run(ctx: RunContext[Any], background: list[s
 def _instructions(ctx: RunContext[Any]) -> str | None:
     # No call runs in the background in a realtime session or a run that can't track it; see `_background_mode`.
     return None if ctx.realtime or _foreground_reason(ctx) else _INSTRUCTIONS
-
-
-def _position_in_response(ctx: RunContext[Any], call: ToolCallPart) -> int:
-    """The call's position among the tool calls of the response being executed, the last one in the history."""
-    response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
-    call_ids = [part.tool_call_id for part in response.tool_calls] if response else []
-    # A call the model didn't make, such as one a capability builds and runs itself, sorts after the step's own.
-    return call_ids.index(call.tool_call_id) if call.tool_call_id in call_ids else len(call_ids)
 
 
 def _dispatched_by_tool(ctx: RunContext[Any]) -> bool:
@@ -618,7 +611,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
 
         task_id = call.tool_call_id
         tool_name = call.tool_name
-        dispatched = (ctx.run_step, _position_in_response(ctx, call))
+        dispatched = (ctx.run_step, position_in_response(ctx, call.tool_call_id))
 
         # The model-visible task ID stays the call's, but the work needs an ID none of this capability's live calls has,
         # as a call ID can repeat. Looked up in its own calls, so dispatching many calls stays linear.
