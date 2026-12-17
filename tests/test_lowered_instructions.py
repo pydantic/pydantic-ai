@@ -34,6 +34,7 @@ from pydantic_ai.capabilities import (
     Hooks,
     ModelFallback,
     PrefixTools,
+    Toolset,
     WrapperCapability,
 )
 from pydantic_ai.durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH
@@ -59,6 +60,7 @@ from pydantic_ai.messages import (
     TextContent,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     ToolsetInstructionSource,
     UserPromptPart,
     sanitize_messages,
@@ -67,6 +69,9 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets._definition_authority import GateWording
+from pydantic_ai.toolsets._definition_gate import gate_tool_name
 
 from ._inline_snapshot import snapshot
 from .conftest import try_import
@@ -1229,6 +1234,83 @@ async def test_a_run_recorded_before_the_relay_leaves_a_lowered_deferred_wrapper
     assert statements(received.messages[0]) == []
     assert not any('Second note.' in text for text in last_request_texts(received.messages[-1]))
     assert not any('Second note.' in (instructions or '') for instructions in received.instructions)
+
+
+def lookup(query: str) -> str:
+    """Look `query` up."""
+    return f'found {query}'
+
+
+async def test_a_run_recorded_before_the_relay_still_states_a_lowered_deferred_wrappers_gate_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The replay leaves the tree's lowered blocks out, but not the catalog of the gate tool the load reveals.
+
+    The catalog is stated from the definitions under the gate, not from the lowered blocks a wrapper relays, so an old
+    recording never offers a gate tool without saying what it calls.
+    """
+    recorded_before = _RecordedBeforeTheRelay(monkeypatch)
+    received = Received()
+    gate = gate_tool_name('w', GateWording())
+    responses = [
+        ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'}, tool_call_id='load')]),
+        ModelResponse(
+            parts=[ToolCallPart(gate, {'tool_name': 'lookup', 'args_json': '{"query": "x"}'}, tool_call_id='gate')]
+        ),
+    ]
+    offered: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append([tool.name for tool in info.function_tools])
+        received.messages.append(messages)
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    spec = FunctionToolset[None]([lookup], id='spec').prepared(
+        lambda ctx, tool_defs: [replace(tool_def, description_authority='none') for tool_def in tool_defs]
+    )
+    tree = CombinedCapability[None](
+        [Capability[None](id='first', instructions='First note.'), Toolset[None](spec, id='spec')],
+        id='w',
+        defer_loading=True,
+        description='W.',
+    )
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[WrapperCapability[None](tree).with_authority('user')],
+    )
+    result = await agent.run('Hi')
+
+    assert set(recorded_before.asked) == {WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH}
+    assert offered == [['load_capability'], ['load_capability', gate], ['load_capability', gate]]
+    [catalog] = statements(result.all_messages())
+    assert (catalog.id, catalog.authority) == (InstructionId(CapabilityInstructionSource('w')), 'none')
+    assert json.loads(catalog.content or '') == snapshot(
+        {
+            'gate_tool': 'call_toolset_50e721e4_tool',
+            'toolset': 'w',
+            'tools': [
+                {
+                    'name': 'lookup',
+                    'description': 'Look `query` up.',
+                    'input_schema': {
+                        'additionalProperties': False,
+                        'properties': {'query': {'type': 'string'}},
+                        'required': ['query'],
+                        'type': 'object',
+                    },
+                }
+            ],
+        }
+    )
+    assert not any('First note.' in text for text in last_request_texts(received.messages[-1]))
+    assert [
+        part.content
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == gate
+    ] == ['found x']
 
 
 async def test_a_run_recorded_before_the_relay_leaves_a_deferred_containers_lowered_child_out_once_loaded(
