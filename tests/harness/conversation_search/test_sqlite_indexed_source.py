@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import re
 import sqlite3
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +27,7 @@ from pydantic_ai.messages import (
     InstructionDeltaPart,
     InstructionId,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     TextPart,
@@ -41,7 +43,9 @@ from pydantic_ai_harness.conversation_search import (
     SearchScope,
     SnapshotHistorySource,
     SqliteIndexedHistorySource,
+    _fts,
 )
+from pydantic_ai_harness.conversation_search._fts import _Loaded, _SqliteSearchIndex  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.media import FileMediaStore
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord, SqliteStepStore
 
@@ -414,56 +418,21 @@ class TestSqliteIndexedHistorySource:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
         await _seed_run(store, 'r1', [_user('the MOOSE note')], minute=1)
-        original = SnapshotHistorySource.run_history
+        original = _SqliteSearchIndex._load  # pyright: ignore[reportPrivateUsage]
         raced: list[bool] = []
 
-        async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
+        async def load(index: _SqliteSearchIndex, run_id: str, rerender: bool) -> _Loaded:
             if not raced:
                 raced.append(True)
                 # The other process indexes the run between this search's check and its write.
                 await _search(_toolset(SqliteStepStore(database=database)), 'moose')
                 await _write(database, 'UPDATE conversation_search_documents SET length = 99')
-            return await original(source, run_id=run_id)
+            return await original(index, run_id, rerender)
 
-        monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
+        monkeypatch.setattr(_SqliteSearchIndex, '_load', load)
 
         assert 'the MOOSE note' in await _search(_toolset(store), 'moose')
         assert _rows(database, 'SELECT length FROM conversation_search_documents') == [(99,)]
-
-    async def test_instruction_change_keys_survive_a_core_repr_change(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Keys stored by one library version still match those a later one computes.
-
-        A release that renders `InstructionDeltaPart` differently must not make an inherited
-        instruction change count as new, which would index the request again in every later run.
-        """
-        store = SqliteStepStore(database=tmp_path / 'sessions.db')
-        user = _user('finish the HERON task')
-        call = ModelResponse(parts=[ToolCallPart(tool_name='finish', args={}, tool_call_id='c1')])
-        tool_return = ModelRequest(parts=[ToolReturnPart(tool_name='finish', content='ok', tool_call_id='c1')])
-        changed = replace(
-            tool_return,
-            parts=[
-                *tool_return.parts,
-                InstructionDeltaPart(
-                    id=InstructionId(AgentInstructionSource(), name='state'), content='status FINISHED'
-                ),
-            ],
-        )
-        await _seed_run(store, 'r1', [user, call, tool_return], minute=1)
-        await _seed_run(store, 'r2', [user, call, changed, _reply('all set')], minute=2)
-        toolset = _toolset(store, context_lines=0)
-        assert (await _search(toolset, 'ok')).count('[run:') == 2
-
-        def later_repr(part: InstructionDeltaPart) -> str:
-            return 'InstructionDeltaPart(<a later release>)'
-
-        monkeypatch.setattr(InstructionDeltaPart, '__repr__', later_repr)
-        assert repr(changed.parts[-1]) == 'InstructionDeltaPart(<a later release>)'
-        await _seed_run(store, 'r3', [user, call, changed, _reply('all set'), _user('next step')], minute=3)
-
-        assert (await _search(toolset, 'ok')).count('[run:') == 2
 
     async def test_a_newer_index_is_not_overwritten_by_an_older_load(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -472,20 +441,22 @@ class TestSqliteIndexedHistorySource:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
         await _seed_run(store, 'r1', [_user('the first turn')], minute=1)
-        original = SnapshotHistorySource.run_history
+        original = _SqliteSearchIndex._load  # pyright: ignore[reportPrivateUsage]
         raced: list[bool] = []
 
-        async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
-            history = await original(source, run_id=run_id)
+        async def load(index: _SqliteSearchIndex, run_id: str, rerender: bool) -> _Loaded:
+            loaded = await original(index, run_id, rerender)
             if not raced:
                 raced.append(True)
                 await store.save_snapshot(
-                    ContinuableSnapshot(run_id='r1', step_index=1, messages=[*history, _reply('the YAK reply')])
+                    ContinuableSnapshot(
+                        run_id='r1', step_index=1, messages=[_user('the first turn'), _reply('the YAK reply')]
+                    )
                 )
                 await _search(_toolset(SqliteStepStore(database=database)), 'yak')
-            return history
+            return loaded
 
-        monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
+        monkeypatch.setattr(_SqliteSearchIndex, '_load', load)
 
         assert 'the YAK reply' in await _search(_toolset(store), 'yak')
 
@@ -495,14 +466,14 @@ class TestSqliteIndexedHistorySource:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
         await _seed_run(store, 'r1', [_user('the BISON note')], minute=1)
-        original = SnapshotHistorySource.run_history
+        original = _SqliteSearchIndex._load  # pyright: ignore[reportPrivateUsage]
 
-        async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
-            history = await original(source, run_id=run_id)
+        async def load(index: _SqliteSearchIndex, run_id: str, rerender: bool) -> _Loaded:
+            loaded = await original(index, run_id, rerender)
             await _write(database, 'DELETE FROM runs WHERE run_id = ?', (run_id,))
-            return history
+            return loaded
 
-        monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
+        monkeypatch.setattr(_SqliteSearchIndex, '_load', load)
 
         assert 'No matches' in await _search(_toolset(store), 'bison')
         assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_messages') == [(0,)]
@@ -515,20 +486,20 @@ class TestSqliteIndexedHistorySource:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
         await _seed_run(store, 'r1', [_user('my MARMOT note')], conversation_id='c1', minute=1)
-        original = SnapshotHistorySource.run_history
+        original = _SqliteSearchIndex._load  # pyright: ignore[reportPrivateUsage]
         reused: list[str] = []
 
-        async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
-            history = await original(source, run_id=run_id)
+        async def load(index: _SqliteSearchIndex, run_id: str, rerender: bool) -> _Loaded:
+            loaded = await original(index, run_id, rerender)
             if not reused:
                 reused.append(run_id)
                 # Another process deletes the run, reuses its id in another conversation, and indexes it.
                 await _write(database, "DELETE FROM runs WHERE run_id = 'r1'")
                 await _seed_run(store, 'r1', [_user('their MARMOT secret')], conversation_id='c2', minute=2)
                 await _search(_toolset(store, scope='conversation'), 'marmot', conversation_id='c2')
-            return history
+            return loaded
 
-        monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
+        monkeypatch.setattr(_SqliteSearchIndex, '_load', load)
 
         rendered = await _search(_toolset(store, scope='conversation'), 'marmot', conversation_id='c1')
         assert 'secret' not in rendered
@@ -540,16 +511,18 @@ class TestSqliteIndexedHistorySource:
         """Text loaded for a run that was then deleted and its id reused is not written under the new run."""
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
-        await store.register_run(RunRecord(run_id='r1', conversation_id='c1', started_at=_started(1)))
-        original = SnapshotHistorySource.run_history
+        await _seed_run(store, 'r1', [_user('the deleted WOMBAT secret')], conversation_id='c1', minute=1)
+        original = _SqliteSearchIndex._load  # pyright: ignore[reportPrivateUsage]
 
-        async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
-            monkeypatch.setattr(SnapshotHistorySource, 'run_history', original)
+        async def load(index: _SqliteSearchIndex, run_id: str, rerender: bool) -> _Loaded:
+            monkeypatch.setattr(_SqliteSearchIndex, '_load', original)
+            loaded = await original(index, run_id, rerender)
+            await _write(database, "DELETE FROM snapshots WHERE run_id = 'r1'")
             await _write(database, "DELETE FROM runs WHERE run_id = 'r1'")
             await store.register_run(RunRecord(run_id='r1', conversation_id='c2', started_at=_started(2)))
-            return [_user('the deleted WOMBAT secret')]
+            return loaded
 
-        monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
+        monkeypatch.setattr(_SqliteSearchIndex, '_load', load)
         await _search(_toolset(store, scope='conversation'), 'wombat', conversation_id='c1')
         # Checked before the next search, whose refresh would replace any rows written here.
         assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_messages') == [(0,)]
@@ -562,22 +535,22 @@ class TestSqliteIndexedHistorySource:
     ) -> None:
         store = SqliteStepStore(database=tmp_path / 'sessions.db', max_snapshots_per_run=1)
         await _seed_run(store, 'r1', [_user('an opening'), _user('the TAPIR note')])
-        original = SnapshotHistorySource.run_history
+        original = _SqliteSearchIndex.windows
         calls: list[str] = []
 
-        async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
+        async def windows(
+            index: _SqliteSearchIndex, run_id: str, spans: Sequence[tuple[int, int]]
+        ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
             calls.append(run_id)
-            # The second load is the reload of the ranked window.
-            if len(calls) == 2:
-                await store.save_snapshot(
-                    ContinuableSnapshot(run_id='r1', step_index=1, messages=[_user('the TAPIR note')])
-                )
-            return await original(source, run_id=run_id)
+            await store.save_snapshot(
+                ContinuableSnapshot(run_id='r1', step_index=1, messages=[_user('the TAPIR note')])
+            )
+            return await original(index, run_id, spans)
 
-        monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
+        monkeypatch.setattr(_SqliteSearchIndex, 'windows', windows)
 
         assert 'No matches' in await _search(_toolset(store, context_lines=0), 'tapir')
-        assert len(calls) == 2
+        assert calls == ['r1']
 
     async def test_a_window_of_a_run_id_reused_after_ranking_is_dropped(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -585,23 +558,24 @@ class TestSqliteIndexedHistorySource:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
         await _seed_run(store, 'r1', [_user('the TAPIR note')], conversation_id='c1', minute=1)
-        original = SnapshotHistorySource.run_history
+        original = _SqliteSearchIndex.windows
         calls: list[str] = []
 
-        async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
+        async def windows(
+            index: _SqliteSearchIndex, run_id: str, spans: Sequence[tuple[int, int]]
+        ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
             calls.append(run_id)
-            if len(calls) == 2:
-                # The same text under the same id, now another conversation's: only the registration differs.
-                await _write(database, "DELETE FROM runs WHERE run_id = 'r1'")
-                await store.register_run(RunRecord(run_id='r1', conversation_id='c2', started_at=_started(2)))
-            return await original(source, run_id=run_id)
+            # The same text under the same id, now another conversation's: only the registration differs.
+            await _write(database, "DELETE FROM runs WHERE run_id = 'r1'")
+            await store.register_run(RunRecord(run_id='r1', conversation_id='c2', started_at=_started(2)))
+            return await original(index, run_id, spans)
 
-        monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
+        monkeypatch.setattr(_SqliteSearchIndex, 'windows', windows)
 
         rendered = await _search(_toolset(store, scope='conversation'), 'tapir', conversation_id='c1')
 
         assert 'No matches' in rendered
-        assert len(calls) == 2
+        assert calls == ['r1']
 
     async def test_binary_content_is_not_copied_into_the_index(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
@@ -695,3 +669,195 @@ class TestIndexErrors:
 
         with pytest.raises(sqlite3.DatabaseError, match='database or disk is full'):
             await _search(toolset, 'gecko')
+
+
+def _response(*texts: str) -> ModelResponse:
+    return ModelResponse(parts=[TextPart(content=text) for text in texts], timestamp=_started(0))
+
+
+async def _seed_edits(store: InMemoryStepStore | SqliteStepStore) -> None:
+    """Snapshots a compaction rewrote: a request merged into a new one, a reply edited, an empty reply."""
+    opening = _user('the opening')
+    reply = _response('one MANGO', 'two')
+    await _seed_run(
+        store,
+        'edited',
+        [opening, reply],
+        # A compaction merged the opening into a request with a new aside, ahead of the kept reply.
+        [ModelRequest(parts=[*opening.parts, UserPromptPart(content='the KIWI aside')]), reply],
+        # The reply was edited: its first part kept, a new one added, and an empty reply after it.
+        [
+            opening,
+            _response('one MANGO', 'three PAPAYA'),
+            ModelResponse(parts=[], timestamp=_started(0)),
+            _user('next'),
+        ],
+        conversation_id='c1',
+        minute=1,
+    )
+    await _seed_run(store, 'later', [opening, reply, _user('a later MANGO question')], conversation_id='c1', minute=2)
+
+
+async def _parity(
+    tmp_path: Path, seed: Callable[[InMemoryStepStore | SqliteStepStore], Awaitable[None]], queries: Sequence[str]
+) -> SqliteStepStore:
+    memory = InMemoryStepStore()
+    sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
+    await seed(memory)
+    await seed(sqlite)
+    for run_id in (None, 'edited'):
+        for query in queries:
+            expected = await _search(_toolset(memory, context_lines=1), query, run_id=run_id)
+            actual = await _search(_toolset(sqlite, context_lines=1), query, run_id=run_id)
+            assert _excerpts(actual) == _excerpts(expected), (run_id, query)
+    return sqlite
+
+
+class TestStoredMessages:
+    """The index derives each stored message once, and rebuilds runs' records from the store's references."""
+
+    async def test_compaction_edits_match_the_scan(self, tmp_path: Path) -> None:
+        await _parity(tmp_path, _seed_edits, ('mango', 'papaya', 'kiwi', 'opening', 'next'))
+
+    @pytest.mark.parametrize(
+        'limits', [('_MAX_REMEMBERED_KEYS', '_MAX_PARTS', '_MAX_LAYOUTS'), ('_MAX_PARTS',)], ids=['all', 'parts']
+    )
+    async def test_small_memory_limits_give_the_same_results(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: tuple[str, ...]
+    ) -> None:
+        for name in limits:
+            monkeypatch.setattr(_fts, name, 1)
+        await _parity(tmp_path, _seed_edits, ('mango', 'papaya', 'kiwi'))
+
+    async def test_a_first_index_derives_the_store_front_to_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_fts, '_PREPARE_FROM_RUNS', 1)
+        monkeypatch.setattr(_fts, '_PREPARE_BATCH', 1)
+        sqlite = await _parity(tmp_path, _seed_edits, ('mango',))
+        (stored,) = _rows(tmp_path / 'sessions.db', 'SELECT COUNT(*) FROM conversation_search_stored')[0]
+        assert stored == len(_rows(tmp_path / 'sessions.db', 'SELECT sha256 FROM snapshot_messages'))
+        # A message that does not decode is left for the run holding it.
+        await _write(tmp_path / 'sessions.db', 'DELETE FROM conversation_search_stored')
+        await _write(tmp_path / 'sessions.db', 'UPDATE snapshot_messages SET message = \'{"kind": "request"}\'')
+        await _write(tmp_path / 'sessions.db', "UPDATE conversation_search_runs SET format_version = 'other'")
+        assert 'No matches' in await _search(_toolset(sqlite), 'mango')
+
+    async def test_keys_outlive_a_process_but_not_the_stored_message(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the SALMON note')], minute=1)
+        assert 'SALMON' in await _search(_toolset(store), 'salmon')
+        # Hashes only, no text.
+        assert 'salmon' not in str(_rows(database, 'SELECT * FROM conversation_search_stored')).lower()
+
+        # Another process renders the run again from the stored keys.
+        await _write(database, "UPDATE conversation_search_runs SET format_version = 'other'")
+        assert 'SALMON' in await _search(_toolset(SqliteStepStore(database=database)), 'salmon')
+
+        await _write(database, "DELETE FROM snapshots WHERE run_id = 'r1'")
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_stored') == [(0,)]
+
+    async def test_words_of_a_message_nothing_kept_are_decoded(self, tmp_path: Path) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        await _seed_run(store, 'r1', [_user('the SALMON note')], minute=1)
+        index = _SqliteSearchIndex(store)
+
+        def words() -> dict[str, list[str]]:
+            with index._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                ((sha256,),) = conn.execute('SELECT sha256 FROM snapshot_messages').fetchall()
+                return index.records.words(conn, [sha256])
+
+        assert list((await anyio.to_thread.run_sync(words)).values()) == [['user', 'the', 'salmon', 'note']]
+
+    async def test_snapshots_that_do_not_decode_are_skipped(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'missing', [_user('a missing EEL')], minute=1)
+        await _seed_run(store, 'broken', [_user('a broken EEL'), _user('another broken EEL')], minute=2)
+        await _seed_run(store, 'fine', [_user('a fine EEL')], minute=3)
+        await _seed_run(store, 'short', [_user('a short EEL'), _user('and more')], minute=4)
+        await _write(
+            database,
+            'DELETE FROM snapshot_message_refs WHERE position = 1 AND snapshot_seq IN '
+            "(SELECT seq FROM snapshots WHERE run_id = 'short')",
+        )
+        (missing,) = _rows(
+            database,
+            'SELECT r.sha256 FROM snapshot_message_refs r JOIN snapshots s ON s.seq = r.snapshot_seq '
+            "WHERE s.run_id = 'missing'",
+        )
+        await _write(database, 'DELETE FROM snapshot_messages WHERE sha256 = ?', missing)
+        await _write(
+            database,
+            'UPDATE snapshot_messages SET message = \'{"kind": "request", "parts": [{"part_kind": "bogus"}]}\' '
+            'WHERE sha256 IN (SELECT r.sha256 FROM snapshot_message_refs r JOIN snapshots s ON s.seq = r.snapshot_seq '
+            "WHERE s.run_id = 'broken')",
+        )
+
+        rendered = await _search(_toolset(store), 'eel')
+
+        assert 'a fine EEL' in rendered
+        assert 'missing' not in rendered and 'broken' not in rendered and 'short' not in rendered
+        assert 'Skipping unparsable snapshot row for run missing' in caplog.text
+        assert 'Skipping unparsable snapshot row for run broken' in caplog.text
+
+    async def test_a_snapshot_written_inline_is_searched(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await store.register_run(RunRecord(run_id='old', conversation_id='c1', started_at=_started(1)))
+        messages: list[ModelMessage] = [_user('an inline HERON'), _reply('noted')]
+        history = ModelMessagesTypeAdapter.dump_json(messages).decode()
+        for step_index, stored in enumerate((history, '[{"kind": "bogus"}]', '"not a history"')):
+            await _write(
+                database,
+                'INSERT INTO snapshots (run_id, step_index, conversation_id, timestamp, state, messages) '
+                "VALUES ('old', ?, 'c1', '2026-01-01T00:00:00+00:00', 'complete', ?)",
+                (step_index, stored),
+            )
+
+        matches = await SqliteIndexedHistorySource(store).search(
+            'heron', conversation_id=None, run_id='old', limit=1, context_lines=1
+        )
+
+        assert [match.messages for match in matches] == [messages]
+        assert 'Skipping unparsable snapshot row for run old' in caplog.text
+
+    async def test_externalized_text_is_indexed(self, tmp_path: Path) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db', media_threshold_bytes=8)
+        await _seed_run(store, 'r1', [_user('a long OTTER note that the store keeps outside the message')], minute=1)
+
+        assert 'a long OTTER note' in await _search(_toolset(store), 'otter')
+
+    async def test_a_document_dropped_while_loading_leaves_the_run_for_the_next_search(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        shared = _user('the shared WALRUS')
+        await _seed_run(store, 'r1', [shared], minute=1)
+        await _seed_run(store, 'r2', [shared], minute=2)
+        assert 'WALRUS' in await _search(_toolset(store), 'walrus')
+        await store.save_snapshot(ContinuableSnapshot(run_id='r2', step_index=1, messages=[shared, _reply('ok')]))
+        original = _SqliteSearchIndex._load  # pyright: ignore[reportPrivateUsage]
+
+        async def load(index: _SqliteSearchIndex, run_id: str, rerender: bool) -> _Loaded:
+            loaded = await original(index, run_id, rerender)
+            monkeypatch.setattr(_SqliteSearchIndex, '_load', original)
+            # `r1` held the document, so `r2` loaded without its words; now `r1` is gone.
+            await _write(database, "DELETE FROM snapshots WHERE run_id = 'r1'")
+            await _write(database, "DELETE FROM runs WHERE run_id = 'r1'")
+            return loaded
+
+        monkeypatch.setattr(_SqliteSearchIndex, '_load', load)
+        indexed = "SELECT snapshot_count FROM conversation_search_runs WHERE run_id = 'r2'"
+        # The write rolled back, so the run keeps its earlier rows and stays stale.
+        assert 'the shared WALRUS' in await _search(_toolset(store), 'walrus')
+        assert _rows(database, indexed) == [(1,)]
+
+        assert 'the shared WALRUS' in await _search(_toolset(store), 'walrus')
+        assert _rows(database, indexed) == [(2,)]
