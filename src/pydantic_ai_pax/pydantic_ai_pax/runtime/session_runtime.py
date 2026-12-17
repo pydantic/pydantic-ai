@@ -2373,8 +2373,21 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return True
         return override.active
 
-    async def _accept_batched_followup(self, raw_text: str) -> tuple[str, Sequence[BinaryContent]] | None:
-        """Run one queued follow-up through image resolution, `TurnStart`, and override checks."""
+    async def _fire_batched_turn_start(
+        self, extra_start: TurnStart, resolved_text: str, next_images: Sequence[BinaryContent]
+    ) -> bool:
+        """Run `TurnStart` and post-hook checks for one candidate batched follow-up."""
+        try:
+            await self.loader.fire(extra_start)
+        except PluginError:
+            return False
+        if extra_start.cancelled or (not extra_start.text.strip() and not next_images):
+            return False
+        return not (extra_start.text != resolved_text and await self._has_prompt_override(extra_start.text))
+
+    async def _accept_batched_followup(self, candidate: QueuedPrompt) -> tuple[str, Sequence[BinaryContent]] | None:
+        """Run one queued follow-up through image resolution, `TurnStart`, override checks, and queue pop."""
+        raw_text = candidate.text
         try:
             resolved_text, next_images = self.images.resolve(raw_text)
         except ValueError:
@@ -2382,15 +2395,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if await self._has_prompt_override(resolved_text):
             return None
         extra_start = TurnStart(text=resolved_text, automated=False)
-        try:
-            await self.loader.fire(extra_start)
-        except PluginError:
-            return None
-        if extra_start.cancelled or (not extra_start.text.strip() and not next_images):
-            return None
-        if extra_start.text != resolved_text and await self._has_prompt_override(extra_start.text):
-            return None
-        return extra_start.text, next_images
+        if await self._fire_batched_turn_start(extra_start, resolved_text, next_images) and self._pop_followup(
+            candidate, expected_text=raw_text
+        ):
+            return extra_start.text, next_images
+        await self.loader.fire(TurnEnd(text=extra_start.text, outcome='cancelled'))
+        return None
 
     async def _take_batched_followups(self) -> tuple[tuple[str, Sequence[BinaryContent]], ...]:
         """Drain consecutive plain queued follow-ups after an interrupt, stopping at hooks, overrides, or edits."""
@@ -2398,8 +2408,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         while candidates := self._plain_followups():
             candidate = candidates[0]
             raw_text = candidate.text
-            accepted = await self._accept_batched_followup(raw_text)
-            if accepted is None or not self._pop_followup(candidate, expected_text=raw_text):
+            accepted = await self._accept_batched_followup(candidate)
+            if accepted is None:
                 break
             print_prompt(self.console, raw_text)
             extra.append(accepted)

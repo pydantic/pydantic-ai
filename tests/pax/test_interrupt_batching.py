@@ -835,6 +835,7 @@ class _TurnHookSettings(BaseModel):
 
 _TURN_HOOK_STARTS: list[str] = []
 _TURN_HOOK_ENDS: list[tuple[str, str]] = []
+_TURN_HOOK_PAUSE: list[tuple[anyio.Event, anyio.Event]] = []
 
 
 class _TurnHookPlugin(Plugin[_TurnHookSettings]):
@@ -853,6 +854,10 @@ class _TurnHookPlugin(Plugin[_TurnHookSettings]):
             event.text = '   '
         elif self.settings.action == 'override':
             event.text = f'$custom:alt rewritten {self.settings.target}'
+        elif self.settings.action == 'pause':
+            entered, release = _TURN_HOOK_PAUSE[0]
+            entered.set()
+            await release.wait()
         else:
             event.text = f'rewritten {self.settings.target}'
 
@@ -1335,12 +1340,20 @@ async def test_batched_second_entry_hook_stop_runs_later_entries_in_order(tmp_pa
             live.submit(EOFError())
     await shell.close('eof')
 
+    assert _TURN_HOOK_STARTS == ['start', 'first', 'second', 'second', 'third']
     if action == 'blank':
         assert seen_requests == [
             ('default', ['start']),
             ('default', ['first']),
             ('default', ['   ']),
             ('default', ['third']),
+        ]
+        assert _TURN_HOOK_ENDS == [
+            ('cancelled', 'start'),
+            ('cancelled', '   '),
+            ('completed', 'first'),
+            ('completed', '   '),
+            ('completed', 'third'),
         ]
     elif action == 'override':
         assert seen_requests == [
@@ -1349,11 +1362,26 @@ async def test_batched_second_entry_hook_stop_runs_later_entries_in_order(tmp_pa
             ('alt', ['rewritten second']),
             ('default', ['third']),
         ]
+        assert _TURN_HOOK_ENDS == [
+            ('cancelled', 'start'),
+            ('cancelled', '$custom:alt rewritten second'),
+            ('completed', 'first'),
+            ('completed', '$custom:alt rewritten second'),
+            ('completed', 'third'),
+        ]
     else:
         assert seen_requests == [
             ('default', ['start']),
             ('default', ['first']),
             ('default', ['third']),
+        ]
+        second_own_outcome = 'cancelled' if action == 'cancel' else 'failed'
+        assert _TURN_HOOK_ENDS == [
+            ('cancelled', 'start'),
+            ('cancelled', 'second'),
+            ('completed', 'first'),
+            (second_own_outcome, 'second'),
+            ('completed', 'third'),
         ]
 
 
@@ -1411,7 +1439,7 @@ async def test_batched_turn_start_end_contract_for_n_entries_and_cancelled_extra
     assert _TURN_HOOK_STARTS == ['start', 'one', 'two', 'three']
     assert _TURN_HOOK_ENDS == [('cancelled', 'start'), ('completed', 'one\ntwo\nthree')]
 
-    # 2. A cancelled extra entry gets a TurnStart with no TurnEnd in turn 1, stays queued, then re-fires TurnStart later.
+    # 2. A cancelled extra entry gets a matching cancelled TurnEnd in turn 1, stays queued, then runs on its own turn.
     _TURN_HOOK_STARTS.clear()
     _TURN_HOOK_ENDS.clear()
     first_streaming2 = anyio.Event()
@@ -1465,7 +1493,99 @@ async def test_batched_turn_start_end_contract_for_n_entries_and_cancelled_extra
     assert _TURN_HOOK_STARTS == ['start', 'one', 'two', 'two', 'three']
     assert _TURN_HOOK_ENDS == [
         ('cancelled', 'start'),
+        ('cancelled', 'two'),
         ('completed', 'one'),
         ('completed', 'two'),
         ('completed', 'three'),
     ]
+
+
+@pytest.mark.parametrize('mutation', ['edit', 'remove'])
+async def test_batched_entry_mutated_while_turn_start_awaits_emits_cancelled_turn_end(
+    tmp_path: Path, mutation: str
+) -> None:
+    _TURN_HOOK_STARTS.clear()
+    _TURN_HOOK_ENDS.clear()
+    _TURN_HOOK_PAUSE.clear()
+    first_streaming = anyio.Event()
+    hook_waiting = anyio.Event()
+    hook_release = anyio.Event()
+    all_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+    expected_requests = 4 if mutation == 'edit' else 3
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield f'reply {len(seen_requests)}'
+        if len(seen_requests) == expected_requests:
+            all_done.set()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / f'{mutation}.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='turn-hook',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': 'pause', 'target': 'second'},
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=False,
+    )
+    await shell.loader.load_all()
+    _TURN_HOOK_PAUSE.append((hook_waiting, hook_release))
+    try:
+        async with _bound_editor(shell) as live:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(shell.loop)
+                _queue(live, 'start')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await first_streaming.wait()
+                _queue(live, 'first', 'second', 'third')
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await hook_waiting.wait()
+                target = next(item for item in shell.queue if item.text == 'second')
+                if mutation == 'edit':
+                    shell.edit_queued(target.id, 'edited second')
+                else:
+                    shell.remove_queued(target.id)
+                hook_release.set()
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await all_done.wait()
+                await anyio.lowlevel.checkpoint()
+                live.submit(EOFError())
+    finally:
+        _TURN_HOOK_PAUSE.clear()
+    await shell.close('eof')
+
+    assert shell.queue == []
+    if mutation == 'edit':
+        assert seen_requests == [['start'], ['first'], ['edited second'], ['third']]
+        assert _TURN_HOOK_STARTS == ['start', 'first', 'second', 'edited second', 'third']
+        assert _TURN_HOOK_ENDS == [
+            ('cancelled', 'start'),
+            ('cancelled', 'second'),
+            ('completed', 'first'),
+            ('completed', 'edited second'),
+            ('completed', 'third'),
+        ]
+    else:
+        assert seen_requests == [['start'], ['first'], ['third']]
+        assert _TURN_HOOK_STARTS == ['start', 'first', 'second', 'third']
+        assert _TURN_HOOK_ENDS == [
+            ('cancelled', 'start'),
+            ('cancelled', 'second'),
+            ('completed', 'first'),
+            ('completed', 'third'),
+        ]

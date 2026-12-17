@@ -3457,7 +3457,9 @@ other than `'session'` or `'process'` raises `ValueError`, and a `Plugin[...]` s
 that is not a pydantic `BaseModel` raises `TypeError`. Every moment's event but `TurnStart` is frozen.
 For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus each batched
 follow-up) and `on_turn_end` fires once with `TurnEnd.text` set to the accepted entries joined by
-`\n`; a cancelled extra entry stays queued and fires its own `TurnStart` again later.
+`\n`; any extra entry whose `TurnStart` fired but that does not join the batch (cancelled, failed,
+blank, overridden, or edited/removed while hooks awaited) gets a matching
+`TurnEnd(outcome='cancelled')` and, if still queued, runs on its own turn later.
 
 ## OpenAI- and Anthropic-compatible servers
 

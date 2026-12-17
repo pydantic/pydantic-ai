@@ -1107,8 +1107,9 @@ class TurnStart:
     for that turn and removed before the model sees the prompt. For a single-prompt turn,
     `TurnEnd.text` is this prompt. For a batched post-interrupt turn, `on_turn_start` fires once
     per entry (primary prompt plus each batched follow-up) while `on_turn_end` fires once with
-    all accepted entries joined by `'\n'`; a cancelled extra entry stays queued and fires its
-    own `TurnStart` again later.
+    all accepted entries joined by `'\n'`; an extra entry excluded from the batch (cancelled,
+    failed, blank, overridden, or edited/removed while hooks awaited) gets a matching
+    `TurnEnd(outcome='cancelled')` and, if still queued, runs on its own turn later.
     """
 
     text: str
@@ -1128,7 +1129,8 @@ class TurnEnd:
     r"""The turn finished. `result` is set when it completed, `error` when it failed.
 
     For a batched post-interrupt turn, `on_turn_end` fires once after the turn ends with `text`
-    set to the accepted entries joined by `'\n'`.
+    set to the accepted entries joined by `'\n'`; any extra entry whose `TurnStart` fired but
+    that did not join the batch gets a matching `TurnEnd(outcome='cancelled')`.
     """
 
     text: str
