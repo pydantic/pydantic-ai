@@ -2665,7 +2665,7 @@ async def test_image_input(
     result = await agent.run(['Here is the photo.', image_content])
 
     assert result.output == snapshot(True)
-    assert result.response.model_name == snapshot('jev-1.13.0')
+    assert result.response.model_name == snapshot('jev-1.16.0')
     assert request_capture.headers[0]['typesafe-danger-zone-images'] == 'true'
     body, assets = multipart(request_capture.headers[0], request_capture.raw_bodies[0])
     assert body['state'] == snapshot("""\
