@@ -2060,8 +2060,6 @@ class TestSafeDownload:
 
         assert started.is_set()
         assert exc_info.value.request is not None
-        if httpx is not None:
-            assert isinstance(exc_info.value, httpx.RequestError)
 
     @pytest.mark.parametrize('total_timeout', [300, None])
     async def test_early_timeout_error_keeps_its_type(
@@ -2088,11 +2086,37 @@ class TestSafeDownload:
 
         monkeypatch.setattr('pydantic_ai._ssrf._download_following_redirects', block_forever)
 
-        with pytest.raises(httpx2.RequestError, match=r'total timeout of 0\.05 seconds') as exc_info:
+        with pytest.raises(httpx2.RequestError, match=r'total timeout of 0\.05 seconds'):
             await safe_download('https://example.com/file.txt', total_timeout=0.05)
 
-        if httpx is not None:
-            assert isinstance(exc_info.value, httpx.RequestError)
+    @pytest.mark.skipif(httpx is None, reason='legacy httpx is not installed')
+    async def test_total_timeout_errors_remain_compatible_with_legacy_httpx(
+        self, serve_requests: Callable[[RequestHandler], None], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A total timeout raises an error both families' request-error handlers match.
+
+        The body-trickle case has an in-flight request and the blocked case has none yet; both
+        must stay catchable as legacy `httpx.RequestError`.
+        """
+        assert httpx is not None
+        started, release = anyio.Event(), anyio.Event()
+        serve_requests(gated_stream_response(b'first', b' rest', started=started, release=release))
+
+        with pytest.raises(httpx.RequestError) as exc_info:
+            await safe_download('https://example.com/file.txt', total_timeout=0.05)
+
+        assert isinstance(exc_info.value, httpx2.RequestError)
+
+        async def block_forever(*_args: object, **_kwargs: object) -> httpx2.Response:
+            await anyio.Event().wait()
+            raise AssertionError('unreachable')  # pragma: no cover
+
+        monkeypatch.setattr('pydantic_ai._ssrf._download_following_redirects', block_forever)
+
+        with pytest.raises(httpx.RequestError) as exc_info:
+            await safe_download('https://example.com/file.txt', total_timeout=0.05)
+
+        assert isinstance(exc_info.value, httpx2.RequestError)
 
     async def test_total_timeout_covers_redirect_hop(self, serve_requests: Callable[[RequestHandler], None]) -> None:
         """The deadline runs across a redirect into the body it lands on, not per hop."""
