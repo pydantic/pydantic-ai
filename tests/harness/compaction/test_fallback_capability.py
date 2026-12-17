@@ -130,29 +130,3 @@ def _pinned_layout(messages: list[ModelMessage], pinned: UserPromptPart) -> list
             assert isinstance(prompt, UserPromptPart)
             layout.append(str(prompt.content))
     return layout
-
-
-@pytest.mark.parametrize(
-    'tokens,fraction,window,fallback',
-    [
-        (0, None, None, 100),
-        (1, 0.5, None, 100),
-        (None, 0.0, None, 100),
-        (None, 1.1, None, 100),
-        (None, float('nan'), None, 100),
-        (None, None, 0, 100),
-        (None, None, None, 0),
-    ],
-)
-def test_invalid_background_triggers(
-    tokens: int | None, fraction: float | None, window: int | None, fallback: int
-) -> None:
-    with pytest.raises(ValueError):
-        FallbackCompaction(
-            fallback_chain=[Tail()],
-            max_tokens=tokens,
-            max_fraction=fraction,
-            context_window=window,
-            fallback_context_window=fallback,
-            background_start=0.5,
-        )

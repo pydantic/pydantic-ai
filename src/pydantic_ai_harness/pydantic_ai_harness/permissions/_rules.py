@@ -419,7 +419,7 @@ def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: 
     """Whether a string argument matches `glob` as given and as a normalized path: both for `'allow'`, else either.
 
     For `'ask'` and `'deny'` the glob also matches the end of a longer path, such as an absolute one. On Windows
-    paths are compared case-insensitively, with `/` for separators.
+    paths and globs are compared case-insensitively, with `/` for separators.
     """
     if not isinstance(value, str):
         return False
@@ -428,7 +428,7 @@ def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: 
     forms = [value, posixpath.normpath(value)]
     if not posix:
         forms = [form.replace('\\', '/').lower() for form in (value, ntpath.normpath(value))]
-        glob = glob.lower()
+        glob = glob.replace('\\', '/').lower()
     if rule.verdict == 'allow':
         return all(fnmatchcase(form, glob) for form in forms)
     return any(fnmatchcase(form, glob) or fnmatchcase(form, f'*/{glob}') for form in forms)

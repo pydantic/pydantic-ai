@@ -62,7 +62,8 @@ work.
 A durable run that waits for an external event the engine records, such as an answer to a
 [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that takes a resume token,
 applies `on_end` at the wait as well. It cancels `'cancel'` work before it waits. It keeps `'drain'` work running
-through the wait, and only goes on once that work has finished too. It leaves `'detach'` work alone.
+through the wait and goes on as soon as the answer arrives, without waiting for that work: its result still reaches a
+later request, as the run waits for it before it ends. It leaves `'detach'` work alone.
 """
 
 InFlightWorkState: TypeAlias = Literal['running', 'succeeded', 'failed', 'cancelled']
@@ -280,14 +281,20 @@ def _snapshot(work: InFlightWork[Any]) -> InFlightWorkSnapshot:
     )
 
 
-_waiting_registry: ContextVar[InFlightRegistry | None] = ContextVar('_waiting_in_flight_registry', default=None)
-"""The registry of the run whose capability hooks are resolving deferred tool calls, which may wait for an external event."""
+_waiting_registry: ContextVar[tuple[InFlightRegistry, RunContext[Any]] | None] = ContextVar(
+    '_waiting_in_flight_registry', default=None
+)
+"""The registry and context of the run whose capability hooks are resolving deferred tool calls, which may wait for an
+external event."""
+
+_NO_DRAIN_AFTER_DURABLE_WAIT_PATCH = 'pydantic_ai.in_flight.no_drain_after_durable_wait'
+"""The replay patch for a durable wait going on without waiting for `'drain'` work: a run recorded before it waited."""
 
 
 @contextmanager
-def external_waits_apply_on_end(registry: InFlightRegistry | None) -> Generator[None]:
+def external_waits_apply_on_end(registry: InFlightRegistry | None, ctx: RunContext[Any]) -> Generator[None]:
     """Make a durable wait for an external event inside apply the `on_end` of `registry`'s work."""
-    token = _waiting_registry.set(registry)
+    token = _waiting_registry.set(None if registry is None else (registry, ctx))
     try:
         yield
     finally:
@@ -297,11 +304,12 @@ def external_waits_apply_on_end(registry: InFlightRegistry | None) -> Generator[
 @asynccontextmanager
 async def durable_wait_scope() -> AsyncGenerator[None]:
     """Apply the `on_end` of the waiting run's work around a wait for an external event that a durable engine records."""
-    registry = _waiting_registry.get()
-    if registry is None:
+    waiting = _waiting_registry.get()
+    if waiting is None:
         yield
         return
-    async with registry._durable_wait():  # pyright: ignore[reportPrivateUsage]
+    registry, ctx = waiting
+    async with registry._durable_wait(ctx):  # pyright: ignore[reportPrivateUsage]
         yield
 
 
@@ -660,25 +668,36 @@ class InFlightRegistry:
         return result
 
     @asynccontextmanager
-    async def _durable_wait(self) -> AsyncGenerator[None]:
-        """Cancel `'cancel'` work before a durable wait, and wait for `'drain'` work after it.
+    async def _durable_wait(self, ctx: RunContext[Any]) -> AsyncGenerator[None]:
+        """Cancel `'cancel'` work before a durable wait, and, for a run recorded before, wait for `'drain'` work after it.
 
         On an engine that keeps the run's tasks across a wait (`RunDurability.keeps_tasks_across_waits`), `'drain'`
-        work goes on alongside the wait, and the run continues once both have finished. The engines that don't
-        refuse `ctx.in_flight` for now, so there is no such work there (see `external_events._before_park`). A wait
-        that raises, like one that timed out or one the engine refuses, raises straight away, and the run's end rule
-        then handles the work as it would after any other step. Unlike the wait to end the run, this wait emits no
-        events and opens no span.
+        work goes on alongside the wait, and the run continues once the wait has its answer, without waiting for that
+        work: it may itself be waiting on what the answer lets the run do, like a watcher for an approval-gated deploy.
+        Its result reaches a later request, as the run waits for `'drain'` work before it ends. The engines that don't
+        keep tasks refuse `ctx.in_flight` for now, so there is no such work there (see `external_events._before_park`).
+        A wait that raises, like one that timed out or one the engine refuses, raises straight away, and the run's end
+        rule then handles the work as it would after any other step. Unlike the wait to end the run, this wait emits
+        no events and opens no span.
+
+        A run the engine recorded before the wait stopped waiting for `'drain'` work goes on, replayed, only once that
+        work has finished too, where its history has it. The engine is asked through a replay patch, and only when
+        there is such work: without it both ways are the same, and a run's history gets no patch it doesn't need.
+        Work in this wait itself isn't waited for, since it would wait for itself.
         """
         # Work that reaches the wait itself, from its own task or one it started, like a call it makes that needs
-        # approval, is neither cancelled nor waited for: it would wait for itself.
-        # That includes the work that started it and waits for it in turn.
+        # approval, isn't cancelled: the wait is its own. That includes the work that started it.
         # The chain is read as holders, filled in once `start()` has the handle: under an eager task factory, work
-        # can reach the wait before that. Other work that is in such a wait itself is excluded too: two pieces
-        # would each wait for the other.
+        # can reach the wait before that. Other work that is in such a wait itself is left alone too.
         chain = _current_work.get()
         self._in_wait.extend(chain)
         try:
+            # Asked as the wait begins, so at the same point on replay.
+            drain_after = False
+            if any(not self._is_in_wait(work) for work in self._draining()):
+                from .durable_exec._patches import replay_patched
+
+                drain_after = not await replay_patched(ctx, _NO_DRAIN_AFTER_DURABLE_WAIT_PATCH)
             cancelling = [
                 work for work in self._live.values() if work.on_end == 'cancel' and not self._is_in_wait(work)
             ]
@@ -694,7 +713,7 @@ class InFlightRegistry:
             if errors:
                 raise errors[0]
             yield
-            while any(not self._is_in_wait(work) for work in self._draining()):
+            while drain_after and any(not self._is_in_wait(work) for work in self._draining()):
                 await self._changed.wait()
         finally:
             # One entry per holder, found by identity: holders are lists, and two empty ones compare equal, while the

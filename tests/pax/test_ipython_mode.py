@@ -14,7 +14,7 @@ from pydantic import TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent, AgentRunResultEvent, RunContext, Tool
-from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Hooks, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, Hooks, LocalWorkspace, PrefixTools
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -32,7 +32,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBa
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.guardrails import ToolGuardrail
-from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
@@ -545,6 +545,39 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
+    async def test_managed_rules_refuse_ipython_backend_under_full_permissions(self, tmp_path: Path) -> None:
+        """A cell runs on the host unchecked, so it could get past a managed deny: the backend is refused."""
+        script = _ScriptedRunner({'go': ['1 + 1']})
+        shell = _make_shell(
+            tmp_path,
+            Agent(script.model()),
+            code_mode=True,
+            backend='ipython',
+            permissions='full',
+            plugins=(Permissions[None]('full', managed_rules=[PermissionRule('deny', command='rm')]),),
+        )
+        try:
+            ended = await shell.run_turn(TurnStart(text='go'), headless=True)
+            assert ended.outcome == 'failed'
+            assert isinstance(ended.error, UserError)
+            assert 'managed permission rules' in str(ended.error)
+        finally:
+            await shell.close('exit')
+
+    async def test_a_managed_layer_added_to_the_run_refuses_ipython(self) -> None:
+        """Like the layer a `SubAgents` delegate inherits for its run, one the granted capabilities didn't list."""
+        agent = Agent(
+            _ScriptedRunner({'go': ['1 + 1']}).model(),
+            deps_type=type(None),
+            capabilities=ipython_capabilities([Permissions[None]('full')]),
+        )
+        managed = Permissions[None]('full', managed_rules=[PermissionRule('deny', command='rm')])
+        for layer in (managed, PrefixTools[None](wrapped=managed, prefix='x')):
+            with pytest.raises(UserError, match='managed permission rules'):
+                await agent.run('go', capabilities=[layer])
+        with pytest.raises(UserError, match='current mode: `auto`'):
+            await agent.run('go', capabilities=[Permissions[None]('full', max_mode='auto')])
+
     async def test_plan_mode_denies_ipython_cell_under_full_permissions(self, tmp_path: Path) -> None:
         script = _ScriptedRunner({'go': ['1 + 1']})
         shell = _make_shell(tmp_path, Agent(script.model()), code_mode=True, backend='ipython', permissions='full')
@@ -887,3 +920,29 @@ class TestIPythonKernelLifecycle:
             _assert_process_gone(child_pid)
         finally:
             await shell.close('exit')
+
+
+@requires_ipython
+@pytest.mark.parametrize('setting', [('run.code_mode_backend', 'monty'), ('run.code_mode', 'false')])
+async def test_leaving_ipython_code_mode_shuts_its_kernel_down_by_the_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: tuple[str, str]
+) -> None:
+    """Not a VCR test: it checks when the local kernel is shut down, which no model request shows."""
+    shell = _make_shell(tmp_path, Agent(TestModel(call_tools=[])), code_mode=True, backend='ipython')
+    try:
+        shell.run_plugins()
+        kernel = shell.speculation._ipython_kernel  # pyright: ignore[reportPrivateUsage]
+        assert kernel is not None
+        closed: list[bool] = []
+
+        async def close() -> None:
+            closed.append(True)
+
+        monkeypatch.setattr(kernel, 'close', close)
+        shell.context.set_setting(list(setting))
+        assert closed == []
+        assert shell.speculation._ipython_kernel is kernel  # pyright: ignore[reportPrivateUsage]
+        await shell.run_turn(TurnStart(text='hello'), headless=True)
+        assert closed == [True]
+    finally:
+        await shell.close('exit')

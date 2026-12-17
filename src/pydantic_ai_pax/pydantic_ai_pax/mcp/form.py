@@ -231,6 +231,7 @@ class ServerForm:
         if self.editing and self.original and name != self.original:
             self.store.delete(self.original)
             TokenStore(self.original).forget()  # Tokens belong to the old name; the renamed server signs in again.
+            self.store.forget_log(self.original)
         self.name = name
         return True
 

@@ -86,7 +86,7 @@ A `PermissionDecision` with `remember=True` lets later calls of the same tool on
 
 In a [durable](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) run, `approval_ask` takes a resume token so the engine can record its answer:
 
-- **Temporal** ([`TemporalDurability`](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)) and **Absurd** ([`AbsurdDurability`](https://pydantic.dev/docs/ai/harness/absurd/#waiting-for-approvals-and-answers)): `approval_ask` runs in the activity or step that records its answer, so the approver must return quickly.
+- **Temporal** ([`TemporalDurability`](https://pydantic.dev/docs/ai/harness/temporal/)) and **Absurd** ([`AbsurdDurability`](https://pydantic.dev/docs/ai/harness/absurd/#waiting-for-approvals-and-answers)): `approval_ask` runs in the activity or step that records its answer, so the approver must return quickly.
 - **AWS Lambda** ([`AWSLambdaDurability`](https://pydantic.dev/docs/ai/harness/aws-lambda/#approvals)): `approval_ask` runs in the step that records its answer, so the approver must return quickly; the callback created for the wait stays open until it expires, so set `HandleDeferredToolCalls(..., timeout=...)`. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls; record the person's approvals, and `remember=True`, with `approval_metadata` (see [Who approved](#who-approved)).
 - **Other durable engines**: refuse resume-token handlers with a `UserError` (see [Engines](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#engines)). Pass the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_permissions(requests, approve))` instead.
 
@@ -120,7 +120,40 @@ await adapter.run_stream(deferred_tool_results=results)
 - Every other tool runs in every mode, unless a [rule](#rules) matches it. Gate a tool of your own with `requires_approval=True`, a [`ToolGuardrail`](https://pydantic.dev/docs/ai/harness/guardrails/), or a [`ToolCallJudge`](https://pydantic.dev/docs/ai/harness/tool-call-judge/).
 - With `defer_loading=True` on its own, `Permissions` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
 
-`ask_commands` is a list of regular expressions, each searched for anywhere in the command. `DEFAULT_ASK_COMMANDS` asks about forced or recursive deletes (`rm -rf`), `git push`, `git reset --hard` and `git clean`, `sudo`, network clients (`curl`, `wget`, `ssh`, and others), package installs, `dd`, and `mkfs`. It is a convenience, not a sandbox: a command can do the same thing in a form no pattern matches, such as a script it writes first. Use a [sandbox](https://pydantic.dev/docs/ai/core-concepts/workspace/) when the agent must not reach something.
+`ask_commands` is a list of regular expressions, each searched for anywhere in the command. `DEFAULT_ASK_COMMANDS` asks about forced or recursive deletes (`rm -rf`), `git push`, `git reset --hard` and `git clean`, `sudo`, network clients (`curl`, `wget`, `ssh`, and others), package installs, `dd`, and `mkfs`. It is a convenience, not a sandbox: a command can do the same thing in a form no pattern matches, such as a script it writes first. The default list is not exhaustive: DNS lookups such as `dig` or `ping` (which can carry data out in the hostname) and infrastructure deletes such as `terraform destroy` or `kubectl delete` do not match, so `'auto'` runs them; add patterns for the ones you need to `ask_commands`. Use a [sandbox](https://pydantic.dev/docs/ai/core-concepts/workspace/) when the agent must not reach something.
+
+## Reviewing what `'auto'` lets through
+
+`review` is an async function that decides, in `'auto'`, the shell commands no rule allows and no `ask_commands` pattern matches, which otherwise run. IPython cells and other tools aren't reviewed. It gets the run context and the call, and returns `True` to run the call or `False` to hold it for the person like any other ask. To have a second model decide, use [`ApprovalReviewer.review`](https://pydantic.dev/docs/ai/harness/approval-reviewer/):
+
+```python
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
+from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.shell import Shell
+
+reviewer = ApprovalReviewer(
+    'anthropic:claude-haiku-5-5',
+    question='Could this command delete or overwrite data, leak secrets, or reach the network?',
+    tools=[],
+)
+
+
+async def review(ctx: RunContext[object], call: ToolCallPart) -> bool:
+    return (await reviewer.review(ctx, call)).decision == 'approve'
+
+
+agent = Agent(
+    'anthropic:claude-sonnet-5-5',
+    capabilities=[LocalWorkspace('.'), Shell(), Permissions('auto', review=review)],
+)
+```
+
+Calls approved or remembered before aren't reviewed again. A call whose arguments validation or a hook changed goes to the person unreviewed, so the review judges exactly what runs. A cleared call still needs any approval its tool requires. Pax's `auto` mode works this way.
+
+`review` runs in `before_tool_execute`, which a durable run executes in workflow code, so a model review there must be a durable operation. `ApprovalReviewer.review` is one when the reviewer is also one of the agent's capabilities, with an `id`: add it to `capabilities`, and keep `tools=[]` so its own approval handler doesn't approve the commands `Permissions` holds for the person.
 
 ## Rules
 
@@ -272,10 +305,10 @@ permissions = Permissions(
 - **`managed_rules`** are checked before `rules`. A managed `'deny'` refuses a call even when it was approved, and a managed `'ask'` holds a call even when a rule in `rules` allows it. A managed `'deny'` matched only inside quoted text, as in `sh -c "curl ..."`, still refuses the call instead of asking, so a commit message that names a denied command is refused too. A command too long to check, over 64 KiB, is refused while any managed `'deny'` about commands applies, with a reason saying so, since it can't be checked against one.
 - Every `'deny'`, managed or not, is checked before any `'ask'`, so approving a call never runs one that a rule in `rules` denies: the person running the agent can still make it stricter.
 - `max_mode` is checked on its own, before the `'ask'` rules in `rules` and before the person's `mode`, so what it holds stays for a person only. Only an `'allow'` in `managed_rules` skips the blanket ask of a `'read-only'` `max_mode`, and it doesn't skip a `'deny'` or `'ask'` in `rules`, a stricter `mode`, or `protected_paths`.
-- A call held by a managed rule or by `max_mode` is `person_only`, like a change to a protected path, and is held the same way, as soon as its arguments are valid, so a tool registered with `requires_approval=True` is held for a person too: an [`ApprovalReviewer`](https://pydantic.dev/docs/ai/harness/approval-reviewer/) never reviews it, and `remember=True` doesn't cover later calls. It runs only on an approval recorded as the person's: see [Who approved](#who-approved). A managed `'ask'` on a tool that is neither a command nor a file write takes the plain approval flow, with `{'permissions': {'person_only': True}}` in its deferred request's metadata.
+- A call held by a managed rule or by `max_mode` is `person_only`, like a change to a protected path, and is held the same way, as soon as its arguments are valid, so a tool registered with `requires_approval=True` is held for a person too: an [`ApprovalReviewer`](https://pydantic.dev/docs/ai/harness/approval-reviewer/) never reviews it, and `remember=True` doesn't cover later calls. It runs only on an approval recorded as the person's: see [Who approved](#who-approved). A managed `'ask'` on a tool that is neither a command nor a file write takes the plain approval flow, with `{'permissions': {'person_only': True}}` in its deferred request's metadata. `person_only_request(metadata)` reads that flag from a call's metadata, for a handler that doesn't go through `PermissionRequest`.
 - Several `Permissions` on one agent each check every call, so a second `Permissions('full')` can't loosen the first. A run-level capability with the same explicit `id` replaces the agent-level one instead, so keep managed capabilities' IDs, and what may replace them, under the operator's control.
 
-Output tools, such as a `ToolOutput` function, end the run instead of calling a tool, so no rule checks them: keep side effects a managed rule must reach in function tools. A sub-agent is held to these limits when the parent's `Permissions` reaches it, through `SubAgents(shared_capabilities=[...])`. Like the rest of `Permissions`, they are checked in the agent's process, on a machine the person running it may control: they keep an agent within an organization's settings, and are not a sandbox.
+Output tools, such as a `ToolOutput` function, end the run instead of calling a tool, so no rule checks them: keep side effects a managed rule must reach in function tools. `SubAgents` holds the delegates it runs in this process to these limits, and their own delegates, whether or not it shares the `Permissions`: it adds the managed layer, `max_mode`, `managed_rules` and the `ask_commands` they use, to each delegate's run. The person's own `mode` and `rules` reach a delegate only through `SubAgents(shared_capabilities=[...])`. A `max_mode` function is read once per delegation, with the parent run's context, and the delegate gets the mode it returned. A `tools` predicate in `managed_rules` is called with the delegate's run context. Under durable execution, a delegation's child workflow, task or activity can't see the run's capabilities, so `Permissions` carries the layer, with the `max_mode` it read, into the units each tool call starts, only when there is one, and `SubAgents` passes it on to the delegate, the delegate's own delegations included, on every engine. Inside a unit, what was carried is added to the agent's own limits, so it can only narrow them, and a `max_mode` function the unit's context can't answer reads as `'read-only'`. It travels with the call's run context, not its arguments, so the model can't write it, and a run without managed limits records the same calls as before. The layer lands in the engine's record of the call: it's policy configuration, not a secret. A rule whose `tools` is a predicate, or a metadata match JSON would change, can't be carried, so a durable delegation under one raises `UserError`; a tool a `DynamicToolset` provides, which may build a delegation only inside its unit, raises it only if it does delegate. A remote sub-agent runs its own agent on its worker, out of the parent's reach, so `SubAgents` refuses a delegation to one with `UserError` while a managed layer applies. Like the rest of `Permissions`, they are checked in the agent's process, on a machine the person running it may control: they keep an agent within an organization's settings, and are not a sandbox.
 
 ## Changing the mode during a run
 
@@ -288,6 +321,8 @@ current: PermissionMode = 'read-only'
 permissions = Permissions(lambda ctx: current)
 ```
 
+In a durable run, a `mode` or `max_mode` function runs in workflow code and is read again on replay, so it must be deterministic: pass a value that can change, such as a clock, a file or remote configuration, through `deps` or a durable step.
+
 ## Telemetry
 
 `Permissions` emits no spans of its own. It records each decision as attributes on core's `execute_tool` span for the call, whatever the content settings, so a denied or held call can be told apart from one that ran:
@@ -295,7 +330,7 @@ permissions = Permissions(lambda ctx: current)
 | Attribute | Value |
 | --- | --- |
 | `permissions.decision` | `allow`, `ask`, or `deny` |
-| `permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved, or a person-only call refused because its approval records no person), or `remembered` (an approval given with `remember=True`) |
+| `permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved, or a person-only call refused because its approval records no person), `remembered` (an approval given with `remember=True`), or `reviewed` (a command `review` cleared). A command `review` didn't clear is `decision='ask'` with `source='mode'` |
 | `permissions.mode` | the permission mode in effect |
 | `permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
 

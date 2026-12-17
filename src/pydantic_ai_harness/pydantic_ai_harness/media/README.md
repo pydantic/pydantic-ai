@@ -31,8 +31,8 @@ Every store implements the `MediaStore` protocol (`put`, `get`, `exists`, `publi
 
 | Store | Backed by | Use when |
 |---|---|---|
-| `FileMediaStore(directory=...)` | A directory on disk | Local runs and tests |
-| `SqliteMediaStore(...)` | A SQLite database | A single-file store that travels with the data |
+| `FileMediaStore(directory=...)` | A directory on the machine running the agent, not in the workspace | Local runs and tests |
+| `SqliteMediaStore(...)` | A SQLite database on the machine running the agent, not in the workspace | A single-file store that travels with the data |
 | `S3MediaStore(...)` | S3 or an S3-compatible bucket | Shared or production storage |
 | `MongoMediaStore(...)` | MongoDB (SHA-256-addressed chunking) | A MongoDB deployment; blobs larger than one BSON document, split so no chunk hits the 16 MiB cap |
 | `PostgresMediaStore(...)` | PostgreSQL (one `BYTEA` row per blob) | A PostgreSQL deployment; blobs up to 1 GB |
