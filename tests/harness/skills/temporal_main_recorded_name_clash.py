@@ -77,10 +77,12 @@ class MainRecordedNameClashWorkflow:
 
 async def _record() -> None:  # pragma: no cover
     """Run the workflow to completion on a time-skipping test server and write its history."""
+    from temporalio.client import Client
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
     from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin
+    from tests.harness.record_durable_histories import IDENTITY
     from tests.temporal_utils import temporal_dev_server_cache_dir
 
     for library, description, body in (
@@ -95,14 +97,19 @@ async def _record() -> None:  # pragma: no cover
         plugins=[PydanticAIPlugin()], download_dest_dir=temporal_dev_server_cache_dir()
     ) as env:
         task_queue = f'main-recorded-name-clash-{uuid.uuid4()}'
+        # In place of the default `<pid>@<host>` identity, as the other recorded histories have.
+        client = await Client.connect(
+            env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()], identity=IDENTITY
+        )
         async with Worker(
-            env.client,
+            client,
             task_queue=task_queue,
             workflows=[MainRecordedNameClashWorkflow],
             plugins=[AgentPlugin(main_recorded_name_clash_agent)],
             workflow_runner=UnsandboxedWorkflowRunner(),
+            identity=IDENTITY,
         ):
-            handle = await env.client.start_workflow(
+            handle = await client.start_workflow(
                 MainRecordedNameClashWorkflow.run,
                 args=['review this'],
                 id=MAIN_RECORDED_NAME_CLASH_WORKFLOW_ID,

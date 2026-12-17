@@ -25,7 +25,7 @@
         "workflowRunTimeout": "315360000s",
         "workflowTaskTimeout": "10s",
         "originalExecutionRunId": "c21cbdca-2329-4c7b-b183-161eb2545197",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "firstExecutionRunId": "c21cbdca-2329-4c7b-b183-161eb2545197",
         "attempt": 1,
         "firstWorkflowTaskBackoff": "0s",
@@ -50,7 +50,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "2",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "378"
       }
     },
@@ -60,7 +60,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "2",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {
           "coreUsedFlags": [
@@ -144,7 +144,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "5",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -165,7 +165,7 @@
         },
         "scheduledEventId": "5",
         "startedEventId": "6",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -186,7 +186,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "8",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "3041"
       }
     },
@@ -196,7 +196,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "8",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -272,7 +272,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "11",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -293,7 +293,7 @@
         },
         "scheduledEventId": "11",
         "startedEventId": "12",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -314,7 +314,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "14",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "5730"
       }
     },
@@ -324,7 +324,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "14",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -400,7 +400,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "17",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -421,7 +421,7 @@
         },
         "scheduledEventId": "17",
         "startedEventId": "18",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -442,7 +442,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "20",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "8710"
       }
     },
@@ -452,7 +452,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "20",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -528,7 +528,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "23",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -549,7 +549,7 @@
         },
         "scheduledEventId": "23",
         "startedEventId": "24",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -570,7 +570,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "26",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "11409"
       }
     },
@@ -580,7 +580,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "26",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -656,7 +656,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "29",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -677,7 +677,7 @@
         },
         "scheduledEventId": "29",
         "startedEventId": "30",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -698,7 +698,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "32",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "14110"
       }
     },
@@ -708,7 +708,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "32",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -784,7 +784,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "35",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -805,7 +805,7 @@
         },
         "scheduledEventId": "35",
         "startedEventId": "36",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -826,7 +826,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "38",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "17102"
       }
     },
@@ -836,7 +836,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "38",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -912,7 +912,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "41",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -933,7 +933,7 @@
         },
         "scheduledEventId": "41",
         "startedEventId": "42",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -954,7 +954,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "44",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "19810"
       }
     },
@@ -964,7 +964,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "44",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1040,7 +1040,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "47",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -1061,7 +1061,7 @@
         },
         "scheduledEventId": "47",
         "startedEventId": "48",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -1082,7 +1082,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "50",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "22532"
       }
     },
@@ -1092,7 +1092,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "50",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1168,7 +1168,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "53",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -1189,7 +1189,7 @@
         },
         "scheduledEventId": "53",
         "startedEventId": "54",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -1210,7 +1210,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "56",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "25262"
       }
     },
@@ -1220,7 +1220,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "56",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1296,7 +1296,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "59",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -1317,7 +1317,7 @@
         },
         "scheduledEventId": "59",
         "startedEventId": "60",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -1338,7 +1338,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "62",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "27934"
       }
     },
@@ -1348,7 +1348,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "62",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1424,7 +1424,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "65",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -1445,7 +1445,7 @@
         },
         "scheduledEventId": "65",
         "startedEventId": "66",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -1466,7 +1466,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "68",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "30638"
       }
     },
@@ -1476,7 +1476,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "68",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1552,7 +1552,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "71",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -1573,7 +1573,7 @@
         },
         "scheduledEventId": "71",
         "startedEventId": "72",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -1594,7 +1594,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "74",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "33311"
       }
     },
@@ -1604,7 +1604,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "74",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1680,7 +1680,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "77",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -1701,7 +1701,7 @@
         },
         "scheduledEventId": "77",
         "startedEventId": "78",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -1722,7 +1722,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "80",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "35992"
       }
     },
@@ -1732,7 +1732,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "80",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1808,7 +1808,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "83",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -1829,7 +1829,7 @@
         },
         "scheduledEventId": "83",
         "startedEventId": "84",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -1850,7 +1850,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "86",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "38664"
       }
     },
@@ -1860,7 +1860,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "86",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -1936,7 +1936,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "89",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -1957,7 +1957,7 @@
         },
         "scheduledEventId": "89",
         "startedEventId": "90",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -1978,7 +1978,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "92",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "41368"
       }
     },
@@ -1988,7 +1988,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "92",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -2064,7 +2064,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "95",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -2085,7 +2085,7 @@
         },
         "scheduledEventId": "95",
         "startedEventId": "96",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -2106,7 +2106,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "98",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "44005"
       }
     },
@@ -2116,7 +2116,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "98",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -2192,7 +2192,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "101",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -2213,7 +2213,7 @@
         },
         "scheduledEventId": "101",
         "startedEventId": "102",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -2234,7 +2234,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "104",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "46660"
       }
     },
@@ -2244,7 +2244,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "104",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -2320,7 +2320,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "107",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -2341,7 +2341,7 @@
         },
         "scheduledEventId": "107",
         "startedEventId": "108",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -2362,7 +2362,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "110",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "49333"
       }
     },
@@ -2372,7 +2372,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "110",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
@@ -2448,7 +2448,7 @@
       "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED",
       "activityTaskStartedEventAttributes": {
         "scheduledEventId": "113",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "attempt": 1
       }
     },
@@ -2469,7 +2469,7 @@
         },
         "scheduledEventId": "113",
         "startedEventId": "114",
-        "identity": "2215339@pydantic-ai"
+        "identity": "record-durable-histories"
       }
     },
     {
@@ -2490,7 +2490,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
       "workflowTaskStartedEventAttributes": {
         "scheduledEventId": "116",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "historySizeBytes": "55965"
       }
     },
@@ -2500,7 +2500,7 @@
       "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
       "workflowTaskCompletedEventAttributes": {
         "scheduledEventId": "116",
-        "identity": "2215339@pydantic-ai",
+        "identity": "record-durable-histories",
         "binaryChecksum": "c48c980696c92f409efc78c2d21c5e72",
         "sdkMetadata": {},
         "meteringMetadata": {}
