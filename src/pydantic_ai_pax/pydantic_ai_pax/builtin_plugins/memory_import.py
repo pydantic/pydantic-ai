@@ -116,7 +116,10 @@ async def plan(*, source: Path, target: Path, store: FileMemoryStore, scope: str
             continue
         before = None if current is None else current.content
         after = with_section(before, text) if name == INDEX else text
-        if after == before:
+        if len(after) > MAX_CHARS:
+            # Past the limit, `Memory` could no longer read or edit the whole file, nor a later import.
+            skipped.append(f'{name} (with the import, the copy in Pax would be over {MAX_CHARS:,} characters)')
+        elif after == before:
             unchanged.append(name)
         else:
             changes.append(Change(name=name, before=before, after=after))

@@ -3424,7 +3424,7 @@ and refuses, writing nothing, if either side changed since.
 - Run it again to bring in what changed: it replaces the marked section and the copied files.
   Nothing is deleted, from either side.
 - Files over 65,536 characters, links, hidden files and names a memory file can't have are left
-  out.
+  out, and so is a file the import would take past 65,536 characters in Pax.
 
 The model then reads the imported notes as notes the agent wrote in an earlier run.
 

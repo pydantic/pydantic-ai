@@ -389,14 +389,14 @@ async def test_approval_refuses_a_file_that_grew_past_the_limit(
 ) -> None:
     # Exactly at the limit at preview time; after the append, a capped read still matches the preview.
     monkeypatch.setattr(memory_import, 'MAX_CHARS', 200)
-    saved = pax_file(repository, 'MEMORY.md')
+    saved = pax_file(repository, 'feedback_testing.md')
     saved.parent.mkdir(parents=True)
     saved.write_text('x' * 199 + '\n')
     shell, _ = await session(tmp_path, repository)
     try:
         await shell.commands.execute_async('/memory import')
         saved.write_text(saved.read_text() + '- appended after the preview\n')
-        with pytest.raises(ValueError, match=r"Pax's MEMORY\.md changed since the preview"):
+        with pytest.raises(ValueError, match=r"Pax's feedback_testing\.md changed since the preview"):
             await shell.commands.execute_async('/memory import approve')
     finally:
         await shell.loader.close('exit')
@@ -427,7 +427,7 @@ async def test_files_it_leaves_out(
     tmp_path: Path, repository: Path, claude: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(memory_import, 'MAX_CHARS', 100)
-    (claude / 'MEMORY.md').unlink()
+    (claude / 'MEMORY.md').write_text('- one more note\n')
     (claude / 'feedback_testing.md').unlink()
     (claude / 'large.md').write_text('x' * 101)
     (claude / 'linked.md').symlink_to(tmp_path / 'elsewhere.md')
@@ -438,14 +438,16 @@ async def test_files_it_leaves_out(
     (claude / 'big_in_pax.md').write_text('small\n')
     pax_file(repository, 'big_in_pax.md').parent.mkdir(parents=True)
     pax_file(repository, 'big_in_pax.md').write_text('y' * 101)
+    pax_file(repository, 'MEMORY.md').write_text('z' * 90)
     [preview] = await commands(tmp_path, repository, '/memory import')
-    assert preview.split('\n')[2:10] == snapshot(
+    assert preview.split('\n')[2:11] == snapshot(
         [
             '  new: kept.md',
             '  skipped: .hidden.md (hidden)',
             '  skipped: binary.md (unreadable: UnicodeDecodeError)',
             '  skipped: large.md (over 100 characters)',
             '  skipped: linked.md (not a regular file)',
+            '  skipped: MEMORY.md (with the import, the copy in Pax would be over 100 characters)',
             '  skipped: big_in_pax.md (the copy in Pax is over 100 characters)',
             "  skipped: two words.md (a name Pax memory can't hold)",
             '',
