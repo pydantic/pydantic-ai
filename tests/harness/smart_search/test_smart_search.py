@@ -20,7 +20,7 @@ from opentelemetry.trace import StatusCode
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import LocalWorkspace, Toolset
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import Model
@@ -555,15 +555,17 @@ judged snippet counts as one request against the run's request limit.\
         assert 'outside the working directory' not in str(span.to_json())
 
     @pytest.mark.usefixtures('instrument_all_agents')
+    @pytest.mark.parametrize('through_toolset_capability', [False, True])
     async def test_a_toolset_registered_on_its_own_records_its_span(
-        self, capfire: CaptureLogfire, tmp_path: Path
+        self, capfire: CaptureLogfire, tmp_path: Path, through_toolset_capability: bool
     ) -> None:
         write_repo(tmp_path)
+        toolset = SmartSearchToolset[None](model=language_judge('expired'))
         agent = Agent(
             calls_smart_search(),
             deps_type=type(None),
-            capabilities=[LocalWorkspace[None](tmp_path)],
-            toolsets=[SmartSearchToolset[None](model=language_judge('expired'))],
+            capabilities=[LocalWorkspace[None](tmp_path), *([Toolset(toolset)] if through_toolset_capability else [])],
+            toolsets=[] if through_toolset_capability else [toolset],
         )
         await search(agent)
         [span] = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'smart search']
