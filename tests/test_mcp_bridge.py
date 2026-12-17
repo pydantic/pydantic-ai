@@ -710,7 +710,7 @@ async def test_a_lowered_wrapper_offers_the_wrapped_servers_tools_through_the_br
     `PrefixTools` the gate tool is still named for the capability's id: the prefix is on the server's tools.
     """
     mcp = MCP[None](local=docs_server(), id='docs')
-    gate = gate_tool_name('docs', mcp._gate_wording())  # pyright: ignore[reportPrivateUsage]
+    gate = 'call_mcp_46b42b42_tool'
     received = Received()
     script = [ModelResponse(parts=[ToolCallPart(gate, {'tool_name': tool_name, 'args_json': '{"a": 1, "b": 2}'})])]
 
