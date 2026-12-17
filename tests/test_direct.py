@@ -1,5 +1,5 @@
 import re
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC
 from typing import cast
@@ -16,8 +16,12 @@ from pydantic_ai.direct import (
     model_request_stream_sync,
     model_request_sync,
 )
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    AgentInstructionSource,
     FinalResultEvent,
+    InstructionDeltaPart,
+    InstructionId,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -25,13 +29,19 @@ from pydantic_ai.messages import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    SystemPromptPart,
     TextPart,
     TextPartDelta,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
+    UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
@@ -301,3 +311,127 @@ def test_prepare_model():
 
         model = _prepare_model('test', False)
         assert isinstance(model, TestModel)
+
+
+def _stored_history_with_instruction_change() -> list[ModelMessage]:
+    """A history as an agent run stores it after its instructions changed mid-conversation."""
+    return [
+        ModelRequest(parts=[UserPromptPart('Hello')], instructions='Be concise.'),
+        ModelResponse(parts=[TextPart('Hi')]),
+        ModelRequest(
+            parts=[
+                InstructionDeltaPart(id=InstructionId(AgentInstructionSource()), content='Be verbose.'),
+                UserPromptPart('Again'),
+            ],
+            instructions='Be concise.',
+        ),
+    ]
+
+
+def _request_parts(messages: list[ModelMessage]) -> list[tuple[str, object]]:
+    return [
+        (part.part_kind, part.content if isinstance(part, UserPromptPart | SystemPromptPart) else None)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    ]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_model_request_prepares_stored_history_with_instruction_change(stream: bool):
+    """A stored history holding an `InstructionDeltaPart` is prepared, rather than raising in the adapter.
+
+    `FunctionModel` rejects an unprojected instruction change the way every provider adapter does.
+    """
+    received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def stream_respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        received.append(messages)
+        yield 'ok'
+
+    model = FunctionModel(respond, stream_function=stream_respond)
+    history = _stored_history_with_instruction_change()
+    with pytest.raises(UserError, match=r'Run the request through an `Agent`, or call `model.prepare_messages'):
+        await model.request(history, None, ModelRequestParameters())
+
+    if stream:
+        async with model_request_stream(model, history) as response:
+            async for _ in response:
+                pass
+    else:
+        await model_request(model, history)
+
+    assert _request_parts(received[-1]) == snapshot(
+        [
+            ('user-prompt', 'Hello'),
+            (
+                'user-prompt',
+                """\
+<system><pyai:context id="agent">
+Be verbose.
+</pyai:context></system>\
+""",
+            ),
+            ('user-prompt', 'Again'),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'native, fallback',
+    [
+        pytest.param(False, False, id='rendered-by-preparation'),
+        pytest.param(True, False, id='native-tool-addition'),
+        pytest.param(False, True, id='fallback-prepares-per-model'),
+    ],
+)
+async def test_model_request_with_stored_tool_availability_delta(native: bool, fallback: bool):
+    """A tool-availability change is prepared away only for a model that can't send it as it is.
+
+    A model with a native tool-addition channel gets the history untouched, as before.
+    """
+    received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    function_model = FunctionModel(
+        respond, profile=ModelProfile(tool_addition_mode='with_definitions') if native else None
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[TextPart('Hi')]),
+        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['search']), UserPromptPart('Again')]),
+    ]
+    await model_request(FallbackModel(function_model) if fallback else function_model, history)
+
+    [sent] = received
+    assert (sent == history) is native
+    assert any(isinstance(part, ToolAvailabilityDeltaPart) for m in sent for part in m.parts) is native
+
+
+async def test_model_request_sends_plain_history_unprepared():
+    """A history with nothing only preparation can render goes out as it was handed over.
+
+    A mid-conversation `SystemPromptPart` would be wrapped in `<system>` tags by `prepare_messages`;
+    without a part that needs preparation it reaches the model untouched.
+    """
+    received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello')]),
+        ModelResponse(parts=[TextPart('Hi')]),
+        ModelRequest(parts=[SystemPromptPart('Be verbose.'), UserPromptPart('Again')]),
+    ]
+    await model_request(FunctionModel(respond), history)
+
+    assert received == [history]

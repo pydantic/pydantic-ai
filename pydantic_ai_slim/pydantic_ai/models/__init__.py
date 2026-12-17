@@ -6406,7 +6406,7 @@ def _unprojected_instruction_delta_error() -> UserError:  # pyright: ignore[repo
     """Explain how direct model callers can project canonical instruction state."""
     return UserError(
         '`InstructionDeltaPart` and `InstructionBaselinePart` must be projected before calling this model. '
-        'Call `model.prepare_messages(messages)` first and pass the result. `Agent` does this for you.'
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the result.'
     )
 
 
@@ -6641,8 +6641,8 @@ def _unprepared_part_error(part: _UnpreparedPart) -> UserError:  # pyright: igno
     """
     return UserError(
         f'`{type(part).__name__}` cannot be rendered by this model. '
-        'Call `model.prepare_messages(messages)` first and pass the result — that translates the part '
-        'into the shape every model understands. `Agent` does this for you; a direct '
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the '
+        'result — that translates the part into the shape every model understands. A direct '
         '`Model.request()` or `Model.count_tokens()` call has to do it itself.'
     )
 
@@ -6663,8 +6663,8 @@ def _unconverted_speech_part_error() -> UserError:  # pyright: ignore[reportUnus
     """
     return UserError(
         '`SpeechPart` cannot be sent to this model as-is. '
-        'Call `model.prepare_messages(messages)` first and pass the result — that converts realtime '
-        'speech into the text and audio parts every model understands. `Agent` does this for you; a '
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the '
+        'result — that converts realtime speech into the text and audio parts every model understands. A '
         'direct `Model.request()` or `Model.count_tokens()` call has to do it itself.'
     )
 
