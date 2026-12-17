@@ -30,6 +30,7 @@ from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
     PrefixTools,
     ResolveModelId,
+    SetToolMetadata,
     SourcedInstruction as CapabilitiesSourcedInstruction,
     Thinking,
     ToolSearch,
@@ -60,11 +61,15 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityEvent,
+    CapabilitySource,
+    CustomEvent,
+    InstructionCapabilityPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    OperatorSource,
     TextPart,
     ToolCallPart,
     ToolReturn,
@@ -5517,3 +5522,170 @@ async def test_attributed_capability_id_under_a_wrapper_with_its_own_id() -> Non
 
     assert seen == {'for_run': 'inner', 'instructions': 'inner', 'hook': 'inner', 'registered': 'inner'}
     assert part_ids == ['capability:inner']
+
+
+async def test_attributed_capability_id_in_a_capability_function_under_a_wrapper_with_its_own_id() -> None:
+    """A `DynamicCapability`'s factory under a wrapper with its own `id` sees the wrapper's id, as its `for_run` would.
+
+    Not a VCR test: which capability the context names is in-process run state, which a recorded provider
+    exchange can't show.
+    """
+    seen: list[str | None] = []
+
+    def factory(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        seen.append(ctx.attributed_capability_id)
+        return None
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[DynamicCapability(factory, id='dynamic')])
+    await agent.run('go')
+    assert seen == ['dynamic']
+
+    seen.clear()
+    wrapped = WrapperCapability(id='outer', wrapped=DynamicCapability(factory, id='dynamic'))
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[wrapped])
+    await agent.run('go')
+    assert seen
+    assert set(seen) == {'outer'}
+
+
+@dataclass(kw_only=True)
+class _WrapperToolsetEvent(CapabilityEvent, namespace='test_wrapper_toolset_attribution', name='event'):
+    pass
+
+
+@dataclass(kw_only=True)
+class _WrapperToolsetAppEvent(CustomEvent, name='test_wrapper_toolset_app_event'):
+    pass
+
+
+@dataclass(kw_only=True)
+class _WrapperToolsetNote(InstructionCapabilityPart, namespace='test_wrapper_toolset_attribution', name='note'):
+    pass
+
+
+@dataclass
+class _ActingToolset(WrapperToolset[None]):
+    """Runs `action` with the context its `for_run_step` gets."""
+
+    action: Callable[[RunContext[None]], Awaitable[None]]
+
+    async def for_run_step(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+        await self.action(ctx)
+        return await super().for_run_step(ctx)
+
+
+@dataclass
+class _ActingCapability(AbstractCapability[None]):
+    """Wraps the agent's toolset in an `_ActingToolset` that runs `action`."""
+
+    id: str | None = 'actor'
+    action: Callable[[RunContext[None]], Awaitable[None]] = field(kw_only=True)
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return _ActingToolset(toolset, self.action)
+
+
+async def test_a_capabilitys_wrapper_toolset_emits_as_the_capability() -> None:
+    """A capability's wrapper toolset emits as the capability: its `CapabilityEvent`s carry its run id.
+
+    Not a VCR test: which capability an event is attributed to is in-process run state, which a recorded provider
+    exchange can't show.
+    """
+
+    async def emit(ctx: RunContext[None]) -> None:
+        await ctx.emit(_WrapperToolsetEvent())
+
+    events: list[AgentStreamEvent] = []
+
+    async def handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            events.append(event)
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[_ActingCapability(action=emit)])
+    await agent.run('go', event_stream_handler=handler)
+
+    emitted = [event for event in events if isinstance(event, _WrapperToolsetEvent)]
+    assert emitted
+    assert {event.capability_id for event in emitted} == {'actor'}
+
+
+async def test_a_capabilitys_wrapper_toolset_cannot_emit_application_events() -> None:
+    """A capability's wrapper toolset can't emit a `CustomEvent`, as its hooks can't.
+
+    Not a VCR test: the error is raised before any model request.
+    """
+
+    async def emit(ctx: RunContext[None]) -> None:
+        await ctx.emit(_WrapperToolsetAppEvent())
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[_ActingCapability(action=emit)])
+    with pytest.raises(UserError, match='Capabilities should define and emit `CapabilityEvent` subclasses'):
+        await agent.run('go')
+
+
+async def test_a_capabilitys_wrapper_toolset_enqueues_at_the_capabilitys_authority() -> None:
+    """What a capability's wrapper toolset enqueues is stamped with the capability's id and held to its authority.
+
+    Not a VCR test: the authority a part is stamped with is in-process run state, which a recorded provider
+    exchange doesn't carry.
+    """
+    enqueued: list[bool] = []
+
+    async def enqueue(ctx: RunContext[None]) -> None:
+        if not enqueued:
+            enqueued.append(True)
+            ctx.enqueue(_WrapperToolsetNote(content='Be brief.', source=OperatorSource()))
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('app_tool', {})])
+        return make_text_response('done')
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        deps_type=type(None),
+        capabilities=[_ActingCapability(action=enqueue).with_authority('user')],
+    )
+
+    @agent.tool_plain
+    def app_tool() -> str:
+        return 'ok'
+
+    result = await agent.run('go')
+
+    notes = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, _WrapperToolsetNote)
+    ]
+    assert [(note.capability_id, note.source) for note in notes] == [
+        ('actor', CapabilitySource('actor', authority='user'))
+    ]
+
+
+async def test_a_tool_selector_runs_as_its_capability() -> None:
+    """A `ToolSelector` function passed to `SetToolMetadata` runs in its wrapper toolset, as the capability.
+
+    Not a VCR test: which capability the context names is in-process run state, which a recorded provider
+    exchange can't show.
+    """
+    seen: list[tuple[str | None, str]] = []
+
+    def selector(ctx: RunContext[None], tool_def: ToolDefinition) -> bool:
+        [registered] = [run_id for run_id, cap in ctx.capabilities.items() if isinstance(cap, SetToolMetadata)]
+        seen.append((ctx.attributed_capability_id, registered))
+        return True
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[SetToolMetadata(tools=selector, flag=True)])
+
+    @agent.tool_plain
+    def app_tool() -> str:
+        return 'ok'
+
+    await agent.run('go')
+
+    assert seen
+    for attributed, registered in seen:
+        assert attributed == registered

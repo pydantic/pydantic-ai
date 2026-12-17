@@ -1108,8 +1108,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         During a run, the returned toolset's `for_run`, `for_run_step`, `get_tools` and instructions get a context
         attributed to this capability, as its hooks do:
         [`ctx.attributed_capability_id`][pydantic_ai.tools.RunContext.attributed_capability_id] names it there, and
-        what that code records or enqueues is the capability's. The toolset it wraps gets the context the run would
-        have given it, so the tools beneath aren't taken for this capability's.
+        what that code records, emits or enqueues is the capability's. The toolset it wraps gets the context the run
+        would have given it, so the tools beneath aren't taken for this capability's.
+
+        Its `call_tool` isn't attributed to this capability: it gets the context of the tool being called, which is
+        attributed to the capability that tool belongs to, if any, through the tool's `capability_id`. So in a wrapper
+        that logs tool calls, `get_tools` runs as this capability and `call_tool` as the called tool.
 
         Under [Temporal](../durable_execution/temporal.md) or [Prefect](../durable_execution/prefect.md), the durability
         capability also calls this once when the agent is constructed, around an empty placeholder toolset, to register

@@ -1131,8 +1131,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
         Application code emits an instance of an application-defined
         [`CustomEvent` subclass](../agent.md#custom-events) with typed payload fields.
-        Capability hooks and capability-contributed tools instead emit a typed
-        [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent].
+        Capability hooks, capability-contributed tools and the toolset a capability's
+        [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] returns instead emit
+        a typed [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent].
 
         This method must be awaited, so it's available from async tools, capability hooks, history
         processors, and async output validators. Sync tools cannot emit events; write async tools instead.
@@ -1190,9 +1191,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if isinstance(event, _messages.CapabilityEvent):
             if capability_id is None:
                 raise UserError(
-                    'Capability events belong to capabilities and can only be emitted from a capability hook or '
-                    'capability-contributed tool. Application code should emit a `CustomEvent`; it can re-emit a '
-                    'received capability event as one.'
+                    'Capability events belong to capabilities and can only be emitted from a capability hook, '
+                    "capability-contributed tool or capability's wrapper toolset. Application code should emit a "
+                    '`CustomEvent`; it can re-emit a received capability event as one.'
                 )
             if event.capability_id is None:
                 event.capability_id = capability_id
