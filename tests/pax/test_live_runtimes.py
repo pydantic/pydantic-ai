@@ -304,6 +304,18 @@ async def test_cli_json_status_follows_the_session_and_clears_an_ended_wait(
         record = json.loads(capsys.readouterr().out)
         assert record['version'] == 1
         [entry] = record['sessions']
+        assert sorted(entry) == [
+            'conversation_id',
+            'id',
+            'model',
+            'name',
+            'queued',
+            'status',
+            'status_since',
+            'title',
+            'waiting_for',
+            'workspace',
+        ]
         assert entry['id'] == 'a' * 32 and entry['workspace'] == str(tmp_path)
         assert isinstance(entry['status_since'], str) and entry['model'] == host.status.model
         return {key: entry[key] for key in ('status', 'waiting_for', 'queued')}

@@ -91,7 +91,7 @@ def _pop_env(name: str, legacy: str) -> str | None:
 
 
 def _list_live_sessions(*, as_json: bool = False) -> None:
-    from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, SessionsStatus, listing
+    from pydantic_ai_pax.runtime.live_registry import ControlProtocolError, SessionsStatus, SessionStatusEntry, listing
     from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
     if sys.platform == 'win32':
@@ -101,7 +101,7 @@ def _list_live_sessions(*, as_json: bool = False) -> None:
     except (ControlProtocolError, OSError) as exc:
         raise SystemExit(terminal_text(str(exc), keep='')) from exc
     if as_json:
-        print(SessionsStatus(sessions=sessions).dump_json())
+        print(SessionsStatus(sessions=[SessionStatusEntry.from_live(entry) for entry in sessions]).dump_json())
         return
     prefixes = _unique_prefixes({session.id for session in sessions})
     if sessions:
