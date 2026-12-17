@@ -1179,3 +1179,26 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 ```
 
 The toolset emits Pydantic AI `instructions` that nudge the agent to call the matching `harness_*` tool before generating. Pass `add_instructions=False` to suppress and supply routing guidance from your own system prompt.
+
+### ClickHouse Loom {#loom-tools}
+
+[`clickhouse-loom`](https://pypi.org/project/clickhouse-loom/) is the Python SDK for [ClickHouse Loom](https://loom.clickhouse.com/docs/), a self-hosted server that gives agents shared long-term memory. Its `loom_toolset` function returns a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] with tools to store and search memories (`loom_remember`, `loom_recall`, `loom_ask`), park large text outside the conversation and read it back (`loom_offload`, `loom_fetch`), and append to Loom's working notes (`loom_note`).
+
+You will need to install `clickhouse-loom[pydantic-ai]` and point the Loom SDK at your deployment, for example with the `LOOM_BASE_URL` and `LOOM_API_KEY` environment variables.
+
+```python {test="skip - needs clickhouse-loom and a Loom server, which the docs tests do not provide" typecheck="skip - clickhouse-loom is not installed in the test environment"}
+from loom import Agent as LoomAgent
+from loom.integrations.pydantic_ai import loom_toolset
+
+from pydantic_ai import Agent
+
+
+async def main(user_id: str):
+    async with LoomAgent(org='acme', namespace='support') as loom_agent:
+        toolset = loom_toolset(loom_agent, user_id=user_id)
+        agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+        result = await agent.run('Which seat do I usually choose?')
+        print(result.output)
+```
+
+The tools are bound to the `user_id`, `session_id` or `run_id` you pass: give the authenticated ID of the user the run serves. Pass `only=[...]` to keep a subset of the tools by name. See Loom's [Pydantic AI guide](https://loom.clickhouse.com/docs/features/integrations/frameworks#pydantic-ai) for the other options.
