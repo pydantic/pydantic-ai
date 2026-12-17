@@ -199,6 +199,11 @@ def _as_made(part: ToolCallPart) -> tuple[str, dict[str, object], str]:
     return part.tool_name, args, part.tool_call_id
 
 
+def test_a_gate_like_name_alone_does_not_disguise_a_different_call() -> None:
+    part = ToolCallPart('call_toolset_12345678_tool', {'tool_name': 'read', 'path': 'notes'}, 'call_0')
+    assert _as_made(part) == ('call_toolset_12345678_tool', {'tool_name': 'read', 'path': 'notes'}, 'call_0')
+
+
 async def _sink_breaks(case: CapabilityCase, directory: Path) -> list[str]:
     """How the case's calls, lowered to `'none'`, put its text in the application's voice."""
     assert case.calls is not None
