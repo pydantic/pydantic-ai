@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 import types
@@ -56,9 +55,6 @@ with try_import() as imports_successful:
 
     from pydantic_ai._cli import (
         CustomAutoSuggest,
-        _load_mcp_toolsets_for_cli,  # pyright: ignore[reportPrivateUsage]
-        _print_clai_intro,  # pyright: ignore[reportPrivateUsage]
-        _run_chat_command,  # pyright: ignore[reportPrivateUsage]
         ask_agent,
         cli,
         cli_agent,
@@ -116,6 +112,14 @@ def test_cli_exit_warns_deprecated(capfd: CaptureFixture[str], monkeypatch: pyte
 def test_invalid_model(capfd: CaptureFixture[str]):
     assert cli(['--model', 'potato']) == 1
     assert capfd.readouterr().out.splitlines() == snapshot(['Error initializing potato:', 'Unknown model: potato'])
+
+
+def test_invalid_model_markup_name(capfd: CaptureFixture[str]):
+    # A markup-shaped model name (and the `UserError` naming it) prints literally, not `MarkupError`.
+    assert cli(['--model', 'potato[/foo]']) == 1
+    assert capfd.readouterr().out.splitlines() == snapshot(
+        ['Error initializing potato[/foo]:', 'Unknown model: potato[/foo]']
+    )
 
 
 def test_invalid_model_suggestion(capfd: CaptureFixture[str]):
@@ -209,6 +213,27 @@ def test_agent_flag_set_model(
     assert isinstance(custom_agent.model, OpenAIChatModel)
 
 
+def test_intro_markup_model_name_prints_literally(
+    capfd: CaptureFixture[str],
+    mocker: MockerFixture,
+    env: TestEnv,
+    create_test_module: Callable[..., None],
+):
+    # A markup-shaped model name in the intro line prints literally, not `MarkupError`.
+    env.set('OPENAI_API_KEY', 'xxx')
+    env.set('COLUMNS', '150')
+    create_test_module(custom_agent=Agent(TestModel(custom_output_text='hi')))
+    mocker.patch('pydantic_ai._cli.ask_agent')
+
+    assert cli(['--agent', 'test_module:custom_agent', '--model', 'openai:gpt[/foo]', 'hello']) == 0
+    assert 'using custom agent test_module:custom_agent with openai:gpt[/foo]' in capfd.readouterr().out.replace(
+        '\n', ''
+    )
+
+    assert cli(['--model', 'openai:gpt[/foo]', 'hello']) == 0
+    assert 'with openai:gpt[/foo]' in capfd.readouterr().out.replace('\n', '')
+
+
 def test_agent_flag_non_agent(
     capfd: CaptureFixture[str], mocker: MockerFixture, create_test_module: Callable[..., None]
 ):
@@ -222,6 +247,10 @@ def test_agent_flag_non_agent(
 def test_agent_flag_bad_module_variable_path(capfd: CaptureFixture[str], mocker: MockerFixture, env: TestEnv):
     assert cli(['--agent', 'bad_path', 'hello']) == 1
     assert 'Could not load agent from bad_path' in capfd.readouterr().out
+
+    # A markup-shaped agent path prints literally instead of crashing the friendly-error path.
+    assert cli(['--agent', 'bad[/foo]', 'hello']) == 1
+    assert capfd.readouterr().out.splitlines() == snapshot(['Error: Could not load agent from bad[/foo]'])
 
 
 @pytest.fixture
@@ -371,6 +400,15 @@ def test_mcp_config_errors(capfd: CaptureFixture[str], env: TestEnv, tmp_path: P
     out = capfd.readouterr().out
     assert 'Could not load MCP config' in out
     assert expected in out
+
+
+def test_mcp_config_markup_path_prints_literally(capfd: CaptureFixture[str], env: TestEnv, tmp_path: Path):
+    # A markup-shaped config path (and the loader error naming it) prints literally, not `MarkupError`.
+    env.set('OPENAI_API_KEY', 'test')
+    assert cli(['--mcp-config', str(tmp_path / 'missing[/foo].json'), 'hi']) == 1
+    out = capfd.readouterr().out
+    assert 'Could not load MCP config from' in out
+    assert 'missing[/foo].json' in out.replace('\n', '')
 
 
 def test_mcp_config_empty_value(capfd: CaptureFixture[str], env: TestEnv):
@@ -1000,46 +1038,6 @@ def test_handle_slash_command_usage_unknown_option_with_markup():
         False,
     )
     assert io.getvalue() == snapshot('Unknown `/usage` option `/usage---foo[/bar]`\n')
-
-
-def test_load_mcp_toolsets_for_cli_markup_config_path_prints_literally():
-    # A markup-shaped config path (and the loader error naming it) must print literally, not raise MarkupError.
-    io = StringIO()
-    assert _load_mcp_toolsets_for_cli('missing[/foo].json', Console(file=io, force_terminal=False, width=200)) is None
-    assert 'missing[/foo].json' in io.getvalue()
-
-
-def test_run_chat_command_agent_load_markup_prints_literally():
-    # A markup-shaped `--agent` value must print literally instead of crashing the friendly-error path.
-    io = StringIO()
-    args = argparse.Namespace(agent='missing[/foo]', mcp_config=None, model=None)
-    assert _run_chat_command(args, Console(file=io, force_terminal=False, width=200), 'clai', 'test', 'clai') == 1
-    assert 'missing[/foo]' in io.getvalue()
-
-
-def test_run_chat_command_model_init_markup_prints_literally():
-    # A markup-shaped `--model` value (and the `UserError` naming it) must print literally, not raise MarkupError.
-    io = StringIO()
-    args = argparse.Namespace(agent=None, mcp_config=None, model='potato[/foo]')
-    assert _run_chat_command(args, Console(file=io, force_terminal=False, width=200), 'clai', 'test', 'clai') == 1
-    assert 'potato[/foo]' in io.getvalue()
-
-
-def test_print_clai_intro_markup_agent_and_model_print_literally():
-    # Markup-shaped agent path and model name in the intro line must print literally, not raise MarkupError.
-    io = StringIO()
-    console = Console(file=io, force_terminal=False, width=200)
-    agent = Agent(TestModel())
-    _print_clai_intro(
-        console, agent, 'clai', 'model[/foo]', agent_path='agent[/bar]', model_arg_set=True, toolsets=None
-    )
-    _print_clai_intro(
-        console, agent, 'clai', 'model[/foo]', agent_path='agent[/bar]', model_arg_set=False, toolsets=None
-    )
-    _print_clai_intro(console, agent, 'clai', 'model[/foo]', agent_path=None, model_arg_set=False, toolsets=None)
-    rendered = io.getvalue()
-    assert 'agent[/bar]' in rendered
-    assert 'model[/foo]' in rendered
 
 
 def test_handle_slash_command_usage_not_a_flag():
