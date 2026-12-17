@@ -462,7 +462,9 @@ cells matching `ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `su
 `!` shell lines, but a rule's `command`, `protected_paths`, and `protected_commands` don't look inside it.
 `ask_commands` searches the cell's whole code, Python included, so a name such as `dd` can make `'auto'` ask. `'auto'`
 lets the ACP editor's `write_file` run, since the ACP client, not a file-system root, decides where it can write: gate
-it with `'read-only'` or `protected_paths`. Other tools are not checked unless a rule matches them.
+it with `'read-only'` or `protected_paths`. Tools annotated `ToolAnnotations(read_only=False)`, such as mutating MCP
+tools, ask in `'auto'` and `'read-only'`, with subject `name(args)` (arguments as they serialize, plus a keyed fingerprint when that hides a difference). Other tools are not
+checked unless a rule matches them.
 
 `rules=[PermissionRule(...)]` decide before the mode: each rule is `'allow'`, `'ask'`, or `'deny'` for calls
 matching its `tools` selector, `args` globs, and shell `command` words. `'deny'` beats `'ask'` beats `'allow'`,
@@ -533,12 +535,12 @@ Gotchas:
 - A plain two-parameter handler runs before a token handler such as `approval_ask`, whatever the list order: a
   second handler for other approvals must skip the calls `permission_requests(requests)` returns.
 - `review=async (ctx, call) -> bool` decides, in `'auto'`, the commands no rule or `ask_commands` pattern
-  matches, inline before they run: `True` runs the call, `False` holds it for the person. To ask a model, return
+  matches and the `read_only=False` tool calls no rule allows, inline before they run: `True` runs the call, `False` holds it for the person. To ask a model, return
   `(await reviewer.review(ctx, call)).decision == 'approve'` with an `ApprovalReviewer`. A cleared call still needs
   any approval its own tool requires. In a durable run, the reviewer must be one of the agent's capabilities with an
   `id` and `tools=[]`, so its deferred handler doesn't approve the commands held for the person.
 - `mode` may be a function of the run context, read on every call. `PermissionDecision(remember=True)`
-  skips asking about the same tool and command or path for the rest of the conversation, via the caller-ownable
+  skips asking about the same tool and command, path, or `read_only=False` call arguments for the rest of the conversation, via the caller-ownable
   `remembered` set; inside durable execution it is kept in the message history instead.
 - Delegates are only checked when `Permissions` reaches them: pass it in `SubAgents(shared_capabilities=[...])`.
 - Each decision is recorded on core's `execute_tool` span as `pydantic_ai.permissions.decision`, `.source`
