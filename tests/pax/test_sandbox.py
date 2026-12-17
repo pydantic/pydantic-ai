@@ -387,6 +387,12 @@ def plugin_of(loaded: LoadedPlugin[None]) -> SandboxPlugin:
     return loaded.plugin
 
 
+async def computer_use(plugin: SandboxPlugin, args: list[str]) -> str:
+    """Run `/computer-use` the way the shell does."""
+    [command] = [command for command in plugin.get_commands() if command.name == 'computer-use']
+    return await command.run(args)
+
+
 def worked_in(ref: WorkspaceRef) -> list[ModelRequest | ModelResponse]:
     """A history whose one turn ran in the workspace `ref` names."""
     return [
@@ -3579,11 +3585,11 @@ async def test_a_computer_use_record_carries_the_trust_the_sandbox_is_held_to(
     session = Session(agent, deps=None, plugins=loaded.capabilities, workspace=checkout)
     session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
     loaded.host.conversation = session
-    await plugin_of(loaded).computer_use_command(['on'])
+    await computer_use(plugin_of(loaded), ['on'])
     await plugin_of(loaded).command(['fake'])
     await session.prompt('go')
 
-    await plugin_of(loaded).computer_use_command(['off'])
+    await computer_use(plugin_of(loaded), ['off'])
 
     last = session.messages[-1]
     assert isinstance(last, ModelResponse) and last.metadata == {COMPUTER_USE: False, SANDBOX_AUTHORITY: 'none'}
@@ -3689,6 +3695,37 @@ async def test_a_restart_after_rewinding_past_a_run_never_raises_the_trust_the_s
         assert not any(isinstance(m, ModelResponse) for m in session.messages[started:])
 
     assert await _trusted_run(checkout, session.messages[:started], database) == ['none']
+
+
+async def test_cancelling_the_first_turn_after_lowering_trust_keeps_it_on_restart(
+    checkout: Path, provider: FakeProvider, tmp_path: Path
+) -> None:
+    """The first turn after the folder loses trust saves that level before the model finishes its reply."""
+    streaming = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'partial reply'
+        streaming.set()
+        await anyio.sleep_forever()
+
+    database = tmp_path / 'settings.db'
+    session, plugin, seen = trust_session(checkout, database, trusted=True, stream=respond)
+    await plugin.command(['fake'])
+    ref = history_sandbox(session.messages)
+    assert ref is not None
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(session.prompt, 'go')
+        await streaming.wait()
+        tasks.cancel_scope.cancel()
+
+    assert seen == ['none']
+    partial = session.messages[-1]
+    assert isinstance(partial, ModelResponse)
+    assert (partial.text, partial.workspace_ref) == ('partial reply', ref)
+    # The partial reply records no trust, so only the level saved before the run keeps it at none.
+    assert SANDBOX_AUTHORITY not in (partial.metadata or {})
+    assert await _trusted_run(checkout, session.messages, database) == ['none']
 
 
 async def test_a_sandbox_started_untrusted_keeps_the_folder_s_trust(

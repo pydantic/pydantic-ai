@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from .absurd import AbsurdDurability
     from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
+    from .agent37_sandbox import Agent37Sandbox, Agent37SandboxBackend
     from .announce_current_time import AnnounceCurrentTime
     from .announce_working_directory import AnnounceWorkingDirectory
     from .approval_reviewer import ApprovalReviewer
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
     from .ask_user import AskUser
     from .aws_lambda import AWSLambdaDurability
     from .azure_durable_task import AzureDurableTaskDurability
-    from .background_tools import BackgroundTools
+    from .background_tools import BackgroundCallCompletion, BackgroundTools, RunningCall, RunningCalls
     from .bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
     from .boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
     from .boxlite_sandbox import BoxLiteSandbox, BoxLiteSandboxBackend
@@ -52,16 +53,12 @@ if TYPE_CHECKING:
     from .computer_use import ComputerUse
     from .conversation_search import ConversationSearch
     from .convert_files import ConvertFiles
-
-    # Deprecated names: the redundant aliases type them for users; at runtime they resolve lazily, with a warning.
-    from .current_time import CurrentTime as CurrentTime  # pyright: ignore[reportDeprecated]
     from .day_ai import DayAI
     from .daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
     from .dbos import DBOSDurability
     from .deny_unanswered import DenyUnanswered
     from .detect_loops import DetectLoops
     from .docker_container import DockerContainer, DockerContainerBackend
-    from .docker_sandbox import DockerSandbox as DockerSandbox, DockerSandboxBackend as DockerSandboxBackend  # pyright: ignore[reportDeprecated]
     from .dynamic_output import DynamicOutput
     from .dynamic_workflow import DynamicWorkflow
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
@@ -179,6 +176,8 @@ __all__ = [
     'AbsurdDurability',
     'AdaptiveReasoning',
     'Advisor',
+    'Agent37Sandbox',
+    'Agent37SandboxBackend',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
     'ApprovalReviewer',
@@ -186,6 +185,7 @@ __all__ = [
     'AskUser',
     'AWSLambdaDurability',
     'AzureDurableTaskDurability',
+    'BackgroundCallCompletion',
     'BackgroundTools',
     'BedrockAgentCoreSandbox',
     'BedrockAgentCoreSandboxBackend',
@@ -317,6 +317,8 @@ __all__ = [
     'Researcher',
     'ResetCompaction',
     'RestateChangedInstructions',
+    'RunningCall',
+    'RunningCalls',
     'Slack',
     'Timers',
     'SSHWorkspace',
@@ -368,6 +370,8 @@ _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
     'AdaptiveReasoning': 'adaptive_reasoning',
     'Advisor': 'advisor',
+    'Agent37Sandbox': 'agent37_sandbox',
+    'Agent37SandboxBackend': 'agent37_sandbox',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
     'ApprovalReviewer': 'approval_reviewer',
@@ -375,6 +379,7 @@ _LAZY_EXPORTS = {
     'AskUser': 'ask_user',
     'AWSLambdaDurability': 'aws_lambda',
     'AzureDurableTaskDurability': 'azure_durable_task',
+    'BackgroundCallCompletion': 'background_tools',
     'BackgroundTools': 'background_tools',
     'BedrockAgentCoreSandbox': 'bedrock_agentcore_sandbox',
     'BedrockAgentCoreSandboxBackend': 'bedrock_agentcore_sandbox',
@@ -499,6 +504,8 @@ _LAZY_EXPORTS = {
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
     'RestateChangedInstructions': 'system_reminders',
+    'RunningCall': 'background_tools',
+    'RunningCalls': 'background_tools',
     'Slack': 'slack',
     'Timers': 'timers',
     'SHELL_TOOL_NAMES': 'shell',
@@ -544,20 +551,6 @@ _LAZY_EXPORTS = {
     'wrapped_up_by': 'wrap_up_at_limits',
     'YouResearch': 'youdotcom',
     'YouSearch': 'youdotcom',
-    # Pre-rename names; the target module's `__getattr__` emits the
-    # deprecation warning when these resolve.
-    'BubblewrapSandbox': 'bubblewrap_sandbox',
-    'GuardResult': 'guardrails',
-    'InputGuard': 'guardrails',
-    'InputGuardFunc': 'guardrails',
-    'OutputGuard': 'guardrails',
-    'OutputGuardFunc': 'guardrails',
-    # Pre-rename names; importing the `pydantic_ai_harness.docker_sandbox` shim emits
-    # the deprecation warning.
-    # Pre-rename name; importing the `pydantic_ai_harness.current_time` shim emits the deprecation warning.
-    'CurrentTime': 'current_time',
-    'DockerSandbox': 'docker_sandbox',
-    'DockerSandboxBackend': 'docker_sandbox',
 }
 
 

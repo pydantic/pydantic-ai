@@ -25,7 +25,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.process import PaxProcess
-from pydantic_ai_pax.runtime.session import Session, folder_authority, run_folder_authority
+from pydantic_ai_pax.runtime.session import Session, run_folder_authority, workspace_authority
 from pydantic_ai_pax.runtime.session_runtime import PINNED_TRUST_NOTE, SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -1033,22 +1033,22 @@ async def test_concurrent_trust_lookups_and_updates_share_one_instance(tmp_path:
     assert child_resolved[0].trusted is False
 
 
-async def test_folder_authority_is_the_session_folder_s_trust_during_a_run(tmp_path: Path) -> None:
-    """`folder_authority` answers with the session folder's trust inside a run, and `'operator'` elsewhere."""
+async def test_workspace_authority_is_the_session_folder_s_trust_during_a_run(tmp_path: Path) -> None:
+    """`workspace_authority` is the session folder's trust in a run, `'none'` for another folder, `'operator'` outside."""
     (tmp_path / 'sub').mkdir()
     seen: list[Authority] = []
 
     class FolderProbe(AbstractCapability[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
-            seen.extend([await folder_authority(tmp_path), await folder_authority(tmp_path / 'sub')])
+            seen.extend([await workspace_authority(tmp_path), await workspace_authority(tmp_path / 'sub')])
 
     agent = Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str)
     session = Session(agent, deps=None, plugins=[FolderProbe()], workspace=tmp_path)
-    session.trust = WorkspaceTrust(scope=trust_scope(tmp_path))
+    session.trust = WorkspaceTrust(scope=trust_scope(tmp_path), trusted=True)
     await session.prompt('go')
 
-    assert seen == ['none', 'operator']
-    assert await folder_authority(tmp_path) == 'operator'
+    assert seen == ['operator', 'none']
+    assert await workspace_authority(tmp_path) == 'operator'
 
 
 def test_repository_git_dirs_verifies_layouts_and_fails_closed(tmp_path: Path) -> None:

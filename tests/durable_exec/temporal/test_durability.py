@@ -19,6 +19,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -79,6 +80,7 @@ from pydantic_ai import (
     WebSearchUserLocation,
     XSearchTool,
 )
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai._ssrf import DownloadTooLargeError
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import WrapperAgent
@@ -98,12 +100,19 @@ from pydantic_ai.capabilities import (
     RetryOnModelErrors,
     SelectModel,
     SetToolMetadata,
+    Thinking,
     Toolset,
     WrapperCapability,
     XSearch,
     durable_operation,
 )
-from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    AgentNode,
+    CapabilityOrdering,
+    NodeResult,
+    WrapRunHandler,
+)
 from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.durable_exec._operation import (
     EventStreamHandlerParams,
@@ -171,7 +180,7 @@ from pydantic_ai.toolsets.abstract import AbstractToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceBackend, WorkspaceRef, WrapperWorkspace
-from pydantic_graph import GraphBuilder, StepContext
+from pydantic_graph import End, GraphBuilder, StepContext
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import FALLBACK_REWINDS, TOOLS_CHANGE_MID_RUN
 
@@ -514,6 +523,7 @@ def test_durability_engine_spec_declares_how_workflow_code_runs():
     """
     spec = TemporalDurability.engine_spec
     assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, False)
+    assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: Client):
@@ -3714,6 +3724,84 @@ async def test_durability_deadline_survives_replay(client: Client):
     ]
 
 
+# --- Each step of each run sees its own run's context ---
+
+
+_step_run_marker: ContextVar[str | None] = ContextVar('_step_run_marker', default=None)
+_step_scope_seen: list[tuple[str, str | None, bool]] = []
+
+
+@dataclass
+class _MarkRunInWrapRun(AbstractCapability[str]):
+    """Sets a context variable in `wrap_run`, and records what each node hook sees of it and of the run context."""
+
+    async def wrap_run(self, ctx: RunContext[str], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        _step_run_marker.set(ctx.deps)
+        return await handler()
+
+    async def before_node_run(self, ctx: RunContext[str], *, node: AgentNode[str]) -> AgentNode[str]:
+        current = get_current_run_context()
+        _step_scope_seen.append(
+            (ctx.deps, _step_run_marker.get(), current is not None and current.run_id == ctx.run_id)
+        )
+        return node
+
+
+async def _count_step(ctx: RunContext[str]) -> str:
+    return ctx.deps
+
+
+_step_scope_agent = Agent(
+    TestModel(call_tools=['_count_step']),
+    name='durability_step_scope',
+    deps_type=str,
+    toolsets=[FunctionToolset(tools=[_count_step], id='step_scope')],
+    capabilities=[_MarkRunInWrapRun(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class StepScopeWorkflow:
+    @workflow.run
+    async def run(self) -> tuple[list[tuple[str, str | None, bool]], list[str]]:
+        # The hooks run in the workflow, so each replay records what they see afresh.
+        _step_scope_seen.clear()
+        async with (
+            _step_scope_agent.iter('a', deps='A') as run_a,
+            _step_scope_agent.iter('b', deps='B') as run_b,
+        ):
+            runs = [run_a, run_b]
+            nodes: list[NodeResult[str]] = [run_a.next_node, run_b.next_node]
+            while not all(isinstance(node, End) for node in nodes):
+                for index, agent_run in enumerate(runs):
+                    node = nodes[index]
+                    nodes[index] = node if isinstance(node, End) else await agent_run.next(node)
+        assert run_a.result is not None and run_b.result is not None
+        return list(_step_scope_seen), [run_a.result.output, run_b.result.output]
+
+
+async def test_durability_each_step_sees_its_own_run_with_two_runs_advanced_and_no_workflow_cache(client: Client):
+    """Two runs opened with `iter()` in one workflow and advanced in turn, with workflow caching off.
+
+    The worker evicts the workflow after each activity and replays it from history, so a step can end in another
+    `Context` than it began in. Each node hook of each run still sees its own run's context and the value its own
+    `wrap_run` set.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[StepScopeWorkflow],
+        plugins=[AgentPlugin(_step_scope_agent)],
+        max_cached_workflows=0,
+    ):
+        seen, outputs = await client.execute_workflow(
+            StepScopeWorkflow.run, id=f'step-scope-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+    assert len(outputs) == 2
+    # (deps, value its `wrap_run` set, whether its own run context is current) at every node hook of both runs.
+    assert {tuple(entry) for entry in seen} == {('A', 'A', True), ('B', 'B', True)}
+
+
 _selection_seen: list[tuple[int, str | None, str | None, str | None]] = []
 
 
@@ -3917,6 +4005,264 @@ async def test_durability_operation_called_from_a_tool_runs_in_the_tool_activity
             task_queue=TASK_QUEUE,
         )
     assert output == 'agent__operation_from_tool__toolset__operation_from_tool__call_tool'
+
+
+# --- Activation hooks decided from history, in workflow code ---
+
+
+class _ActivationOperations(AbstractCapability[None]):
+    """A capability whose activation hooks each run a durable operation, so a replay shows where they fire."""
+
+    def __init__(self, capability_id: str, *, defer_loading: bool = False) -> None:
+        self.id = capability_id
+        self.label = capability_id
+        self.defer_loading = defer_loading
+        if defer_loading:
+            self.description = 'Loaded by the model.'
+
+    @durable_operation('set_up')
+    async def set_up(self, ctx: RunContext[None]) -> str:
+        return self.label
+
+    @durable_operation('tear_down')
+    async def tear_down(self, ctx: RunContext[None]) -> str:
+        return self.label
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        await self.set_up(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        await self.tear_down(ctx)
+
+
+def _activation_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_activation_agent = Agent(
+    FunctionModel(_activation_model_fn),
+    name='activation_agent',
+    capabilities=[
+        _ActivationOperations('audit'),
+        _ActivationOperations('ledger', defer_loading=True),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+    deps_type=type(None),
+)
+
+
+@workflow.defn
+class ActivationWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _activation_agent.run(prompt)).output
+
+
+async def test_durability_activation_hooks_fire_at_the_same_points_when_the_workflow_replays(client: Client):
+    """`on_activate` runs at the run's first request and at the model's load, `on_deactivate` at the end, in workflow code decided from history.
+
+    Not a VCR test: it pins the activities Temporal schedules and replays; the model is a `FunctionModel`.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ActivationWorkflow],
+        plugins=[AgentPlugin(_activation_agent)],
+    ):
+        handle = await client.start_workflow(
+            ActivationWorkflow.run, args=['hi'], id='activation-hooks', task_queue=TASK_QUEUE
+        )
+        assert await handle.result() == 'done'
+        history = await handle.fetch_history()
+
+    activities = [name.rsplit('__', 2)[-2:] for name in scheduled_activity_types(history)]
+    assert activities == [
+        ['audit', 'set_up'],
+        ['activation_agent', 'model_request'],
+        ['ledger', 'set_up'],
+        ['activation_agent', 'model_request'],
+        ['ledger', 'tear_down'],
+        ['audit', 'tear_down'],
+    ]
+    replay = await Replayer(workflows=[ActivationWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+# --- A per-step drop, deactivated at the step that drops it ---
+
+_per_step_hook_calls: list[str] = []
+
+
+class _DroppedPerStep(AbstractCapability[None]):
+    """A deferred capability whose hooks log the step they fire at."""
+
+    def __init__(self) -> None:
+        self.id = 'ledger'
+        self.description = 'Loaded by the model.'
+        self.defer_loading = True
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        _per_step_hook_calls.append(f'activate at step {ctx.run_step}')
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        _per_step_hook_calls.append(f'deactivate at step {ctx.run_step}')
+
+
+_dropped_per_step = _DroppedPerStep()
+
+
+def _per_step_drop_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+    if len(messages) == 3:
+        return ModelResponse(parts=[ToolCallPart('checkpoint', {})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_per_step_drop_agent = Agent(
+    FunctionModel(_per_step_drop_model_fn),
+    name='per_step_drop_agent',
+    capabilities=[
+        DynamicCapability(
+            lambda ctx: _dropped_per_step if ctx.run_step <= 1 else None, per_run_step=True, id='per_step'
+        ),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+    deps_type=type(None),
+)
+
+
+@_per_step_drop_agent.tool_plain
+def checkpoint() -> str:
+    return 'saved'
+
+
+@workflow.defn
+class PerStepDropWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _per_step_drop_agent.run(prompt)).output
+
+
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_durability_per_step_drop_deactivates_at_the_same_step_when_the_workflow_replays(client: Client):
+    """A capability a per-step factory drops is deactivated once per execution, at the step that drops it.
+
+    A worker that recovers the workflow replays its history, past the drop and the tool call after it, and runs the
+    hooks again in workflow code at the same steps. Unsandboxed, so the module-level list sees both executions.
+    Not a VCR test: it pins the activities Temporal schedules and replays; the model is a `FunctionModel`.
+    """
+    _per_step_hook_calls.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[PerStepDropWorkflow],
+        plugins=[AgentPlugin(_per_step_drop_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            PerStepDropWorkflow.run, args=['hi'], id=f'per-step-drop-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+        assert await handle.result() == 'done'
+    first = list(_per_step_hook_calls)
+    _per_step_hook_calls.clear()
+
+    history = await handle.fetch_history()
+    replay = await Replayer(
+        workflows=[PerStepDropWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+
+    assert replay.replay_failure is None
+    assert first == ['activate at step 1', 'deactivate at step 2']
+    assert _per_step_hook_calls == first
+
+
+_group_hooks: list[tuple[int, str, str]] = []
+
+
+class _GroupChild(AbstractCapability[None]):
+    def __init__(self, label: str) -> None:
+        self.id = self.label = label
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        _group_hooks.append((ctx.run_step, 'activate', self.label))
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        _group_hooks.append((ctx.run_step, 'deactivate', self.label))
+
+
+_wrapped_group = WrapperCapability[None](
+    wrapped=CombinedCapability[None](
+        [_GroupChild('one'), _GroupChild('two')], id='group', description='A group.', defer_loading=True
+    )
+)
+
+
+def _reload_group_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) in (1, 5):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'group'})])
+    if len(messages) == 3:
+        return ModelResponse(parts=[ToolCallPart('checkpoint', {})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_reload_group_agent = Agent(
+    FunctionModel(_reload_group_model),
+    name='reload_group_agent',
+    capabilities=[
+        DynamicCapability[None](
+            lambda ctx: None if ctx.run_step == 2 else _wrapped_group, per_run_step=True, id='per_step'
+        ),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+    tools=[checkpoint],
+    deps_type=type(None),
+)
+
+
+@workflow.defn
+class ReloadGroupWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _reload_group_agent.run(prompt)).output
+
+
+@pytest.mark.moves_cache_prefix(reason='the loaded group leaves at step two and returns at step three')
+async def test_wrapped_group_drop_and_reload_replay_each_child_once_per_activation(client: Client):
+    """Not a VCR test: it pins which activation hooks a Temporal replay runs for a wrapped group, which no provider
+    exchange shows, so the model is a `FunctionModel`."""
+    _group_hooks.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ReloadGroupWorkflow],
+        plugins=[AgentPlugin(_reload_group_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            ReloadGroupWorkflow.run, args=['hi'], id=f'reload-group-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+        assert await handle.result() == 'done'
+    first = list(_group_hooks)
+    assert first == [
+        (1, 'activate', 'one'),
+        (1, 'activate', 'two'),
+        (2, 'deactivate', 'two'),
+        (2, 'deactivate', 'one'),
+        (3, 'activate', 'one'),
+        (3, 'activate', 'two'),
+        (4, 'deactivate', 'two'),
+        (4, 'deactivate', 'one'),
+    ]
+    _group_hooks.clear()
+    history = await handle.fetch_history()
+    replay = await Replayer(
+        workflows=[ReloadGroupWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert _group_hooks == first
 
 
 # --- A durable hook behind a `WrapperCapability` ---
@@ -8603,6 +8949,97 @@ async def test_durability_tool_reveals_survive_workflow_and_activity(allow_model
     assert returns['durability_opener'] == 'opened'
 
 
+def _deferred_billing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing` and calls its tool only when asked about an invoice, then answers with what the tool said."""
+    prompt = ''.join(
+        str(part.content)
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, UserPromptPart)
+    )
+    returns = {
+        part.tool_name: part.content
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'billing_invoice' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['billing_invoice']))])
+    if any(tool.name == 'billing_invoice' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('billing_invoice', {})])
+    if 'invoice' in prompt and 'load_capability' not in returns:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
+    return ModelResponse(parts=[TextPart('Nothing to bill.')])
+
+
+def _deferred_billing_tools(ctx: RunContext[None]) -> FunctionToolset[None]:
+    toolset = FunctionToolset[None](id='deferred_billing_inner')
+
+    @toolset.tool_plain
+    def billing_invoice() -> str:
+        return 'Invoice paid.'
+
+    return toolset
+
+
+# A dynamic toolset, which `main` listed in a discovery activity on every step even while its capability was unloaded.
+_deferred_billing_agent = Agent(
+    FunctionModel(_deferred_billing_model),
+    name='deferred_billing_agent',
+    deps_type=type(None),
+    capabilities=[
+        Capability[None](
+            id='billing',
+            description='Billing tools.',
+            toolsets=[DynamicToolset(_deferred_billing_tools, id='invoice_lookup')],
+            defer_loading=True,
+        ),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class DeferredBillingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _deferred_billing_agent.run(prompt)).output
+
+
+async def test_durability_deferred_capability_toolset_is_listed_by_an_activity_only_once_loaded(client: Client):
+    """A run that never loads a deferred dynamic toolset's capability schedules nothing for it; one that does, at the load, and replays.
+
+    Not a VCR test: it pins the activity history and replay of a `FunctionModel` workflow, which a provider cassette
+    can't show.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DeferredBillingWorkflow],
+        plugins=[AgentPlugin(_deferred_billing_agent)],
+    ):
+        quiet = await client.start_workflow(
+            DeferredBillingWorkflow.run, args=['Hello'], id='quiet-deferred', task_queue=TASK_QUEUE
+        )
+        assert await quiet.result() == 'Nothing to bill.'
+        quiet_history = await quiet.fetch_history()
+        loading = await client.start_workflow(
+            DeferredBillingWorkflow.run, args=['Was my invoice paid?'], id='loading-deferred', task_queue=TASK_QUEUE
+        )
+        assert await loading.result() == 'Invoice paid.'
+        loading_history = await loading.fetch_history()
+
+    assert [name for name in scheduled_activity_types(quiet_history) if 'invoice_lookup' in name] == []
+    assert [name for name in scheduled_activity_types(loading_history) if 'invoice_lookup' in name]
+    for history in (quiet_history, loading_history):
+        replay = await Replayer(workflows=[DeferredBillingWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(
+            history
+        )
+        assert replay.replay_failure is None
+
+
 # A fallback model cannot exercise Temporal's re-preparation seam: `FallbackModel.request()`
 # prepares the history separately for every inner model, so the required mutation would still pass.
 # Use raw model IDs across workflow executions instead, so only the worker-side concrete model can
@@ -11123,6 +11560,42 @@ async def test_temporal_workspace_restores_ref_and_replays_without_side_effects(
     assert before_replay == after_replay
 
 
+async def test_temporal_workspace_spans_are_recorded_once_in_the_activity(
+    client_with_logfire: Client, capfire: CaptureLogfire
+):
+    """A workspace call from a tool is traced in the tool's activity, and replaying the workflow traces nothing again."""
+    _workspace_probe_backends.clear()
+
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[WorkspaceProbeWorkflow],
+        plugins=[AgentPlugin(_workspace_probe_agent)],
+    ):
+        handle = await client_with_logfire.start_workflow(
+            WorkspaceProbeWorkflow.run,
+            id=f'{WorkspaceProbeWorkflow.__name__}-spans-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        await handle.result()
+        history = await handle.fetch_history()
+
+    def workspace_spans() -> list[tuple[str, str]]:
+        """Each workspace span's name and its parent's."""
+        spans = capfire.exporter.exported_spans_as_dict()
+        names = {span['context']['span_id']: span['name'] for span in spans}
+        return [
+            (span['name'], names[span['parent']['span_id']]) for span in spans if span['name'].startswith('workspace ')
+        ]
+
+    recorded = workspace_spans()
+    activity = 'RunActivity:agent__workspace_probe_agent__toolset__<agent>__call_tool'
+    assert recorded == [('workspace run', activity), ('workspace run', activity)]
+    replay = await Replayer(workflows=[WorkspaceProbeWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert workspace_spans() == recorded
+
+
 @workflow.defn
 class DecideDurableAgentWorkflow:
     @workflow.run
@@ -11178,6 +11651,56 @@ async def test_durability_decide_span_in_activity(
     # Without content an answer keeps its numbers, which a yes/no's answer is all of.
     assert attributes['pydantic_ai.decision.answers'] == '{"ship":{"type":"noul","noul":0.9}}'
     assert ('instructions' in attributes['pydantic_ai.decision.questions']) is include_content
+
+
+@dataclass
+class _ReplacedDesk(AbstractCapability[Any]):
+    """A capability whose `for_run` replaces it with a group, as Harness `Skills` does."""
+
+    async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        # A member with no toolset: Temporal refuses a toolset added at run time.
+        return CombinedCapability([Thinking()])
+
+
+replaced_desk_durable_agent = Agent(
+    TestModel(),
+    name='durability_replaced_desk_agent',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG), _ReplacedDesk(id='support')],
+)
+
+
+@workflow.defn
+class ReplacedDeskWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await replaced_desk_durable_agent.run(prompt)).output
+
+
+async def test_durability_run_span_records_a_capability_its_for_run_replaced(
+    allow_model_requests: None, client_with_logfire: Client, capfire: CaptureLogfire
+):
+    """The workflow's run span records the configured capability with the id the user gave it and what it became."""
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[ReplacedDeskWorkflow],
+        plugins=[AgentPlugin(replaced_desk_durable_agent)],
+    ):
+        await client_with_logfire.execute_workflow(
+            ReplacedDeskWorkflow.run, args=['Hello'], id=ReplacedDeskWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+
+    [run_span] = [
+        span
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['name'] == 'invoke_agent durability_replaced_desk_agent'
+    ]
+    capabilities = json.loads(run_span['attributes']['pydantic_ai.capabilities'])
+    [desk] = capabilities['pydantic_ai.capabilities.AbstractCapability']
+    assert desk['id'] == 'support'
+    assert desk['members'] == {
+        'pydantic_ai.capabilities.Thinking': [{'id': 'thinking', 'defer_loading': False, 'active': True}]
+    }
 
 
 _content_flags_seen: list[bool] = []
@@ -11478,7 +12001,7 @@ async def test_delta_event_handler_activity_breaks_replay_of_earlier_histories(
     """A delta event takes a handler activity of its own, so a history recorded without it fails replay with `TMPRL1100`.
 
     Pins the activity sequence these events produce today: changing it breaks replay of in-flight workflows the
-    same way again, which `docs/durable_execution/temporal.md` documents for the upgrades that introduced them.
+    same way again, which `docs/harness/temporal.md` documents for the upgrades that introduced them.
 
     The earlier history is recorded with the event left out of handler dispatch, which is the activity sequence
     the releases before it recorded, since they didn't emit it. Unsandboxed, so the patched dispatch is the one the

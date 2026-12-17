@@ -66,7 +66,7 @@ const WORKSPACE_TOOLS: Record<string, [string, string]> = {
 }
 
 /** The workspace an orchestrator tool call works on: its `workspace` argument, or the one `workspace_create` made. */
-export function workspaceOf(item: Item, args: Args): string | null {
+function workspaceOf(item: Item, args: Args): string | null {
   if (!(item.name in WORKSPACE_TOOLS)) return null
   if (typeof args.workspace === 'string' && args.workspace) return args.workspace
   return /^Created workspace (\S+) /.exec(item.text)?.[1] ?? null
