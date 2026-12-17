@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from typing import Literal
 
 import anyio
@@ -117,15 +117,27 @@ class Agent37API:
                 if exec_api and status == 504:
                     raise WorkspaceTimeoutError('Agent37 timed out waiting for the command. It may still be running.')
                 response.raise_for_status()
-                content = bytearray()
-                async for chunk in response.aiter_bytes():
-                    content.extend(chunk)
-                    if len(content) > _RESPONSE_LIMIT:
-                        raise WorkspaceError('Agent37 returned an oversized response.')
-                return bytes(content)
+                return await self._read_body(response)
         finally:
             with anyio.CancelScope(shield=True):
                 await stack.aclose()
+
+    async def _read_body(self, response: httpx2.Response) -> bytes:
+        content = bytearray()
+        was_open = not response.is_closed
+        try:
+            async for chunk in response.aiter_bytes():
+                content.extend(chunk)
+                if len(content) > _RESPONSE_LIMIT:
+                    raise WorkspaceError('Agent37 returned an oversized response.')
+        except BaseException:
+            # An interrupted HTTPX2 iterator close can leave the stream open after setting the response's closed flag.
+            # https://github.com/pydantic/httpx2/issues/1326
+            if was_open and response.is_closed and isinstance(response.stream, httpx2.AsyncByteStream):
+                with anyio.CancelScope(shield=True), suppress(Exception):
+                    await response.stream.aclose()
+            raise
+        return bytes(content)
 
     async def instance(
         self, *, id: str | None = None, key: str | None = None, body: Mapping[str, object] | None = None

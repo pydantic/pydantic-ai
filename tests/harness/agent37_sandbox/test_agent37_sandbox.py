@@ -5,7 +5,6 @@ import shlex
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from functools import partial
-from importlib.util import find_spec
 from pathlib import Path
 
 import anyio
@@ -13,11 +12,12 @@ import httpx2
 import pytest
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     LocalWorkspaceBackend,
     Workspace,
@@ -40,6 +40,25 @@ def exec_result(stdout: str = '', stderr: str = '', exit_code: int = 0, *, trunc
     return httpx2.Response(
         200, json={'stdout': stdout, 'stderr': stderr, 'exit_code': exit_code, 'truncated': truncated}
     )
+
+
+class CancellableCloseStream(httpx2.AsyncByteStream):
+    """Simulate a response whose first close blocks until the caller is cancelled."""
+
+    def __init__(self) -> None:
+        self.closing = anyio.Event()
+        self.can_close = anyio.Event()
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncGenerator[bytes]:
+        yield b'{"id":"ab12cd34ef","deleted":true}'
+
+    async def aclose(self) -> None:
+        if not self.closing.is_set():
+            self.closing.set()
+            await self.can_close.wait()
+            await anyio.lowlevel.checkpoint()
+        self.closed = True
 
 
 class Agent37Wire:
@@ -117,13 +136,12 @@ class Agent37Wire:
 
 class TestAgent37Sandbox:
     @pytest.mark.parametrize(
-        'anyio_backend',
-        [
-            'asyncio',
-            pytest.param('trio', marks=pytest.mark.skipif(find_spec('trio') is None, reason='trio is not installed')),
-        ],
+        'native_asyncio',
+        [True, False],
     )
-    async def test_lazy_create_attach_and_destroy(self, monkeypatch: pytest.MonkeyPatch, anyio_backend: str) -> None:
+    async def test_lazy_create_attach_and_destroy(self, monkeypatch: pytest.MonkeyPatch, native_asyncio: bool) -> None:
+        if not native_asyncio:
+            monkeypatch.setattr('pydantic_ai_harness.agent37_sandbox._backend.running_on_asyncio', lambda: False)
         monkeypatch.setenv('AGENT37_API_KEY', 'control-secret')
         wire = Agent37Wire()
         async with wire.client() as client:
@@ -241,6 +259,25 @@ class TestAgent37Sandbox:
         sandbox = Agent37Sandbox(api_key='control-secret')
         assert await sandbox.backend().working_dir() == CWD
         assert [client.is_closed for client in opened] == [True, True]
+
+    async def test_cancel_during_response_close_releases_stream(self) -> None:
+        stream = CancellableCloseStream()
+        wire = Agent37Wire()
+        wire.instance = REF.id
+        wire.delete_response = httpx2.Response(200, stream=stream)
+        async with wire.client() as client:
+            sandbox = Agent37Sandbox(api_key='control-secret', http_client=client)
+            async with anyio.create_task_group() as group:
+                group.start_soon(sandbox.destroy, REF)
+                await stream.closing.wait()
+                group.cancel_scope.cancel()
+                stream.can_close.set()
+            assert stream.closed
+            assert not client.is_closed
+
+    def test_foreign_provider_does_not_select_agent37(self) -> None:
+        context = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        assert Agent37Sandbox().get_workspace(context, ref=WorkspaceRef(provider='other', id='foreign')) is None
 
     async def test_exec_preserves_argv_env_exit_and_streams(self) -> None:
         wire = Agent37Wire()
