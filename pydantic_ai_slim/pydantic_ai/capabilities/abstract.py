@@ -1114,6 +1114,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Whether this capability or a wrapped capability overrides `get_workspace`."""
         return type(self).get_workspace is not AbstractCapability.get_workspace
 
+    @property
+    def _has_configure_network(self) -> bool:
+        """Whether this capability or one it holds overrides `_configure_network`."""
+        return type(self)._configure_network is not AbstractCapability._configure_network
+
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Return the run's workspace backend for `ref`, or `None` to leave it to another capability.
 

@@ -419,6 +419,13 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _has_get_workspace(self) -> bool:
         return type(self).get_workspace is not WrapperCapability.get_workspace or self.wrapped._has_get_workspace
 
+    @property
+    def _has_configure_network(self) -> bool:
+        return (
+            type(self)._configure_network is not WrapperCapability._configure_network
+            or self.wrapped._has_configure_network
+        )
+
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         return self.wrapped.get_workspace(ctx, ref=ref)
 

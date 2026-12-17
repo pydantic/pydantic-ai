@@ -8,6 +8,7 @@ import re
 import ssl
 import sys
 from dataclasses import replace
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 import httpx2
@@ -53,10 +54,44 @@ def validate_egress_proxy(proxy: EgressProxy) -> None:
 def check_same_proxy(proxy: EgressProxy | None, other: EgressProxy) -> None:
     """Refuse a run whose `Egress` capabilities name two different proxies.
 
-    The message names neither proxy: a proxy URL or header can carry a credential.
+    Two spellings of one proxy are one route, as `egress_fingerprint` counts them. The message names neither proxy:
+    a proxy URL or header can carry a credential.
     """
-    if proxy != other:
+    if proxy is None or _proxy_identity(proxy) != _proxy_identity(other):
         raise UserError('Two `Egress` capabilities on one run name different proxies. Give the run one proxy.')
+
+
+class _ProxyIdentity(NamedTuple):
+    """What makes two proxies one route.
+
+    The URL parts, credentials, headers and TLS verification, with the scheme and header names compared without
+    case, as a proxy reads them.
+    """
+
+    scheme: str
+    hostname: str | None
+    port: int | None
+    path: str
+    query: str
+    username: str | None
+    password: str | None
+    headers: tuple[tuple[str, str], ...]
+    verify: ssl.SSLContext | str | bool
+
+
+def _proxy_identity(proxy: EgressProxy) -> _ProxyIdentity:
+    parsed = urlsplit(proxy.url)
+    return _ProxyIdentity(
+        scheme=parsed.scheme.lower(),
+        hostname=parsed.hostname,
+        port=parsed.port,
+        path=parsed.path,
+        query=parsed.query,
+        username=parsed.username,
+        password=parsed.password,
+        headers=tuple(sorted((name.lower(), value) for name, value in (proxy.headers or {}).items())),
+        verify=proxy.verify,
+    )
 
 
 def coerce_egress_proxy(proxy: EgressProxy | str) -> EgressProxy:
@@ -168,23 +203,22 @@ def egress_fingerprint(proxy: EgressProxy) -> str:
             '`EgressProxy.verify` cannot be an `ssl.SSLContext` under durable execution: the trust store of a live '
             'context cannot be compared across processes. Pass `True`, `False` or a CA bundle path instead.'
         )
-    parsed = urlsplit(proxy.url)
-    headers = sorted((name.lower(), value) for name, value in (proxy.headers or {}).items())
+    identity = _proxy_identity(proxy)
     public = repr(
         (
-            parsed.scheme.lower(),
-            parsed.hostname,
-            parsed.port,
-            parsed.path,
-            parsed.query,
-            parsed.username,
-            parsed.password is not None,
-            [name for name, _ in headers],
-            proxy.verify,
+            identity.scheme,
+            identity.hostname,
+            identity.port,
+            identity.path,
+            identity.query,
+            identity.username,
+            identity.password is not None,
+            [name for name, _ in identity.headers],
+            identity.verify,
         )
     )
     digest = hashlib.scrypt(
-        repr((parsed.password, headers)).encode(), salt=public.encode(), n=2**14, r=8, p=1, dklen=32
+        repr((identity.password, list(identity.headers))).encode(), salt=public.encode(), n=2**14, r=8, p=1, dklen=32
     ).hex()
     # Kept on the proxy, which is a run's configuration, because a run asks for it before every durable unit and a
     # cache keyed on the secret would hold the plaintext for the life of the process.

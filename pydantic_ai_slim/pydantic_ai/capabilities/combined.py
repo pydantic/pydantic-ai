@@ -611,6 +611,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             capability._has_get_workspace for capability in self._dispatch
         )
 
+    @property
+    def _has_configure_network(self) -> bool:
+        return type(self)._configure_network is not CombinedCapability._configure_network or any(
+            capability._has_configure_network for capability in self._dispatch
+        )
+
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         for capability in self._dispatch:
             if (workspace := capability.get_workspace(ctx, ref=ref)) is not None:

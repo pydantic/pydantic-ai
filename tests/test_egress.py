@@ -639,9 +639,10 @@ class TestEgressCapability:
             capabilities=[Egress('http://127.0.0.1:4750')],
             tools=[read_network],
         )
-        await agent.run('go', capabilities=[Egress('http://127.0.0.1:4750')])
+        await agent.run('go', capabilities=[Egress('HTTP://127.0.0.1:4750')])
 
-        assert networks == [Network(proxy=EgressProxy('http://127.0.0.1:4750'))]
+        # Spelled with another scheme case, it's still the agent's proxy, so the run passes it on as given.
+        assert networks == [Network(proxy=EgressProxy('HTTP://127.0.0.1:4750'))]
 
     @pytest.mark.parametrize('wrap', ['plain', 'wrapper', 'combined'])
     async def test_every_tool_sees_the_network_egress_derived(self, wrap: str) -> None:
@@ -994,6 +995,23 @@ class TestDurableEgress:
         serialized = await self.serialized(agent)
         with pytest.raises(UserError, match='returned by a capability function'):
             DurableRunContext.restore(serialized, deps=None, agent=agent, engine_spec=self.spec)
+
+
+@dataclass
+class _OwnNetwork(AbstractCapability[None]):
+    """A capability of the application's own that derives the run's network, as `Egress` does."""
+
+    id: str | None = 'own_network'
+
+    def _configure_network(self, ctx: RunContext[None], network: Network) -> Network:
+        return network  # pragma: no cover - a deferred one is refused before any run
+
+
+def test_any_deferred_capability_that_configures_the_network_is_refused() -> None:
+    capability = _OwnNetwork()
+    capability.defer_loading = True
+    with pytest.raises(UserError, match="`_OwnNetwork` configures the run's network"):
+        Agent(TestModel(), deps_type=type(None), capabilities=[capability])
 
 
 @pytest.mark.parametrize('container', ['plain', 'wrapper', 'group'])
