@@ -452,9 +452,12 @@ def _loose_rule(
 def _hides(command: str, *, posix: bool) -> bool:
     """Whether a rule's words could be hidden in `command`, as the shell expands part of it or its quotes don't balance.
 
-    Unbalanced quotes leave unclear which words are quoted; on Windows, PowerShell quotes differently, so they don't count.
+    Unbalanced quotes leave unclear which words are quoted. On Windows they don't count, but as PowerShell quotes
+    and comments differently, a `$` or backtick anywhere could expand, even where `sh` would see it quoted.
     """
-    return _expands(command) or (posix and not _balanced(command))
+    if not posix:
+        return '$' in command or '`' in command or _expands(command)
+    return _expands(command) or not _balanced(command)
 
 
 _OVERSIZED_DENY_RULE = PermissionRule[Any](
