@@ -22,12 +22,10 @@ From `capability-authoring.md` "Telemetry" and `review-checklist.md`; nothing ne
 
 | Class | Meaning | Harness capabilities |
 | --- | --- | --- |
-| (a) | Uses `ctx.instrumentation`; docs match | `BackgroundTools`, `SubAgents`, `SpendLimits` |
-| (b) | Records through `ctx.tracer` or `get_current_span()`; needs the move [#14250](https://github.com/pydantic/pydantic-ai/pull/14250) made | `ApprovalReviewer`, `ArtifactScanning`, `CDPBrowser`, `Compaction`, `ConvertFiles`, `DetectLoops` (one span), `Goal`, `Guardrails`, `Memory`, `ModelRouter`, `Permissions`, `PlanMode`, `Playwright`, `PromptInjectionDefender`, `RepairToolArguments`, `RequireVerification`, `Skills`, `SmartSearch`, `ToolBudgets`, `ToolCallJudge`, `WrapUpAtLimits` |
+| (a) | Uses `ctx.instrumentation` | `BackgroundTools`, `Guardrails`, `SubAgents`, `SpendLimits` |
+| (b) | Records through `ctx.tracer` or `get_current_span()`; needs the move [#14250](https://github.com/pydantic/pydantic-ai/pull/14250) made | `ApprovalReviewer`, `ArtifactScanning`, `CDPBrowser`, `Compaction`, `ConvertFiles`, `DetectLoops` (one span), `Goal`, `Memory`, `ModelRouter`, `Permissions`, `PlanMode`, `Playwright`, `PromptInjectionDefender`, `RepairToolArguments`, `RequireVerification`, `Skills`, `SmartSearch`, `ToolBudgets`, `ToolCallJudge`, `WrapUpAtLimits` |
 | (c) | Hidden work #9366 names, no span, no stated reason | `ToolOutputLimits`, `ComputerUse`, `DenyUnanswered` |
 | (d) | Relies on core spans and says so | All others |
-
-`Guardrails` is (b) until [#14249](https://github.com/pydantic/pydantic-ai/pull/14249) merges.
 
 ## (a) Covered
 
@@ -35,21 +33,21 @@ From `capability-authoring.md` "Telemetry" and `review-checklist.md`; nothing ne
 | --- | --- | --- | --- |
 | `BackgroundTools` | `background_tools` | `open_span('background_tools execute {tool_name}')` under the run span, linked to the call | none |
 | `SubAgents` | `sub_agents` | `annotate_tool_call` on `execute_tool delegate_task`; `open_span` and `record_decision` for task control | none |
-| `SpendLimits` | `spend` | `record_decision('spend budget exhausted')` | No `## Telemetry` heading; `test_docs_parity.py` still skips it as pending on merged #14250 |
+| `Guardrails` | `guardrail` | `record_decision('guardrail blocked/redacted/retried/deferred {direction}')`, `pydantic_ai.guardrail.*` keys | Heading is `## Tracing`; `test_docs_parity.py` still skips it as pending on merged #14249 |
+| `SpendLimits` | `spend` | `record_decision('spend budget exhausted')` | Heading is `## Tracing`; `test_docs_parity.py` still skips it as pending on merged #14250 |
 
 ## (b) Records through `ctx.tracer`
 
 | Capability | Namespace | Spans | Keys today | Notes |
 | --- | --- | --- | --- | --- |
-| `Guardrails` | none | `guardrail blocked/redacted/deferred {direction}` | `guardrail.*` | No heading. #14249 |
 | `DetectLoops` | `detect_loops` | `loop judge failed` (`loop detected` already moved) | `error.type` | |
 | `PromptInjectionDefender` | `prompt_injection` | `prompt_injection flagged` (coverage span already moved) | `prompt_injection.*` | Checks content flag by hand |
-| `ToolCallJudge` | `tool_call_judge` | `judge tool call`, shared `judge_span` helper (coverage span already moved) | `tool_call_judge.*` | No heading. #13585 |
-| `ApprovalReviewer` | none | `review tool approval`, same helper | `approval_reviewer.*` | No heading. #13585 |
+| `ToolCallJudge` | `tool_call_judge` | `judge tool call`, shared `judge_span` helper (coverage span already moved) | `tool_call_judge.*` | Heading is `## Observability`. #13585 |
+| `ApprovalReviewer` | none | `review tool approval`, same helper | `approval_reviewer.*` | Heading is `## Observability`. #13585 |
 | `ArtifactScanning` | none | `artifact_scan flagged`, shared `record_flagged` helper | `artifact_scan.*` | #17186 |
-| `Memory` | none | `memory.inject`, `memory.write/read/delete/search`; artifact scan | `memory.*` | |
+| `Memory` | none | `memory.inject`, `memory.write/read/delete/search`; artifact scan | `memory.*`, `artifact_scan.*` | |
 | `Skills` | none | Artifact scan only, recorded from `for_run` | `artifact_scan.*` | |
-| `Compaction` | none | `compact_messages`, `select compaction steps` | `compaction.*` | Page heading is `## Tracing`. #13585 |
+| `Compaction` | none | `compact_messages`, `select compaction steps` | `compaction.*`, `relevance_compaction.*` | Page heading is `## Tracing`. #13585 |
 | `Playwright` | none | `browser {action}` | `browser.*` | No heading. Tracer stored on the session; `browser.` is an OpenTelemetry-reserved prefix. #13585 |
 | `CDPBrowser` | none | `cdp_browser.drive` | `cdp_browser.drive.*` | |
 | `ConvertFiles` | none | `convert_file` | `convert_files.*` | |
@@ -83,7 +81,7 @@ Each documents its spans accurately except where noted.
 | `AskUser` | none | Tool span, events. Heading is `## Tracing`; skipped in `test_docs_parity.py` as pending on #13153, which merged and is unrelated |
 | `BrowserUse` | Extra model calls, browser launch | Tool span; browser agent runs |
 | `CapabilityCreation` | Writes and validates model-authored code | `author_capability` tool span |
-| `CodeMode`, `DynamicWorkflow` | Nested tool calls, sub-agent runs | Tool spans; no heading yet (#13154) |
+| `CodeMode`, `DynamicWorkflow` | Nested tool calls, sub-agent runs | Tool spans. Heading is `## Observability`, except the `dynamic_workflow` README, which has none; skipped pending #13154 |
 | `Coder`, `Researcher` | Composites | Each part's section |
 | `DynamicOutput` | Model-authored output schemas | Tool spans |
 | `FileSystem`, `Shell` | File and command work | Tool spans, typed events |
@@ -107,7 +105,7 @@ No `## Telemetry` requirement applies to `docs/capabilities/`. Apart from `Instr
 | Class | Capabilities |
 | --- | --- |
 | (a) | `ModelFromCredentials` (`usable models` decision) |
-| (d), stated in docs | `FileUnderstanding`, `ModelFallback`, `RetryOnModelErrors`, `BatchModelRequests`, `HandleDeferredToolCalls`, `ImageGeneration`, `Caching`, `CompactionThreshold` (via `compaction.reason`) |
+| (d), stated in docs | `FileUnderstanding`, `ModelFallback`, `RetryOnModelErrors`, `BatchModelRequests` (in `docs/batch.md`), `HandleDeferredToolCalls`, `ImageGeneration`, `Caching` |
 | (d), not stated | All others |
 
 ## Open questions
@@ -119,4 +117,4 @@ No `## Telemetry` requirement applies to `docs/capabilities/`. Apart from `Instr
 5. **Events instead of spans.** Can typed events and callbacks stand in for spans? No rule says.
 6. **Instruction loading and steering.** Visible only in `chat` messages, so only with content on. Do they need a content-free decision?
 7. **Log level.** Decision spans have none, so level-based sampling drops them (#17716).
-8. **Stale docs-test skips.** `_TELEMETRY_PENDING` points `ask_user` and `spend_limits` at merged PRs.
+8. **Stale docs-test skips.** `_TELEMETRY_PENDING` points `ask_user` (#13153), `spend_limits` (#14250) and `guardrails` (#14249) at merged PRs.
