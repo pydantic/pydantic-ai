@@ -508,10 +508,8 @@ class _Cutoffs(BaseModel):
 
     model_config = ConfigDict(extra='allow')
 
-    exclude_newer: Cutoff | None = Field(default=None, validation_alias='exclude-newer')
-    exclude_newer_package: dict[str, Cutoff] = Field(
-        default_factory=dict[str, Cutoff], validation_alias='exclude-newer-package'
-    )
+    exclude_newer: Cutoff | None = Field(default=None, alias='exclude-newer')
+    exclude_newer_package: dict[str, Cutoff] = Field(default_factory=dict[str, Cutoff], alias='exclude-newer-package')
 
 
 class _UvIndex(_Cutoffs):
@@ -529,11 +527,12 @@ class _Uv(_Cutoffs):
 
     def other_keys(self) -> str:
         """The table's keys other than the cutoffs, as canonical JSON."""
-        dumped = self.model_dump(mode='json', exclude_defaults=True)
+        # By alias: an unknown key spelled `exclude_newer` is not a cutoff, and uv drops the table for it.
+        dumped = self.model_dump(mode='json', by_alias=True, exclude_defaults=True)
         pip = dumped.get('pip', {})
         for table in (dumped, pip, *dumped.get('index', [])):
-            table.pop('exclude_newer', None)
-            table.pop('exclude_newer_package', None)
+            table.pop('exclude-newer', None)
+            table.pop('exclude-newer-package', None)
         if not pip:
             dumped.pop('pip', None)
         return json.dumps(dumped, sort_keys=True)
@@ -616,7 +615,7 @@ def _duration(cutoff: Cutoff) -> timedelta | None:
 
 
 _DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
-_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?')
+_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})?')
 
 
 def _instant(cutoff: Cutoff, *, latest: bool = True) -> datetime | None:
