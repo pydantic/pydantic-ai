@@ -413,7 +413,7 @@ reads one with `load_skill`, as tool output, and a skill's `/command` sends it a
 line as the repository's data. The read-only Review specialist keeps the authority
 for the directory it is sent to. A project MCP server you accepted with `/mcp trust accept` is capped at the folder's authority,
 whatever its own `authority` setting asks for: in an untrusted folder, Pax lowers its capability to `'none'`
-and the model calls its tools through one bridge tool, with the server's tools as a catalog sent as data
+and the model calls its tools through one gate tool, with the server's tools as a catalog sent as data
 (see [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted)). Agent folders do not check it yet,
 and load as before in both cases. A `/workspace` conversation works in the sandbox's own workspace,
 which does not take the decision yet.
