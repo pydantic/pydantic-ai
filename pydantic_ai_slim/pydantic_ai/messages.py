@@ -3911,9 +3911,7 @@ def _lowered_capability_id(instruction_id: InstructionId | str | dict[str, Any] 
     keyed by a hash of its id names none.
     """
     id_text = str(instruction_id) if instruction_id is not None else ''
-    if not id_text.startswith('capability:'):
-        return ''
-    block_id = id_text.removeprefix('capability:')
+    block_id = id_text.removeprefix('capability:') if id_text.startswith('capability:') else ''
     if block_id.startswith(_LOWERED_CATALOG_HASHED_BLOCK_PREFIX):
         return ''
     return block_id.removeprefix(_LOWERED_CATALOG_BLOCK_PREFIX)
