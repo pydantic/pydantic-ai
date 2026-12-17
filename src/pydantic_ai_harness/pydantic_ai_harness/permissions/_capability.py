@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, MutableSet, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import KW_ONLY, dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass, replace
 from typing import Any, ClassVar, Literal, NamedTuple, NotRequired, Protocol, cast, runtime_checkable
 
 from opentelemetry.trace import NoOpTracer, get_current_span
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
 
@@ -762,8 +763,34 @@ def _not_read_only(tool_def: ToolDefinition) -> bool:
 
 
 def _tool_subject(tool_def: ToolDefinition, args: dict[str, Any]) -> str:
-    """A tool call as `name(args)`, every argument serialized field by field as JSON, fields `repr` hides included."""
-    return f'{tool_def.name}({json.dumps(to_jsonable_python(args, fallback=repr), sort_keys=True)})'
+    """A tool call as `name(args)`, every argument as JSON, field by field, so calls share it only if their arguments do."""
+    return f'{tool_def.name}({json.dumps(to_jsonable_python(_every_field(args), fallback=repr), sort_keys=True)})'
+
+
+def _every_field(value: object) -> object:
+    """`value` with models and dataclasses as dicts of all their fields, and each secret as a digest of its value.
+
+    Serialization would mask a secret and drop excluded fields, so two calls differing only there would share a subject.
+    """
+    if isinstance(value, SecretStr | SecretBytes):
+        secret = value.get_secret_value()
+        return f'secret:{hashlib.sha256(secret if isinstance(secret, bytes) else secret.encode()).hexdigest()[:16]}'
+    if isinstance(value, BaseModel):
+        return {name: _every_field(getattr(value, name)) for name in type(value).model_fields}
+    if is_dataclass(value) and not isinstance(value, type):
+        return {item.name: _every_field(getattr(value, item.name)) for item in fields(value)}
+    return _every_item(value)
+
+
+def _every_item(value: object) -> object:
+    """`value` with each item of a container passed through `_every_field`, a set's in a stable order."""
+    if isinstance(value, dict):
+        return {key: _every_field(item) for key, item in cast(dict[object, object], value).items()}
+    if isinstance(value, set | frozenset):
+        return sorted((_every_field(item) for item in cast('set[object]', value)), key=repr)
+    if isinstance(value, list | tuple):
+        return [_every_field(item) for item in cast('list[object]', value)]
+    return value
 
 
 def _subject(

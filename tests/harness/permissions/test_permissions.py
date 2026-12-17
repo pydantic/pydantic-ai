@@ -17,6 +17,7 @@ from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic import BaseModel, Field, SecretStr
 from pydantic_monty import MountDir
 
 from pydantic_ai import Agent, DeferredToolRequests, Tool
@@ -4083,6 +4084,17 @@ def _send(payload: _Payload) -> str:
     return f'sent to {payload.recipient}'
 
 
+class _Credentials(BaseModel):
+    password: SecretStr
+    account: str = Field(exclude=True)
+    scopes: set[str] = Field(default_factory=set[str])
+    ids: list[int] = Field(default_factory=list[int])
+
+
+def _login(credentials: _Credentials) -> str:
+    return f'logged in {credentials.account}'
+
+
 class TestNotReadOnlyTools:
     async def test_auto_asks_the_person_and_remembering_covers_the_same_call(self) -> None:
         person = _Person(PermissionDecision(approved=True, remember=True))
@@ -4247,6 +4259,29 @@ class TestNotReadOnlyTools:
 
         assert (await agent.run('go')).output == 'mutated x'
         assert reviewed == ['mutate']
+
+    async def test_remembering_covers_only_the_same_secret_and_excluded_field(self) -> None:
+        """Serialization masks a secret and drops an excluded field; the subject still tells such calls apart."""
+        person = _Person(PermissionDecision(approved=True, remember=True))
+        login = {'password': 'hunter2', 'account': 'a', 'scopes': ['write', 'read'], 'ids': [1]}
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(
+                ('login', {'credentials': login}),
+                ('login', {'credentials': {**login, 'scopes': ['read', 'write']}}),
+                ('login', {'credentials': {**login, 'password': 'swordfish'}}),
+                ('login', {'credentials': {**login, 'account': 'b'}}),
+            ),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool(_login, name='login', annotations=ToolAnnotations(read_only=False))],
+            capabilities=[Permissions('auto'), HandleDeferredToolCalls[None](approval_ask(person))],
+        )
+
+        await agent.run('go')
+
+        subjects = [request.subject for request in person.asked]
+        assert len(subjects) == 3 and len(set(subjects)) == 3
+        assert not any('hunter2' in subject or 'swordfish' in subject for subject in subjects)
 
     async def test_protected_paths_do_not_apply_to_a_tool_call(self) -> None:
         """A tool call whose arguments name a protected path is still reviewed, not held for a person only."""
