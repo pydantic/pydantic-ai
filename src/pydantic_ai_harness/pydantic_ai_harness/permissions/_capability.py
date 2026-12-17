@@ -17,6 +17,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
 
+from pydantic_ai._enqueue import register_acted_on_metadata
 from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import leaf_capabilities
@@ -165,6 +166,10 @@ class _RememberedMetadata(BaseModel):
     """What `Permissions` attaches to the return of a call remembered inside a durable run, read back from history."""
 
     permissions: _Remembered
+
+
+# Read back from history, so a model request hook of a capability below operator authority can't add or change it.
+register_acted_on_metadata('permissions')
 
 
 class RememberedApproval(NamedTuple):

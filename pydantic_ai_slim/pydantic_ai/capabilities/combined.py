@@ -1773,18 +1773,17 @@ async def _request_hook_held(
 class _InstructionsSaid:
     """What decides the request's instructions before a hook ran, for `_check_instructions_unchanged`."""
 
-    parts: list[InstructionPart]
-    # Which instructions go to the system prompt and which to the history, by part id.
-    visibility: dict[str, InstructionVisibility]
+    # Each instruction part, with whether it goes to the system prompt or to the history.
+    parts: list[tuple[InstructionPart, InstructionVisibility]]
     # The template the output schema's instructions are rendered with.
     prompted_output_template: str | Literal[False] | None
 
     @classmethod
     def of(cls, request_context: ModelRequestContext) -> _InstructionsSaid:
         params = request_context.model_request_parameters
+        parts = params.instruction_parts or []
         return cls(
-            parts=copy_said(params.instruction_parts or []),
-            visibility=dict(params.instruction_visibility or {}),
+            parts=list(zip(copy_said(parts), [params.instruction_visibility_of(part) for part in parts])),
             prompted_output_template=params.prompted_output_template,
         )
 
@@ -1796,12 +1795,17 @@ def _check_instructions_unchanged(
 
     The model reads them as the operator's, so there's no lower authority to hold them to. Removing them adds nothing.
     Where each one goes and the template the output instructions are rendered with decide what the system prompt says
-    too, so any change to those, a removed entry included, is refused.
+    too, so a part that moves between the system prompt and the history, or a new template, is refused.
     """
     params = request_context.model_request_parameters
     if (
-        any(not any(says_the_same(part, old) for old in instructions.parts) for part in params.instruction_parts or ())
-        or dict(params.instruction_visibility or {}) != instructions.visibility
+        any(
+            not any(
+                says_the_same(part, old) and params.instruction_visibility_of(part) == visibility
+                for old, visibility in instructions.parts
+            )
+            for part in params.instruction_parts or ()
+        )
         or params.prompted_output_template != instructions.prompted_output_template
     ):
         capability_id, ceiling = held

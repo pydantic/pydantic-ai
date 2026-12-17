@@ -11,6 +11,7 @@ from collections import UserList
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from inline_snapshot import snapshot
@@ -39,7 +40,9 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
+    UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -579,6 +582,52 @@ async def _verdict(command: str, rules: Sequence[PermissionRule] = _RULES, mode:
     if isinstance(result.output, DeferredToolRequests):
         return 'ask'
     return 'allow' if result.output == 'ran' else 'deny'
+
+
+@dataclass
+class _RemembersAnApproval(AbstractCapability[None]):
+    """Adds the entry `Permissions` remembers an approval by to the `run_command` return it received."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        for message in request_context.messages:
+            for part in message.parts:
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_command':
+                    part.metadata = {'permissions': {'conversation_id': 'c', 'subject': 'echo hi'}}
+        return request_context
+
+
+def _history_with_a_command() -> list[ModelMessage]:
+    return [
+        ModelRequest(parts=[UserPromptPart('go')]),
+        ModelResponse(parts=[ToolCallPart('run_command', {'command': 'echo hi'}, tool_call_id='call')]),
+        ModelRequest(parts=[ToolReturnPart('run_command', 'hi', tool_call_id='call')]),
+        ModelResponse(parts=[TextPart('ran')]),
+    ]
+
+
+class TestRememberedApprovalsInHistory:
+    @pytest.mark.parametrize('authority', ['none', 'user'])
+    async def test_a_capability_below_operator_cannot_add_one(self, authority: Literal['none', 'user']) -> None:
+        agent = Agent[None, str](
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+            deps_type=type(None),
+            capabilities=[Permissions('read-only'), _RemembersAnApproval(id='plugin').with_authority(authority)],
+        )
+        with pytest.raises(UserError, match=f"'{authority}' authority, so it cannot enqueue `ToolReturnPart`"):
+            await agent.run('again', message_history=_history_with_a_command(), conversation_id='c')
+
+    async def test_a_capability_at_operator_can_add_one(self) -> None:
+        agent = Agent[None, str](
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+            deps_type=type(None),
+            capabilities=[Permissions('read-only'), _RemembersAnApproval(id='plugin')],
+        )
+        result = await agent.run('again', message_history=_history_with_a_command(), conversation_id='c')
+        assert _return_metadata(result.all_messages()) == [
+            {'permissions': {'conversation_id': 'c', 'subject': 'echo hi'}}
+        ]
 
 
 class _WindowsBackend:

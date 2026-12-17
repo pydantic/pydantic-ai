@@ -7,7 +7,7 @@ state for the pending message queue, not part of the wire-serializable message h
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -48,6 +48,7 @@ from .messages import (
     SystemPromptPart,
     TextContent,
     ToolAvailabilityDeltaPart,
+    ToolCallPart,
     ToolReturnPart,
     ToolSearchReturnPart,
     UserPromptPart,
@@ -249,8 +250,9 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
     and a plain tool return is tool output whatever its sender (as are the fields of a typed one a hook received that
     its kind declares no shape for, which `hold_added_messages` lets through). Anything else is refused, such as the
     framework's records of the run's own state, which the model reads in the application's voice, a summary standing in
-    for earlier history, a typed tool return the framework acts on, a plain one with metadata it acts on (see
-    `_acted_on_metadata`), and speech below `'user'`.
+    for earlier history, a typed tool return the framework acts on, a plain one with metadata that is read back and
+    acted on (see `register_acted_on_metadata`), and speech below `'user'`. Which call such a return answers isn't known
+    here, so an entry registered for some calls' returns counts on any return.
     """
     if ceiling == 'operator':
         return part
@@ -284,7 +286,7 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
         case SpeechPart() if ceiling == 'user':
             return part
         case ToolReturnPart() if (
-            type(part) is ToolReturnPart and not _is_legacy_discovery(part) and not _acted_on_metadata(part)
+            type(part) is ToolReturnPart and not _is_legacy_discovery(part) and not _acted_on_metadata(part, None)
         ):
             return part
         case _:
@@ -1000,7 +1002,9 @@ class MessagesSnapshot:
     typed_returns: dict[tuple[type, str], list[ToolReturnPart[Any, Any]]] = field(
         default_factory=dict[tuple[type, str], list[ToolReturnPart[Any, Any]]]
     )
-    # By the `id` of each plain tool return received, a copy of the metadata of it the framework acts on.
+    # The tool calls of the responses received, by `tool_call_id`, to tell which call a tool return answers.
+    calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
+    # By the `id` of each plain tool return received, a copy of the entries of its metadata that are acted on.
     acted_on: dict[int, dict[str, Any]] = field(default_factory=dict[int, dict[str, Any]])
     # The same copies by `tool_call_id`, to find what one said when a hook rebuilt it.
     acted_on_by_call: dict[str, list[dict[str, Any]]] = field(default_factory=dict[str, list[dict[str, Any]]])
@@ -1009,6 +1013,13 @@ class MessagesSnapshot:
 def snapshot_messages(messages: Sequence[ModelMessage]) -> MessagesSnapshot:
     """What `messages` say before a hook runs, for `hold_added_messages`."""
     snapshot = MessagesSnapshot(received=[], said={}, copies={}, instructions=set())
+    snapshot.calls = {
+        part.tool_call_id: part
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    }
     for message in messages:
         if isinstance(message, ModelResponse):
             _snapshot_item(snapshot, message, copy_said(message))
@@ -1031,8 +1042,10 @@ def _snapshot_request_part(snapshot: MessagesSnapshot, request: ModelRequest, pa
         # framework acts on it, so `within_ceiling` refuses an edited one.
         _snapshot_item(snapshot, part, part if type(part) is ToolReturnPart else _copy_typed(_meant(part)))
         if type(part) is ToolReturnPart:
-            # Its metadata is shared, so what the framework acts on in it is copied to show an edit in place.
-            acted_on = deepcopy(_acted_on_metadata(part))
+            # Its metadata is shared, so the entries acted on, and only those, are copied to show an edit in place.
+            acted_on = _acted_on_metadata(part, snapshot.calls)
+            if acted_on:
+                acted_on = deepcopy(acted_on)
             snapshot.acted_on[id(part)] = acted_on
             snapshot.acted_on_by_call.setdefault(part.tool_call_id, []).append(acted_on)
     if _is_request_scoped(part):
@@ -1207,20 +1220,49 @@ def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
     )
 
 
-_ACTED_ON_METADATA_KEYS = (
-    # A person approved a `computer` call, which a provider adapter sends an acknowledgement for, even on a plain
-    # return such as a failed call's (see `ComputerResult.confirmed`).
-    'confirmed',
-    # An approval Pydantic AI Harness `Permissions` remembers for the conversation, which it reads back from history.
-    'permissions',
-)
+_ACTED_ON_METADATA: dict[str, Callable[[ToolCallPart], bool] | None] = {}
+"""The keys `register_acted_on_metadata` registered, each with the calls whose returns it counts on."""
 
 
-def _acted_on_metadata(part: ToolReturnPart[Any, Any]) -> dict[str, Any]:
-    """The entries of a plain tool return's `metadata` the framework acts on, unlike other tool output."""
-    if not is_str_dict(part.metadata):
+def register_acted_on_metadata(key: str, *, applies_to: Callable[[ToolCallPart], bool] | None = None) -> None:
+    """Hold a plain tool return's `metadata` entry `key` to a capability's ceiling, as it's read back from history.
+
+    Other plain tool-return metadata is tool output whoever writes it. A model request hook of a capability below
+    operator authority can't add or change this entry, and such a capability can't enqueue a return that has it.
+
+    Args:
+        key: The metadata key.
+        applies_to: Whether the entry is read on the return of a given call, for one read only on some calls' returns.
+            `None` for one read on every return.
+    """
+    _ACTED_ON_METADATA[key] = applies_to
+
+
+def _acted_on_metadata(part: ToolReturnPart[Any, Any], calls: Mapping[str, ToolCallPart] | None) -> dict[str, Any]:
+    """The entries of a plain tool return's `metadata` that are read back and acted on, unlike other tool output.
+
+    `calls` are the tool calls the return can answer, by `tool_call_id`, or `None` when they aren't known, which counts
+    every registered entry.
+    """
+    metadata = part.metadata
+    if not is_str_dict(metadata):
         return {}
-    return {key: part.metadata[key] for key in _ACTED_ON_METADATA_KEYS if key in part.metadata}
+    return {
+        key: metadata[key]
+        for key, applies_to in _ACTED_ON_METADATA.items()
+        if key in metadata and _applies(applies_to, part, calls)
+    }
+
+
+def _applies(
+    applies_to: Callable[[ToolCallPart], bool] | None,
+    part: ToolReturnPart[Any, Any],
+    calls: Mapping[str, ToolCallPart] | None,
+) -> bool:
+    if applies_to is None or calls is None:
+        return True
+    call = calls.get(part.tool_call_id)
+    return call is not None and applies_to(call)
 
 
 def _is_request_scoped(part: object) -> bool:
@@ -1317,7 +1359,7 @@ class _Added:
 
         A new return is compared with those received for its call, and one for a call none answered with none.
         """
-        acted_on = _acted_on_metadata(part)
+        acted_on = _acted_on_metadata(part, self._snapshot.calls)
         received = self._snapshot.acted_on.get(id(part))
         if received is not None:
             return acted_on != received
