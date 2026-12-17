@@ -6021,7 +6021,7 @@ def _realtime_deferred_capability_ids(run_context: RunContext[Any], model: Realt
         formatted_ids = ', '.join(repr(capability_id) for capability_id in native_tool_capability_ids)
         raise exceptions.UserError(
             'Realtime sessions cannot turn on native tools mid-session, so deferred capabilities that '
-            f'contribute native tools are not supported; remove `defer_loading=True` from: {formatted_ids}.'
+            f'contribute native tools are not supported; remove `defer_loading` from: {formatted_ids}.'
         )
     if model.profile.get('supports_tool_updates', False):
         return set(deferred)
@@ -6033,7 +6033,7 @@ def _realtime_deferred_capability_ids(run_context: RunContext[Any], model: Realt
         formatted_ids = ', '.join(repr(capability_id) for capability_id in tool_capability_ids)
         raise exceptions.UserError(
             f'The {model.model_name!r} realtime model keeps the tools a session opened with, so deferred '
-            f'capabilities that contribute tools are not supported; remove `defer_loading=True` from: {formatted_ids}.'
+            f'capabilities that contribute tools are not supported; remove `defer_loading` from: {formatted_ids}.'
         )
     return set(deferred)
 
@@ -6366,7 +6366,7 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
         if inner is not capability and is_deferred(inner) and inner.id is not None:
             raise exceptions.UserError(
                 f'Deferred capability {inner.id!r} is inside deferred capability {capability.id!r}. '
-                f'Loading {capability.id!r} already loads everything in it, so remove `defer_loading=True` '
+                f'Loading {capability.id!r} already loads everything in it, so remove `defer_loading` '
                 f'from {inner.id!r}, or pass it to the agent separately to load it on its own.'
             )
 
@@ -6454,12 +6454,12 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
         if is_deferred(cap) and cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
             raise exceptions.UserError(
                 f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
-                "can't be deferred. Remove `defer_loading=True`."
+                "can't be deferred. Remove `defer_loading`."
             )
         if is_deferred(cap) and cap.id is None:
             raise exceptions.UserError(
                 'Deferred capabilities must use stable explicit `id` values. '
-                'Pass `id=...` when using `defer_loading=True`.'
+                'Pass `id=...` when using `defer_loading`.'
             )
         if is_deferred(cap):
             _reject_nested_deferral(cap)

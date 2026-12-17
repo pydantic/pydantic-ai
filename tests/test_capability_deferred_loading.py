@@ -835,7 +835,7 @@ def test_deferred_capability_inside_deferred_capability_raises() -> None:
         Agent(TestModel(), capabilities=[group])
 
     assert str(exc_info.value) == snapshot(
-        "Deferred capability 'child' is inside deferred capability 'group'. Loading 'group' already loads everything in it, so remove `defer_loading=True` from 'child', or pass it to the agent separately to load it on its own."
+        "Deferred capability 'child' is inside deferred capability 'group'. Loading 'group' already loads everything in it, so remove `defer_loading` from 'child', or pass it to the agent separately to load it on its own."
     )
 
     # A member without an `id` gets the error that names that problem.
