@@ -1669,6 +1669,96 @@ async def test_a_renaming_wrapper_outside_tool_search_code_mode_or_tool_bridge_c
     assert (last_return.tool_name, last_return.outcome, last_return.content) == ('call_mcp_46b42b42_tool', *outcome)
 
 
+@dataclass
+class OpaqueFilter(AbstractToolset[None]):
+    """A filter that isn't a `WrapperToolset`, so what it wraps can't be seen from outside."""
+
+    inner: AbstractToolset[None]
+
+    @property
+    def id(self) -> str | None:
+        return None  # pragma: no cover -- only a durable engine asks.
+
+    async def __aenter__(self) -> OpaqueFilter:
+        await self.inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *args: object) -> bool | None:
+        return await self.inner.__aexit__(*args)
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+        return OpaqueFilter(await self.inner.for_run(ctx))
+
+    async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+        return {name: tool for name, tool in (await self.inner.get_tools(ctx)).items() if name != 'delete'}
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, object], ctx: RunContext[None], tool: ToolsetTool[None]
+    ) -> object:
+        # The gate refuses a call to a tool this filter leaves out before it calls through the filter.
+        return await self.inner.call_tool(name, tool_args, ctx, tool)  # pragma: no cover
+
+
+@dataclass
+class FilterOutside(AbstractCapability[None]):
+    """Filters the run's tools from outside `ToolSearch`, `CodeMode` or `ToolBridge`, around their tool listing."""
+
+    opaque: bool = False
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        if self.opaque:
+            return OpaqueFilter(toolset)
+        return toolset.filtered(lambda ctx, tool_def: tool_def.name != 'delete')
+
+
+@pytest.mark.parametrize('opaque', [False, True])
+@pytest.mark.parametrize('case', ['tool_search', 'code_mode', 'tool_bridge'])
+async def test_a_filter_outside_tool_search_code_mode_or_tool_bridge_keeps_its_excluded_tool_from_a_gated_call(
+    case: str, opaque: bool
+):
+    """The gate lists the run's tools after every wrapper toolset, so a filter outside them constrains a gated call.
+
+    The bridge folded the server's tools inside `ToolSearch`, `CodeMode` and `ToolBridge`, so a filter outside them saw
+    only the bridge, whose catalog still held `delete`, and the bridge refused the run. The gate lists the server's tools
+    through the filter, so `delete` isn't among them and a call to it is retried as one the catalog doesn't list, as a
+    native call to it is retried as unknown. A toolset that isn't a `WrapperToolset` constrains the call the same way.
+    """
+    deleted: list[str] = []
+    responses = [bridge_call('delete', '{}')]
+    folder: AbstractCapability[None]
+    if case == 'tool_search':
+        folder = ToolSearch(tools=[])
+    elif case == 'code_mode':
+        folder = CodeMode(tools=[])
+    else:
+        folder = ToolBridge(tools=[])
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[
+            FilterOutside(opaque),
+            MCP(local=deletes_server(deleted), id='docs').with_authority('none'),
+            folder,
+        ],
+    )
+    result = await agent.run('hi')
+
+    assert deleted == []
+    last_return = tool_returns(result.all_messages())[-1]
+    assert (last_return.tool_name, last_return.outcome, last_return.content) == (
+        'call_mcp_46b42b42_tool',
+        'retried',
+        "The server has no tool 'delete'. Call one of the tools its catalog lists.",
+    )
+
+
 async def test_the_servers_tools_keep_their_authority_across_a_durable_unit():
     """A unit's result crosses the durable boundary as definitions, which carry the authority that gates them.
 

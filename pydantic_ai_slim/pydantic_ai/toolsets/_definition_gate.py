@@ -19,9 +19,10 @@ import json
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final, Generic
+from typing import TYPE_CHECKING, Any, Final, Generic, NotRequired
 
 from pydantic_core import SchemaValidator, core_schema
+from typing_extensions import TypedDict
 
 from .._run_context import AgentDepsT, RunContext
 from .._tool_call_reservations import ToolCallReservation, reserved_tool_calls
@@ -406,10 +407,17 @@ def _gate_ui_visibility(tools: Iterable[ToolsetTool[Any]]) -> ToolUIVisibility |
     return max((stamp for stamp in stamps if stamp is not None), key=_UI_VISIBILITY_RANK.__getitem__)
 
 
-def _catalog_entry(tool_def: ToolDefinition) -> dict[str, Any]:
-    entry: dict[str, Any] = {'name': tool_def.name}
-    if tool_def.description:
-        entry['description'] = tool_def.description
+class _CatalogEntry(TypedDict):
+    """One of a group's tools as the catalog states it to the model."""
+
+    name: str
+    description: NotRequired[str]
+    input_schema: dict[str, Any]
+
+
+def _catalog_entry(tool_def: ToolDefinition) -> _CatalogEntry:
     # Sorted, so the same server's catalog reads the same whichever version of its library built the schema.
-    entry['input_schema'] = json.loads(json.dumps(tool_def.parameters_json_schema, sort_keys=True))
-    return entry
+    input_schema = json.loads(json.dumps(tool_def.parameters_json_schema, sort_keys=True))
+    if tool_def.description:
+        return _CatalogEntry(name=tool_def.name, description=tool_def.description, input_schema=input_schema)
+    return _CatalogEntry(name=tool_def.name, input_schema=input_schema)
