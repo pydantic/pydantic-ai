@@ -241,6 +241,7 @@ class RouteJudge(StubDecisionModel):
 
 @pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
 async def test_the_decision_model_runs_on_the_runs_egress_route() -> None:
+    """A stub model, as the run's proxy is in-process state that no recorded provider exchange contains."""
     judge = RouteJudge()
     await ask({'text': 'x', 'question': 'Is it?'}, judge=judge, egress=Egress('http://127.0.0.1:4750'))
     assert judge.proxies == [EgressProxy('http://127.0.0.1:4750')]
