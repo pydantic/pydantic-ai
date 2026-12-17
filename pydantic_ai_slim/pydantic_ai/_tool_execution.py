@@ -190,6 +190,19 @@ def _user_content_items(content: str | Sequence[_messages.UserContent]) -> list[
     return [content] if isinstance(content, str) else list(content)
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class NestedCallSegment:
+    """One nested call's extra content, before any hook edits or model-facing grouping."""
+
+    capability_id: str | None
+    content: str | Sequence[_messages.UserContent]
+    """The called tool's `ToolReturn.content`.
+
+    A called tool that runs other tools in turn returns its own `NestedCallContent` here, which `owned_segments`
+    recurses into.
+    """
+
+
 class NestedCallContent(list[_messages.UserContent]):
     """The `ToolReturn.content` of the tools a tool called, keeping the capability each of those tools came from.
 
@@ -202,15 +215,12 @@ class NestedCallContent(list[_messages.UserContent]):
     every capability that contributed to it. Equality compares the items, not their capabilities.
     """
 
-    segments: tuple[tuple[str | None, str | Sequence[_messages.UserContent]], ...]
-    """Each called tool's `ToolReturn.content`, after the run id of the capability that contributed the tool, if any.
+    segments: tuple[NestedCallSegment, ...]
+    """Each called tool's content in dispatch order, as it was before any in-place edit of the items."""
 
-    A called tool that runs other tools in turn returns its own `NestedCallContent` here.
-    """
-
-    def __init__(self, segments: Sequence[tuple[str | None, str | Sequence[_messages.UserContent]]]) -> None:
+    def __init__(self, segments: Sequence[NestedCallSegment]) -> None:
         self.segments = tuple(segments)
-        super().__init__(chain.from_iterable(_user_content_items(content) for _, content in self.segments))
+        super().__init__(chain.from_iterable(_user_content_items(segment.content) for segment in self.segments))
 
     def matches_segments(self) -> bool:
         """Whether the items are still the segments' content, rather than edited in place, such as by a hook."""
@@ -233,7 +243,8 @@ class NestedCallContent(list[_messages.UserContent]):
             )
             yield tuple(contributors), list(self)
             return
-        for capability_id, content in self.segments:
+        for segment in self.segments:
+            capability_id, content = segment.capability_id, segment.content
             if isinstance(content, NestedCallContent):
                 for capability_ids, nested_content in content.owned_segments():
                     yield (*capability_ids, capability_id), nested_content

@@ -1002,8 +1002,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('advisor', {'prompt': 'q'}),),
             build=lambda _: [
+                # `max_uses` gives each run its own copy of the capability, which must keep the registered `advisor` tool.
                 Advisor(
-                    counting_model('advisor.model', lambda _: ModelResponse(parts=[TextPart('advice')])), native=False
+                    counting_model('advisor.model', lambda _: ModelResponse(parts=[TextPart('advice')])),
+                    native=False,
+                    max_uses=1,
                 )
             ],
         ),
@@ -1134,13 +1137,14 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             streams=True,
             # The bundled `Skills` asks its replay patch, which DBOS records as a step, before its workspace calls,
-            # and `RepoContext` asks its own after the bundled `Skills`' first two. `shell`'s count varies with how
-            # long its command runs, as its output is polled beside it: see the DBOS cell, linked to #18452.
+            # and `RepoContext` asks its own after the first three workspace calls.
+            # `shell` runs in the workflow, so it emits its output once the command ends rather than polling it beside
+            # the launcher, which would record a timing-dependent number of steps (#18452).
             dbos=(
                 'DBOS.patch-pydantic_ai_harness.coder.bundled_skills',
                 *_workspace_steps(3),
                 _NESTED_AUTHORITY_PATCH_STEP,
-                *_workspace_steps(54),
+                *_workspace_steps(52),
             ),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
@@ -1202,6 +1206,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'OpenSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='opensandbox'),
     'DockerContainer': CapabilityCase(Anonymous(_SANDBOX)),
+    'Agent37Sandbox': CapabilityCase(Anonymous(_SANDBOX)),
     'E2BSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='e2b'),
     'KubernetesSandbox': CapabilityCase(
         Anonymous(_SANDBOX),
