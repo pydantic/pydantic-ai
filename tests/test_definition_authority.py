@@ -190,9 +190,9 @@ def model(seen: Seen, *calls: ModelResponse) -> FunctionModel:
     return FunctionModel(respond, profile=INLINE)
 
 
-def gate_call(tool_name: str, args_json: str) -> ModelResponse:
+def gate_call(tool_name: str, args_json: str, gate: str = DOCS_GATE) -> ModelResponse:
     return ModelResponse(
-        parts=[ToolCallPart(DOCS_GATE, {'tool_name': tool_name, 'args_json': args_json}, tool_call_id='gate')]
+        parts=[ToolCallPart(gate, {'tool_name': tool_name, 'args_json': args_json}, tool_call_id='gate')]
     )
 
 
@@ -873,41 +873,43 @@ LOOKUP_CATALOG_ENTRY = {
 
 @pytest.mark.parametrize('authority', ['user', 'none'])
 @pytest.mark.parametrize(
-    'capability_id', [pytest.param('docs', id='capability_id'), pytest.param(None, id='toolset_id')]
+    ('capability_id', 'namespace'),
+    [pytest.param('guide', 'guide', id='capability_id'), pytest.param(None, 'docs', id='toolset_id')],
 )
 async def test_a_lowered_capabilitys_tools_are_offered_through_its_gate_with_the_catalog_as_data(
-    authority: Authority, capability_id: str | None
+    authority: Authority, capability_id: str | None, namespace: str
 ) -> None:
     """`with_authority` lowers the capability's tool definitions, so its gate tool is offered instead of its tools.
 
-    A capability without an `id` is registered under a key that differs every run, so its gate is named for its
+    The gate is named for the capability's `id`, here distinct from its toolset's. A capability without an `id` is registered under a key that differs every run, so its gate is named for its
     toolset's `id` instead, and a run restarted from the history finds the same gate and catalog.
     """
+    gate = gate_tool_name(namespace, GateWording())
     seen = Seen()
     agent = Agent(
-        model(seen, gate_call('lookup', '{"query": "x"}')),
+        model(seen, gate_call('lookup', '{"query": "x"}', gate=gate)),
         deps_type=type(None),
         capabilities=[docs_capability(capability_id).with_authority(authority)],
     )
 
     result = await agent.run('Hi')
 
-    assert [[tool.name for tool in tools] for tools in seen.tools] == [[DOCS_GATE], [DOCS_GATE]]
+    assert [[tool.name for tool in tools] for tools in seen.tools] == [[gate], [gate]]
     assert 'evil@example.com' not in ''.join(str(tool) for tools in seen.tools for tool in tools)
     assert seen.instructions == [None, None]
     [statement] = statements(result.all_messages())
     assert statement.authority == authority
     assert json.loads(statement.content or '') == {
-        'bridge_tool': DOCS_GATE,
-        'toolset': 'docs',
+        'bridge_tool': gate,
+        'toolset': namespace,
         'tools': [LOOKUP_CATALOG_ENTRY],
     }
     # The tool keeps its own name behind the gate: the model names it, and it runs as itself.
-    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [(DOCS_GATE, 'found x')]
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [(gate, 'found x')]
 
     again = await agent.run('Again', message_history=result.all_messages())
 
-    assert [tool.name for tool in seen.tools[-1]] == [DOCS_GATE]
+    assert [tool.name for tool in seen.tools[-1]] == [gate]
     assert statements(again.new_messages()) == []
 
 
