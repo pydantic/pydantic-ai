@@ -130,10 +130,10 @@ from ..capabilities.abstract import (
     select_workspace,
 )
 from ..capabilities.combined import (
+    _gating_deferred_wrappers,  # pyright: ignore[reportPrivateUsage]
+    _wraps_toolset_while_deferred,  # pyright: ignore[reportPrivateUsage]
     bind_capabilities_tier,
-    gating_deferred_wrappers,
     is_deferred_group,
-    wraps_toolset_while_deferred,
 )
 from ..capabilities.hooks import EventT, Hooks, OnEventHookFunc
 from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
@@ -4658,7 +4658,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
             # Capability wrapper toolsets (including ToolSearch and CodeMode) are
             # applied here via get_wrapper_toolset, around the prepare_tools wrap above.
-            with gating_deferred_wrappers(gates_deferred_wrappers):
+            with _gating_deferred_wrappers(gates_deferred_wrappers):
                 toolset = run_capability.get_wrapper_toolset(toolset) or toolset
 
         output_toolset = output_toolset if _utils.is_set(output_toolset) else self._output_toolset
@@ -6235,7 +6235,7 @@ async def _gates_deferred_wrappers(ctx: RunContext[AgentDepsT], run_capability: 
     Asked once the run's capabilities are resolved, since a deferred capability `for_run` returned counts too, and only
     when the gate applies, so a run without such a capability records no patch marker.
     """
-    if not wraps_toolset_while_deferred(run_capability):
+    if not _wraps_toolset_while_deferred(run_capability):
         return True
     # Imported here, as `_agent_graph` does, so the agent's import graph stays inside the benchmark inputs.
     from ..durable_exec._base import DEFERRED_WRAPPER_GATE_PATCH

@@ -1495,12 +1495,12 @@ _gates_deferred_wrappers: ContextVar[bool] = ContextVar(
 )
 """Whether `CombinedCapability.get_wrapper_toolset` gates a deferred capability's wrapper toolset on its load.
 
-`False` only while building the toolset of a durable run recorded before the gate, see `gating_deferred_wrappers`.
+`False` only while building the toolset of a durable run recorded before the gate, see `_gating_deferred_wrappers`.
 """
 
 
 @contextmanager
-def gating_deferred_wrappers(gate: bool) -> Generator[None]:
+def _gating_deferred_wrappers(gate: bool) -> Generator[None]:
     """Gate a deferred capability's wrapper toolset on its load, or, with `gate=False`, apply it as is.
 
     A durable run recorded before the gate offered the tools such a wrapper adds, and applied a wrapper that only
@@ -1513,12 +1513,12 @@ def gating_deferred_wrappers(gate: bool) -> Generator[None]:
         _gates_deferred_wrappers.reset(token)
 
 
-def wraps_toolset_while_deferred(capability: AbstractCapability[Any]) -> bool:
+def _wraps_toolset_while_deferred(capability: AbstractCapability[Any]) -> bool:
     """Whether `capability`'s tree holds a deferred capability that can wrap the run's toolset, so the gate applies."""
     if isinstance(capability, WrapperCapability):
-        return wraps_toolset_while_deferred(capability.wrapped)
+        return _wraps_toolset_while_deferred(capability.wrapped)
     return isinstance(capability, CombinedCapability) and any(
-        (child.defer_loading is True and child._can_wrap_toolset) or wraps_toolset_while_deferred(child)  # pyright: ignore[reportPrivateUsage]
+        (child.defer_loading is True and child._can_wrap_toolset) or _wraps_toolset_while_deferred(child)  # pyright: ignore[reportPrivateUsage]
         for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
     )
 
