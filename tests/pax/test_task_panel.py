@@ -1,4 +1,7 @@
-"""The task panel's theme roles and available action hints."""
+"""The task panel's theme roles and available action hints.
+
+Not VCR tests: they render local task-panel state with `FunctionModel` and make no provider request.
+"""
 
 import io
 import sys

@@ -1275,7 +1275,8 @@ async def test_batched_second_entry_runs_turn_start_rewrite_and_updates_turn_end
 
 
 @pytest.mark.parametrize('action', ['cancel', 'error', 'blank', 'override'])
-async def test_batched_second_entry_hook_stop_preserves_second_and_third_in_order(tmp_path: Path, action: str) -> None:
+async def test_batched_second_entry_hook_stop_runs_later_entries_in_order(tmp_path: Path, action: str) -> None:
+    """Stopping batching on the second entry still runs later entries in order; cancel/error drops the second entry on its own turn."""
     _TURN_HOOK_STARTS.clear()
     _TURN_HOOK_ENDS.clear()
     first_streaming = anyio.Event()

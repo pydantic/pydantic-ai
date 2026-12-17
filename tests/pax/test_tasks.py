@@ -1,4 +1,7 @@
-"""Task rendering, live inspection, and stock-agent integration."""
+"""Task rendering, live inspection, and stock-agent integration.
+
+Not VCR tests: they drive local task state with `FunctionModel` and make no provider request.
+"""
 
 import asyncio
 import io

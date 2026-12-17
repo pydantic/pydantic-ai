@@ -755,7 +755,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     `run_code` makes from its sandbox run normally.
     """
 
-    model_facing: bool = True
+    model_facing: bool = field(default=True, kw_only=True)
     """Whether to expose backgrounding to the model.
 
     When `False`, `BackgroundTools` injects no background-execution instructions and does not add
@@ -1000,7 +1000,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 return receipt
             return scoped.task.result()
         finally:
-            await cancel_and_drain(request_task)
+            if not request_task.done():
+                await cancel_and_drain(request_task)
             if not adopted:
                 _untrack_call(calls, entry)
                 if not scoped.task.done():
@@ -1105,7 +1106,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 self._release(ctx, work_id)
         if self._cancelled_adopted:
             tasks, self._cancelled_adopted = self._cancelled_adopted, []
-            await cancel_and_drain(*tasks)
+            # `_release` already requested one cancellation per task; await completion shielded without re-cancelling
+            # so an adopted task already unwinding in an async `finally` block finishes cleanly.
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     def _background_run(
         self,
@@ -1221,6 +1225,14 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 self._deliver_completed(ctx)
         await self._release_settled(ctx)
         return result
+
+    async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        await self._release_settled(ctx)
+        return result
+
+    async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
+        await self._release_settled(ctx)
+        raise error
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         try:
