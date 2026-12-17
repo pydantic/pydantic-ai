@@ -76,7 +76,7 @@ When it denies or answers anything, `DenyUnanswered` records one `deny_unanswere
 - `pydantic_ai.deny_unanswered.denied_tool_call_ids`: the tool call ids of the approvals it denied.
 - `pydantic_ai.deny_unanswered.answered_tool_call_ids`: the tool call ids of the `AskUser` questions it answered with `question_message`.
 
-It records no content: `message` and `question_message` are not recorded. Core also records each denied approval as a `pydantic_ai.approval.decision` event with `pydantic_ai.approval.approved=false`, as it does for any denial; the decision above is what says `DenyUnanswered` made it, and the only record of an answered question.
+It records no content: `message` and `question_message` are not recorded. Core also records each denied approval as a `pydantic_ai.approval.decision` event with `pydantic_ai.approval.approved=false`, as it does for any denial, but that event doesn't say who denied it. In message history, each `ToolReturnPart` it produces has `answered_by='deny_unanswered'`; the decision puts the same fact in the trace, next to the run's other spans.
 
 ## API reference
 

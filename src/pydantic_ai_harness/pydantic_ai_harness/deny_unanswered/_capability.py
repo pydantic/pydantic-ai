@@ -25,6 +25,7 @@ __all__ = ['DEFAULT_MESSAGE', 'DEFAULT_QUESTION_MESSAGE', 'DenyUnanswered']
 
 DEFAULT_MESSAGE = 'No one was available to approve it, so it did not run.'
 DEFAULT_QUESTION_MESSAGE = 'No one is available to answer in this run; continue without the answer.'
+_ANSWERED_BY = 'deny_unanswered'
 
 
 @dataclass(kw_only=True)
@@ -36,7 +37,8 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
     so the run finishes instead of pausing on `DeferredToolRequests`. Any other deferred call
     stays deferred for its own handler. Without this capability nothing changes.
 
-    Records a `deny_unanswered answered deferred calls` decision naming the calls it denied and answered.
+    Marks each result it gives with `answered_by='deny_unanswered'`, and records a
+    `deny_unanswered answered deferred calls` decision naming the calls it denied and answered.
     """
 
     telemetry_namespace = 'deny_unanswered'
@@ -79,7 +81,9 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
             },
         )
         return DeferredToolResults(
-            approvals=approvals, calls={tool_call_id: self.question_message for tool_call_id in questions}
+            approvals=approvals,
+            calls={tool_call_id: self.question_message for tool_call_id in questions},
+            answered_by=dict.fromkeys([*approvals, *questions], _ANSWERED_BY),
         )
 
 

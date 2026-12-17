@@ -59,16 +59,25 @@ class TestDenyUnanswered:
             ('danger', expected)
         ]
 
-    async def test_records_the_calls_it_denied_and_answered(self, instrumented: Instrumented):
+    async def test_marks_and_records_the_calls_it_denied_and_answered(self, instrumented: Instrumented):
         """One decision names the approvals it denied and the questions it answered, by tool call id."""
         instrumentation, exporter = instrumented(False)
-        await _approval_agent([], deny=True).run('do it', capabilities=[instrumentation])
+        denied = await _approval_agent([], deny=True).run('do it', capabilities=[instrumentation])
         question_agent = Agent(
             call_then_echo('ask_user_question', {'questions': QUESTION}, 'q1', 'done'),
             capabilities=[AskUser(answerer=None), DenyUnanswered(), instrumentation],
             output_type=[str, DeferredToolRequests],
         )
-        await question_agent.run('go')
+        answered = await question_agent.run('go')
+
+        # History says who gave each result, as it does for `ApprovalReviewer`'s.
+        assert [
+            (part.tool_call_id, part.answered_by)
+            for result in (denied, answered)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ] == [('c1', 'deny_unanswered'), ('q1', 'deny_unanswered')]
 
         decisions = [
             span for span in exporter.get_finished_spans() if span.name == 'deny_unanswered answered deferred calls'
