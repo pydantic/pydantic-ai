@@ -269,9 +269,8 @@ def map_web_search_tool_call(
         if sources := args.pop('sources', None):
             result['sources'] = sources
 
-    # Dumped rather than read off the item, as the SDK keeps `results` as an extra field until its type declares them.
-    if (results := item.model_dump(mode='json', include={'results'}, warnings=False).get('results')) is not None:
-        result['results'] = results
+    if item.results is not None:
+        result['results'] = [r.model_dump(mode='json') for r in item.results]
 
     return (
         NativeToolCallPart(
