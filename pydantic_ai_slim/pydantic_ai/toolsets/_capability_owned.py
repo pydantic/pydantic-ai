@@ -129,7 +129,7 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
                 # Reconstruct the last offered definitions without activating an unloaded capability.
                 if not self._was_unloaded(ctx):
                     return {}
-                if self._gate.toolset is None and not self._lists_without_entering():
+                if self._gate.toolset is None and not self._lists_without_entering_any():
                     return {}
                 return await self.list_tools(ctx)
             await self._activate(ctx)
@@ -148,15 +148,40 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         An MCP server or dynamic toolset can't list without being entered, so it contributes none.
         """
         # After a code unload, get_tools already supplies the kinds alongside the frozen definitions.
-        if self._gate is None or self._is_active(ctx) or self._was_unloaded(ctx) or not self._lists_without_entering():
+        if (
+            self._gate is None
+            or self._is_active(ctx)
+            or self._was_unloaded(ctx)
+            or not self._leaves_list_without_entering()
+        ):
             return []
         tools = await self.list_tools(ctx)
         return [tool.tool_def.tool_kind for tool in tools.values() if tool.tool_def.tool_kind is not None]
 
-    def _lists_without_entering(self) -> bool:
-        """Whether every toolset beneath this one lists its tools without being entered, like a `FunctionToolset`."""
+    def _leaves_list_without_entering(self) -> bool:
+        """Whether every leaf toolset beneath this one lists its tools without being entered, like a `FunctionToolset`.
 
-        # apply() skips the containers themselves, which may have their own entry requirements.
+        Wrappers and combinations are looked through, whatever their own `__aenter__` does.
+        """
+        needs_entering = False
+
+        def visit(toolset: AbstractToolset[AgentDepsT]) -> None:
+            nonlocal needs_entering
+            if not isinstance(toolset, WrapperToolset | CombinedToolset) and (
+                type(toolset).__aenter__ is not AbstractToolset.__aenter__
+            ):
+                needs_entering = True
+
+        self.wrapped.apply(visit)
+        return not needs_entering
+
+    def _lists_without_entering_any(self) -> bool:
+        """Whether no toolset beneath this one, a wrapper or combination included, has to be entered to list its tools.
+
+        Stricter than `_leaves_list_without_entering`, for the tools of a capability unloaded from code, which are
+        offered again without the capability being active: a toolset with its own `__aenter__` is never entered then.
+        """
+
         def can_list(toolset: AbstractToolset[AgentDepsT]) -> bool:
             if isinstance(toolset, WrapperToolset):
                 return type(toolset).__aenter__ is WrapperToolset.__aenter__ and can_list(toolset.wrapped)

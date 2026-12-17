@@ -154,10 +154,10 @@ def test_an_unloaded_deferred_toolset_that_needs_entering_contributes_no_kinds()
 
 
 @pytest.mark.parametrize('own_entry', [False, True])
-def test_an_unloaded_deferred_toolset_behind_a_wrapper_contributes_kinds_unless_the_wrapper_needs_entering(
+def test_an_unloaded_deferred_toolset_behind_a_wrapper_contributes_kinds(
     own_entry: bool,
 ):
-    """A wrapper is looked through for kinds, unless it has its own `__aenter__`, which it may need run to list.
+    """A wrapper is looked through for kinds, whether or not it has its own `__aenter__`: what it wraps lists them.
 
     The capability is never loaded, so neither the wrapper nor what it wraps is entered.
     """
@@ -181,7 +181,7 @@ def test_an_unloaded_deferred_toolset_behind_a_wrapper_contributes_kinds_unless_
             )
         ],
     )
-    assert _offered_tools(agent) == ([['load_capability', 'read_notes']] if own_entry else [['load_capability']])
+    assert _offered_tools(agent) == [['load_capability']]
     assert entered == []
 
 
