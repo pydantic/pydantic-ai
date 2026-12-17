@@ -7153,3 +7153,17 @@ async def test_run_code_result_passes_files_kept_across_calls() -> None:
     # The file compares equal only as the `ImageUrl` it is, not as the mapping it dumps as.
     assert returns == ['kept', [_PICTURE, data]]
     assert _files_seen(seen) == [_PICTURE]
+
+
+def test_a_code_mode_subclass_that_overrides_its_wrapper_toolset_is_not_skipped_while_deferred():
+    """Only CodeMode's own wrapper is skipped until a deferred instance loads: a subclass's override may restrict tools.
+
+    Not a VCR test: it checks the declaration core reads to skip the wrapper, with no model involved.
+    """
+
+    class Guarded(CodeMode[None]):
+        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:
+            return super().get_wrapper_toolset(toolset)
+
+    assert CodeMode[None]()._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
+    assert not Guarded()._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]

@@ -43,6 +43,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import CodeMode, FileSystem, ToolBridge
 from pydantic_ai_harness.file_system import READ_FILE_KIND
@@ -934,3 +935,17 @@ class TestToolBridge:
         await agent.run('hi')
 
         assert seen == [['_get_weather', 'tool_search', 'tool_describe', 'tool_call']]
+
+
+def test_a_tool_bridge_subclass_that_overrides_its_wrapper_toolset_is_not_skipped_while_deferred():
+    """Only ToolBridge's own wrapper is skipped until a deferred instance loads: a subclass's override may restrict tools.
+
+    Not a VCR test: it checks the declaration core reads to skip the wrapper, with no model involved.
+    """
+
+    class Guarded(ToolBridge[None]):
+        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+            return super().get_wrapper_toolset(toolset)
+
+    assert ToolBridge[None]()._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
+    assert not Guarded()._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
