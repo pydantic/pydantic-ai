@@ -238,10 +238,11 @@ class _AttributingToolset(WrapperToolset[AgentDepsT]):
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         return await super().get_tools(self._context(ctx))
 
-    async def _collect_instruction_contributions(
+    async def _collect_child_instruction_contributions(
         self, ctx: RunContext[AgentDepsT]
     ) -> list[InstructionContribution[AgentDepsT]]:
-        return await super()._collect_instruction_contributions(self._context(ctx))
+        # Both the normal collection walk and a wrapper calling get_instructions directly delegate here.
+        return await super()._collect_child_instruction_contributions(self._context(ctx))
 
 
 def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> str:

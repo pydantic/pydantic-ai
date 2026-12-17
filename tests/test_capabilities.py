@@ -5683,6 +5683,32 @@ async def test_a_capabilitys_wrapper_toolset_enqueues_at_the_capabilitys_authori
     ]
 
 
+async def test_wrapper_delegating_instructions_preserves_application_attribution() -> None:
+    """Not a VCR test: instruction attribution is local to the run, before the model request."""
+    seen: list[tuple[str, str | None]] = []
+
+    class AppTools(FunctionToolset[None]):
+        async def get_instructions(self, ctx: RunContext[None]) -> str:
+            seen.append(('application', ctx.attributed_capability_id))
+            return 'Be brief.'
+
+    class Wrapper(WrapperToolset[None]):
+        async def get_instructions(self, ctx: RunContext[None]) -> None:
+            seen.append(('wrapper', ctx.attributed_capability_id))
+            await self.wrapped.get_instructions(ctx)
+
+    @dataclass
+    class Actor(AbstractCapability[None]):
+        id: str | None = 'actor'
+
+        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+            return Wrapper(toolset)
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[Actor()], toolsets=[AppTools()])
+    await agent.run('go')
+    assert seen == [('wrapper', 'actor'), ('application', None)]
+
+
 async def test_a_tool_selector_runs_as_its_capability() -> None:
     """A `ToolSelector` function passed to `SetToolMetadata` runs in its wrapper toolset, as the capability.
 
