@@ -273,6 +273,22 @@ async def test_an_output_retry_counts_as_a_step():
     assert steps == snapshot([('instructions', 1, 1), ('instructions', 2, 2)])
 
 
+async def test_merged_requests_leave_the_step_alone():
+    """Two requests in a row, with no response between them, are one model request, so they count once."""
+    steps: list[tuple[str, int, int]] = []
+    agent = make_agent(steps)
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hello.')]),
+        ModelResponse(parts=[TextPart('Hi.')]),
+        ModelRequest(parts=[UserPromptPart('Wait.')]),
+    ]
+
+    with agent.override(model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Sunny.')]))):
+        await agent.run('Paris', message_history=history)
+
+    assert steps == snapshot([('instructions', 1, 2)])
+
+
 def test_conversation_step_crosses_into_a_durable_unit():
     """A durable unit that runs outside the run's process has no history to derive it from, so it's carried.
 
