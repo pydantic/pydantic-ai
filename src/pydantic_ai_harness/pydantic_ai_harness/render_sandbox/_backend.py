@@ -188,6 +188,12 @@ class RenderSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyste
         self._working_dir_pending = True
         logger.info('Created Render sandbox %s', sandbox.id)
 
+    async def _pydantic_ai_start(self) -> None:
+        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
+        if self._resolved_working_dir is None:
+            async with self._operation() as client:
+                await self._ensure_ready(client)
+
     async def _ensure_ready(self, client: RenderAsync) -> str:
         async with self._lock:
             if self._resolved_working_dir is not None:

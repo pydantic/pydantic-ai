@@ -489,6 +489,10 @@ class BoxLiteSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay)
         """The box's desktop, when created with `desktop=True`."""
         return self._display
 
+    async def _pydantic_ai_start(self) -> None:
+        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
+        await self.get_sandbox()
+
     async def get_sandbox(self) -> Any:
         """Return the SDK's `boxlite.Box`, for BoxLite features the workspace API does not cover.
 

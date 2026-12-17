@@ -345,14 +345,18 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         finally:
             self._waiters -= 1
 
+    async def _pydantic_ai_start(self) -> None:
+        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
+        await self.get_sandbox()
+
     async def _acquire(self) -> modal.Sandbox:
         async with self._lock:
             if (sandbox := self._sandbox) is not None:
                 # `get_sandbox` returns a stored handle itself and starts this only when no acquisition is pending.
                 return sandbox  # pragma: no cover
-            await _import_modal()
             ref = self._ref
             with lifecycle_span(self, 'modal', attach=ref is not None):
+                await _import_modal()
                 if ref is not None:
                     sandbox = await self._attach(ref.id)
                 else:

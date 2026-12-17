@@ -552,6 +552,12 @@ class DaytonaSandboxBackend(
         """
         return self._ref
 
+    async def _pydantic_ai_start(self) -> None:
+        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
+        if self._sandbox is None or self._working_dir_pending:
+            # Not an operation: a backend that closes after each one would close what it just acquired.
+            await self.get_sandbox()
+
     async def get_sandbox(self) -> AsyncSandbox:
         """Return the typed `daytona.AsyncSandbox`, creating or attaching to it on first use.
 
@@ -561,13 +567,19 @@ class DaytonaSandboxBackend(
         require_asyncio(_ASYNCIO_ONLY)
         async with self._lock:
             if (sandbox := self._sandbox) is None:
-                sandbox = await self._acquire_locked()
-            if self._working_dir_pending:
-                # A caller cancelled during creation stops here; the next operation makes the directory.
-                await anyio.lowlevel.checkpoint_if_cancelled()
-                await self._make_working_dir(sandbox)
+                with lifecycle_span(self, 'daytona', attach=self._ref is not None):
+                    sandbox = await self._acquire_locked()
+                    await self._make_pending_working_dir(sandbox)
+            else:
+                await self._make_pending_working_dir(sandbox)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return sandbox
+
+    async def _make_pending_working_dir(self, sandbox: AsyncSandbox) -> None:
+        if self._working_dir_pending:
+            # A caller cancelled during creation stops here; the next operation makes the directory.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            await self._make_working_dir(sandbox)
 
     async def _acquire_locked(self) -> AsyncSandbox:
         """Create or attach to the sandbox; the caller holds `_lock`."""
@@ -575,10 +587,9 @@ class DaytonaSandboxBackend(
             self._client = await _new_client()
         client = self._client
         if self._ref is not None:
-            with lifecycle_span(self, 'daytona', attach=True):
-                sandbox = await self._attach(client, self._ref.id)
-                self._record(sandbox)
-                return sandbox
+            sandbox = await self._attach(client, self._ref.id)
+            self._record(sandbox)
+            return sandbox
 
         async def create() -> AsyncSandbox:
             created = await self._create(client)
@@ -588,9 +599,8 @@ class DaytonaSandboxBackend(
             logger.info('Created Daytona sandbox %s', created.id)
             return created
 
-        with lifecycle_span(self, 'daytona', attach=False):
-            # Creation finishes even if the caller is cancelled, so a billed sandbox is never left unrecorded.
-            return await run_to_completion(create)
+        # Creation finishes even if the caller is cancelled, so a billed sandbox is never left unrecorded.
+        return await run_to_completion(create)
 
     def _record(self, sandbox: AsyncSandbox) -> None:
         self._sandbox = sandbox

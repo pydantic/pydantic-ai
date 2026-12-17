@@ -635,6 +635,12 @@ class BoxdSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
             forked = await run_to_completion(make_copy)
         return WorkspaceRef(provider='boxd', id=forked.id)
 
+    async def _pydantic_ai_start(self) -> None:
+        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
+        if not self._ready or self._working_dir_pending:
+            # Not an operation: a backend that closes after each one would close what it just acquired.
+            await self._acquire()
+
     async def _acquire(self) -> tuple[AsyncBoxd, str]:
         """The API client and the id of a machine that is ready for commands, creating or attaching on first use."""
         require_asyncio(_ASYNCIO_ONLY)
@@ -652,15 +658,19 @@ class BoxdSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
                         # A ref may name the machine; names can be reused once it is deleted, ids cannot.
                         self._ref = ref = WorkspaceRef(provider='boxd', id=machine_id)
                     self._ready = True
+                    await self._make_pending_working_dir(client, ref.id)
             else:
                 ref = self._ref
                 assert ref is not None
-            if self._working_dir_pending:
-                # A caller cancelled during creation stops here; the next operation makes the directory.
-                await anyio.lowlevel.checkpoint_if_cancelled()
-                await self._make_working_dir(client, ref.id)
+            await self._make_pending_working_dir(client, ref.id)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return client, ref.id
+
+    async def _make_pending_working_dir(self, client: AsyncBoxd, machine_id: str) -> None:
+        if self._working_dir_pending:
+            # A caller cancelled during creation stops here; the next operation makes the directory.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            await self._make_working_dir(client, machine_id)
 
     async def _create(self, client: AsyncBoxd) -> WorkspaceRef:
         """Create an isolated machine under a name kept across retries, so a lost reply is found rather than duplicated."""

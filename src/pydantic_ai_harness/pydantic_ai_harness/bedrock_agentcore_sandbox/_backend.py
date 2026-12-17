@@ -479,39 +479,52 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         """Identity of the session, or `None` before one has been started."""
         return self._ref
 
+    async def _pydantic_ai_start(self) -> None:
+        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
+        await self._session()
+
     async def _session(self) -> tuple[tuple[BedrockAgentCoreClient, BedrockAgentCoreClient], str]:
         async with self._lock:
-            if self._clients is None:
-                session, region_name = self._aws_session, self._region_name
-                self._clients = await anyio.to_thread.run_sync(
-                    lambda: (
-                        new_client(session, region_name, retry=True),
-                        new_client(session, region_name, retry=False),
-                    )
-                )
-            clients = self._clients
-            client = clients[0]
             if self._session_id is None:
-
-                async def start() -> None:
-                    with translated(None):
-                        response = await anyio.to_thread.run_sync(
-                            lambda: client.start_code_interpreter_session(
-                                codeInterpreterIdentifier=self._code_interpreter,
-                                sessionTimeoutSeconds=self._session_timeout,
-                            )
-                        )
-                    # Recorded inside the call that outlives a cancelled caller, so the billed
-                    # session can always be found and stopped.
-                    session_id = self._session_id = response['sessionId']
-                    self._ref = WorkspaceRef(provider=PROVIDER, id=f'{self._code_interpreter}/{session_id}')
-                    logger.info('Started AgentCore Code Interpreter session %s', session_id)
-
-                # A ref names a session that is already running, so there is nothing to attach to.
                 with lifecycle_span(self, PROVIDER, attach=False):
-                    await _complete(start)
+                    clients = await self._clients_locked()
+                    await self._start_session_locked(clients[0])
+            else:
+                clients = await self._clients_locked()
             assert self._session_id is not None
             return clients, self._session_id
+
+    async def _clients_locked(self) -> tuple[BedrockAgentCoreClient, BedrockAgentCoreClient]:
+        """The retrying and single-attempt clients, made on first use; the caller holds `_lock`."""
+        if self._clients is None:
+            session, region_name = self._aws_session, self._region_name
+            self._clients = await anyio.to_thread.run_sync(
+                lambda: (
+                    new_client(session, region_name, retry=True),
+                    new_client(session, region_name, retry=False),
+                )
+            )
+        return self._clients
+
+    async def _start_session_locked(self, client: BedrockAgentCoreClient) -> None:
+        """Start the Code Interpreter session; the caller holds `_lock`."""
+
+        async def start() -> None:
+            with translated(None):
+                response = await anyio.to_thread.run_sync(
+                    lambda: client.start_code_interpreter_session(
+                        codeInterpreterIdentifier=self._code_interpreter,
+                        sessionTimeoutSeconds=self._session_timeout,
+                    )
+                )
+            # Recorded inside the call that outlives a cancelled caller, so the billed
+            # session can always be found and stopped.
+            session_id = self._session_id = response['sessionId']
+            self._ref = WorkspaceRef(provider=PROVIDER, id=f'{self._code_interpreter}/{session_id}')
+            logger.info('Started AgentCore Code Interpreter session %s', session_id)
+
+        # A ref names a session that is already running, so there is nothing to attach to.
+        await _complete(start)
 
     async def _invoke(
         self, name: ToolNameType, arguments: ToolArgumentsTypeDef, *, retry: bool

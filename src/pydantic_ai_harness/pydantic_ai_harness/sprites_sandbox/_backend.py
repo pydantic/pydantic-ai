@@ -544,6 +544,15 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         """
         return await self._get_sandbox(fetched=True)
 
+    async def _pydantic_ai_start(self) -> None:
+        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart.
+
+        A cold Sprite still wakes on the call's first command, inside the call's span.
+        """
+        if self._sandbox is None or self._working_dir_pending:
+            # Not an operation: a backend that closes after each one would close what it just acquired.
+            await self._get_sandbox()
+
     async def _get_sandbox(self, *, fetched: bool = False) -> AsyncSprite:
         """The Sprite handle, looked up at most once per backend unless `fetched` asks for a fresh lookup.
 
@@ -553,10 +562,15 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         # Every operation acquires the Sprite first, so this one check covers them all.
         require_asyncio(_ASYNCIO_ONLY)
         async with self._lock:
-            sandbox = await self._acquire_locked(fetched=fetched)
-            if self._working_dir_pending:
-                # Still pending after a failed or cancelled attempt, so the next acquisition retries it.
-                await self._make_working_dir(sandbox)
+            if self._sandbox is not None and not (fetched and self._unfetched):
+                if self._working_dir_pending:
+                    # Still pending after a failed or cancelled attempt, so the next acquisition retries it.
+                    await self._make_working_dir(self._sandbox)
+                return self._sandbox
+            with lifecycle_span(self, 'sprites', attach=self._pending_name is None):
+                sandbox = await self._acquire_locked(fetched=fetched)
+                if self._working_dir_pending:
+                    await self._make_working_dir(sandbox)
             return sandbox
 
     async def _make_working_dir(self, sandbox: AsyncSprite) -> None:
@@ -620,32 +634,31 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
 
     async def _acquire(self, client: AsyncSpritesClient, ref: WorkspaceRef | None) -> AsyncSprite:
         """Attach to the Sprite `ref` names, or create one, within `_ACQUIRE_TIMEOUT`, and record it."""
-        with lifecycle_span(self, 'sprites', attach=self._pending_name is None):
-            with anyio.move_on_after(_ACQUIRE_TIMEOUT):
-                if (name := self._pending_name) is not None:
-                    sandbox = await self._create(client, name)
-                else:
-                    assert ref is not None
-                    sandbox = await client.get_sprite(ref.id)
-                # Recorded as soon as the SDK returns, so a cancelled caller still leaves it named.
-                self._sandbox = sandbox
-                self._ref = WorkspaceRef(provider='sprites', id=sandbox.name)
-                self._pending_name = None
-                self._attached_name = sandbox.name
-                self._unfetched = False
-                _lookups.record(_LookupCache.key(client, sandbox.name))
-                return sandbox
-            # Only our own bound lands here; an SDK `TimeoutError` propagates as raised. A stalled
-            # control plane is a transport failure, which propagates for a retry;
-            # `WorkspaceTimeoutError` is reserved for command deadlines.
+        with anyio.move_on_after(_ACQUIRE_TIMEOUT):
             if (name := self._pending_name) is not None:
-                # A timed-out create may have committed: report its name, so cleanup can find it.
-                self._ref = WorkspaceRef(provider='sprites', id=name)
-            action = 'connection' if name is None else 'creation'
-            raise TimeoutError(
-                f'Sprite {action} did not complete within {_ACQUIRE_TIMEOUT:g}s; '
-                'the Sprites control plane may be unreachable.'
-            )
+                sandbox = await self._create(client, name)
+            else:
+                assert ref is not None
+                sandbox = await client.get_sprite(ref.id)
+            # Recorded as soon as the SDK returns, so a cancelled caller still leaves it named.
+            self._sandbox = sandbox
+            self._ref = WorkspaceRef(provider='sprites', id=sandbox.name)
+            self._pending_name = None
+            self._attached_name = sandbox.name
+            self._unfetched = False
+            _lookups.record(_LookupCache.key(client, sandbox.name))
+            return sandbox
+        # Only our own bound lands here; an SDK `TimeoutError` propagates as raised. A stalled
+        # control plane is a transport failure, which propagates for a retry;
+        # `WorkspaceTimeoutError` is reserved for command deadlines.
+        if (name := self._pending_name) is not None:
+            # A timed-out create may have committed: report its name, so cleanup can find it.
+            self._ref = WorkspaceRef(provider='sprites', id=name)
+        action = 'connection' if name is None else 'creation'
+        raise TimeoutError(
+            f'Sprite {action} did not complete within {_ACQUIRE_TIMEOUT:g}s; '
+            'the Sprites control plane may be unreachable.'
+        )
 
     async def _create(self, client: AsyncSpritesClient, name: str) -> AsyncSprite:
         try:

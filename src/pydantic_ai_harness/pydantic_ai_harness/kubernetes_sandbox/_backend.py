@@ -449,6 +449,15 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
                     client, self._client, self._session = self._client, None, None
                     await run_to_completion(client.close)
 
+    async def _pydantic_ai_start(self) -> None:
+        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
+        if self._session is not None:
+            return
+        require_asyncio(_ASYNCIO_ONLY)
+        # Not an operation: a backend that closes after each one would close what it just acquired.
+        async with self._lock:
+            await self._acquire()
+
     async def _acquire(self) -> _Session:
         """Claim or attach on first use; the caller holds `_lock`, so concurrent first operations share one claim."""
         if self._session is not None:

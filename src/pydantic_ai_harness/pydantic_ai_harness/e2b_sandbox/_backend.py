@@ -387,6 +387,14 @@ class E2BSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, 
             return task.result()
         return await self._acquire()
 
+    async def _pydantic_ai_start(self) -> None:
+        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart.
+
+        Unlike an operation it skips the keep-alive, so once the sandbox is ready it makes no request.
+        """
+        require_asyncio(_ASYNCIO_ONLY)
+        await self.get_sandbox()
+
     async def _sandbox_for_operation(self) -> e2b.AsyncSandbox:
         """`get_sandbox()` for the backend's own operations, which all make E2B requests."""
         # Also for a sandbox the caller passed in: `get_sandbox()` returns that one on Trio too.
@@ -451,17 +459,23 @@ class E2BSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, 
                     self._expires_at = now + self._initial_timeout
                     self._deadline = now + self._sandbox_timeout
                     self._ref = WorkspaceRef(provider='e2b', id=sandbox.sandbox_id)
-                self._working_dir_pending = ref is None and self._working_dir is not None
-            if self._working_dir_pending:
-                assert self._working_dir is not None
-                # Retried on every acquisition until it succeeds, so one failed mkdir does not leave
-                # later commands running in a missing directory.
-                with anyio.CancelScope(shield=True):
-                    async with self._sdk_errors(sandbox.sandbox_id, 'Could not create working_dir', self._working_dir):
-                        await sandbox.files.make_dir(self._working_dir, user=self._user)
-                self._working_dir_pending = False
+                    self._working_dir_pending = ref is None and self._working_dir is not None
+                    await self._make_pending_working_dir(sandbox)
+            else:
+                await self._make_pending_working_dir(sandbox)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return sandbox
+
+    async def _make_pending_working_dir(self, sandbox: e2b.AsyncSandbox) -> None:
+        if not self._working_dir_pending:
+            return
+        assert self._working_dir is not None
+        # Retried on every acquisition until it succeeds, so one failed mkdir does not leave
+        # later commands running in a missing directory.
+        with anyio.CancelScope(shield=True):
+            async with self._sdk_errors(sandbox.sandbox_id, 'Could not create working_dir', self._working_dir):
+                await sandbox.files.make_dir(self._working_dir, user=self._user)
+        self._working_dir_pending = False
 
     @property
     def ref(self) -> WorkspaceRef | None:

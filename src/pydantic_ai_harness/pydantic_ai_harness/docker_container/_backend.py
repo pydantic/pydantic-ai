@@ -360,6 +360,10 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
     async def working_dir(self) -> str:
         return await self._acquire()
 
+    async def _pydantic_ai_start(self) -> None:
+        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
+        await self._acquire()
+
     async def _acquire(self) -> str:
         """Create or start the container once, however many first operations race, and return the working directory."""
         async with self._lock:
@@ -369,21 +373,21 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
                         await self._create()
                     else:
                         await self._start()
-                # Created here rather than by `docker run --workdir`, which Podman refuses for a missing directory.
-                if self._working_dir is None:
-                    result = await self._exec(['sh', '-c', 'pwd -P'], env={}, timeout=None, workdir=None)
-                else:
-                    script = 'mkdir -p "$1" && cd "$1" && pwd -P'
-                    result = await self._exec(
-                        ['sh', '-c', script, 'sh', self._working_dir], env={}, timeout=None, workdir='/'
-                    )
-                printed = result.stdout.removesuffix('\n')
-                if result.exit_code != 0 or not posixpath.isabs(printed):
-                    raise WorkspaceError(
-                        f'could not create or enter the working directory of Docker workspace {self._name}: '
-                        f'exit code {result.exit_code}: {result.stderr.strip() or result.stdout!r}'
-                    )
-                self._resolved_working_dir = printed
+                    # Created here rather than by `docker run --workdir`, which Podman refuses for a missing directory.
+                    if self._working_dir is None:
+                        result = await self._exec(['sh', '-c', 'pwd -P'], env={}, timeout=None, workdir=None)
+                    else:
+                        script = 'mkdir -p "$1" && cd "$1" && pwd -P'
+                        result = await self._exec(
+                            ['sh', '-c', script, 'sh', self._working_dir], env={}, timeout=None, workdir='/'
+                        )
+                    printed = result.stdout.removesuffix('\n')
+                    if result.exit_code != 0 or not posixpath.isabs(printed):
+                        raise WorkspaceError(
+                            f'could not create or enter the working directory of Docker workspace {self._name}: '
+                            f'exit code {result.exit_code}: {result.stderr.strip() or result.stdout!r}'
+                        )
+                    self._resolved_working_dir = printed
             return self._resolved_working_dir
 
     @property
