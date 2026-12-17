@@ -101,7 +101,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
-| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.58, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
+| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.81, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -4205,10 +4205,11 @@ it to the disk, close every Pax, then run `sqlite3 sessions.db 'VACUUM'` in the 
 that holds it. `VACUUM` locks the database until it finishes, minutes for a large file,
 and can need free disk of up to twice the file's size.
 
-Step checkpoints saved before Pax 0.58 each hold their whole conversation. `pax sessions compact`
-stores those messages once, as newer checkpoints do, while sessions keep running; run `VACUUM`
-afterwards to shrink the file.
-Pax builds before 0.58 can't read the compacted checkpoints, so outside `full` the agent asks before
+Step checkpoints saved before Pax 0.58 each hold their whole conversation, and those saved before
+0.81 repeat the full instructions in every request. `pax sessions compact` stores those messages and
+instructions once, as newer checkpoints do, while sessions keep running; run `VACUUM` afterwards to
+shrink the file.
+Pax builds before 0.81 can't read the compacted checkpoints, so outside `full` the agent asks before
 running it from its shell.
 
 ### Forking a conversation: `/fork`

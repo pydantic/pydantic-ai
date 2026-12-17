@@ -205,7 +205,7 @@ def _days(value: str) -> int:
 
 
 def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
-    """`pax sessions compact`: store each message of step checkpoints saved before Pax 0.58 once, as newer ones are.
+    """`pax sessions compact`: store what step checkpoints saved before Pax 0.81 repeat once, as newer ones are.
 
     The sessions are the ones beside the `settings` database, where Pax opens them.
     """
@@ -217,7 +217,7 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
 
     parser = argparse.ArgumentParser(
         prog='pax sessions compact',
-        description='Shrink the step checkpoints Pax saved in sessions.db before 0.58. Sessions keep running meanwhile.',
+        description='Shrink the step checkpoints Pax saved in sessions.db before 0.81. Sessions keep running meanwhile.',
     )
     parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
     database = SettingsStore(parser.parse_args(arguments).database).path.with_name('sessions.db')
@@ -232,7 +232,7 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
         print('No step checkpoints to compact.')
         return
     print(
-        f'Step checkpoints compacted: {compacted}. To return the freed space to the disk, close every Pax '
+        f'Stored rows compacted: {compacted}. To return the freed space to the disk, close every Pax '
         f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}."
     )
 

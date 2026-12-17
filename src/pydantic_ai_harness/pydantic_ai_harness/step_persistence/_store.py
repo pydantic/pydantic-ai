@@ -31,6 +31,7 @@ from pydantic_ai_harness.media import (
 )
 from pydantic_ai_harness.step_persistence._context import incremental_save_hint
 from pydantic_ai_harness.step_persistence._messages import (
+    INSTRUCTIONS_THRESHOLD_BYTES,
     extract_instructions,
     instruction_ref,
     instruction_refs,
@@ -444,6 +445,33 @@ def _compact_snapshot(conn: sqlite3.Connection, seq: int, history: str) -> bool:
         (json.dumps(_StoredMessages(stored_messages=len(messages))), seq),
     )
     return True
+
+
+_INLINE_INSTRUCTIONS = (
+    "json_extract(message, '$.kind') = 'request' AND json_type(message, '$.instructions') = 'text' "
+    f"AND length(CAST(json_extract(message, '$.instructions') AS BLOB)) >= {INSTRUCTIONS_THRESHOLD_BYTES}"
+)
+"""Matches the stored messages written before long instructions were stored once, which hold them inline."""
+
+
+def _compact_message(conn: sqlite3.Connection, sha256: str, message: str) -> None:
+    """Store stored message `sha256`'s long inline `instructions` once, and point its references at the result.
+
+    The message's key is the hash of its JSON, so the message without its instructions is stored
+    under a new key, every snapshot reference moves to it, and the old row is deleted.
+    """
+    (extracted,), instructions = extract_instructions([json.loads(message)])
+    ((new_sha256, text),) = keyed_messages([extracted])
+    conn.executemany(
+        'INSERT OR IGNORE INTO snapshot_instructions (sha256, instructions) VALUES (?, ?)', instructions.items()
+    )
+    conn.execute('INSERT OR IGNORE INTO snapshot_messages (sha256, message) VALUES (?, ?)', (new_sha256, text))
+    conn.execute(
+        'INSERT OR IGNORE INTO snapshot_message_instructions (message_sha256, instructions_sha256) VALUES (?, ?)',
+        (new_sha256, instruction_ref(extracted)),
+    )
+    conn.execute('UPDATE snapshot_message_refs SET sha256 = ? WHERE sha256 = ?', (new_sha256, sha256))
+    conn.execute('DELETE FROM snapshot_messages WHERE sha256 = ?', (sha256,))
 
 
 def _share_prefix(conn: sqlite3.Connection, seq: int, run_id: str, parent_seq: int, shared: int) -> None:
@@ -1885,10 +1913,12 @@ class SqliteStepStore:
         )
 
     async def compact_inline_snapshots(self) -> int:
-        """Store the history of snapshots written before pydantic-ai-harness 0.58 once, as newer snapshots do; return how many.
+        """Store what older releases kept inline once, as newer snapshots do; return how many rows it rewrote.
 
-        Each row is rewritten in its own short transaction, so other writers keep going, and a row
-        whose history doesn't parse is left as it is. SQLite keeps the freed space until `VACUUM`.
+        That is the history of snapshots written before pydantic-ai-harness 0.58, and the long
+        `instructions` of messages stored before 0.81. Each row is rewritten in its own short
+        transaction, so other writers keep going, and a row whose history doesn't parse is left as
+        it is. SQLite keeps the freed space until `VACUUM`.
         """
         return await anyio.to_thread.run_sync(self._sync_compact_inline_snapshots)
 
@@ -1907,6 +1937,27 @@ class SqliteStepStore:
                         ).fetchone()
                     ) is not None:
                         compacted += _compact_snapshot(conn, seq, inline[0])
+            compacted += self._sync_compact_messages(conn)
+        return compacted
+
+    def _sync_compact_messages(self, conn: sqlite3.Connection) -> int:
+        compacted = 0
+        sha256 = ''
+        next_sql = (
+            f'SELECT sha256 FROM snapshot_messages WHERE sha256 > ? AND {_INLINE_INSTRUCTIONS} ORDER BY sha256 LIMIT 1'
+        )
+        # Found outside the write transaction, like the snapshots above; a rewritten message no longer matches.
+        while (row := conn.execute(next_sql, (sha256,)).fetchone()) is not None:
+            (sha256,) = row
+            with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
+                # Unless it was released or compacted since.
+                if (
+                    inline := conn.execute(
+                        f'SELECT message FROM snapshot_messages WHERE sha256 = ? AND {_INLINE_INSTRUCTIONS}', (sha256,)
+                    ).fetchone()
+                ) is not None:
+                    _compact_message(conn, sha256, inline[0])
+                    compacted += 1
         return compacted
 
     async def latest_snapshot(self, *, run_id: str, include_interrupted: bool = False) -> ContinuableSnapshot | None:
