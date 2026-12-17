@@ -273,10 +273,11 @@ escaped, so a file stays inside its own block.
 
 A `'contents'` note is a `ContextFilePart` that sends the file in a
 `<context_file path="...">` tag, with the path HTML-escaped. The file goes out
-as written, except that a tag another capability registered with
+as written: an opening or closing `<context_file>` tag in it, a tag another
+capability registered with
 [`register_tag`](https://pydantic.dev/docs/ai/api/pydantic-ai/framing/#pydantic_ai.framing.register_tag),
-such as `<plan_reminder>`, is escaped as `&lt;`. An opening or closing
-`<context_file>` tag in it, or text that looks like one of Pydantic AI's frames, such as a `<system>` tag, gets a note saying
+such as `<plan_reminder>`, or text that looks like one of Pydantic AI's frames,
+such as a `<system>` tag, gets a note saying
 the file's author wrote it, so a file stays inside its own block. Find either
 kind of note in history by its type.
 

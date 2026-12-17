@@ -97,10 +97,9 @@ The house pattern (`ctx.instrumentation.open_span`, `ctx.instrumentation.record_
 ## Framing tags
 
 A capability that tells the model something mid-conversation, such as `<memory>`, `<judge_feedback>` or
-`<task_output>`, defines a `DataCapabilityPart` kind with a declared `tag`. The framework renders it, so don't
-escape its body yourself: it escapes every tag registered with `register_tag` in the body as `&lt;`, and
-text in it that looks like its tag or a framework frame gets a note naming its author. See
-<https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts>.
+`<task_output>`, defines a `DataCapabilityPart` kind with a declared `tag`. The framework renders it and never
+escapes its body, so don't escape it yourself: text in it that looks like its tag, a framework frame or a tag
+registered with `register_tag` gets a note naming its author. See <https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts>.
 
 Only text that isn't a capability part, such as a transcript flattened for a second model, writes a tag into
 prompt text. It registers the tag once at module level with `pydantic_ai.framing.register_tag()` and renders

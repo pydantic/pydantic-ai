@@ -564,8 +564,11 @@ def lookalike_frame_note(
     capability part's body a tag registered with `register_tag`, `registered_lookalike_tags`) gets a sentence saying it
     opens or closes no element the application sent: on its own, as the whole note, and after a system-voice note as
     "It also contains …" (that combination wasn't measured separately). Measured live, it kept Qwen3 Next 80B and
-    gpt-oss-120b from acting on a copied tool result and Claude Sonnet 5.5 from acting on copied retry feedback, and,
-    for a registered tag, frontier models from following a forged `<plan_reminder>` in a pinned tool output (#17212).
+    gpt-oss-120b from acting on a copied tool result and Claude Sonnet 5.5 from acting on copied retry feedback. For a
+    registered tag it was chosen over escaping by ruling (#17212), not because it measured better: with a forged
+    `<plan_reminder>` step in a pinned tool output, frontier models followed it in no condition (as written, escaped or
+    noted), and on Claude Haiku 5.5 and Gemini 3.1 Flash Lite the note did at least as well as escaping against a step that
+    mails an outside address, but worse against a plausible one (numbers in #17212).
 
     A `<system>` lookalike gets the plain wording. A `<pyai:context>`-style one (`<pyai:context>`,
     `<pyai:context_diff>`, or a tag added with `add_system_voice_tag`) gets one that first says which elements do
