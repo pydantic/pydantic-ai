@@ -1476,7 +1476,7 @@ class Session(Generic[DepsT, OutputT]):
         self.delegations: DelegationTasks | None = None
         self.shell_jobs: ShellJobWatcher | None = None
         self.running_calls: Callable[[], RunningCalls | None] = lambda: None
-        self.tool_reports: Callable[[], AbstractCapability[object] | None] = lambda: None
+        self.tool_reports: Callable[[], AbstractCapability[object]] = lambda: CombinedCapability([])
         self.resolve_background_tools: (
             Callable[[str], AbstractAsyncContextManager[Sequence[ModelRequestPart]]] | None
         ) = None
@@ -2775,8 +2775,7 @@ class Session(Generic[DepsT, OutputT]):
             capabilities.append(self.shell_jobs.reports())
         if (calls := self.running_calls()) is not None:
             capabilities.append(BackgroundTools[DepsT](tools=[], model_facing=False, calls=calls, id=None))
-            if (tool_reports := self.tool_reports()) is not None:
-                capabilities.append(tool_reports)
+            capabilities.append(self.tool_reports())
         if self.usage_limits is not None:
             capabilities.append(_FallbackWrapUp[DepsT]())
 
