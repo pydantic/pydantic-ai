@@ -6029,12 +6029,15 @@ class TestSurvivingPartsArePinned:
         assert [len(_boards([message])) for message in result] == [0, 2, 0]
         assert isinstance(result[0], ModelRequest) and isinstance(result[0].parts[0], CompactionPart)
 
-    async def test_the_latest_part_is_the_one_created_last_not_the_one_found_last(self) -> None:
+    @pytest.mark.parametrize('legacy', [False, True])
+    async def test_the_latest_part_is_the_one_created_last_not_the_one_found_last(self, legacy: bool) -> None:
         """A part core added again after a compaction goes ahead of an older one of its key that the compaction kept.
 
         The strategies pick the latest by the same rule as core, so they don't keep the older one too.
         """
         older = MemorySnapshotPart(content='- older', source=ModelSource('model'), scope_hash='s', memory_id='')
+        if legacy:
+            older = dataclasses.replace(older, compaction_survival=None)
         newer = MemorySnapshotPart(content='- newer', source=ModelSource('model'), scope_hash='s', memory_id='')
         history: list[ModelMessage] = [
             ModelRequest(parts=[newer]),
@@ -6042,6 +6045,7 @@ class TestSurvivingPartsArePinned:
             _assistant('x'),
             _user('go'),
         ]
+        history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
 
         result = await compacted(SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False), history)
 

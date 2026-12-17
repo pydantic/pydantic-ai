@@ -100,29 +100,33 @@ def collect_pinned(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
 
     Of the capability parts that survive compaction, only the latest of each key since the latest compaction, the one
     core would add again: it supersedes the earlier ones, and one before a compaction is no longer seen by the model.
-    A `Memory` snapshot an earlier release stored, without that policy, is kept while no later snapshot of its scope
-    and capability follows it in that window.
+    For each `Memory` scope and capability without a policy-bearing snapshot in that window, keep the last snapshot
+    stored by an earlier release.
     """
     parts = [
         part for message in messages if isinstance(message, ModelRequest) for part in message.parts if is_pinned(part)
     ]
-    latest = {id(part) for part in surviving_parts(messages)}
-    window = {id(part) for message in post_compaction_window(messages) for part in message.parts}
-    latest_stored = {
-        (part.scope_hash, part.memory_id): part
-        for part in parts
-        if isinstance(part, MemorySnapshotPart) and id(part) in window
-    }
+    survivors = surviving_parts(messages)
+    latest = {id(part) for part in survivors}
+    latest.update(_legacy_snapshot_ids(messages, survivors))
     return [
         part
         for part in parts
-        if (
-            id(part) in latest
-            if _keeps_latest(part)
-            else not isinstance(part, MemorySnapshotPart)
-            or latest_stored.get((part.scope_hash, part.memory_id)) is part
-        )
+        if id(part) in latest or not (_keeps_latest(part) or isinstance(part, MemorySnapshotPart))
     ]
+
+
+def _legacy_snapshot_ids(messages: Sequence[ModelMessage], survivors: Sequence[CapabilityPart]) -> set[int]:
+    """Fall back to the last stored snapshot only for keys core didn't already select."""
+    current = {(part.scope_hash, part.memory_id) for part in survivors if isinstance(part, MemorySnapshotPart)}
+    # Core can restore a current snapshot ahead of a legacy one, so position alone cannot decide between them.
+    stored = {
+        (part.scope_hash, part.memory_id): id(part)
+        for message in post_compaction_window(messages)
+        for part in message.parts
+        if isinstance(part, MemorySnapshotPart) and not _keeps_latest(part)
+    }
+    return {stored[key] for key in stored.keys() - current}
 
 
 def _keeps_latest(part: object) -> bool:
