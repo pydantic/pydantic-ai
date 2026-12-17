@@ -991,13 +991,18 @@ async def test_session_prompt_with_none_text_and_image_submits_image() -> None:
 @pytest.mark.parametrize('parallel', [False, True])
 async def test_input_guardrail_screens_second_batched_followup(tmp_path: Path, parallel: bool) -> None:
     first_streaming = anyio.Event()
+    first_screened = anyio.Event()
+    second_started = anyio.Event()
     screened: list[str] = []
     model_calls: list[list[object]] = []
 
-    def block_secret(prompt: str) -> GuardrailResult:
+    async def block_secret(prompt: str) -> GuardrailResult:
         screened.append(prompt)
         if 'FORBIDDEN_SECOND' in prompt:
+            if parallel:
+                await second_started.wait()
             return GuardrailResult.block('blocked batched secret')
+        first_screened.set()
         return GuardrailResult.allow()
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -1006,6 +1011,8 @@ async def test_input_guardrail_screens_second_batched_followup(tmp_path: Path, p
             yield 'first '
             first_streaming.set()
             await anyio.sleep_forever()
+        second_started.set()
+        await anyio.sleep_forever()
         yield 'model should not answer blocked batch'  # pragma: no cover
 
     agent = Agent(
@@ -1020,6 +1027,7 @@ async def test_input_guardrail_screens_second_batched_followup(tmp_path: Path, p
             _queue(live, 'start')
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await first_streaming.wait()
+                await first_screened.wait()
             _queue(live, 'first ok', 'second FORBIDDEN_SECOND', 'third ok')
             live.feed('escape')
             live.submit(EOFError())
@@ -1135,17 +1143,21 @@ async def test_batched_prompt_over_pending_deferred_requests_screened_by_input_g
     tmp_path: Path, parallel: bool
 ) -> None:
     screened: list[str] = []
+    model_started = anyio.Event()
     model_called = False
 
-    def guard(prompt: str) -> GuardrailResult:
+    async def guard(prompt: str) -> GuardrailResult:
         screened.append(prompt)
-        if 'FORBIDDEN_DEFERRED' in prompt:
-            return GuardrailResult.block('blocked deferred batch')
-        return GuardrailResult.allow()  # pragma: no cover
+        if parallel:
+            await model_started.wait()
+        assert 'FORBIDDEN_DEFERRED' in prompt
+        return GuardrailResult.block('blocked deferred batch')
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         nonlocal model_called
-        model_called = True  # pragma: no cover
+        model_called = True
+        model_started.set()
+        await anyio.sleep_forever()
         yield 'should not answer'  # pragma: no cover
 
     agent = Agent(
@@ -1166,8 +1178,7 @@ async def test_batched_prompt_over_pending_deferred_requests_screened_by_input_g
     assert 'first ok' in screened[0]
     assert 'FORBIDDEN_DEFERRED' in screened[0]
     assert 'third ok' in screened[0]
-    if not parallel:
-        assert not model_called
+    assert model_called is parallel
 
 
 async def test_session_prompt_with_none_text_and_extra_prompts_delivers_and_screens_all_entries() -> None:
