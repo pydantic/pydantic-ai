@@ -59,6 +59,7 @@ from pydantic_ai_harness.work_log import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.conftest import IsStr
 
+from ...workspace_fakes import RunOnlyWorkspaceBackend
 from .._recording_durability import RecordingDurability
 
 _CONVERSATION = 'conv'
@@ -1530,9 +1531,14 @@ class TestWorkLogStores:
         assert [entry['key'] for entry in await cold.read(workspace, 'log', 1, 2)] == ['k1']
         assert await cold.append(workspace, 'log', _record('k3')) == 3
 
-    async def test_workspace_store_rewrites_an_entry_a_crash_left_empty(self, tmp_path: Path) -> None:
-        """A crash between truncating an entry file and writing it leaves it empty (#17604)."""
-        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+    @pytest.mark.parametrize('shell', [False, True], ids=['native', 'shell'])
+    async def test_workspace_store_rewrites_an_entry_a_crash_left_empty(self, tmp_path: Path, shell: bool) -> None:
+        """A crash between truncating an entry file and writing it leaves it empty (#17604).
+
+        Over the shell-derived file operations a directory listing gives no sizes, so the store checks the entry itself.
+        """
+        backend = LocalWorkspaceBackend(tmp_path)
+        workspace = Workspace(RunOnlyWorkspaceBackend(backend) if shell else backend)
         store = WorkspaceWorkLogStore()
         for key in ('k1', 'k2'):
             await store.append(workspace, 'log', _record(key))

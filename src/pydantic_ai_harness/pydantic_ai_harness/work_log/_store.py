@@ -283,20 +283,34 @@ class _LogDirectory:
     """`path` with symlinks resolved, to check entry paths against."""
     seqs: dict[str, int] | None = None
     """`seq` by key digest, listed from the directory on the first append."""
-    empty: set[str] = field(default_factory=set[str])
-    """Digests of entries listed empty, which a crash between truncating and writing the file leaves: not written."""
+    unchecked: set[str] = field(default_factory=set[str])
+    """Digests of entries not listed as holding content: empty, or of a size the listing doesn't give.
+
+    A crash between creating an entry file and writing it leaves it empty, and an empty entry is not written.
+    """
 
 
 async def _list_seqs(workspace: Workspace, directory: _LogDirectory) -> dict[str, int]:
-    """`seq` by key digest of the entries in `directory`, noting those listed empty in `directory.empty`."""
+    """`seq` by key digest of the entries in `directory`, noting in `directory.unchecked` those not listed with content."""
     seqs: dict[str, int] = {}
     for entry in await workspace.list_dir(directory.path):
         if (match := _ENTRY_FILE.fullmatch(entry.name)) is None:
             continue
         seqs[match[2]] = int(match[1])
-        if entry.size == 0:
-            directory.empty.add(match[2])
+        if not entry.size:
+            directory.unchecked.add(match[2])
     return seqs
+
+
+async def _written_seq(workspace: Workspace, directory: _LogDirectory, seqs: dict[str, int], digest: str) -> int | None:
+    """The `seq` of the entry written under `digest`, `None` if there is none or its file is empty."""
+    seq = seqs.get(digest)
+    if seq is None or digest not in directory.unchecked:
+        return seq
+    if not (await workspace.stat(posixpath.join(directory.path, f'{seq:08d}-{digest}.json'))).size:
+        return None
+    directory.unchecked.discard(digest)
+    return seq
 
 
 @dataclass
@@ -375,8 +389,8 @@ class WorkspaceWorkLogStore:
             seqs = directory.seqs
             if seqs is None:
                 seqs = directory.seqs = await _list_seqs(workspace, directory)
-            if (seq := seqs.get(digest)) is None or digest in directory.empty:
-                seq = seq or len(seqs) + 1
+            if (seq := await _written_seq(workspace, directory, seqs, digest)) is None:
+                seq = seqs.get(digest) or len(seqs) + 1
                 name = f'{seq:08d}-{digest}.json'
                 path = posixpath.join(directory.path, name)
                 # A symlink planted under the name would carry the write out of the store directory.
@@ -387,7 +401,7 @@ class WorkspaceWorkLogStore:
                 await restrict_metadata_dir(workspace, file=(WORK_LOG_DIR, file_name(log_id), name))
                 await workspace.write_bytes(path, _ENTRY.dump_json(WorkLogEntry(**record, seq=seq)))
                 seqs[digest] = seq
-                directory.empty.discard(digest)
+                directory.unchecked.discard(digest)
             return seq
 
     async def read(
