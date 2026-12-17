@@ -411,7 +411,7 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(repl_store=r
 - Monty does not authenticate a saved state, so the directory is refused, with a warning, when it is a symbolic link or another user owns it: nothing in it is read, written, copied or removed, and the run starts fresh. One that others can read or write is made owner-only. A state file itself loads only when it's a regular file and, on POSIX, one this user owns and no one else can write, as the store's own saves leave it, since tightening a directory can't say who wrote a file already in it.
 - Each save replaces the file atomically, readable only by its owner. A state over `max_bytes` (32 MiB by default) isn't saved, and the conversation's previous state is removed.
 - Call `repl_store.copy(source=..., target=...)` when you fork a conversation, so the fork starts from the same REPL, and `repl_store.delete(conversation_id)` when you delete one.
-- File errors are logged as warnings, not raised.
+- A missing state file starts a fresh REPL. One that can't be read or is refused makes `load` raise, so `CodeMode` logs a warning and starts fresh without saving over it. Other file errors are logged as warnings, not raised.
 
 To keep the state somewhere else, such as a database, pass any object with async `load` and `save` methods (`pydantic_ai_harness.code_mode.CodeModeReplStore`). This one keeps it in memory:
 

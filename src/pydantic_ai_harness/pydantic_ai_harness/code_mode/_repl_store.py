@@ -88,7 +88,8 @@ class FileReplStore:
 
     The file is named after `ctx.conversation_id`. A conversation whose ID is not lowercase letters,
     digits, `-` and `_` keeps its REPL to the run. Every save replaces the file atomically, owner-only.
-    Errors are logged as warnings, not raised.
+    A missing file starts a fresh REPL. One that can't be read or is refused makes `load` raise, so `CodeMode`
+    logs it and starts fresh without saving over it. Other file errors are logged as warnings, not raised.
 
     A run given no `conversation_id` and no history gets a new UUID from the agent, which names a file
     too, so each such one-shot run that calls `run_code` leaves a file of up to `max_bytes` behind. The
@@ -114,16 +115,17 @@ class FileReplStore:
         return Path(self.directory) / f'{conversation_id}.bin' if _FILE_NAME_ID.fullmatch(conversation_id) else None
 
     async def load(self, ctx: RunContext[object]) -> bytes | None:
-        """The REPL saved for this conversation; a missing or unreadable file starts a fresh REPL."""
+        """The REPL saved for this conversation, or `None` when there is none.
+
+        A file that can't be read or is refused raises `OSError` rather than returning `None`, so the run
+        that could not read it does not replace it.
+        """
         path = self._run_path(ctx)
         if path is None:
             return None
         try:
             return await run_sync(_read_private, path, abandon_on_cancel=True)
         except FileNotFoundError:
-            return None
-        except OSError as exc:
-            _logger.warning('Could not read the saved REPL state %s: %s', path, exc)
             return None
 
     async def save(self, ctx: RunContext[object], state: bytes | None) -> None:
@@ -195,7 +197,9 @@ def _read_private(path: Path) -> bytes:
     """
     check_private_dir(path.parent, 'REPL state directory', 'read the REPL state from it')
     # `O_NONBLOCK` so a FIFO planted in the directory is refused below instead of blocking the open.
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    # `O_BINARY` so Windows doesn't open a text-mode descriptor, which would rewrite `\r\n` and stop at `0x1A`.
+    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    descriptor = os.open(path, flags)
     with os.fdopen(descriptor, 'rb') as stream:
         _check_written_by_store(os.fstat(descriptor), path, 'load')
         return stream.read()

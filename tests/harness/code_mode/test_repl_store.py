@@ -567,7 +567,7 @@ class TestFileReplStore:
 
         assert list(tmp_path.iterdir()) == []
 
-    async def test_file_errors_are_logged_not_raised(
+    async def test_file_errors_other_than_load_are_logged_not_raised(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         (tmp_path / 'file').write_text('not a directory')
@@ -583,12 +583,13 @@ class TestFileReplStore:
         monkeypatch.setattr(os, 'link', no_links)
         with caplog.at_level(logging.WARNING):
             await blocked.save(context('c1'), b'state')
-            assert await unreadable.load(context('c1')) is None
             await unreadable.delete('c1')
             await store.copy(source='c1', target='c2')
+        # `load` raises instead, so `CodeMode` doesn't save over a state it could not read.
+        with pytest.raises(IsADirectoryError):
+            await unreadable.load(context('c1'))
 
         assert 'Could not save the REPL state' in caplog.text
-        assert 'Could not read the saved REPL state' in caplog.text
         assert 'Could not delete the REPL state' in caplog.text
         assert 'hard links are not supported' in caplog.text
         assert not (tmp_path / 'states' / 'c2.bin').exists()
@@ -635,15 +636,16 @@ class TestFileReplStore:
         (tmp_path / 'linked').symlink_to(real)
         linked = FileReplStore(tmp_path / 'linked')
 
+        with pytest.raises(PermissionError, match='is a symbolic link; refusing to use it'):
+            await linked.load(context('c1'))
         with caplog.at_level(logging.WARNING):
-            assert await linked.load(context('c1')) is None
             await linked.save(context('c2'), b'state')
             await linked.save(context('c1'), None)
             await linked.copy(source='c1', target='c2')
             await linked.copy(source='c2', target='c1')
             await linked.delete('c1')
 
-        assert caplog.text.count('is a symbolic link; refusing to use it') == 6
+        assert caplog.text.count('is a symbolic link; refusing to use it') == 5
         assert [path.name for path in real.iterdir()] == ['c1.bin']
         assert (real / 'c1.bin').read_bytes() == b'planted'
 
@@ -697,14 +699,51 @@ class TestFileReplStore:
             (states / 'c1.bin').chmod(0o622)
         store = FileReplStore(states)
 
+        # `O_NOFOLLOW` refuses a symlink with `ELOOP`; the owner and mode check refuses the rest.
+        with pytest.raises(OSError):
+            await store.load(context('c1'))
         with caplog.at_level(logging.WARNING):
-            assert await store.load(context('c1')) is None
             await store.copy(source='c1', target='c2')
 
-        assert 'Could not read the saved REPL state' in caplog.text
         assert 'refusing to copy it' in caplog.text
         assert not (states / 'c2.bin').exists()
         assert elsewhere.read_bytes() == b'planted'
+
+    async def test_a_run_that_could_not_load_the_state_does_not_save_over_it(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A refused `load` raises, so `CodeMode` starts fresh and leaves the file for whoever can fix it.
+
+        Not VCR: a scripted `FunctionModel` drives `run_code`; what matters is the store's file, not a provider.
+        """
+        states = tmp_path / 'states'
+        states.mkdir(mode=0o700)
+        (states / 'c1.bin').write_bytes(b'kept')
+        (states / 'c1.bin').chmod(0o622)
+
+        with caplog.at_level(logging.WARNING):
+            await agent_with(FileReplStore(states), FILE_SCRIPTS).run('set', conversation_id='c1')
+
+        assert 'could not load the saved REPL state' in caplog.text and 'refusing to load it' in caplog.text
+        assert (states / 'c1.bin').read_bytes() == b'kept'
+
+    async def test_the_state_is_opened_in_binary_mode(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Not VCR: no HTTP; Linux has no text-mode descriptors, so the `O_BINARY` flag Windows needs is checked."""
+        store = FileReplStore(tmp_path)
+        await store.save(context('c1'), b'state\r\n\x1a')
+        sentinel = 1 << 30
+        open_file = os.open
+        flags: list[int] = []
+
+        def capture(path: Path, flag: int, *args: Any, **kwargs: Any) -> int:
+            flags.append(flag)
+            return open_file(path, flag & ~sentinel, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'O_BINARY', sentinel, raising=False)
+        monkeypatch.setattr(os, 'open', capture)
+
+        assert await store.load(context('c1')) == b'state\r\n\x1a'
+        assert len(flags) == 1 and flags[0] & sentinel
 
     @pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='needs FIFOs')
     async def test_a_fifo_is_refused_without_blocking(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -714,9 +753,9 @@ class TestFileReplStore:
         store = FileReplStore(states)
 
         with caplog.at_level(logging.WARNING), anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            assert await store.load(context('c1')) is None
+            with pytest.raises(PermissionError, match='refusing to load it'):
+                await store.load(context('c1'))
             await store.copy(source='c1', target='c2')
 
-        assert 'refusing to load it' in caplog.text
         assert 'refusing to copy it' in caplog.text
         assert not (states / 'c2.bin').exists()

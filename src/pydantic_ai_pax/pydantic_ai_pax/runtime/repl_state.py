@@ -34,7 +34,7 @@ class ReplStates(FileReplStore):
         )
 
     async def load(self, ctx: RunContext[object]) -> bytes | None:
-        """The REPL saved for this session; an unreadable file starts a fresh REPL."""
+        """The REPL saved for this session; an unreadable file raises, so the run starts fresh without saving over it."""
         return await super().load(ctx) if self.keeps(ctx) else None
 
     async def save(self, ctx: RunContext[object], state: bytes | None) -> None:
