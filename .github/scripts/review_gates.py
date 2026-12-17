@@ -28,7 +28,7 @@ from publish_douwebot_review import (
     REVIEW_ENGINES,
 )
 from publish_pr_review_checks import MARKER as PR_REVIEW_CHECKS_MARKER
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 ReviewGate = Literal['douwebot', 'github-dir', 'dispositions', 'cooldown']
 Size = Literal['size: S', 'size: M', 'size: L', 'size: XL']
@@ -51,6 +51,8 @@ GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
 # In a directory with both files, uv reads `uv.toml` and ignores `[tool.uv]` in `pyproject.toml`.
 # Names the global cutoff apart from a package; no package name holds a space.
 GLOBAL_CUTOFF = 'global exclude-newer'
+# uv drops a whole `[tool.uv]` table for an unknown key or a bad value, so any change to the other keys counts too.
+OTHER_KEYS = '[tool.uv] keys other than the cutoffs'
 COOLDOWN_PROJECT = 'pyproject.toml'
 # uv installs from the lock when it is frozen, so the cutoffs it records in `[options]` apply without the other files.
 COOLDOWN_LOCK = 'uv.lock'
@@ -504,6 +506,8 @@ Cutoff = bool | datetime | date | str
 class _Cutoffs(BaseModel):
     """The `exclude-newer` keys that the global table, an index entry and a lockfile's options share."""
 
+    model_config = ConfigDict(extra='allow')
+
     exclude_newer: Cutoff | None = Field(default=None, validation_alias='exclude-newer')
     exclude_newer_package: dict[str, Cutoff] = Field(
         default_factory=dict[str, Cutoff], validation_alias='exclude-newer-package'
@@ -523,9 +527,22 @@ class _Uv(_Cutoffs):
     index: list[_UvIndex] = Field(default_factory=list[_UvIndex])
     pip: _Cutoffs = Field(default_factory=_Cutoffs)
 
+    def other_keys(self) -> str:
+        """The table's keys other than the cutoffs, as canonical JSON."""
+        dumped = self.model_dump(mode='json', exclude_defaults=True)
+        pip = dumped.get('pip', {})
+        for table in (dumped, pip, *dumped.get('index', [])):
+            table.pop('exclude_newer', None)
+            table.pop('exclude_newer_package', None)
+        if not pip:
+            dumped.pop('pip', None)
+        return json.dumps(dumped, sort_keys=True)
+
     def cutoffs(self) -> dict[str, Cutoff]:
         """Every cutoff set, by key: the global one, each package's, and those of the `pip` table and of each index."""
         found: dict[str, Cutoff] = {_package_name(name): cutoff for name, cutoff in self.exclude_newer_package.items()}
+        if (other := self.other_keys()) != '{}':
+            found[OTHER_KEYS] = other
         if self.exclude_newer is not None:
             found[GLOBAL_CUTOFF] = self.exclude_newer
         if self.pip.exclude_newer is not None:
@@ -598,6 +615,10 @@ def _duration(cutoff: Cutoff) -> timedelta | None:
     return None
 
 
+_DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
+_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?')
+
+
 def _instant(cutoff: Cutoff, *, latest: bool = True) -> datetime | None:
     """The moment an absolute cutoff names; `None` for anything else.
 
@@ -608,8 +629,14 @@ def _instant(cutoff: Cutoff, *, latest: bool = True) -> datetime | None:
     if isinstance(cutoff, bool):
         return None
     if isinstance(cutoff, str):
+        # Python reads spellings uv rejects, such as an ISO week date, so only the plain forms are read.
         try:
-            cutoff = date.fromisoformat(cutoff) if len(cutoff) == 10 else datetime.fromisoformat(cutoff)
+            if _DATE.fullmatch(cutoff):
+                cutoff = date.fromisoformat(cutoff)
+            elif _TIMESTAMP.fullmatch(cutoff):
+                cutoff = datetime.fromisoformat(cutoff)
+            else:
+                return None
         except ValueError:
             return None
     if not isinstance(cutoff, datetime):
@@ -651,7 +678,10 @@ _INLINE_METADATA = re.compile(r'(?m)^# /// (?P<type>[a-zA-Z0-9-]+)$\s(?P<content
 
 def _script_metadata(text: str) -> str | None:
     """The TOML of a script's inline metadata block; `None`: it has none. A second block is an error, as it is for uv."""
-    blocks = [found['content'] for found in _INLINE_METADATA.finditer(text) if found['type'] == 'script']
+    # uv reads a script with CRLF line endings, whose `$` this pattern would not match.
+    blocks = [
+        found['content'] for found in _INLINE_METADATA.finditer(text.replace('\r\n', '\n')) if found['type'] == 'script'
+    ]
     if len(blocks) > 1:
         raise ValueError('more than one inline script metadata block')
     return (

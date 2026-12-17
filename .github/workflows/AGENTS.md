@@ -308,11 +308,13 @@ window. An exemption lets a release that is hours old into the lock, and from th
   count the same way, since they replace the global cutoff for that index. So do those of the `pip` table
   (`[tool.uv.pip]`, or `[pip]` in a `uv.toml`), which override the global cutoff for `uv pip` commands. Removing or
   tightening an exemption does not trigger it. A cutoff it cannot order against the old one counts as later: that
-  includes every spelling uv rejects (a capitalized or misordered unit, a leading space), because uv then ignores the
-  whole `[tool.uv]` table. A bare date counts as its latest possible instant on the new side and its earliest on the
-  old one, because uv reads it in the machine's time zone. A changed file that does not parse fails this gate only,
-  and the job. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta` holds) are in
-  the docstrings and tests of `cooldown_exemption`.
+  includes every spelling uv rejects (a capitalized or misordered unit, a leading space, an ISO week date), because uv
+  then ignores the whole `[tool.uv]` table. uv also drops the whole table for an unknown key or a bad value, which the
+  gate cannot tell from a good one, so any change to a key of a `[tool.uv]` table other than the cutoffs also triggers
+  it (removing keys does not). A bare date counts as its latest possible instant on the new side and its earliest on
+  the old one, because uv reads it in the machine's time zone. A changed file that does not parse fails this gate
+  only, and the job. Edge cases (renames, moves between directories, non-UTF-8 text, durations no `timedelta` holds)
+  are in the docstrings and tests of `cooldown_exemption`.
 - **Passes.** Without a trigger, at once. With one, only when a `User` with `write` or `admin` permission has an
   `APPROVED` review on the current head (the review's `commit_id` is the head) that no later review of theirs
   requested changes on or dismissed. The review must also postdate the newest push that changed a widened key, because
@@ -325,8 +327,9 @@ window. An exemption lets a release that is hours old into the lock, and from th
   the merge base or the head fails this gate only, and the job, because uv reads its target; the gate finds one in the
   listing of the file's directory, and does not check whether a parent directory is a link. The scripts that CI runs
   with `uv run --script` are listed in `COOLDOWN_SCRIPTS`, and a test fails when a tracked file with inline script
-  metadata is missing from it: add a new script there in the PR that adds it. A value uv rejects in a file also lifts
-  the cooldown of every other key in that file's `[tool.uv]`, and only the rejected value itself is judged. The pusher
+  metadata is missing from it: add a new script there in the PR that adds it. Keys of a `[tool.uv]` table other than
+  the cutoffs are compared as a whole, not validated against uv's schema, so a PR that changes any of them (`sources`,
+  `index` entries, `pip` keys, unknown keys) needs the approval too, whether or not the change is harmless. The pusher
   walk compares each push's changed paths (one compare read, trusted only when the push's `before` is an ancestor of
   its `after`) and reads a cutoff file only when a push touched one, so a long branch costs a comparison per push. A
   push that merges the base branch and keeps a value the base has since narrowed is not attributed to its pusher,

@@ -3273,6 +3273,21 @@ def cooldown_github(
         # A bare date is read in the machine's time zone, so the old one counts from its earliest instant.
         (pyproject('2025-01-01'), pyproject('2025-01-02T11:59:00Z'), True),
         (pyproject('2025-01-02'), pyproject('2025-01-01T23:00:00Z'), False),
+        # Python orders an ISO week date, but uv rejects it and then ignores the whole `[tool.uv]` table.
+        (pyproject('2026-12-30'), pyproject('2026-W48-1'), True),
+        (pyproject('2026-12-30T00:00:00Z'), pyproject('2026-W48-1T00:00:00Z'), True),
+        # uv also drops the table for an unknown key or a bad value, so a change to any other key counts.
+        (pyproject(), pyproject() + '\nfoo = 1', True),
+        (pyproject() + '\nfoo = 1', pyproject() + '\nfoo = 2', True),
+        (pyproject() + '\ncompile-bytecode = true', pyproject() + '\ncompile-bytecode = "yes"', True),
+        (pyproject() + '\nfoo = 1', pyproject(), False),
+        (pyproject() + '\nfoo = 1', pyproject() + '\nfoo = 1', False),
+        (
+            pyproject() + '\n[tool.uv.pip]\nexclude-newer = "7 days"',
+            pyproject() + '\n[tool.uv.pip]\nindex-url = "x"',
+            True,
+        ),
+        (pyproject() + '\n[tool.uv.pip]\nexclude-newer = "7 days"', pyproject(), False),
         # The keys decide, not the text: a reordered table, a comment and an unrelated edit leave the gate alone.
         (
             pyproject(a=EARLIER, b=EARLIER),
@@ -3313,6 +3328,15 @@ def cooldown_github(
         'global-abbreviated-weeks',
         'date-to-timestamp-inside-its-span',
         'date-to-earlier-timestamp-outside-its-span',
+        'week-date',
+        'week-date-timestamp',
+        'unknown-key-added',
+        'unknown-key-changed',
+        'bad-value',
+        'unknown-key-removed',
+        'unknown-key-unchanged',
+        'pip-other-key-added',
+        'pip-cutoff-removed',
         'reordered-and-commented',
         'inline-table-added',
         'inline-table-replaces-global-table',
@@ -3373,6 +3397,12 @@ def script(inline: str = '') -> str:
         (script(), script() + 'print(2)\n', False),
         (script(), 'print(1)\n', False),
         ('print(1)\n', script('[tool.uv]\nexclude-newer-package = { pyyaml = false }'), True),
+        (script(), script('[tool.uv]\nfoo = 1'), True),
+        (
+            script().replace('\n', '\r\n'),
+            script('[tool.uv]\nexclude-newer-package = { pyyaml = false }').replace('\n', '\r\n'),
+            True,
+        ),
     ],
     ids=[
         'package-lifted',
@@ -3383,6 +3413,8 @@ def script(inline: str = '') -> str:
         'body-only',
         'block-removed',
         'block-added',
+        'unknown-key',
+        'crlf',
     ],
 )
 def test_the_cooldown_gate_judges_the_inline_metadata_of_a_script_that_ci_runs(
@@ -3408,7 +3440,11 @@ def test_a_script_with_two_metadata_blocks_is_unreadable() -> None:
 def test_every_script_with_inline_metadata_is_judged_by_the_cooldown_gate() -> None:
     root = Path(__file__).resolve().parents[2]
     listed = subprocess.run(
-        ['git', 'grep', '-l', '-z', '-E', '^# /// script$'], cwd=root, capture_output=True, text=True, check=False
+        ['git', 'grep', '-l', '-z', '-e', '^# /// script[[:space:]]*$'],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
     ).stdout
     with_metadata = {path for path in listed.split('\0') if path and not path.endswith('.md')}
     assert with_metadata - review_gates.COOLDOWN_SCRIPTS == set()
