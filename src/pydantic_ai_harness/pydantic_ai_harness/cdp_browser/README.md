@@ -335,7 +335,7 @@ capability first needs the user's approval (see
 browser starts until the user agrees.
 
 An agent with a durability capability (such as
-[Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)'s `TemporalDurability`) is rejected
+[Temporal](https://pydantic.dev/docs/ai/harness/temporal/)'s `TemporalDurability`) is rejected
 at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live browser
 cannot survive activity replay or a worker restart.
 

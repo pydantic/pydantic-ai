@@ -90,7 +90,7 @@ A `PermissionDecision` with `remember=True` lets later calls of the same tool on
 
 In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a resume token so the engine can record its answer:
 
-- **Temporal** ([`TemporalDurability`](../durable_execution/temporal.md)) and **Absurd** ([`AbsurdDurability`](absurd.md#waiting-for-approvals-and-answers)): `approval_ask` runs in the activity or step that records its answer, so the approver must return quickly.
+- **Temporal** ([`TemporalDurability`](temporal.md)) and **Absurd** ([`AbsurdDurability`](absurd.md#waiting-for-approvals-and-answers)): `approval_ask` runs in the activity or step that records its answer, so the approver must return quickly.
 - **AWS Lambda** ([`AWSLambdaDurability`](aws-lambda.md#approvals)): `approval_ask` runs in the step that records its answer, so the approver must return quickly; the callback created for the wait stays open until it expires, so set `HandleDeferredToolCalls(..., timeout=...)`. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls; record the person's approvals, and `remember=True`, with `approval_metadata` (see [Who approved](#who-approved)).
 - **Other durable engines**: refuse resume-token handlers with a `UserError` (see [Engines](../capabilities/handle-deferred-tool-calls.md#engines)). Pass the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_permissions(requests, approve))` instead.
 
@@ -124,7 +124,7 @@ await adapter.run_stream(deferred_tool_results=results)
 - Every other tool runs in every mode, unless a [rule](#rules) matches it. Gate a tool of your own with `requires_approval=True`, a [`ToolGuardrail`](guardrails.md), or a [`ToolCallJudge`](tool-call-judge.md).
 - With `defer_loading=True` on its own, `Permissions` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
 
-`ask_commands` is a list of regular expressions, each searched for anywhere in the command. `DEFAULT_ASK_COMMANDS` asks about forced or recursive deletes (`rm -rf`), `git push`, `git reset --hard` and `git clean`, `sudo`, network clients (`curl`, `wget`, `ssh`, and others), package installs, `dd`, and `mkfs`. It is a convenience, not a sandbox: a command can do the same thing in a form no pattern matches, such as a script it writes first. Use a [sandbox](../workspace.md) when the agent must not reach something.
+`ask_commands` is a list of regular expressions, each searched for anywhere in the command. `DEFAULT_ASK_COMMANDS` asks about forced or recursive deletes (`rm -rf`), `git push`, `git reset --hard` and `git clean`, `sudo`, network clients (`curl`, `wget`, `ssh`, and others), package installs, `dd`, and `mkfs`. It is a convenience, not a sandbox: a command can do the same thing in a form no pattern matches, such as a script it writes first. The default list is not exhaustive: DNS lookups such as `dig` or `ping` (which can carry data out in the hostname) and infrastructure deletes such as `terraform destroy` or `kubectl delete` do not match, so `'auto'` runs them; add patterns for the ones you need to `ask_commands`. Use a [sandbox](../workspace.md) when the agent must not reach something.
 
 ## Rules
 

@@ -331,7 +331,7 @@ capability first needs the user's approval (see
 [Requiring approval to load](../capabilities/on-demand.md#requiring-approval-to-load)), so no browser starts until the
 user agrees.
 
-An agent with a durability capability (such as [Temporal](../durable_execution/temporal.md)'s `TemporalDurability`) is
+An agent with a durability capability (such as [Temporal](temporal.md)'s `TemporalDurability`) is
 rejected at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live
 browser cannot survive activity replay or a worker restart.
 
