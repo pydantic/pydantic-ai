@@ -266,7 +266,8 @@ the model. Below `"operator"`, Pax lowers the server's capability with
 `with_authority`, so that content reaches the model as data rather than in your
 instructions. An on-demand server below `"operator"` is listed in the catalog as
 `Tools from the NAME MCP server.`, not by its `description` or its own instructions.
-An unrecognized value is an error. At `"none"`, the server's tool
+An unrecognized value is an error. At `"user"`, its tool names and descriptions
+still reach the model as the server wrote them. At `"none"`, the server's tool
 names and descriptions don't reach the model as tool definitions either: it gets
 one `call_mcp_<hash>_tool` bridge tool (named by a hash of the server id, which stays out of tool definitions) and the server's tools as a catalog sent as data.
 
