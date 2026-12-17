@@ -56,9 +56,14 @@ the only place one applies. Passing either elsewhere raises
 
 ## What is covered
 
-`Egress` covers the downloads and local `WebFetch` fetches of the run it is attached to. A run started from inside it
-(a sub-agent, an [`Advisor`][pydantic_ai_harness.advisor.Advisor] consult, an agent called from a tool) has its own
-`Network` and connects directly unless that agent also has `Egress`.
+`Egress` covers the downloads and local `WebFetch` fetches of the run it is attached to, and of the runs the framework
+builds for it: a sub-agent the model creates, a delegation to the running agent itself, an
+[`Advisor`][pydantic_ai_harness.advisor.Advisor] consult, and the agents that capabilities such as
+[`FileUnderstanding`][pydantic_ai.capabilities.FileUnderstanding] or a judge run on the run's behalf. Each gets the
+run's proxy passed in, whichever model it runs on. Its own `Egress` may name the same proxy; a different one raises
+[`UserError`][pydantic_ai.exceptions.UserError]. An agent your application supplies, as a
+[`SubAgent`][pydantic_ai_harness.sub_agents.SubAgent] or one a tool runs, is yours to configure: it has its own
+`Network` and connects directly unless it also has `Egress`.
 
 It covers the traffic the model initiates, or the user does through a URL the run is given, such as an image URL on a
 message. A request your application's own code makes does not go through it, such as a tool that calls an API with its

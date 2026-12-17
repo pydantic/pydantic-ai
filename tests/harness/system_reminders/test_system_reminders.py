@@ -37,6 +37,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.network import Network
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
@@ -82,6 +83,7 @@ def _ctx(
     usage_limits: UsageLimits | None = None,
 ) -> Any:
     ctx = MagicMock()
+    ctx.network = Network()
     ctx.run_step = run_step
     ctx.messages = messages if messages is not None else []
     ctx.usage = usage if usage is not None else RunUsage()

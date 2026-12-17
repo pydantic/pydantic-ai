@@ -51,6 +51,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.network import Network
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext, RunDurability
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -215,6 +216,8 @@ def _frame(judge: str, message: str, *, ref: str = _REF) -> list[str]:
 def _ctx() -> Any:
     """A minimal RunContext stand-in for direct hook tests."""
     ctx = MagicMock()
+    # A real value, so the judge's run gets no proxy from a mock.
+    ctx.network = Network()
     ctx.usage = RunUsage()
     ctx.usage_limits = None
     ctx.enqueue = MagicMock()

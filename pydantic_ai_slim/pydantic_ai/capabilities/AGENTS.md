@@ -38,7 +38,7 @@ A capability bundles everything one behavior contributes to an agent: instructio
 - **Wrappers.** `WrapperCapability` (`wrapper.py`) delegates to one wrapped capability; `PrefixTools` is built on it.
 - **Dynamic.** `DynamicCapability` (`_dynamic.py`) calls a factory once per run, or before each step with `per_run_step=True`.
 - **Deferred.** `_deferred_capability_loader.py` offers the catalog and the `load_capability` tool. `../_capability_loads.py` and `../_deferred_capabilities.py` read and record what is loaded.
-- **Internal agents.** A capability that runs an agent of its own, such as a judge, passes `parent_instrumentation(ctx)` (`_internal_agent.py`) as that agent's capabilities, so its traces follow the parent run's settings. (#15569)
+- **Internal agents.** A capability that runs an agent of its own, such as a judge, passes `parent_instrumentation(ctx)` (`_internal_agent.py`) as that agent's capabilities, so its traces follow the parent run's settings (#15569), and `parent_egress(ctx)`, so its fetches take the parent run's egress route. (#16409)
 - **Specs.** `CAPABILITY_TYPES` in `__init__.py` names the capabilities an agent spec can load. `get_serialization_name()` returning `None` opts a class out, and `from_spec()` builds one from spec arguments.
 
 A capability binds once with `for_agent()`, then resolves for each run with `for_run()`. `Agent._resolve_run_capabilities()` resolves the layers, merges them and collects what the result contributes, for agent runs and realtime sessions alike.

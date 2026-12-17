@@ -25,6 +25,7 @@ from pydantic_ai._run_context import permission_layers  # Private core waiver, #
 from pydantic_ai._tool_call_reservations import reserved_tool_calls
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
+from pydantic_ai.capabilities._internal_agent import parent_egress
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -1681,7 +1682,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         started = time.perf_counter()
 
         serving_model = ServingModelRecorder()
-        capabilities = self._child_capabilities(ctx, sub_agent, owner, record, serving_model, extra_capabilities)
+        capabilities = self._child_capabilities(
+            ctx, sub_agent, owner, record, serving_model, extra_capabilities, is_self=is_self
+        )
         own_budget, child_usage, usage_limits = self._child_budget(ctx, sub_agent, managed=managed or owner is not None)
 
         run_model, settings = self._run_model(ctx, sub_agent, key=key, is_self=is_self)
@@ -1765,11 +1768,15 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         record: DelegationTask | None,
         serving_model: ServingModelRecorder,
         extra_capabilities: Sequence[AbstractCapability[Any]],
+        *,
+        is_self: bool,
     ) -> list[AgentCapability[AgentDepsT]]:
         """The capabilities a child run gets.
 
         The shared ones, the parent run's `DenyUnanswered`, `SpendLimits` and the managed layer of its `Permissions`,
-        task control's, then `serving_model` and the extras.
+        task control's, then `serving_model` and the extras. A child the framework builds from the parent, an agent
+        the model created or the running agent itself, also gets the parent's egress route; an agent the application
+        supplied doesn't.
         """
         # Interim: a general hook for capabilities to pass themselves on to child runs (#13135) replaces this.
         deny = find_deny_unanswered(ctx)
@@ -1778,6 +1785,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             *([deny] if deny is not None else []),
             *delegated_spend_limits(ctx, sub_agent.agent),
             *inherited_managed_permissions(ctx),
+            *(parent_egress(ctx) if is_self or isinstance(sub_agent, _CreatedSubAgent) else []),
         ]
         if owner is not None and record is not None:
             capabilities.append(DelegationReports(owner, conversation_id=record.conversation_id, task_id=record.id))

@@ -31,11 +31,13 @@ import pydantic_ai._ssrf
 import pydantic_ai.capabilities.egress as egress_module
 from pydantic_ai import Agent
 from pydantic_ai._egress import egress_fingerprint, to_httpx2_proxy
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
     Egress,
     EgressProxy,
+    FileUnderstanding,
     WebFetch,
     WrapperCapability,
 )
@@ -43,6 +45,7 @@ from pydantic_ai.common_tools.web_fetch import web_fetch_tool
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    DocumentUrl,
     ImageUrl,
     ModelMessage,
     ModelResponse,
@@ -58,6 +61,7 @@ from pydantic_ai.models import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.network import Network
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import FunctionToolset
 
@@ -497,8 +501,8 @@ class TestEgressRouting:
 
         assert proxy.requests == []
 
-    async def test_a_child_run_has_its_own_network_and_connects_directly(self) -> None:
-        """Egress covers the run it is attached to: a run started from inside it has its own `Network`."""
+    async def test_an_agent_a_tool_runs_has_its_own_network(self) -> None:
+        """An agent the application's own tool runs is the application's: its run doesn't take the caller's route."""
         networks: list[Network] = []
         child = Agent(TestModel(), deps_type=type(None))
 
@@ -521,6 +525,32 @@ class TestEgressRouting:
         await parent.run('go')
 
         assert networks == [Network(proxy=EgressProxy('http://127.0.0.1:4750')), Network()]
+
+    @pytest.mark.parametrize('egress', [True, False])
+    async def test_an_internal_agent_takes_the_route_of_the_run_it_works_for(self, egress: bool) -> None:
+        """`FileUnderstanding` describes a file with an agent it builds, whose own run gets the parent's route."""
+        networks: list[Network] = []
+
+        def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run = get_current_run_context()
+            assert run is not None
+            networks.append(run.network)
+            return ModelResponse(parts=[TextPart('a description')])
+
+        text_only = FunctionModel(
+            lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
+            profile=ModelProfile(supports_document_input=False),
+        )
+        agent = Agent(
+            text_only,
+            capabilities=[
+                *([Egress('http://127.0.0.1:4750')] if egress else []),
+                FileUnderstanding(fallback_subagent_model=FunctionModel(describe)),
+            ],
+        )
+        await agent.run(['Read this:', DocumentUrl('https://example.com/report.pdf')])
+
+        assert networks == [Network(proxy=EgressProxy('http://127.0.0.1:4750')) if egress else Network()]
 
     async def test_a_proxy_failure_does_not_name_the_proxy_to_the_model(self) -> None:
         """The error a model reads says the proxy request failed, and leaves out the proxy's address and headers."""
