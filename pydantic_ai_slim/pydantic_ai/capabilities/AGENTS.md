@@ -65,6 +65,9 @@ The public description is [Composition and middleware semantics](../../../docs/c
 | `get_model_settings` | first to last | merged, the later value wins |
 | `on_activate` | first to last, among the capabilities that become active at the same point | a raised error deactivates again what that point had activated, then propagates; on the first step, runs after the node hooks, model selection, per-step factories and tool preparation, before the first model request |
 | `on_deactivate` | reverse order of activation | every one deactivated at the same point (a per-step drop, or the end of the run) runs; their errors are raised once all ran, several as an `ExceptionGroup`; a durable engine's suspension stops the rest and is raised as is |
+| `resolve_model_settings` | first to last, after the capabilities of the runs this run was started in | merged over the request's settings, `extra_headers` per header; the later value wins |
+
+- `resolve_model_settings` runs where a request is sent: in `_agent_graph.model_request` for a model that sends it itself, and in the durable model-request unit for one that hands it to a unit (`Model._hands_requests_to_durable_unit`). Its result never reaches `ctx.model_settings`, a unit's recorded input or output, or a span. (#17355)
 
 - Every `wrap_*` of a stage enters before any of its `before_*` and exits after every `after_*`. A wrapper that returns without calling its handler skips the rest of the stage, `before_*` and `after_*` included, so policy that must always run goes in an outer `wrap_*`. (#7053)
 - `process_history` is for lasting history changes. It runs inside the `before_model_request` chain, at its capability's position. (#15036)
