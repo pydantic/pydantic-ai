@@ -897,7 +897,7 @@ scheduled run reads the new value without a pull request.
 
 # Code owners review dependency, CI config and agent instruction changes
 
-`.github/CODEOWNERS` owns three scopes:
+`.github/CODEOWNERS` owns four scopes:
 
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
@@ -912,7 +912,9 @@ scheduled run reads the new value without a pull request.
   `.agents/` directory stay outside this scope. These lines follow the other scopes, so every such
   file requests `@dsfaccini`.
 - **The compliance-locked files** that `.github/scripts/compliance_lock.py` lists, owned by all four maintainers;
-  `Gate: compliance lock` gates them.
+  `Gate: compliance lock` gates them. Their lines come after the agent-instruction lines and before
+  `/.github/CODEOWNERS`, because the last matching pattern wins: `/.github/scripts/compliance_lock.py` has to
+  follow `/.github/` to get these owners.
 
 Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
 of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`
