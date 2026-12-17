@@ -71,6 +71,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness._code_tools import reserve_nested_call
 from pydantic_ai_harness._models import is_request_response_model
+from pydantic_ai_harness._standalone_toolset import recording_ctx
 from pydantic_ai_harness._sub_agent_output import (
     ServingModelRecorder,
     cancel_pending_output,
@@ -543,17 +544,6 @@ class _StandaloneSubAgents(AbstractCapability[Any]):
 
 
 _STANDALONE_SUB_AGENTS = _StandaloneSubAgents()
-
-
-def _recording_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
-    """`ctx` as a capability's, so `ctx.instrumentation` records with it.
-
-    A `SubAgentToolset` registered directly in `Agent(toolsets=[...])` has no owning capability, so its spans are
-    recorded for a stand-in in the same namespace. A durable unit's context records without a capability already.
-    """
-    if isinstance(ctx, DurableRunContext) or _emits_events(ctx):
-        return ctx
-    return ctx._attributed_to(_STANDALONE_SUB_AGENTS)  # pyright: ignore[reportPrivateUsage]
 
 
 def _tree_has(toolset: AbstractToolset[AgentDepsT], predicate: Callable[[AbstractToolset[AgentDepsT]], bool]) -> bool:
@@ -1383,7 +1373,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if (owner := DelegationTasks.current()) is not None:
             # The application gave a bound owner its agents, which resolve before this toolset's.
             configured.update(owner.agents)
-        return TaskTelemetry(ctx=_recording_ctx(ctx), configured_names=frozenset(configured))
+        return TaskTelemetry(ctx=recording_ctx(ctx, _STANDALONE_SUB_AGENTS), configured_names=frozenset(configured))
 
     def _owner(self) -> DelegationTasks:
         owner = DelegationTasks.current()
