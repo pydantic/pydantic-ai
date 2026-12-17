@@ -33,6 +33,8 @@ _LITERAL = re.compile(r'[^*?\[\]]')
 _OPTIONS = re.compile(r'-[A-Za-z]+')
 _ABSOLUTE = re.compile(r'[/~]|[A-Za-z]:')
 _REDIRECTION = re.compile(r'(?<!\d)\d*[<>]+&?\s*[^\s;&|<>()]*')
+_POWERSHELL_COMPUTED_CALL = re.compile(r'(?<![^\s;|&(){}=])[&.]\s*@?[({\'"\u2018-\u201e]')
+"""PowerShell's call operator `&` or dot-sourcing `.` before an expression, script block, string or here-string."""
 _GLOB_LIMIT = 4096
 """Longer argument values aren't globbed, which could take quadratic time: ask and deny rules match them."""
 COMMAND_LIMIT = 65536
@@ -450,13 +452,21 @@ def _loose_rule(
 
 
 def _hides(command: str, *, posix: bool) -> bool:
-    """Whether a rule's words could be hidden in `command`, as the shell expands part of it or its quotes don't balance.
+    """Whether a rule's words could be hidden in `command`, as the shell expands or computes part of it.
 
     Unbalanced quotes leave unclear which words are quoted. On Windows they don't count, but as PowerShell quotes
-    and comments differently, a `$` or backtick anywhere could expand, even where `sh` would see it quoted.
+    and comments differently, a `$` or backtick anywhere could expand, even where `sh` would see it quoted. A program
+    called as an expression, script block or string, as in `& ('cu'+'rl')`, could be named by text no rule matches,
+    and a `<# #>` comment can stand between `&` and what it calls.
     """
     if not posix:
-        return '$' in command or '`' in command or _expands(command)
+        return (
+            '$' in command
+            or '`' in command
+            or '<#' in command
+            or _POWERSHELL_COMPUTED_CALL.search(command) is not None
+            or _expands(command)
+        )
     return _expands(command) or not _balanced(command)
 
 
