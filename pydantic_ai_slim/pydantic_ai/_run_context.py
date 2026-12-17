@@ -1774,9 +1774,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Safe to call from anywhere a `RunContext` is available — tools, `event_stream_handler`s,
         and capability hooks. This *requests* cancellation: it returns normally, and the calling
         code keeps running until its next `await`, where the cancellation is delivered — so the
-        caller can still do cleanup. If it reaches an `await`, its return value (e.g. a tool's result) is
-        discarded; a tool that returns without awaiting keeps its result, but nothing after it is
-        dispatched. The run then stops what it is doing (the in-flight model request is torn down, sibling tool
+        caller can still do cleanup, but its return value (e.g. a tool's result) is discarded either way. A
+        caller that returns without awaiting finishes normally, but nothing after it is dispatched. The
+        run then stops what it is doing (the in-flight model request is torn down, sibling tool
         tasks are cancelled and drained, a suspended server-side job is best-effort cancelled) and
         ends with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled], preserving everything that
         completed before the cancellation took effect in message history. Idempotent; a no-op once

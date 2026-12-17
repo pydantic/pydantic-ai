@@ -229,7 +229,7 @@ class RunCancellation:
             ):
                 return
         # Deferred to the next loop iteration: a caller that suspends at an `await` is cancelled there, while one that
-        # returns without awaiting finishes first and keeps its result; the driving task tears the run down.
+        # returns without awaiting finishes normally first, its value discarded as ever; the driving task tears the run down.
         task.get_loop().call_soon(self._deliver_to_run_work, task, work.claims[task])
 
     def _deliver_to_run_work(self, task: asyncio.Task[object], scope: anyio.CancelScope | None) -> None:
