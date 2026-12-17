@@ -832,11 +832,15 @@ def recorded_capability_ids(
 def withheld_capability_ids(
     capabilities: Mapping[str, AbstractCapability[Any]], *, include_content: bool
 ) -> frozenset[str]:
-    """The ids of a run's capabilities a trace may not record, other than URL-derived ones."""
+    """The ids of a run's capabilities a trace may not record, other than URL-derived ones.
+
+    With each, its class name, which names what a capability enqueues before the run registers it, as in `for_run`.
+    """
     return frozenset(
-        capability_id
+        name
         for capability_id, capability in capabilities.items()
         if not _may_record_id(capability, capability_id, frozenset(), include_content=include_content)
+        for name in (capability_id, type(capability).__name__)
     )
 
 

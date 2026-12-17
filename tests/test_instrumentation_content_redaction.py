@@ -1252,7 +1252,8 @@ class _RedactedPagePart(DataCapabilityPart, namespace='test_redaction', name='pa
 class _CapabilityPartReporter(AbstractCapability[object]):
     """Enqueues an operator-voice part, which renders on the system role, and data parts framed on the user channel.
 
-    One data part's source is a model whose author label can quote content, so it's recorded only with content.
+    One data part's source is a model whose author label can quote content, so it's recorded only with content, and
+    so is its own id, which comes from content.
 
     The run it's in makes one request.
     """
@@ -1267,6 +1268,9 @@ class _CapabilityPartReporter(AbstractCapability[object]):
         )
         return request_context
 
+    def _id_is_content(self) -> bool:
+        return True
+
 
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_capability_parts(include_content: bool) -> None:
@@ -1278,7 +1282,8 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
         received.append(messages)
         return ModelResponse(parts=[TextPart(SECRETS['model_text'])])
 
-    agent = Agent(FunctionModel(respond), capabilities=[_CapabilityPartReporter(), Instrumentation(settings=settings)])
+    reporter = _CapabilityPartReporter(id=SECRETS['content_id'])
+    agent = Agent(FunctionModel(respond), capabilities=[reporter, Instrumentation(settings=settings)])
     await agent.run(SECRETS['user_prompt'])
     # Both parts have to have reached the model, or their sentinels prove nothing.
     assert SECRETS['capability_instruction'] in str(received) and SECRETS['capability_data'] in str(received)
@@ -1286,7 +1291,7 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
     check(
         exporter,
         include_content,
-        {'user_prompt', 'capability_instruction', 'capability_data', 'capability_author', 'model_text'},
+        {'user_prompt', 'capability_instruction', 'capability_data', 'capability_author', 'content_id', 'model_text'},
     )
 
 

@@ -462,7 +462,7 @@ class _SeededPagePart(DataCapabilityPart, namespace='test_realtime_redaction', n
 
 
 @dataclass
-class _ContentIdCapability(AbstractCapability[Any]):
+class _ContentIdCapability(AbstractCapability[object]):
     """A capability whose `id` comes from run content, as a Harness skill's name does."""
 
     def _id_is_content(self) -> bool:
