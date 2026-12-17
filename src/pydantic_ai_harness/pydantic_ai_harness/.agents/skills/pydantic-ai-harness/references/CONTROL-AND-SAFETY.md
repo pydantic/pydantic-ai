@@ -463,7 +463,7 @@ cells matching `ask_commands` (`DEFAULT_ASK_COMMANDS`: `rm -rf`, `git push`, `su
 `ask_commands` searches the cell's whole code, Python included, so a name such as `dd` can make `'auto'` ask. `'auto'`
 lets the ACP editor's `write_file` run, since the ACP client, not a file-system root, decides where it can write: gate
 it with `'read-only'` or `protected_paths`. Tools annotated `ToolAnnotations(read_only=False)`, such as mutating MCP
-tools, ask in `'auto'` and `'read-only'`, with subject `name(args)` (every argument as JSON). Other tools are not
+tools, ask in `'auto'` and `'read-only'`, with subject `name(args)` (arguments as they serialize, plus a keyed fingerprint when that hides a difference). Other tools are not
 checked unless a rule matches them.
 
 `rules=[PermissionRule(...)]` decide before the mode: each rule is `'allow'`, `'ask'`, or `'deny'` for calls
