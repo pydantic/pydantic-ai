@@ -120,9 +120,9 @@ The prompt is only the ticket; the questions are on the output type: its docstri
 
 Jev judges images as well as text. An image in the prompt, the message history or a tool result, as a [`BinaryContent`][pydantic_ai.messages.BinaryContent], [`BinaryImage`][pydantic_ai.messages.BinaryImage] or [`ImageUrl`][pydantic_ai.messages.ImageUrl] (see [image input](../input.md#image-input)), appears in the state as `<image 1>`, `<image 2>` and so on, and Jev sees the image in its place. An `ImageUrl` is downloaded and sent as bytes. The image goes wherever its label appears, so a prompt, instructions or field description that itself contains `<image 1>` gets the first image there too, once more for every question it reaches.
 
-Image input is experimental, or [dreamer-ready](https://docs.typesafe.ai/images) as TypeSafe put it: its request format, answers and limits can change between releases. The API only accepts an image on a request that opts in with the `TypeSafe-Danger-Zone-Images: true` header, which `TypeSafeModel` sends with every request that carries an image. `jev-1.13`, `jev-1.14` and `jev-1.16` read images, and `jev-1.16` handles them best.
+Image input is experimental, or [dreamer-ready](https://docs.typesafe.ai/images) as TypeSafe put it: its request format, answers and limits can change between releases. The API only accepts an image on a request that opts in with the `TypeSafe-Danger-Zone-Images: true` header, which `TypeSafeModel` sends with every request that carries an image. `jev-1.13`, `jev-1.14` and `jev-1.16` read images, and `jev-1.16` improves image handling.
 
-The API takes still PNG and JPEG images of 280 to 1568 pixels a side. Each image can be up to 16 MiB, and a request up to 32 MiB, where an image counts once for every place its label appears. Anything outside these limits is refused with a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError], which a [`FallbackModel`](overview.md#fallback-model) falls back on like any API error; no image is resized to fit. The API ignores EXIF orientation, so rotate a photo upright before sending it. Each image counts toward the [32k tokens](#limits) of every request it goes out with, and an image in the history goes out with every later request. See TypeSafe's [image guide](https://docs.typesafe.ai/images) for the exact limits.
+The API takes still PNG and JPEG images of 280 to 1568 pixels a side, and refuses an animated PNG. Each image can be up to 16 MiB, and a request up to 32 MiB, where an image counts once for every place its label appears. Anything outside these limits is refused with a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError], which a [`FallbackModel`](overview.md#fallback-model) falls back on like any API error; no image is resized to fit. The API ignores EXIF orientation, so rotate a photo upright before sending it. Each image counts toward the [32k tokens](#limits) of every request it goes out with, and an image in the history goes out with every later request. See TypeSafe's [image guide](https://docs.typesafe.ai/images) for the exact limits.
 
 ## Costs and limits {#limits}
 
@@ -216,7 +216,7 @@ print(result.output.value)
 #> animals
 ```
 
-The capability leaves a PNG or JPEG image as it is, since Jev reads it, so one outside the [image limits](#images) is refused rather than described. An image in another format, such as GIF or WebP, is described.
+The capability leaves a still PNG or JPEG image as it is, since Jev reads it, so one outside the [image limits](#images) is refused rather than described. An image in another format, such as GIF or WebP, is described.
 
 ## `provider` argument
 

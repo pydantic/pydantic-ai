@@ -16,7 +16,8 @@ https://docs.typesafe.ai/primitives/score
 """
 
 _JEV_IMAGE_MEDIA_TYPES = frozenset({'image/png', 'image/jpeg'})
-"""Jev reads PNG and JPEG images only; another format is a 400 from the API.
+"""Jev reads still PNG and JPEG images only; another format is a 400 from the API. An animated PNG is one too, but
+its media type is the same, so a media type set cannot tell it apart.
 
 https://docs.typesafe.ai/images
 """
