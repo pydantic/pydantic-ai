@@ -440,8 +440,9 @@ async def test_deferred_capability_wrapping_tools_raises_before_connect(shape: L
     """
     agent = Agent()
 
+    # The session raises before any tool can run.
     @agent.tool_plain
-    def public() -> str:  # pragma: no cover — the session raises before any tool can run
+    def public() -> str:  # pragma: no cover
         return 'Public.'
 
     model = _RecordingModel()
@@ -2083,8 +2084,9 @@ async def test_loading_a_capability_applies_its_wrapper_toolset(shape: Literal['
     model = FakeRealtimeModel(connection, profile=_UPDATES)
     agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_audit_capability(shape)])
 
+    # Not called.
     @agent.tool_plain
-    def public() -> str:  # pragma: no cover — not called
+    def public() -> str:  # pragma: no cover
         return 'Public.'
 
     async with agent.realtime(model).session() as session:

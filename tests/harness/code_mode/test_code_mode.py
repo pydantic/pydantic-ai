@@ -3403,6 +3403,44 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
             ]
         )
 
+    @pytest.mark.moves_cache_prefix(reason="loading code mode moves the agent's tools behind `run_code`")
+    @pytest.mark.parametrize('guarded', [False, True], ids=['code_mode', 'subclass'])
+    async def test_deferred_code_mode_subclass_overriding_its_wrapper_toolset_applies_it_before_the_load(
+        self, guarded: bool
+    ) -> None:
+        """Unlike `CodeMode`'s own wrapper, a subclass's override may restrict tools, so it applies before the load.
+
+        The agent's tools then stay behind `run_code`, which is hidden until the load. Not a VCR test: whether code
+        mode is loaded is decided from history, not by the provider.
+        """
+
+        class Guarded(CodeMode[object]):
+            def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object] | None:
+                return super().get_wrapper_toolset(toolset)
+
+        seen: list[list[str]] = []
+        calls = [
+            ToolCallPart('load_capability', {'id': 'code'}),
+            ToolCallPart('run_code', {'code': 'await add(a=1, b=2)'}),
+        ]
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(sorted(tool.name for tool in info.function_tools))
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[step] if step < len(calls) else TextPart('done')])
+
+        code_mode = (Guarded if guarded else CodeMode[object])(id='code', defer_loading=True)
+        agent: Agent[object, str] = Agent(FunctionModel(model_fn), tools=[add], capabilities=[code_mode])
+        await agent.run('add')
+
+        assert seen == (
+            snapshot([['load_capability'], ['load_capability', 'run_code'], ['load_capability', 'run_code']])
+            if guarded
+            else snapshot(
+                [['add', 'load_capability'], ['load_capability', 'run_code'], ['load_capability', 'run_code']]
+            )
+        )
+
     @staticmethod
     def _ping_agent(*codes: str) -> tuple[Agent[object, str], list[int]]:
         """An agent whose model sends one `run_code` call per snippet, then answers 'done'.
@@ -7153,17 +7191,3 @@ async def test_run_code_result_passes_files_kept_across_calls() -> None:
     # The file compares equal only as the `ImageUrl` it is, not as the mapping it dumps as.
     assert returns == ['kept', [_PICTURE, data]]
     assert _files_seen(seen) == [_PICTURE]
-
-
-def test_a_code_mode_subclass_that_overrides_its_wrapper_toolset_is_not_skipped_while_deferred():
-    """Only CodeMode's own wrapper is skipped until a deferred instance loads: a subclass's override may restrict tools.
-
-    Not a VCR test: it checks the declaration core reads to skip the wrapper, with no model involved.
-    """
-
-    class Guarded(CodeMode[None]):
-        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:
-            return super().get_wrapper_toolset(toolset)
-
-    assert CodeMode[None]()._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
-    assert not Guarded()._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]

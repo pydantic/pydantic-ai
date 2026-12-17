@@ -562,6 +562,42 @@ class TestToolBridge:
             ]
         )
 
+    @pytest.mark.moves_cache_prefix(reason="loading the bridge moves the agent's tools behind `tool_call`")
+    @pytest.mark.parametrize('guarded', [False, True], ids=['bridge', 'subclass'])
+    async def test_deferred_bridge_subclass_overriding_its_wrapper_toolset_applies_it_before_the_load(
+        self, guarded: bool
+    ):
+        """Unlike `ToolBridge`'s own wrapper, a subclass's override may restrict tools, so it applies before the load.
+
+        The agent's tools then stay behind the bridge's tools, which are hidden until the load. Not a VCR test:
+        whether the bridge is loaded is decided from history, not by the provider.
+        """
+
+        class Guarded(ToolBridge[object]):
+            def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+                return super().get_wrapper_toolset(toolset)
+
+        seen: list[list[str]] = []
+        model = _scripted(
+            [
+                _call('load_capability', id='tool_bridge'),
+                _call('tool_call', name='_get_time', args_json='{"timezone": "UTC"}'),
+            ],
+            seen,
+        )
+        bridge = (Guarded if guarded else ToolBridge[object])(defer_loading=True)
+        agent = Agent(model, tools=[_get_weather, _get_time], capabilities=[bridge])
+
+        result = await agent.run('time?')
+
+        bridged = ['load_capability', 'tool_search', 'tool_describe', 'tool_call']
+        assert seen == (
+            snapshot([['load_capability'], bridged, bridged])
+            if guarded
+            else snapshot([['load_capability', '_get_weather', '_get_time'], bridged, bridged])
+        )
+        assert _returns(result.all_messages())[-1] == '12:00 in UTC'
+
     async def test_concurrent_bridged_calls_share_tool_calls_limit(self):
         ran: list[str] = []
 
@@ -935,17 +971,3 @@ class TestToolBridge:
         await agent.run('hi')
 
         assert seen == [['_get_weather', 'tool_search', 'tool_describe', 'tool_call']]
-
-
-def test_a_tool_bridge_subclass_that_overrides_its_wrapper_toolset_is_not_skipped_while_deferred():
-    """Only ToolBridge's own wrapper is skipped until a deferred instance loads: a subclass's override may restrict tools.
-
-    Not a VCR test: it checks the declaration core reads to skip the wrapper, with no model involved.
-    """
-
-    class Guarded(ToolBridge[None]):
-        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
-            return super().get_wrapper_toolset(toolset)
-
-    assert ToolBridge[None]()._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
-    assert not Guarded()._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]

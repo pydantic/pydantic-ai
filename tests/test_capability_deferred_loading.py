@@ -29,6 +29,7 @@ from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, EndStrategy
 from pydantic_ai.capabilities import (
     Capability,
+    DynamicCapability,
     ModelFallback,
     NativeTool,
     ProcessHistory,
@@ -527,14 +528,15 @@ async def test_deferred_wrapper_toolset_keeps_restricting_and_hides_the_tools_it
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-@pytest.mark.parametrize('shape', ['capability', 'group', 'prefixed'])
+@pytest.mark.parametrize('shape', ['capability', 'group', 'prefixed', 'wrapped-group', 'dynamic-group'])
 async def test_deferred_relocating_wrapper_toolset_is_skipped_until_loaded(
-    shape: Literal['capability', 'group', 'prefixed'],
+    shape: Literal['capability', 'group', 'prefixed', 'wrapped-group', 'dynamic-group'],
 ) -> None:
     """Before the load, the agent's tools are offered and run as without a wrapper that only relocates them.
 
     Once loaded, they move behind the tool the wrapper adds. A deferred group skips its member's wrapper the same way,
-    and so does a wrapper capability, like `prefix_tools()`, that doesn't wrap the toolset itself.
+    also when it sits under a wrapper capability or a `DynamicCapability` returns it, and so does a wrapper capability,
+    like `prefix_tools()`, that doesn't wrap the toolset itself.
     Not a VCR test: whether the capability is loaded is decided from history, not by the provider, and the stand-in
     wrapper is what's under test.
     """
@@ -542,6 +544,12 @@ async def test_deferred_relocating_wrapper_toolset_is_skipped_until_loaded(
     capability: AbstractCapability[object]
     if shape == 'group':
         capability = CombinedCapability([_RelocateTools()], id='relocate', defer_loading=True)
+    elif shape == 'wrapped-group':
+        capability = WrapperCapability(CombinedCapability([_RelocateTools()], id='relocate', defer_loading=True))
+    elif shape == 'dynamic-group':
+        capability = DynamicCapability(
+            lambda ctx: CombinedCapability([_RelocateTools()], id='relocate', defer_loading=True)
+        )
     elif shape == 'prefixed':
         capability = _RelocateTools(id='relocate', defer_loading=True).prefix_tools('relocated')
     else:

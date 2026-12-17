@@ -917,6 +917,48 @@ def book(*, trip: Trip, travellers: int) -> str:
             ]
         )
 
+    @pytest.mark.moves_cache_prefix(reason="loading code mode moves the agent's tools behind `run_code`")
+    @pytest.mark.parametrize('guarded', [False, True], ids=['code_mode', 'subclass'])
+    async def test_deferred_code_mode_subclass_overriding_its_wrapper_toolset_applies_it_before_the_load(
+        self, kernel: IPythonKernel, guarded: bool
+    ) -> None:
+        """Unlike `IPythonCodeMode`'s own wrapper, a subclass's override may restrict tools, so it applies before the load.
+
+        The agent's tools then stay behind `run_code`, which is hidden until the load. Not a VCR test: whether code
+        mode is loaded is decided from history, not by the provider.
+        """
+
+        class Guarded(IPythonCodeMode[object]):
+            def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object] | None:
+                return super().get_wrapper_toolset(toolset)
+
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        seen: list[list[str]] = []
+        calls = [
+            ToolCallPart('load_capability', {'id': 'code'}),
+            ToolCallPart('run_code', {'code': 'add(a=1, b=2)'}),
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(sorted(tool.name for tool in info.function_tools))
+            turn = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[turn] if turn < len(calls) else TextPart('done')])
+
+        code_mode = (Guarded if guarded else IPythonCodeMode[object])(kernel=kernel, id='code', defer_loading=True)
+        agent = Agent(FunctionModel(respond), capabilities=[code_mode], tools=[Tool(add)])
+        result = await agent.run('Add')
+
+        assert seen == (
+            snapshot([['load_capability'], ['load_capability', 'run_code'], ['load_capability', 'run_code']])
+            if guarded
+            else snapshot(
+                [['add', 'load_capability'], ['load_capability', 'run_code'], ['load_capability', 'run_code']]
+            )
+        )
+        assert _returns(result.all_messages())[-1] == 3
+
     @pytest.mark.moves_cache_prefix(
         reason='a revealed tool joins the `run_code` description; `IPythonCodeMode` has no `dynamic_catalog`'
     )
@@ -1484,17 +1526,3 @@ class TestIPythonCodeModeKernelLifecycle:
                     'restart': True,
                 },
             ) == [[None, 'from-env'], [None, 'from-env']]
-
-
-def test_a_ipython_code_mode_subclass_that_overrides_its_wrapper_toolset_is_not_skipped_while_deferred():
-    """Only IPythonCodeMode's own wrapper is skipped until a deferred instance loads: a subclass's override may restrict tools.
-
-    Not a VCR test: it checks the declaration core reads to skip the wrapper, with no model involved.
-    """
-
-    class Guarded(IPythonCodeMode[None]):
-        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:
-            return super().get_wrapper_toolset(toolset)
-
-    assert IPythonCodeMode[None]()._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
-    assert not Guarded()._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]

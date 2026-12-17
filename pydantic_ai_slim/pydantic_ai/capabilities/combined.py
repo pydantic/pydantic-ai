@@ -359,6 +359,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        # The group's wrapper chains its children's, so it only relocates tools if every child's wrapper does.
+        return type(self).get_wrapper_toolset is CombinedCapability.get_wrapper_toolset and all(
+            c._wrapper_toolset_only_relocates_tools for c in self._dispatch if c._can_wrap_toolset
+        )
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         return any(c.has_wrap_run_event_stream for c in self._dispatch)
 
