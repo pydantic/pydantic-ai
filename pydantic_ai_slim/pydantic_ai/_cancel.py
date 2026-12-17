@@ -137,6 +137,7 @@ class RunCancellation:
         self._owner: asyncio.Task[object] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._issued: dict[asyncio.Task[object], int] = {}
+        self._scheduled: weakref.WeakSet[asyncio.Task[object]] = weakref.WeakSet()
         self._requested = False
         self._timed_out = False
         self._finished = False
@@ -221,6 +222,7 @@ class RunCancellation:
             return
         # Deferred to the next loop iteration: a caller that suspends at an `await` is cancelled there, while one that
         # returns without awaiting finishes normally first, its value discarded as ever; the driving task tears the run down.
+        self._scheduled.add(task)
         task.get_loop().call_soon(self._deliver_to_run_work, task, work.claims[task])
 
     def _deliver_to_run_work(self, task: asyncio.Task[object], scope: anyio.CancelScope | None) -> None:
@@ -298,14 +300,13 @@ class RunCancellation:
 
         A hook that calls `RunContext.cancel()` and returns without awaiting would otherwise reach the dispatch with the
         cancellation undelivered. One checkpoint is enough: `cancel_from_run_work()` schedules the delivery with
-        `call_soon`, which runs before the checkpoint resumes, so the checkpoint raises in the caller's task. Without a
-        requested cancellation this does nothing.
+        `call_soon`, which runs before the checkpoint resumes, so the checkpoint raises in the caller's task.
 
-        This stops the dispatch in the task that called `RunContext.cancel()`, the only task `cancel_from_run_work()`
-        schedules a delivery to. Another task that reaches the dispatch after the request, such as a parallel sibling
-        tool, isn't stopped here: the run cancels it when it ends.
+        This only acts in the task that called `RunContext.cancel()`, the only task `cancel_from_run_work()` schedules a
+        delivery to. Any other task, and any other way of cancelling (`AgentRun.cancel()`, a `CancellationToken`, a
+        deadline), reaches the dispatch exactly as it did before: the run cancels it when it ends.
         """
-        if self.cancel_requested:
+        if asyncio.current_task() in self._scheduled:
             await anyio.lowlevel.checkpoint()
 
     def _issue(self, task: asyncio.Task[object]) -> None:

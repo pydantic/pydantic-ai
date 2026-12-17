@@ -3458,6 +3458,40 @@ async def test_cancel_from_a_tool_lets_its_shielded_cleanup_finish():
     assert log == ['cleanup finished']
 
 
+async def test_external_cancellation_does_not_stop_a_tool_before_its_body_starts():
+    """Only `RunContext.cancel()` stops a dispatch at its checkpoint: a tool dispatched after a `CancellationToken`
+    was cancelled still starts its body, as it did before (#16334)."""
+    token = CancellationToken()
+    started: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        yield {
+            0: DeltaToolCall(name='stop', json_args='{}', tool_call_id='stop'),
+            1: DeltaToolCall(name='after', json_args='{}', tool_call_id='after'),
+        }
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def stop() -> str:
+        token.cancel()
+        await anyio.Event().wait()
+        return 'never returned'  # pragma: no cover
+
+    @agent.tool_plain
+    async def after() -> str:
+        started.append('after')
+        await anyio.Event().wait()
+        return 'never returned'  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        async with agent.run_stream_events('go', cancellation_token=token) as events:
+            async for _ in events:
+                pass  # pragma: no cover
+
+    assert started == ['after']
+
+
 async def test_cancel_from_before_model_request_skips_prepare_model_request():
     """A `before_model_request` hook's `RunContext.cancel()` stops the attempt before the `prepare_model_request`
     hooks, which may do I/O of their own (#16334)."""
