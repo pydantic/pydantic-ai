@@ -24,7 +24,7 @@ from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai_harness._inherited_settings import inherited_run_settings
 from pydantic_ai_harness._models import host_instrumentation, is_request_response_model
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
-from pydantic_ai_harness._usage import has_request_room, reserved_usage_limits, run_with_count_tokens_fallback
+from pydantic_ai_harness._usage import has_request_room, limits_before_parent_request, run_with_count_tokens_fallback
 from pydantic_ai_harness.cdp_browser._client import CLOSED_ERRORS, CDPClient, CDPError, CDPSession
 from pydantic_ai_harness.cdp_browser._driver_actions import (
     ClickAction,
@@ -153,7 +153,7 @@ class PageDriver:
         """
         return await run_with_count_tokens_fallback(
             lambda limits: agent.run(prompt, usage=self.ctx.usage, usage_limits=limits),
-            reserved_usage_limits(self.ctx.usage_limits),
+            limits_before_parent_request(self.ctx.usage_limits),
             self.ctx.usage,
         )
 

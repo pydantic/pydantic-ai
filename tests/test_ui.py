@@ -1902,6 +1902,29 @@ async def test_run_stream_native_metadata_forwarded():
     assert run_result_event.result.metadata == {'ui': 'native'}
 
 
+async def test_run_stream_explicit_name_not_overwritten():
+    """An explicit `name` is kept by `run_stream`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    agent = Agent(model=TestModel(custom_output_text='explicit name'), name='explicit')
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    adapter = DummyUIAdapter(agent, request)
+
+    events = [event async for event in adapter.run_stream()]
+
+    assert agent.name == 'explicit'
+    assert events
+
+
+async def test_run_stream_native_explicit_name_not_overwritten():
+    """An explicit `name` is kept by `run_stream_native`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    agent = Agent(model=TestModel(custom_output_text='explicit native name'), name='explicit')
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')]))
+
+    events = [event async for event in adapter.run_stream_native()]
+
+    assert agent.name == 'explicit'
+    assert events
+
+
 async def test_adapter_dispatch_request(monkeypatch: pytest.MonkeyPatch):
     # The agent carries a capability that recognizes the ref: a `WorkspaceRef` no capability can
     # supply is a `UserError`, and this test is about the forwarding, not that failure.
