@@ -5681,6 +5681,13 @@ _CONVERSATION_SUMMARY_RENDERING: Final = CapabilityPartRendering(
 Only a `_ConversationSummaryPart` may carry it, the one part whose tag skips `check_capability_frame`: the reserved
 prefix keeps capabilities from imitating core's frames, and this frame is core's. A copy of it in text gets a lookalike
 note, like any of `DATA_FRAME_TAGS`.
+
+Wording not probed: chosen by review on #16528 (the maintainer ruling there measured only the note's placement after
+the body), and the probe was waived for V1 by the voice-authority lead. The first sentence says what the frame is and
+that it stands in for the compacted conversation; "It may quote…" warns that the summary can restate others' words;
+"Treat it as historical context…" withholds authority; the attribution `_capability_parts._note` appends says it isn't
+from the user or the application. Until a probe is recorded, any change to this wording must meet the measurement bar
+in `agent_docs/message-history-and-caching.md`.
 """
 
 _TRUNCATION_NOTE_RENDERING: Final = CapabilityPartRendering(
@@ -5695,6 +5702,11 @@ _TRUNCATION_NOTE_RENDERING: Final = CapabilityPartRendering(
 
 A truncation's content is a note saying what was dropped, not a summary of it, so it doesn't stand in for the
 conversation or quote from it.
+
+Wording not probed: chosen by review on #16528, with the probe waived for V1 by the voice-authority lead, as for
+`_CONVERSATION_SUMMARY_RENDERING`. The first sentence says earlier messages were left out and that the frame records
+it; the second withholds authority. Until a probe is recorded, any change to this wording must meet the measurement
+bar in `agent_docs/message-history-and-caching.md`.
 """
 
 
