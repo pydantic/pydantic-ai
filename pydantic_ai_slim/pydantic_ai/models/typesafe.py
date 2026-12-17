@@ -223,7 +223,7 @@ class TypeSafeModel(DecisionModel[AsyncTypeSafeClient]):
 
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
         """Send one request to TypeSafe's Decisions API."""
-        if not all(image.is_image for image in request.images):
+        if any(not image.is_image for image in request.images):
             raise UserError('TypeSafe supports image evidence only; `request.images` contains a non-image.')
         timeout = model_settings.get('timeout')
         max_retries = model_settings.get('max_retries')
