@@ -12,6 +12,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 from ._outbound_sites import GUARDED_HTTP_CLIENTS, REPO_ROOT, dotted, imported_names, parse
 
 SOURCE_ROOTS = {
@@ -93,9 +95,15 @@ def _guarded_http_sites() -> dict[str, set[str]]:
     return {path: called & GUARDED_HTTP_CLIENTS for path, called in _sites().items() if called & GUARDED_HTTP_CLIENTS}
 
 
-def test_no_unreviewed_http_client_is_created() -> None:
+@pytest.fixture(scope='module')
+def guarded_http_sites() -> dict[str, set[str]]:
+    """Scanned once per module, as fixture setup, so the per-test budget counts only the comparisons."""
+    return _guarded_http_sites()
+
+
+def test_no_unreviewed_http_client_is_created(guarded_http_sites: dict[str, set[str]]) -> None:
     """A client is created only where its download behavior was reviewed, and the review is not stale."""
-    found = _guarded_http_sites()
+    found = guarded_http_sites
     unreviewed = sorted(found.keys() - REVIEWED_HTTP_CLIENT_SITES.keys())
     assert not unreviewed, (
         f'{unreviewed} create an outbound HTTP client without a reviewed decision. '

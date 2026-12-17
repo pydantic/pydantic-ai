@@ -22,6 +22,8 @@ from functools import cache
 from pathlib import Path
 from typing import Literal
 
+import pytest
+
 from ._outbound_sites import GUARDED_HTTP_CLIENTS, REPO_ROOT, dotted, imported_names, parse
 
 SOURCE_ROOTS = {
@@ -516,18 +518,24 @@ def outbound_sites() -> Mapping[str, frozenset[str]]:
     return sites
 
 
-def test_every_outbound_site_is_classified() -> None:
+@pytest.fixture(scope='module')
+def sites() -> Mapping[str, frozenset[str]]:
+    """Scanned once per module, as fixture setup, so the per-test budget counts only the comparisons."""
+    return outbound_sites()
+
+
+def test_every_outbound_site_is_classified(sites: Mapping[str, frozenset[str]]) -> None:
     """A call site that opens a connection or starts a process says how it relates to `Egress`."""
-    unclassified = {key: sorted(called) for key, called in outbound_sites().items() if key not in CLASSIFIED}
+    unclassified = {key: sorted(called) for key, called in sites.items() if key not in CLASSIFIED}
     assert not unclassified, (
         f'{unclassified} open an outbound connection or start a process without a classification. Take the client '
         "from the run's network, raise `UserError` under `Egress`, or add the site to `CLASSIFIED` with why."
     )
 
 
-def test_no_classification_is_stale() -> None:
+def test_no_classification_is_stale(sites: Mapping[str, frozenset[str]]) -> None:
     """Every `CLASSIFIED` entry still names a site that makes a guarded call."""
-    stale = sorted(CLASSIFIED.keys() - outbound_sites().keys())
+    stale = sorted(CLASSIFIED.keys() - sites.keys())
     assert not stale, f'{stale} no longer make a guarded call; remove their `CLASSIFIED` entries.'
 
 
