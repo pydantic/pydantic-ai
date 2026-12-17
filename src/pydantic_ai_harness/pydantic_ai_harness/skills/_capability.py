@@ -15,7 +15,7 @@ from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, DurableTraits, Toolset
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
-from pydantic_ai.messages import Authority, WorkspaceSource
+from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.workspaces import (
@@ -750,4 +750,4 @@ async def _skill_authority(workspace: Workspace, skill_file: str) -> Authority:
     location. A plain workspace keeps its skills at `'operator'`; a lowered one lowers them.
     """
     directory = workspace.paths.dirname(await workspace.resolve(skill_file))
-    return (await WorkspaceSource.from_workspace(workspace, skill_file, configured_roots=[directory])).authority
+    return await workspace.authority_of(skill_file, configured_roots=[directory])
