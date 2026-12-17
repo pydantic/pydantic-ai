@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, TypeVar
 
 import pytest
 from dirty_equals import IsStr
@@ -58,6 +58,9 @@ from pydantic_ai.toolsets import (
     prepared as prepared_module,
 )
 from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset, GateWording
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 from pydantic_ai.toolsets._definition_gate import DefinitionGate, gate_tool_name, visible_tool_names
 from pydantic_ai.usage import RunUsage
 
@@ -582,6 +585,9 @@ async def test_a_prepare_function_that_lowers_an_operator_definition_in_place_ca
     assert await authorities(tools_toolset().prepared(lower_in_place_then_rebuild)) == {'echo': 'operator'}
 
 
+DataclassT = TypeVar('DataclassT', bound='DataclassInstance')
+
+
 async def test_a_prepare_pass_over_operator_definitions_copies_none_of_them(monkeypatch: pytest.MonkeyPatch) -> None:
     """An all-operator agent's prepare pass, which runs every step, hands on the definitions it got and builds no copies.
 
@@ -590,7 +596,7 @@ async def test_a_prepare_pass_over_operator_definitions_copies_none_of_them(monk
     """
     copied: list[ToolDefinition] = []
 
-    def counting_replace(obj: Any, /, **changes: Any) -> Any:
+    def counting_replace(obj: DataclassT, /, **changes: object) -> DataclassT:
         if isinstance(obj, ToolDefinition):
             copied.append(obj)
         return replace(obj, **changes)
