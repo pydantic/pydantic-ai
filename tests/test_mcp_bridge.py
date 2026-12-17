@@ -57,7 +57,6 @@ from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
-from pydantic_ai.toolsets._definition_gate import gate_tool_name
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -924,7 +923,7 @@ async def test_no_part_of_a_server_url_reaches_the_gate_tool():
     await Agent(FunctionModel(model_fn, profile=INLINE), capabilities=[capability]).run('Hi')
 
     [[gate]] = received.tools
-    assert gate.name == gate_tool_name('mcp.example.com', capability._gate_wording())  # pyright: ignore[reportPrivateUsage]
+    assert gate.name == f'call_mcp_{hashlib.sha256(b"mcp.example.com").hexdigest()[:8]}_tool'
     assert 'example' not in gate.name + (gate.description or '')
     # What the model is sent: tool definitions, instructions, and the request's texts, catalog included. Not the
     # messages' reprs, whose timestamps and ids the model never sees and which can contain `8443` by chance.
