@@ -23,7 +23,7 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import limits_before_parent_request
 from pydantic_ai_harness.compaction import (
     CompactOnRequest,
     FallbackCompaction,
@@ -245,7 +245,7 @@ def _limit_reached(
     of both requests are projected from `responses`, the run's responses so far, plus the final
     request's `prompt_tokens`. Input grows with the history; each response's output is its own.
     """
-    reserved = reserved_usage_limits(limits)
+    reserved = limits_before_parent_request(limits)
     if reserved is not None and reserved.request_limit is not None and usage.requests >= reserved.request_limit:
         return 'request_limit'
     largest_batch = max((len(r.tool_calls) for r in responses), default=0)
