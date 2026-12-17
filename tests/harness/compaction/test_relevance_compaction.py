@@ -654,7 +654,7 @@ Say more.
             judge.model,
             keep_tokens=10,
             judge_step_tokens=100,
-            judge_context_tokens=40,
+            judge_context_tokens=20,
         )
         history = _history('a long step ', 'last ')
         history[-1] = ModelRequest(parts=[UserPromptPart('task ' * 100)])
@@ -663,13 +663,13 @@ Say more.
 
         for prompt in judge.prompts:
             task = prompt.split('<current_task>\n')[1].split('\n</current_task>')[0]
-            assert task == f'do the task\n\n{"task " * 13}ta\n[... 353 characters omitted ...]\n{"task " * 16}'
+            assert (
+                task == f'do the task\n\ntask task task task task ta\n[... 433 characters omitted ...]\n{"task " * 8}'
+            )
             # The newest prompt alone is over the budget, so only its end is shown, inside its own element.
+            # The element's tag and attributes count toward the 80 characters, leaving room for one word.
             context = prompt.split('<recent_context>\n')[1].split('\n</recent_context>')[0]
-            assert len(context) <= 160
-            assert context.startswith('<part role="user"')
-            assert 'truncated="start">[cut] ' in context
-            assert context.endswith('task </part>')
+            assert context == '<part role="user" step="1" authority="user" truncated="start">[cut] task </part>'
             # The step's tool result is cut to fit, inside its element, rather than left out.
             step = prompt.split('<earlier_step>\n')[1].split('\n</earlier_step>')[0]
             assert len(step) <= 400

@@ -266,6 +266,9 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
     A judge request holds at most `judge_step_tokens` plus twice this, as estimated at ~4 characters per
     token. Code and JSON tokenize nearer 2 characters per token, so the defaults keep a request under
     the 8,192-token input of small local decision models.
+
+    The recent conversation is rendered one element per part, and each element's tag and attributes take
+    about 20 to 30 tokens of this budget, so below about 100 the judge sees little of the conversation's text.
     """
 
     judge_concurrency: int = 8

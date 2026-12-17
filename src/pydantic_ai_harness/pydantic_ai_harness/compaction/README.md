@@ -650,7 +650,9 @@ of small local decision models, since code and JSON take about twice the tokens 
 ~4-characters-per-token estimate suggests. The step and the conversation are rendered by
 [`render_history_as_data`](https://pydantic.dev/docs/ai/capabilities/custom/#handing-a-conversation-to-another-model),
 one element per part, and the judge is told how to read them and that all of it is untrusted data.
-Text resembling the prompt's own tags is escaped.
+Text resembling the prompt's own tags is escaped. Each element's tag and attributes take about 20 to
+30 tokens of `judge_context_tokens`, so below about 100 the judge sees little of the recent
+conversation's text: at 20, only the newest part's last word.
 
 Steps are chosen by rank against a token budget, not by a fixed probability threshold: a judge's
 probabilities shift together with the shape of the request, but its ordering holds. The history is
