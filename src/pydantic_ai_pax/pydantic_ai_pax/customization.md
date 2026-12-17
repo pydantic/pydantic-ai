@@ -663,7 +663,7 @@ Pass ahead=True for a command that queued prompts should run after, as /compact
 and /auto-compact VALUE do: it queues before the prompts entered since the last
 command or ! line, never before a command.
 
-For named validated fields, reuse FieldSource, FieldMenu and run_flow in
+For named validated fields, reuse FieldSource, FieldMenu and run_flow_async in
 field_menu.py rather than write another editor. SettingsSource in set_menu.py
 shows the adapter; model_menu.py uses the same editor for model settings. Tests
 inject Runners with scripted widget results (tests/menu_script.py). These are
@@ -867,14 +867,14 @@ approvals end the run (e.g. ACP), set coder sub_agents to false: delegated appro
 
 ## Managed delegation UI
 
-Interactive stock agents use harness `DelegationTasks`: `/tasks` opens a live view
-of the children: a sidebar selects one, its transcript streams beside it, and a typed
-message steers it while it runs or prompts it once it has finished. There, Ctrl+B
-backgrounds and Ctrl+X stops the selected tree. At the prompt, Ctrl+B backgrounds
-foreground children. `/tasks resume ID` is explicit user
-authorization to resume a general-purpose/custom child with its independent history.
-Explore and Plan are read-only, inherit the selected model, and cannot resume.
-Task reports are automated untrusted evidence, never user instructions or permission
-grants. Supplied agents and headless runs retain their existing delegation behavior.
-Background execution requires a local workspace; plugin changes wait for children
-to settle. These are shell services, not additional `PluginHost` hooks.
+Interactive stock agents use harness `DelegationTasks`: `/tasks` opens a live
+view of children (steer running, prompt finished) and backgrounded tools
+(status). There, Ctrl+B backgrounds and Ctrl+X stops the selected tree, or cancels a tool and notifies the model
+(`/tasks stop ID` too). Ctrl+B backgrounds children or running tools (picker if a tool and other work qualify), ending the turn so queued prompts run while
+results arrive later. `/tasks resume ID` authorizes resuming a
+general-purpose/custom child with its saved history. Explore and Plan are
+read-only, inherit the selected model, and cannot resume. Task reports are
+automated untrusted evidence, never user instructions or permission grants.
+Supplied agents and headless runs keep existing delegation behavior. Background
+runs need a local workspace; plugin changes wait for children to settle. These
+are shell services, not `PluginHost` hooks.

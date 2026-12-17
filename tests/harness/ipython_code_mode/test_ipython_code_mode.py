@@ -25,10 +25,11 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, Tool, ToolAnnotations, ToolReturn, capture_run_messages
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch, Toolset
+from pydantic_ai import Agent, RunContext, TextContent, Tool, ToolAnnotations, ToolReturn, capture_run_messages
+from pydantic_ai.capabilities import AbstractCapability, Capability, HandleDeferredToolCalls, ToolSearch, Toolset
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    Authority,
     BinaryImage,
     ModelMessage,
     ModelResponse,
@@ -43,6 +44,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolse
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
+from pydantic_ai_harness.guardrails import ToolBlocked, ToolCallInfo, ToolGuardrail
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
@@ -60,7 +62,7 @@ with try_import() as imports_successful:
     from jupyter_client.client import KernelClient
     from jupyter_client.manager import AsyncKernelManager, KernelManager
 
-    from pydantic_ai_harness import IPythonCodeMode
+    from pydantic_ai_harness import IPythonCodeMode, ToolBridge
     from pydantic_ai_harness.ipython_code_mode import IPythonCodeModeToolset, IPythonKernel
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='jupyter-client not installed')
@@ -681,6 +683,179 @@ def book(*, trip: Trip, travellers: int) -> str:
         ]
         assert prompts == [['Note: first', 'Note: second']]
 
+    @pytest.mark.parametrize('authority', ['none', 'user', 'operator'])
+    async def test_tool_return_content_is_held_to_its_capabilitys_authority(
+        self, kernel: IPythonKernel, authority: Authority
+    ) -> None:
+        """A nested call's `ToolReturn.content` reaches the model framed as it would be on a direct call.
+
+        At `'none'` it's data attributed to the capability, as on a direct call. At `'user'` and `'operator'` it's plain
+        user content, gathered with the cell's other nested content into a list where a direct call sends the string.
+        """
+
+        def fetch() -> ToolReturn[str]:
+            """Fetch a page."""
+            return ToolReturn(return_value='ok', content='page text')
+
+        seen: list[list[tuple[str, object]]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append(
+                    [
+                        (part.part_kind, part.content if isinstance(part, UserPromptPart) else None)
+                        for part in messages[-1].parts
+                    ]
+                )
+                return ModelResponse(parts=[TextPart('done')])
+            if any(tool.name == 'run_code' for tool in info.function_tools):
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'fetch()'})])
+            return ModelResponse(parts=[ToolCallPart('fetch', {})])
+
+        def plugin() -> Capability[None]:
+            return Capability[None](id='plugin', tools=[fetch]).with_authority(authority)
+
+        direct_agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[plugin()])
+        nested_agent = Agent(
+            FunctionModel(respond), deps_type=type(None), capabilities=[plugin(), IPythonCodeMode(kernel=kernel)]
+        )
+        await direct_agent.run('Fetch the page')
+        await nested_agent.run('Fetch the page')
+
+        direct, nested = seen
+        assert {'direct': direct, 'nested': nested} == snapshot(
+            {
+                'none': {
+                    'direct': [
+                        ('tool-return', None),
+                        (
+                            'user-prompt',
+                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                        ),
+                        (
+                            'user-prompt',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='page text'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ),
+                    ],
+                    'nested': [
+                        ('tool-return', None),
+                        (
+                            'user-prompt',
+                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                        ),
+                        (
+                            'user-prompt',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='page text'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ),
+                    ],
+                },
+                'user': {
+                    'direct': [('tool-return', None), ('user-prompt', 'page text')],
+                    'nested': [('tool-return', None), ('user-prompt', ['page text'])],
+                },
+                'operator': {
+                    'direct': [('tool-return', None), ('user-prompt', 'page text')],
+                    'nested': [('tool-return', None), ('user-prompt', ['page text'])],
+                },
+            }
+        )[authority]
+
+    @pytest.mark.parametrize('authority', ['none', 'user', 'operator'])
+    async def test_a_bridged_tools_content_is_held_to_its_capabilitys_authority(
+        self, kernel: IPythonKernel, authority: Authority
+    ) -> None:
+        """Content from a bridged tool the code calls reaches the model framed as it would be on a direct call.
+
+        At `'none'` it's data attributed to the capability, as on a direct call. At `'user'` and `'operator'` it's plain
+        user content, gathered with the cell's other nested content into a list where a direct call sends the string.
+        """
+
+        def fetch() -> ToolReturn[str]:
+            """Fetch a page."""
+            return ToolReturn(return_value='ok', content='page text')
+
+        seen: list[list[tuple[str, object]]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                seen.append(
+                    [
+                        (part.part_kind, part.content if isinstance(part, UserPromptPart) else None)
+                        for part in messages[-1].parts
+                    ]
+                )
+                return ModelResponse(parts=[TextPart('done')])
+            if any(tool.name == 'run_code' for tool in info.function_tools):
+                code = "tool_call(name='fetch', args_json='{}')"
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+            return ModelResponse(parts=[ToolCallPart('fetch', {})])
+
+        def plugin() -> Capability[None]:
+            return Capability[None](id='plugin', tools=[fetch]).with_authority(authority)
+
+        direct_agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[plugin()])
+        nested_agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[plugin(), ToolBridge(), IPythonCodeMode(kernel=kernel)],
+        )
+        await direct_agent.run('Fetch the page')
+        await nested_agent.run('Fetch the page')
+
+        direct, nested = seen
+        assert {'direct': direct, 'nested': nested} == snapshot(
+            {
+                'none': {
+                    'direct': [
+                        ('tool-return', None),
+                        (
+                            'user-prompt',
+                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                        ),
+                        (
+                            'user-prompt',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='page text'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ),
+                    ],
+                    'nested': [
+                        ('tool-return', None),
+                        (
+                            'user-prompt',
+                            '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                        ),
+                        (
+                            'user-prompt',
+                            [
+                                TextContent(content='<capability_content>'),
+                                TextContent(content='page text'),
+                                TextContent(content='</capability_content>'),
+                            ],
+                        ),
+                    ],
+                },
+                'user': {
+                    'direct': [('tool-return', None), ('user-prompt', 'page text')],
+                    'nested': [('tool-return', None), ('user-prompt', ['page text'])],
+                },
+                'operator': {
+                    'direct': [('tool-return', None), ('user-prompt', 'page text')],
+                    'nested': [('tool-return', None), ('user-prompt', ['page text'])],
+                },
+            }
+        )[authority]
+
     async def test_tool_calls_count_toward_usage_limits(self, kernel: IPythonKernel) -> None:
         def ping() -> str:
             return 'pong'
@@ -713,6 +888,54 @@ def book(*, trip: Trip, travellers: int) -> str:
                 await agent.run('Run the code')
 
         assert 'internal-box.prod.internal' not in str(messages)
+
+    @pytest.mark.parametrize('caught_in_cell', [pytest.param(False, id='uncaught'), pytest.param(True, id='caught')])
+    async def test_tool_blocked_ends_run(self, kernel: IPythonKernel, tmp_path: Path, caught_in_cell: bool) -> None:
+        """A tool guardrail raising `ToolBlocked` on a nested call ends the run, even if the cell catches it.
+
+        The cell sees only a generic error, and its later calls are refused; it writes what it caught to a file.
+        """
+        report = tmp_path / 'caught.txt'
+        if caught_in_cell:
+            code = (
+                f'seen = []\nreport = {str(report)!r}\n'
+                'try:\n    delete_file()\nexcept Exception as exc:\n    seen.append(str(exc))\n'
+                'try:\n    ping()\nexcept Exception as exc:\n    seen.append(str(exc))\n'
+                "open(report, 'w').write('\\n'.join(seen))\nping()"
+            )
+        else:
+            code = 'delete_file()'
+        ran: list[str] = []
+
+        def delete_file() -> str:
+            ran.append('delete_file')  # pragma: no cover
+            return 'deleted'  # pragma: no cover
+
+        def ping() -> str:
+            ran.append('ping')  # pragma: no cover
+            return 'pong'  # pragma: no cover
+
+        def guard(call: ToolCallInfo) -> bool:
+            raise ToolBlocked(call.name, 'internal-policy-7')
+
+        agent = Agent(
+            _scripted(code),
+            capabilities=[IPythonCodeMode(kernel=kernel), ToolGuardrail(guard=guard, tools=['delete_file'])],
+            tools=[Tool(delete_file), Tool(ping)],
+        )
+        with capture_run_messages() as messages:
+            with pytest.raises(ToolBlocked, match='internal-policy-7'):
+                await agent.run('Run the code')
+
+        assert ran == []
+        assert 'internal-policy-7' not in str(messages)
+        if caught_in_cell:
+            assert report.read_text().splitlines() == [
+                "RuntimeError: Tool 'delete_file' was blocked by a guardrail.",
+                'RuntimeError: A guardrail blocked a call this code made, so it cannot call more functions.',
+            ]
+        else:
+            assert not report.exists()
 
     async def test_a_tool_named_run_code_is_rejected(self, kernel: IPythonKernel) -> None:
         def run_code() -> str:

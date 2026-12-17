@@ -4,7 +4,6 @@ import hashlib
 import os
 import re
 import sqlite3
-import stat
 from collections.abc import Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,6 +15,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_ai_pax.config import SETTING_FIELDS, STORED_MAIN_CHANNEL, PluginSettings, Settings, resolve_settings
 from pydantic_ai_pax.config.input_bindings import InputBindings, canonical_key
 from pydantic_ai_pax.config.plugin_requirements import Requirements, merged_requirements
+from pydantic_ai_pax.config.private_files import read_regular_file
 
 # Re-exported: plugins imported them from here before `paths` existed.
 from pydantic_ai_pax.paths import (
@@ -115,18 +115,6 @@ class StoredAccount:
     """The plugin `/login` name that signed it in, such as `claude`; `None` when Pax keeps its credentials."""
 
 
-_OPEN_FLAGS = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)
-"""`O_NONBLOCK` so opening a FIFO a repository ships returns at once instead of waiting for a writer."""
-
-
-def read_regular_file(path: Path) -> bytes:
-    """The bytes of the regular file at `path`, through symlinks; an `OSError` for anything else."""
-    with os.fdopen(os.open(path, _OPEN_FLAGS), 'rb') as file:
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-            raise OSError(f'{path} is not a regular file')
-        return file.read()
-
-
 def _approved_key(path: Path, scope: str | None) -> str:
     return str(path) if scope is None else f'{scope}\0{path}'
 
@@ -147,9 +135,14 @@ def setting_json(value: JsonValue) -> str:
 class SettingsStore:
     """Persist overrides, never credentials or conversation messages."""
 
-    def __init__(self, path: Path | None = None) -> None:
-        """Open or initialize a settings database at an explicit or user path."""
+    def __init__(self, path: Path | None = None, *, typed_paths: Iterable[Path] = ()) -> None:
+        """Open or initialize a settings database at an explicit or user path.
+
+        `typed_paths` are the other spellings of `path` a command can name, such as a symlinked folder as the user
+        typed it: only `protected_paths` reads them.
+        """
         self.path: Path = path or config_dir() / 'config.db'
+        self.typed_paths: tuple[Path, ...] = tuple(typed_paths)
         if os.name == 'nt':
             self.path.parent.mkdir(parents=True, exist_ok=True)
         else:
@@ -171,6 +164,10 @@ class SettingsStore:
                 'CREATE TABLE IF NOT EXISTS model_settings (model TEXT PRIMARY KEY, settings_json TEXT NOT NULL)'
             )
             connection.execute('CREATE TABLE IF NOT EXISTS models (name TEXT PRIMARY KEY)')
+            # Older builds ignore pending loads in this separate table, so user_version stays unchanged.
+            connection.execute(
+                'CREATE TABLE IF NOT EXISTS deferred_plugins (conversation TEXT, plugin TEXT, PRIMARY KEY (conversation, plugin))'
+            )
             # Older builds never read cleanup preferences, so this table needs no schema version bump.
             connection.execute(
                 'CREATE TABLE IF NOT EXISTS kept_worktrees (path TEXT PRIMARY KEY, checkout TEXT NOT NULL)'
@@ -435,6 +432,22 @@ class SettingsStore:
             if key == 'input.bindings':
                 connection.execute('DELETE FROM settings WHERE key = ?', (_EXTENDED_BINDINGS_KEY,))
 
+    def defer_plugin(self, conversation: str, plugin: str) -> None:
+        """Remember a mid-conversation load even before the next request records it."""
+        with self._connect() as connection:
+            connection.execute('INSERT OR IGNORE INTO deferred_plugins VALUES (?, ?)', (conversation, plugin))
+
+    def clear_deferred_plugins(self, conversation: str) -> None:
+        """Forget plugin modes when a conversation is deleted or its ID reused."""
+        with self._connect() as connection:
+            connection.execute('DELETE FROM deferred_plugins WHERE conversation = ?', (conversation,))
+
+    def deferred_plugins(self, conversation: str) -> frozenset[str]:
+        """Plugins loaded after this conversation began."""
+        with self._connect() as connection:
+            rows = connection.execute('SELECT plugin FROM deferred_plugins WHERE conversation = ?', (conversation,))
+            return frozenset(row[0] for row in rows)
+
     def plugins(self) -> list[PluginSettings]:
         """Return declarations in stable identifier order without importing code."""
         with self._connect() as connection:
@@ -470,6 +483,8 @@ class SettingsStore:
             old = connection.execute('SELECT declaration FROM plugins WHERE id = ?', (declared_id,)).fetchone()
             if old is not None and not overwrite:
                 raise ValueError(f'Plugin {current_id} already exists; it has not been changed.')
+            if not plugin.enabled:
+                connection.execute('DELETE FROM deferred_plugins WHERE plugin = ?', (current_id,))
             saved = _saved_declaration(old[0]) if old is not None else {}
             # Tags without a declaration were left by a build that deleted it without knowing this table,
             # and tags on another factory's declaration describe that plugin, not this one.
@@ -546,6 +561,7 @@ class SettingsStore:
         current_id = canonical_plugin_id(plugin_id)
         stored_id = _stored_plugin_id(current_id)
         with self._connect() as connection:
+            connection.execute('DELETE FROM deferred_plugins WHERE plugin = ?', (current_id,))
             connection.execute('DELETE FROM plugins WHERE id IN (?, ?)', (current_id, stored_id))
             connection.execute('DELETE FROM plugin_requirements WHERE id IN (?, ?)', (current_id, stored_id))
 

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, get_type_hints
 
+import anyio
 import httpx2
 import pytest
 from inline_snapshot import snapshot
@@ -14,7 +16,12 @@ from pydantic import TypeAdapter
 from pydantic_ai import Agent, ModelRequestContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.durable_exec._capability_operation import capability_operation_result_type
-from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, UsageLimitExceeded
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelContextWindowExceededError,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+)
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -30,6 +37,7 @@ from pydantic_ai.messages import (
     ToolSearchReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.system_one import SystemOneModel
@@ -308,6 +316,50 @@ class TestRelevanceCompaction:
         )
 
         assert observed_settings == [ModelSettings(extra_headers={'x-tenant': 'acme'}), run_settings]
+
+    @pytest.mark.parametrize('isolated', [False, True])
+    async def test_durable_summary_gets_resolve_model_settings_without_recording_them(self, isolated: bool) -> None:
+        """A credential the run's capability returns from `resolve_model_settings` reaches the summary request, and isn't
+        in the recorded `summarize` operation input."""
+        secret = 'Bearer sk-test-secret-17125'
+        observed_settings: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            observed_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='Summary or reply.')])
+
+        @dataclass
+        class TenantCredentials(AbstractCapability[None]):
+            async def resolve_model_settings(
+                self, ctx: ModelResolutionContext[None], *, model: Model
+            ) -> ModelSettings | None:
+                return {'extra_headers': {'Authorization': secret}}
+
+        compaction = RelevanceCompaction(
+            _Judge().model, summarizer=SummarizingCompaction(), target_tokens=1_500, keep_tokens=10
+        )
+        agent = Agent(
+            FunctionModel(respond),
+            name=f'relevance_summary_resolved_settings_{isolated}',
+            deps_type=type(None),
+            capabilities=[
+                TenantCredentials(),
+                CompactionThreshold(tokens=1),
+                compaction,
+                SerializedContextDurability(isolated=isolated),
+            ],
+        )
+
+        await agent.run(
+            'next please', message_history=_history('KEEP a ', 'GIST b ', 'junk c ', 'KEEP d ', 'last e ')[:-1]
+        )
+
+        bound = SerializedContextDurability.from_agent(agent)
+        assert bound is not None
+        assert any(name.endswith('.summarize') for name, _ in bound.calls)
+        # The whole recorded input, run context included, and every recorded result.
+        assert secret not in repr(bound.calls) + repr(bound.results)
+        assert observed_settings == [{'extra_headers': {'Authorization': secret}}] * 2
 
     async def test_summary_input_is_bounded(self) -> None:
         prompts: list[str] = []
@@ -713,6 +765,52 @@ Say more.
         )
 
         assert usage == RunUsage(requests=1, input_tokens=30, output_tokens=6)
+
+    async def test_judge_retries_count_toward_the_run_usage(self) -> None:
+        calls: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append(info.output_tools[0].name)
+            if len(calls) == 1:
+                # Text instead of the output tool, so the judge request retries.
+                return ModelResponse(parts=[TextPart('relevant')])
+            return ModelResponse(parts=[ToolCallPart(calls[0], {'needed_verbatim': 0.9, 'still_matters': 0.9})])
+
+        usage = RunUsage()
+
+        await compact_now(
+            RelevanceCompaction(FunctionModel(respond), keep_tokens=10),
+            _history('KEEP a ', 'last b '),
+            model=TestModel(),
+            usage=usage,
+        )
+
+        assert len(calls) == 2
+        assert usage.requests == 2
+
+    async def test_retries_of_a_failed_judge_count_beside_one_it_stopped(self) -> None:
+        sent: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = _prompt_of(messages[:1]).split('<earlier_step>')[1]
+            sent.append(step)
+            if 'WAIT' in step:
+                await anyio.Event().wait()
+            return ModelResponse(parts=[TextPart('relevant')])
+
+        usage = RunUsage()
+
+        with pytest.raises(UnexpectedModelBehavior):
+            await compact_now(
+                RelevanceCompaction(FunctionModel(respond), keep_tokens=10),
+                _history('WAIT a ', 'text b ', 'last c '),
+                model=TestModel(),
+                usage=usage,
+            )
+
+        # The waiting judge's one request and the other's first count as the set; the other's retry adds one.
+        assert len(sent) == 3
+        assert usage.requests == 2
 
     async def test_judges_more_steps_than_a_run_allows_requests(self) -> None:
         judge = _Judge()

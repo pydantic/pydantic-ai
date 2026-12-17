@@ -63,6 +63,7 @@ from pydantic_ai_pax.ui.rendering.tool_output import (
     ToolOutput,
     color_system,
     one_line,
+    render_to_ansi,
     terminal_text,
     tool_arguments_text,
 )
@@ -107,9 +108,7 @@ def print_prompt(console: Console, text: str) -> None:
 
 def _prompt_ansi(*, source: str, width: int, colors: ColorSystemName | None) -> str:
     """The prompt's rows at `width`; `colors` must be the stream console's colour system, see `render_markdown`."""
-    output = io.StringIO()
-    _print_prompt_rows(Console(file=output, force_terminal=True, color_system=colors, width=width), source)
-    return output.getvalue()
+    return render_to_ansi(lambda console: _print_prompt_rows(console, source), width=width, colors=colors)
 
 
 def _print_prompt_rows(console: Console, text: str) -> None:

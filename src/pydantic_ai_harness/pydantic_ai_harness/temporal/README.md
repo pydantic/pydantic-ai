@@ -52,10 +52,10 @@ class GeographyWorkflow(PydanticAIWorkflow):
         return result.output
 ```
 
-The [Temporal docs](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/) cover
+The [Temporal docs](https://pydantic.dev/docs/ai/harness/temporal/) cover
 the worker and client setup, activity configuration, streaming, child workflows, and the rest of
 the integration.
 
 ## Telemetry
 
-`TemporalDurability` emits no spans of its own: Pydantic AI's agent run, model request, and tool spans come from core, and Temporal records the workflow and activity history. Passing core's [`LogfirePlugin`](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#observability-with-logfire) to `Client.connect()` also traces Temporal's workflows and activities and exports Temporal metrics, and makes tracing replay-safe, so replaying workflow history doesn't emit duplicate spans. The integration is the one in [`pydantic_ai.durable_exec.temporal`](https://github.com/pydantic/pydantic-ai/tree/main/pydantic_ai_slim/pydantic_ai/durable_exec/temporal/), re-exported here.
+`TemporalDurability` emits no spans of its own: Pydantic AI's agent run, model request, and tool spans come from core, and Temporal records the workflow and activity history. Passing core's [`LogfirePlugin`](https://pydantic.dev/docs/ai/harness/temporal/#observability-with-logfire) to `Client.connect()` also traces Temporal's workflows and activities and exports Temporal metrics, and makes tracing replay-safe, so replaying workflow history doesn't emit duplicate spans. The integration is the one in [`pydantic_ai.durable_exec.temporal`](https://github.com/pydantic/pydantic-ai/tree/main/pydantic_ai_slim/pydantic_ai/durable_exec/temporal/), re-exported here.

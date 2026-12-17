@@ -42,6 +42,8 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import (
     QueuedPrompt,
     can_steer,
     input_kind,
+    is_plain_followup,
+    plain_followup_prefix,
     queue_index,
     requeue_index,
 )
@@ -464,6 +466,29 @@ class LivePrompt:
             raise value
         return value.text
 
+    def plain_followups(self) -> tuple[QueuedPrompt, ...]:
+        """Leading consecutive plain prompts ahead of any held edit, without removing them."""
+        limit = self._return_index() if self._editing is not None else len(self._submissions)
+        return plain_followup_prefix(tuple(islice(self._submissions, limit)))
+
+    def peek_plain_followup(self) -> QueuedPrompt | None:
+        """The next runnable entry if it is a plain prompt ahead of any held edit, without removing it."""
+        if not self._submissions or (self._editing is not None and self._return_index() == 0):
+            return None
+        head = self._submissions[0]
+        return head if is_plain_followup(head) else None
+
+    def pop_followup(self, entry: QueuedPrompt, *, expected_text: str | None = None) -> bool:
+        """Consume `entry` if it is still the next runnable plain follow-up and matches `expected_text`."""
+        if self.peek_plain_followup() is not entry or (expected_text is not None and entry.text != expected_text):
+            return False
+        self._submissions.popleft()
+        if not self._submissions and not self._wake_pending:
+            self._submitted.clear()
+        self.queue_changed()
+        self.paint()
+        return True
+
     def paste(self, text: str | None) -> None:
         """Attach clipboard/path images, or insert a literal bracketed paste.
 
@@ -496,10 +521,32 @@ class LivePrompt:
                 self.feed(key, data)
         self.paint()
 
+    def _interrupts_turn(self) -> bool:
+        """Whether Ctrl+C or Esc now cancels the running turn, with no edit or open overlay to take the key first."""
+        return (
+            self.interrupts.active
+            and self._editing is None
+            and self.calibration.test is None
+            and not self.delivery.active
+            and not self.queue_panel.open
+            and not (self.questions.focused or self.questions.routing)
+            and all(_edits_draft(held) for held, _ in self._pasted_keys or ())
+        )
+
+    def _held_by_paste(self, key: str, data: str) -> bool:
+        """Hold a key typed while a paste reads its images; transcript keys and an interrupt of running work pass."""
+        if (
+            self._pasted_keys is None
+            or key in TRANSCRIPT_KEYS
+            or (key in ('ctrl-c', 'escape') and self._interrupts_turn())
+        ):
+            return False
+        self._pasted_keys.append((key, data))
+        return True
+
     def feed(self, key: str, data: str = '') -> None:
         """Route editing, completion and interrupts without rendering a widget tree."""
-        if self._pasted_keys is not None:
-            self._pasted_keys.append((key, data))
+        if self._held_by_paste(key, data):
             return
         if self.calibration.feed(key, data, draft=self.buffer):
             self.paint()
@@ -1439,3 +1486,14 @@ def _toolbar_text(text: str) -> str:
     """One toolbar fragment on one row; a link becomes an OSC 8 hyperlink, which a click opens on either screen."""
     shown = ' '.join(terminal_text(text).splitlines())
     return hyperlink(shown, url=text.url) if isinstance(text, LinkText) else shown
+
+
+_DRAFT_EDIT_KEYS = frozenset({'backspace', 'delete', 'left', 'right', 'home', 'end'})
+
+
+def _edits_draft(key: str) -> bool:
+    """Whether a key only edits the draft, so replaying it later cannot change which widget takes Esc.
+
+    No such key can be bound to an input action or start a chord.
+    """
+    return (len(key) == 1 and key.isprintable()) or key in _DRAFT_EDIT_KEYS

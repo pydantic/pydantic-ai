@@ -22,7 +22,6 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.peers import MAX_MESSAGE_BYTES, MAX_PENDING, PeerMessagePart
-from pydantic_ai_pax.builtin_plugins.web.host_session import HostSession
 from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -292,9 +291,8 @@ def test_cli_send_requires_unix_sockets(monkeypatch: pytest.MonkeyPatch) -> None
 def test_sessions_without_a_prompt_take_no_messages() -> None:
     """Not a VCR test: local live-session objects refuse with no model request."""
     host = PluginHost[None](name='peer', console=Console(file=io.StringIO()), settings={})
-    for session in (LiveRuntime(live_id='x', host=host, running=lambda: False), HostSession(host)):
-        with pytest.raises(RuntimeError, match=NO_MESSAGES):
-            session.send_message('hi', sender='bob')
+    with pytest.raises(RuntimeError, match=NO_MESSAGES):
+        LiveRuntime(live_id='x', host=host).send_message('hi', sender='bob')
 
 
 def test_a_full_queue_refuses_more() -> None:

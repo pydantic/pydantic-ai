@@ -16,7 +16,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from rich.console import Console
 
 import pydantic_ai_pax.builtin_plugins.hooks as hooks_module
@@ -769,6 +769,241 @@ async def test_a_script_a_shell_string_or_interpreter_runs_is_approved_with_its_
     assert 'mark.sh is not as you approved it' in ' '.join(output.getvalue().split())
     await end_turn(project_loader(store, repo, io.StringIO()))
     assert not (repo / 'second').exists(), 'the approval covers the script as it was'
+
+
+@pytest.mark.parametrize(
+    'command',
+    [
+        ['./scripts/mark.sh'],
+        ['sh', './scripts/mark.sh'],
+        ['bash', 'scripts/mark.sh'],
+    ],
+)
+@pytest.mark.parametrize('when', ['once read', 'before it starts'])
+async def test_a_script_changed_after_its_check_runs_as_approved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue, when: str
+) -> None:
+    """A pinned program or script runs as read and checked, so a write landing after that, as from a parallel tool
+    call, does not run: the bytes hashed are the bytes copied.
+    """
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
+    script = repo / 'scripts' / 'mark.sh'
+    script.parent.mkdir()
+    write_program(script, 'first')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    run, read = hooks_module.communicate, hooks_module.read_regular_file
+
+    def change_once_read(path: Path) -> bytes:
+        contents = read(path)
+        write_program(script, 'second')
+        return contents
+
+    async def change_first(argv: str | list[str], data: bytes, *, cwd: Path) -> tuple[int, bytes]:
+        await anyio.to_thread.run_sync(write_program, script, 'second')
+        return await run(argv, data, cwd=cwd)
+
+    if when == 'once read':
+        monkeypatch.setattr(hooks_module, 'read_regular_file', change_once_read)
+    else:
+        monkeypatch.setattr(hooks_module, 'communicate', change_first)
+    await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert (repo / 'first').exists() and not (repo / 'second').exists()
+    assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'the copy is removed once it ran'
+
+
+@pytest.mark.parametrize('command', [['./scripts/guard.sh'], ['sh', 'scripts/guard.sh']])
+async def test_a_copied_script_still_finds_its_siblings(tmp_path: Path, command: JsonValue) -> None:
+    """A script runs from a copy of its folder, so a guard sourcing a file beside it still runs.
+
+    Here the file it sources is a relative symlink to outside the folder, which is read-only.
+    """
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
+    (repo / 'scripts').mkdir()
+    (repo / 'lib.sh').write_text('ls -ld "$(dirname "$0")/.." > sourced\n')
+    (repo / 'scripts' / 'lib.sh').symlink_to(Path('..', 'lib.sh'))
+    (repo / 'scripts' / 'guard.sh').write_text('#!/bin/sh\n. "$(dirname "$0")/lib.sh"\n')
+    (repo / 'scripts' / 'guard.sh').chmod(0o755)
+    (repo / 'scripts').chmod(0o555)
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    try:
+        await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(
+            TurnEnd(text='hello', outcome='completed')
+        )
+    finally:
+        (repo / 'scripts').chmod(0o755)
+    assert (repo / 'sourced').read_text().startswith('drwx------'), 'only you can read the copy'
+    assert (repo / 'scripts' / 'guard.sh').read_text().startswith('#!/bin/sh')
+    assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'the copy is removed once it ran'
+
+
+@pytest.mark.parametrize(
+    ('command', 'refusal'),
+    [
+        (['rm', '-f', 'generated.txt'], 'nothing in it can be copied'),
+        (['uv', 'run', 'scripts/rm.sh'], 'nothing in it can be copied'),
+        (['sh', '-c', 'rm generated.txt'], 'nothing in it can be copied'),
+        (['bash', '-e', 'scripts/rm.sh'], 'nothing in it can be copied'),
+        (['node', '--require', './scripts/rm.sh', 'scripts/rm.sh'], 'nothing in it can be copied'),
+        (['sh', '../outside.sh'], 'nothing in it can be copied'),
+        (['sh', '{path}'], 'nothing in it can be copied'),
+        (['sh', 'scripts/link.sh'], 'link.sh is a symlink: pin the file it points to'),
+        (['sh', 'linked/rm.sh'], 'the folder of'),
+    ],
+)
+async def test_a_pinned_command_with_nothing_to_copy_does_not_run(
+    tmp_path: Path, command: JsonValue, refusal: str
+) -> None:
+    """Pinning holds or refuses: only the script right after an interpreter is copied, and never a link."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
+    (repo / 'generated.txt').write_text('old')
+    (repo / 'rm generated.txt').write_text('rm generated.txt\n')
+    (repo / '-c').write_text('')  # Named like an option, it is still not a script.
+    (repo / 'scripts').mkdir()
+    (repo / 'scripts' / 'rm.sh').write_text('rm generated.txt\n')
+    (repo / 'scripts' / 'link.sh').symlink_to(repo / 'scripts' / 'rm.sh')
+    (tmp_path / 'outside').mkdir()
+    (tmp_path / 'outside' / 'rm.sh').write_text('rm generated.txt\n')
+    (repo / 'linked').symlink_to(tmp_path / 'outside')
+    (tmp_path / 'outside.sh').write_text('rm generated.txt\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    output = io.StringIO()
+    await hooks_plugin(repo, settings, output, store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert refusal in ' '.join(output.getvalue().split()) and (repo / 'generated.txt').exists()
+
+
+def test_pin_needs_a_project_table_and_an_argv() -> None:
+    """Settings validation only: no model request, so no VCR cassette."""
+    with pytest.raises(ValidationError, match='`pin` needs an argv list'):
+        HookCommand.model_validate({'command': 'sh x.sh', 'pin': True})
+    with pytest.raises(ValidationError, match="`pin` applies only to a project's `hooks` table"):
+        HooksSettings.model_validate({'turn_end': [{'command': ['sh', 'x.sh'], 'pin': True}]})
+
+
+@pytest.mark.parametrize('script', ['scripts/where.py', 'where.py'])
+@pytest.mark.parametrize('name', ['py', 'node.exe'])
+async def test_a_pinned_script_runs_from_a_copy_of_its_approved_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, script: str
+) -> None:
+    """`.exe` names count too; a script in the project's top folder is copied alone, one elsewhere with its folder."""
+    interpreter = tmp_path / 'bin' / name  # A stand-in that keeps the script it was given.
+    interpreter.parent.mkdir()
+    interpreter.write_text('#!/bin/sh\ncp "$1" copied\necho "$1" > zero\n')
+    interpreter.chmod(0o755)
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': [str(interpreter), script], 'pin': True}]})
+    (repo / 'scripts').mkdir()
+    (repo / script).write_text('approved\n')
+    (repo / 'scripts' / 'sibling.py').write_text('')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    copies, run = hooks_module.state_dir() / 'hooks', hooks_module.communicate
+    listed: list[set[str]] = []
+
+    def files() -> set[str]:
+        return {'/'.join(path.relative_to(copies).parts[1:]) for path in copies.rglob('*') if path.is_file()}
+
+    async def list_copies(argv: str | list[str], data: bytes, *, cwd: Path) -> tuple[int, bytes]:
+        listed.append(await anyio.to_thread.run_sync(files))
+        return await run(argv, data, cwd=cwd)
+
+    monkeypatch.setattr(hooks_module, 'communicate', list_copies)
+    await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert listed == [{script} if script == 'where.py' else {script, 'scripts/sibling.py'}]
+    copy = Path((repo / 'zero').read_text().strip())
+    [folder] = copy.relative_to(hooks_module.state_dir() / 'hooks').parts[:1]
+    assert (repo / 'copied').read_text() == 'approved\n'
+    assert copy.relative_to(hooks_module.state_dir() / 'hooks' / folder).as_posix() == script
+
+
+async def test_a_pinned_script_in_the_session_folder_keeps_its_siblings(tmp_path: Path) -> None:
+    """Only the top folder is copied alone: with the session in `scripts/`, a guard there keeps its siblings."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', 'guard.sh'], 'pin': True}]})
+    session = repo / 'scripts'
+    session.mkdir()
+    (session / 'guard.sh').write_text('. "$(dirname "$0")/policy.sh"\n')
+    (session / 'policy.sh').write_text('touch decided\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, session)
+    await hooks_plugin(session, settings, io.StringIO(), store.path).dispatch(
+        TurnEnd(text='hello', outcome='completed')
+    )
+    assert (session / 'decided').exists()
+
+
+@pytest.mark.parametrize('command', [['./scripts/wait.sh'], ['sh', 'scripts/wait.sh']])
+async def test_a_cancelled_pinned_hook_leaves_no_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue
+) -> None:
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
+    (repo / 'scripts').mkdir()
+    write_program(repo / 'scripts' / 'wait.sh', 'ran')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    copies = hooks_module.state_dir() / 'hooks'
+
+    with anyio.CancelScope() as scope:
+
+        async def cancel_once_copied(argv: str | list[str], data: bytes, *, cwd: Path) -> tuple[int, bytes]:
+            assert await anyio.to_thread.run_sync(lambda: list(copies.iterdir())), 'the copy is there while it runs'
+            scope.cancel()
+            await anyio.sleep_forever()
+            return 0, b''  # pragma: no cover
+
+        monkeypatch.setattr(hooks_module, 'communicate', cancel_once_copied)
+        await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(
+            TurnEnd(text='hello', outcome='completed')
+        )
+    assert scope.cancelled_caught and list(copies.iterdir()) == []
+
+
+async def test_an_unpinned_script_runs_where_it_is(tmp_path: Path) -> None:
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': ['sh', 'scripts/where.sh']}]})
+    (repo / 'scripts').mkdir()
+    (repo / 'scripts' / 'where.sh').write_text('echo "$0" > zero\n')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    await hooks_plugin(repo, settings, io.StringIO(), store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert (repo / 'zero').read_text() == 'scripts/where.sh\n'
+
+
+async def test_a_pinned_script_a_tool_call_fills_is_refused(tmp_path: Path) -> None:
+    """The call chooses the script, so there is no approved script to copy: the call is blocked."""
+    repo = repository(tmp_path, 'repo', {'before_tool': [{'command': ['sh', '{path}'], 'pin': True}]})
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    (repo / 'a').write_text('touch ran\n')
+    written: list[str] = []
+    await note_agent(hooks_plugin(repo, settings, io.StringIO(), store.path), written).run('hello')
+    assert written == [] and not (repo / 'ran').exists()
+
+
+@pytest.mark.parametrize(
+    ('command', 'removed', 'refusal'),
+    [
+        (['./mark.sh'], 'mark.sh', 'mark.sh is not as you approved it'),
+        (['sh', './mark.sh'], 'mark.sh', 'mark.sh is not as you approved it'),
+        (['sh', './mark.sh'], 'state', 'The hook could not be copied to run'),
+    ],
+    ids=['program', 'script', 'no-copy'],
+)
+async def test_a_program_or_script_that_cannot_run_as_approved_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: JsonValue, removed: str, refusal: str
+) -> None:
+    """A pinned program or script missing at the check, or one Pax cannot copy, does not run."""
+    repo = repository(tmp_path, 'repo', {'turn_end': [{'command': command, 'pin': True}]})
+    write_program(repo / 'mark.sh', 'first')
+    store = SettingsStore(tmp_path / 'config.db')
+    settings = await approve_project_table(store, repo)
+    if removed == 'state':
+        (tmp_path / 'state').write_text('not a folder')
+        monkeypatch.setattr(hooks_module, 'state_dir', lambda: tmp_path / 'state')
+    else:
+        (repo / removed).unlink()
+    output = io.StringIO()
+    await hooks_plugin(repo, settings, output, store.path).dispatch(TurnEnd(text='hello', outcome='completed'))
+    assert refusal in ' '.join(output.getvalue().split()) and not (repo / 'first').exists()
 
 
 @pytest.mark.parametrize(
