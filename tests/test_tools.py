@@ -5182,6 +5182,7 @@ def test_from_schema_accepts_tool_options():
     assert bare.timeout is None
     assert bare.defer_loading is False
     assert bare.tool_kind is None
+    assert bare.annotations is None
     assert bare.durable is None
     assert bare.ui_visibility is None
     assert bare.include_return_schema is None
@@ -5197,6 +5198,8 @@ def test_from_schema_accepts_tool_options():
         metadata={'foo': 'bar'},
         timeout=1.5,
         defer_loading=True,
+        tool_kind='output',
+        annotations=ToolAnnotations(read_only=True),
         durable=True,
         ui_visibility='redacted',
         include_return_schema=False,
@@ -5207,6 +5210,8 @@ def test_from_schema_accepts_tool_options():
     assert tool.metadata == {'foo': 'bar'}
     assert tool.timeout == 1.5
     assert tool.defer_loading is True
+    assert tool.tool_kind == 'output'
+    assert tool.annotations == ToolAnnotations(read_only=True)
     assert tool.durable is True
     assert tool.ui_visibility == 'redacted'
     assert tool.include_return_schema is False

@@ -626,6 +626,7 @@ class Tool(Generic[ToolAgentDepsT]):
         timeout: float | None = None,
         defer_loading: bool = False,
         tool_kind: _messages.ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
         include_return_schema: bool | None = None,
@@ -652,19 +653,25 @@ class Tool(Generic[ToolAgentDepsT]):
                 arguments and try again, or [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] to report a
                 terminal failure the model should adapt to instead of retrying. Return `None` on success.
                 See [`ArgsValidatorFunc`][pydantic_ai.tools.ArgsValidatorFunc].
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
             max_retries: Maximum number of retries allowed for this tool, set to the agent default if `None`.
             prepare: custom method to prepare the tool definition for each step, return `None` to omit this
                 tool from a given step. This is useful if you want to customise a tool at call time,
                 or omit it completely from a step. See [`ToolPrepareFunc`][pydantic_ai.tools.ToolPrepareFunc].
             requires_approval: Whether this tool requires human-in-the-loop approval. Defaults to False.
-            metadata: Optional metadata for the tool, this is passed through to the tool definition.
-            timeout: Maximum time in seconds this tool may run per call; `None` uses the toolset's default.
+                See the [tools documentation](../deferred-tools.md#human-in-the-loop-tool-approval) for more info.
+            metadata: Optional metadata for the tool. This is not sent to the model but can be used for filtering and tool behavior customization.
+            timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
+                Defaults to None (no timeout).
             defer_loading: Whether to hide this tool until it's revealed by tool search, `load_capability`,
                 or another tool's `ToolReturn.tools`. Defaults to False.
                 See [Tool Search](../tools-advanced.md#tool-search) for more info.
-            tool_kind: Kind of the tool, sent to UI adapters via the tool definition.
+            tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
+                Its call and return parts are then promoted to the typed parts registered for the kind.
+                See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
                 outside its durable unit, in workflow code, and `True` keeps the engine's default placement.
                 Defaults to `None`, the engine's default placement.
@@ -703,6 +710,7 @@ class Tool(Generic[ToolAgentDepsT]):
             timeout=timeout,
             defer_loading=defer_loading,
             tool_kind=tool_kind,
+            annotations=annotations,
             durable=durable,
             ui_visibility=ui_visibility,
             include_return_schema=include_return_schema,
