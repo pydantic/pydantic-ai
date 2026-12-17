@@ -1141,7 +1141,7 @@ async def test_load_text_refuses_without_reading(authority_root: Path) -> None:
         await ws.load_text('missing.md')
 
 
-async def test_an_authority_of_override_without_configured_roots_still_works(authority_root: Path) -> None:
+async def test_an_authority_of_override_without_configured_roots_works_without_them(authority_root: Path) -> None:
     class OldStyle(WrapperWorkspace):
         # An override written before `configured_roots` existed.
         async def authority_of(self, path: str) -> Authority:  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -1152,13 +1152,9 @@ async def test_an_authority_of_override_without_configured_roots_still_works(aut
     loaded = await workspace.load_text('AGENTS.md')
     assert isinstance(loaded, LoadedText)
     assert loaded.source.authority == 'user'
-    # With configured roots, the workspace's layers decide, as the `AuthorityWorkspace` view used to.
-    library = authority_root.parent / 'skills'
-    library.mkdir()
-    (library / 'SKILL.md').write_text('skill')
-    loaded = await workspace.load_text(str(library / 'SKILL.md'), configured_roots=[str(library)])
-    assert isinstance(loaded, LoadedText)
-    assert loaded.source.authority == 'operator'
+    # Configured roots go to the override, which fails loudly rather than being skipped for a higher level.
+    with pytest.raises(TypeError, match='configured_roots'):
+        await workspace.load_text('AGENTS.md', configured_roots=[str(authority_root)])
 
 
 @posix_only

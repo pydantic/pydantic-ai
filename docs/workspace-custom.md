@@ -155,12 +155,21 @@ in one step. For configuration that only works at the operator's authority, such
 instructions or code the agent imports, pass `require='operator'`: a file below it comes back unread as a
 [`RefusedText`][pydantic_ai.workspaces.RefusedText] with a `reason`:
 
-```python {test="skip - needs a workspace with this file" lint="skip"}
-loaded = await workspace.load_text('.agents/reviewer.md', require='operator')
-if isinstance(loaded, RefusedText):
-    warnings.warn(loaded.reason)
-else:
-    part = MyDefinitionPart(content=loaded.text, source=loaded.source)
+```python {test="skip - needs a workspace with this file"}
+import warnings
+
+from pydantic_ai.workspaces import LocalWorkspaceBackend, RefusedText, Workspace
+
+
+async def load_reviewer(workspace: Workspace) -> str | None:
+    loaded = await workspace.load_text('.agents/reviewer.md', require='operator')
+    if isinstance(loaded, RefusedText):
+        warnings.warn(loaded.reason)
+        return None
+    return loaded.text  # send it with `loaded.source` as its source
+
+
+workspace = Workspace(LocalWorkspaceBackend('.'))
 ```
 
 - What a tool returns, such as a file `read_file` read, is tool output whatever the authority.
