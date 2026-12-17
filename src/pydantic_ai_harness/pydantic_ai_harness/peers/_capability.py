@@ -143,8 +143,8 @@ class Peers(AbstractCapability[AgentDepsT]):
                     '`Peers(handle=...)` names an `InMemoryPeerNetwork` member; a host connection has its own.'
                 )
             return self
-        # Only the in-memory network is joined here: `PeerConnection` has no `join`. A protocol for joinable
-        # networks waits until a second joinable network exists to shape it; adding one then is additive.
+        # Only the in-memory network is joined here: `PeerConnection` has no `join`. `LocalSocketPeerNetwork` is
+        # joined by the host, since its `join()` is an async context manager whose lifetime `for_agent` cannot own.
         return self._join(network, agent)
 
     def _join(self, network: InMemoryPeerNetwork, agent: AbstractAgent[AgentDepsT, object]) -> Peers[AgentDepsT]:

@@ -24,6 +24,7 @@ from anyio import CancelScope, fail_after
 from anyio.to_thread import run_sync
 from pydantic import Field, TypeAdapter, ValidationError
 
+from pydantic_ai._utils import gather
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.peers._inbox import LocalPeerInbox
 from pydantic_ai_harness.peers._types import (
@@ -150,7 +151,7 @@ def read_registration(record_path: Path, directory: Path) -> tuple[Record, int, 
         if not stat.S_ISREG(record_info.st_mode) or record_info.st_uid != os.geteuid() or record_info.st_mode & 0o077:
             return None
         record = RECORD.validate_json(record_path.read_bytes())
-    except (FileNotFoundError, ValidationError):
+    except (OSError, ValidationError):  # A record that vanished or cannot be read is not a member.
         return None
     if not _ID.fullmatch(record.id):
         return None
@@ -251,6 +252,8 @@ class _Member:
     record: Record
     inbox: LocalPeerInbox
     transport: _Transport
+    closed: bool = False
+    """Set when the peer leaves, so a connection still open then gets a refusal instead of the inbox."""
 
     def info(self) -> PeerInfo:
         return PeerInfo(
@@ -295,7 +298,7 @@ class _Member:
         sender = await run_sync(live_sender, self.directory, message.sender.id)
         reason = (
             'not a recipient'
-            if message.recipient != self.record.id
+            if message.recipient != self.record.id or self.closed
             else 'too long'
             if len(message.text.encode('utf-8')) > self.transport.max_message_bytes
             else 'unknown sender'
@@ -322,7 +325,7 @@ class _Connection(PeerConnection):
     async def peers(self) -> Sequence[PeerInfo]:
         transport = self.member.transport
         records = await run_sync(list, self.member.directory.glob('*.json'))
-        replies = await asyncio.gather(
+        replies = await gather(
             *(
                 probe_record(path, self.member.directory, transport.ping)
                 for path in records
@@ -498,6 +501,7 @@ class LocalSocketPeerNetwork:
             yield _Connection(member=member)
         finally:
             with CancelScope(shield=True):
+                member.closed = True
                 if server is not None:
                     server.close()
                     await server.wait_closed()

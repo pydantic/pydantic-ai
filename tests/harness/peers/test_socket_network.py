@@ -317,6 +317,31 @@ class TestLocalSocketPeerNetwork:
             with pytest.raises(LookupError):
                 await alice.send(DEAD_ID, 'hi', key='k', reply_to='x' * 110_000)
 
+    async def test_a_departing_peer_refuses_a_message_still_in_flight(
+        self, network: LocalSocketPeerNetwork, group: Path
+    ) -> None:
+        inbox = LocalPeerInbox()
+        replies: list[bytes] = []
+
+        async def late_send(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter, sender_id: str, recipient_id: str
+        ) -> None:
+            await anyio.sleep(0.05)  # real-wait: the peer leaves while this connection is still open
+            writer.write(send_frame(peer_message(recipient_id, sender_id)))
+            replies.append(await reader.readline())
+            writer.close()
+
+        async with network.join(handle='alice') as alice:
+            sender_id = next(p.stem for p in sockets(group))
+            async with network.join(handle='bob', inbox=inbox):
+                bob_id = await only_peer(alice)
+                reader, writer = await asyncio.open_unix_connection(str(group / f'{bob_id}.sock'))
+                late = asyncio.create_task(late_send(reader, writer, sender_id, bob_id))
+                await anyio.sleep(0.01)  # real-wait: the server accepts the connection before the peer leaves
+            await late
+        assert json.loads(replies[0])['delivery']['reason'] == 'not a recipient'
+        assert await inbox.pending() == []
+
     async def test_a_silent_holder_keeps_its_handle(self, group: Path) -> None:
         network = LocalSocketPeerNetwork(group, timeout=0.05)
         claim = group / f'{hashlib.sha256(b"alice").hexdigest()[:32]}.claim'
@@ -411,6 +436,18 @@ class TestStaleRegistrations:
         async with network.join(handle='alice') as alice:
             assert await alice.peers() == []
             assert len(names(group)) == 3 and not any(name.startswith(DEAD_ID) for name in names(group))
+
+    async def test_an_unreadable_record_is_skipped(
+        self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        write_record(group, DEAD_ID)
+
+        def unreadable(self: Path) -> bytes:
+            raise PermissionError
+
+        monkeypatch.setattr(Path, 'read_bytes', unreadable)
+        async with network.join(handle='alice') as alice:
+            assert await alice.peers() == []
 
     async def test_a_record_without_a_socket_is_removed(self, network: LocalSocketPeerNetwork, group: Path) -> None:
         write_record(group, DEAD_ID, claim=True)

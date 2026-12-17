@@ -81,7 +81,7 @@ connection = network.join(handle='alice', inbox=inbox, workspace='/work/api', ti
 alice = Agent('{{ anthropic:large }}', capabilities=[Peers(connection, inbox=inbox)])
 ```
 
-[InMemoryPeerNetwork][pydantic_ai_harness.peers.InMemoryPeerNetwork] is an in-process example, not a cross-process transport; [LocalSocketPeerNetwork][pydantic_ai_harness.peers.LocalSocketPeerNetwork] connects processes on one machine. Its members stay joined, and their handles taken, for the network's lifetime; to retire a session, set its inbox's `accepting` to `False`.
+[InMemoryPeerNetwork][pydantic_ai_harness.peers.InMemoryPeerNetwork] is an in-process example, not a cross-process transport. Its members stay joined, and their handles taken, for the network's lifetime; to retire a session, set its inbox's `accepting` to `False`.
 
 ### Across processes on one machine
 
