@@ -384,6 +384,25 @@ async def test_approval_needs_the_preview_to_still_hold(tmp_path: Path, reposito
     assert not pax_file(repository, 'feedback_testing.md').exists()
 
 
+async def test_approval_refuses_a_file_that_grew_past_the_limit(
+    tmp_path: Path, repository: Path, claude: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Exactly at the limit at preview time; after the append, a capped read still matches the preview.
+    monkeypatch.setattr(memory_import, 'MAX_CHARS', 200)
+    saved = pax_file(repository, 'MEMORY.md')
+    saved.parent.mkdir(parents=True)
+    saved.write_text('x' * 199 + '\n')
+    shell, _ = await session(tmp_path, repository)
+    try:
+        await shell.commands.execute_async('/memory import')
+        saved.write_text(saved.read_text() + '- appended after the preview\n')
+        with pytest.raises(ValueError, match=r"Pax's MEMORY\.md changed since the preview"):
+            await shell.commands.execute_async('/memory import approve')
+    finally:
+        await shell.loader.close('exit')
+    assert saved.read_text().endswith('- appended after the preview\n')
+
+
 async def test_a_write_that_loses_a_race_stops_the_import(
     tmp_path: Path, repository: Path, claude: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

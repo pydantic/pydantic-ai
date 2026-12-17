@@ -168,7 +168,9 @@ async def apply(found: Plan, *, store: FileMemoryStore, scope: str) -> str:
     versions: list[str | None] = []
     for change in found.changes:
         current = await store.read(f'{scope}/{change.name}', max_chars=MAX_CHARS)
-        if (None if current is None else current.content) != change.before:
+        # A capped read of a file that grew past the limit can still equal the preview.
+        grown = current is not None and current.truncated
+        if grown or (None if current is None else current.content) != change.before:
             raise ValueError(
                 f"Pax's {change.name} changed since the preview. Run /memory import to see it again. Nothing written."
             )
