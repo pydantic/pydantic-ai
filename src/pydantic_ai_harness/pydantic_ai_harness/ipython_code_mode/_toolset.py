@@ -13,14 +13,15 @@ from typing_extensions import TypedDict
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
 from pydantic_ai._tool_execution import NestedCallContent
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.function_signature import FunctionSignature
 from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, ToolReturnPart, UserContent
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
-from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness._code_tools import (
+    BLOCKED_CALL_REFUSAL,
+    RunEndingError,
     can_be_sandboxed,
     contains_multimodal,
     from_native_capability,
@@ -32,6 +33,7 @@ from pydantic_ai_harness._code_tools import (
     strictest_ui_visibility,
 )
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
+from pydantic_ai_harness.guardrails._exceptions import GuardrailError
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
 
 RUN_CODE_TOOL_NAME = 'run_code'
@@ -134,7 +136,7 @@ class _Cell:
     user_content: dict[str, tuple[str | None, str | list[UserContent]]] = field(
         default_factory=dict[str, tuple[str | None, str | list[UserContent]]]
     )
-    run_ending_error: UsageLimitExceeded | WorkspaceUnavailableError | None = None
+    run_ending_error: RunEndingError | None = None
 
     async def call_function(self, request: str) -> str:
         """Run the tool behind one function call from the kernel and return the JSON reply."""
@@ -146,6 +148,8 @@ class _Cell:
         name = call['name']
         if name not in self.tool.callable_defs:
             return json.dumps({'error': f'{name!r} is no longer an available function.'})
+        if isinstance(self.run_ending_error, GuardrailError):
+            return json.dumps({'error': f'RuntimeError: {BLOCKED_CALL_REFUSAL}'})
         if self.call_count >= self.max_tool_calls:
             return json.dumps(
                 {

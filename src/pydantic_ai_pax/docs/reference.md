@@ -136,7 +136,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.code_mode` | `true` | Fold tools into a `run_code` tool, running in the Monty sandbox or a local IPython kernel per `run.code_mode_backend`. Off, every tool is called natively. |
 | `run.code_mode_backend` | `monty` | Code mode runner: `monty` runs inside the Monty sandbox with eager execution; `ipython` runs full CPython in a persistent local IPython kernel (requires `pydantic-ai-pax[ipython]`). |
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
-| `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto asks before commands that delete, push, install, or reach the network, always asks before changes to Pax's own settings, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
+| `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto has a reviewer model check commands and asks before those it flags or that delete, push, install, or reach the network, always asks before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system-prompt edits them. |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
@@ -617,7 +617,15 @@ files are skipped with a diagnostic on stderr.
 
 Use `.env` for provider API keys and settings such as `PAX_MODEL` or
 `PAX_NO_SPLASH`. Existing environment variables take precedence, including empty
-values. Keep `.env` files containing credentials out of version control. For `pax acp`, a `.env` cannot set an unset `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, or `USERPROFILE`; its plugin folder follows these, so they must come from the launcher.
+values. Keep `.env` files containing credentials out of version control. For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher. Names match in any case. When a `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
+
+- `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, and `HOMEPATH`, which the plugin folder follows
+- `LOGFIRE_*` (including `LOGFIRE_TOKEN`), `OTEL_EXPORTER_*`, `AWS_ENDPOINT_URL*`, and any name ending in `_URL`, `_API_BASE`, or `_ENDPOINT`, such as `OPENAI_BASE_URL` or `PAX_BLEEDING_URL`, which choose where telemetry, model requests and downloads go, and the credentials they carry
+- any name ending in `_PROXY` (such as `HTTPS_PROXY` or `NO_PROXY`), `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSLKEYLOGFILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `AWS_CA_BUNDLE`, `DOCKER_HOST`, and `CONTAINER_HOST`
+- `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `GOOGLE_APPLICATION_CREDENTIALS`, and `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES`, whose files can name a program that supplies credentials
+- `CHROME_PATH`, `BROWSER`, `EDITOR`, `VISUAL`, `PATH`, `PATHEXT`, `SHELL`, `COMSPEC`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_EXEC_PATH`, `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_TEMPLATE_DIR`, `GIT_CONFIG*`, `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`, `DYLD_*`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHONPATH`, `PYTHONSTARTUP`, and `PYTHONHOME`, which choose programs and code Pax and the programs it starts run
+
+This includes variables Pax itself doesn't read, such as a `DATABASE_URL` that an `--agent` agent or an MCP server configuration reads. Set them in the editor's agent server configuration instead. The list covers the variables Pax knows to route requests or start programs; it does not make a folder's `.env` safe to load. To ignore a folder's `.env` entirely, set `PYTHON_DOTENV_DISABLED=1` in the editor's agent server configuration.
 
 ### Settings and commands
 
@@ -2965,7 +2973,7 @@ shows how to put a different one, a web form for instance, in its place.
 | Mode | File writes | Shell commands |
 |---|---|---|
 | `full` | run | run |
-| `auto` (default) | run | run, except commands that delete (`rm -rf`), push (`git push`), rewrite history (`git reset --hard`, `git clean`), use `sudo`, reach the network (`curl`, `ssh`, ...), or install packages |
+| `auto` (default) | run | run once a reviewer model clears them, except commands that delete (`rm -rf`), push (`git push`), rewrite history (`git reset --hard`, `git clean`), use `sudo`, reach the network (`curl`, `ssh`, ...), or install packages, which always ask |
 | `read-only` | ask | ask |
 
 A held call waits for your answer: the inline picker in the terminal, or an approval card in the web UI,
@@ -2984,7 +2992,14 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
 the coding tools' file writes and commands, plus the built-in `cdp_browser` and `browser` plugins holding their browser
-calls for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `web_search` plugin's, run as before. File tools
+calls for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `web_search` plugin's, run as before. In
+`auto`, the session reuses a harness [`ApprovalReviewer`](../../../docs/harness/approval-reviewer.md) for each review question.
+It uses the provider's small model when available, otherwise the session's model. It sees each command no rule decides, as the call the
+model made (the `run_code` cell, in code mode, when the command is written in it) with your prompt for the turn, but
+never tool results: it runs what it clears, and the rest asks you as above. A command you denied earlier, or one a
+cell computes, asks again; a command a cell runs while the model is still writing it is reviewed with the cell as
+written so far. A delegate's or fork's commands are reviewed for harm only, without your prompt. Every command
+follows the rule-based `auto` when the session's model can't review. Reviews count toward the session's cost. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
 `auto` and `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
@@ -2997,10 +3012,10 @@ sub-agent, or a delegation to `self` from an agent you supply (`pax --agent`), w
 per run rather than bound to the agent. The model is told to do the work itself instead. Outside `full` the model also gets no
 [`computer`](#computer-use-computer-use) tool.
 
-Outside `full`, a change to Pax's own settings always asks, and only you can approve it, one call at a time
+Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks, and only you can approve it, one call at a time
 (the question offers no **Approve for this session**): a file write to your
 [Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
-folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log` and `asyncio.log`, the last two with their rotated copies), to any `.pax/` or `.clai/` folder, to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
+folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log` and `asyncio.log`, the last two with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json` or its workspace registry under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
 `grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, and `pax sessions prune`; and `git config`,
@@ -4008,7 +4023,9 @@ treat it as your requests, `/rewind` doesn't count it as a turn, and session
 search doesn't index it. What you typed stays your prompt, including messages
 you typed while the model worked and text that starts with one of the harness's
 tags. A prompt Codex's compaction kept reaches the model as yours too, but as a
-copy of one already in the history, so `/rewind` doesn't count it as a turn. Pax's own note opens the history
+copy of one already in the history, so `/rewind` doesn't count it as a turn. A session
+an older Pax imported and continued, which saved that context as prompts, gets the
+same treatment when you resume it. Pax's own note opens the history
 saying it ran in the other agent, and another closes it saying it continues in
 Pax, whose tools and instructions now apply. These notes name the session or
 sub-agent only when its ID is a plain identifier. A Claude Code session keeps

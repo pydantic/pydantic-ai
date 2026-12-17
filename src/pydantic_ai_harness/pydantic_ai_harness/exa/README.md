@@ -94,7 +94,6 @@ page ends with `[... page text truncated at N characters]`. At the
 10,000-character API maximum Exa cannot return the extra character that reveals
 truncation, so no marker appears. `web_search` returns at most `max_results`
 results, even if Exa returns more.
-`num_results` is the deprecated name of `max_results` and still works, with a warning.
 
 A `web_search` query with no matches returns `No results found for {query!r}.`,
 which the model can relay to the user. An empty page or deep search answer, an
@@ -386,7 +385,7 @@ On Temporal an activity has 60 seconds by default, which `deep_search` can
 exceed. Give the tool calls longer with
 `TemporalDurability(toolset_activity_config={'exa_search': ActivityConfig(...)})`,
 keyed by the capability's `id`,
-as in [Temporal timeouts](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#harness-command-timeouts). `ExaAgent` polls its run in a capability
+as in [Temporal timeouts](https://pydantic.dev/docs/ai/harness/temporal/#harness-command-timeouts). `ExaAgent` polls its run in a capability
 activity, which takes the base `activity_config`, so set its
 `start_to_close_timeout` above `timeout`.
 
