@@ -131,7 +131,7 @@ def test_clai2_points_at_pax_then_runs_it(
     assert ran == [True]
     assert capsys.readouterr().err == (
         '`clai2` is now `pax`: install it with `uv tool install pydantic-ai-pax`. '
-        'The `clai2` and `pydantic-clai2` commands will be removed in a future release.\n'
+        'The `clai2` and `pydantic-clai2` commands will be removed with the Pydantic AI Harness 1.0 release.\n'
     )
 
 
