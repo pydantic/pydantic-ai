@@ -23,7 +23,7 @@ from typing_extensions import get_protocol_members
 
 from pydantic_ai._media_types import media_type_for_file_name
 from pydantic_ai._run_context import RunContext, get_current_run_context
-from pydantic_ai._telemetry import core_span_records_content, open_core_span
+from pydantic_ai._telemetry import core_span_records_content, open_core_span, traces_core_spans
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, BinaryContent
 
@@ -216,8 +216,9 @@ def _traced(
     ) -> Callable[Concatenate[_W, _P], Coroutine[Any, Any, _R]]:
         @functools.wraps(method)
         async def traced(self: _W, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+            # Uninstrumented, the call is just the method's: nothing about `self` is read.
             run = get_current_run_context()
-            if run is None or _IN_TRACED_CALL.get() or not self.attached:
+            if run is None or not traces_core_spans(run) or _IN_TRACED_CALL.get() or not self.attached:
                 return await method(self, *args, **kwargs)
             return await _call_in_span(
                 self, operation, run, functools.partial(method, self, *args, **kwargs), args, kwargs
@@ -612,12 +613,12 @@ class Workspace(WorkspaceBackend):
             return
         # A subclass that overrides an operation, such as a wrapper that calls `self.wrapped` instead of `super()`,
         # still opens the call's one span, so what it calls in turn nests under it instead of showing as calls of
-        # their own.
-        # Checked on the class as resolved, so an override a mixin brings in, or one a decorator wrapped, is covered.
+        # their own. Only a plain `async def` is wrapped, here or from a mixin: any other form (a `staticmethod`,
+        # `classmethod`, callable object, or a sync function returning an awaitable) is left exactly as it is, and
+        # the layers it calls trace the call.
         for operation in _TRACED_OPERATIONS:
-            # Read without binding: a `staticmethod`, `classmethod` or callable object isn't a function, and is left as is.
             method = inspect.getattr_static(cls, operation, None)
-            if inspect.isfunction(method) and method not in _TRACED_METHODS:
+            if inspect.isfunction(method) and inspect.iscoroutinefunction(method) and method not in _TRACED_METHODS:
                 setattr(cls, operation, _traced(operation)(cast(Any, method)))
 
     @property

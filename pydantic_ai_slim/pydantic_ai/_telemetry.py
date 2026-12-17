@@ -48,6 +48,7 @@ __all__ = (
     'bind_run_span',
     'bind_tool_call_span',
     'core_span_records_content',
+    'traces_core_spans',
     'current_run_span',
     'open_core_span',
 )
@@ -229,6 +230,11 @@ def open_core_span(
     """
     with _open_span(_traced_run_of(ctx), name, attributes=None, content=content) as span:
         yield span
+
+
+def traces_core_spans(ctx: RunContext[Any]) -> bool:
+    """Whether `open_core_span` on `ctx`'s run records a span: when it doesn't, there's nothing to prepare for one."""
+    return _traced_run_of(ctx) is not None
 
 
 def core_span_records_content(ctx: RunContext[Any]) -> bool:

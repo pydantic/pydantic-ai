@@ -6,8 +6,9 @@ provider response can show, so the runs use `TestModel`.
 
 from __future__ import annotations
 
+import inspect
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -227,35 +228,20 @@ class _NiceRun:
         return await cast(WrapperWorkspace, self).wrapped.run(['nice', *command], **kwargs)
 
 
-def _passed_through(method: Callable[..., Any]) -> Callable[..., Any]:
-    """A decorator that wraps an async override in a plain function, as a logging or retry decorator can."""
-
-    def call(*args: Any, **kwargs: Any) -> Any:
-        return method(*args, **kwargs)
-
-    return call
-
-
 class _MixedInWorkspace(_NiceRun, WrapperWorkspace):
     audit: Workspace
 
-    @_passed_through
     async def exists(self, path: str) -> bool:
         # The same name looked up in another workspace first: that path is not the call's.
         await self.audit.exists(path)
         return await self.wrapped.exists(path)
-
-    @staticmethod
-    async def realpath(path: str) -> str:  # pyright: ignore[reportIncompatibleMethodOverride]
-        """A static override is left as it is, and still works."""
-        return path
 
     async def read_bytes(self, path: str = 'status') -> bytes:
         return await self.wrapped.read_bytes(path)
 
 
 async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Path, instrumented: Instrumented) -> None:
-    """Overrides a mixin brings in, or a plain decorator wraps, are traced too.
+    """An `async def` override a mixin brings in is traced too.
 
     A command or path the span can't read without changing the call, an iterator or a default argument, records none.
     """
@@ -269,7 +255,6 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
         await workspace.run(['true'])
         await workspace.run(iter(['true']))  # pyright: ignore[reportArgumentType]
         await workspace.exists('status')
-        assert await workspace.realpath('status') == 'status'
         return (await workspace.read_bytes()).decode()
 
     (tmp_path / 'audit').mkdir()
@@ -285,6 +270,98 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
             {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 2},
         ]
     )
+
+
+async def _is_yes(path: str) -> bool:
+    return path == 'yes'
+
+
+def _passed_through(method: Callable[..., Any]) -> Callable[..., Any]:
+    """A decorator that wraps an async override in a plain function, as a logging or retry decorator can."""
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        return method(*args, **kwargs)
+
+    return call
+
+
+class _IsYes:
+    """A callable object, set as an override."""
+
+    async def __call__(self, path: str) -> bool:
+        return path == 'yes'
+
+
+class _PlainAsync(WrapperWorkspace):
+    async def exists(self, path: str) -> bool:
+        return path == 'yes'
+
+
+class _ExistsMixin:
+    async def exists(self, path: str) -> bool:
+        return path == 'yes'
+
+
+class _FromMixin(_ExistsMixin, WrapperWorkspace):
+    pass
+
+
+class _Static(WrapperWorkspace):
+    exists = staticmethod(_is_yes)  # pyright: ignore[reportAssignmentType]
+
+
+class _ClassMethod(WrapperWorkspace):
+    @classmethod
+    async def exists(cls, path: str) -> bool:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return path == 'yes'
+
+
+class _CallableObject(WrapperWorkspace):
+    exists = _IsYes()  # pyright: ignore[reportAssignmentType]
+
+
+class _Decorated(WrapperWorkspace):
+    @_passed_through
+    async def exists(self, path: str) -> bool:
+        return path == 'yes'
+
+
+class _SyncReturningAwaitable(WrapperWorkspace):
+    def exists(self, path: str) -> Awaitable[bool]:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return _is_yes(path)
+
+
+@pytest.mark.parametrize(
+    ('workspace_class', 'wrapped'),
+    [
+        (_PlainAsync, True),
+        (_FromMixin, True),
+        (_Static, False),
+        (_ClassMethod, False),
+        (_CallableObject, False),
+        (_Decorated, False),
+        (_SyncReturningAwaitable, False),
+    ],
+)
+async def test_every_override_form_works_uninstrumented(
+    workspace_class: type[WrapperWorkspace], wrapped: bool, tmp_path: Path
+) -> None:
+    """Only a plain `async def` override is wrapped; uninstrumented, every form answers as its own code does."""
+    override = inspect.getattr_static(workspace_class, 'exists')
+    assert (inspect.isfunction(override) and hasattr(override, '__wrapped__')) == wrapped
+    workspace = workspace_class(Workspace(LocalWorkspaceBackend(tmp_path)))
+    answers: list[bool] = []
+    agent = Agent(TestModel(call_tools=['check']))
+
+    @agent.tool
+    async def check(ctx: RunContext[object]) -> str:
+        answers.extend([await ctx.workspace.exists('yes'), await ctx.workspace.exists('no')])
+        return 'checked'
+
+    await agent.run('go', workspace=workspace)
+
+    assert answers == [True, False]
+    assert await workspace.exists('yes')
 
 
 class _UnreachableWorkingDir(LocalWorkspaceBackend):
