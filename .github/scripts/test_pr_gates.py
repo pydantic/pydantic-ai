@@ -4227,6 +4227,18 @@ def test_a_pull_request_that_changes_too_many_cooldown_files_is_refused() -> Non
         verdicts(github)
 
 
+def test_a_pusher_of_files_past_the_compare_budget_cannot_approve_them() -> None:
+    """Files that were never compared leave no known change, so every push counts: it excludes its pusher."""
+    pushes = [push(BRANCHED, HEAD, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(None, None, pushes=pushes)
+    github.files = [
+        ChangedFile(filename=f'.github/workflows/w{n}.yml', status='modified', patch=None)
+        for n in range(review_gates.MAX_TEXT_COMPARES + 1)
+    ]
+    github.compared = {(BRANCHED, HEAD): set(), (NO_COMMIT, BRANCHED): set()}
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
 @pytest.mark.parametrize(
     ('count', 'triggers'),
     [(review_gates.MAX_TEXT_COMPARES, False), (review_gates.MAX_TEXT_COMPARES + 1, True), (150, True)],

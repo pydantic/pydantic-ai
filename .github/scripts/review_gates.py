@@ -805,6 +805,7 @@ class _CooldownReads(Protocol):
     def file_text(self, path: str, ref: str) -> str | None: ...
     def renames(self, base: str, head: str) -> dict[str, str] | None: ...
     def merge_base(self, base: str, head: str) -> str: ...
+    def is_symlink(self, path: str, ref: str) -> bool: ...
 
 
 @dataclass
@@ -821,12 +822,22 @@ class _CachedReads:
     moves: dict[tuple[str, str], dict[str, str] | None] = field(
         default_factory=dict[tuple[str, str], dict[str, str] | None]
     )
+    links: dict[tuple[str, str], bool] = field(default_factory=dict[tuple[str, str], bool])
     size: int = 0
+
+    def _spend(self) -> None:
+        if len(self.texts) + len(self.moves) + len(self.links) >= MAX_COOLDOWN_READS:
+            raise GateError(f'The cooldown gate reads more than {MAX_COOLDOWN_READS} files of this branch.')
+
+    def is_symlink(self, path: str, ref: str) -> bool:
+        if (path, ref) not in self.links:
+            self._spend()
+            self.links[path, ref] = self.github.is_symlink(path, ref)
+        return self.links[path, ref]
 
     def file_text(self, path: str, ref: str) -> str | None:
         if (path, ref) not in self.texts:
-            if len(self.texts) + len(self.moves) >= MAX_COOLDOWN_READS:
-                raise GateError(f'The cooldown gate reads more than {MAX_COOLDOWN_READS} files of this branch.')
+            self._spend()
             text = self.github.file_text(path, ref)
             self.size += len(text or '')
             if self.size > MAX_COOLDOWN_BYTES:
@@ -842,8 +853,7 @@ class _CachedReads:
     def renames(self, base: str, head: str) -> dict[str, str] | None:
         """The path each file renamed between two commits had at `base`, by its path at `head`; `None`: not known."""
         if (base, head) not in self.moves:
-            if len(self.texts) + len(self.moves) >= MAX_COOLDOWN_READS:
-                raise GateError(f'The cooldown gate reads more than {MAX_COOLDOWN_READS} files of this branch.')
+            self._spend()
             self.moves[base, head] = self.github.renames_between(base, head)
         return self.moves[base, head]
 
@@ -1116,17 +1126,15 @@ def _cooldown_approvers(
     ]
 
 
-def _reject_symlinks(
-    github: ReviewGitHub, reads: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]
-) -> None:
+def _reject_symlinks(reads: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]) -> None:
     """Fail the gate for a changed cooldown file that is a symbolic link at the merge base or the head."""
+    merge_base = reads.merge_base(pull.base.sha, pull.head.sha)
     for file in files:
-        merge_base = reads.merge_base(pull.base.sha, pull.head.sha)
         for path, ref in (
             (file.filename, pull.head.sha),
             (file.previous_filename or file.filename, merge_base),
         ):
-            if github.is_symlink(path, ref):
+            if reads.is_symlink(path, ref):
                 raise GateError(
                     f'{path} is a symbolic link at {ref[:10]}, and uv reads its target, which this gate does not judge.'
                 )
@@ -1152,7 +1160,7 @@ def cooldown_exemption(
     mentioning, not_compared = _mentioning_paths(reads, pull, everything)
     if len(files) > MAX_COOLDOWN_FILES or len(mentioning) > MAX_COOLDOWN_FILES:
         raise GateError(f'More than {MAX_COOLDOWN_FILES} changed files set or mention a dependency cooldown.')
-    _reject_symlinks(github, reads, pull, files)
+    _reject_symlinks(reads, pull, files)
     widened, sources = _widened_directories(reads, pull, files)
     if not widened and not mentioning and not not_compared:
         return Verdict(summary=['No file adds or widens a dependency cooldown exemption.'])
@@ -1215,7 +1223,10 @@ def cooldown_exemption(
         """A push that touches none of the files the keys come from leaves every widened key as it was."""
         changed = github.changed_between(before, after)
         return (
-            changed is not None and not changed & sources_read and not _may_be_earlier_path(changed, files, mentioning)
+            not not_compared
+            and changed is not None
+            and not changed & sources_read
+            and not _may_be_earlier_path(changed, files, mentioning)
         )
 
     pushed = head_pushers(
