@@ -147,7 +147,9 @@ agent = Agent(
 ### Moving a foreground call to the background
 
 Pass a `RunningCalls` handle to `BackgroundTools(calls=...)` to inspect eligible foreground calls from outside the
-agent loop (for example, a terminal shortcut) and move one to the background without restarting it:
+agent loop (for example, a terminal shortcut) and move one to the background without restarting it. Pass `tools=[]`
+alongside `calls=...` to keep backgrounding strictly user-driven, without adding background instructions,
+auto-backgrounding marked tools, or exposing `run_in_background` arguments:
 
 ```python
 from pydantic_ai import Agent
@@ -162,12 +164,13 @@ for call in calls.live():
         calls.background(call)
 ```
 
-`calls.live()` returns a `RunningCall` snapshot (`call_id`, `tool_name`, `backgrounded`) for each running eligible
-foreground call and each call moved to the background that has not finished yet. Each snapshot carries its invocation
-identity, so passing a snapshot to `calls.background(call)` after a UI prompt automatically rejects a later call that
-reused the same ID. `calls.background(call)` returns `True` only on the first accepted request; unknown, completed,
-already-backgrounded, superseded, or ineligible calls (output tools, sequential tools or sequential runs, realtime sessions,
-durable runs, nested tool dispatches, and delegated sub-agent runs) return `False`. When the request wins, the
+`calls.live()` returns a `RunningCall` snapshot (`call_id`, `tool_name`, `backgrounded`, `run_id`) for each running
+eligible foreground call and each call moved to the background that has not finished yet. Entries are scoped by
+`(run_id, call_id)` so concurrent runs sharing one handle do not collide, and each snapshot carries its
+handle-and-invocation identity, so `calls.background(call)` rejects foreign handles and later calls that reused
+the same ID. `calls.background(call)` returns `True` only on the first accepted request; unknown, foreign,
+completed, already-backgrounded, superseded, or ineligible calls (output tools, sequential tools or sequential
+runs, realtime sessions, durable runs, and nested tool dispatches) return `False`. When the request wins, the
 same task is transferred to `ctx.in_flight`, the model receives the started receipt immediately, and the final
 result arrives once as a `BackgroundToolResultPart`.
 

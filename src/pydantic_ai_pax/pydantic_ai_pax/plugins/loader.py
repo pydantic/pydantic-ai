@@ -25,7 +25,6 @@ from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
-from pydantic_ai_harness.background_tools import RunningCalls
 from pydantic_ai_pax.commands import SESSION_PLUGINS_USAGE, Commands, added_plugin
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.features import CAPABILITY_REQUIREMENTS
@@ -217,7 +216,6 @@ class SessionPlugins(Generic[DepsT]):
         inputs: Callable[[], PromptInputs | None] = lambda: None,
         forks: Callable[[], tuple[ForkInfo, ...]] = tuple,
         title_state: Callable[[], TerminalTitleState | None] = lambda: None,
-        running_calls: Callable[[], RunningCalls | None] = lambda: None,
         live_id: str | None = None,
         default_model: Callable[[], Awaitable[Model | str | None]] | None = None,
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
@@ -345,7 +343,6 @@ class SessionPlugins(Generic[DepsT]):
             idle=idle,
             consoles=lambda: (session.live_session.host.console for session in self._process.sessions),
             title_state=title_state,
-            running_calls=running_calls,
         )
         """This session as `host.live` lists it to process-scoped plugins; it joins the process as it loads."""
 

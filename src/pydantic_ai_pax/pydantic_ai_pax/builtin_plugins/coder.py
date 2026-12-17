@@ -37,7 +37,6 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import Workspace
-from pydantic_ai_harness.background_tools import BackgroundTools, RunningCalls
 from pydantic_ai_harness.coder import MAX_IMAGE_SIDE, Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
@@ -65,9 +64,7 @@ from pydantic_ai_pax.plugins import (
     TurnEnd,
     TurnStart,
 )
-from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.plugins.process_plugins import LiveRuntime
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
     LocalBackend,
@@ -705,16 +702,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             capabilities.extend(
                 recall_capabilities(self.host, cross_model='conversation_search' in settings.model_fields_set)
             )
-        if self.host.can_wake and (calls := self._running_calls()) is not None:
-            capabilities.append(BackgroundTools[DepsT](calls=calls))
         return capabilities
-
-    def _running_calls(self) -> RunningCalls | None:
-        plugins = self.host.plugins
-        if isinstance(plugins, SessionPlugins):
-            live: LiveRuntime = plugins.live_session
-            return live.running_calls
-        return None
 
     async def _resolve_delegate_model(self, ctx: ModelResolutionContext[DepsT], name: str) -> Model | None:
         return await resolve_model_name(self.host.resolve_model, name)

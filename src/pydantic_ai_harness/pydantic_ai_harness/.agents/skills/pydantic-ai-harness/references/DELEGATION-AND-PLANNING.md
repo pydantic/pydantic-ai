@@ -639,6 +639,14 @@ annotation only counts if it checks it. `metadata={'background': 'optional'}` ad
 argument the model sets per call (your function never receives it; a tool with its own
 `run_in_background` parameter raises `UserError`).
 
+Pass `calls=RunningCalls()` (from `pydantic_ai_harness`) to let external code move a running foreground
+call to the background without restarting it; add `tools=[]` alongside `calls=...` for user-driven
+backgrounding only (no model instructions, automatic backgrounding, or `run_in_background` schema
+arguments). `calls.live()` returns `RunningCall` snapshots (`call_id`, `tool_name`, `backgrounded`,
+`run_id`) scoped by `(run_id, call_id)` across concurrent runs, and `calls.background(call)` returns
+`True` only on the first accepted request (`False` for stale, foreign-handle, finished,
+already-backgrounded, or ineligible calls).
+
 Gotchas:
 
 - `run_stream()`/`run_stream_sync()` wait for background tools but do not deliver results; use

@@ -8,7 +8,6 @@ from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
-from itertools import count
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 from weakref import WeakKeyDictionary
 
@@ -50,7 +49,6 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AbstractToolset, PreparedToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart, make_background_result
-from pydantic_ai_harness.sub_agents._toolset import delegation_depth
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities import WrapRunHandler, WrapToolExecuteHandler
@@ -149,6 +147,11 @@ def _dispatched_by_tool(ctx: RunContext[Any]) -> bool:
     return dispatcher is not None and dispatcher.tool_call_id is not None
 
 
+def _is_empty_tool_sequence(tools: ToolSelector[Any]) -> bool:
+    """Whether `tools` is an empty name sequence (`[]` or `()`), which selects no tools."""
+    return isinstance(tools, Sequence) and not isinstance(tools, str) and not tools
+
+
 def _marked_or_long_running(ctx: RunContext[Any], tool_def: ToolDefinition) -> bool:
     """The default selector: `metadata={'background': True}`, or `long_running=True` when the metadata is unset.
 
@@ -242,9 +245,7 @@ def _outcome_of_error(error: BaseException) -> _OutcomeLabel:
     return 'error'
 
 
-async def _execute_traced(
-    ctx: RunContext[Any], call: ToolCallPart, handler: WrapToolExecuteHandler, args: dict[str, Any]
-) -> Any:
+async def _execute_traced(ctx: RunContext[Any], call: ToolCallPart, action: Callable[[], Awaitable[Any]]) -> Any:
     """Run a background call under its own span, since its `execute_tool` span ended with the placeholder reply.
 
     The span goes under the run's span, as the call's span ends before the work does, and links to the call's
@@ -256,7 +257,7 @@ async def _execute_traced(
         f'background_tools execute {call.tool_name}', attributes=attributes, parent='run', link_tool_call=True
     ) as span:
         try:
-            result = await handler(args)
+            result = await action()
         except BaseException as error:
             span.set_attribute(_OUTCOME_ATTR, _outcome_of_error(error))
             if isinstance(error, (ApprovalRequired, CallDeferred)):
@@ -402,22 +403,33 @@ class RunningCall:
     call_id: str
     tool_name: str
     backgrounded: bool
-    _token: int = field(default=0, init=False, repr=False, compare=False)
+    run_id: str | None = None
+    _token: object = field(default=None, init=False, repr=False, compare=False)
 
 
 @dataclass
 class _TrackedCall:
     """One foreground call tracked by `RunningCalls`, raced against a request to move it to the background."""
 
+    run_id: str | None
     call_id: str
     tool_name: str
     scoped: ScopedTask[Any]
-    token: int
+    token: object = field(default_factory=object)
     request: asyncio.Event = field(default_factory=asyncio.Event)  # noqa: TID251
     backgrounded: bool = False
 
+    @property
+    def key(self) -> tuple[str | None, str]:
+        return (self.run_id, self.call_id)
+
     def snapshot(self) -> RunningCall:
-        call = RunningCall(call_id=self.call_id, tool_name=self.tool_name, backgrounded=self.backgrounded)
+        call = RunningCall(
+            call_id=self.call_id,
+            tool_name=self.tool_name,
+            backgrounded=self.backgrounded,
+            run_id=self.run_id,
+        )
         object.__setattr__(call, '_token', self.token)
         return call
 
@@ -426,35 +438,36 @@ class _CallRegistry:
     """Internal per-handle registry backing `RunningCalls`."""
 
     def __init__(self) -> None:
-        self.entries: dict[str, _TrackedCall] = {}
-        self.tokens = count(1)
+        self.entries: dict[tuple[str | None, str], _TrackedCall] = {}
 
-    def track(self, call: ToolCallPart, handler: WrapToolExecuteHandler, args: dict[str, Any]) -> _TrackedCall | None:
-        if call.tool_call_id in self.entries:
+    def track(
+        self, run_id: str | None, call: ToolCallPart, handler: WrapToolExecuteHandler, args: dict[str, Any]
+    ) -> _TrackedCall | None:
+        key = (run_id, call.tool_call_id)
+        if key in self.entries:
             return None
         scoped = ScopedTask(handler(args))
-        entry = _TrackedCall(
-            call_id=call.tool_call_id,
-            tool_name=call.tool_name,
-            scoped=scoped,
-            token=next(self.tokens),
-        )
-        self.entries[entry.call_id] = entry
+        entry = _TrackedCall(run_id=run_id, call_id=call.tool_call_id, tool_name=call.tool_name, scoped=scoped)
+        self.entries[key] = entry
         scoped.task.add_done_callback(lambda _: self.discard(entry))
         return entry
 
     def discard(self, entry: _TrackedCall) -> None:
-        if self.entries.get(entry.call_id) is entry:
-            del self.entries[entry.call_id]
+        if self.entries.get(entry.key) is entry:
+            del self.entries[entry.key]
 
 
 _CALL_REGISTRIES: WeakKeyDictionary[RunningCalls, _CallRegistry] = WeakKeyDictionary()
 
 
 def _track_call(
-    calls: RunningCalls, call: ToolCallPart, handler: WrapToolExecuteHandler, args: dict[str, Any]
+    calls: RunningCalls,
+    run_id: str | None,
+    call: ToolCallPart,
+    handler: WrapToolExecuteHandler,
+    args: dict[str, Any],
 ) -> _TrackedCall | None:
-    return _CALL_REGISTRIES[calls].track(call, handler, args)
+    return _CALL_REGISTRIES[calls].track(run_id, call, handler, args)
 
 
 def _untrack_call(calls: RunningCalls, entry: _TrackedCall) -> None:
@@ -462,10 +475,11 @@ def _untrack_call(calls: RunningCalls, entry: _TrackedCall) -> None:
 
 
 class RunningCalls:
-    """Handle for inspecting a run's eligible foreground tool calls and moving one to the background.
+    """Handle for inspecting eligible foreground tool calls and moving one to the background.
 
     Pass an instance to `BackgroundTools(calls=...)` so external code, such as a terminal shortcut,
-    can promote a running call to a background task without cancelling or restarting it.
+    can promote a running call to a background task without cancelling or restarting it. Entries are
+    scoped by `(run_id, call_id)` so concurrent runs sharing one handle stay isolated.
     """
 
     def __init__(self) -> None:
@@ -479,12 +493,13 @@ class RunningCalls:
     def background(self, call: RunningCall) -> bool:
         """Request that `call` move to the background; return `True` only on the first accepted request.
 
-        Returns `False` if `call` is unknown, already backgrounded, finished, or from a superseded invocation.
+        Returns `False` if `call` is unknown, from another `RunningCalls` handle, already backgrounded,
+        finished, or from a superseded invocation.
         """
         registry = _CALL_REGISTRIES[self]
-        entry = registry.entries.get(call.call_id)
+        entry = registry.entries.get((call.run_id, call.call_id))
         if (
-            entry is None or entry.backgrounded or entry.scoped.task.done() or entry.token != call._token  # pyright: ignore[reportPrivateUsage]
+            entry is None or entry.backgrounded or entry.scoped.task.done() or entry.token is not call._token  # pyright: ignore[reportPrivateUsage]
         ):
             return False
         entry.backgrounded = True
@@ -564,10 +579,15 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         merged = super().combine(capabilities)
         # Core only groups instances of the same capability class under one id.
         assert isinstance(merged, cls)
+        typed: list[BackgroundTools[AgentDepsT]] = []
+        for capability in capabilities:
+            assert isinstance(capability, cls)
+            typed.append(capability)
+        if all(_is_empty_tool_sequence(capability.tools) for capability in typed):
+            return replace(merged, tools=[])
 
         async def matches_any(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
-            for capability in capabilities:
-                assert isinstance(capability, cls)
+            for capability in typed:
                 if await matches_tool_selector(capability.tools, ctx, tool_def):
                     return True
             return False
@@ -606,8 +626,13 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     _warned_foreground: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run has warned that its tools run in the foreground, because it can't run them in the background."""
 
-    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None]:
-        return _instructions
+    @property
+    def _calls_only(self) -> bool:
+        """Whether only explicit `calls.background()` moves tools, with no automatic selection or prompt instructions."""
+        return self.calls is not None and _is_empty_tool_sequence(self.tools)
+
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None] | None:
+        return None if self._calls_only else _instructions
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # `before_node_run` and `after_node_run` only settle and deliver background outcomes, and no
@@ -618,8 +643,6 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         return self._realtime_uncalled_hooks_overriding(BackgroundTools)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> BackgroundTools[AgentDepsT]:
-        if self.calls is not None and delegation_depth() > 1:
-            return replace(self, calls=None)
         return replace(self)
 
     async def _background_mode(
@@ -632,7 +655,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition
     ) -> Literal['always', 'optional'] | None:
         """How `tool_def` is configured to run, whatever the run's parallel execution mode."""
-        if ctx.realtime or tool_def.sequential:
+        if self._calls_only or ctx.realtime or tool_def.sequential:
             return None
         if await matches_tool_selector(self.tools, ctx, tool_def):
             return 'always'
@@ -741,7 +764,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             if (
                 self.calls is not None
                 and self._can_background_live(ctx, tool_def)
-                and (entry := _track_call(self.calls, call, handler, args)) is not None
+                and (entry := _track_call(self.calls, ctx.run_id, call, handler, args)) is not None
             ):
                 return await self._run_with_background_handle(ctx, call, args, handler, entry)
             return await handler(args)
@@ -797,9 +820,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         while work_id in self._works:
             repeats += 1
             work_id = f'{task_id}#{repeats}'
-        execute: Callable[[], Awaitable[Any]] = (
-            adopted.scoped.result if adopted is not None else partial(_execute_traced, ctx, call, handler, args)
-        )
+        action: Callable[[], Awaitable[Any]] = adopted.scoped.result if adopted is not None else partial(handler, args)
+        execute = partial(_execute_traced, ctx, call, action)
         run = self._background_run(ctx, call, execute, dispatched, work_id)
         work = ctx.in_flight.start(run, kind=_KIND, name=tool_name, id=work_id, on_end='drain')
         if adopted is not None:

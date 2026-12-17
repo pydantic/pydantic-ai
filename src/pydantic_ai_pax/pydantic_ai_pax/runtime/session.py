@@ -65,6 +65,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
+from pydantic_ai_harness.background_tools import BackgroundTools, RunningCalls
 from pydantic_ai_harness.compaction import ClampOversizedMessages
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
@@ -1461,6 +1462,7 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.shell_jobs: ShellJobWatcher | None = None
+        self.running_calls: Callable[[], RunningCalls | None] = lambda: None
         self.peer_input = PeerInput[DepsT]()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
@@ -2724,13 +2726,18 @@ class Session(Generic[DepsT, OutputT]):
             self.peer_input.pending.clear()
             logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
         if self.reads_peer_input:
-            # Before the workspace, so a sandbox plugin listed earlier still supplies it.
-            capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
-            if self.shell_jobs is not None:
-                capabilities.append(self.shell_jobs.reports())
-            if self.usage_limits is not None:
-                capabilities.append(_FallbackWrapUp[DepsT]())
+            self._append_prompt_capabilities(capabilities, before_workspace=before_workspace)
         return run_model, override_models or session_models, capabilities, workspace
+
+    def _append_prompt_capabilities(self, capabilities: list[AgentCapability[DepsT]], *, before_workspace: int) -> None:
+        # Before the workspace, so a sandbox plugin listed earlier still supplies it.
+        capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
+        if self.shell_jobs is not None:
+            capabilities.append(self.shell_jobs.reports())
+        if (calls := self.running_calls()) is not None:
+            capabilities.append(BackgroundTools[DepsT](tools=[], calls=calls, id=None))
+        if self.usage_limits is not None:
+            capabilities.append(_FallbackWrapUp[DepsT]())
 
     async def _save_running_turn(
         self, *, run_id: str, text: str | None, previous: Sequence[ModelMessage], submitted: Sequence[ModelMessage]

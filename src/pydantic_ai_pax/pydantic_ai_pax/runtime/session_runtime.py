@@ -585,7 +585,6 @@ def create_shell(
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
         title_state=lambda: shell.terminal.title_state if shell.terminal is not None else None,
-        running_calls=(lambda: None) if headless else (lambda: shell.tasks.calls if shell.can_wake else None),
     )
     footer = _ConversationFooter(
         status=status,
@@ -686,6 +685,8 @@ def create_shell(
     sessions.on_resume = show_resumed
     sessions.show_live = shell.show_live
     shell.session.claim = lambda conversation_id: process.live.claim(conversation_id, holder=shell.live_session)
+    if not headless:
+        shell.session.running_calls = lambda: shell.tasks.calls if shell.can_wake else None
     _go_live(shell, transcript=transcript, headless=headless, settings_for=settings_for)
     return shell
 

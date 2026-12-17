@@ -2,7 +2,7 @@
 
 import asyncio
 import io
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from pathlib import Path
 from typing import Literal
 
@@ -14,19 +14,19 @@ from rich.console import Console
 from termflow.tui.keys import Key
 from termflow.tui.menu import MenuResult
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, FunctionToolset, ToolAnnotations
+from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.background_tools import BackgroundTools, RunningCall, RunningCalls
-from pydantic_ai_harness.sub_agents import DelegationTask
-from pydantic_ai_pax.app import open_stock_agent
+from pydantic_ai_harness.sub_agents import DelegationTask, SubAgents
+from pydantic_ai_pax.app import create_stock_agent, open_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
-from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart, TurnStart, prepare_plugin
-from pydantic_ai_pax.plugins.loader import SessionPlugins
+from pydantic_ai_pax.plugins import PluginHost, TurnStart, prepare_plugin
 from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.tasks import BackgroundCandidate, PickerRequest, Tasks
@@ -88,43 +88,8 @@ def _tasks_with(calls: RunningCalls | None = None, *, request_picker: bool | Non
     return ui, picker_calls
 
 
-async def test_coder_plugin_attaches_background_tools_only_when_interactive(tmp_path: Path) -> None:
-    calls = RunningCalls()
-    coder_decl = PluginSettings(
-        id='coder', factory='pydantic_ai_pax.builtin_plugins.coder', settings={'repo_context': False}
-    )
-
-    # Interactive loader (`can_wake=True` + `running_calls` provided): `BackgroundTools(calls=calls)` is bound.
-    interactive_loader = SessionPlugins[None](
-        store=SettingsStore(tmp_path / 'interactive.db'),
-        console=Console(file=io.StringIO()),
-        commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent()),
-        builtin=[coder_decl],
-        wake=lambda: True,
-        can_wake=lambda: True,
-        running_calls=lambda: calls,
-        workspace=lambda: tmp_path,
-    )
-    await interactive_loader.load('coder', reason='startup')
-    bg_calls = [cap.calls for cap in interactive_loader.run_capabilities() if isinstance(cap, BackgroundTools)]
-    assert bg_calls == [calls]
-    await interactive_loader.close('exit')
-
-    # Non-interactive loader (`can_wake=False` or headless `can_wake=None`): no `BackgroundTools`.
-    headless_loader = SessionPlugins[None](
-        store=SettingsStore(tmp_path / 'headless.db'),
-        console=Console(file=io.StringIO()),
-        commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent()),
-        builtin=[coder_decl],
-        workspace=lambda: tmp_path,
-    )
-    await headless_loader.load('coder', reason='startup')
-    assert not any(isinstance(cap, BackgroundTools) for cap in headless_loader.run_capabilities())
-    await headless_loader.close('exit')
-
-    # Standalone `PluginHost` without `SessionPlugins`: no `BackgroundTools`.
+async def test_coder_plugin_and_open_stock_agent_do_not_bind_background_tools(tmp_path: Path) -> None:
+    # `CoderPlugin` never binds `BackgroundTools` onto `StockAgent` (Pax attaches it per interactive run instead).
     standalone_host = PluginHost[None](
         name='coder',
         console=Console(file=io.StringIO()),
@@ -434,8 +399,8 @@ async def test_session_runtime_ctrl_b_backgrounds_running_tool_in_real_turn(
         load_plugins=False,
     )
     assert shell.tasks.calls is not None
-    # Bind `BackgroundTools(calls=shell.tasks.calls)` on the agent as `CoderPlugin` does in an interactive session.
-    shell.plugins = (BackgroundTools(calls=shell.tasks.calls),)
+    # Simulate an interactive `running_calls` hook on this non-TTY console test shell.
+    shell.session.running_calls = lambda: shell.tasks.calls
 
     if mode == 'picker':
         # Choose "Background all (2)" (third item: DOWN, DOWN, ENTER) when the mid-turn picker opens.
@@ -545,7 +510,6 @@ async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
     )
     assert shell.terminal is not None
     assert shell.tasks.calls is not None
-    shell.plugins = (BackgroundTools(calls=shell.tasks.calls),)
 
     notices_painted: list[str] = []
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
@@ -570,8 +534,12 @@ async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
                 await asyncio.wait_for(notice_painted.wait(), timeout=READINESS_WAIT_TIMEOUT)
                 assert editor.notice == 'Moved `slow_a` to background.'
                 assert 'Moved `slow_a` to background.' in notices_painted
-                assert RunningCall('call_a', 'slow_a', True) in shell.tasks.calls.live()
-                assert RunningCall('call_b', 'slow_b', False) in shell.tasks.calls.live()
+                live = shell.tasks.calls.live()
+                assert all(isinstance(call.run_id, str) for call in live)
+                assert {(call.call_id, call.tool_name, call.backgrounded) for call in live} == {
+                    ('call_a', 'slow_a', True),
+                    ('call_b', 'slow_b', False),
+                }
             else:
                 assert all(not call.backgrounded for call in shell.tasks.calls.live())
 
@@ -583,14 +551,14 @@ async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
                 assert all(not notice for notice in notices_painted)
 
 
-async def test_create_shell_interactive_vs_headless_coder_background_tools(tmp_path: Path) -> None:
+async def test_create_shell_interactive_vs_headless_background_tools(tmp_path: Path) -> None:
     coder_decl = PluginSettings(
         id='coder', factory='pydantic_ai_pax.builtin_plugins.coder', settings={'repo_context': False}
     )
 
-    # Interactive TTY shell (`headless=False`, `force_terminal=True`): `coder` binds `BackgroundTools(calls=...)`.
+    # Interactive TTY shell (`headless=False`, `force_terminal=True`): `_bind_prompt` adds calls-only `BackgroundTools`.
     interactive_shell = create_shell(
-        Agent(),
+        create_stock_agent(),
         deps=None,
         plugins=(),
         usage_limits=None,
@@ -603,14 +571,17 @@ async def test_create_shell_interactive_vs_headless_coder_background_tools(tmp_p
         headless=False,
     )
     await interactive_shell.loader.load('coder', reason='startup')
-    assert [cap.calls for cap in interactive_shell.loader.run_capabilities() if isinstance(cap, BackgroundTools)] == [
-        interactive_shell.tasks.calls
+    assert not any(isinstance(cap, BackgroundTools) for cap in interactive_shell.loader.run_capabilities())
+    _, _, bound_caps, _ = await interactive_shell.session._bind_prompt('hi', ())  # pyright: ignore[reportPrivateUsage]
+    bg_info = [
+        (cap.calls, cap.id, cap.get_instructions() is None) for cap in bound_caps if isinstance(cap, BackgroundTools)
     ]
+    assert bg_info == [(interactive_shell.tasks.calls, None, True)]
     await interactive_shell.close('exit')
 
     # Non-TTY line-mode shell (`force_terminal=False`): `can_wake` is False, so no `BackgroundTools`.
     line_shell = create_shell(
-        Agent(),
+        create_stock_agent(),
         deps=None,
         plugins=(),
         usage_limits=None,
@@ -624,13 +595,13 @@ async def test_create_shell_interactive_vs_headless_coder_background_tools(tmp_p
     )
     await line_shell.loader.load('coder', reason='startup')
     assert line_shell.can_wake is False
-    assert line_shell.loader.live_session.running_calls is None
-    assert not any(isinstance(cap, BackgroundTools) for cap in line_shell.loader.run_capabilities())
+    _, _, line_caps, _ = await line_shell.session._bind_prompt('hi', ())  # pyright: ignore[reportPrivateUsage]
+    assert not any(isinstance(cap, BackgroundTools) for cap in line_caps)
     await line_shell.close('exit')
 
-    # Headless shell (`headless=True`): `coder` binds no `BackgroundTools` and `running_calls` is None.
+    # Headless shell (`headless=True`): no `BackgroundTools`.
     headless_shell = create_shell(
-        Agent(),
+        create_stock_agent(),
         deps=None,
         plugins=(),
         usage_limits=None,
@@ -643,9 +614,190 @@ async def test_create_shell_interactive_vs_headless_coder_background_tools(tmp_p
         headless=True,
     )
     await headless_shell.loader.load('coder', reason='startup')
-    assert headless_shell.loader.live_session.running_calls is None
-    assert not any(isinstance(cap, BackgroundTools) for cap in headless_shell.loader.run_capabilities())
+    _, _, headless_caps, _ = await headless_shell.session._bind_prompt('hi', ())  # pyright: ignore[reportPrivateUsage]
+    assert not any(isinstance(cap, BackgroundTools) for cap in headless_caps)
     await headless_shell.close('exit')
+
+
+async def test_stock_interactive_turn_instructions_and_tools_unchanged_by_background_tools(tmp_path: Path) -> None:
+    toolset: FunctionToolset[None] = FunctionToolset()
+
+    @toolset.tool_plain(metadata={'background': True})
+    async def marked() -> str:
+        return 'marked-fg'
+
+    @toolset.tool_plain(annotations=ToolAnnotations(long_running=True))
+    async def long_tool() -> str:
+        return 'long-fg'
+
+    @toolset.tool_plain(metadata={'background': 'optional'})
+    async def opt_tool() -> str:
+        return 'opt-fg'
+
+    def _build_model(
+        captured_instructions: list[str | None],
+        captured_tools: list[list[ToolDefinition]],
+        returns_seen: list[Mapping[str, object]],
+    ) -> FunctionModel:
+        async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            captured_instructions.append(info.instructions)
+            captured_tools.append(list(info.function_tools))
+            returns = {
+                part.tool_name: part.content
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            }
+            if returns:
+                returns_seen.append(returns)
+                yield 'done'
+                return
+            yield {
+                0: DeltaToolCall(name='marked', json_args='{}', tool_call_id='c1'),
+                1: DeltaToolCall(name='long_tool', json_args='{}', tool_call_id='c2'),
+                2: DeltaToolCall(name='opt_tool', json_args='{}', tool_call_id='c3'),
+            }
+
+        return FunctionModel(stream_function=stream_fn)
+
+    test_plugin = Capability[None](toolsets=[toolset], id='test_tools')
+    with_bg_instructions: list[str | None] = []
+    with_bg_tools: list[list[ToolDefinition]] = []
+    with_bg_returns: list[Mapping[str, object]] = []
+    agent_with = create_stock_agent(_build_model(with_bg_instructions, with_bg_tools, with_bg_returns))
+
+    shell_with = create_shell(
+        agent_with,
+        deps=None,
+        plugins=(test_plugin,),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'with.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+    )
+
+    without_bg_instructions: list[str | None] = []
+    without_bg_tools: list[list[ToolDefinition]] = []
+    without_bg_returns: list[Mapping[str, object]] = []
+    agent_without = create_stock_agent(_build_model(without_bg_instructions, without_bg_tools, without_bg_returns))
+
+    shell_without = create_shell(
+        agent_without,
+        deps=None,
+        plugins=(test_plugin,),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'without.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+    )
+    shell_without.session.running_calls = lambda: None
+
+    async with shell_with.process, agent_with:
+        outcome_with = await shell_with.run_turn(TurnStart(text='go'))
+        assert outcome_with.outcome == 'completed', outcome_with.error
+    await shell_with.close('exit')
+
+    async with shell_without.process, agent_without:
+        outcome_without = await shell_without.run_turn(TurnStart(text='go'))
+        assert outcome_without.outcome == 'completed', outcome_without.error
+    await shell_without.close('exit')
+
+    # Interactive `BackgroundTools(tools=[], calls=...)` leaves instructions, tool schemas, and foreground runs unchanged.
+    assert with_bg_instructions == without_bg_instructions
+    assert with_bg_tools == without_bg_tools
+    assert with_bg_returns == [{'marked': 'marked-fg', 'long_tool': 'long-fg', 'opt_tool': 'opt-fg'}]
+    assert without_bg_returns == with_bg_returns
+
+
+async def test_interactive_stock_delegated_child_excluded_from_parent_running_calls(tmp_path: Path) -> None:
+    parent_saw_live: list[tuple[RunningCall, ...]] = []
+    child_saw_live: list[tuple[RunningCall, ...]] = []
+
+    def _decide(messages: list[ModelMessage]) -> tuple[str | None, DeltaToolCalls | None]:
+        returns = [
+            part.tool_name
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        if any(
+            'subtask' in str(part)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        ):
+            if 'leaf' in returns:
+                return 'child-done', None
+            return None, {0: DeltaToolCall(name='leaf', json_args='{}', tool_call_id='child_leaf')}
+        if 'delegate_task' in returns:
+            return 'parent-done', None
+        if 'top_tool' in returns:
+            return None, {
+                0: DeltaToolCall(
+                    name='delegate_task',
+                    json_args='{"agent_name": "self", "task": "subtask"}',
+                    tool_call_id='parent_delegate',
+                )
+            }
+        return None, {0: DeltaToolCall(name='top_tool', json_args='{}', tool_call_id='parent_top')}
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        text, tool_calls = _decide(messages)
+        if text is not None:
+            yield text
+        else:
+            assert tool_calls is not None
+            yield tool_calls
+
+    agent = create_stock_agent(FunctionModel(stream_function=stream_fn))
+    toolset: FunctionToolset[None] = FunctionToolset()
+
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(SubAgents(include_self=True), Capability[None](toolsets=[toolset])),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'deleg.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+    )
+    assert shell.tasks.calls is not None
+    calls = shell.tasks.calls
+
+    @toolset.tool_plain
+    async def top_tool() -> str:
+        parent_saw_live.append(calls.live())
+        return 'top-ok'
+
+    @toolset.tool_plain
+    async def leaf() -> str:
+        child_saw_live.append(calls.live())
+        return 'leaf-ok'
+
+    async with shell.process, agent:
+        outcome = await shell.run_turn(TurnStart(text='top'))
+        assert outcome.outcome == 'completed', outcome.error
+    await shell.close('exit')
+
+    # Parent foreground tool was tracked, while the delegated `self` child's `leaf` call never entered `calls`.
+    assert any(call.tool_name == 'top_tool' for snap in parent_saw_live for call in snap)
+    assert child_saw_live != []
+    assert all(call.tool_name != 'leaf' for snap in child_saw_live for call in snap)
+    assert calls.live() == ()
 
 
 async def test_second_ctrl_b_while_picker_pending_is_noop_through_terminal_chords(
@@ -706,7 +858,6 @@ async def test_second_ctrl_b_while_picker_pending_is_noop_through_terminal_chord
     )
     assert shell.terminal is not None
     assert shell.tasks.calls is not None
-    shell.plugins = (BackgroundTools(calls=shell.tasks.calls),)
 
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         async with shell.process, agent, shell.terminal._opened(shell):  # pyright: ignore[reportPrivateUsage]
@@ -824,7 +975,9 @@ async def test_picker_does_not_promote_replacement_when_call_id_is_reused(
 
         picker_continue.set()
         message = await asyncio.wait_for(picker_task, timeout=READINESS_WAIT_TIMEOUT)
-        assert calls.live() == (RunningCall('dup', 'dup_tool', False),)
+        [live_dup] = calls.live()
+        assert isinstance(live_dup.run_id, str)
+        assert live_dup == RunningCall('dup', 'dup_tool', False, run_id=live_dup.run_id)
         assert 'No foreground tasks' in message
 
         replacement_release.set()
