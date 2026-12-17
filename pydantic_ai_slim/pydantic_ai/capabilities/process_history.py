@@ -27,8 +27,8 @@ class ProcessHistory(AbstractCapability[AgentDepsT]):
     It runs its history processor as its
     [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] hook, once per request step: the
     processed messages are sent, and replace the run's message history. A
-    [realtime session](../realtime/capabilities.md#processing-seeded-history) runs it once over the history it's
-    seeded with, before it connects.
+    [realtime session](../realtime/capabilities.md#processing-seeded-history) runs it over the history it's seeded
+    with, before it connects, then after each exchange and as it closes, over what it records.
     """
 
     processor: HistoryProcessorFunc[AgentDepsT]
