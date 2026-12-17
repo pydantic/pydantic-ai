@@ -8,8 +8,8 @@ allowlist. The scan only parses source files. It finds two kinds of site:
 - a frame match: a comparison, `match` case, string method or regex over a frame tag, or a call to one of core's
   frame detectors. A frame tag is a literal naming a `pyai:` frame or the `<system>` voice tag, a tag renderer's
   result such as `open_tag(...)`, or a name holding one anywhere in the module: imported from core's framing
-  modules or read off one (`_framing.TOOL_RESULT_TAG`), assigned such a literal, a collection of them, a `register_tag` result or a renderer's result, or a loop
-  variable over a collection of tags.
+  modules or read off one (`_framing.TOOL_RESULT_TAG`), assigned such a literal, a collection of them, a
+  `register_tag` result or a renderer's result, or a loop variable over a collection of tags.
 
 It reads one module at a time, so a tag that reaches a comparison through another module's constant or a function's
 return value is not followed.
@@ -142,7 +142,7 @@ class _ModuleNames:
             self.tags |= found
 
     def _holds_tags(self, node: ast.expr) -> bool:
-        """A tag value, a name holding a tag, a tag read off a framing module, or a collection with one of those in it."""
+        """A tag value, a name holding one, a tag read off a framing module, or a collection of those."""
         if _is_tag_value(node) or (isinstance(node, ast.Name) and node.id in self.tags):
             return True
         if isinstance(node, ast.Attribute) and node.attr.isupper() and call_name(node.value) in self.framing_modules:
