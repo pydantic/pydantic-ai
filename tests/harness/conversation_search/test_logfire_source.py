@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -594,6 +595,12 @@ class TestLogfireHistorySource:
         with pytest.raises(UserError, match='backslash or control character'):
             LogfireHistorySource(FakeClient(), service_name='svc', conversation_ids=['c\\1'])
 
+    @pytest.mark.parametrize('conversation_ids', [[''], ['c1', ''], ['', 'c1', 'c2']])
+    def test_an_empty_conversation_id_is_refused(self, conversation_ids: list[str]) -> None:
+        # Runs without a conversation id record it as '', so allowing '' would allow all of them.
+        with pytest.raises(UserError, match='must not contain an empty conversation id'):
+            LogfireHistorySource(FakeClient(), service_name='svc', agents='all', conversation_ids=conversation_ids)
+
     def test_a_single_name_string_is_refused(self) -> None:
         with pytest.raises(TypeError, match=re.escape("use `['researcher']`")):
             LogfireHistorySource(FakeClient(), service_name='svc', agents='researcher')
@@ -830,3 +837,24 @@ class TestFromLogfireConfiguration:
         assert "service_name = 'support'" in client.calls[0][0]
         await LogfireHistorySource(client, service_name='svc', environment='dev').list_runs()
         assert client.environments[-1] == ['dev']
+
+    async def test_without_logfire_installed_names_the_extra(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(sys.modules, 'logfire', None)
+        source = LogfireHistorySource(agents='all')
+        with pytest.raises(UserError, match=re.escape('pip install "pydantic-ai-harness[logfire]"')):
+            await source.list_runs()
+
+    async def test_a_logfire_without_the_query_client_names_the_extra(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        instance = self._instance(service_name='support', api_key='pylf_v1_us_key')
+        monkeypatch.setitem(sys.modules, 'logfire.query_client', None)
+        source = LogfireHistorySource(logfire_instance=instance, agents='all')
+        with pytest.raises(UserError, match=r'`logfire` package \(5\.0 or later\)'):
+            await source.list_runs()
+
+    async def test_a_given_client_works_without_logfire_installed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(sys.modules, 'logfire', None)
+        client = FakeClient([{**_run(RUN, 'c1', [_user('alpha')]), 'start_timestamp': '2026-12-11T10:00:00Z'}])
+        source = LogfireHistorySource(client, service_name='svc', agents='all')
+        matches = await source.search('alpha', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        assert [m.run_id for m in matches] == [RUN]
+        assert client.environments and all(environment is None for environment in client.environments)

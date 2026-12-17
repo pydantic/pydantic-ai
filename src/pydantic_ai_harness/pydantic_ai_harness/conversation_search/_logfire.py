@@ -78,10 +78,22 @@ class _AsyncQueryClient(Protocol):
     ) -> Mapping[str, object]: ...  # pragma: no cover
 
 
-def _instance(instance: logfire.Logfire | None) -> logfire.Logfire:
-    import logfire
+_MISSING_LOGFIRE = (
+    '`LogfireHistorySource` needs the `logfire` package (5.0 or later) to read its configuration and query Logfire: '
+    'install the `logfire` extra with `pip install "pydantic-ai-harness[logfire]"` or '
+    '`uv add "pydantic-ai-harness[logfire]"`, or pass your own `client` with a `service_name`.'
+)
 
-    return instance or logfire.DEFAULT_LOGFIRE_INSTANCE
+
+def _instance(instance: logfire.Logfire | None) -> logfire.Logfire:
+    if instance is not None:
+        return instance
+    try:
+        import logfire
+    except ImportError as e:
+        raise UserError(_MISSING_LOGFIRE) from e
+
+    return logfire.DEFAULT_LOGFIRE_INSTANCE
 
 
 def _configured_service(instance: logfire.Logfire | None) -> str:
@@ -94,9 +106,12 @@ def _configured_environment(instance: logfire.Logfire | None) -> str | None:
 
 def _client_from_logfire(instance: logfire.Logfire | None) -> AsyncLogfireQueryClient:
     """A query client authenticated with the project API key the Logfire instance was configured with."""
-    from logfire.query_client import AsyncLogfireQueryClient
-
     config = _instance(instance).config
+    try:
+        from logfire.query_client import AsyncLogfireQueryClient
+    except ImportError as e:  # `logfire` before 5.0 has no `logfire.query_client`
+        raise UserError(_MISSING_LOGFIRE) from e
+
     api_key = config.api_key
     if not api_key:
         raise UserError(
@@ -348,6 +363,7 @@ class LogfireHistorySource:
                 its earlier runs. The searching agent is only known inside a search, so with `'self'` the
                 `list_runs` and `run_history` methods return `[]` when called directly.
             conversation_ids: Only these conversations are searched, when given. An empty collection searches nothing.
+                An empty conversation id is refused: runs without a conversation id record it as `''`.
             lookback: How far back to search.
             max_runs: The most runs read per search, one per conversation, those holding the most query words first.
                 Each is a whole conversation's history, so this bounds the work and memory a search takes.
@@ -367,18 +383,21 @@ class LogfireHistorySource:
             self._check_service(service_name)
         self._lookback = lookback
         self._max_runs = max_runs
-        conditions: list[str] = []
         self._agents = agents
         # Until `for_run` names the searching agent, a 'self' source searches no agent's runs.
         self._agent_names: list[str] | None = (
             None if agents == 'all' else [] if agents == 'self' else list(dict.fromkeys(agents))
         )
-        if conversation_ids is not None:
-            ids = sorted(set(conversation_ids))
-            conditions.append(
-                f"attributes->>'gen_ai.conversation.id' IN ({', '.join(map(_literal, ids))})" if ids else 'FALSE'
-            )
-        self._narrowing = conditions
+        self._narrowing = [] if conversation_ids is None else [self._conversation_condition(conversation_ids)]
+
+    @staticmethod
+    def _conversation_condition(conversation_ids: Collection[str]) -> str:
+        ids = sorted(set(conversation_ids))
+        if '' in ids:
+            # Instrumentation records a run without a conversation id as `''`, so allowing `''` would allow every such
+            # run in the service.
+            raise UserError('`conversation_ids` must not contain an empty conversation id.')
+        return f"attributes->>'gen_ai.conversation.id' IN ({', '.join(map(_literal, ids))})" if ids else 'FALSE'
 
     @staticmethod
     def _check_service(service_name: str) -> None:
@@ -456,11 +475,15 @@ class LogfireHistorySource:
 
     def _environments(self) -> list[str] | None:
         if self._environment is None:
-            configured = _configured_environment(self._logfire_instance)
             if self._client is not None and self._logfire_instance is None:
                 # A given client may read another project, so only an environment `logfire.configure()` set narrows
-                # it: having none says nothing about the runs there.
+                # it: having none says nothing about the runs there. Without `logfire` installed, none was set.
+                try:
+                    configured = _configured_environment(None)
+                except UserError:
+                    configured = None
                 return [configured] if configured else None
+            configured = _configured_environment(self._logfire_instance)
             # '' matches runs recorded with no environment, like this agent's own.
             return [configured or '']
         return [self._environment] if isinstance(self._environment, str) else list(self._environment)
