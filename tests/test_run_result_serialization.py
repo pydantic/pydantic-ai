@@ -594,12 +594,13 @@ def test_validation_schema_publishes_the_shape_the_validator_accepts() -> None:
     )
     # Matched against property and definition names, not the whole schema's text: a capability part kind another test
     # registers for the process, such as `shop.shop_state`, joins the message `$defs` and would match `_state` there.
-    # The private fields are matched as property names only: a definition name can carry its module path, such as
-    # `tests__test_state_parts__...`, and the fields' types are the definition names checked below.
+    # The private fields are matched as exact definition names: a definition name can carry its module path, such as
+    # `tests__test_state_parts__...`, which contains `_state`.
     published = [accepted, *validation.get('$defs', {}).values()]
     assert not [
         name for name in ('_state', '_new_message_index') for node in published if name in node.get('properties', {})
     ]
+    assert not {'_state', '_new_message_index'} & set(validation.get('$defs', {}))
     assert not [
         name
         for name in ('_AgentRunResult', 'GraphAgentState', 'ModelRequestParameters')
