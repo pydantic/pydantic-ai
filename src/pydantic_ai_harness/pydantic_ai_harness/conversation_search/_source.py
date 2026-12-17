@@ -163,11 +163,12 @@ class RunScope:
 class RunScopedHistorySource(Protocol):
     """A history source that narrows itself to the run that searches it.
 
-    Conversation search calls `for_run` before each search and searches the source it returns, so a source can
-    scope by what the run context knows (its agent, its tracing settings) without the application passing it.
+    Conversation search awaits `for_run` before each search and searches the source it returns, so a source can
+    scope by what the run context knows (its agent, its tracing settings, a lookup by its deps) without the
+    application passing it. `for_run` must be an `async def`.
     """
 
-    def for_run(self, ctx: RunContext[Any]) -> RunScope:
+    async def for_run(self, ctx: RunContext[Any]) -> RunScope:
         """Return the source to search for this run, and an optional notice for the model."""
         ...  # pragma: no cover
 

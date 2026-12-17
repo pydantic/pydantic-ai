@@ -480,6 +480,13 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         searchable = isinstance(source, SearchableHistorySource)
         if searchable:
             _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
+        if isinstance(source, RunScopedHistorySource) and not inspect.iscoroutinefunction(source.for_run):
+            # The protocol check only sees that a `for_run` attribute exists. Searching without the scope it would
+            # set could widen the search, so a source whose `for_run` isn't async is refused, not ignored.
+            raise UserError(
+                f'{type(source).__name__}.for_run must be an `async def` returning a `RunScope`, '
+                'as `RunScopedHistorySource` requires.'
+            )
         self._source = source
         self._max_scanned_messages = max_scanned_messages
         # One warning per instance, so a retrying model does not repeat it on every call. A
@@ -548,7 +555,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
 
         source = self._source
         if isinstance(source, RunScopedHistorySource):
-            scope = source.for_run(ctx)
+            scope = await source.for_run(ctx)
             result = await self._search_in(scope.source, query, run_id, conversation_id)
             return f'{scope.notice}\n\n{result}' if scope.notice else result
         return await self._search_in(source, query, run_id, conversation_id)

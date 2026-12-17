@@ -358,7 +358,7 @@ class LogfireHistorySource:
             return ['FALSE']
         return [f"attributes->>'gen_ai.agent.name' IN ({', '.join(map(_literal, names))})"]
 
-    def for_run(self, ctx: RunContext[Any]) -> RunScope:
+    async def for_run(self, ctx: RunContext[Any]) -> RunScope:
         """Narrow the source to the searching run: its agent's own runs, unless `agents` says otherwise.
 
         When the run isn't traced, or its traces leave out message content, the tool result says so: what this run

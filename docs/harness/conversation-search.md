@@ -231,7 +231,7 @@ The search still rejects over-long queries, refuses a conversation-scoped search
 
 A source counts as searchable when it has a `search` method, even if it also implements `HistorySource`.
 
-To scope a source by the run that searches it, such as to its agent's own history, also give it a `for_run(ctx)` method (the [`RunScopedHistorySource`][pydantic_ai_harness.conversation_search.RunScopedHistorySource] protocol). Conversation search calls it before each search with the run context, searches the source it returns in a [`RunScope`][pydantic_ai_harness.conversation_search.RunScope], and puts the scope's `notice`, if any, at the top of the result.
+To scope a source by the run that searches it, such as to its agent's own history, also give it an `async def for_run(ctx)` method (the [`RunScopedHistorySource`][pydantic_ai_harness.conversation_search.RunScopedHistorySource] protocol). Conversation search awaits it before each search with the run context, so it can look up the scope, such as a tenant's conversations from `ctx.deps`, searches the source it returns in a [`RunScope`][pydantic_ai_harness.conversation_search.RunScope], and puts the scope's `notice`, if any, at the top of the result.
 
 ## When the model searches
 

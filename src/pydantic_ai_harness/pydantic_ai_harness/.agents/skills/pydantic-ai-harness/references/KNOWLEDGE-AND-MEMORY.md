@@ -273,7 +273,7 @@ an environment set only via `OTEL_RESOURCE_ATTRIBUTES` isn't seen, so set it in 
 searched (by `name`, `'agent'` if unnamed); `agents='all'` or a list of names widens it (list old names after a
 rename). `conversation_ids` (an allowlist; empty searches nothing) narrows further; the model never chooses the scope.
 If the run isn't traced or `include_content=False`, the result starts with a note that it isn't being recorded. A
-custom source can scope itself per run the same way by implementing `RunScopedHistorySource.for_run(ctx)`. A Logfire
+custom source can scope itself per run the same way by implementing an async `RunScopedHistorySource.for_run(ctx)`. A Logfire
 key reads its whole project, so the key's project, not the source, is the boundary: use one project per tenant or pass each user's `conversation_ids`. The
 traces need message content (`include_content=True`, the default) and instrumentation version 3 or later. A run's
 span holds its history as it stood at the end, so messages compacted away within a run are not searchable; use
