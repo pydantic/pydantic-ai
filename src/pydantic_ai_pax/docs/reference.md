@@ -155,7 +155,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 
 | Variable | What it does |
 |---|---|
-| Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Commands Pax starts, such as the agent's shell commands, do not inherit them when they come from a `.env`, or are for a provider whose key Pax withholds. |
+| Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Commands the model starts, such as the agent's shell commands, do not inherit them when they come from a `.env`, or are for a provider whose key Pax withholds. |
 | `PAX_MODEL` | The model for every turn, above saved and project settings, below `-m` (falls back to `CLAI_MODEL`) |
 | `PAX_NO_SPLASH` | Any non-empty value, even `0`, skips the animated startup splash (falls back to `CLAI_NO_SPLASH`) |
 | `NO_COLOR` | Also skips the splash |
@@ -599,7 +599,7 @@ files are skipped with a diagnostic on stderr.
 
 Use `.env` for provider API keys and settings such as `PAX_MODEL` or
 `PAX_NO_SPLASH`. Existing environment variables take precedence, including empty
-values. Pax uses the values from a `.env` itself and does not pass them on: commands Pax starts (the agent's shell commands, `!` lines, IPython, Git hooks) don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of the providers Pax withholds. Keep `.env` files containing credentials out of version control. For `pax acp`, a `.env` cannot set an unset `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, or `USERPROFILE`; its plugin folder follows these, so they must come from the launcher.
+values. Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to the Git commands Pax runs on its own: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of the providers Pax withholds. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`. Keep `.env` files containing credentials out of version control. For `pax acp`, a `.env` cannot set an unset `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, or `USERPROFILE`; its plugin folder follows these, so they must come from the launcher.
 
 ### Settings and commands
 
