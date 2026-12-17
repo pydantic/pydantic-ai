@@ -5,7 +5,7 @@ the browser's question card both answer it; a typed answer denies the call with 
 plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` that asks it through
 harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
-`full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings always asks: see `protected_paths`.
+`full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks: see `protected_paths`.
 """
 
 import copy
@@ -66,7 +66,7 @@ from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETT
 from pydantic_ai_pax.config.managed import LoadedManaged
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
+from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir, state_dir
 from pydantic_ai_pax.plugins import PluginHost
 from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.runtime.live_registry import discovery_directories
@@ -86,7 +86,9 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
-PROTECTED = "This may change Pax's own settings or session records, which only you can approve."
+PROTECTED = (
+    "This may change Pax's own settings, session records, or the web orchestrator's state, which only you can approve."
+)
 """The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
 PROTECTED_REASONS = frozenset(
     {
@@ -165,7 +167,7 @@ ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
 
 
 def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged | None = None) -> tuple[str, ...]:
-    """Globs for Pax's own settings, which the agent may not change without asking outside `full`.
+    """Globs for Pax's own settings and the web orchestrator's state, which the agent may not change without asking outside `full`.
 
     The user's Pax folder (its settings database, credential files, and plugins folder) under its name and its
     name before the rename, the `store`'s settings database and plugins folder when they are elsewhere, as typed and
@@ -173,7 +175,10 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
     `.git/hooks/` and Git config files, including a submodule's, the files Pax keeps beside the `store`'s settings
     database (its saved conversations, plans, code mode's state, work logs, prompt history, and logs), and the folders
     `pax sessions` finds live processes through, each as written and resolved. With `managed`, so is the managed
-    settings file, which is root-owned anyway: this makes the agent ask instead of failing on `sudo`.
+    settings file, which is root-owned anyway: this makes the agent ask instead of failing on `sudo`. In Pax's state
+    folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, and the workspace
+    registry, which it acts on. Apart from `live/`, which the discovery folders above cover, the rest of that folder
+    stays open, as the checkouts of a cloned workspace are under it.
     """
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
@@ -182,6 +187,10 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
         directories += [store.plugins_dir, *(typed.parent / 'plugins' for typed in store.typed_paths)]
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
     directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
+    # Under both names, as for the config folder: the old name is a link to the new folder, or the user's own link.
+    state = state_dir()
+    for name in (DIRECTORY_NAME, LEGACY_DIRECTORY_NAME):
+        directories += [state.with_name(name) / 'orchestrator.json', state.with_name(name) / 'workspaces' / 'registry']
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
     directories += discovery_directories() or ()
     patterns = [form for directory in directories for form in _spellings(directory)]
@@ -439,11 +448,12 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
 
 
 def approval_action(request: PermissionRequest) -> Literal['command', 'write', 'tool']:
-    """The action label for the web UI approval card: `'tool'` for built-in tool-call holds, else `request.action`.
+    """The action label for the web UI approval card: `'tool'` for a tool-call hold, else `request.action`.
 
+    A plain call `Permissions` holds for a person only is a tool call too, so its card names the tool.
     Internal to built-ins, not part of the `pydantic_ai_pax.plugins` contract.
     """
-    return 'tool' if isinstance(request, _ToolCallRequest) else request.action
+    return 'tool' if isinstance(request, (_ToolCallRequest, PlainRequest)) else request.action
 
 
 def _tool_call_requests(requests: DeferredToolRequests) -> list[_ToolCallRequest]:
@@ -672,7 +682,7 @@ def without_interactive_handlers(
 def approval_question(request: PermissionRequest) -> AskUserRequest:
     """`request` as a question: approve once, approve for the session, or deny; a typed answer denies with it.
 
-    A change to Pax's own settings (`request.person_only`) is approved one call at a time, so it offers no
+    A change to Pax's own settings or the web orchestrator's state (`request.person_only`) is approved one call at a time, so it offers no
     approval for the session.
     """
     text = _question_text(request)
