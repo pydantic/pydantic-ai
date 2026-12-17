@@ -13804,7 +13804,7 @@ def test_application_unload_ui_payloads():
         ]
     )
 
-    # A client that sends them anyway is still read; `sanitize_messages` resets them before a run.
+    # A client that sends them anyway has them ignored on load.
     removal = [
         UIMessage(
             id='u1',
@@ -13822,14 +13822,13 @@ def test_application_unload_ui_payloads():
     reloaded = VercelAIAdapter.load_messages(removal)
     assert [
         part.reloadable for message in reloaded for part in message.parts if isinstance(part, CapabilityLoadDeltaPart)
-    ] == [False]
-    # A name that isn't a tool name doesn't survive loading.
+    ] == [None]
     assert [
         part.tools_removed
         for message in reloaded
         for part in message.parts
         if isinstance(part, ToolAvailabilityDeltaPart)
-    ] == [['look']]
+    ] == [[]]
 
 
 def test_compaction_ui_round_trip_and_sanitization():
