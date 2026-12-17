@@ -827,7 +827,7 @@ Any author-selected additional review must also have settled.
 
 ## After handback — watch until merge or close
 
-Keep watching the PR after you hand it back, until it merges or closes.
+Keep watching the PR after you hand it back, until it merges or closes, unless the instructions you run under hand the watch to another session, as below.
 Poll the PR's state, timeline, comments and reviews every 30 minutes.
 The merge queue can remove the PR after handback, and new reviews can still land.
 Handle a merge-queue removal as [Merge-queue removals](#merge-queue-removals) requires, then keep watching.
@@ -836,8 +836,8 @@ A push changes the head, so restart that loop on the new head.
 
 When the instructions you run under hand the PR's watch to another session at the merge bar, do not watch it yourself.
 Record a handoff in `branch-context`, report the PR at the bar, and end your session.
-The session that takes over resumes the PR from `branch-context` when a comment, a conflict or a merge-queue removal arrives.
+The session that takes over keeps this section's watch and resumes the PR from `branch-context` when an event needs work on it.
 
 This section exempts a non-interactive run that exits when it hands back.
 A pydanty run and a hosted review workflow are examples.
-If an interactive session ends before the PR merges or closes, its last report states that nothing watches the PR.
+If an interactive session ends before the PR merges or closes and no session took over its watch, its last report states that nothing watches the PR.
