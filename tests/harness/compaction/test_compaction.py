@@ -6230,6 +6230,52 @@ class TestStructuralFeaturesThroughAgent:
         assert _pinned_parts(result.all_messages()) == [durable]
         assert _pinned_parts(result.all_messages())[0] is durable
 
+    @pytest.mark.parametrize('strategy', ['sliding', 'summarizing'])
+    async def test_one_substitute_for_several_pins_commits_no_wrong_original(self, strategy: str):
+        """A hook that puts one shared object in place of several pins can't say which pin a kept copy stands for.
+
+        So no pin's original is committed in another's place: each copy is committed as the shared substitute.
+        """
+        secret_a, secret_b = pin('SECRET A'), pin('SECRET B')
+        history: list[ModelMessage] = [
+            _user('first'),
+            _assistant('a'),
+            ModelRequest(parts=[UserPromptPart('second'), secret_a]),
+            _assistant('b'),
+            ModelRequest(parts=[UserPromptPart('third'), secret_b]),
+            _assistant('c'),
+        ]
+        redacted = pin('REDACTED')
+
+        @dataclass
+        class RedactPins(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                ctx.request_compaction()
+                request_context.messages = [
+                    dataclasses.replace(
+                        message, parts=[redacted if is_pinned(part) else part for part in message.parts]
+                    )
+                    if isinstance(message, ModelRequest) and any(is_pinned(part) for part in message.parts)
+                    else message
+                    for message in request_context.messages
+                ]
+                return request_context
+
+        compactor: AbstractCapability[None] = (
+            SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
+            if strategy == 'sliding'
+            else SummarizingCompaction(model=_recording_summarizer([]), keep_messages=1)
+        )
+        seen: list[list[ModelMessage]] = []
+        agent = Agent(_recording_model(seen), deps_type=type(None), capabilities=[RedactPins(), compactor])
+        result = await agent.run('go', message_history=history)
+
+        assert result.compactions
+        assert _pinned_texts(seen[-1]) == ['REDACTED', 'REDACTED']
+        assert _pinned_texts(result.all_messages()) == ['REDACTED', 'REDACTED']
+
     async def test_stream_only_summarizer_completes_parent_run(self):
         seen: list[list[ModelMessage]] = []
         prompts: list[str] = []
