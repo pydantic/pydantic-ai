@@ -234,6 +234,27 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
             call_policy = _continued_policy(policy, attempts, timedelta(seconds=loop.time() - started))
 
 
+def _failed_activity_result(operation_id: object, exc: Exception, *, wait_retry_after: bool) -> object:
+    """The result an activity records for the error its operation raised, or raise it for the retry policy."""
+    crossing = (
+        ModelErrorCrossing.of(exc)
+        if isinstance(exc, ModelAPIError) and isinstance(operation_id, MODEL_OPERATION_IDS)
+        else None
+    )
+    if crossing is not None and fails_every_attempt(exc):
+        return _RESULT.dump_python(_ActivityResult(format=_RESULT_FORMAT, model_error=crossing.record), mode='json')
+    if is_non_retryable(exc):
+        return _RESULT.dump_python(
+            _ActivityResult(format=_RESULT_FORMAT, non_retryable=failure_record(exc)), mode='json'
+        )
+    # A model error the retry policy retries fails the activity with the error encoded in its message.
+    if not wait_retry_after or (waiting := _retry_after_result(exc, crossing or exc)) is None:
+        if crossing is None:
+            raise exc
+        raise crossing from exc
+    return waiting
+
+
 async def _run_operation(
     operation: DurableOperation[ParamsT, WireT, ResultT], params: ParamsT, *, wait_retry_after: bool
 ) -> object:
@@ -244,23 +265,7 @@ async def _run_operation(
     try:
         result = await operation.handler(params)
     except Exception as exc:
-        crossing = (
-            ModelErrorCrossing.of(exc)
-            if isinstance(exc, ModelAPIError) and isinstance(operation.operation_id, MODEL_OPERATION_IDS)
-            else None
-        )
-        if crossing is not None and fails_every_attempt(exc):
-            return _RESULT.dump_python(_ActivityResult(format=_RESULT_FORMAT, model_error=crossing.record), mode='json')
-        if is_non_retryable(exc):
-            return _RESULT.dump_python(
-                _ActivityResult(format=_RESULT_FORMAT, non_retryable=failure_record(exc)), mode='json'
-            )
-        # A model error the retry policy retries fails the activity with the error encoded in its message.
-        if not wait_retry_after or (waiting := _retry_after_result(exc, crossing or exc)) is None:
-            if crossing is None:
-                raise
-            raise crossing from exc
-        return waiting
+        return _failed_activity_result(operation.operation_id, exc, wait_retry_after=wait_retry_after)
     try:
         value = _JSON.validate_python(operation.result_codec.dump(result))
     except (ValidationError, PydanticSerializationError, UnicodeDecodeError) as exc:

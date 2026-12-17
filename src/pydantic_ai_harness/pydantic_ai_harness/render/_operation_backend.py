@@ -89,6 +89,29 @@ class _RegisteredTask:
         return self.definition
 
 
+def _failed_task_result(operation_id: object, exc: Exception) -> OperationResult:
+    """The result a task records for the error its handler raised, or raise it for Render to retry the task."""
+    try:
+        expected_error = control_flow_error(exc)
+    except Exception as encoding_error:
+        return permanent_error('invalid-result', encoding_error)
+    if expected_error is not None:
+        return expected_error
+    crossing = (
+        ModelErrorCrossing.of(exc)
+        if isinstance(exc, ModelAPIError) and isinstance(operation_id, MODEL_OPERATION_IDS)
+        else None
+    )
+    if crossing is not None and fails_every_attempt(exc):
+        return model_error_result(crossing.record)
+    if is_non_retryable(exc):
+        return non_retryable_error(exc)
+    if crossing is None:
+        raise exc
+    # Render retries the task, and reports its last failure to the caller with the encoded error.
+    raise crossing from exc
+
+
 def _completed_tool_result(operation_id: object, payload: object) -> bool:
     """Whether a wrapped tool result represents a completed call rather than control flow."""
     if not isinstance(operation_id, ToolsetCallToolId | ToolsetValidateToolArgumentsId):
@@ -243,25 +266,7 @@ class RenderOperationBackend(RegisteredOperationBackend[Options | None], Generic
             except (RenderProtocolError, UnsupportedInChildTaskError) as exc:
                 return permanent_error('invalid-result', exc)
             except Exception as exc:
-                try:
-                    expected_error = control_flow_error(exc)
-                except Exception as encoding_error:
-                    return permanent_error('invalid-result', encoding_error)
-                if expected_error is not None:
-                    return expected_error
-                crossing = (
-                    ModelErrorCrossing.of(exc)
-                    if isinstance(exc, ModelAPIError) and isinstance(operation.operation_id, MODEL_OPERATION_IDS)
-                    else None
-                )
-                if crossing is not None and fails_every_attempt(exc):
-                    return model_error_result(crossing.record)
-                if is_non_retryable(exc):
-                    return non_retryable_error(exc)
-                if crossing is None:
-                    raise
-                # Render retries the task, and reports its last failure to the caller with the encoded error.
-                raise crossing from exc
+                return _failed_task_result(operation.operation_id, exc)
 
             try:
                 payload = operation.result_codec.dump(value)
