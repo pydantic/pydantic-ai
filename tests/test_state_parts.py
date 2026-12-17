@@ -745,6 +745,45 @@ async def test_a_provider_compaction_restates_every_live_key_that_is_out_of_the_
     assert received.texts(1)[-1].startswith('<state key="cart">{"items"')
 
 
+@pytest.mark.parametrize('authority', ['user', 'operator'])
+async def test_a_file_path_key_is_stated_changed_restated_and_withdrawn(authority: Authority):
+    key = 'repo_context/src/AGENTS.md'
+    received = Received()
+    agent = state_agent(received, authority=authority, key=key)
+    lines = [f'line {i}: a rule' for i in range(20)]
+    deps = Deps('\n'.join(lines))
+    first = await agent.run('One', deps=deps)
+    lines[3] = 'line 3: a changed rule'
+    deps.state = '\n'.join(lines)
+    second = await agent.run('Two', deps=deps, message_history=first.all_messages())
+    history = [
+        *second.all_messages(),
+        ModelResponse(parts=[CompactionPart(content='Summary.', provider_name='anthropic', id='c1')]),
+    ]
+    third = await agent.run('Three', deps=deps, message_history=history)
+    deps.state = None
+    fourth = await agent.run('Four', deps=deps, message_history=third.all_messages())
+
+    stated = records(fourth.all_messages())
+    assert [(part.key, part.statement_type) for part in stated] == [
+        (key, 'baseline'),
+        (key, 'delta'),
+        (key, 'baseline'),
+        (key, 'withdrawal'),
+    ]
+    sent = '\n'.join(received.texts(1))
+    if authority == 'user':
+        assert f'<state key="{key}" change="diff">' in sent
+    else:
+        assert f'<pyai:context_diff id="state:{key}">\n--- before' in sent
+    assert StatePart.current(third.all_messages(), key) is not None
+    assert StatePart.current(fourth.all_messages(), key) is None
+    # The history round-trips with the key.
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(fourth.all_messages())) == (
+        fourth.all_messages()
+    )
+
+
 async def test_a_live_key_with_no_producer_is_restated_after_a_compaction():
     received = Received()
     agent = Agent(

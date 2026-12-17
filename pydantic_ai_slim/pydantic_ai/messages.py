@@ -6239,7 +6239,7 @@ class _CapabilityInstructionsPart(InstructionCapabilityPart, namespace='pydantic
     """
 
 
-_STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}')
+_STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}')
 """What a [`StatePart.key`][pydantic_ai.messages.StatePart.key] may be: it's written into the frame as an attribute."""
 
 
@@ -6332,7 +6332,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     key: str = ''
     """Identifies one stream of state within the conversation. It's shown to the model as an attribute of the frame.
 
-    By convention a producer namespaces it, such as `ui_state` or `mcp.server.tool`: letters, digits and `_.:-`.
+    By convention a producer namespaces it, such as `ui_state`, `mcp.server.tool` or a file path like `repo_context/src/AGENTS.md`: letters, digits and
+    `_.:/-`.
     Required, except on a part returned as a value from
     [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], which takes the key it's returned under.
     """
@@ -6382,8 +6383,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         # Empty until it's recorded, on a part a `get_state()` mapping gives its key; `ctx.enqueue` refuses it.
         if self.key and not _STATE_KEY.fullmatch(self.key):
             raise UserError(
-                f'`StatePart.key` must be 1 to 128 letters, digits and `_.:-` characters, starting with a letter, digit '
-                f'or `_`, like `ui_state` or `mcp.server.tool`; got {self.key!r}.'
+                f'`StatePart.key` must be 1 to 128 letters, digits and `_.:/-` characters, starting with a letter, digit '
+                f'or `_`, like `ui_state`, `mcp.server.tool` or `repo_context/src/AGENTS.md`; got {self.key!r}.'
             )
         if self.withdrawn and self.content != '':
             raise UserError(f"A withdrawal of the state {self.key!r} has no value: its `content` must be `''`.")
