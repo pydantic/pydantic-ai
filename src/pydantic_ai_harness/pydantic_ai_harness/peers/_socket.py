@@ -338,12 +338,13 @@ class _Connection(PeerConnection):
             sent_at=datetime.now(UTC),
             reply_to=reply_to,
         )
-        if len(text.encode('utf-8')) > network.max_message_bytes:
+        frame = Send(message=message)
+        if len(text.encode('utf-8')) > network.max_message_bytes or len(encode_frame(frame)) > network.max_frame_bytes:
             alive = await network.retried(path, Hello())
             if not isinstance(alive, HelloReply):
                 raise LookupError(f'Peer {recipient!r} sent an unexpected reply.')
             return PeerDelivery(message_id=message.id, status='refused', reason='too long', pending=alive.info.pending)
-        reply = await network.retried(path, Send(message=message))
+        reply = await network.retried(path, frame)
         if isinstance(reply, SendReply):
             return reply.delivery
         raise LookupError(f'Peer {recipient!r} sent an unexpected reply.')
@@ -358,7 +359,7 @@ class LocalSocketPeerNetwork:
 
     The group is whoever can open `directory`, which must be owned by the current user and closed to others
     (mode `0700`; a missing one is created). Each socket accepts only connections from the same user.
-    Unix only: `join()` raises `UserError` on other platforms.
+    Linux and macOS only: `join()` raises `UserError` on other platforms.
     """
 
     def __init__(self, directory: Path, *, max_message_bytes: int = MAX_MESSAGE_BYTES, timeout: float = 0.5) -> None:
@@ -415,8 +416,10 @@ class LocalSocketPeerNetwork:
         Pass the same `inbox` to `Peers(connection, inbox=...)`. With no inbox, this peer can send but refuses
         incoming messages. Raises `UserError` when a live peer already holds `handle`.
         """
-        if os.name != 'posix' or not (sys.platform == 'darwin' or hasattr(socket, 'SO_PEERCRED')):
-            raise UserError('`LocalSocketPeerNetwork` needs Unix sockets with peer credentials (Linux or macOS).')
+        if os.name != 'posix' or not (sys.platform == 'darwin' or sys.platform.startswith('linux')):
+            raise UserError(
+                '`LocalSocketPeerNetwork` needs Unix sockets with peer credentials, which only Linux and macOS provide here.'
+            )
         if not handle.strip():
             raise UserError('Peer handle must not be empty.')
         if len((handle + workspace + title).encode('utf-8')) > 512:

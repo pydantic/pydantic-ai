@@ -92,7 +92,7 @@ class PeerDelivery:
 class PeerConnection(Protocol):
     """One peer's connection to a network: it lists the other peers and sends as this peer.
 
-    The host implements transport and authenticates senders.
+    The host implements transport and supplies each sender's identity.
     """
 
     async def peers(self) -> Sequence[PeerInfo]:

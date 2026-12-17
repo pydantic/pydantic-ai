@@ -293,14 +293,30 @@ class TestLocalSocketPeerNetwork:
             async with network.join(handle='alice', title='t' * 513):
                 raise AssertionError('joined')
 
+    @pytest.mark.parametrize('platform', ['freebsd15', 'openbsd7'])
     async def test_a_platform_without_peer_credentials_cannot_join(
-        self, network: LocalSocketPeerNetwork, monkeypatch: pytest.MonkeyPatch
+        self, network: LocalSocketPeerNetwork, monkeypatch: pytest.MonkeyPatch, platform: str
     ) -> None:
-        monkeypatch.delattr(socket, 'SO_PEERCRED', raising=False)
-        monkeypatch.setattr('pydantic_ai_harness.peers._socket.sys.platform', 'freebsd15')
+        monkeypatch.setattr('pydantic_ai_harness.peers._socket.sys.platform', platform)
         with pytest.raises(UserError, match='peer credentials'):
             async with network.join(handle='alice'):
                 raise AssertionError('joined')
+
+    async def test_an_oversized_reply_to_is_refused_not_unreachable(self, network: LocalSocketPeerNetwork) -> None:
+        async with network.join(handle='bob', inbox=LocalPeerInbox()), network.join(handle='alice') as alice:
+            delivery = await alice.send(await only_peer(alice), 'hi', key='k', reply_to='x' * 110_000)
+            assert (delivery.status, delivery.reason) == ('refused', 'too long')
+            with pytest.raises(LookupError):
+                await alice.send(DEAD_ID, 'hi', key='k', reply_to='x' * 110_000)
+
+    async def test_a_silent_holder_keeps_its_handle(self, group: Path) -> None:
+        network = LocalSocketPeerNetwork(group, timeout=0.05)
+        claim = group / f'{hashlib.sha256(b"alice").hexdigest()[:32]}.claim'
+        write_record(group, DEAD_ID).rename(claim)
+        async with serve_raw(group, DEAD_ID, None):
+            with pytest.raises(UserError, match='already in use'):
+                async with network.join(handle='alice'):
+                    raise AssertionError('joined')
 
     async def test_an_empty_handle_is_refused(self, network: LocalSocketPeerNetwork) -> None:
         with pytest.raises(UserError, match='must not be empty'):
