@@ -348,12 +348,12 @@ def _catalog_of(group: GateGroup[Any]) -> tuple[InstructionPart, Authority]:
     for tool in group.tools.values():
         authority = _lower_authority(authority, tool.tool_def.description_authority)
     # The gate tool's name lets the model match this catalog to its gate; the namespace is data here, never in a
-    # definition.
+    # definition. Sorted by name, so a server that lists the same tools in another order doesn't restate its catalog.
     catalog = json.dumps(
         {
             'gate_tool': group.tool_name,
             group.wording.catalog_key: group.name,
-            'tools': [_catalog_entry(tool.tool_def) for tool in group.tools.values()],
+            'tools': [_catalog_entry(group.tools[name].tool_def) for name in sorted(group.tools)],
         },
         ensure_ascii=False,
     )
@@ -400,6 +400,29 @@ async def gate_catalogs(
     """The catalog of each group of gated tools in `toolset`'s gate, with its authority."""
     gate = _find_gate(toolset)
     return [] if gate is None else await gate.catalogs(ctx)
+
+
+async def unloaded_gate_names(toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT]) -> list[str]:
+    """The gate names of the deferred capabilities in `toolset` not yet loaded whose tools would get a gate tool.
+
+    Their tools aren't listed until the load, so `gate_catalogs` doesn't see them: see
+    `CapabilityOwnedToolset._unloaded_tools_get_gate` for what is known before it.
+    """
+    from ._capability_owned import CapabilityOwnedToolset, resolve_capability_id
+
+    owned: list[CapabilityOwnedToolset[AgentDepsT]] = []
+
+    def collect(candidate: AbstractToolset[AgentDepsT]) -> None:
+        if isinstance(candidate, CapabilityOwnedToolset):
+            owned.append(candidate)
+
+    toolset.apply(collect)
+    names: list[str] = []
+    for owned_toolset in owned:
+        if await owned_toolset._unloaded_tools_get_gate(ctx):  # pyright: ignore[reportPrivateUsage]
+            capability_id = resolve_capability_id(ctx, owned_toolset.capability)
+            names.append(GateGroup(capability_id, ctx.capabilities.get(capability_id), {}).name)
+    return names
 
 
 def visible_tool_names(tool_defs: Iterable[ToolDefinition], ctx: RunContext[Any]) -> list[str]:

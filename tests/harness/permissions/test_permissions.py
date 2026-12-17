@@ -4007,3 +4007,38 @@ class TestMCPBridge:
             True,
         )
         assert ran == []
+
+    async def test_a_rule_for_every_tool_applies_to_the_gate_call_and_the_servers_tool(self) -> None:
+        """The gate call is a tool call too, so a rule matching every tool asks about it and then about the server's tool.
+
+        Both calls carry the gate call's `tool_call_id`.
+        """
+        fastmcp = pytest.importorskip('fastmcp')
+        from pydantic_ai.capabilities import MCP
+
+        server = fastmcp.FastMCP('docs-server')
+
+        @server.tool
+        def add(a: int, b: int) -> int:
+            """Add two numbers."""
+            return a + b
+
+        asked: list[tuple[str, str]] = []
+
+        def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+            asked.extend((call.tool_name, call.tool_call_id) for call in requests.approvals)
+            return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
+
+        agent = Agent(
+            _calls(('call_mcp_46b42b42_tool', {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'})),
+            deps_type=type(None),
+            capabilities=[
+                MCP(local=server, id='docs').with_authority('none'),
+                Permissions(rules=[PermissionRule('ask')]),
+                HandleDeferredToolCalls(handler),
+            ],
+        )
+        result = await agent.run('go')
+
+        assert result.output == '3'
+        assert asked == [('call_mcp_46b42b42_tool', 'call0'), ('add', 'call0')]

@@ -147,6 +147,11 @@ These tools stay regular tool calls:
   `PrefixTools`: `CodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native
   without naming them. A deferred `CombinedCapability` contributes its children's tools itself, so they
   match only its own class.
+- Tools whose definition was written below `'operator'` (`description_authority`), such as a lowered
+  [`MCP`](https://pydantic.dev/docs/ai/capabilities/mcp/#lowering-an-untrusted-server) server's, which
+  the agent offers through their gate tool with the catalog as data. A gate call runs the tool through
+  every wrapper toolset, as a native call does, so a wrapper outside Code Mode, such as an approval
+  wrapper, handles it.
 
 To fold a code-execution tool, or one marked `NATIVE_IN_CODE_MODE`, anyway, set `FOLD_INTO_CODE_MODE`
 (from `pydantic_ai_harness`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so
@@ -171,11 +176,10 @@ The catalog text is each sandboxed tool's name, description, and schema as its t
 and the instructions give it the application's authority. A tool whose definition was written below
 `'operator'`, such as one from an
 [`MCP`](https://pydantic.dev/docs/ai/capabilities/mcp/#lowering-an-untrusted-server) capability or any
-other capability lowered with `with_authority()`, stays native and out of the catalog: the agent
-offers it through its capability's gate tool, which sends its catalog as data, so `run_code` can't
-call it. An MCP server or another capability at the default `'operator'` authority still has its
-tool definitions in the catalog as written, as the model already receives them in its tool
-definitions; connect only MCP servers you trust, or lower them.
+other capability lowered with `with_authority()`, stays a regular tool call, as listed above, so its
+text isn't in the catalog. An MCP server or another capability at the default `'operator'` authority
+still has its tool definitions in the catalog as written, as the model already receives them in its
+tool definitions; connect only MCP servers you trust, or lower them.
 
 Two setups still move the cached prefix on discovery, as with `dynamic_catalog=False`:
 
