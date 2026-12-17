@@ -3,7 +3,6 @@ from __future__ import annotations as _annotations
 import asyncio
 import dataclasses
 import inspect
-import sys
 import time
 import warnings
 import weakref
@@ -327,20 +326,16 @@ def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
         _AGENT_GRAPH_SLEEP.reset(token)
 
 
-async def _agent_graph_sleep(delay: float, *, skip_default: bool = False) -> None:
-    """Sleep using the registered agent graph sleep function, or anyio.sleep."""
+async def _agent_graph_sleep(delay: float, *, skip_unrecorded_default: bool = False) -> None:
+    """Use the registered sleeper, or use AnyIO unless an unrecorded default wait can be skipped."""
     sleep_func = _AGENT_GRAPH_SLEEP.get()
     if sleep_func is not None:
         await sleep_func(delay)
         return
-    if skip_default:
-        # A Temporal workflow records even the default sleep as a timer. The sandbox can expose
-        # workflow on the package without listing the submodule in sys.modules.
-        if not hasattr(sys.modules.get('temporalio'), 'workflow'):
-            return
-        from temporalio import workflow
+    if skip_unrecorded_default:
+        from .durable_exec._patches import default_sleep_records_timer
 
-        if not workflow.in_workflow():
+        if not default_sleep_records_timer():
             return
     await anyio.sleep(max(delay, 0))
 

@@ -285,7 +285,7 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
         return delay
 
     async def _retry_later(self, *, attempt: int, delay: float) -> NoReturn:
-        await _agent_graph_sleep(delay, skip_default=attempt >= _agent_graph.MAX_MODEL_REQUEST_ATTEMPTS)
+        await _agent_graph_sleep(delay, skip_unrecorded_default=attempt >= _agent_graph.MAX_MODEL_REQUEST_ATTEMPTS)
         raise RetryModelRequest()
 
     @classmethod
