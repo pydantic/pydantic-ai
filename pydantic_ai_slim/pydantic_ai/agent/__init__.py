@@ -6458,8 +6458,7 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
             )
         if is_deferred(cap) and cap.id is None:
             raise exceptions.UserError(
-                'Deferred capabilities must use stable explicit `id` values. '
-                'Pass `id=...` when using `defer_loading`.'
+                'Deferred capabilities must use stable explicit `id` values. Pass `id=...` when using `defer_loading`.'
             )
         if is_deferred(cap):
             _reject_nested_deferral(cap)
