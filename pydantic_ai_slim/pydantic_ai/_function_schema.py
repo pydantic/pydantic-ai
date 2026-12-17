@@ -327,7 +327,8 @@ def function_schema(
         schema_generator: The JSON schema generator class to use.
         attribute_docstrings: Whether a field's attribute docstring becomes its description in the JSON schema.
         resets_file_url_force_download: Whether the validators reset the `force_download` of each `FileUrl` in the
-            arguments, at any depth, as `sanitize_messages` does: for a function tool's, which the model chooses.
+            arguments to `False`, at any depth, as `sanitize_messages` does. On by default, for a function tool's
+            arguments, which the model chooses; other callers whose files should keep it pass `False`.
 
     Returns:
         A `FunctionSchema` instance.
