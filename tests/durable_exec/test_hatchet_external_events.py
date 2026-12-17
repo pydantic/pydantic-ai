@@ -26,8 +26,16 @@ from pydantic_core import to_jsonable_python
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import (
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -91,6 +99,19 @@ def _delete_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelR
     return ModelResponse(parts=[TextPart(f'{returned.outcome}: {returned.content}')])
 
 
+async def _stream_delete_then_report(
+    messages: list[ModelMessage], info: AgentInfo
+) -> AsyncIterator[str | DeltaToolCalls]:
+    for part in _delete_then_report(messages, info).parts:
+        if isinstance(part, ToolCallPart):
+            yield {
+                0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id=part.tool_call_id)
+            }
+        else:
+            assert isinstance(part, TextPart)
+            yield part.content
+
+
 def _delete_twice_then_report(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     returned = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
     if len(returned) < 2:
@@ -136,11 +157,13 @@ async def _hand_on_question(ctx: RunContext[None], request: AskUserRequest, toke
 class App:
     hatchet: Hatchet
     tasks: dict[str, Standalone[Prompt, dict[str, str]]]
+    durabilities: dict[str, HatchetDurability[None]]
     properties: Standalone[Prompt, dict[str, bool]]
 
 
 def _build(hatchet: Hatchet) -> tuple[App, list[Any]]:
     tasks: dict[str, Standalone[Prompt, dict[str, str]]] = {}
+    durabilities: dict[str, HatchetDurability[None]] = {}
     workflows: list[Any] = []
 
     def add(
@@ -149,8 +172,9 @@ def _build(hatchet: Hatchet) -> tuple[App, list[Any]]:
         *,
         model: FunctionModel | None = None,
         eviction_ttl: timedelta | None = None,
+        event_stream: bool = False,
     ) -> None:
-        agent_durability = HatchetDurability[None](hatchet)
+        agent_durability = durabilities[name] = HatchetDurability[None](hatchet, event_stream=event_stream)
         agent = Agent(
             model or FunctionModel(_delete_then_report),
             name=f'hatchet_{name}',
@@ -202,6 +226,12 @@ def _build(hatchet: Hatchet) -> tuple[App, list[Any]]:
     add('early', HandleDeferredToolCalls[None](push_before_waiting, id='approval'))
     add('other_event', HandleDeferredToolCalls[None](push_something_else, id='approval'))
     add('policy', HandleDeferredToolCalls[None](answer_at_once, id='approval'))
+    add(
+        'streamed',
+        HandleDeferredToolCalls[None](_hand_on, id='approval'),
+        model=FunctionModel(_delete_then_report, stream_function=_stream_delete_then_report),
+        event_stream=True,
+    )
 
     durability = HatchetDurability[None](hatchet)
 
@@ -214,7 +244,7 @@ def _build(hatchet: Hatchet) -> tuple[App, list[Any]]:
         }
 
     workflows.append(properties)
-    return App(hatchet, tasks, properties), workflows
+    return App(hatchet, tasks, durabilities, properties), workflows
 
 
 @pytest.fixture(scope='module')
@@ -306,6 +336,17 @@ async def test_an_evicted_durable_task_resumes_when_the_decision_arrives(app: Ap
     assert records.invocations == [1, 2], 'Hatchet evicted the durable task and ran it again'
     assert records.asked_about == [['call-1']], 'the resumed durable task does not ask again'
     assert records.model_calls == 2, 'the first model response came from the event log'
+
+
+async def test_a_stream_consumer_sees_the_wait_start_and_end(app: App, records: Records) -> None:
+    ref = await start(app.tasks['streamed'])
+    token = await _next_token(records)
+    await resolve_external_event(app.hatchet, token, DeferredToolResults(approvals={'call-1': True}))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert await ref.aio_result() == {'output': 'success: deleted a.txt'}
+        events = [event async for event in app.durabilities['streamed'].stream_agent_events(ref.workflow_run_id)]
+    assert sum(isinstance(event, DeferredToolCallsWaitStartEvent) for event in events) == 1
+    assert sum(isinstance(event, DeferredToolCallsWaitEndEvent) for event in events) == 1
 
 
 async def test_a_denial_reaches_the_model_without_running_the_tool(app: App, records: Records) -> None:

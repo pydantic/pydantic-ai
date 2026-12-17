@@ -10,7 +10,6 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
 from uuid import uuid4
 
 from hatchet_sdk import Context, DurableContext, Hatchet, Standalone
@@ -23,12 +22,13 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.external_events import (
     ExternalEventError,
     ExternalEventWaiter,
+    _before_park,  # pyright: ignore[reportPrivateUsage]
     _OperationAsk,  # pyright: ignore[reportPrivateUsage]
     _to_json,  # pyright: ignore[reportPrivateUsage]
 )
 
 from ._clock import advance_durable_clock
-from ._operation_backend import REGISTRATION_KEYS, HatchetTaskConfig, TaskOutput, hatchet_task_name
+from ._operation_backend import HatchetTaskConfig, TaskOutput, hatchet_task_name, register_task
 from ._transports import TaskInput
 
 _EVENT_KEY = 'pydantic_ai:external_event'
@@ -97,6 +97,8 @@ class HatchetExternalEventWaiter(ExternalEventWaiter):
         answer = await ask.dispatch(token)
         if answer is not None:
             return answer
+        # Every history recorded with this waiter announces, so a replay dispatches the same units in the same order.
+        await _before_park(token)
         event = UserEventCondition(_EVENT_KEY, scope=token, consider_events_since=since, readable_data_key='event')
         if timeout is None:
             results = await ctx.aio_wait_for(event, label=name)
@@ -129,9 +131,7 @@ def event_key_task(hatchet: Hatchet, agent_name: str, config: HatchetTaskConfig)
     async def draw_event_key(input: TaskInput, ctx: Context) -> TaskOutput:
         return TaskOutput(payload=uuid4().hex, completed_at=datetime.now(UTC))
 
-    name = hatchet_task_name(f'{agent_name}__external_event.draw_key')
-    registration: dict[str, Any] = {key: config[key] for key in REGISTRATION_KEYS if key in config}
-    return hatchet.task(name=name, input_validator=TaskInput, **registration)(draw_event_key)
+    return register_task(hatchet, hatchet_task_name(f'{agent_name}__external_event.draw_key'), draw_event_key, config)
 
 
 async def resolve_external_event(hatchet: Hatchet, token: str, payload: object) -> None:

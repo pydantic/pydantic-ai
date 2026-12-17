@@ -60,6 +60,7 @@ from ._operation_backend import (
     HatchetOperationBackend,
     HatchetTaskConfig,
     TaskOutput,
+    run_task,
     validate_task_config,
 )
 from ._run_context import HatchetRunContext, deserialize_run_context
@@ -437,14 +438,7 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
     async def _draw_event_key(self) -> TaskOutput:
         task = self._event_key_task
         assert task is not None, 'a run waits only once the capability is attached to its agent'
-        config = self._task_config
-        return await task.aio_run(
-            TaskInput(params=None, deps=None),
-            additional_metadata={'pydantic_ai_agent': self.name, **config.get('additional_metadata', {})},
-            priority=config.get('priority'),
-            sticky=config.get('sticky', False),
-            desired_worker_labels=config.get('desired_worker_labels'),
-        )
+        return await run_task(task, TaskInput(params=None, deps=None), self._task_config, agent_name=self.name)
 
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:

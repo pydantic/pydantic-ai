@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
@@ -128,7 +128,7 @@ class HatchetTaskConfig(TypedDict, total=False):
     """Extra metadata attached to each run, shown and filterable in the Hatchet dashboard."""
 
 
-REGISTRATION_KEYS = frozenset(
+_REGISTRATION_KEYS = frozenset(
     {
         'retries',
         'execution_timeout',
@@ -177,7 +177,7 @@ class TaskOutput(BaseModel):
 
 def validate_task_config(config: Mapping[str, object], label: str) -> HatchetTaskConfig:
     """Reject a key `HatchetTaskConfig` doesn't have, which would otherwise only fail when the task runs."""
-    unknown = set(config) - REGISTRATION_KEYS - _RUN_KEYS
+    unknown = set(config) - _REGISTRATION_KEYS - _RUN_KEYS
     if unknown:
         raise UserError(f'{label} has unknown Hatchet task config keys: {sorted(unknown)!r}.')
     return cast(HatchetTaskConfig, dict(config))
@@ -360,7 +360,7 @@ class HatchetBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gene
 
     async def __call__(self, params: ParamsT, *, config: object | None = None) -> ResultT:
         resolved = cast(HatchetTaskConfig, config) if config is not None else self._config
-        changed = {key for key in REGISTRATION_KEYS if resolved.get(key) != self._config.get(key)}
+        changed = {key for key in _REGISTRATION_KEYS if resolved.get(key) != self._config.get(key)}
         if changed:
             raise UserError(
                 f'Hatchet task options {sorted(changed)!r} are fixed when the agent is constructed, as Hatchet '
@@ -369,19 +369,9 @@ class HatchetBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gene
                 'and configure it with `toolset_task_config`.'
             )
         payload = cast(TaskInput, self._operation.parameter_transport.dump(params))
-        metadata = {
-            'pydantic_ai_agent': self._agent_name,
-            **_summary_metadata(self._operation.operation_id, params),
-            **resolved.get('additional_metadata', {}),
-        }
+        metadata = _summary_metadata(self._operation.operation_id, params)
         try:
-            output = await self.task.aio_run(
-                payload,
-                additional_metadata=metadata,
-                priority=resolved.get('priority'),
-                sticky=resolved.get('sticky', False),
-                desired_worker_labels=resolved.get('desired_worker_labels'),
-            )
+            output = await run_task(self.task, payload, resolved, agent_name=self._agent_name, metadata=metadata)
         except TaskRunError as error:
             rebuilt = _rebuild_error(error)
             if rebuilt is not None:
@@ -389,6 +379,39 @@ class HatchetBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gene
             raise
         advance_durable_clock(output.completed_at)
         return self._operation.result_codec.load(_stored_key_order(output.payload))
+
+
+def register_task(
+    hatchet: Hatchet,
+    name: str,
+    fn: Callable[[TaskInput, Context], Coroutine[Any, Any, TaskOutput]],
+    config: HatchetTaskConfig,
+) -> Standalone[TaskInput, TaskOutput]:
+    """Register `fn` as a Hatchet task with `config`'s registration options."""
+    registration: dict[str, Any] = {key: config[key] for key in _REGISTRATION_KEYS if key in config}
+    return hatchet.task(name=name, input_validator=TaskInput, **registration)(fn)
+
+
+async def run_task(
+    task: Standalone[TaskInput, TaskOutput],
+    payload: TaskInput,
+    config: HatchetTaskConfig,
+    *,
+    agent_name: str,
+    metadata: Mapping[str, str] | None = None,
+) -> TaskOutput:
+    """Spawn `task` from the durable task with `config`'s run options."""
+    return await task.aio_run(
+        payload,
+        additional_metadata={
+            'pydantic_ai_agent': agent_name,
+            **(metadata or {}),
+            **config.get('additional_metadata', {}),
+        },
+        priority=config.get('priority'),
+        sticky=config.get('sticky', False),
+        desired_worker_labels=config.get('desired_worker_labels'),
+    )
 
 
 def _stored_key_order(value: JsonValue) -> JsonValue:
@@ -443,8 +466,7 @@ class HatchetOperationBackend(RegisteredOperationBackend[HatchetTaskConfig]):
                 operation, input, runtime=runtime, non_retryable_model_errors=non_retryable_model_errors
             )
 
-        registration: dict[str, Any] = {key: config[key] for key in REGISTRATION_KEYS if key in config}
-        task = self._hatchet.task(name=name, input_validator=TaskInput, **registration)(operation_task)
+        task = register_task(self._hatchet, name, operation_task, config)
         runtime._register_task(task)  # pyright: ignore[reportPrivateUsage]
         bound = HatchetBoundOperation(operation, task=task, name=name, config=config, agent_name=self._agent_name)
         return bound, (cast(Callable[..., object], task),)

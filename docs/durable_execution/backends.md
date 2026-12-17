@@ -395,10 +395,10 @@ An engine that installs its waiter itself with `external_event_scope` around
 `ctx.durability.waits_for_external_events` reads `False` for it: return the waiter from
 `external_event_waiter()` instead.
 
-The in-process waiter and Temporal's announce the wait once `ask` returned `None` and before they
+The in-process waiter and the Temporal, Azure Durable Task and Hatchet ones announce the wait once `ask` returned `None` and before they
 suspend the run, so a stream consumer sees a
 [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] while it
-lasts. Other waiters, including the DBOS, Prefect, Hatchet, AWS Lambda, Absurd and pgtask ones, can't yet
+lasts. Other waiters, including the DBOS, Prefect, AWS Lambda, Absurd and pgtask ones, can't yet
 ([#13207](https://github.com/pydantic/pydantic-ai/issues/13207)); the run then waits without the event.
 
 AWS Lambda, Absurd, pgtask and Hatchet park a run by ending it, which cancels any task the run still has
