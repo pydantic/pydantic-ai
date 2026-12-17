@@ -74,6 +74,8 @@ def file_agent(capabilities: Sequence[AbstractCapability[object]] = ()) -> Agent
         await ctx.workspace.copy('docs/notes.txt', 'docs/copy.txt')
         await ctx.workspace.move('docs/copy.txt', 'docs/moved.txt')
         await ctx.workspace.list_dir('docs')
+        with pytest.raises(IsADirectoryError):  # A failed call's span names its path too.
+            await ctx.workspace.read_bytes('docs')
         await ctx.workspace.realpath('docs/..')
         assert not await ctx.workspace.exists('missing.txt')
         await ctx.workspace.remove('docs')
@@ -98,6 +100,12 @@ async def test_operations_are_traced(tmp_path: Path, instrumented: Instrumented)
             {'name': 'workspace copy', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'},
             {'name': 'workspace move', 'status': 'UNSET', 'file.path': '<root>/docs/copy.txt'},
             {'name': 'workspace list_dir', 'status': 'UNSET', 'file.path': '<root>/docs'},
+            {
+                'name': 'workspace read_bytes',
+                'status': 'ERROR',
+                'file.path': '<root>/docs',
+                'error.type': 'IsADirectoryError',
+            },
             {'name': 'workspace realpath', 'status': 'UNSET', 'file.path': '<root>/docs/..'},
             {'name': 'workspace exists', 'status': 'UNSET', 'file.path': '<root>/missing.txt'},
             {'name': 'workspace remove', 'status': 'UNSET', 'file.path': '<root>/docs'},

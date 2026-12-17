@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, ClassVar, Concatenate, Literal, ParamSpec, Protocol, TypeVar, cast
 
 import anyio
@@ -49,6 +50,28 @@ from .unavailable import UnavailableWorkspace
 # Set while a workspace call's span is open, so the calls it makes in turn, through wrapped layers or for its own
 # checks (a `run`'s `stat` of its `cwd`, a `move`'s `realpath`s), add no spans of their own.
 _IN_TRACED_CALL: ContextVar[bool] = ContextVar('_IN_TRACED_CALL', default=False)
+
+
+@dataclass
+class _PendingPath:
+    """A traced call's relative path, until the call's own `resolve` of it gives the span its `file.path`."""
+
+    span: Span
+    path: str
+    recorded: bool = False
+
+
+# Set while a traced call with a relative path runs, so `Workspace.resolve` records the full path the call resolved:
+# on its span whatever the call's outcome, with no backend call made only for telemetry.
+_PENDING_PATH: ContextVar[_PendingPath | None] = ContextVar('_PENDING_PATH', default=None)
+
+
+def _note_resolved(path: str, resolved: str) -> None:
+    pending = _PENDING_PATH.get()
+    if pending is not None and not pending.recorded and path == pending.path:
+        pending.span.set_attribute('file.path', resolved)
+        pending.recorded = True
+
 
 _TRACED_OPERATIONS = (
     'run',
@@ -103,19 +126,19 @@ def _call_content(
     return {}, path
 
 
-async def _record_relative_path(span: Span, workspace: Workspace, operation: str, path: str | None) -> None:
-    """Record a relative `path` as `file.path`, resolved: only once the backend has answered the call.
+async def _record_unresolved_path(workspace: Workspace, operation: str, pending: _PendingPath | None) -> None:
+    """Record the full path of a relative one the call didn't `resolve` itself, once the backend has answered it.
 
-    Resolving asks the backend for its working directory, which can start a sandbox: the call has done that already,
-    while a call a wrapper refused never reached the backend, and records no relative path.
+    That's `realpath`, which joins it unnormalized, or a wrapper that passed on another path. Resolving asks the
+    backend for its working directory, which can start a sandbox: done only after the call reached the backend.
     """
-    if path is not None:
+    if pending is not None and not pending.recorded:
         with suppress(Exception):  # Telemetry never changes the call's outcome.
             if operation == 'realpath':
-                full_path = workspace.paths.join(await workspace.working_dir(), path)
+                full_path = workspace.paths.join(await workspace.working_dir(), pending.path)
             else:
-                full_path = await workspace.resolve(path)
-            span.set_attribute('file.path', full_path)
+                full_path = await workspace.resolve(pending.path)
+            pending.span.set_attribute('file.path', full_path)
 
 
 def _record_result(span: Span, result: object) -> None:
@@ -140,20 +163,23 @@ async def _call_in_span(
     token = _IN_TRACED_CALL.set(True)
     try:
         with open_core_span(run, f'workspace {operation}', content=content) as span:
+            pending = None if relative_path is None else _PendingPath(span, relative_path)
+            pending_token = _PENDING_PATH.set(pending)
             if operation == 'write_bytes' and isinstance(data := _argument(args, kwargs, 1, 'data'), bytes):
                 span.set_attribute('file.size', len(data))
             try:
                 result = await call()
-                await _record_relative_path(span, workspace, operation, relative_path)
+                await _record_unresolved_path(workspace, operation, pending)
                 _record_result(span, result)
                 return result
             except FileNotFoundError as error:
                 # A missing file is an answer, often to a probe for a file that may not exist, not a failure: it
                 # leaves the status unset, like a non-zero exit code. Raised once the span ends.
                 span.set_attribute('error.type', 'FileNotFoundError')
-                await _record_relative_path(span, workspace, operation, relative_path)
+                await _record_unresolved_path(workspace, operation, pending)
                 missing = error
             finally:
+                _PENDING_PATH.reset(pending_token)
                 # Read at the end: a sandbox backend creates its environment, and gets its ref, on its first call.
                 # The outermost layer's, as on the run span.
                 if span.is_recording() and (ref := workspace.ref) is not None:
@@ -847,7 +873,10 @@ class Workspace(WorkspaceBackend):
             raise ValueError(f'base must be an absolute path, got {base!r}')
         if self._is_absolute(path):
             return paths.normpath(path)
-        return paths.normpath(paths.join(base or await self.working_dir(), path))
+        resolved = paths.normpath(paths.join(base or await self.working_dir(), path))
+        if base is None:
+            _note_resolved(path, resolved)
+        return resolved
 
     def _is_absolute(self, path: str) -> bool:
         r"""Whether `path` names a location without the working directory: on Windows, with its drive.
