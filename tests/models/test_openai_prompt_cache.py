@@ -470,9 +470,9 @@ async def test_openrouter_unified_cache_adds_cache_control(allow_model_requests:
     }
 
 
-async def test_openrouter_chat_cache_point_dropped_for_openai_models(allow_model_requests: None):
-    """`OpenRouterModel` translates `CachePoint` into `cache_control`, which is dropped for
-    providers without `cache_control` support; the OpenAI breakpoint mapping never applies."""
+async def test_openrouter_chat_cache_point_sends_cache_control_for_openai_models(allow_model_requests: None):
+    """`OpenRouterModel` translates `CachePoint` into `cache_control` on GPT-5.6+, which OpenRouter turns into the
+    OpenAI breakpoint; the native `prompt_cache_breakpoint` mapping never applies."""
     c = chat.ChatCompletion.model_validate({**chat_completion().model_dump(), 'provider': 'OpenAI'})
     mock_client = AsyncOpenAI(api_key='test-key')
     create = AsyncMock(return_value=c)
@@ -483,7 +483,13 @@ async def test_openrouter_chat_cache_point_dropped_for_openai_models(allow_model
 
     request = create.call_args.kwargs
     assert request['messages'] == [
-        {'role': 'user', 'content': [{'type': 'text', 'text': 'Stable context.'}, {'type': 'text', 'text': 'Use it.'}]}
+        {
+            'role': 'user',
+            'content': [
+                {'type': 'text', 'text': 'Stable context.', 'cache_control': {'type': 'ephemeral'}},
+                {'type': 'text', 'text': 'Use it.'},
+            ],
+        }
     ]
 
 
@@ -1431,6 +1437,7 @@ async def test_openai_responses_cache_instructions_not_relocated_after_compactio
         [
             {'id': None, 'encrypted_content': 'encrypted', 'type': 'compaction'},
             {'role': 'user', 'content': 'And order 5678?'},
+            {'role': 'system', 'content': 'Support policies.'},
         ]
     )
 
@@ -1756,6 +1763,28 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             id='gpt-6.2-sol',
         ),
         pytest.param(
+            'gpt-6.3-astra',
+            snapshot(
+                {
+                    'instructions': 'Today is 2026-08-18.',
+                    'input': [
+                        {'role': 'system', 'content': 'Support policies.'},
+                        {
+                            'role': 'system',
+                            'content': """\
+<pyai:context id="agent:queue">
+Queue: open.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""",
+                        },
+                        {'role': 'user', 'content': 'Where is order 1234?'},
+                    ],
+                }
+            ),
+            id='gpt-6.3-astra',
+        ),
+        pytest.param(
             'gpt-6.1-sol',
             snapshot(
                 {
@@ -1791,6 +1820,37 @@ async def test_openai_responses_stable_instructions_as_input(
     assert {'instructions': request.get('instructions'), 'input': request['input']} == expected
 
 
+async def test_azure_responses_stable_instructions_as_input(allow_model_requests: None):
+    """Azure OpenAI's GPT-6.2 never caches the top-level `instructions` either, so the static instructions and the
+    append blocks lead the input there too, and the instruction that rewrites the prefix stays in the field."""
+    mock_client = MockOpenAIResponses.create_mock(responses_completion())
+    model = OpenAIResponsesModel(
+        'gpt-6.2-sol', provider=AzureProvider(openai_client=cast(AsyncAzureOpenAI, mock_client))
+    )
+
+    await _support_agent(model).run('Where is order 1234?', deps='open')
+
+    request = get_mock_responses_kwargs(mock_client)[0]
+    assert {'instructions': request.get('instructions'), 'input': request['input']} == snapshot(
+        {
+            'instructions': 'Today is 2026-08-18.',
+            'input': [
+                {'role': 'system', 'content': 'Support policies.'},
+                {
+                    'role': 'system',
+                    'content': """\
+<pyai:context id="agent:queue">
+Queue: open.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""",
+                },
+                {'role': 'user', 'content': 'Where is order 1234?'},
+            ],
+        }
+    )
+
+
 async def _run_rewrite_change(model: Model, stable: str = 'Support policies.') -> list[AgentRunResult[str]]:
     """The three runs where an append block changes, and then only a rewrite-mode instruction does."""
     agent = Agent(model, instructions=stable, deps_type=str)
@@ -1815,9 +1875,9 @@ async def _run_rewrite_change(model: Model, stable: str = 'Support policies.') -
     return [first, second, third]
 
 
-@pytest.mark.parametrize('model_name', ['gpt-6.2-sol', 'gpt-6.2-astra'])
+@pytest.mark.parametrize('model_name', ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'])
 async def test_openai_responses_rewrite_change_keeps_leading_instructions(allow_model_requests: None, model_name: str):
-    """On GPT-6.2 a rewrite-mode change only moves the top-level field, after the input."""
+    """On GPT-6.2 and GPT-6.3 Astra a rewrite-mode change only moves the top-level field, after the input."""
     mock_client = MockOpenAIResponses.create_mock(responses_completion())
     model = OpenAIResponsesModel(model_name, provider=OpenAIProvider(openai_client=mock_client))
 
@@ -3117,7 +3177,7 @@ async def test_openai_responses_stable_instructions_as_input_e2e(
 
 
 @pytest.mark.vcr
-@pytest.mark.parametrize('model_name', ['gpt-6.2-sol', 'gpt-6.2-astra'])
+@pytest.mark.parametrize('model_name', ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'])
 async def test_openai_responses_rewrite_change_keeps_cache_e2e(
     allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture, model_name: str
 ):

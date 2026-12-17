@@ -21,9 +21,9 @@ from __future__ import annotations as _annotations
 import json
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 from pydantic import JsonValue
@@ -772,6 +772,118 @@ def test_request_scoped_prompt_round_trips_through_serialization():
     ]
 
     assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
+
+
+NATIVE_REQUEST_SCOPE = ModelProfile(supports_inline_system_prompts=True, supports_request_scoped_system_prompts=True)
+
+
+async def review_budget_runs(
+    seed_scope: Literal['conversation', 'request'], profile: ModelProfile | None
+) -> tuple[list[list[tuple[str, str, str]]], list[tuple[int, str, str]]]:
+    """The issue's scenario: a run on a history holding a dynamic prompt with `seed_scope`, then a continuation.
+
+    The continuation is given the first run's history as stored and loaded again. Returns what each request sent, in
+    order (each system prompt with its scope, each user prompt, each answer) and, after the continuation, each dynamic
+    part in history with its index.
+    """
+    sent: list[list[tuple[str, str, str]]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request: list[tuple[str, str, str]] = []
+        for message in messages:
+            for part in message.parts:
+                if isinstance(part, SystemPromptPart):
+                    request.append(('system', part.content, part.scope))
+                else:
+                    assert isinstance(part, UserPromptPart | TextPart)
+                    request.append((part.part_kind, str(part.content), ''))
+        sent.append(request)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    remaining = 2
+    agent = Agent(FunctionModel(respond, profile=profile))
+
+    @agent.system_prompt(dynamic=True)
+    def review_budget() -> str:
+        return f'Review slots left: {remaining}'
+
+    (prompt,) = await agent.system_prompt_parts()
+    first = await agent.run(
+        message_history=[ModelRequest(parts=[replace(prompt, scope=seed_scope), UserPromptPart('Review invoice A.')])]
+    )
+    remaining = 1
+    stored = ModelMessagesTypeAdapter.dump_json(first.all_messages())
+    second = await agent.run('Review invoice B.', message_history=ModelMessagesTypeAdapter.validate_json(stored))
+    dynamic_parts = [
+        (index, part.content, part.scope)
+        for index, message in enumerate(second.all_messages())
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart) and part.dynamic_ref
+    ]
+    return sent, dynamic_parts
+
+
+@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
+async def test_reevaluated_dynamic_prompt_keeps_request_scope():
+    """A dynamic prompt rewritten with its new value keeps `scope='request'`, so it's still sent with its own request only.
+
+    The first run sends it at the end of the request that holds it. The continuation rewrites it where it is, in a
+    request that's been answered, so no later request shows it, the new value included.
+    https://github.com/pydantic/pydantic-ai/issues/15625
+    """
+    sent, dynamic_parts = await review_budget_runs('request', None)
+
+    assert sent == snapshot(
+        [
+            [('user-prompt', 'Review invoice A.', ''), ('user-prompt', '<system>Review slots left: 2</system>', '')],
+            [
+                ('user-prompt', 'Review invoice A.', ''),
+                ('text', 'ok', ''),
+                ('user-prompt', 'Review invoice B.', ''),
+            ],
+        ]
+    )
+    assert dynamic_parts == snapshot([(0, 'Review slots left: 1', 'request')])
+
+
+async def test_reevaluated_dynamic_prompt_keeps_request_scope_with_native_support():
+    """A model that clears request-scoped prompts itself is sent the rewritten prompt where it is, for its API to clear."""
+    sent, dynamic_parts = await review_budget_runs('request', NATIVE_REQUEST_SCOPE)
+
+    assert sent == snapshot(
+        [
+            [('system', 'Review slots left: 2', 'request'), ('user-prompt', 'Review invoice A.', '')],
+            [
+                ('system', 'Review slots left: 1', 'request'),
+                ('user-prompt', 'Review invoice A.', ''),
+                ('text', 'ok', ''),
+                ('user-prompt', 'Review invoice B.', ''),
+            ],
+        ]
+    )
+    assert dynamic_parts == snapshot([(0, 'Review slots left: 1', 'request')])
+
+
+@pytest.mark.parametrize(
+    'profile', [pytest.param(None, id='no-native-support'), pytest.param(NATIVE_REQUEST_SCOPE, id='native-support')]
+)
+async def test_reevaluated_conversation_scoped_dynamic_prompt_is_rewritten_in_place(profile: ModelProfile | None):
+    """A conversation-scoped dynamic prompt, the only kind `Agent.system_prompt` makes, is still rewritten where it is."""
+    sent, dynamic_parts = await review_budget_runs('conversation', profile)
+
+    assert sent == snapshot(
+        [
+            [('system', 'Review slots left: 2', 'conversation'), ('user-prompt', 'Review invoice A.', '')],
+            [
+                ('system', 'Review slots left: 1', 'conversation'),
+                ('user-prompt', 'Review invoice A.', ''),
+                ('text', 'ok', ''),
+                ('user-prompt', 'Review invoice B.', ''),
+            ],
+        ]
+    )
+    assert dynamic_parts == snapshot([(0, 'Review slots left: 1', 'conversation')])
 
 
 def tool_loop_history() -> list[ModelMessage]:

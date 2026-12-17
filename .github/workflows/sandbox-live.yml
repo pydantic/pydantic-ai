@@ -117,6 +117,7 @@ jobs:
           python-version: "3.14"
           enable-cache: true
           cache-suffix: sandbox-${{ matrix.provider }}
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       # The provider SDK is an extra of the `pydantic-ai-harness` workspace member, so
       # `--package` selects that member and `--group dev` adds the root test tooling. Each

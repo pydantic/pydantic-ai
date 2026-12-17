@@ -15,6 +15,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.models import KnownModelName, infer_model_profile, known_model_names
+from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModelName
 from pydantic_ai.providers.gateway import ModelProvider as GatewayModelProvider
 
 from ..conftest import try_import
@@ -33,6 +34,7 @@ with try_import() as imports_successful:
     from pydantic_ai.models.bedrock import BedrockModelName
     from pydantic_ai.models.bedrock_mantle import BedrockMantleModelName
     from pydantic_ai.models.cerebras import CerebrasModelName
+    from pydantic_ai.models.cloudflare import CloudflareChatModelName
     from pydantic_ai.models.cohere import CohereModelName
     from pydantic_ai.models.crusoe import CrusoeModelName
     from pydantic_ai.models.google import GoogleModelName
@@ -52,6 +54,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.moonshotai import MoonshotAIModelName
 
 if not imports_successful():  # pragma: lax no cover
+    CloudflareChatModelName = str
     # Define placeholders so the module can be loaded for test collection
     ModelParam = AllModels = EmbeddingModel = ImageModel = ImageGenerationModel = ChatModel = None
     LatestOpenAIEmbeddingModelNames = LatestOpenAIImageModelNames = LatestXaiImageGenerationModelNames = None
@@ -85,6 +88,8 @@ _PROVIDER_TO_MODEL_NAMES = {
     'bedrock-mantle': BedrockMantleModelName,
     'cerebras': CerebrasModelName,
     'cohere': CohereModelName,
+    'cloudflare': CloudflareChatModelName,
+    'cloudflare-decisions': CloudflareDecisionsModelName,
     'crusoe': CrusoeModelName,
     'deepseek': DeepSeekModelName,
     'google': GoogleModelName,
@@ -229,7 +234,7 @@ class SdkModelLiteral:
 
 
 SDK_MODEL_LITERALS = [
-    SdkModelLiteral('openai', 'openai', AllModels, OpenAIModelName, frozenset({'gpt-6.2-sol', 'gpt-6.2-astra'})),
+    SdkModelLiteral('openai', 'openai', AllModels, OpenAIModelName),
     SdkModelLiteral('openai-image', 'openai', ImageModel, LatestOpenAIImageModelNames),
     SdkModelLiteral('openai-embedding', 'openai', EmbeddingModel, LatestOpenAIEmbeddingModelNames),
     SdkModelLiteral('anthropic', 'anthropic', ModelParam, AnthropicModelName, frozenset({'claude-fable-5-2'})),
@@ -321,12 +326,23 @@ SDK_MODEL_IDS: dict[str, list[str]] = {
             'gpt-5.6-sol',
             'gpt-5.6-terra',
             'gpt-6-astra',
+            'gpt-6-astra-healthcare',
             'gpt-6-cyber',
             'gpt-6-luna',
+            'gpt-6-luna-healthcare',
             'gpt-6-rosalind',
             'gpt-6-sol',
             'gpt-6.1-sol',
+            'gpt-6.1-sol-healthcare',
             'gpt-6.1-terra',
+            'gpt-6.1-terra-healthcare',
+            'gpt-6.2-astra',
+            'gpt-6.2-astra-healthcare',
+            'gpt-6.2-astra-law',
+            'gpt-6.2-sol',
+            'gpt-6.2-sol-healthcare',
+            'gpt-6.3-astra',
+            'gpt-6.3-astra-healthcare',
             'gpt-audio-mini',
             'gpt-audio-mini-2025-12-15',
             'gpt-daybreak-blue-latest',

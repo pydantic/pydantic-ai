@@ -67,7 +67,7 @@ result = agent.run_sync('Clone https://github.com/pydantic/pydantic-ai and summa
 - The first use can take several minutes while Modal builds or pulls the image.
 - Commands run as `root` in `/root`. Pass `working_dir='/root/project'` to keep the project out of the home directory. It is created on a new sandbox.
 - The default image has Python 3.12, `git` and `rg`, but not your project's dependencies. Bake them into a custom `image`, or install them [before the run](#prepare-a-sandbox-before-the-run).
-- It can reach the internet. For network restrictions such as Modal's `block_network`, create the `modal.Sandbox` yourself and [pass it to the run](#continue-in-the-same-sandbox). The model can read every `env` value you pass.
+- It can reach the internet. Pass `allow_internet_access=False` to block it (Modal's `block_network`); that applies to new sandboxes only, not one a run attaches to or resumes. The model can read every `env` value you pass.
 
 ## Continue in the same sandbox
 
@@ -232,7 +232,7 @@ agent = Agent('anthropic:claude-opus-5-5', deps_type=User, capabilities=[UsersMo
 
 - Building a Modal client opens a connection, so build it before the run, not in `get_workspace`, which must not do I/O.
 - Destroy a user's sandbox with that user's client: `await ModalSandbox(client=user.modal_client).destroy(ref)`. With another account's client, the sandbox isn't found and `destroy` returns without an error, so the sandbox keeps billing.
-- Under [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/), `deps` are stored in the workflow's history and a client can't be on them. Put a user ID there, and look the client up in `get_workspace` on the worker.
+- Under [Temporal](https://pydantic.dev/docs/ai/harness/temporal/), `deps` are stored in the workflow's history and a client can't be on them. Put a user ID there, and look the client up in `get_workspace` on the worker.
 
 ## Configuration
 
@@ -243,6 +243,7 @@ agent = Agent('anthropic:claude-opus-5-5', deps_type=User, capabilities=[UsersMo
 | `create_app_if_missing` | Create that app if it doesn't exist. Default: `True`. |
 | `sandbox_timeout` | Seconds a new sandbox lives before Modal stops it, from 10 to 86,400. Default: `86_400`. |
 | `idle_timeout` | Seconds without activity before Modal stops a new sandbox. Default: `None`, no idle limit. |
+| `allow_internet_access` | Network access for newly created sandboxes. `False` sets Modal's `block_network` but doesn't change an existing sandbox, including one a run resumes from message history. To continue a conversation in a new sandbox with networking off, pass `workspace='new'` to the run. Default: `True`. |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `/root` on the default image, otherwise the image's own. Created on a new sandbox. On an attached one, it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine reaches the sandbox. The agent's commands can read these, so leave out secrets it shouldn't see. |
 | `client` | A `modal.Client`, such as one from `modal.Client.from_credentials`. Default: `None`, Modal's client from the environment or config. |
@@ -269,28 +270,28 @@ Add `TemporalDurability()` next to `ModalSandbox()` and install the `temporal` e
 
 ## Telemetry
 
-`ModalSandbox` emits no spans of its own. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation runs inside its tool call's span.
+`ModalSandbox` emits no spans of its own. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under its tool call's span.
 
 ## Upgrading from the previous `ModalSandbox`
 
 <span id="migration-table"></span><span id="what-changed-in-the-lifecycle"></span>
 
-The previous `ModalSandbox` registered its own `run_command`, `read_file`, `write_file` and `list_directory` tools and terminated its sandbox when the run ended. Now it only supplies the sandbox, so add `Coder()`, or `Shell()` and `FileSystem()`. Old arguments still construct, with a `HarnessDeprecationWarning` that names the replacement, and are ignored (`sandbox_id` still attaches). Removed imports fail with an error that names the replacement.
+The previous `ModalSandbox` registered its own `run_command`, `read_file`, `write_file` and `list_directory` tools and terminated its sandbox when the run ended. Now it only supplies the sandbox, so add `Coder()`, or `Shell()` and `FileSystem()`. The old arguments are removed: passing one raises `TypeError`. Removed imports fail with an error that names the replacement.
 
 | Previous API | Now |
 | --- | --- |
 | Sandbox terminated when the run ends | No longer: it keeps running, and billing, until its `sandbox_timeout` (24 hours by default) ends it. Set `idle_timeout=`, or call `await ModalSandbox().destroy(result.workspace.ref)`. |
 | `image`, `app_name`, `create_app_if_missing`, `env` | Unchanged. `image` also takes a `modal.Image`, and its default now has `git` and `ripgrep`. |
 | `sandbox_timeout` | Unchanged name. The default is now `86_400` (24 hours) instead of `300`. |
-| `workdir` | Renamed `working_dir`. `workdir=` still works, with a deprecation warning. |
+| `workdir` | Renamed `working_dir`. |
 | Default working directory | `/root` on the default image, where the old default image (`python:3.12-slim`) started commands in `/`. A custom image keeps its own `WORKDIR`. |
-| `sandbox_id` | Deprecated. It still attaches to that sandbox when the run has no ref of its own, even with `workspace='new'`. Use `agent.run(..., workspace=WorkspaceRef(provider='modal', id=sandbox_id))`. |
-| `session`, `ModalSandboxSession` | `session` is deprecated and ignored. `ModalSandboxSession` is removed. Use `agent.run(..., workspace=ModalSandboxBackend(sandbox=<modal.Sandbox>))`. |
-| `default_command_timeout` | Deprecated and ignored. Use `Shell(default_timeout=...)`. |
-| `max_command_timeout` | Deprecated and ignored, with no direct equivalent. Nothing caps a timeout the model asks for. `Shell(default_timeout=...)` sets the timeout of commands that don't give one. `sandbox_timeout` limits the lifetime of a new sandbox and does not apply to attached sandboxes. |
-| `max_output_bytes`, `max_output_lines` | Deprecated and ignored. Use `Shell(max_output_chars=...)` or `ToolOutputLimits`. A command whose combined stdout and stderr pass 10 MiB is stopped and raises `WorkspaceOutputLimitError`. |
-| `max_read_bytes` | Deprecated and ignored. Use `FileSystem(max_read_lines=..., max_read_chars=...)`. |
-| `instructions` | Deprecated and ignored. Use the agent's `instructions`. |
+| `sandbox_id` | Removed. Use `agent.run(..., workspace=WorkspaceRef(provider='modal', id=sandbox_id))`. |
+| `session`, `ModalSandboxSession` | Removed. Use `agent.run(..., workspace=ModalSandboxBackend(sandbox=<modal.Sandbox>))`. |
+| `default_command_timeout` | Removed. Use `Shell(default_timeout=...)`. |
+| `max_command_timeout` | Removed, with no direct equivalent. Nothing caps a timeout the model asks for. `Shell(default_timeout=...)` sets the timeout of commands that don't give one. `sandbox_timeout` limits the lifetime of a new sandbox and does not apply to attached sandboxes. |
+| `max_output_bytes`, `max_output_lines` | Removed. Use `Shell(max_output_chars=...)` or `ToolOutputLimits`. A command whose combined stdout and stderr pass 10 MiB is stopped and raises `WorkspaceOutputLimitError`. |
+| `max_read_bytes` | Removed. Use `FileSystem(max_read_lines=..., max_read_chars=...)`. |
+| `instructions` | Removed. Use the agent's `instructions`. |
 | `run_command` tool | Removed. Use `Shell()`. |
 | `read_file`, `write_file`, `list_directory` tools | Removed. Use `FileSystem()`. It only reaches the working directory and below. `FileSystem(root_dir='/')` reaches the whole sandbox, as the old tools did. `read_file`'s `offset` counts lines from 1, as the old tool did. |
 | `PrefixTools(ModalSandbox(...), prefix='modal')` next to `Shell()` or `FileSystem()` | The `modal_*` tools are gone, and the unprefixed `Shell` and `FileSystem` tools, which used to act on your machine, now run in the sandbox. Drop `PrefixTools`. |

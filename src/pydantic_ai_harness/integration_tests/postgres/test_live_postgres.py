@@ -42,6 +42,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 from typing import Protocol
 from uuid import uuid4
 
@@ -49,7 +50,8 @@ import anyio
 import asyncpg
 import pytest
 
-from pydantic_ai import Agent, Conversation
+from pydantic_ai import Agent, BinaryImage, Conversation
+from pydantic_ai.conversation_store import ConversationConflict, ConversationRecord
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -790,11 +792,17 @@ async def test_step_persistence_a_role_without_create_uses_existing_tables() -> 
     """A role granted only reads and writes on the tables can register runs and save snapshots."""
     async with live_tables() as (pool, prefix):
         await PostgresStepStore(pool, table=prefix, media_store=None).register_run(RunRecord(run_id='by-owner'))
-        suffixes = ('runs', 'events', 'snapshots', 'messages', 'snapshot_keys', 'tool_effects')
+        suffixes = ('runs', 'events', 'snapshots', 'messages', 'instructions', 'snapshot_keys', 'tool_effects')
         async with _writer_pool(pool, prefix, *(f'{prefix}_{suffix}' for suffix in suffixes)) as writer_pool:
             store = PostgresStepStore(writer_pool, table=prefix, media_store=None)
             await store.register_run(RunRecord(run_id='by-writer'))
-            await store.save_snapshot(ContinuableSnapshot(run_id='by-writer', step_index=0, messages=_user_messages()))
+            long_instructions = 'Long instructions. ' * 100
+            messages: list[ModelMessage] = [
+                ModelRequest(parts=[UserPromptPart(content='q')], instructions=long_instructions)
+            ]
+            await store.save_snapshot(ContinuableSnapshot(run_id='by-writer', step_index=0, messages=messages))
+            latest = await store.latest_snapshot(run_id='by-writer')
+            assert latest is not None and latest.messages == messages
             assert {run.run_id for run in await store.list_runs()} == {'by-owner', 'by-writer'}
 
 
@@ -1806,6 +1814,45 @@ async def test_conversation_store_save_sharing_a_message_a_delete_is_releasing_k
         assert await store.load(kept.conversation_id) == kept
 
 
+@pytest.mark.parametrize('isolation', ['repeatable read', 'serializable'])
+async def test_conversation_store_concurrent_writers_on_a_pool_defaulting_to_a_stricter_isolation(
+    isolation: str,
+) -> None:
+    """Each write sets `READ COMMITTED` itself, so a race ends in success or `ConversationConflict`, not a serialization error."""
+    async with live_tables() as (_, prefix):
+        driver_pool = await asyncpg.create_pool(  # pyright: ignore[reportUnknownMemberType]
+            postgres_url(), min_size=1, max_size=4, server_settings={'default_transaction_isolation': isolation}
+        )
+        try:
+            store = PostgresConversationStore(as_store_pool(driver_pool), table=prefix, media_store=None)
+            conversation = Conversation(messages=_user_messages())
+            await store.save(conversation)
+            conversation_id = conversation.conversation_id
+
+            async def save(text: str) -> None:
+                loaded = await store.load(conversation_id)
+                assert loaded is not None
+                loaded.messages.extend(_user_messages(text))
+                try:
+                    await store.save(loaded)
+                except ConversationConflict:
+                    pass
+
+            for round_ in range(5):
+                async with anyio.create_task_group() as tg:
+                    for i in range(4):
+                        tg.start_soon(save, f'{round_}-{i}')
+                        tg.start_soon(partial(store.update, conversation_id, title=f'{round_}-{i}'))
+
+            async with anyio.create_task_group() as tg:
+                for _ in range(4):
+                    tg.start_soon(store.delete, conversation_id)
+
+            assert await store.load(conversation_id) is None
+        finally:
+            await driver_pool.close()
+
+
 async def test_conversation_store_shares_a_prefix_with_the_step_store() -> None:
     """Deleting a conversation doesn't touch the step store's messages under the same prefix."""
     async with live_tables() as (pool, prefix):
@@ -1831,3 +1878,94 @@ async def test_conversation_store_a_role_without_create_uses_existing_tables() -
             conversation = Conversation(messages=_user_messages())
             await store.save(conversation)
             assert await store.load(conversation.conversation_id) == conversation
+
+
+class _RollBack(Exception):
+    """Raised inside a transaction block to roll it back."""
+
+
+def _image_messages(text: str) -> list[ModelMessage]:
+    """A prompt with an image past the threshold the tests below externalize at."""
+    return [ModelRequest(parts=[UserPromptPart([text, BinaryImage(data=text.encode() * 64, media_type='image/png')])])]
+
+
+async def test_conversation_store_on_a_caller_connection_commits_and_rolls_back_with_its_transaction() -> None:
+    """A save, the tables it creates and its media join the caller's transaction, and are created again after a rollback."""
+    async with live_tables() as (pool, prefix), pool.acquire() as connection:
+        store = PostgresConversationStore(connection=connection, table=prefix, media_threshold_bytes=64)
+        rolled_back = Conversation(messages=_image_messages('rolled back'))
+        with pytest.raises(_RollBack):
+            async with connection.transaction():
+                await store.save(rolled_back)
+                assert await store.load(rolled_back.conversation_id) == rolled_back
+                raise _RollBack
+        assert not await table_exists(pool, f'{prefix}_conv_records')
+        assert not await table_exists(pool, f'{prefix}_media')
+
+        committed = Conversation(messages=_image_messages('committed'))
+        async with connection.transaction():
+            await store.save(committed)
+            assert not await table_exists(pool, f'{prefix}_conv_records')
+
+        on_the_pool = PostgresConversationStore(pool, table=prefix)
+        assert await on_the_pool.load(committed.conversation_id) == committed
+        assert await on_the_pool.load(rolled_back.conversation_id) is None
+        assert await count_rows(pool, f'{prefix}_media') == 1
+
+
+async def test_conversation_store_a_failed_save_leaves_the_caller_transaction_usable() -> None:
+    """A save runs in a savepoint, so a conflict or a server error undoes only its own writes."""
+    async with live_tables() as (pool, prefix), pool.acquire() as connection:
+        store = PostgresConversationStore(connection=connection, table=prefix, media_store=None)
+        conversation = Conversation(messages=_user_messages('one'))
+        [stored] = await store.save(conversation)
+        stale = await store.load(conversation.conversation_id)
+        assert stale is not None
+        stale.messages.extend(_user_messages('lost'))
+        other = Conversation(messages=_user_messages('other'))
+
+        async with connection.transaction():
+            conversation.messages.extend(_user_messages('two'))
+            await store.save(conversation)
+            with pytest.raises(ConversationConflict):
+                await store.save(stale)
+            with pytest.raises(asyncpg.UniqueViolationError):
+                # The entry is stored already, so the server refuses the insert and aborts the savepoint.
+                await store.write_record(
+                    ConversationRecord(conversation_id='duplicate', head_id=stored.id),
+                    new_entries=[stored],
+                    expected_revision=None,
+                )
+            await store.save(other)
+
+        on_the_pool = PostgresConversationStore(pool, table=prefix, media_store=None)
+        assert await on_the_pool.load(conversation.conversation_id) == conversation
+        assert await on_the_pool.load(other.conversation_id) == other
+        assert await on_the_pool.load('duplicate') is None
+        assert await count_rows(pool, f'{prefix}_conv_entries') == 3
+
+
+async def test_conversation_store_writes_in_a_serializable_caller_transaction() -> None:
+    """On a `connection=`, writes keep the caller's isolation level: a savepoint can't change it."""
+    async with live_tables() as (pool, prefix), pool.acquire() as connection:
+        store = PostgresConversationStore(connection=connection, table=prefix, media_store=None)
+        conversation = Conversation(messages=_user_messages('one'))
+        async with connection.transaction(isolation='serializable'):  # pyright: ignore[reportCallIssue]
+            await store.save(conversation)
+            await store.update(conversation.conversation_id, title='renamed')
+            await store.delete(conversation.conversation_id)
+        assert await store.load(conversation.conversation_id) is None
+
+
+async def test_conversation_store_concurrent_calls_on_a_caller_connection_take_turns() -> None:
+    """Asyncpg refuses a second statement on a connection that is running one, so the store's calls queue."""
+    async with live_tables() as (pool, prefix), pool.acquire() as connection:
+        store = PostgresConversationStore(connection=connection, table=prefix, media_threshold_bytes=64)
+        conversations = [Conversation(messages=_image_messages(str(i))) for i in range(10)]
+
+        async with anyio.create_task_group() as tg:
+            for conversation in conversations:
+                tg.start_soon(store.save, conversation)
+                tg.start_soon(store.load, conversation.conversation_id)
+
+        assert [await store.load(c.conversation_id) for c in conversations] == conversations

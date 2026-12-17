@@ -1,19 +1,36 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import AdvisorTool, Agent, RunContext, Tool
+from pydantic_ai import AdvisorTool, Agent, DeferredToolRequests, RunContext, Tool, ToolDefinition
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, ModelFallback, NativeTool, PrefixTools
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Instrumentation,
+    ModelFallback,
+    NativeTool,
+    PrefixTools,
+    PrepareTools,
+    ValidatedToolArgs,
+)
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    ModelAPIError,
+    ModelRetry,
+    SkipToolExecution,
+    ToolFailed,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -27,14 +44,14 @@ from pydantic_ai.models import AbstractModel, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import CacheSetting, ModelSettings
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.advisor import Advisor
 from tests.conftest import try_import
 from tests.harness.conftest import (
     CountingModel,
     agent_run_names,
+    enclosing_agent_runs,
     openai_imports_successful,
     openai_without_token_counting,
 )
@@ -253,6 +270,27 @@ class TestAdvisor:
 
         assert 'advisor' in agent_run_names(capfire)
 
+    async def test_local_advisor_run_is_traced_under_the_executor_run(self, capfire: CaptureLogfire) -> None:
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('Use a staged rollout.')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if not _has_tool_return(messages):
+                return ModelResponse(parts=[ToolCallPart('advisor', {'prompt': 'How?'}, tool_call_id='advisor-1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(
+            _ProviderFunctionModel('anthropic', executor, supports_advisor=True),
+            name='outer',
+            capabilities=[Advisor(advisor), Instrumentation()],
+        )
+
+        await agent.run('Plan the deployment.')
+
+        assert agent_run_names(capfire) == ['advisor', 'outer']
+        assert enclosing_agent_runs(capfire, 'advisor') == ['outer']
+
     async def test_unsupported_native_profile_exposes_local_tool(self) -> None:
         seen: list[ModelRequestParameters] = []
 
@@ -360,6 +398,98 @@ class TestAdvisor:
             ]
         )
 
+    @pytest.mark.parametrize('hook_before_advisor', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_call_over_max_uses_is_an_ordinary_tool_result(self, hook_before_advisor: bool) -> None:
+        """The limit reply is the call's result, as when the tool returned it.
+
+        The run's usage counts the refused call, and every capability's `after_tool_execute` sees the reply, wherever
+        it's ordered.
+        """
+
+        @dataclass
+        class SeeResults(AbstractCapability[object]):
+            seen: list[tuple[object, int]] = field(default_factory=list[tuple[object, int]])
+
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: object,
+            ) -> object:
+                self.seen.append((result, ctx.usage.tool_calls))
+                return result
+
+        advisor_calls = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal advisor_calls
+            advisor_calls += 1
+            return ModelResponse(parts=[TextPart('first advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if not _has_tool_return(messages):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='advisor-1'),
+                        ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='advisor-2'),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        hook = SeeResults()
+        advisor = Advisor(_ProviderFunctionModel('anthropic', advisor_model), max_uses=1)
+        agent = Agent(FunctionModel(executor), capabilities=[hook, advisor] if hook_before_advisor else [advisor, hook])
+
+        result = await agent.run('Ask twice.')
+
+        assert advisor_calls == 1
+        assert result.usage.tool_calls == 2
+        # The two calls run in parallel, so the hook may see them in either order.
+        assert sorted(str(result) for result, _ in hook.seen) == [
+            'Advisor consultation limit reached for this model request. Continue without further advice.',
+            'first advice',
+        ]
+        assert sorted(tool_calls for _, tool_calls in hook.seen) == [1, 2]
+
+    async def test_a_prepare_callback_that_drops_tool_metadata_keeps_the_max_uses_limit(self) -> None:
+        advisor_calls = 0
+        tool_returns: list[str] = []
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal advisor_calls
+            advisor_calls += 1
+            return ModelResponse(parts=[TextPart('first advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if not _has_tool_return(messages):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='advisor-1'),
+                        ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='advisor-2'),
+                    ]
+                )
+            tool_returns.extend(
+                str(part.content) for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+            )
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def drop_metadata(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, metadata=None) for tool_def in tool_defs]
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(FunctionModel(executor), capabilities=[Advisor(advisor, max_uses=1), PrepareTools(drop_metadata)])
+
+        await agent.run('Ask twice.')
+
+        assert advisor_calls == 1
+        assert tool_returns == [
+            'first advice',
+            'Advisor consultation limit reached for this model request. Continue without further advice.',
+        ]
+
     async def test_invalid_call_does_not_consume_max_uses(self) -> None:
         advisor_calls = 0
         executor_calls = 0
@@ -387,6 +517,184 @@ class TestAdvisor:
         await agent.run('Ask twice.')
 
         assert advisor_calls == 1
+
+    async def test_a_call_another_capability_skips_does_not_consume_max_uses(self) -> None:
+        @dataclass
+        class SkipFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'skipped':
+                    raise SkipToolExecution('skipped')
+                return args
+
+        tool_returns: list[str] = []
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal tool_returns
+            if not _has_tool_return(messages):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='skipped'),
+                        ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                    ]
+                )
+            tool_returns = [
+                str(part.content) for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+            ]
+            return ModelResponse(parts=[TextPart('done')])
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(FunctionModel(executor), capabilities=[Advisor(advisor, max_uses=1), SkipFirst()])
+
+        await agent.run('Ask twice.')
+
+        assert tool_returns == ['skipped', 'advice']
+
+    async def test_a_call_another_capability_holds_for_approval_does_not_consume_max_uses(self) -> None:
+        @dataclass
+        class HoldFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'held':
+                    raise ApprovalRequired()
+                return args
+
+        async def one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, sequential=True) for tool_def in tool_defs]
+
+        consultations = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal consultations
+            consultations += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='held'),
+                    ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                ]
+            )
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(
+            FunctionModel(executor),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[Advisor(advisor, max_uses=1), HoldFirst(), PrepareTools(one_at_a_time)],
+        )
+
+        result = await agent.run('Ask twice.')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['held']
+        assert consultations == 1
+
+    @pytest.mark.parametrize('stop', [ModelRetry, ToolFailed])
+    @pytest.mark.parametrize('stopper_before_advisor', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_call_another_capability_stops_does_not_consume_max_uses(
+        self, stop: type[ModelRetry | ToolFailed], stopper_before_advisor: bool
+    ) -> None:
+        """A call another capability's `before_tool_execute` stops never consulted, wherever that capability is ordered."""
+
+        @dataclass
+        class StopFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'stopped':
+                    raise stop('say it differently')
+                return args
+
+        async def one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, sequential=True) for tool_def in tool_defs]
+
+        consultations = 0
+        executor_calls = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal consultations
+            consultations += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal executor_calls
+            executor_calls += 1
+            if executor_calls == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='stopped'),
+                        ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        advisor = Advisor(_ProviderFunctionModel('anthropic', advisor_model), max_uses=1)
+        stopper = StopFirst()
+        agent = Agent(
+            FunctionModel(executor),
+            capabilities=[
+                *([stopper, advisor] if stopper_before_advisor else [advisor, stopper]),
+                PrepareTools(one_at_a_time),
+            ],
+        )
+
+        result = await agent.run('Ask twice.')
+
+        consulted = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_call_id == 'consulted'
+        ]
+        assert consultations == 1
+        assert consulted == ['advice']
+
+    async def test_a_call_another_capability_defers_does_not_consume_max_uses(self) -> None:
+        @dataclass
+        class DeferFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'deferred':
+                    raise CallDeferred()
+                return args
+
+        async def one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, sequential=True) for tool_def in tool_defs]
+
+        consultations = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal consultations
+            consultations += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='deferred'),
+                    ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                ]
+            )
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(
+            FunctionModel(executor),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[Advisor(advisor, max_uses=1), DeferFirst(), PrepareTools(one_at_a_time)],
+        )
+
+        result = await agent.run('Ask twice.')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.calls] == ['deferred']
+        assert consultations == 1
 
     async def test_max_uses_resets_for_each_executor_request(self) -> None:
         advisor_calls = 0
@@ -416,6 +724,30 @@ class TestAdvisor:
         agent = Agent(FunctionModel(executor), capabilities=[Advisor(advisor, max_uses=1)])
 
         await agent.run('Ask on consecutive requests.')
+
+        assert advisor_calls == 2
+
+    async def test_a_callable_max_uses_returning_none_leaves_local_consultations_unlimited(self) -> None:
+        advisor_calls = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal advisor_calls
+            advisor_calls += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if sum(isinstance(part, ToolReturnPart) for message in messages for part in message.parts) < 2:
+                return ModelResponse(parts=[ToolCallPart('advisor', {'prompt': 'question'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        # Typed to return an `int`, but a callable that returns `None` at runtime leaves consultations unlimited.
+        advisor = Advisor(
+            _ProviderFunctionModel('anthropic', advisor_model),
+            max_uses=lambda _ctx: None,  # pyright: ignore[reportArgumentType]
+        )
+        agent = Agent(FunctionModel(executor), capabilities=[advisor])
+
+        await agent.run('Ask twice.')
 
         assert advisor_calls == 2
 
@@ -727,6 +1059,19 @@ class TestAdvisor:
             model='claude-opus-4-8', max_tokens=2048, provider_settings={'anthropic': {'caching': '1h'}}
         )
 
+    async def test_native_advisor_with_caching_false_sends_no_provider_settings(self) -> None:
+        seen: list[ModelRequestParameters] = []
+
+        def executor(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.model_request_parameters)
+            return ModelResponse(parts=[TextPart('done')])
+
+        model = _ProviderFunctionModel('anthropic', executor, supports_advisor=True)
+        agent = Agent(model, capabilities=[Advisor('anthropic:claude-opus-4-8', local=False, caching=False)])
+        await agent.run('Review this plan.')
+
+        assert seen[0].native_tools == [AdvisorTool(model='claude-opus-4-8')]
+
     async def test_merged_local_advisor_uses_settings_only_one_instance_states(self) -> None:
         advisor_settings: list[ModelSettings | None] = []
 
@@ -867,7 +1212,6 @@ class TestAdvisor:
             'model',
             'native',
             'local',
-            'mode',  # TODO(harness 1.0, #12997): remove with the deprecated `Advisor.mode`.
             'max_uses',
             'max_tokens',
             'caching',
@@ -877,6 +1221,42 @@ class TestAdvisor:
             'description',
         }
         assert definitions['short_spec_Advisor']['properties']['Advisor']['anyOf'][-1] == {'type': 'string'}
+
+    @pytest.mark.parametrize(
+        ('caching', 'ttl'),
+        [
+            (None, None),
+            (False, False),
+            (True, '5m'),
+            ({}, '5m'),
+            ('30m', '5m'),
+            ('1h', '1h'),
+            ({'retention': '12h'}, '1h'),
+        ],
+    )
+    def test_caching_takes_a_cache_setting(self, caching: CacheSetting | None, ttl: str | bool | None) -> None:
+        """Not a VCR test: constructor normalization sends no model request."""
+        assert Advisor[None]('test', caching=caching).caching == ttl
+        assert Advisor[None].from_spec('test', caching=caching).caching == ttl
+
+    @pytest.mark.parametrize(
+        ('caching', 'match'),
+        [
+            ('2h', 'Unknown `caching` retention'),
+            ({'ttl': '1h'}, 'Unknown `caching` option'),
+            ({'retention': '1h', 'messages': False}, 'would cache nothing'),
+            ({'retention': '1h', 'messages': 'false'}, 'takes a bool for `messages`'),
+        ],
+    )
+    def test_caching_rejects_what_it_cannot_honor(self, caching: object, match: str) -> None:
+        """Not a VCR test: constructor validation sends no model request."""
+        with pytest.raises(UserError, match=match):
+            Advisor[None]('test', caching=caching)  # pyright: ignore[reportArgumentType]
+
+    def test_caching_false_survives_a_merge(self) -> None:
+        """Not a VCR test: `combine` sends no model request."""
+        merged = Advisor[None].combine([Advisor[None]('test', caching='1h'), Advisor[None]('test', caching=False)])
+        assert isinstance(merged, Advisor) and merged.caching is False
 
     def test_from_spec_forwards_its_fields(self) -> None:
         advisor = Advisor[None].from_spec(
@@ -924,67 +1304,17 @@ class TestAdvisor:
 
 
 class TestAdvisorNativeOrLocal:
-    """`native` and `local` follow the `NativeOrLocalTool` contract, and the deprecated `mode` maps onto them.
+    """`native` and `local` follow the `NativeOrLocalTool` contract.
 
     Unit tests: they pin which halves a configuration builds, which no provider recording shows.
     """
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    @pytest.mark.parametrize(
-        ('mode', 'replacement', 'halves'),
-        [
-            ('auto', 'omit `mode`', (True, True)),
-            ('native', 'pass `local=False`', (True, False)),
-            ('local', 'pass `native=False`', (False, True)),
-        ],
-    )
-    def test_deprecated_mode_builds_what_native_and_local_build(
-        self, mode: Literal['auto', 'native', 'local'], replacement: str, halves: tuple[bool, bool]
-    ) -> None:
-        with pytest.warns(
-            HarnessDeprecationWarning, match=rf'`Advisor\(mode={mode!r}\)` is deprecated: {re.escape(replacement)}'
-        ) as warned:
-            deprecated = Advisor[None]('anthropic:claude-opus-4-8', mode=mode)
-        assert warned[0].filename == __file__
-        current = {
-            'auto': lambda: Advisor[None]('anthropic:claude-opus-4-8'),
-            'native': lambda: Advisor[None]('anthropic:claude-opus-4-8', local=False),
-            'local': lambda: Advisor[None]('anthropic:claude-opus-4-8', native=False),
-        }[mode]()
-
-        for advisor in (deprecated, current):
-            assert (bool(advisor.get_native_tools()), advisor.get_toolset() is not None) == halves
-            with pytest.warns(HarnessDeprecationWarning, match=r'`Advisor.mode` is deprecated'):
-                assert advisor.mode == mode  # pyright: ignore[reportDeprecated]
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    def test_deprecated_mode_rejects_an_unknown_value_or_native_and_local(self) -> None:
-        with pytest.raises(ValueError, match=r"Advisor.mode must be 'auto', 'native', or 'local'"):
-            Advisor('test', mode='invalid')  # pyright: ignore[reportArgumentType]
-        with pytest.raises(UserError, match=r'either the deprecated `mode` or `native`/`local`'):
-            Advisor('anthropic:claude-opus-4-8', mode='native', local=False)
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    @pytest.mark.parametrize(('earlier', 'later'), [('native', 'auto'), ('auto', 'native'), ('local', 'native')])
-    def test_merging_deprecated_modes_keeps_the_later_one(
-        self, earlier: Literal['auto', 'native', 'local'], later: Literal['auto', 'native', 'local']
-    ) -> None:
-        """Each `mode` states both halves, so the later one wins outright, as merging the `mode` field did."""
-        with pytest.warns(HarnessDeprecationWarning):
-            capabilities = [Advisor[None]('anthropic:claude-opus-4-8', mode=m) for m in (earlier, later)]
-
-        merged = Advisor[None].combine(capabilities)
-
-        assert isinstance(merged, Advisor)
-        with pytest.warns(HarnessDeprecationWarning):
-            assert merged.mode == later  # pyright: ignore[reportDeprecated]
 
     @pytest.mark.parametrize('later_local', [True, None])
     @pytest.mark.parametrize('later_model', ['anthropic:claude-opus-4-8', 'openai:gpt-5.4'])
     def test_a_later_default_advisor_turns_the_local_fallback_back_on(
         self, later_model: str, later_local: Literal[True] | None
     ) -> None:
-        """A default `Advisor` states `local=True`, as the default `mode='auto'` did, so it wins a merge.
+        """A default `Advisor` states `local=True`, so it wins a merge.
 
         Keeping the earlier `local=False` instead would pair it with a model the native advisor can't use.
         """
@@ -994,34 +1324,6 @@ class TestAdvisorNativeOrLocal:
 
         assert isinstance(merged, Advisor)
         assert merged.get_toolset() is not None
-        # TODO(harness 1.0, #12997): drop this deprecated `mode` check.
-        with pytest.warns(HarnessDeprecationWarning):
-            assert merged.mode == 'auto'  # pyright: ignore[reportDeprecated]
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    def test_setting_the_deprecated_mode_rebuilds_the_halves(self) -> None:
-        advisor = Advisor[None]('anthropic:claude-opus-4-8')
-
-        with pytest.warns(
-            HarnessDeprecationWarning, match=r'`Advisor.mode` is deprecated: pass `native=False`'
-        ) as warned:
-            advisor.mode = 'local'  # pyright: ignore[reportDeprecated]
-
-        assert warned[0].filename == __file__
-        assert advisor.get_native_tools() == []
-        assert advisor.get_toolset() is not None
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    def test_setting_an_invalid_deprecated_mode_leaves_the_advisor_unchanged(self) -> None:
-        advisor = Advisor[None]('openrouter:anthropic/claude-opus-4.8', max_uses=2)
-
-        with pytest.raises(ValueError, match=r"Advisor.mode must be 'auto', 'native', or 'local'"):
-            advisor.mode = 'invalid'  # pyright: ignore[reportAttributeAccessIssue]
-        with pytest.warns(HarnessDeprecationWarning), pytest.raises(ValueError, match='not supported by OpenRouter'):
-            advisor.mode = 'native'  # pyright: ignore[reportDeprecated]
-
-        assert advisor.get_toolset() is not None
-        assert advisor.get_native_tools()
 
     def test_accepts_the_shared_capability_options(self) -> None:
         advisor = Advisor[None](
@@ -1036,17 +1338,6 @@ class TestAdvisorNativeOrLocal:
         toolset = advisor.get_toolset()
         assert toolset is not None
         assert toolset.id == 'team_advisor'
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    def test_agent_spec_accepts_the_deprecated_mode(self) -> None:
-        with pytest.warns(HarnessDeprecationWarning, match=r"`Advisor\(mode='local'\)` is deprecated"):
-            agent = Agent.from_spec(
-                {'model': 'test', 'capabilities': [{'Advisor': {'model': 'test', 'mode': 'local'}}]},
-                custom_capability_types=[Advisor],
-            )
-
-        [advisor] = [c for c in agent.root_capability.capabilities if isinstance(c, Advisor)]
-        assert advisor.get_native_tools() == []
 
     def test_local_true_builds_the_advisor_tool(self) -> None:
         for advisor in (Advisor[None]('test', local=True), Advisor[None]('test')):
@@ -1174,6 +1465,3 @@ class TestAdvisorNativeOrLocal:
         advisor = Advisor[None]('anthropic:claude-opus-4-8', output_type=bool)
 
         assert advisor.get_native_tools() == []
-        with pytest.warns(HarnessDeprecationWarning):
-            # TODO(harness 1.0, #12997): drop this deprecated `mode` check.
-            assert advisor.mode == 'auto'  # pyright: ignore[reportDeprecated]

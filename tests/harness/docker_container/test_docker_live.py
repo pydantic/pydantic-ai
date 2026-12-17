@@ -130,6 +130,26 @@ class TestLiveDocker(WorkspaceBackendSuite):
         assert (await backend.run(_ALIVE.format(f'/proc/{child}/status'), shell=True)).exit_code != 0
         assert (await backend.run(_ALIVE.format(f'/proc/{survivor}/status'), shell=True)).exit_code == 0
 
+    @pytest.mark.parametrize(
+        ('command', 'exit_code'),
+        [
+            ("trap 'kill 0' EXIT; sleep 0.1 & wait; echo done", 143),
+            ('echo done; kill 0', 143),
+            ('echo done; kill -HUP 0', 129),
+            ('echo done; kill -INT 0', 130),
+        ],
+    )
+    async def test_a_command_that_signals_its_own_process_group_returns_its_exit_code(
+        self, backend: WorkspaceBackend, command: str, exit_code: int
+    ) -> None:
+        # The fake docker runs the wrapper in a local process group; only a real container shows that the
+        # signal reaches the command's group and not the container's init, so the container keeps running.
+        assert isinstance(backend, DockerContainerBackend)
+        result = await backend.run(command, shell=True)
+
+        assert (result.exit_code, result.stdout) == (exit_code, 'done\n')
+        assert (await backend.run(['echo', 'still running'])).stdout == 'still running\n'
+
     async def test_new_containers_get_a_process_limit_docker_args_can_replace(
         self, created: list[WorkspaceBackend]
     ) -> None:

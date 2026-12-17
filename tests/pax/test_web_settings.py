@@ -4,6 +4,7 @@ import io
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -11,15 +12,19 @@ from pydantic import JsonValue, TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
+    AuxiliaryUsageEntry,
     DialogOpened,
     Notice,
     SettingsChanged,
     StatusChanged,
     ThemeChanged,
     TurnEnded,
+    TurnUsage,
 )
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.cli.self_update import Installed, Updates
@@ -76,7 +81,7 @@ def test_the_set_menu_edits_settings_from_the_page(make_web: MakeWeb) -> None:
     """`/set`'s rows, edited from the page, save and apply as the terminal menu does, and the terminal says so."""
     web_ = make_web(Agent(TestModel()))
     rows = fields(web_, 'set')
-    assert 'run.instructions' not in rows, '/system_prompt edits it'
+    assert 'run.instructions' not in rows, '/system-prompt edits it'
     assert rows['display.thinking'] == {
         'key': 'display.thinking',
         'label': 'display.thinking',
@@ -256,10 +261,10 @@ def test_a_host_finds_only_declared_available_menus() -> None:
 
 
 def test_system_prompt_menu_edits_your_instructions_in_the_page(make_web: MakeWeb) -> None:
-    """`/system_prompt` opens its menu here: a multi-line dialog edits yours, and a read-only one shows the prompt."""
+    """`/system-prompt` opens its menu here: a multi-line dialog edits yours, and a read-only one shows the prompt."""
     web_ = make_web(Agent(TestModel()))
-    assert web_.post('/api/input', {'text': '/system_prompt'}).json() == {'menu': 'system_prompt'}
-    rows = fields(web_, 'system_prompt')
+    assert web_.post('/api/input', {'text': '/system-prompt'}).json() == {'menu': 'system-prompt'}
+    rows = fields(web_, 'system-prompt')
     assert [(key, row['button'], row['action']) for key, row in rows.items()] == [
         ('instructions', 'Edit…', True),
         ('append', 'Append…', True),
@@ -268,7 +273,7 @@ def test_system_prompt_menu_edits_your_instructions_in_the_page(make_web: MakeWe
     with web_.client.websocket_connect(SOCKET, headers=ORIGIN) as socket:
         socket.receive_text()
         with ThreadPoolExecutor(1) as pool:
-            action = pool.submit(web_.post, '/api/commands/system_prompt/fields/instructions/action')
+            action = pool.submit(web_.post, '/api/commands/system-prompt/fields/instructions/action')
             dialog = receive_until(socket, DialogOpened)[1].dialog
             assert (dialog.kind, dialog.multiline, dialog.secret) == ('text', True, False)
             answered = web_.post(f'/api/dialogs/{dialog.id}', {'value': ' Be brief.\n\nUse British spelling. '})
@@ -279,7 +284,7 @@ def test_system_prompt_menu_edits_your_instructions_in_the_page(make_web: MakeWe
             assert web_.shell.context.settings.instructions == 'Be brief.\n\nUse British spelling.'
             assert 'Saved your instructions.' in terminal(web_)
 
-            viewing = pool.submit(web_.post, '/api/commands/system_prompt/fields/prompt/action')
+            viewing = pool.submit(web_.post, '/api/commands/system-prompt/fields/prompt/action')
             dialog = receive_until(socket, DialogOpened)[1].dialog
             assert dialog.kind == 'view' and dialog.text.startswith('Nothing was sent in this conversation yet.')
             assert web_.post(f'/api/dialogs/{dialog.id}', {'value': 'closed'}).status_code == 204
@@ -303,6 +308,37 @@ def test_usage_and_cost_notices_carry_the_figures_they_report(make_web: MakeWeb)
         web_.post('/api/input', {'text': '/cost'})
         cost = receive_until(socket, Notice)[1]
         assert cost.usage == usage.usage
+        # Recorded auxiliary usage appears in both `/usage` and `/cost` web cards and totals.
+        web_.portal.call(
+            lambda: web_.shell.session.record_usage(
+                'compaction',
+                (
+                    ModelResponse(
+                        parts=[TextPart('summary')],
+                        model_name='gpt-4o-mini',
+                        usage=RequestUsage(input_tokens=40, output_tokens=10, cost=Decimal('0.0020')),
+                    ),
+                ),
+            )
+        )
+        web_.post('/api/input', {'text': '/cost'})
+        with_aux = receive_until(socket, Notice)[1]
+        assert with_aux.usage is not None
+        assert with_aux.usage.auxiliary == [
+            AuxiliaryUsageEntry(
+                source='compaction',
+                usage=TurnUsage(
+                    requests=1,
+                    input_tokens=40,
+                    output_tokens=10,
+                    cache_read_tokens=0,
+                    cache_write_tokens=0,
+                    cost='$0.0020',
+                ),
+            )
+        ]
+        assert with_aux.usage.total.requests == turn.requests + 1
+        assert with_aux.usage.total.cost == '$0.0020'
         web_.post('/api/input', {'text': '/help'})
         assert receive_until(socket, Notice)[1].usage is None, 'other commands carry none'
         web_.post('/api/input', {'text': '/exit'})
@@ -312,7 +348,7 @@ def test_usage_and_cost_notices_carry_the_figures_they_report(make_web: MakeWeb)
 def test_the_about_menu_shows_the_version_and_asks_before_updating(
     make_web: MakeWeb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def offline_updates(*, channel: Callable[[], UpdateChannel]) -> Updates:
+    def offline_updates(*, channel: Callable[[], UpdateChannel], current: object) -> Updates:
         return Updates(channel=channel, current=Installed(version='1.0.0'), fetch=lambda channel: '1.0.0', spawn=run)
 
     def run(work: Callable[[], None]) -> None:

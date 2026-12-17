@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
-from collections.abc import Mapping
+import tempfile
+import time
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, NamedTuple, Protocol
 from urllib.parse import urlencode
 
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
@@ -32,9 +35,15 @@ REVIEW_CONTEXTS: dict[ReviewGate, str] = {
     'github-dir': 'Gate: .github changes by a maintainer',
     'dispositions': 'Gate: review findings dispositioned',
 }
+# The security policy and the threat model decide what counts as a vulnerability and how one is reported, so the
+# `.github/` gate guards them as well.
+PROTECTED_ROOT_FILES = frozenset({'SECURITY.md', 'THREAT_MODEL.md'})
+PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md` or `THREAT_MODEL.md`'
 # Dependabot owns the action-pin bumps in `.github/workflows/` and holds no repository permission of its own.
 # Exact logins, not a `*[bot]` glob: `pydanty[bot]` builds branches out of outside text.
 GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
+# The branch whose merge queue the gates judge.
+QUEUE_BASE = 'main'
 # The `before` of the push that created a branch.
 NO_COMMIT = '0' * 40
 # The douwebot prompt in `bots.yml` asks for this prefix on every optional finding.
@@ -54,8 +63,8 @@ REVIEWER_LOGINS: dict[str, str] = {
 }
 # gh-aw reviews share `github-actions[bot]`; each run's receipt names its workflow.
 GH_AW_REVIEWERS: dict[str, str] = {
+    # Both retired, but an open PR's head can still carry their comments.
     'pydantic/pydantic-ai/pydantic-ai-pr-review': 'CI Review',
-    # Retired, but an open PR's head can still carry its comments.
     'pydantic/pydantic-ai/pydantic-ai-ui-security-review': 'UI security review',
 }
 # Resolving a thread settled a finding started before this time. GitHub records no resolution time.
@@ -92,6 +101,7 @@ class ReviewPullRequest(BaseModel):
     """The live head, base, and labels that determine the review bar."""
 
     state: Literal['open', 'closed']
+    merged: bool = False
     number: int
     html_url: str
     user: ReviewUser
@@ -188,6 +198,75 @@ class _ThreadsPage(BaseModel):
     data: _ThreadsData
 
 
+class _PageInfo(BaseModel):
+    hasNextPage: bool
+
+
+class _QueueCommit(BaseModel):
+    oid: str
+
+
+class _QueuedPull(BaseModel):
+    number: int
+
+
+class QueueEntry(BaseModel):
+    """One merge queue entry: the group commit it builds, the commit it builds on, and its pull request.
+
+    An entry the queue has not built yet has none of them.
+    """
+
+    headCommit: _QueueCommit | None
+    baseCommit: _QueueCommit | None
+    pullRequest: _QueuedPull | None
+
+
+class VerifiedMerge(BaseModel):
+    """What the verification job computed for one carried pull request: the revisions it merged, and the result."""
+
+    base: str
+    head_sha: str
+    merge_base: str
+    files: dict[str, str] = Field(default_factory=dict[str, str])
+    error: str = ''
+
+
+_VERIFIED_MERGES = TypeAdapter(dict[int, VerifiedMerge])
+
+
+class MergeQueue(BaseModel):
+    """What the merge queue holds for a branch, and the commit that branch points at."""
+
+    base_head: str
+    entries: list[QueueEntry]
+
+
+class _Entries(BaseModel):
+    nodes: list[QueueEntry]
+    pageInfo: _PageInfo
+
+
+class _Queue(BaseModel):
+    entries: _Entries
+
+
+class _QueueRef(BaseModel):
+    target: _QueueCommit
+
+
+class _QueueRepository(BaseModel):
+    ref: _QueueRef
+    mergeQueue: _Queue
+
+
+class _QueueData(BaseModel):
+    repository: _QueueRepository
+
+
+class _QueueResponse(BaseModel):
+    data: _QueueData
+
+
 class _SizedFile(ChangedFile):
     additions: int = Field(ge=0)
     deletions: int = Field(ge=0)
@@ -202,6 +281,11 @@ class ReviewGitHub(Protocol):
     """The metadata needed by the review gates."""
 
     def pull_request(self) -> ReviewPullRequest: ...
+    def for_pull(self, number: int) -> ReviewGitHub: ...
+    def merge_queue(self, branch: str) -> MergeQueue: ...
+    def expected_protected_files(self, pull: ReviewPullRequest, before: str, merge_base: str) -> dict[str, str]: ...
+    def is_ancestor(self, commit: str, descendant: str) -> bool: ...
+    def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]: ...
     def changed_files(self) -> list[ChangedFile]: ...
     def permission(self, login: str) -> str: ...
     def size(self, pull: ReviewPullRequest) -> Size: ...
@@ -212,7 +296,7 @@ class ReviewGitHub(Protocol):
     def own_commits(self, base: str, head: str, shas: set[str]) -> set[str]: ...
     def merge_base(self, base: str, head: str) -> str: ...
     def head_pushes(self, repo: str, ref: str) -> list[Push]: ...
-    def github_dir_files(self, sha: str) -> dict[str, str]: ...
+    def protected_files(self, sha: str) -> dict[str, str]: ...
     def issue_created_at(self, number: int) -> datetime | None: ...
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None: ...
 
@@ -225,7 +309,21 @@ def review_verdicts(
     resolved: set[int],
 ) -> dict[ReviewGate, Verdict]:
     """Apply the `.github/` change gate and the size-dependent review bar to a live metadata snapshot."""
-    verdicts: dict[ReviewGate, Verdict] = {'douwebot': Verdict(), 'github-dir': github_dir_change(github, pull)}
+    return {
+        'douwebot': douwebot_verdict(github, pull, reviews, comments, resolved),
+        'github-dir': github_dir_change(github, pull),
+    }
+
+
+def douwebot_verdict(
+    github: ReviewGitHub,
+    pull: ReviewPullRequest,
+    reviews: list[Review],
+    comments: list[ReviewComment],
+    resolved: set[int],
+) -> Verdict:
+    """Apply the size-dependent review bar: the size label checks, then the clean douwebot approval."""
+    verdict = Verdict()
     size = github.size(pull)
     size_labels = {label.name for label in pull.labels if label.name.startswith('size:')}
     if not size_labels:
@@ -235,47 +333,54 @@ def review_verdicts(
             if pull.head.repo.id == pull.base.repo.id
             else 'PR Bots skips fork PRs. A maintainer recreates the change as a same-repository PR.'
         )
-        verdicts['douwebot'].failures.append(f'No size label (computed `{size}`): {next_step}')
-        return verdicts
+        verdict.failures.append(f'No size label (computed `{size}`): {next_step}')
+        return verdict
     if size_labels != {size}:
-        verdicts['douwebot'].failures.append(
-            f'Expected exactly the recomputed `{size}` label; found {sorted(size_labels)!r}.'
-        )
-        return verdicts
+        verdict.failures.append(f'Expected exactly the recomputed `{size}` label; found {sorted(size_labels)!r}.')
+        return verdict
     if size == 'size: S':
-        verdicts['douwebot'].summary.append(
-            'Size S: automated review enforcement is skipped; the manual merge bar still applies.'
-        )
-        return verdicts
-
-    verdicts['douwebot'] = douwebot_approval(github, pull, reviews, comments, resolved)
-    return verdicts
+        verdict.summary.append('Size S: automated review enforcement is skipped; the manual merge bar still applies.')
+        return verdict
+    return douwebot_approval(github, pull, reviews, comments, resolved)
 
 
-def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest) -> Verdict:
+def is_protected(path: str) -> bool:
+    """Whether only a maintainer may change `path`."""
+    return path.startswith('.github/') or path in PROTECTED_ROOT_FILES
+
+
+def protected_paths(files: list[ChangedFile]) -> set[str]:
+    """The protected paths that `files` change, a rename's old path included."""
+    return {
+        path
+        for file in files
+        for path in (file.filename, file.previous_filename)
+        if path is not None and is_protected(path)
+    }
+
+
+def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest, files: list[ChangedFile] | None = None) -> Verdict:
     """Files under `.github/` run with the repository's credentials, so only a maintainer may change them.
 
-    A pull request runs its own copy of `protect-github-dir.yml`, which a fork can edit; this verdict comes from
-    default-branch code. It judges the author, then every account that pushed a change the head still carries.
-    Resolved permission is the trust signal: an app pushes branches into this repository without holding write
-    access, and `author_association` misreports private org members.
+    The same holds for `PROTECTED_ROOT_FILES`, which define the security boundary. A pull request runs its own copy
+    of `protect-github-dir.yml`, which a fork can edit; this verdict comes from default-branch code. It judges the
+    author, then every account that pushed a change the head still carries. Resolved permission is the trust signal:
+    an app pushes branches into this repository without holding write access, and `author_association` misreports
+    private org members. `files` is the pull request's changed files when the caller has already read them.
     """
-    protected = sorted(
-        {
-            path
-            for file in github.changed_files()
-            for path in (file.filename, file.previous_filename)
-            if path is not None and path.startswith('.github/')
-        }
-    )
+    protected = sorted(protected_paths(github.changed_files() if files is None else files))
     if not protected:
-        return Verdict(summary=['No file under `.github/` changed.'])
+        return Verdict(summary=[f'No file in {PROTECTED_DESCRIPTION} changed.'])
     author = pull.user
     if not may_change_github_dir(github, author):
-        return Verdict(failures=[f'Only a maintainer may change `.github/`; this PR changes {", ".join(protected)}.'])
+        return Verdict(
+            failures=[f'Only a maintainer may change {PROTECTED_DESCRIPTION}; this PR changes {", ".join(protected)}.']
+        )
     if failures := github_dir_push_failures(github, pull, protected):
         return Verdict(failures=failures)
-    return Verdict(summary=[f'@{author.login} and every account that pushed these changes may change `.github/`.'])
+    return Verdict(
+        summary=[f'@{author.login} and every account that pushed these changes may change {PROTECTED_DESCRIPTION}.']
+    )
 
 
 def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool:
@@ -286,7 +391,7 @@ def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool
 
 
 def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, protected: list[str]) -> list[str]:
-    """Name each account that may not change `.github/` and pushed a change to `protected` that the head still carries.
+    """Name each account that may not change `protected` and pushed a change to it that the head still carries.
 
     The repository activity log names the account behind each update of the branch, by `git push` or through the
     API, while a commit's author and committer are whatever its creator wrote. The walk follows each update's
@@ -310,7 +415,7 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
         if not permitted[login]:
             before = github.merge_base(pull.base.sha, push.after) if push.before == NO_COMMIT else push.before
             for sha in {before, push.after, head} - files.keys():
-                files[sha] = github.github_dir_files(sha)
+                files[sha] = github.protected_files(sha)
             old, new, now = files[before], files[push.after], files[head]
             pushed.setdefault(login, set()).update(
                 path for path in protected if old.get(path) != new.get(path) and old.get(path) != now.get(path)
@@ -324,10 +429,26 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
                 'The repository activity log does not trace this branch back to its base, so its pushers are unknown.'
             ]
     return [
-        f'Only a maintainer may change `.github/`; @{login} pushed {", ".join(sorted(paths))}.'
+        f'Only a maintainer may change {PROTECTED_DESCRIPTION}; @{login} pushed {", ".join(sorted(paths))}.'
         for login, paths in sorted(pushed.items())
         if paths
     ]
+
+
+def _douwebot_body_failures(review: Review, marker: re.Match[str]) -> list[str]:
+    """Why the body of marked douwebot review `review` isn't a clean one, if it isn't."""
+    failures: list[str] = []
+    body = review.body[: marker.start()]
+    if (engine := marker[3]) in REVIEW_ENGINES:
+        attributions = (REVIEW_ENGINES[engine], *EARLIER_REVIEW_ATTRIBUTIONS.get(engine, ()))
+        suffix = next((f'\n\n{text}' for text in attributions if body.endswith(f'\n\n{text}')), None)
+        if suffix:
+            body = body[: -len(suffix)]
+        else:
+            failures.append('Douwebot review engine attribution is missing.')
+    if body not in REVIEW_BODIES.values() or (review.state == 'APPROVED' and body != APPROVAL_BODY):
+        failures.append('Douwebot has discussion findings on this head.')
+    return failures
 
 
 def douwebot_approval(
@@ -343,7 +464,8 @@ def douwebot_approval(
     marker head, or `original_commit_id` when the parent is unavailable or unmarked.
 
     An optional inline finding on a verified approval stops blocking once its review thread
-    is resolved, given by the thread root ids in `resolved`. Every other finding blocks.
+    is resolved, given by the thread root ids in `resolved`. The body findings of a review a maintainer
+    dismissed (`DISMISSED`) are set aside. Every other finding blocks.
     """
     verdict = Verdict()
     own_reviews: list[Review] = []
@@ -354,16 +476,10 @@ def douwebot_approval(
         marker = DOUWEBOT_MARKER.search(review.body)
         if marker and marker[2] == pull.head.sha:
             marked_ids.add(review.id)
-            body = review.body[: marker.start()]
-            if (engine := marker[3]) in ('claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'):
-                attributions = (REVIEW_ENGINES[engine], *EARLIER_REVIEW_ATTRIBUTIONS.get(engine, ()))
-                suffix = next((f'\n\n{text}' for text in attributions if body.endswith(f'\n\n{text}')), None)
-                if suffix:
-                    body = body[: -len(suffix)]
-                else:
-                    verdict.failures.append('Douwebot review engine attribution is missing.')
-            if body not in REVIEW_BODIES.values() or (review.state == 'APPROVED' and body != APPROVAL_BODY):
-                verdict.failures.append('Douwebot has discussion findings on this head.')
+            # A maintainer who dismisses a review sets its body findings aside. Every other review on the head,
+            # including one a later clean run followed, still counts.
+            if review.state != 'DISMISSED':
+                verdict.failures.extend(_douwebot_body_failures(review, marker))
             if github.verified_review_run(int(marker[1]), pull.head.sha):
                 own_reviews.append(review)
 
@@ -558,9 +674,7 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
     """Serialize externally, read live state, and replace the statuses on that exact head."""
     url = f'{env["GITHUB_SERVER_URL"]}/{env["GITHUB_REPOSITORY"]}/actions/runs/{env["GITHUB_RUN_ID"]}'
     if group := env.get('MERGE_GROUP_SHA'):
-        for gate in REVIEW_CONTEXTS:
-            github.status(group, gate, 'success', 'Admission-only review gate; merge-group evaluation skipped.', url)
-        return 0
+        return reconcile_merge_group(github, group, env, url)
     expected_head = env['EXPECTED_HEAD_SHA']
     expected_repository = int(env['EXPECTED_HEAD_REPOSITORY_ID'])
     head = ''
@@ -573,17 +687,25 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
                 print('Observed PR head is no longer open/current; no new statuses written.')
                 return 0
             head = pull.head.sha
+            # Commit statuses belong to the head commit, so open PRs at one head share every `Gate:` status.
+            if shared := github.pulls_sharing_head(pull):
+                others = ', '.join(f'#{number}' for number in shared)
+                failure = f'Several open PRs share this head commit. Close all but one and rerun PR Review Gates, or push a new commit. Others: {others}'
+                verdicts = {gate: Verdict(failures=[failure]) for gate in REVIEW_CONTEXTS}
+                break
             reviews = github.reviews()
             comments = github.review_comments()
             resolved = github.resolved_comment_ids()
             verdicts = review_verdicts(github, pull, reviews, comments, resolved)
             verdicts['dispositions'], failed = _disposition_verdict(github, pull, reviews, comments, resolved)
-            # A push, relabel or thread resolution during the API reads must not publish an old snapshot.
+            # A push, relabel, thread resolution or new PR at the head during the API reads must not
+            # publish an old snapshot.
             if (
                 github.pull_request() == pull
                 and github.reviews() == reviews
                 and github.review_comments() == comments
                 and github.resolved_comment_ids() == resolved
+                and not github.pulls_sharing_head(pull)
             ):
                 break
         else:
@@ -596,16 +718,167 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
             print(f'Cannot read live PR: {type(error).__name__}: {error}')
             return 1
         verdicts = {gate: Verdict(failures=[f'{type(error).__name__}: {error}']) for gate in REVIEW_CONTEXTS}
+    publish_verdicts(github, head, verdicts, env, url)
+    return int(failed)
+
+
+class CarriedPull(NamedTuple):
+    """A pull request in a merge group, with the commit its group commit builds on and the group commit itself."""
+
+    number: int
+    base: str
+    head: str
+
+
+def carried_pulls(queue: MergeQueue, group: str) -> list[CarriedPull]:
+    """The pull requests that the merge group commit `group` carries, its own first.
+
+    The queue builds each group commit on the group commit of the entry ahead of it, and can merge the whole chain on
+    the last commit's checks. The chain runs through `baseCommit` to the head of the base branch. A group the queue
+    does not list, a break in the chain, or a loop is an error.
+    """
+    by_head = {entry.headCommit.oid: entry for entry in queue.entries if entry.headCommit}
+    carried: list[CarriedPull] = []
+    commit = group
+    while commit != queue.base_head:
+        if commit not in by_head or len(carried) == len(by_head):
+            raise GateError(f'The merge queue has no chain of entries from {group} to the head of the base branch.')
+        entry = by_head[commit]
+        if not (entry.pullRequest and entry.baseCommit):
+            raise GateError(f'The merge queue entry for {commit} lacks its pull request or its base commit.')
+        carried.append(CarriedPull(entry.pullRequest.number, entry.baseCommit.oid, commit))
+        commit = entry.baseCommit.oid
+    if not carried:
+        raise GateError(f'The merge queue has no entry for {group}.')
+    return carried
+
+
+def _live_review_verdicts(
+    queued: ReviewGitHub, pull: ReviewPullRequest, number: int
+) -> tuple[Verdict, Verdict, bool, ReviewPullRequest]:
+    """The `douwebot` and `dispositions` verdicts for a queued pull request, from one consistent read of its reviews.
+
+    Also returns the pull request read they were judged on, so the `.github/` verdict can use the same snapshot.
+    """
+    for _ in range(3):
+        reviews, comments, resolved = queued.reviews(), queued.review_comments(), queued.resolved_comment_ids()
+        approval = douwebot_verdict(queued, pull, reviews, comments, resolved)
+        dispositioned, lookup_failed = _disposition_verdict(queued, pull, reviews, comments, resolved)
+        # As at admission, a review, finding or thread resolution that lands during the reads must not let the group
+        # commit pass on an old snapshot: nothing re-judges the group commit afterwards.
+        latest = queued.pull_request()
+        if (
+            latest == pull
+            and queued.reviews() == reviews
+            and queued.review_comments() == comments
+            and queued.resolved_comment_ids() == resolved
+        ):
+            return approval, dispositioned, lookup_failed, pull
+        pull = latest
+    raise GateError(f'#{number} changed repeatedly while evaluating its reviews; retry the gate.')
+
+
+def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, str], url: str) -> int:
+    """Judge every pull request that the merge group commit carries.
+
+    Each pull request is judged with the rules at admission: the `.github/` changes against the base branch the queue
+    merges into, and, for a pull request still open, the clean douwebot approval and the finding dispositions on its
+    current head, read live because a status from admission can be stale by now.
+    """
+    verdict = Verdict()
+    douwebot = Verdict()
+    dispositions = Verdict()
+    failed = False
+    try:
+        queue = github.merge_queue(QUEUE_BASE)
+        listed = {entry.headCommit.oid for entry in queue.entries if entry.headCommit}
+        # The queue merges a chain on the last group commit's checks, so a run for an earlier group can start after its
+        # commit is already in the base branch, where the group's pending statuses would otherwise stay. A group the queue
+        # still lists is always judged.
+        if (group == queue.base_head or group not in listed) and github.is_ancestor(group, queue.base_head):
+            print(f'::notice::{group} is already in `{QUEUE_BASE}`; merge-group evaluation skipped.')
+            for gate in REVIEW_CONTEXTS:
+                github.status(
+                    group, gate, 'success', f'Already in `{QUEUE_BASE}`; merge-group evaluation skipped.', url
+                )
+            return 0
+        carried = carried_pulls(queue, group)
+        for number, base, head in carried:
+            queued = github.for_pull(number)
+            pull = queued.pull_request()
+            if pull.merged:
+                # The queue merged this pull request while this ran; it reached `main` through a merge group whose gate judged it.
+                if github.is_ancestor(head, QUEUE_BASE):
+                    verdict.summary.append(f'#{number}: already merged.')
+                else:
+                    verdict.failures.append(f'#{number} merged, but its group commit is not in `{QUEUE_BASE}`.')
+            elif pull.state != 'open':
+                verdict.failures.append(f'#{number} is closed without merging.')
+            else:
+                approval, dispositioned, lookup_failed, pull = _live_review_verdicts(queued, pull, number)
+                failed = failed or lookup_failed
+                for gate_verdict, result in (
+                    (douwebot, approval),
+                    (dispositions, dispositioned),
+                ):
+                    gate_verdict.summary += [f'#{number}: {line}' for line in result.summary]
+                    gate_verdict.failures += [f'#{number}: {line}' for line in result.failures]
+                files = queued.changed_files()
+                result = github_dir_change(queued, pull, files)
+                verdict.summary += [f'#{number}: {line}' for line in result.summary]
+                verdict.failures += [f'#{number}: {line}' for line in result.failures]
+                own = protected_paths(files)
+                before, after = queued.protected_files(base), queued.protected_files(head)
+                carried_over = [
+                    f"#{number}: the group commit changes {path}, which #{number}'s own diff does not change."
+                    for path in sorted(before.keys() | after.keys())
+                    if before.get(path) != after.get(path) and path not in own
+                ]
+                verdict.failures += carried_over
+                # Only a pull request that changes a protected path, and has not already failed, needs the merge. The
+                # decision comes from this run's own read of the files, never from the verification job's selection.
+                if own and not result.failures and not carried_over:
+                    merge_base = queued.merge_base(base, pull.head.sha)
+                    at_merge_base = queued.protected_files(merge_base)
+                    live = queued.protected_files(pull.head.sha)
+                    expected = queued.expected_protected_files(pull, base, merge_base)
+                    for path in sorted(own):
+                        if path not in at_merge_base:
+                            # Content a merge carries into a path the merge base lacks never passed the protected rule.
+                            if after.get(path) != live.get(path):
+                                verdict.failures.append(
+                                    f"#{number}: the group commit's {path} is not the pull request's head. "
+                                    'Update the pull request from `main` once the earlier change has merged.'
+                                )
+                        elif after.get(path) != expected.get(path):
+                            verdict.failures.append(
+                                f"#{number}: the group commit's {path} is not the pull request's head merged onto the commit before it."
+                            )
+    except (GateError, ValidationError, OSError) as error:
+        failed = True
+        for gate_verdict in (verdict, douwebot, dispositions):
+            gate_verdict.failures.append(f'{type(error).__name__}: {error}')
+    publish_verdicts(
+        github, group, {'github-dir': verdict, 'douwebot': douwebot, 'dispositions': dispositions}, env, url
+    )
+    return int(failed)
+
+
+def publish_verdicts(
+    github: ReviewGitHub, head: str, verdicts: Mapping[ReviewGate, Verdict], env: Mapping[str, str], url: str
+) -> None:
+    """Post each verdict as its `Gate:` status, and report it in the log and the step summary."""
     for gate, verdict in verdicts.items():
         state = 'failure' if verdict.failures else 'success'
         description = verdict.failures[0] if verdict.failures else 'Review requirement satisfied.'
         github.status(head, gate, state, description[:140], url)
         report = '\n\n'.join([f'## {REVIEW_CONTEXTS[gate]}: {state}', *verdict.summary, *verdict.failures])
-        print(report)
+        # Paths in the report are repository-controlled; the runner must not read them as workflow commands.
+        token = secrets.token_hex(16)
+        print(f'::stop-commands::{token}\n{report}\n::{token}::')
         if summary_path := env.get('GITHUB_STEP_SUMMARY'):
             with open(summary_path, 'a', encoding='utf-8') as summary:
                 summary.write(report + '\n')
-    return int(failed)
 
 
 class _Permission(BaseModel):
@@ -630,6 +903,11 @@ class _TreeEntry(BaseModel):
 class _Tree(BaseModel):
     tree: list[_TreeEntry]
     truncated: bool
+
+
+class _PullHead(BaseModel):
+    state: Literal['open', 'closed']
+    head: Commit
 
 
 _PERMISSION = TypeAdapter(_Permission)
@@ -657,17 +935,179 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
 """
 
 
-class ReviewGhCli(GhCli):
-    """Review metadata and commit statuses through the shared GitHub client."""
+_QUEUE_RESPONSE = TypeAdapter(_QueueResponse)
+_QUEUE_QUERY = """
+query($owner: String!, $name: String!, $branch: String!, $ref: String!) {
+  repository(owner: $owner, name: $name) {
+    ref(qualifiedName: $ref) { target { oid } }
+    mergeQueue(branch: $branch) {
+      entries(first: 100) {
+        pageInfo { hasNextPage }
+        nodes { headCommit { oid } baseCommit { oid } pullRequest { number } }
+      }
+    }
+  }
+}
+"""
 
-    def __init__(self, repo: str, number: int) -> None:
+
+def merge_protected_files(remote: str, number: int, head_sha: str, before: str, merge_base: str) -> dict[str, str]:
+    """The mode and blob of each protected file in the pull request's head merged onto `before`.
+
+    It fetches objects only, into a bare repository with no checkout and no hooks, config or attributes from fetched
+    content, and merges with `git merge-tree` against `merge_base`, the one the compare API reports. A conflict, a
+    missing object or any git failure raises. The job that runs it holds no secret.
+    """
+    # An allowlist, so git sees no token and none of the runner's file-command paths.
+    env = {key: os.environ[key] for key in ('PATH', 'HOME') if key in os.environ} | {
+        'GIT_CONFIG_NOSYSTEM': '1',
+        'GIT_CONFIG_GLOBAL': os.devnull,
+        'GIT_TERMINAL_PROMPT': '0',
+    }
+    with tempfile.TemporaryDirectory() as directory:
+
+        def git(*args: str) -> str:
+            result = subprocess.run(
+                ['git', '-c', f'core.hooksPath={os.devnull}', '-c', f'core.attributesFile={os.devnull}', *args],
+                cwd=directory,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode:
+                raise GateError(f'`git {args[0]}` failed: {result.stderr.strip()}')
+            return result.stdout
+
+        git('init', '--bare', '--quiet')
+        git('remote', 'add', 'origin', remote)
+        git('config', 'remote.origin.promisor', 'true')
+        git('config', 'remote.origin.partialclonefilter', 'blob:none')
+        git('config', 'extensions.partialClone', 'origin')
+        git(
+            'fetch',
+            '--no-tags',
+            '--filter=blob:none',
+            '--depth=1',
+            'origin',
+            before,
+            merge_base,
+            f'+refs/pull/{number}/head:refs/tmp/head',
+        )
+        head = git('rev-parse', 'refs/tmp/head').strip()
+        if head != head_sha:
+            raise GateError(f'The pull request head moved from {head_sha} to {head}.')
+        tree = git('merge-tree', '--write-tree', f'--merge-base={merge_base}', before, head).splitlines()[0]
+        listing = git('ls-tree', '-r', '-z', tree, '--', '.github', *sorted(PROTECTED_ROOT_FILES))
+        files: dict[str, str] = {}
+        for line in listing.split('\0'):
+            if line:
+                info, path = line.split('\t', 1)
+                mode, _, blob = info.split(' ')
+                if is_protected(path):
+                    files[path] = f'{mode} {blob}'
+        return files
+
+
+# Seconds to wait before each retry of a status POST: three attempts in all.
+STATUS_RETRY_DELAYS = (2.0, 5.0)
+# What `gh api` reports, lowercased, for an empty reply, a server error, a dropped connection or a timeout.
+TRANSIENT_STATUS_ERRORS = (
+    'unexpected end of json input',
+    'http 500',
+    'http 502',
+    'http 503',
+    'http 504',
+    'connection reset',
+    'eof',
+    'timeout',
+    'timed out',
+)
+_sleep = time.sleep
+
+
+class ReviewGhCli(GhCli):
+    """Review metadata through `GH_TOKEN`, and commit statuses through `status_token`."""
+
+    def __init__(
+        self, repo: str, number: int, status_token: str, verified: dict[int, VerifiedMerge] | None = None
+    ) -> None:
         super().__init__(repo, number)
         self._owner, self._name = repo.split('/')
+        self._verified = verified
         self._number = number
+        self._status_token = status_token
 
     def pull_request(self) -> ReviewPullRequest:
         """Read current PR metadata, never an event's stale labels/head."""
         return ReviewPullRequest.model_validate_json(self._api(self._pull))
+
+    def expected_protected_files(self, pull: ReviewPullRequest, before: str, merge_base: str) -> dict[str, str]:
+        """The verification job's merge of the pull request's head onto `before`, when it still matches."""
+        if self._verified is None:
+            raise GateError('The merge verification job did not succeed.')
+        verified = self._verified.get(pull.number)
+        if verified is None:
+            raise GateError(f'The merge verification job has no merge for #{pull.number}.')
+        if verified.error:
+            raise GateError(f'The merge verification job could not merge #{pull.number}: {verified.error}')
+        if (verified.base, verified.head_sha, verified.merge_base) != (before, pull.head.sha, merge_base):
+            raise GateError(f'#{pull.number} changed since the merge verification job merged it.')
+        return verified.files
+
+    def for_pull(self, number: int) -> ReviewGhCli:
+        """The same reads and status token, for another pull request."""
+        return ReviewGhCli(f'{self._owner}/{self._name}', number, self._status_token, self._verified)
+
+    def merge_queue(self, branch: str) -> MergeQueue:
+        """Read the queue's entries and the branch head in one query, so the chain is judged on one snapshot."""
+        response = _QUEUE_RESPONSE.validate_json(
+            self._api(
+                '-f',
+                f'owner={self._owner}',
+                '-f',
+                f'name={self._name}',
+                '-f',
+                f'branch={branch}',
+                '-f',
+                f'ref=refs/heads/{branch}',
+                '-f',
+                f'query={_QUEUE_QUERY}',
+                'graphql',
+            )
+        )
+        repository = response.data.repository
+        if repository.mergeQueue.entries.pageInfo.hasNextPage:
+            raise GateError('The merge queue holds more entries than one page.')
+        return MergeQueue(base_head=repository.ref.target.oid, entries=repository.mergeQueue.entries.nodes)
+
+    def is_ancestor(self, commit: str, descendant: str) -> bool:
+        """Whether `descendant` is `commit` or builds on it; a failed read raises."""
+        comparison = _CommitComparison.model_validate_json(self._api(f'{self._repo}/compare/{commit}...{descendant}'))
+        return comparison.status in {'identical', 'ahead'}
+
+    def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]:
+        """The other open PRs whose head is this PR's head.
+
+        GitHub keeps every PR's head at `refs/pull/<n>/head`, a closed PR's included. The commit-to-PR
+        endpoints list no fork PR, and listing every open PR takes a request per 100 of them.
+        """
+        listed = subprocess.run(
+            ['git', 'ls-remote', 'origin', 'refs/pull/*/head'], capture_output=True, text=True, check=False
+        )
+        if listed.returncode:
+            raise GateError(f'Cannot list pull request heads: {listed.stderr.strip()}')
+        candidates = sorted(
+            int(ref.split('/')[2])
+            for sha, ref in (line.split('\t') for line in listed.stdout.splitlines())
+            if sha == pull.head.sha and ref != f'refs/pull/{pull.number}/head'
+        )
+        return [
+            number
+            for number in candidates
+            if (other := _PullHead.model_validate_json(self._api(f'{self._repo}/pulls/{number}'))).state == 'open'
+            and other.head.sha == pull.head.sha
+        ]
 
     def permission(self, login: str) -> str:
         """Fail closed: an account the endpoint cannot resolve has no write access."""
@@ -786,16 +1226,23 @@ class ReviewGhCli(GhCli):
         pages = _PUSH_PAGES.validate_json(self._api('--paginate', '--slurp', f'repos/{repo}/activity?{query}'))
         return [push for page in pages for push in page]
 
-    def github_dir_files(self, sha: str) -> dict[str, str]:
-        """The mode and blob of each file under `.github/` at a commit; a fork's commits resolve here too."""
+    def protected_files(self, sha: str) -> dict[str, str]:
+        """The mode and blob of each protected file at a commit; a fork's commits resolve here too."""
         root = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{sha}'))
+        files = {
+            entry.path: f'{entry.mode} {entry.sha}'
+            for entry in root.tree
+            if entry.path in PROTECTED_ROOT_FILES and entry.type != 'tree'
+        }
         directory = next((entry.sha for entry in root.tree if entry.path == '.github' and entry.type == 'tree'), None)
         if directory is None:
-            return {}
+            return files
         tree = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{directory}?recursive=1'))
         if tree.truncated:
             raise GateError(f'GitHub truncated the `.github/` tree at {sha}.')
-        return {f'.github/{entry.path}': f'{entry.mode} {entry.sha}' for entry in tree.tree if entry.type != 'tree'}
+        return files | {
+            f'.github/{entry.path}': f'{entry.mode} {entry.sha}' for entry in tree.tree if entry.type != 'tree'
+        }
 
     def issue_created_at(self, number: int) -> datetime | None:
         """The issues endpoint also serves pull requests; `None` when the number names neither."""
@@ -815,13 +1262,84 @@ class ReviewGhCli(GhCli):
             'description': description,
             'target_url': url,
         }
-        self._api('--method', 'POST', '--input', '-', f'{self._repo}/statuses/{head}', input=json.dumps(payload))
+        # A status POST is idempotent, so a transient failure is safe to retry; a gate left `pending` blocks merges.
+        for delay in (*STATUS_RETRY_DELAYS, None):
+            try:
+                self._api(
+                    '--method',
+                    'POST',
+                    '--input',
+                    '-',
+                    f'{self._repo}/statuses/{head}',
+                    input=json.dumps(payload),
+                    token=self._status_token,
+                )
+            except GateError as error:
+                if delay is None or not any(marker in str(error).lower() for marker in TRANSIENT_STATUS_ERRORS):
+                    raise
+                _sleep(delay)
+            else:
+                return
+
+
+def verify_merge_group(
+    github: ReviewGitHub, group: str, merge: Callable[[int, str, str, str], dict[str, str]]
+) -> dict[int, VerifiedMerge]:
+    """Merge the head of each open, unmerged carried pull request that changes a protected path onto its entry's base.
+
+    This runs in a job with no secret, since `merge` hands contributor-controlled objects to git. A group the queue
+    does not list yields nothing, and the publisher then fails closed on its own read of the queue.
+    """
+    try:
+        carried = carried_pulls(github.merge_queue(QUEUE_BASE), group)
+    except GateError:
+        return {}
+    verified: dict[int, VerifiedMerge] = {}
+    for number, base, _ in carried:
+        queued = github.for_pull(number)
+        pull = queued.pull_request()
+        if pull.merged or pull.state != 'open' or not protected_paths(queued.changed_files()):
+            continue
+        merge_base = queued.merge_base(base, pull.head.sha)
+        try:
+            files = merge(number, pull.head.sha, base, merge_base)
+        except GateError as error:
+            verified[number] = VerifiedMerge(
+                base=base, head_sha=pull.head.sha, merge_base=merge_base, error=str(error)[:300]
+            )
+        else:
+            verified[number] = VerifiedMerge(base=base, head_sha=pull.head.sha, merge_base=merge_base, files=files)
+    return verified
 
 
 def main() -> int:
-    """Evaluate the verified PR or merge group pinned by the workflow."""
+    """Evaluate the verified PR or merge group pinned by the workflow, or merge a group's pull requests."""
     env = os.environ
-    return reconcile_reviews(ReviewGhCli(env['GITHUB_REPOSITORY'], int(env.get('PR_NUMBER') or '0')), env)
+    repo = env['GITHUB_REPOSITORY']
+    if sys.argv[1:] == ['verify']:
+        github = ReviewGhCli(repo, 0, '')
+        remote = f'https://github.com/{repo}'
+        verified = verify_merge_group(
+            github,
+            env['MERGE_GROUP_SHA'],
+            lambda number, head, before, merge_base: merge_protected_files(remote, number, head, before, merge_base),
+        )
+        Path(env['MERGE_VERIFICATION']).write_bytes(_VERIFIED_MERGES.dump_json(verified))
+        return 0
+    verified = None
+    if (
+        env.get('MERGE_GROUP_SHA')
+        and env.get('VERIFY_RESULT') == 'success'
+        and env.get('DOWNLOAD_OUTCOME') == 'success'
+    ):
+        try:
+            verified = _VERIFIED_MERGES.validate_json(Path(env['MERGE_VERIFICATION']).read_bytes())
+        except OSError as error:
+            print(f'Unreadable merge verification: {type(error).__name__}.')
+        except ValidationError as error:
+            print(f'Invalid merge verification: {error.error_count()} errors.')
+    github = ReviewGhCli(repo, int(env.get('PR_NUMBER') or '0'), env['GATE_STATUS_TOKEN'], verified)
+    return reconcile_reviews(github, env)
 
 
 if __name__ == '__main__':

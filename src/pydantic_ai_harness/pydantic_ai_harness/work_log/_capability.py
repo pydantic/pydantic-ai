@@ -29,6 +29,8 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     CachePoint,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     TextContent,
     TextPart,
     ThinkingPart,
@@ -37,6 +39,7 @@ from pydantic_ai.messages import (
     is_multi_modal_content,
 )
 from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.output import OutputContext
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
@@ -50,6 +53,7 @@ from pydantic_ai_harness.compaction._reset_compaction import reset_count
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits, indented_json
 from pydantic_ai_harness.tool_output_limits._payload import to_text
 from pydantic_ai_harness.work_log._store import (
+    UnstampedWorkLogRecord,
     WorkLogEntry,
     WorkLogEntryKind,
     WorkLogOutcome,
@@ -210,17 +214,46 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        """Record the response's text, and its thinking when `record_thinking` is set."""
+        """Record the response's native tool calls with their results, its text, and its thinking when `record_thinking` is set."""
+        native_calls = {part.tool_call_id: part for part in response.parts if isinstance(part, NativeToolCallPart)}
         for index, part in enumerate(response.parts):
-            if isinstance(part, TextPart) and self.record_text:
-                kind: WorkLogEntryKind = 'text'
+            key = f'{ctx.run_id}:{ctx.run_step}:response:{index}'
+            if isinstance(part, NativeToolReturnPart):
+                call = native_calls.get(part.tool_call_id)
+                record = _record(
+                    ctx,
+                    key=key,
+                    kind='tool',
+                    content=_result_text(part.content),
+                    tool_name=part.tool_name,
+                    tool_call_id=part.tool_call_id,
+                    args=None if call is None else call.args_as_json_str(),
+                    outcome='failed' if part.outcome == 'failed' else 'success',
+                )
+            elif isinstance(part, TextPart) and self.record_text:
+                record = _record(ctx, key=key, kind='text', content=part.content)
             elif isinstance(part, ThinkingPart) and self.record_thinking:
-                kind = 'thinking'
+                record = _record(ctx, key=key, kind='thinking', content=part.content)
             else:
                 continue
-            key = f'{ctx.run_id}:{ctx.run_step}:response:{index}'
-            await self._append(ctx, _record(ctx, key=key, kind=kind, content=part.content))
+            await self._append(ctx, record)
         return response
+
+    async def after_output_process(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        output_context: OutputContext,
+        output: Any,
+    ) -> Any:
+        """Record an output tool's call with the output the model wrote, once it is final rather than partial.
+
+        Not `output`: an output function's return value goes to the application, never to the model, so it stays out
+        of a log the model can read.
+        """
+        if (call := output_context.tool_call) is not None and not ctx.partial_output:
+            await self._append(ctx, _tool_record(ctx, call, 'success', _result_text(call.args_as_dict())))
+        return output
 
     # --- durable operations ---
 
@@ -233,10 +266,33 @@ class WorkLog(AbstractCapability[AgentDepsT]):
 
     # One operation per recorded part, so a replay or a retried unit does not write again; the
     # record's key makes a retried write inside a durable unit, such as `run_code`'s, write once.
+    # The clock is read here, inside the unit, so the unit's input is the same when an engine runs the
+    # run again: Prefect keys a task by its input, and a timestamp from workflow code would change it.
+    # An input recorded by an earlier version still carries a timestamp, which this one replaces.
     @durable_operation('append')
-    async def _append(self, ctx: RunContext[AgentDepsT], record: WorkLogRecord) -> int:
+    async def _append(self, ctx: RunContext[AgentDepsT], record: UnstampedWorkLogRecord) -> int:
         store, log_id = self._target(ctx)
-        return await store.append(log_id, record)
+        stamped: WorkLogRecord = {**record, 'timestamp': datetime.now(UTC).isoformat()}
+        return await store.append(log_id, stamped)
+
+    @durable_operation('count_unlogged')
+    async def _count_unlogged(
+        self, ctx: RunContext[AgentDepsT], log_id: str, calls: list[tuple[str | None, str, str]]
+    ) -> int:
+        """How many of `calls`, each `(run_id, tool_call_id, tool_name)`, `log_id`'s log holds no tool entry for.
+
+        `ResetCompaction` asks before it clears the calls, so its notice doesn't promise the model entries the log lacks.
+        """
+        store = self.store
+        if isinstance(store, WorkspaceWorkLogStore):
+            # A log kept in the run's workspace has one to read from: `before_run` fails a run without one.
+            store = store.bind(ctx.workspace)
+        logged = {
+            (entry['run_id'], entry['tool_call_id'], entry['tool_name'])
+            for entry in await store.read(log_id)
+            if entry['kind'] == 'tool'
+        }
+        return sum(call not in logged for call in calls)
 
     @durable_operation('search')
     async def _search(
@@ -315,9 +371,9 @@ def _record(
     parent_tool_call_id: str | None = None,
     args: str | None = None,
     outcome: WorkLogOutcome | None = None,
-) -> WorkLogRecord:
+) -> UnstampedWorkLogRecord:
     """Build a record, numbering its context from the latest reset notice in the run's messages."""
-    return WorkLogRecord(
+    return UnstampedWorkLogRecord(
         key=key,
         run_id=ctx.run_id,
         step=ctx.run_step,
@@ -330,11 +386,12 @@ def _record(
         outcome=outcome,
         content=content,
         chars=len(content),
-        timestamp=datetime.now(UTC).isoformat(),
     )
 
 
-def _tool_record(ctx: RunContext[Any], call: ToolCallPart, outcome: WorkLogOutcome, content: str) -> WorkLogRecord:
+def _tool_record(
+    ctx: RunContext[Any], call: ToolCallPart, outcome: WorkLogOutcome, content: str
+) -> UnstampedWorkLogRecord:
     # The step is in the key because models reuse tool call ids across turns, the tool name because `ToolBridge`
     # runs a bridged tool under its `tool_call`'s id, and the outcome because an outer `after_tool_execute` can
     # reject a result already recorded as a success, which `wrap_tool_execute` then records as retried or failed.

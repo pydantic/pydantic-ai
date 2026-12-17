@@ -8,10 +8,11 @@ from urllib.parse import urlparse
 
 from pydantic_ai import _utils
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.native_tools import MCPServerTool
+from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
+from ._native_restrictions import NativeRestriction
 from .native_or_local import NativeOrLocalTool
 
 if TYPE_CHECKING:
@@ -61,7 +62,10 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
     each run."""
 
     allowed_tools: list[str] | None
-    """Filter to only these tools. Applied to both native and local."""
+    """Filter to only these tools. Applied to both native and local.
+
+    A tool passed as `native` has to set the same value.
+    """
 
     tool_prefix: str | bool | None
     """Prepended with `_` to the names of the server's tools, as in `<prefix>_<tool>`, so they don't collide with other tools.
@@ -276,6 +280,12 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
     def _native_unique_id(self) -> str:
         return f'mcp_server:{self._resolved_id}'
 
+    def _native_restrictions(
+        self, native: AbstractNativeTool | None
+    ) -> dict[str, tuple[NativeRestriction, NativeRestriction]]:
+        allowed_tools = native.allowed_tools if isinstance(native, MCPServerTool) else None
+        return {'allowed_tools': (self.allowed_tools, allowed_tools)}
+
     def _default_local(self) -> Tool[AgentDepsT] | AbstractToolset[AgentDepsT] | None:
         if self.url is None:
             # No URL → no way to derive a default local; the user must have passed `local=` directly.
@@ -289,7 +299,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         # native MCP tool by models that support it. Local-only inputs that aren't URLs (script
         # paths, `fastmcp.Client` instances, etc.) must be passed as `local=MCPToolset(...)` instead.
         if isinstance(name, str):
-            _require_url(name)
+            _require_url(name, argument='local')
             return self._build_local(name)
         if self.url is None:
             raise UserError(
@@ -374,7 +384,11 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         runtime values like `fastmcp.Client`, `ClientTransport`, or pre-built `MCPToolset`
         instances can still be passed to `MCP(...)` directly — they just can't roundtrip through
         a spec file.
+
+        `url` and a string `local` must both be `http(s)://` URLs. To run a server from a script,
+        pass `local=MCPToolset(...)` in Python instead.
         """
+        _require_url(url, argument='url')
         return cls(
             url,
             native=native,
@@ -398,11 +412,11 @@ def _local_headers(authorization_token: str | None, headers: dict[str, str] | No
     return local_headers or None
 
 
-def _require_url(value: str) -> None:
+def _require_url(value: str, *, argument: str) -> None:
     parsed = urlparse(value)
     if parsed.scheme not in ('http', 'https') or not parsed.netloc:
         raise UserError(
-            f'MCP(local={value!r}) must be an `http(s)://` URL. For non-URL local clients (script '
+            f'MCP({argument}={value!r}) must be an `http(s)://` URL. For non-URL local clients (script '
             'paths, `fastmcp.Client`, transports, in-process `FastMCP` servers, etc.), pass '
             '`local=MCPToolset(...)` directly.'
         )

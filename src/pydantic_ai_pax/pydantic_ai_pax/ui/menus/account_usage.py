@@ -48,18 +48,15 @@ class UsageBoard:
                 running = self._running[item.login] = (CancelScope(), anyio.Event())
                 tasks.start_soon(self._fetch, item.login, fetch, running)
 
-    def forget(self, login: str) -> None:
-        """Drop an account's usage, after it signs in again, so the next `load` fetches it afresh."""
-        self._states.pop(login, None)
-
     async def stop(self, login: str) -> None:
         """Cancel the account's fetch and wait until it has ended, then drop its usage.
 
-        Call before signing the account out, so its usage is not fetched, or shown, for an account that
-        is gone. A refresh the fetch started cannot sign it back in either way: the credential store only
-        replaces a login that still exists (`replace_credentials`).
+        Call before signing the account in again, so a stale fetch cannot overwrite the next `load`'s, and
+        before signing it out, so its usage is not fetched, or shown, for an account that is gone. A
+        refresh the fetch started cannot sign it back in either way: the credential store only replaces
+        a login that still exists (`replace_credentials`).
         """
-        self.forget(login)
+        self._states.pop(login, None)
         running = self._running.pop(login, None)
         if running is not None:
             scope, ended = running

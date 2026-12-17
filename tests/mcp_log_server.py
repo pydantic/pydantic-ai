@@ -5,10 +5,15 @@ handler from the connection rather than from the tool call. It lives apart from 
 whose tool list recorded requests pin.
 """
 
+import asyncio
+
 from fastmcp.server import Context, FastMCP
 from mcp.types import SamplingMessage, TextContent
 
 mcp: FastMCP[None] = FastMCP('Pydantic AI MCP Log Server')
+
+_pair_arrivals = 0
+_pair_complete: asyncio.Event | None = None
 
 
 @mcp.tool()
@@ -24,6 +29,54 @@ async def sample_text(ctx: Context) -> str:
     message = SamplingMessage(role='user', content=TextContent(type='text', text='Say hi'))
     # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates.
     await ctx.session.create_message([message], max_tokens=5, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+    return 'sampled'
+
+
+@mcp.tool()
+async def sample_text_in_pairs(ctx: Context) -> str:
+    """Like `sample_text`, but only once two calls are in flight, so both are calling when each samples."""
+    global _pair_arrivals, _pair_complete
+    if _pair_complete is None:
+        _pair_complete = asyncio.Event()
+    _pair_arrivals += 1
+    if _pair_arrivals == 2:
+        _pair_complete.set()
+    # The test bounds the whole run with `READINESS_WAIT_TIMEOUT`.
+    await _pair_complete.wait()
+    message = SamplingMessage(role='user', content=TextContent(type='text', text='Say hi'))
+    await ctx.session.create_message([message], max_tokens=5, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+    return 'sampled'
+
+
+_hold_in_flight: asyncio.Event | None = None
+_resource_sampled: asyncio.Event | None = None
+
+
+def _hold_events() -> tuple[asyncio.Event, asyncio.Event]:
+    global _hold_in_flight, _resource_sampled
+    if _hold_in_flight is None or _resource_sampled is None:
+        _hold_in_flight, _resource_sampled = asyncio.Event(), asyncio.Event()
+    return _hold_in_flight, _resource_sampled
+
+
+@mcp.tool()
+async def hold_until_sampled() -> str:
+    """Stay in flight until a read of `sampled://text` has sampled."""
+    in_flight, sampled = _hold_events()
+    in_flight.set()
+    # The test bounds the whole run with `READINESS_WAIT_TIMEOUT`.
+    await sampled.wait()
+    return 'held'
+
+
+@mcp.resource('sampled://text')
+async def sampled_text(ctx: Context) -> str:
+    """Ask the client's sampling model for a reply once a `hold_until_sampled` call is in flight."""
+    in_flight, sampled = _hold_events()
+    await in_flight.wait()
+    message = SamplingMessage(role='user', content=TextContent(type='text', text='Say hi'))
+    await ctx.session.create_message([message], max_tokens=5, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+    sampled.set()
     return 'sampled'
 
 
