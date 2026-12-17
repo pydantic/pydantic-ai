@@ -64,7 +64,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 | `get_model` | first to last | the last one set wins; a default such as `ModelFallback`'s counts only when nothing else is set |
 | `get_model_settings` | first to last | merged, the later value wins |
 | `on_activate` | first to last, among the capabilities that become active at the same point | a raised error deactivates again what that point had activated, then propagates; on the first step, runs after the node hooks, model selection, per-step factories and tool preparation, before the first model request |
-| `on_deactivate` | reverse order of activation | every one deactivated at the same point (a per-step drop, or the end of the run) runs; their errors are raised once all ran, several as an `ExceptionGroup` |
+| `on_deactivate` | reverse order of activation | every one deactivated at the same point (a per-step drop, or the end of the run) runs; their errors are raised once all ran, several as an `ExceptionGroup`; a durable engine's suspension stops the rest and is raised as is |
 | `resolve_model_settings` | first to last, after the capabilities of the runs this run was started in | merged over the request's settings, `extra_headers` per header; the later value wins |
 
 - `resolve_model_settings` runs where a request is sent: in `_agent_graph.model_request` for a model that sends it itself, and in the durable model-request unit for one that hands it to a unit (`Model._hands_requests_to_durable_unit`). Its result never reaches `ctx.model_settings`, a unit's recorded input or output, or a span. (#17355)

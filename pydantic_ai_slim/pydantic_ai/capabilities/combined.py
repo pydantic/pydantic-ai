@@ -1641,7 +1641,8 @@ async def _deactivate_in_order(
 ) -> list[Exception]:
     """Deactivate `capabilities` in the order given, dropping each from the run's activation record first.
 
-    Returns what their `on_deactivate` raised, rather than raising it, so that none of them is skipped.
+    Returns what their `on_deactivate` raised, rather than raising it, so that none of them is skipped. The error a
+    durable engine suspends the run with is raised at once, unwrapped, as `suspends_run` says.
     """
     errors: list[Exception] = []
     for capability in list(capabilities):
@@ -1651,6 +1652,8 @@ async def _deactivate_in_order(
         try:
             await capability.on_deactivate(_ctx_for_cap(capability, ctx))
         except Exception as error:
+            if suspends_run(ctx, error):
+                raise
             errors.append(error)
         finally:
             # After `on_deactivate`, which can still read it to release what the activation held.
@@ -1661,7 +1664,9 @@ async def _deactivate_in_order(
 def _drop_activation_state(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> None:
     """Drop the `'activation'`-scoped `CapabilityState` of `capability`, and of the capabilities it wraps."""
     run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
-    assert run_state is not None, 'capabilities are only activated during a run, which holds their state'
+    if run_state is None:
+        # A context built outside a run, such as in a hook's unit test, holds no state to drop.
+        return
     run_state.drop(capability, 'activation')
     # A wrapper's hooks run the wrapped capability's own methods, which read its state, not the wrapper's.
     while isinstance(capability, WrapperCapability):

@@ -507,6 +507,31 @@ async def test_a_run_that_is_cancelled_deactivates_shielded_from_the_cancellatio
     assert log == ['audit: before_run', 'audit: activate (active=True)', 'audit: deactivate']
 
 
+async def test_a_failing_on_deactivate_does_not_replace_the_cancellation_of_a_run() -> None:
+    """The cancellation stays what the run leaves with, so the scope that cancelled it catches it, after every capability deactivated."""
+    log: list[str] = []
+    scope = anyio.CancelScope()
+
+    async def cancels(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        scope.cancel()
+        await anyio.lowlevel.checkpoint()
+        raise NotImplementedError  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(cancels),
+        capabilities=[
+            _recorder('first', log, with_toolset=False),
+            _recorder('second', log, fail_deactivate=True, with_toolset=False),
+        ],
+        deps_type=type(None),
+    )
+    with scope:
+        await agent.run('hi')
+
+    assert scope.cancelled_caught
+    assert log[-2:] == ['second: deactivate', 'first: deactivate']
+
+
 @pytest.mark.parametrize('ending', ['ends', 'fails', 'is cancelled'])
 async def test_in_flight_work_stops_before_capabilities_deactivate(ending: str) -> None:
     """Work started on `ctx.in_flight` may use what `on_deactivate` releases, so it stops first, with toolsets still open."""
@@ -581,6 +606,40 @@ async def test_a_failing_on_activate_at_the_start_fails_the_run_and_deactivates_
         await agent.run('hi')
 
     assert log == ['first: before_run', 'second: before_run', 'first: activate (active=True)', 'first: deactivate']
+
+
+async def test_a_failing_on_activate_at_the_start_reaches_the_node_and_run_error_hooks() -> None:
+    """It's raised from the first step's node, so `on_node_run_error` sees it and `on_run_error` can recover the run."""
+    log: list[str] = []
+
+    @dataclass
+    class _Recovers(AbstractCapability[None]):
+        async def on_node_run_error(
+            self, ctx: RunContext[None], *, node: AgentNode[None], error: Exception
+        ) -> NoReturn:
+            log.append(f'{type(node).__name__} error: {error}')
+            raise error
+
+        async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[str]:
+            log.append(f'run error: {error}')
+            return AgentRunResult(output='recovered')
+
+    agent = Agent(
+        FunctionModel(_answers(log)),
+        capabilities=[_Recovers(), _recorder('audit', log, fail_activate=1, with_toolset=False)],
+        deps_type=type(None),
+    )
+
+    result = await agent.run('hi')
+
+    assert result.output == 'recovered'
+    assert log == snapshot(
+        [
+            'audit: before_run',
+            'ModelRequestNode error: audit cannot activate',
+            'run error: audit cannot activate',
+        ]
+    )
 
 
 async def test_a_failing_on_activate_for_a_load_by_the_model_is_a_readable_load_failure() -> None:
@@ -863,6 +922,26 @@ async def test_wrappers_and_hooks_receive_the_pair() -> None:
         'hooks: deactivate',
         'audit: deactivate',
     ]
+
+
+async def test_hooks_takes_the_pair_as_constructor_arguments() -> None:
+    log: list[str] = []
+
+    async def activate(ctx: RunContext[None]) -> None:
+        log.append('activate')
+
+    def deactivate(ctx: RunContext[None]) -> None:
+        log.append('deactivate')
+
+    agent = Agent(
+        FunctionModel(_answers(log)),
+        capabilities=[Hooks[None](activate=activate, deactivate=deactivate)],
+        deps_type=type(None),
+    )
+
+    await agent.run('hi')
+
+    assert log == ['activate', 'model request', 'deactivate']
 
 
 async def test_a_capability_loaded_from_a_per_step_dynamic_capability_activates_at_the_load() -> None:
