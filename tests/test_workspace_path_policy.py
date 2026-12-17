@@ -187,6 +187,13 @@ async def test_moving_or_copying_a_directory_checks_every_path_under_it(root: Pa
         await read_only_target.copy('src', 'backup')
     assert not (root / 'backup').exists()
 
+    read_only_inside = _policy(root, read_only=('src/pkg/app.py',))
+    with pytest.raises(WorkspaceReadOnlyError, match='read-only'):
+        await read_only_inside.move('src', 'moved')
+    assert (root / 'src' / 'pkg' / 'app.py').exists()
+    await read_only_inside.copy('src', 'copied')
+    assert (root / 'copied' / 'pkg' / 'app.py').read_text() == 'app'
+
     await read_only_target.move('vendor', 'third_party')
     assert (root / 'third_party' / 'lib.py').read_text() == 'lib'
 

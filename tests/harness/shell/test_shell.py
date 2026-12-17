@@ -2764,6 +2764,7 @@ class TestReadOnlyWorkspace:
         ts = _shell_toolset(tmp_path)
         policy = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), denied=('.env',))
         assert await ts.get_tools(_run_context(Workspace(policy))) == {}
+        assert await ts.get_tools(_run_context(PathPolicyWorkspace(policy))) == {}
         unrestricted = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
         assert set(await ts.get_tools(_run_context(unrestricted))) == {
             'run_command',
