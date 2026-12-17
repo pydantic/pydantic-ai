@@ -4538,7 +4538,7 @@ async def test_a_group_lowered_with_authority_states_its_members_instructions_on
     seen: list[str] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        seen.append(repr(messages))
+        seen.append(repr(messages) + repr(info.instructions))
         if defer_loading and len(seen) == 1:
             return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'})])
         return ModelResponse(parts=[TextPart('ok')])
