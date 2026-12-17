@@ -36,6 +36,9 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.openai import OpenAIProvider
+with try_import() as anthropic_imports_successful:
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='openai not installed'),
@@ -105,6 +108,7 @@ async def test_openai_responses_web_search_results_in_later_run(
     assert not any(recorded_refs.search(output) for output in outputs)
 
 
+@pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed')
 async def test_anthropic_web_search_on_openai_responses(
     allow_model_requests: None, anthropic_api_key: str, openai_api_key: str, request_capture: RequestCapture
 ):
@@ -115,8 +119,6 @@ async def test_anthropic_web_search_on_openai_responses(
     `<pyai:native_tool_result>` frames, announced once. Test for https://github.com/pydantic/pydantic-ai/issues/14793
     """
     from pydantic_ai.messages import ModelMessagesTypeAdapter
-    from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.providers.anthropic import AnthropicProvider
 
     claude = AnthropicModel(
         'claude-haiku-5-5', provider=AnthropicProvider(api_key=anthropic_api_key, http_client=request_capture.client)

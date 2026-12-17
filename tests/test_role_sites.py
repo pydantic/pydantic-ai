@@ -270,6 +270,10 @@ ROLE_SITES: dict[Site, str] = {
         "`role` is the profile's `openai_system_prompt_role`; moves the agent's instruction parts into leading input "
         'messages, the same text that would go in the top-level `instructions`'
     ),
+    (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._map_foreign_native_tool_part', ROLE_LITERAL): (
+        "`role` is the profile's `openai_system_prompt_role`; the content is the framework's fixed "
+        '`NATIVE_TOOL_FRAME_ANNOUNCEMENT`, which quotes no one. The frames themselves go in `assistant` messages'
+    ),
     (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._map_additional_tools', ROLE_LITERAL): (
         'UNVERIFIED: `developer` role for an `additional_tools` item: tool definitions. An `MCPToolset` can fill a '
         "definition's description and schema from a remote server, and tool visibility does not check who wrote them"
