@@ -278,7 +278,7 @@ background tool only becomes available mid-run, for example through `defer_loadi
 With DBOS, `ctx.in_flight` is unavailable (see [#16537](https://github.com/pydantic/pydantic-ai/issues/16537)), so
 background tools run in the foreground there, with one `UserWarning` per run and no background instructions for the
 model. Put durable work in an explicit DBOS step and call that step from the tool. With a workspace attached, such a
-call runs alongside the response's other tool calls, each in a [workflow of its own](../durable_execution/dbos.md#parallel-tool-execution), so recovery
+call runs alongside the response's other tool calls, each in a [workflow of its own](dbos.md#parallel-tool-execution), so recovery
 replays its steps. A DBOS workflow that started on
 `pydantic-ai-harness` 0.80 or earlier, which ran such tools in the background, records its steps in a different
 order, so let it finish on workers still running 0.80 or earlier, for example by deploying the newer version under a

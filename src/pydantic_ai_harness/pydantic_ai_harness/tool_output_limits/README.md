@@ -458,6 +458,31 @@ overwrite. And a custom `summarize` callable runs directly rather than as a dura
 since arbitrary callables cannot be reconstructed on the worker side, so it may be called again on
 replay.
 
+## Telemetry
+
+When a run is instrumented, a reduced return is recorded on the call's `execute_tool` span, so a
+query on one attribute answers "which tool's output is spilled most often". It opens no span of
+its own: the tool call is already spanned, and the reduction happens inside it.
+
+| Attribute | Value |
+|---|---|
+| `pydantic_ai.tool_output_limits.action` | the action that produced the result, after any `then` fallback: `truncate`, `spill`, or `summarize` |
+| `pydantic_ai.tool_output_limits.original_size` | the measured size of the return, the number its band was matched on |
+| `pydantic_ai.tool_output_limits.reduced_size` | the size of what the model gets instead, in the same unit; absent when the tokenizer can't measure the replacement |
+| `pydantic_ai.tool_output_limits.size_unit` | `chars`, `tokens` (with `over_tokens=True`), or `bytes` for a binary return |
+| `pydantic_ai.tool_output_limits.fallback_from` | the band's own action, `spill`, `summarize`, or `truncate`, when it could not run; absent otherwise |
+
+A `ToolReturn`'s text `content` is reduced on its own, so its reduction is recorded under
+`pydantic_ai.tool_output_limits.content.*` with the same names. Nothing is recorded when no band
+applies, a `Passthrough()` band keeps the return, or a `Truncate` finds the text already fits.
+A fallback is recorded even when it cut nothing; the failed action's error is logged or warned.
+When no fallback produces a result, the return is unchanged and only `fallback_from` is recorded.
+
+A `Summarize` action without its own `summarize` callable makes an extra model call through a
+nested agent named `tool_output_limits`. It has its own `invoke_agent` and model spans only when agents
+are instrumented globally, with `Agent.instrument_all()`; an `Instrumentation` capability on your
+agent does not reach it.
+
 ## Edge cases
 
 - Raw `bytes` returns spill verbatim and are never stringify-truncated; `Truncate` / `Summarize`
