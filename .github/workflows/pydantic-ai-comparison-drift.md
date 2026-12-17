@@ -3,8 +3,10 @@ emoji: "🔎"
 name: "Pydantic AI Comparison Drift"
 description: "Re-research Pydantic AI comparison pages against first-party competitor sources and file one issue with proposed edits. Runs on the Pydantic AI gh-aw shim; the task prompt is iterable from a Logfire managed variable."
 on:
-  schedule:
-    - cron: '17 9 1 * *'
+  # TRIAL ONLY (growth/comparison-drift-trial): one observable run before #11906 merges; never merged.
+  push:
+    branches: [growth/comparison-drift-trial]
+    paths: [.github/workflows/pydantic-ai-comparison-drift.lock.yml]
   workflow_dispatch:
 permissions:
   contents: read
