@@ -550,7 +550,7 @@ orchestrator code, where nothing stops one that computes forever, so `run_workfl
 ## Running under other durable engines
 
 Inside a DBOS workflow, each call to a sub-agent that carries `DBOSDurability` runs in a
-[workflow of its own](https://ai.pydantic.dev/durable_execution/dbos/#parallel-tool-execution), so concurrent calls' steps
+[workflow of its own](https://pydantic.dev/docs/ai/harness/dbos/#parallel-tool-execution), so concurrent calls' steps
 recover apart. The same goes for `AbsurdDurability` and `PGTaskDurability`, whose steps are named
 after each call. That takes the orchestrator carrying the same durability: when it doesn't, or in a
 DBOS workflow recorded before units existed, calls to those sub-agents run one at a time, and the
