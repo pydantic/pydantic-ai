@@ -137,6 +137,7 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('trace_include_content', False),
     ('_run_span', None),
     ('_tool_call_span', None),
+    ('_tool_refusal', None),
     ('_permission_layers', None),
 )
 
@@ -255,6 +256,14 @@ class DurableRunContext(RunContext[AgentDepsT]):
         """Mark a framework-attached field as readable after deserialization."""
         instance_fields = object.__getattribute__(self, '__dataclass_fields__')
         instance_fields[name] = RunContext.__dataclass_fields__[name]
+
+    @property
+    def attributed_capability_id(self) -> str | None:
+        """Not supported inside a durable unit: reading it raises a `UserError`."""
+        raise UserError(
+            f'`attributed_capability_id` is not supported on {self.__class__.__name__!r} inside a durable unit. '
+            'Read it outside the unit, such as in a capability hook.'
+        )
 
     @property
     def _model_call_args(self) -> dict[str, Any]:
@@ -414,6 +423,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
             serialized['_run_span'] = run_span
         if (tool_call_span := ctx.instrumentation.tool_call_span) is not None:
             serialized['_tool_call_span'] = tool_call_span
+        # New dispatches on legacy runs can reach a worker that saw none of the preceding calls.
+        if (refusal := ctx._tool_refusal) is not None:
+            serialized['_tool_refusal'] = refusal
         # Only when the harness set a managed layer for this call, so every other payload is unchanged.
         if (layers := permission_layers(ctx)) is not None:
             serialized['_permission_layers'] = layers
