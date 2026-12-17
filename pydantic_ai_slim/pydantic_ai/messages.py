@@ -78,7 +78,7 @@ from ._framing import (
     model_visible_name_error,
 )
 from ._instrumentation import serialize_any, tool_result_otel_value
-from ._media_types import MEDIA_TYPE_EXTENSIONS, guess_media_type
+from ._media_types import MEDIA_TYPE_EXTENSIONS, guess_media_type, media_type_for_file_name
 from ._utils import generate_tool_call_id as _generate_tool_call_id, now_utc as _now_utc
 from ._uuid import uuid7
 from ._warnings import PydanticAIDeprecationWarning
@@ -280,6 +280,13 @@ def _multi_modal_content_identifier(identifier: str | bytes) -> str:
     return hashlib.sha1(identifier, usedforsecurity=False).hexdigest()[:6]
 
 
+_validating_tool_args: ContextVar[bool] = ContextVar('_validating_tool_args', default=False)
+"""Whether a function tool's arguments from the model are being validated, so a `FileUrl` in them is untrusted.
+
+Only the validators `function_schema` builds for a tool set it: see `_function_schema._ToolArgsValidator`.
+"""
+
+
 @pydantic_dataclass(repr=False, config=pydantic.ConfigDict(validate_by_name=True))
 class FileUrl(ABC):
     """Abstract base class for any URL-based file."""
@@ -356,6 +363,14 @@ class FileUrl(ABC):
         distinguish multiple files.
         """
         return self._identifier or _multi_modal_content_identifier(self.url)
+
+    @pydantic.model_validator(mode='after')
+    def _reset_tool_arg_force_download(self) -> Self:
+        # The model chose a tool's arguments, so a file in them gets the `force_download` that
+        # `sanitize_messages` gives one a client submits: other values are the application's choice only.
+        if _validating_tool_args.get():
+            return _sanitize_file_url(self, set(), set())
+        return self
 
     @pydantic.model_serializer(mode='wrap')
     def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.SerializationInfo):
@@ -862,11 +877,7 @@ class BinaryContent:
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f'File not found: {path}')
-        media_type = guess_media_type(path)
-        if media_type is None:
-            media_type = 'application/octet-stream'
-
-        return cls.narrow_type(cls(data=path.read_bytes(), media_type=media_type))
+        return cls.narrow_type(cls(data=path.read_bytes(), media_type=media_type_for_file_name(path)))
 
     @pydantic.computed_field
     @property
