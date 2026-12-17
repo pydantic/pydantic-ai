@@ -32,8 +32,15 @@ from pydantic_ai.durable_exec._utils import (
     resolved_output_mode,
     streamed_before_failing,
 )
-from pydantic_ai.exceptions import ModelAPIError, ModelRequestRejectedError
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelEmptyResponseError,
+    ModelInvalidResponseError,
+    ModelRequestRejectedError,
+)
 from pydantic_ai.messages import ModelResponse
+
+from ._retry_after import MODEL_OPERATION_IDS
 
 __all__ = (
     'ModelErrorCrossing',
@@ -50,6 +57,9 @@ _response_adapter: TypeAdapter[ModelResponse] = TypeAdapter(ModelResponse)
 _timing_adapter: TypeAdapter[AttemptTiming] = TypeAdapter(AttemptTiming)
 _decoder = json.JSONDecoder()
 
+_RESPONSE_ERRORS = (ModelEmptyResponseError, ModelInvalidResponseError)
+"""The model errors whose message leaves out their `body`, a response that can hold the whole completion."""
+
 
 def fails_every_attempt(error: BaseException) -> bool:
     """Whether another attempt of the unit that failed with `error` would fail the same way.
@@ -61,11 +71,12 @@ def fails_every_attempt(error: BaseException) -> bool:
     return is_non_retryable(error) or isinstance(error, ModelRequestRejectedError)
 
 
-def model_error_record(error: ModelAPIError) -> dict[str, JsonValue] | None:
+def model_error_record(error: ModelAPIError, *, body: bool = True) -> dict[str, JsonValue] | None:
     """The JSON record `rebuild_model_error` rebuilds `error` from, or `None` if it can't be rebuilt.
 
     Besides the error, it holds what a stream produced before the error ended it, the output mode the stream
-    resolved `'auto'` to, and the attempt's timing, which the caller's run reads from the error.
+    resolved `'auto'` to, and the attempt's timing, which the caller's run reads from the error. Without `body`, it
+    leaves out the body of a response the model layer couldn't use, which the error's own message leaves out too.
     """
     try:
         encoded = encode_model_error(error)
@@ -74,6 +85,8 @@ def model_error_record(error: ModelAPIError) -> dict[str, JsonValue] | None:
         return None
     if encoded is None or decode_model_error(encoded) is None:
         return None
+    if not body and isinstance(error, _RESPONSE_ERRORS):
+        encoded = {**encoded, 'state': {**encoded['state'], 'body': None}}
     record: dict[str, JsonValue] = {'error': encoded}
     if (streamed := streamed_before_failing(error)) is not None:
         record['streamed'] = _response_adapter.dump_python(streamed, mode='json')
@@ -103,12 +116,16 @@ def rebuild_model_error(record: object) -> ModelAPIError | None:
 class ModelErrorCrossing(Exception):
     """A model error raised from a durable unit with the error encoded in its message, for the engine to retry.
 
-    The engine's retry decision is made on `error`, the original, where the engine lets it be made in code.
+    The engine's retry decision is made on `error`, the original, where the engine lets it be made in code. An engine
+    logs and shows the message, so it leaves out the body of a response the model layer couldn't use (see
+    `model_error_record`); `record` keeps it, for an engine that carries the error as data, like a unit's result. What
+    a stream produced before the error does cross in the message, as Hatchet's does: without it, the caller would fall
+    back from a stream whose output already went out.
     """
 
-    def __init__(self, error: ModelAPIError, record: dict[str, JsonValue]) -> None:
+    def __init__(self, error: ModelAPIError, record: dict[str, JsonValue], message: dict[str, JsonValue]) -> None:
         # `json.dumps` without an indent writes a single line, which an engine's error message keeps intact.
-        super().__init__(f'{_PREFIX}{json.dumps(record)}')
+        super().__init__(f'{_PREFIX}{json.dumps(message)}')
         self.error = error
         self.record = record
 
@@ -116,7 +133,15 @@ class ModelErrorCrossing(Exception):
     def of(cls, error: ModelAPIError) -> ModelErrorCrossing | None:
         """The crossing for `error`, or `None` if it can't be rebuilt on the other side."""
         record = model_error_record(error)
-        return None if record is None else cls(error, record)
+        message = model_error_record(error, body=False)
+        return None if record is None or message is None else cls(error, record, message)
+
+    @classmethod
+    def from_unit(cls, operation_id: object, error: Exception) -> ModelErrorCrossing | None:
+        """The crossing for the model error a model unit failed with, or `None` for any other unit or error."""
+        if not isinstance(error, ModelAPIError) or not isinstance(operation_id, MODEL_OPERATION_IDS):
+            return None
+        return cls.of(error)
 
 
 def model_error_in(error: BaseException) -> ModelAPIError | None:

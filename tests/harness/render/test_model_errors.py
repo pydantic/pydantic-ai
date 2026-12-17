@@ -12,8 +12,9 @@ from render.workflows import TaskContext, TaskDefinition, Workflows
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ModelFallback
+from pydantic_ai.durable_exec._utils import mark_streamed_before_failing, streamed_before_failing
 from pydantic_ai.exceptions import ModelHTTPError, ModelRequestRejectedError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness import RenderWorkflows
@@ -155,3 +156,20 @@ async def test_model_error_this_worker_cant_rebuild_is_a_protocol_error(record: 
 
     with pytest.raises(ValueError, match='model error this worker cannot rebuild'):
         await _run_in_task(agent, runtime, TaskBoundary(tamper_result=tamper))
+
+
+async def test_rejected_request_keeps_what_the_stream_produced() -> None:
+    """A model error the task run finishes with is data, like its result, so it keeps the stream's output."""
+    partial = ModelResponse(parts=[TextPart('partial')], model_name='primary')
+
+    def reject(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        error = ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary')
+        mark_streamed_before_failing(error, partial)
+        raise error
+
+    runtime = RenderWorkflows[None](Workflows())
+    agent = Agent(FunctionModel(reject), name='a', deps_type=type(None), output_type=_Out, capabilities=[runtime])
+
+    with pytest.raises(ModelRequestRejectedError) as raised:
+        await _run_in_task(agent, runtime, FailingTaskContext())
+    assert streamed_before_failing(raised.value) == partial

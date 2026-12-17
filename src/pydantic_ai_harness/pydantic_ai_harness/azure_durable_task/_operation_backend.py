@@ -33,7 +33,7 @@ from pydantic_ai.durable_exec import (
     is_non_retryable,
     model_error_retry_after,
 )
-from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.exceptions import UserError
 
 from .._model_errors import (
     ModelErrorCrossing,
@@ -244,28 +244,34 @@ async def _run_operation(
     try:
         result = await operation.handler(params)
     except Exception as exc:
-        crossing = (
-            ModelErrorCrossing.of(exc)
-            if isinstance(exc, ModelAPIError) and isinstance(operation.operation_id, MODEL_OPERATION_IDS)
-            else None
-        )
-        if crossing is not None and fails_every_attempt(exc):
-            return _RESULT.dump_python(_ActivityResult(format=_RESULT_FORMAT, model_error=crossing.record), mode='json')
-        if is_non_retryable(exc):
-            return _RESULT.dump_python(
-                _ActivityResult(format=_RESULT_FORMAT, non_retryable=failure_record(exc)), mode='json'
-            )
+        crossing = ModelErrorCrossing.from_unit(operation.operation_id, exc)
+        if (recorded := _recorded_failure(exc, crossing, wait_retry_after=wait_retry_after)) is not None:
+            return recorded
+        if crossing is None:
+            raise
         # A model error the retry policy retries fails the activity with the error encoded in its message.
-        if not wait_retry_after or (waiting := _retry_after_result(exc, crossing or exc)) is None:
-            if crossing is None:
-                raise
-            raise crossing from exc
-        return waiting
+        raise crossing from exc
     try:
         value = _JSON.validate_python(operation.result_codec.dump(result))
     except (ValidationError, PydanticSerializationError, UnicodeDecodeError) as exc:
         return _failure(SerializationFailure(exc))
     return _RESULT.dump_python(_ActivityResult(format=_RESULT_FORMAT, value=value), mode='json')
+
+
+def _recorded_failure(
+    error: Exception, crossing: ModelErrorCrossing | None, *, wait_retry_after: bool
+) -> object | None:
+    """The result an activity records instead of failing with `error`, or `None` if it fails.
+
+    That's a model error or another error a retry can't fix, or a model error's wait.
+    """
+    if crossing is not None and fails_every_attempt(error):
+        return _RESULT.dump_python(_ActivityResult(format=_RESULT_FORMAT, model_error=crossing.record), mode='json')
+    if is_non_retryable(error):
+        return _RESULT.dump_python(
+            _ActivityResult(format=_RESULT_FORMAT, non_retryable=failure_record(error)), mode='json'
+        )
+    return _retry_after_result(error, crossing or error) if wait_retry_after else None
 
 
 class AzureDurableTaskOperationBackend(RegisteredOperationBackend[task.RetryPolicy | None]):

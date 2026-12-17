@@ -53,6 +53,7 @@ from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
     ModelAPIError,
+    ModelEmptyResponseError,
     ModelHTTPError,
     ModelRateLimitError,
     ModelRequestRejectedError,
@@ -857,11 +858,26 @@ class TestModelErrorsAcrossSteps:
             name='a',
             capabilities=[AWSLambdaDurability(step_config={'retry_strategy': RetryPresets.none()})],
         )
+        ctx = FakeDurableContext(sdk_failures=True)
         with pytest.raises(ModelHTTPError) as raised:
-            run_durable(lambda: agent.run('go'), context=FakeDurableContext(sdk_failures=True))
+            run_durable(lambda: agent.run('go'), context=ctx)
         assert streamed_before_failing(raised.value) == partial
         assert resolved_output_mode(raised.value) == 'tool'
         assert attempt_timing(raised.value) is not None
+
+    def test_unusable_response_crosses_without_its_body(self) -> None:
+        def empty(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelEmptyResponseError('primary', 'The model returned an empty response.', body={'completion': 'x'})
+
+        agent = Agent(FunctionModel(empty), name='a', capabilities=[AWSLambdaDurability()])
+        ctx = FakeDurableContext(sdk_failures=True)
+        with pytest.raises(ModelEmptyResponseError) as raised:
+            run_durable(lambda: agent.run('go'), context=ctx)
+        # The SDK records and shows the failed step's message, which leaves the response body out, as `str()` does.
+        assert raised.value.body is None
+        [failed] = ctx.failed
+        assert 'completion' not in str(failed.error)
+        assert ctx.retry_decisions == [('a__model.request', 1, False)]
 
     def test_compaction_error_crosses_as_itself(self) -> None:
         """A model error from a compaction step, which isn't timed like a request's, crosses as itself too."""
