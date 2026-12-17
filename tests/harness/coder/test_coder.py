@@ -58,7 +58,7 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
 )
-from pydantic_ai_harness import ArtifactScanner, HarnessDeprecationWarning, coder
+from pydantic_ai_harness import ArtifactScanner, coder
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
 from pydantic_ai_harness.compaction import ClearToolResults, CompactOnRequest, SummarizingCompaction
 from pydantic_ai_harness.detect_loops import DetectLoops, LoopNudgePart
@@ -966,9 +966,7 @@ def test_coder_spec_forwards_every_option(monkeypatch: pytest.MonkeyPatch) -> No
     }
 
 
-def test_coder_spec_still_takes_the_deprecated_workspace_and_a_task_control() -> None:
-    with pytest.warns(HarnessDeprecationWarning, match='workspace'):
-        assert isinstance(Coder[None].from_spec('./project'), Coder)
+def test_coder_spec_still_takes_a_task_control() -> None:
     control = TaskControl()
     coder = Coder[None].from_spec(task_control=control)
     assert next(c for c in coder.capabilities if isinstance(c, SubAgents)).task_control is control
