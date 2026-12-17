@@ -17,6 +17,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import anyio.to_thread
+
 from pydantic_ai_harness.memory import FileMemoryStore, MemoryConflictError
 from pydantic_ai_pax.runtime import claude_code_sessions
 
@@ -31,7 +33,10 @@ MAX_CHARS = 65_536
 
 
 def claude_folder(project: Path) -> Path:
-    """Where Claude Code keeps the memory of the project at `project`."""
+    """Where Claude Code keeps the memory of the project at `project` by default.
+
+    A memory folder Claude Code was configured to keep elsewhere is not found, and the preview says there is none.
+    """
     return claude_code_sessions.home() / 'projects' / re.sub(r'[^a-zA-Z0-9]', '-', str(project)) / 'memory'
 
 
@@ -90,8 +95,10 @@ def with_section(current: str | None, index: str) -> str:
         return section
     lines = current.splitlines(keepends=True)
     stripped = [line.rstrip('\r\n') for line in lines]
-    if BEGIN in stripped and END in stripped[stripped.index(BEGIN) :]:
-        start = stripped.index(BEGIN)
+    # The last opening heading: one left without its closing heading got a new section after it, which is the one
+    # to replace, so Pax's notes between the two stay.
+    start = len(stripped) - 1 - stripped[::-1].index(BEGIN) if BEGIN in stripped else None
+    if start is not None and END in stripped[start:]:
         end = start + stripped[start:].index(END)
         return ''.join(lines[:start]) + section + ''.join(lines[end + 1 :])
     return current.rstrip('\n') + '\n\n' + section
@@ -99,8 +106,6 @@ def with_section(current: str | None, index: str) -> str:
 
 async def plan(*, source: Path, target: Path, store: FileMemoryStore, scope: str) -> Plan:
     """What importing `source` into the memory `scope` of `store` (whose files are in `target`) would change."""
-    import anyio.to_thread
-
     read, skipped = await anyio.to_thread.run_sync(read_source, source)
     changes: list[Change] = []
     unchanged: list[str] = []
@@ -163,8 +168,6 @@ def preview(found: Plan) -> str:
 
 async def apply(found: Plan, *, store: FileMemoryStore, scope: str) -> str:
     """Write `found` if neither side changed since it was shown; otherwise refuse, so you see the new diff first."""
-    import anyio.to_thread
-
     read, _ = await anyio.to_thread.run_sync(read_source, found.source)
     if read != found.read:
         raise ValueError('Claude Code memory changed since the preview. Run /memory import to see it again.')

@@ -351,6 +351,14 @@ async def test_running_it_again_replaces_what_it_imported(tmp_path: Path, reposi
     assert again.endswith("Nothing to change: Pax's memory already holds this.")
 
 
+def test_a_lost_closing_heading_keeps_the_notes_after_it() -> None:
+    """With the closing heading deleted, the import adds a new section, and the next one replaces only that."""
+    orphaned = f'{memory_import.BEGIN}\n\n- old import\n- A note Pax added\n'
+    once = memory_import.with_section(orphaned, '- first')
+    assert once.endswith(f'- A note Pax added\n\n{memory_import.BEGIN}\n\n- first\n\n{memory_import.END}\n')
+    assert memory_import.with_section(once, '- second') == once.replace('- first', '- second')
+
+
 async def test_approval_needs_the_preview_to_still_hold(tmp_path: Path, repository: Path, claude: Path) -> None:
     def edit_claude() -> None:
         (claude / 'feedback_testing.md').write_text('changed\n')

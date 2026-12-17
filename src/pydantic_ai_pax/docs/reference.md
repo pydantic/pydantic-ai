@@ -3417,10 +3417,11 @@ and refuses, writing nothing, if either side changed since.
 
 - It reads only this project's folder, `~/.claude/projects/<project>/memory/` (under
   `CLAUDE_CONFIG_DIR` when set), where `<project>` is the repository's main checkout path with
-  every character but a letter or digit replaced by `-`.
+  every character but a letter or digit replaced by `-`. A memory folder Claude Code was set to
+  keep elsewhere is not found.
 - Claude Code's `MEMORY.md` goes into Pax's between a `## From Claude Code memory` and a
-  `## End of Claude Code memory` heading, after Pax's own notes. Every other `.md` file keeps its
-  name.
+  `## End of Claude Code memory` heading, after Pax's own notes the first time and in place after
+  that. Every other `.md` file keeps its name.
 - Run it again to bring in what changed: it replaces the marked section and the copied files.
   Nothing is deleted, from either side.
 - Files over 65,536 characters, links, hidden files and names a memory file can't have are left
