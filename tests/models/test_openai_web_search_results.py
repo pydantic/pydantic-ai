@@ -205,7 +205,7 @@ async def test_openai_responses_web_search_results_replay(allow_model_requests: 
             {
                 'type': 'function_call_output',
                 'call_id': 'ws_2',
-                'output': '[{"type":"text_result","url":"https://example.com","title":"Pydantic","snippet":" Source: open({\\"ref_id\\":\\"\\"}); Données validées"}]',
+                'output': '[{"type":"text_result","snippet":" Source: open({\\"ref_id\\":\\"\\"}); Données validées","title":"Pydantic","url":"https://example.com"}]',
             },
             {'role': 'user', 'content': 'q'},
         ]
@@ -223,7 +223,7 @@ async def test_openai_responses_web_search_results_replay(allow_model_requests: 
             {
                 'type': 'function_call_output',
                 'call_id': 'ws_2',
-                'output': '[{"type":"text_result","url":"https://example.com","title":"Pydantic","snippet":" Source: open({\\"ref_id\\":\\"\\"}); Données validées"}]',
+                'output': '[{"type":"text_result","snippet":" Source: open({\\"ref_id\\":\\"\\"}); Données validées","title":"Pydantic","url":"https://example.com"}]',
             },
             {'role': 'user', 'content': 'q'},
         ]
@@ -541,7 +541,12 @@ async def test_openai_responses_web_search_results_background_retrieve(allow_mod
             {
                 'status': 'completed',
                 'results': [
-                    {'type': 'text_result', 'url': 'https://example.com', 'snippet': 'Pydantic validates data.'}
+                    {
+                        'type': 'text_result',
+                        'url': 'https://example.com',
+                        'title': None,
+                        'snippet': 'Pydantic validates data.',
+                    }
                 ],
             }
         ]
