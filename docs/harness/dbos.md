@@ -2,9 +2,15 @@
 description: "Make Pydantic AI agents durable with DBOS, checkpointing model requests and MCP calls to Postgres or SQLite so a workflow resumes from its last completed step."
 ---
 
-# Durable Execution with DBOS
+# DBOS Durability
 
 [DBOS](https://www.dbos.dev/) is a lightweight [durable execution](https://docs.dbos.dev/architecture) library natively integrated with Pydantic AI. [Build Reliable and Observable AI Agents with Pydantic AI and DBOS](https://pydantic.dev/articles/pydantic-ai-dbos) on the Pydantic blog walks through an example.
+
+[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/dbos/)
+
+Import [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability] and its supporting types from `pydantic_ai_harness.dbos`, and install the `pydantic-ai-harness[dbos]` extra. The code lives in `pydantic_ai.durable_exec.dbos` until Pydantic AI v3, when it moves to the harness. Both paths give the same objects, so imports from `pydantic_ai.durable_exec.dbos` keep working until v3, and switching between them doesn't change any recorded workflow or step name. The deprecated `DBOSAgent` is not re-exported here; it stays importable from the core path until v3.
+
+> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
 ## Durable Execution
 
@@ -56,16 +62,10 @@ The agent stays a normal `Agent` everywhere — outside a DBOS workflow the capa
 Custom tool functions and event stream handlers registered on the agent directly or through another capability are **not automatically wrapped** by DBOS. An `event_stream_handler=` passed to `DBOSDurability` runs inside a DBOS step and receives live-streamed events.
 If they involve non-deterministic behavior or perform I/O, you should explicitly decorate them with `@DBOS.step`.
 
-Here is a simple but complete example of attaching durable execution to an agent. All it requires is to install Pydantic AI with the DBOS [open-source library](https://github.com/dbos-inc/dbos-transact-py):
+Here is a simple but complete example of attaching durable execution to an agent. All it requires is to install Pydantic AI Harness with the `dbos` extra, which brings in the DBOS [open-source library](https://github.com/dbos-inc/dbos-transact-py), and the model provider you use:
 
 ```bash
-pip/uv-add pydantic-ai[dbos]
-```
-
-Or if you're using the slim package, you can install it with the `dbos` optional group:
-
-```bash
-pip/uv-add pydantic-ai-slim[dbos]
+pip/uv-add "pydantic-ai-harness[dbos]" "pydantic-ai-slim[openai]"
 ```
 
 After that, run the following example code:
@@ -74,7 +74,7 @@ After that, run the following example code:
 from dbos import DBOS, DBOSConfig
 
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.dbos import DBOSDurability
+from pydantic_ai_harness.dbos import DBOSDurability
 
 dbos_config: DBOSConfig = {
     'name': 'pydantic_dbos_agent',
@@ -180,6 +180,8 @@ Function tools and event stream handlers registered on the agent directly or thr
 
 A function tool running in the workflow can load an [on-demand capability](../capabilities/on-demand.md) with [`ctx.load_capability()`][pydantic_ai.tools.RunContext.load_capability], but a tool running as a step can't; see [Loading a capability from code](../capabilities/on-demand.md#loading-from-code-durable).
 
+[`ModelFallback`][pydantic_ai.capabilities.ModelFallback] falls back from a streamed response its response handlers reject. Workflows started before it did so keep accepting such a response, with the warning it gave then, so that they recover with the steps they recorded: a run [patches](https://docs.dbos.dev/python/tutorials/upgrading-workflows) its workflow when the handlers reject a streamed response, and a workflow without the patch marker accepts it.
+
 A [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] applies its `sequential=True` and `defer_loading=True` to the [`Tool`][pydantic_ai.tools.Tool] instances it holds. Workflows started before Pydantic AI did so keep listing those tools without them, so that they recover with the steps they recorded: a run holding such a tool [patches](https://docs.dbos.dev/python/tutorials/upgrading-workflows) its workflow when it starts, and a workflow without the patch marker gets the old listing.
 
 A [custom toolset](../toolsets.md#building-a-custom-toolset) subclassing [`AbstractToolset`][pydantic_ai.toolsets.AbstractToolset] isn't one of the types above, so its own `get_tools()` and `call_tool()` run in workflow code rather than in a step. That's fine if they perform no I/O and are deterministic. If they do perform I/O, either move that I/O into function tools on a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset], each decorated with `@DBOS.step` as described above (DBOS otherwise runs function tools in workflow code), or return the toolset from a dynamic toolset or a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability], whose tool listing and tool calls both run inside steps. DBOS wraps neither a function toolset's listing nor its calls, so an overridden `get_tools()` or `call_tool()` is not covered either: the I/O belongs in tool functions decorated with `@DBOS.step`. See [Custom toolsets and durable execution](../toolsets.md#custom-toolsets-and-durable-execution).
@@ -197,7 +199,7 @@ import httpx
 from dbos import DBOS
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.durable_exec.dbos import DBOSDurability
+from pydantic_ai_harness.dbos import DBOSDurability
 
 agent = Agent('{{ openai:medium }}', name='support', capabilities=[DBOSDurability()])
 
@@ -229,7 +231,7 @@ The key is stable across recovery: the tool call ID, including the `pyd_ai_` ID 
 
 A workflow forked with [`DBOS.fork_workflow`](https://docs.dbos.dev/python/reference/contexts#fork_workflow) gets a new workflow ID, so its keys differ from the original's and a tool call the fork runs again repeats its effect. If a forked workflow must not repeat it, build the key from an ID you pass in as a workflow input instead of `DBOS.workflow_id`. DBOS only recovers a workflow on the [application version](https://docs.dbos.dev/python/tutorials/upgrading-workflows) it started on, so after a deploy that changes the version, an older workflow continues only through a fork.
 
-To find out after a crash which tool calls completed and which may or may not have had their effect, Pydantic AI Harness's [`StepPersistence`](../harness/step-persistence.md) keeps a [tool-effect ledger](../harness/step-persistence.md#what-it-gives-you) that works alongside `DBOSDurability`.
+To find out after a crash which tool calls completed and which may or may not have had their effect, Pydantic AI Harness's [`StepPersistence`](step-persistence.md) keeps a [tool-effect ledger](step-persistence.md#what-it-gives-you) that works alongside `DBOSDurability`.
 
 ### Human-in-the-Loop
 
@@ -239,7 +241,7 @@ A tool that [requires approval](../deferred-tools.md#human-in-the-loop-tool-appr
 from dbos import DBOS
 
 from pydantic_ai import Agent, Conversation, DeferredToolRequests, DeferredToolResults
-from pydantic_ai.durable_exec.dbos import DBOSDurability
+from pydantic_ai_harness.dbos import DBOSDurability
 
 agent = Agent(
     '{{ openai:medium }}',
@@ -281,7 +283,7 @@ async def main():
 
 A [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler that takes a [resume token](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) raises a [`UserError`][pydantic_ai.exceptions.UserError] on DBOS until a DBOS waiter lands ([#13200](https://github.com/pydantic/pydantic-ai/issues/13200)). A handler with two parameters, `(ctx, requests)`, runs in workflow code, so it may wait inside the workflow by awaiting [`DBOS.recv_async`](https://docs.dbos.dev/python/reference/contexts#recv_async), which DBOS records, and return the `DeferredToolResults` your approval endpoint sends with `DBOS.send_async`. Put the notification that asks for a decision in a `@DBOS.step`, so recovery doesn't send it again. Set `timeout_seconds` explicitly, as the default is 60 seconds; on a timeout, `recv_async` returns `None`, the handler declines, and the run ends with `DeferredToolRequests` output. While it waits, the workflow stays `PENDING`, and the run's [`timeout=`](#run-timeouts) and any `SetWorkflowTimeout` keep counting. A waiting workflow only recovers on the application version it started on, which DBOS computes from a hash of your workflow source unless you set it, so pin `application_version` if you may deploy while it waits.
 
-Tools that [run in the background](../harness/background-tools.md) finish before the run pauses for deferred calls, but they're in-process tasks that aren't recovered after a crash.
+Tools that [run in the background](background-tools.md) finish before the run pauses for deferred calls, but they're in-process tasks that aren't recovered after a crash.
 
 ### Agent Run Context and Dependencies
 
@@ -320,9 +322,9 @@ To customize how a model string is built — a custom provider, or per-user cred
 
 ### Capabilities at Runtime
 
-Attach capabilities that contribute executing toolsets or durable operations when the agent is constructed, so `DBOSDurability.for_agent()` can register their steps before the application starts. A per-run capability that only adds hooks, instructions or settings is allowed; one that contributes an executing toolset or `@durable_operation` methods, wraps the run's toolsets (`get_wrapper_toolset`), supplies a workspace (`get_workspace`), or chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`), still raises a `UserError`. Only an [`ExternalToolset`][pydantic_ai.toolsets.ExternalToolset], or a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] whose tools are all async and set [`durable=False`](overview.md#running-a-tool-outside-the-durable-unit), counts as a non-executing contribution: DBOS refuses any other per-run `FunctionToolset`, so its tools never run outside a step unnoticed. This exemption applies to per-run capabilities, not raw `agent.run(toolsets=...)`, whose existing restrictions are unchanged. Outside a workflow the durability capability is transparent, so per-run capabilities are fine there.
+Attach capabilities that contribute executing toolsets or durable operations when the agent is constructed, so `DBOSDurability.for_agent()` can register their steps before the application starts. A per-run capability that only adds hooks, instructions or settings is allowed; one that contributes an executing toolset or `@durable_operation` methods, wraps the run's toolsets (`get_wrapper_toolset`), supplies a workspace (`get_workspace`), or chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`), still raises a `UserError`. Only an [`ExternalToolset`][pydantic_ai.toolsets.ExternalToolset], or a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] whose tools are all async and set [`durable=False`](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit), counts as a non-executing contribution: DBOS refuses any other per-run `FunctionToolset`, so its tools never run outside a step unnoticed. This exemption applies to per-run capabilities, not raw `agent.run(toolsets=...)`, whose existing restrictions are unchanged. A capability whose [`durable_traits()`][pydantic_ai.capabilities.AbstractCapability.durable_traits] sets `safe_at_runtime=True`, like [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], skips this check. Outside a workflow the durability capability is transparent, so per-run capabilities are fine there.
 
-Inside a workflow, the deprecated `DBOSAgent` refuses a per-run capability that can't run durably at all, such as [`PlaywrightBrowser`](../harness/playwright.md), [`CDPBrowser`](../harness/cdp-browser.md), [`Peers`](../harness/peers.md) or [`IPythonCodeMode`](../harness/ipython-code-mode.md): passing one to `agent.run(capabilities=[...])` raises a `UserError`, as wrapping an agent that uses one does.
+Inside a workflow, the deprecated `DBOSAgent` refuses a per-run capability that can't run durably at all, such as [`PlaywrightBrowser`](playwright.md), [`CDPBrowser`](cdp-browser.md), [`Peers`](peers.md) or [`IPythonCodeMode`](ipython-code-mode.md): passing one to `agent.run(capabilities=[...])` raises a `UserError`, as wrapping an agent that uses one does.
 
 [`agent.override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override] replaces the agent's capabilities, so build its list from `agent.root_capability.capabilities` to keep the bound [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability]: a list without it raises a [`UserError`][pydantic_ai.exceptions.UserError]. Inside a workflow, the capabilities the list adds are held to the same rule as `agent.run(capabilities=[...])`.
 
@@ -357,7 +359,7 @@ A durability `event_stream_handler=` and a separately registered `ProcessEventSt
 
 A per-run handler passed to `Agent.run(event_stream_handler=...)` also runs workflow-side against replayed model events.
 
-A tool call that runs in a DBOS step or child workflow — an MCP or dynamic-toolset tool, or a function tool with `child_workflow` metadata — and a capability's [`durable_operation`][pydantic_ai.capabilities.durable_operation] carry what they emit with [`ctx.emit()`][pydantic_ai.tools.RunContext.emit] and enqueue with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] in their recorded result. The workflow queues those messages when the step returns. An event is still delivered live while the step runs, and recovery, which replays the recorded result without re-running the step, emits the recorded events again, before the tool's result event, and queues the messages again. A crash after a live emit but before the step's result is recorded runs the step again, so that event can be delivered twice. Other steps don't carry them: inside an `event_stream_handler`'s step, a step you open yourself with `@DBOS.step`, or a step of the deprecated `DBOSAgent`, `ctx.enqueue()` raises a [`UserError`][pydantic_ai.exceptions.UserError], as recovery would drop the message, and an emitted event is delivered when the step actually runs and *not* re-emitted on recovery, like a log line. Plain function tools and [capability](../capabilities/overview.md) hooks run in workflow code, where an emit re-runs with the rest of the workflow. Capability listeners registered with [`@on_event`][pydantic_ai.capabilities.on_event] run in workflow code too, so they re-run on recovery and must be deterministic; keep I/O in a durability `event_stream_handler=`, which runs in its own step. [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a [`UserError`][pydantic_ai.exceptions.UserError] throughout a DBOS run until [#14500](https://github.com/pydantic/pydantic-ai/issues/14500) lands: DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step. See [Work that outlives a step](../capabilities/custom.md#in-flight-work).
+A tool call that runs in a DBOS step or child workflow — an MCP or dynamic-toolset tool, or a function tool with `child_workflow` metadata — and a capability's [`durable_operation`][pydantic_ai.capabilities.durable_operation] carry what they emit with [`ctx.emit()`][pydantic_ai.tools.RunContext.emit] and enqueue with [`ctx.enqueue()`][pydantic_ai.tools.RunContext.enqueue] in their recorded result. The workflow queues those messages when the step returns. An event is still delivered live while the step runs, and recovery, which replays the recorded result without re-running the step, emits the recorded events again, before the tool's result event, and queues the messages again. A crash after a live emit but before the step's result is recorded runs the step again, so that event can be delivered twice. Other steps don't carry them: inside an `event_stream_handler`'s step, a step you open yourself with `@DBOS.step`, or a step of the deprecated `DBOSAgent`, `ctx.enqueue()` raises a [`UserError`][pydantic_ai.exceptions.UserError], as recovery would drop the message, and an emitted event is delivered when the step actually runs and *not* re-emitted on recovery, like a log line. Plain function tools and [capability](../capabilities/overview.md) hooks run in workflow code, where an emit re-runs with the rest of the workflow. Capability listeners registered with [`@on_event`][pydantic_ai.capabilities.on_event] run in workflow code too, so they re-run on recovery and must be deterministic; keep I/O in a durability `event_stream_handler=`, which runs in its own step. [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] raises a [`UserError`][pydantic_ai.exceptions.UserError] throughout a DBOS run (see [#16537](https://github.com/pydantic/pydantic-ai/issues/16537)): DBOS identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step. See [Work that outlives a step](../capabilities/custom.md#in-flight-work).
 
 Because the model stream is consumed inside the step, cancelling it from the workflow side (e.g. with [`AgentStream.cancel()`][pydantic_ai.result.AgentStream.cancel]) is not available across the durable boundary.
 
@@ -385,7 +387,7 @@ When a provider pauses a model turn mid-flight (Anthropic `pause_turn`) or runs 
 
 ### Waiting for approvals and answers
 
-A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler that takes a resume token, and Pydantic AI Harness's [`AskUser`](../harness/ask-user.md), get an answer on a deferred tool call without ending the run, through [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Under `DBOSDurability`, in workflow code, the workflow records the wait, so a person can take days and a recovered workflow keeps waiting without asking again. [The same agent on DBOS](../capabilities/handle-deferred-tool-calls.md#the-same-agent-on-dbos) shows an approval flow end to end.
+A [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md#a-handler-that-takes-a-token) handler that takes a resume token, and Pydantic AI Harness's [`AskUser`](ask-user.md), get an answer on a deferred tool call without ending the run, through [`wait_for_external_event`][pydantic_ai.external_events.wait_for_external_event]. Under `DBOSDurability`, in workflow code, the workflow records the wait, so a person can take days and a recovered workflow keeps waiting without asking again. [The same agent on DBOS](../capabilities/handle-deferred-tool-calls.md#the-same-agent-on-dbos) shows an approval flow end to end.
 
 - **The token names the workflow**: it's `<workflow ID>:<event key>`, where the event key is a UUID a `{agent}__external_event.{name}` step draws for each wait (`{agent}` is the `DBOSDurability` name, and `{name}` the wait's: the `name` of `HandleDeferredToolCalls`, `'deferred_tool_calls'` by default, or `'ask_user_question'` for `AskUser`), so a token for an earlier wait never resolves a later one.
 - **The handler runs in a `{agent}__external_event.{name}.ask` step**, in the workflow's process, with the run's own [`RunContext`][pydantic_ai.tools.RunContext]. The step records its result, so a recovered workflow doesn't call it again, and an answer it returns in place is reused. It takes DBOS's default step options, so DBOS doesn't retry it when it fails, but a step that was running when the process died runs again on recovery: keep it quick and idempotent, for example by keying the message it sends on the token.
@@ -419,8 +421,8 @@ Set the tool's `'dbos'` metadata to a dictionary whose only key is `'child_workf
 from dbos import DBOS
 
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.dbos import ChildWorkflowConfig, DBOSDurability
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness.dbos import ChildWorkflowConfig, DBOSDurability
 
 researcher = Agent('{{ openai:medium }}', name='researcher', capabilities=[DBOSDurability()])
 
@@ -473,7 +475,7 @@ import asyncio
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.durable_exec.dbos import DBOSDurability
+from pydantic_ai_harness.dbos import DBOSDurability
 
 researcher = Agent('{{ openai:medium }}', name='researcher', capabilities=[DBOSDurability()])
 
@@ -520,7 +522,7 @@ import asyncio
 from dbos import DBOS
 
 from pydantic_ai import Agent
-from pydantic_ai.durable_exec.dbos import DBOSDurability
+from pydantic_ai_harness.dbos import DBOSDurability
 
 agent = Agent('{{ openai:medium }}', name='geography', capabilities=[DBOSDurability()])
 
@@ -548,7 +550,15 @@ It's equivalent to the behavior of [`with agent.parallel_tool_call_execution_mod
     DBOS requires durable steps to start in a deterministic order. When tools run concurrently, a tool that awaits one durable operation before starting another can interleave differently with sibling tools or their emitted-event handlers during replay. Recovery then fails or, when the reordered steps have the same name, hands one call's recorded results to another.
 
     For this pattern, set `parallel_execution_mode='sequential'` on [`DBOSDurability`][pydantic_ai.durable_exec.dbos.DBOSDurability]. To run independent sequences concurrently, put each sequence in a separate [child workflow](https://docs.dbos.dev/python/tutorials/workflow-tutorial#running-async-steps-in-parallel).
-A run with a [workspace](../workspace.md) runs its tool calls sequentially, except for tools that run in a [child workflow](#child-workflows): their workspace calls are steps of their own child workflow, so they still run in parallel, while every other tool call runs alone. Tool hooks such as `before_tool_execute` still run in the parent workflow, so they shouldn't make workspace calls.
+Some work is known to run alongside other work, so it runs in a workflow of its own: the tool calls of a response that run at the same time when the run has a [workspace](../workspace.md) (each makes workspace calls, which are steps), a [`DynamicWorkflow`](../harness/dynamic-workflow.md) sub-agent call, and an `InputGuardrail(parallel=True)` guard ([#14500](https://github.com/pydantic/pydantic-ai/issues/14500)). A call that runs in a [child workflow](#child-workflows) of its own keeps it. Before the work starts, it gets a step of the run's workflow, `<agent>__concurrent_unit`, in dispatch order; its own workflow, `<run workflow ID>-unit-<digest of the work's key>`, is run from that step, which records its result. Its own steps, including its workspace calls and a nested agent run's, are numbered in its own workflow. Recovery and a fork replay the step, or attach to the work's workflow by its ID. `DBOSDurability` registers the `<agent>__concurrent_unit` workflow only for an agent built with a workspace capability or a capability that runs such work, such as `DynamicWorkflow` or `InputGuardrail(parallel=True)` ([`runs_concurrent_work`][pydantic_ai.capabilities.DurableTraits.runs_concurrent_work]). DBOS computes one application version from every workflow registered in the process, so an application with none of these keeps its version, and one with any of them gets a new version (see the warning below). A `DynamicWorkflow` sub-agent built with none runs its unit in its orchestrator's workflow. A workspace given per run to an agent built without one is refused, as before.
+
+The work runs in this process, with the run's own context, dependencies and DBOS identity, so only its result crosses DBOS's serializer. As in a step, what a tool call enqueues with `ctx.enqueue()` and emits with `ctx.emit()` is recorded with its result and applied again on recovery, an event dispatched immediately is delivered when the tool actually runs and isn't re-emitted on recovery, and `ctx.cancel()` and `ctx.submit_output()` raise: mark a tool that submits the run's output `sequential=True` or `durable=False` to run it in the run's own workflow. Inside it, `DBOS.workflow_id` is its own workflow's. Its workflow isn't a DBOS child of the run's, so cancelling or deleting the run's workflow doesn't reach it, even with `delete_children=True`: its ID starts with `f'{workflow_id}-unit-'`, so cancel or delete the workflows `DBOS.list_workflows(workflow_id_prefix=f'{workflow_id}-unit-')` lists too. DBOS recovers it alongside the run's. The work is handed to its workflow in the run's own process, so the two have to run in the same process: they do when DBOS recovers both, as it recovers each process's workflows, and the run executes a pending unit in its own process rather than queueing it. Resuming or forking a run's workflow on another worker leaves its pending units without their work, and they fail once the run's workflow ends.
+
+Only what runs inside a tool call is in its workflow: a step another capability's `wrap_tool_execute` records before it calls `handler`, such as a [`durable_operation`][pydantic_ai.capabilities.durable_operation], is still the run's, so keep tools sequential if such a hook awaits before recording one. Rewinding the run's workflow with `DBOS.rewind_workflow` keeps its ID, so work dispatched again under the same key reuses its unit's recorded result; fork the workflow instead to run it again. A workflow recorded before this was patched runs that work as it did then, once DBOS recovers it. A run probes for the `DBOS.patch-pydantic_ai:concurrent_units` marker once per workflow: when it starts with a workspace, or else the first time it dispatches such work. A unit whose run's workflow has ended fails when DBOS recovers it instead of waiting to be handed its work.
+
+!!! warning "New application version for applications with concurrent work"
+
+    Registering `<agent>__concurrent_unit` changes DBOS's computed application version for the whole application, not just that agent, and DBOS doesn't automatically recover workflows started under another version. Before upgrading an application with an agent that has a workspace, `DynamicWorkflow` or `InputGuardrail(parallel=True)`, let its in-flight workflows finish, pin `application_version`, or enable DBOS patching, which fixes the version.
 
 Set `max_tool_concurrency` on [`Agent`][pydantic_ai.Agent] to bound parallel step fan-out within
 each run. This limit is independent of `parallel_execution_mode`; sequential mode remains a
@@ -597,8 +607,8 @@ Whatever `max_attempts` says, a step with `retries_allowed` isn't retried when i
 To choose which other errors are retried, set `should_retry` in the step config to a function that takes the exception and returns whether to retry it (or an awaitable of that). When it returns `False`, the step fails at once with that error, and a model error's `retry_after` isn't waited out either:
 
 ```python {title="dbos_should_retry.py"}
-from pydantic_ai.durable_exec.dbos import DBOSDurability, StepConfig
 from pydantic_ai.exceptions import ModelAuthenticationError
+from pydantic_ai_harness.dbos import DBOSDurability, StepConfig
 
 
 def should_retry(error: BaseException) -> bool:
@@ -611,6 +621,10 @@ durability = DBOSDurability(
 ```
 
 When the provider rejects the Native Output schema the model inferred as [too complex](../models/anthropic.md#schema-complexity-limits), workflow code attempts the request again in Tool Output, in a new step. The switch lasts for the agent run: a new run in the same or another workflow infers Native Output again and waits for the rejection once more. To skip that wait, wrap the output type in [`ToolOutput`][pydantic_ai.output.ToolOutput].
+
+## Telemetry
+
+`DBOSDurability` emits no spans of its own. Pydantic AI's agent run, model request, and tool spans come from core, and DBOS records the workflow and step history. The integration is the one in [`pydantic_ai.durable_exec.dbos`](https://github.com/pydantic/pydantic-ai/tree/main/pydantic_ai_slim/pydantic_ai/durable_exec/dbos/), re-exported here.
 
 ## Observability with Logfire
 

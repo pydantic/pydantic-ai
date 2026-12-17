@@ -28,7 +28,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 
-from .._inherited_settings import inherit_run_model_settings, inherited_settings_adapter
+from .._inherited_settings import inherited_run_settings
 from .._judge import (
     TRANSCRIPT_FORMAT_NOTE,
     JudgeAnswer,
@@ -284,8 +284,6 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         does not receive happens here, in orchestration context. Only the prompt crosses into `_ask`.
         """
         args = call.args_as_dict()
-        on_run_model = self.model is None or self.model is ctx.model
-        inherited = inherit_run_model_settings(ctx.model_settings) if on_run_model else None
         prompt = tool_call_prompt(
             ctx.messages,
             call.tool_name,
@@ -294,9 +292,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             conversation_window=self.conversation_window,
         )
         with judge_span(ctx, 'review tool approval', 'approval_reviewer', call, args) as span:
-            answer, confidence = await ask_claimed(
-                ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt, inherited)
-            )
+            answer, confidence = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt))
             review = ApprovalReview(
                 tool_name=call.tool_name,
                 tool_call_id=call.tool_call_id,
@@ -311,13 +307,8 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             return review
 
     @durable_operation('review')
-    async def _ask(
-        self, ctx: RunContext[AgentDepsT], prompt: str, inherited_settings: dict[str, object] | None = None
-    ) -> tuple[JudgeAnswer | None, float | None]:
+    async def _ask(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[JudgeAnswer | None, float | None]:
         """Ask the reviewing model, as a durable operation when the run is inside a workflow or flow.
-
-        `inherited_settings` is a plain dict so provider-specific keys survive operation validation, and defaults to
-        `None` so reviews recorded before it replay.
 
         Checkpointing the review keeps a reviewed call's fate stable under replay: the recorded
         answer is reused instead of the model being asked, and paid for, again. The run's limits
@@ -331,9 +322,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
                 lambda: self._reviewer.run(
                     prompt,
                     model=cheap_model(ctx) if self.model is None else None,
-                    model_settings=inherited_settings_adapter().validate_python(inherited_settings)
-                    if inherited_settings
-                    else None,
+                    model_settings=inherited_run_settings(ctx.model_settings) if self.model is None else None,
                     usage=ctx.usage,
                     usage_limits=claim_offset_limits(ctx.usage_limits),
                 ),

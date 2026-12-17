@@ -71,21 +71,46 @@ recovery waits again).
 Override the private `_patched(patch_id)` with the engine's versioning when it replays container code: a
 change that adds or removes durable units asks it through `replay_patched(ctx, patch_id)` from the internal
 `durable_exec/_patches.py`, so a run recorded before the change keeps its old path on replay. An engine with
-no deterministic way to tell a run recorded before the change apart keeps the base answer, `True`. Where each
+no deterministic way to tell a run recorded before the change apart keeps the base answer, `True`.
+
+A capability whose `for_run` asks a patch declares it in `DurableTraits.replay_patches`: the run asks each
+declared patch once, in `apply` order, before the `for_run` gather, so the first ask comes at the same point on
+every execution and never races another durable unit. Declare only patches first asked at the start of a run, or
+new ones: moving an already-released patch that is asked later in a run there changes where recorded runs asked
+it, so it needs its own change, tested against a run recorded before it. Leaves a capability function or a
+`DynamicCapability` returns aren't known before `for_run`, so their patches aren't asked up front. Where each
 engine stands:
 
 - Temporal answers with `workflow.patched`, and DBOS with `DBOS.patch_async` (`dbos/_function_toolset.py`'s
   `patch_taken`).
 - Absurd records the answer in a step named for the patch: a task with checkpoints ahead of the attempt was
   recorded past this point without the patch (`pydantic_ai_harness.absurd`'s `_has_unreached_checkpoints`).
+- AWS Lambda looks at the checkpoint recorded at the next position: another operation means the execution was
+  recorded past this point without the patch, so it answers `False` and records nothing, keeping its later
+  steps' positions; the marker or nothing means `True`, with a marker step named for the patch recorded
+  (`pydantic_ai_harness.aws_lambda`'s `StepBridge._answer_patch`).
+- pgtask records the answer in a step named for the patch, which shifts no other step since pgtask finds
+  steps by name and occurrence: `True` when first asked in the task's first attempt, `False` in a later one,
+  since only an earlier attempt can have run the code before the patch. Every claim of the task is a new
+  attempt, including the resume after a sleep or signal, so a task that suspended before its first ask
+  keeps the old path (`pydantic_ai_harness.pgtask`'s `_record_patch_answer`). So a gate should ask for its
+  patch ID before the run can first suspend, in `before_run` or before the first wait: a task that waited
+  first never takes the patch.
 - Render needs no gate: a retried run starts over with no recorded progress.
 - Prefect answers `True`, a known limit: it can't tell a flow started before a change from a new one yet.
   It doesn't replay flow code, but it keys each recorded task on its inputs plus a sequence counter, and all
   workspace calls in a run share one counter. So when a flow in flight retries on code that adds or removes
   workspace calls, every later workspace call's ordinal shifts: the call runs again, or, if its parameters
   match those of the call recorded at its new ordinal, reuses that call's result.
-- AWS Lambda, Azure Durable Task, Hatchet and pgtask replay container code but answer `True` for
-  now: a run they recorded before a gated change replays along the new path.
+- Azure Durable Task answers `True`, and can't gate without an upstream API: every action it records
+  takes a sequence number, so a marker would itself break an orchestration recorded before the change, and
+  the orchestrator can't see the history ahead of it. Replay checks each activity's name against the one
+  recorded at its sequence number, so an inserted unit with a different name fails the replay. An inserted
+  unit with the same name as the recorded one silently gets that unit's result. Every workspace call is
+  recorded as `workspace.call`, so a replay patch on a change that adds or removes workspace calls does not
+  protect an in-flight Azure Durable Task orchestration: it can get another workspace call's result.
+- Hatchet replays container code but answers `True` for now: a run it recorded before a gated change
+  replays along the new path.
 
 [#17467](https://github.com/pydantic/pydantic-ai/issues/17467) tracks answering the hook on the engines that
 answer `True` for now.

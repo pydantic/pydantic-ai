@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Self
 
 import anyio
 
-from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, WrapRunHandler, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.in_flight import InFlightWork
@@ -21,9 +20,9 @@ from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai_harness._combine import one_per_id
+from pydantic_ai_harness._report_delivery import enqueue_while_open
 from pydantic_ai_harness.timers._timers import (
     ScheduledTimer,
-    TimerFiredPart,
     TimerRegistry,
     TimerRunBinding,
     bind_timer_run,
@@ -44,14 +43,6 @@ for a recurring check-in. After scheduling, continue independent work or end you
 automatically with a `<scheduled_wakeup>` message when the timer fires. Use `list_timers` and `cancel_timer` \
 to inspect or stop pending timers.\
 """
-
-
-def _enqueue_while_open(ctx: RunContext[object], part: TimerFiredPart, priority: PendingMessagePriority) -> str | None:
-    """Enqueue `part` into `ctx` if the run is still open, returning `None` once closed."""
-    try:
-        return ctx.enqueue(part, priority=priority)
-    except UserError:
-        return None
 
 
 @dataclass
@@ -156,7 +147,7 @@ class Timers(AbstractCapability[AgentDepsT]):
         with bind_timer_run(
             registry,
             conversation_id=self.conversation_id,
-            enqueue=lambda part, priority: _enqueue_while_open(ctx, part, priority),
+            enqueue=lambda part, priority: enqueue_while_open(ctx, part, priority=priority),
             dequeue=ctx.dequeue,
             track=partial(self._track, ctx),
             start=start,

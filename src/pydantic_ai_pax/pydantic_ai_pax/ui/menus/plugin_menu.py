@@ -14,6 +14,7 @@ from pydantic_ai_pax.plugins import DepsT, PluginError
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginEntry, SessionPlugins, plugin_summary
 from pydantic_ai_pax.ui.menus.field_menu import SAVE_AND_CLOSE_DETAILS, is_save_and_close, save_and_close_item
+from pydantic_ai_pax.ui.menus.frame import pane_width
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering import theme
@@ -21,7 +22,6 @@ from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
 Apply = Callable[[Coroutine[object, object, object]], None]
 _HINT = 'Enter/Space on/off - c configure - r reload - d remove - Esc close'
-_RESET = '\x1b[0m'
 _UNDIM = '\x1b[22m'
 """Termflow dims row descriptions; the status word cancels that so its colour reads clearly."""
 _STATUS_WIDTH = len('failed')
@@ -34,10 +34,6 @@ def _status(entry: PluginEntry[DepsT]) -> tuple[str, str]:
     """A one-word status and the theme role that colours it; an included plugin's own state, as it is never loaded."""
     word = entry.own_status
     return word, _ROLES[word]
-
-
-def _paint(role: str, text: str, *, bold: bool = False) -> str:
-    return f'{theme.sgr(role, bold=bold)}{text}{_RESET}'
 
 
 @dataclass(frozen=True)
@@ -84,12 +80,12 @@ class PluginMenu(Generic[DepsT]):
                 rows.append(MenuItem(label, value=entry.name, disabled=True))
                 continue
             word, role = _status(entry)
-            status = f'{_UNDIM}{theme.sgr(role)}{word:<{_STATUS_WIDTH}}{_RESET}'
+            status = _UNDIM + theme.paint(f'{word:<{_STATUS_WIDTH}}', role=role)
             rows.append(
                 MenuItem(
                     f'{"●" if entry.loaded else "○"} {entry.name:<{width}}',
                     value=entry.name,
-                    description=f'{status} {_paint(theme.MUTED, entry.origin)}',
+                    description=f'{status} {theme.paint(entry.origin, role=theme.MUTED)}',
                 )
             )
         return [*rows, save_and_close_item()]
@@ -103,7 +99,7 @@ class PluginMenu(Generic[DepsT]):
         word, role = _status(entry)
         lines = [
             *self._wrap(entry.name, theme.ACCENT),
-            f'{_paint(role, word)}{_paint(theme.MUTED, f" · {entry.origin}")}',
+            f'{theme.paint(word, role=role)}{theme.paint(f" · {entry.origin}", role=theme.MUTED)}',
             '',
             *self._description(entry),
             *self._field('source', entry.declaration.factory if entry.path is None else str(entry.path)),
@@ -111,9 +107,13 @@ class PluginMenu(Generic[DepsT]):
             *self._field('settings', self._settings_hint(entry)),
         ]
         if entry.ignored:
-            lines += ['', _paint(theme.WARNING, 'notice', bold=True), *self._wrap(entry.ignored, theme.WARNING)]
+            lines += [
+                '',
+                theme.paint('notice', role=theme.WARNING, bold=True),
+                *self._wrap(entry.ignored, theme.WARNING),
+            ]
         if entry.error:
-            lines += ['', _paint(theme.ERROR, 'error', bold=True), *self._wrap(entry.error, theme.ERROR)]
+            lines += ['', theme.paint('error', role=theme.ERROR, bold=True), *self._wrap(entry.error, theme.ERROR)]
         if self.notice:
             lines += ['', self._notice()]
         if self._loader.in_turn:
@@ -194,11 +194,11 @@ class PluginMenu(Generic[DepsT]):
         return max(30, min(natural, (terminal_size()[0] - 1) // 2))
 
     def _pane_width(self) -> int:
-        return max(20, terminal_size()[0] - 1 - self._list_width() - 3)
+        return pane_width(terminal_size()[0], self._list_width())
 
     def _wrap(self, text: str, role: str) -> list[str]:
         """Wrap long text to the details pane so errors and notices are read, not clipped."""
-        return [_paint(role, line) for line in textwrap.wrap(text, self._pane_width())]
+        return [theme.paint(line, role=role) for line in textwrap.wrap(text, self._pane_width())]
 
     def _description(self, entry: PluginEntry[DepsT]) -> list[str]:
         """The plugin's docstring summary and a blank line, or nothing when it has none."""
@@ -218,7 +218,7 @@ class PluginMenu(Generic[DepsT]):
     def _field(self, label: str, value: str) -> list[str]:
         """A labelled value, wrapped under itself to the details pane."""
         first, *rest = textwrap.wrap(value, max(1, self._pane_width() - 9)) or ['']
-        return [f'{_paint(theme.MUTED, f"{label:<9}")}{first}', *(' ' * 9 + line for line in rest)]
+        return [f'{theme.paint(f"{label:<9}", role=theme.MUTED)}{first}', *(' ' * 9 + line for line in rest)]
 
     def _find(self, item: MenuItem) -> PluginEntry[DepsT] | None:
         name = item.value

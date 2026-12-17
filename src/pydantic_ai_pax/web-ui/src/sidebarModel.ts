@@ -115,6 +115,45 @@ export function ambiguous(rows: Row[]): Set<string> {
   return new Set(rows.filter((row) => (counts.get(row.title) ?? 0) > 1).map((row) => row.id))
 }
 
+/** A listed row's status when last seen, and a working row's turn: its start, and when the turn before it started. */
+export interface RowTurn {
+  state: Status
+  at?: number
+  after: number
+}
+
+/** Each of `rows`' turn, from `states` and `previous` as of `now`, so rows no longer listed are let go.
+ *
+ * A working row's turn starts when this page first sees it work, or when a queued prompt or an answer resumes it though
+ * the row never idled, and is moved back to the turn's own save when it has one. */
+export function rowTurns(
+  rows: Row[],
+  states: Record<string, Status>,
+  previous: ReadonlyMap<string, RowTurn>,
+  now: number,
+): Map<string, RowTurn> {
+  const turns = new Map<string, RowTurn>()
+  for (const row of rows) {
+    const state = states[row.id] ?? null
+    const last = previous.get(row.id)
+    if (!WORKING.includes(state)) {
+      turns.set(row.id, { state, after: -Infinity })
+      continue
+    }
+    let at = last?.at
+    let after = last?.after ?? -Infinity
+    if (at === undefined || ((last?.state === 'queued' || last?.state === 'asking') && state === 'running')) {
+      // Saves before `after` belong to an earlier turn.
+      after = at ?? -Infinity
+      at = now
+    }
+    const saved = Date.parse(row.updated_at)
+    if ((row.state === 'running' || row.state === 'busy') && saved > after) at = Math.min(at, saved)
+    turns.set(row.id, { state, at, after })
+  }
+  return turns
+}
+
 /** `200` seconds as `3m`: a running row's elapsed time, short enough for its time slot. */
 export function short(seconds: number): string {
   if (seconds < 60) return `${Math.floor(seconds)}s`

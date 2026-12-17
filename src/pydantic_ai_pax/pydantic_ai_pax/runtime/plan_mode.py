@@ -13,13 +13,13 @@ from typing import Generic, TypeVar
 
 from rich.console import RenderableType
 
-from pydantic_ai import AgentStreamEvent, FunctionToolResultEvent, RunContext
+from pydantic_ai import AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode, plan_mode_guards
 from pydantic_ai_harness.planning import InMemoryPlanStore, Planning, PlanStore, SqlitePlanStore
-from pydantic_ai_pax.builtin_plugins.planning import PlanPanels, clear_plan, render_plan_panel
+from pydantic_ai_pax.builtin_plugins.planning import PlanPanels, clear_plan
 from pydantic_ai_pax.runtime.permissions import is_capability, printable
 
 DepsT = TypeVar('DepsT')
@@ -210,12 +210,7 @@ class SessionPlanMode(Generic[DepsT]):
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
         """Render the updated plan panel after plan-changing tool calls when `planning` plugin is not loaded."""
-        if (
-            isinstance(event, FunctionToolResultEvent)
-            and (items := self._panels.take(event.part.tool_call_id)) is not None
-        ):
-            return render_plan_panel(items)
-        return None
+        return self._panels.render(event)
 
     async def clear_conversation(self, conversation_id: str) -> None:
         """Forget any saved or in-memory plan when a conversation is deleted."""

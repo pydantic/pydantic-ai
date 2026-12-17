@@ -7,6 +7,7 @@ import { Composer } from './Composer'
 import { ComposeIcon, OrchestratorIcon, SidebarIcon } from './icons'
 import { QuestionCard } from './QuestionCard'
 import { Transcript } from './Transcript'
+import { errorMessage } from '../format'
 
 interface Props {
   view: OrchestratorView
@@ -29,7 +30,7 @@ const CHAT = { send: orchestrator.send, interrupt: orchestrator.interrupt }
 export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpenSession, onError, draft, onDraft }: Props) {
   const { chat, enabled } = view
   const [enabling, setEnabling] = useState(false)
-  const report = useCallback((error: unknown) => onError(error instanceof Error ? error.message : String(error)), [onError])
+  const report = useCallback((error: unknown) => onError(errorMessage(error)), [onError])
   const openWorkspace = useCallback(
     (id: string) =>
       void api
@@ -124,7 +125,7 @@ export function OrchestratorPane({ view, model, connected, onShowSidebar, onOpen
         </div>
       ) : (
         <>
-          <Transcript entries={chat.entries} running={chat.running} empty={null} />
+          <Transcript key={chat.session?.id} entries={chat.entries} running={chat.running} empty={null} />
           <footer className="bottom">
             {questions}
             {enabled || chat.running ? (

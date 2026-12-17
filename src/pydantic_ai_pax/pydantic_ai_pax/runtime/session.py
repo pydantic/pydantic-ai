@@ -63,6 +63,8 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
+from pydantic_ai_harness.compaction import ClampOversizedMessages
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     RunRecord,
@@ -92,6 +94,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.git_command import without_api_keys
+from pydantic_ai_pax.runtime.imported_history import with_imported_parts
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
 from pydantic_ai_pax.runtime.peer_input import PeerInput
@@ -163,7 +166,7 @@ class _RunFolder:
 
 
 _FOLDER_AUTHORITY: ContextVar[_RunFolder | None] = ContextVar('pax_folder_authority', default=None)
-"""The running session's folder and its trust, for `folder_authority`, `scope_authority` and the paths it lowers."""
+"""The running session's folder and its trust, for `workspace_authority`, `scope_authority` and the paths it lowers."""
 _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', default=None)
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
 _SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed_fallback', default=frozenset())
@@ -184,14 +187,6 @@ def _suppressed_fallback(suppressed: frozenset[object]) -> Generator[None]:
         _SUPPRESSED_FALLBACK.reset(token)
 
 
-async def folder_authority(directory: str | Path) -> Authority:
-    """The `authority` the running session gives the files in `directory`, when `directory` is the session's folder.
-
-    `'operator'` for any other directory, a subfolder included, and outside a session's run.
-    """
-    return await _run_folder_authority(directory, elsewhere='operator')
-
-
 async def workspace_authority(directory: str | Path) -> Authority:
     """The `authority` the running session gives the files in its folder, `directory`.
 
@@ -199,20 +194,16 @@ async def workspace_authority(directory: str | Path) -> Authority:
     during the session: its files are no longer the ones the session's trust was decided for. `'operator'` outside a
     session's run.
     """
-    return await _run_folder_authority(directory, elsewhere='none')
-
-
-async def _run_folder_authority(directory: str | Path, *, elsewhere: Authority) -> Authority:
     if (folder := _FOLDER_AUTHORITY.get()) is None:
         return 'operator'
     resolved = await to_thread.run_sync(Path(directory).resolve)
-    return folder.authority if str(resolved) == folder.folder else elsewhere
+    return folder.authority if str(resolved) == folder.folder else 'none'
 
 
 async def scope_authority(directory: Path) -> Authority:
     """The most `authority` folder trust gives the files in `directory` during the running session's run.
 
-    In the session's trust scope, `'operator'`: the session's own decision is what `folder_authority` gives. In
+    In the session's trust scope, `'operator'`: the session's own decision is what `workspace_authority` gives. In
     another scope, such as a folder above a session outside a Git repository, the decision you made for that folder,
     and `'none'` without one. `'operator'` outside a session's run, and for a host that decides trust itself.
     """
@@ -336,6 +327,20 @@ def local_workspace_backend(directory: str | Path) -> LocalBackend:
 
 
 @dataclass
+class ClampOversizedParts(ClampOversizedMessages[DepsT]):
+    """Keep tool-call arguments and response text over OpenAI's per-string limit out of history and requests.
+
+    A longer string is rejected with `string_above_max_length`, so one in the history would fail every later request.
+    """
+
+    max_part_chars: int | None = 1_048_576
+
+    def get_ordering(self) -> CapabilityOrdering:
+        """Outermost, so compaction and every other hook sees the clamped history."""
+        return CapabilityOrdering(position='outermost')
+
+
+@dataclass
 class _FallbackWrapUp(WrapUpAtLimits[DepsT]):
     """Pax's run-level `WrapUpAtLimits`: stands aside when another capability owns its `id`."""
 
@@ -456,6 +461,12 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         """Whether the workspace of a run continuing `messages` comes from this capability."""
         return False
 
+    async def attach(self, messages: Sequence[ModelMessage]) -> None:
+        """Attach the workspace of a run continuing `messages` before the run asks `get_workspace`, which can't do I/O.
+
+        Pax awaits it before each run and `!` line while `supplies` is true; an error fails the run or line.
+        """
+
     def shell_line_workspace(self, messages: Sequence[ModelMessage]) -> 'ShellLineWorkspace | None':
         """Where a `!command` line typed in a conversation continuing `messages` runs, while `supplies` is true.
 
@@ -512,6 +523,16 @@ def shell_line_workspace(
         if supplier.supplies(messages):
             return supplier.shell_line_workspace(messages)
     return None
+
+
+async def attach_conversation_workspace(
+    plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
+) -> None:
+    """Await `attach` on the `ConversationWorkspace` supplying the workspace of a run or `!` line over `messages`."""
+    for supplier in _conversation_workspaces(plugins):
+        if supplier.supplies(messages):
+            await supplier.attach(messages)
+            return
 
 
 def unreachable_workspace(
@@ -1084,6 +1105,29 @@ def workspace_path_authority(
     return {**granted, **lowered} or None
 
 
+async def enter_run_folder(
+    folder: str,
+    authority: Authority,
+    *,
+    global_files: Sequence[str],
+    untrusted: Callable[[], Sequence[str]],
+    trust: WorkspaceTrust | None,
+    resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None,
+    working_dir: str | Path | None = None,
+) -> dict[str, Authority] | None:
+    """Compute `folder`'s `workspace_path_authority` off the event loop, then `set_folder_authority` with it; return it.
+
+    It is computed in `working_dir`, by default `folder`.
+    """
+    path_authority = await to_thread.run_sync(
+        lambda: workspace_path_authority(
+            global_files, untrusted(), working_dir=working_dir or folder, authority=authority
+        )
+    )
+    set_folder_authority(folder, authority, path_authority, trust=trust, resolve_trust=resolve_trust)
+    return path_authority
+
+
 def local_workspace(
     configured: Sequence[AgentCapability[DepsT]],
     directory: str | Path,
@@ -1360,6 +1404,7 @@ class Session(Generic[DepsT, OutputT]):
         summary: ConversationSummary | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
+        self.shell_jobs: ShellJobWatcher | None = None
         self.peer_input = PeerInput[DepsT]()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
@@ -1868,6 +1913,9 @@ class Session(Generic[DepsT, OutputT]):
                 run_model, run_capabilities = self._bind(models)
                 await self._add_local_workspace(run_capabilities)
                 run_capabilities.extend(capabilities)
+                # As in `_bind_prompt`: beside a sole group, an append makes core flatten it (#16708).
+                if not _would_flatten_group(run_capabilities):
+                    run_capabilities.append(ClampOversizedParts[DepsT]())
                 result = await self.agent.compact_history(
                     self._messages,
                     focus=focus,
@@ -1987,6 +2035,8 @@ class Session(Generic[DepsT, OutputT]):
             messages, warning, pending = await self._restore_messages(
                 saved.summary, saved.messages, forking=forking, unattended=unattended, fork=fork
             )
+            # Converted as it loads, not in the store: what an older Pax saved of an import's harness context.
+            messages = with_imported_parts(messages)
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
             if busy is not None:
@@ -2048,8 +2098,9 @@ class Session(Generic[DepsT, OutputT]):
         # A restore about to be forked (busy-fork or startup `--fork-session`), or continued in another folder than
         # the paused model saw, drops the pause as interrupted history: its calls must not run where their paths
         # and permission rules differ, and the notice carries the interrupted wording.
-        restorable = forking is None and not fork and summary.workspace == self.workspace
-        pending = await self._checkpoint.restore(summary, restorable=restorable)
+        pending = await self._checkpoint.restore(
+            summary, forking=forking is not None or fork, here=summary.workspace == self.workspace
+        )
         if pending is not None:
             return pending.messages, pending_notice(pending.requests, unattended=unattended), pending
         messages = saved_messages
@@ -2465,7 +2516,7 @@ class Session(Generic[DepsT, OutputT]):
 
     @contextmanager
     def _folder_authority(self) -> Generator[None]:
-        """Keep the folder and level that `_add_local_workspace` sets for `folder_authority` to one run."""
+        """Keep the folder and level that `_add_local_workspace` sets for `run_folder_authority` to one run."""
         token = _FOLDER_AUTHORITY.set(_FOLDER_AUTHORITY.get())
         try:
             yield
@@ -2497,12 +2548,15 @@ class Session(Generic[DepsT, OutputT]):
     async def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.
 
+        A `ConversationWorkspace` that supplies the run's workspace is awaited to `attach` it first.
+
         The agent's own `LocalWorkspace` in the folder Pax picked gets the same setup (`agent_workspace`). With
         `agent_folder` set (`--agent`), Pax adds none of its own and returns `False`. It reads `trust` once: its
-        authority goes to the run's `folder_authority`, the agent's own workspace and Pax's.
+        authority goes to the run's `run_folder_authority`, the agent's own workspace and Pax's.
         """
         configured = self.configured_capabilities
         authority = self._authority()
+        await attach_conversation_workspace(configured, self._messages)
 
         async def path_authority_in(working_dir: Path | str) -> dict[str, Authority] | None:
             return await to_thread.run_sync(
@@ -2515,11 +2569,12 @@ class Session(Generic[DepsT, OutputT]):
                 )
             )
 
-        session_paths = await path_authority_in(self.workspace)
-        set_folder_authority(
+        untrusted = self.untrusted_paths()
+        session_paths = await enter_run_folder(
             self.workspace,
             authority,
-            session_paths,
+            global_files=self.global_instruction_files(),
+            untrusted=lambda: untrusted,
             trust=self.trust or self.folder_trust,
             resolve_trust=self.resolve_trust,
         )
@@ -2575,9 +2630,10 @@ class Session(Generic[DepsT, OutputT]):
         """`_bind` for a prompt, plus its task reports, peer messages and Pax's `LocalWorkspace`, and the run's `workspace`.
 
         The `workspace` is `'new'` when `previous` last worked in a local directory none of the run's `LocalWorkspace`s
-        has as its root. With `usage_limits` (`run.request_limit`), the last request the limits allow answers instead
-        of raising — except when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where
-        appending the fallback would make core flatten its overrides (#16708).
+        has as its root. With `shell_jobs`, the watcher's reports capability is added. With `usage_limits`
+        (`run.request_limit`), the last request the limits allow answers instead of raising. Both are omitted
+        when the sole run-level capability is a non-deferred `CombinedCapability` subclass, where appending
+        would make core flatten its overrides (#16708).
         """
         session_models = await self._models()
         override_models = await self._models(model=model) if model is not None else ()
@@ -2613,7 +2669,9 @@ class Session(Generic[DepsT, OutputT]):
             logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
         if self.reads_peer_input:
             # Before the workspace, so a sandbox plugin listed earlier still supplies it.
-            capabilities.insert(before_workspace, self.peer_input)
+            capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
+            if self.shell_jobs is not None:
+                capabilities.append(self.shell_jobs.reports())
             if self.usage_limits is not None:
                 capabilities.append(_FallbackWrapUp[DepsT]())
         return run_model, override_models or session_models, capabilities, workspace

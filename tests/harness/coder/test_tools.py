@@ -28,7 +28,6 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ToolCallPart,
-    UserPromptPart,
 )
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -45,6 +44,7 @@ from pydantic_ai_harness.coder._instructions import coder_instructions
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.sub_agents import TaskControl
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
+from tests.harness.sub_agents._sent import sent_texts
 
 from ...workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend
 from .._recording_durability import RecordingDurability
@@ -135,8 +135,7 @@ class _ToolLog(AbstractCapability[object]):
 
 def _finish_or_delegate(seen: dict[str, str], messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """Record the guidance the run was given, and require it to be a static instruction."""
-    first = messages[0].parts[-1]
-    seen.setdefault(str(first.content if isinstance(first, UserPromptPart) else None), info.instructions or '')
+    seen.setdefault(sent_texts(messages[:1])[-1], info.instructions or '')
     guidance = next(
         part
         for part in info.model_request_parameters.instruction_parts or []
@@ -148,8 +147,7 @@ def _finish_or_delegate(seen: dict[str, str], messages: list[ModelMessage], info
 
 def _delegate_a_command(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """The parent run delegates, the delegate runs one command, and both then finish."""
-    first = messages[0].parts[-1]
-    prompt = first.content if isinstance(first, UserPromptPart) else None
+    prompt = sent_texts(messages[:1])[-1]
     if len(messages) > 1:
         return ModelResponse(parts=[TextPart('done')])
     if prompt == 'Delegate it':
@@ -171,6 +169,18 @@ async def call(
     )
 
 
+class _PatchRecording(RecordingDurability):
+    """Records each replay patch the run asks about, answering `False` for one recorded before `patched`."""
+
+    def __init__(self, *, patched: bool = True) -> None:
+        super().__init__()
+        self.patched = patched
+
+    async def _patched(self, patch_id: str) -> bool:
+        self.calls.append(('patch', (patch_id,)))
+        return self.patched
+
+
 class TestCoder:
     def test_deprecated_workspace_is_ignored(self) -> None:
         with pytest.warns(Warning, match='workspace'):
@@ -178,9 +188,10 @@ class TestCoder:
         assert coder is not None
 
     @pytest.mark.parametrize('extra_limits', [False, True])
-    async def test_durable_binding(self, tmp_path: Path, extra_limits: bool) -> None:
+    @pytest.mark.parametrize('recorded_before_skills', [False, True], ids=['new', 'recorded-before-skills'])
+    async def test_durable_binding(self, tmp_path: Path, extra_limits: bool, recorded_before_skills: bool) -> None:
         (tmp_path / '.git').mkdir()
-        durability = RecordingDurability()
+        durability = _PatchRecording(patched=not recorded_before_skills)
         capabilities: list[AbstractCapability[object]] = [
             LocalWorkspace(tmp_path),
             Coder(),
@@ -191,8 +202,13 @@ class TestCoder:
         agent = Agent(TestModel(call_tools=[], custom_output_text='done'), name='coder', capabilities=capabilities)
         result = await agent.run('Inspect tools')
         assert result.output == 'done'
-        assert [(name, getattr(args[0], 'method', None)) for name, args in durability.calls] == [
+        assert [(name, getattr(args[0], 'method', args[0])) for name, args in durability.calls] == [
+            # Asked before any `for_run` or workspace call; the bundled `Skills` asks again, for the same answer.
+            *[('patch', 'pydantic_ai_harness.coder.bundled_skills')] * 2,
             ('coder__capability__workspace.call', 'ensure'),
+            # `Skills` looks for each of its project folders, `.agents/skills` and `.claude/skills`, as `for_run` starts,
+            # unless the run was recorded before `Coder` bundled it.
+            *[('coder__capability__workspace.call', 'stat')] * (0 if recorded_before_skills else 2),
             # `RepoContext` checks where the working directory leads before trusting nested instruction files.
             ('coder__capability__workspace.call', 'realpath'),
             ('coder__capability__workspace.call', 'exists'),
@@ -691,8 +707,7 @@ Available sub-agents:
         seen: dict[str, str] = {}
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            first = messages[0].parts[-1]
-            seen.setdefault(str(first.content if isinstance(first, UserPromptPart) else None), info.instructions or '')
+            seen.setdefault(sent_texts(messages[:1])[-1], info.instructions or '')
             return _delegate_a_command(messages, info)
 
         profile: ModelProfile = {flag: True for flag in _MAX_GUIDANCE_FLAGS}  # pyright: ignore[reportAssignmentType]

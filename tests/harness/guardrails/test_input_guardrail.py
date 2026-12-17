@@ -26,9 +26,11 @@ from pydantic_ai.messages import (
     FinalResultEvent,
     ImageUrl,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     ModelResponseRejectedEvent,
+    ModelSource,
     PartEndEvent,
     PartStartEvent,
     SystemPromptPart,
@@ -64,6 +66,7 @@ from pydantic_ai_harness.sub_agents import (
     DelegationReports,
     DelegationTask,
     DelegationTasks,
+    ParentMessagePart,
     SubAgent,
     SubAgents,
     TaskControl,
@@ -339,6 +342,16 @@ class TestInputGuardrail:
 
         assert result.output == 'Request blocked by input guardrail.'
 
+    async def test_block_leaves_the_refusal_response_unmarked(self):
+        agent = Agent(
+            TestModel(custom_output_text='would be model output'),
+            capabilities=[InputGuardrail(guard=lambda _: GuardrailResult.block('nope'))],
+        )
+        refusal = (await agent.run('hello')).all_messages()[-1]
+
+        assert isinstance(refusal, ModelResponse)
+        assert refusal.metadata is None
+
     async def test_block_with_custom_message(self):
         agent = Agent(
             TestModel(custom_output_text='would be model output'),
@@ -507,7 +520,7 @@ class TestInputGuardrailRedaction:
             return sentinel
 
         ig = InputGuardrail(guard=lambda _: GuardrailResult.replace('[redacted]'))
-        out = await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
 
         assert out is sentinel
         assert seen == ['[redacted]']
@@ -713,6 +726,193 @@ class TestInputGuardrailRedaction:
         assert seen_prompts == ["['forbidden text', 'harmless']"]
         assert seen == []
 
+    async def test_a_sub_agent_resumed_from_history_screens_its_delegated_task(self):
+        """A task stored as the delegating agent's message is screened and redacted on a resume without a prompt.
+
+        It was the run's prompt, screened as one, before it was stored that way, so a resume can't skip the guard.
+        """
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        task = ParentMessagePart(content='the secret task', source=ModelSource('agent that delegated your task to you'))
+        history: list[ModelMessage] = [ModelRequest(parts=[task])]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the secret task']
+        assert task.content == '[redacted]'
+
+    async def test_a_sub_agent_resumed_from_history_screens_its_task_and_each_message_sent_to_it_once(self):
+        """A steering message after the task is the delegating agent's too, so the guard screens both, once each."""
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        source = ModelSource('agent that delegated your task to you')
+        task = ParentMessagePart(content='the task', source=source)
+        steering = ParentMessagePart(content='also the secret', source=source)
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[task]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the task', 'also the secret']
+        assert (task.content, steering.content) == ('the task', '[redacted]')
+
+    async def test_copies_of_delegated_messages_are_matched_by_record_id_across_a_round_trip(self):
+        """A copy made by saving and loading the history is screened as sent, and the stored original is redacted too."""
+        seen_prompts: list[str] = []
+        sent: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(str(messages))
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[_RoundTripHistory(), InputGuardrail(guard=guard)],
+        )
+        source = ModelSource('agent that delegated your task to you')
+        task = ParentMessagePart(content='the task', source=source)
+        steering = ParentMessagePart(content='also the secret', source=source)
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[task]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the task', 'also the secret']
+        assert 'also the secret' not in sent[0]
+        assert steering.content == '[redacted]'
+
+    async def test_a_copied_user_prompt_next_to_a_delegated_message_is_redacted_as_sent(self):
+        """A user prompt has no `record_id`, so its copy is found by its timestamp, as the prompt's copies are.
+
+        The run has no prompt of its own, so the user's message is screened beside the delegating agent's.
+        """
+        seen_prompts: list[str] = []
+        sent: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(str(messages))
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[_RoundTripHistory(), InputGuardrail(guard=guard)],
+        )
+        source = ModelSource('agent that delegated your task to you')
+        prompt = UserPromptPart(content='the secret')
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[prompt]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[ParentMessagePart(content='the task', source=source)]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the secret', 'the task']
+        assert 'the secret' not in sent[0]
+        assert prompt.content == '[redacted]'
+
+    async def test_a_copied_delegated_task_is_screened_as_sent_and_its_stored_original_redacted(self):
+        """A task copied by saving and loading the history is found by its timestamp, like a user prompt's copy.
+
+        A lone task is screened as the run's prompt is, so it isn't matched by `record_id`, as several messages are.
+        """
+        sent: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(str(messages))
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        guard = InputGuardrail(
+            guard=lambda prompt: (
+                GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+            )
+        )
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[_RoundTripHistory(), guard])
+        task = ParentMessagePart(content='the secret task', source=ModelSource('agent that delegated your task to you'))
+
+        await agent.run(None, message_history=[ModelRequest(parts=[task])])
+
+        assert 'secret' not in sent[0]
+        assert task.content == '[redacted]'
+
+    async def test_a_resume_without_a_prompt_screens_the_user_message_beside_a_later_delegated_message(self):
+        """A deferred-tool resume has no prompt: the user's message still in the history is screened with the other."""
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        user = UserPromptPart('the secret user message')
+        steering = ParentMessagePart(
+            content='the steering', source=ModelSource('agent that delegated your task to you')
+        )
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[user]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert seen_prompts == ['the secret user message', 'the steering']
+        assert (user.content, steering.content) == ('[redacted]', 'the steering')
+
+    async def test_a_resume_with_a_user_message_and_a_steering_message_screens_both_once(self):
+        """The user's message fills `ctx.prompt`, and the delegating agent's message in the same request is screened too."""
+        seen_prompts: list[str] = []
+
+        def guard(prompt: str) -> GuardrailResult:
+            seen_prompts.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'secret' in prompt else GuardrailResult.allow()
+
+        _, model = _recording_model()
+        agent = Agent(model, capabilities=[InputGuardrail(guard=guard)])
+        steering = ParentMessagePart(
+            content='the secret steering', source=ModelSource('agent that delegated your task to you')
+        )
+        user = UserPromptPart('the user message')
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[ParentMessagePart(content='the task', source=steering.source)]),
+            ModelResponse(parts=[TextPart('working')]),
+            ModelRequest(parts=[user, steering]),
+        ]
+
+        await agent.run(None, message_history=history)
+
+        assert sorted(seen_prompts) == ['the secret steering', 'the user message']
+        assert (user.content, steering.content) == ('the user message', '[redacted]')
+
     async def test_replace_on_a_prompt_of_several_parts_is_a_usage_error(self):
         """One replacement cannot be split back over the parts the guard saw as one text."""
         seen, model = _recording_model()
@@ -767,7 +967,9 @@ class TestInputGuardrailRedaction:
 
         ig = InputGuardrail(guard=lambda _: GuardrailResult.replace('[redacted]'))
         with pytest.raises(UserError, match='could not find a user prompt'):
-            await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=_unreachable_handler)
+            await ig.wrap_model_request(
+                run_ctx.attributed_to(ig), request_context=req_ctx, handler=_unreachable_handler
+            )
 
     async def test_replace_rewrites_the_prompt_not_a_part_added_for_this_request(self):
         """A part an outer capability appends is skipped: the prompt is redacted and the part survives."""
@@ -888,7 +1090,7 @@ class TestInputGuardrailRedaction:
 
         assert screened == [f'my key is {_SECRET}\nctx', f'my key is {_SECRET}']
         replacements = [
-            (span.attributes or {}).get('guardrail.replacement')
+            (span.attributes or {}).get('pydantic_ai.guardrail.replacement')
             for span in exporter.get_finished_spans()
             if span.name == 'guardrail redacted input'
         ]
@@ -1055,7 +1257,7 @@ class TestInputGuardrailSequential:
             return sentinel
 
         ig = InputGuardrail(guard=guard, parallel=False)
-        out = await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
         assert out is sentinel
         assert calls == ['hello world']
 
@@ -1072,7 +1274,7 @@ class TestInputGuardrailSequential:
             return sentinel
 
         ig = InputGuardrail(guard=guard, parallel=False)
-        out = await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
         assert out is sentinel
         assert called == []
 
@@ -1089,7 +1291,7 @@ class TestInputGuardrailSequential:
             return sentinel
 
         ig = InputGuardrail(guard=guard, parallel=False)
-        out = await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
         assert out is sentinel
         assert called == []
 
@@ -1128,7 +1330,7 @@ class TestInputGuardrailParallel:
 
         ig = InputGuardrail(guard=guard, parallel=True)
         with pytest.raises(SkipModelRequest) as exc_info:
-            await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=slow_handler)
+            await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=slow_handler)
 
         assert exc_info.value.response.parts[0] == TextPart(content='blocked!')
         await asyncio.sleep(0)
@@ -1146,7 +1348,7 @@ class TestInputGuardrailParallel:
 
         ig = InputGuardrail(guard=guard, parallel=True)
         with pytest.raises(InputBlocked, match='hard policy failure'):
-            await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=slow_handler)
+            await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=slow_handler)
 
     async def test_handler_finishes_before_guard(self):
         """Handler completes first; guard still has to be awaited for a verdict."""
@@ -1163,7 +1365,7 @@ class TestInputGuardrailParallel:
 
         async def runner() -> ModelResponse:
             ig = InputGuardrail(guard=slow_guard, parallel=True)
-            return await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=fast_handler)
+            return await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=fast_handler)
 
         task = asyncio.create_task(runner())
         for _ in range(3):
@@ -1185,7 +1387,7 @@ class TestInputGuardrailParallel:
 
         async def runner() -> ModelResponse:
             ig = InputGuardrail(guard=slow_guard, parallel=True)
-            return await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=fast_handler)
+            return await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=fast_handler)
 
         task = asyncio.create_task(runner())
         for _ in range(3):
@@ -1222,7 +1424,7 @@ class TestInputGuardrailParallel:
 
         ig = InputGuardrail(guard=slow_guard, parallel=True)
         with pytest.raises(raised):
-            await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=failing_handler)
+            await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=failing_handler)
         assert decided == [True]
 
     async def test_block_after_a_retried_first_request_blocks_the_run(self):
@@ -1265,7 +1467,7 @@ class TestInputGuardrailParallel:
             return sentinel
 
         ig = InputGuardrail(guard=guard, parallel=True)
-        out = await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
         assert out is sentinel
         assert called == []
 
@@ -1282,7 +1484,7 @@ class TestInputGuardrailParallel:
             return sentinel
 
         ig = InputGuardrail(guard=guard, parallel=True)
-        out = await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=handler)
+        out = await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
         assert out is sentinel
         assert called == []
 
@@ -1294,7 +1496,7 @@ class TestInputGuardrailParallel:
 
         ig = InputGuardrail(guard=lambda _: GuardrailResult.replace('[redacted]'), parallel=True)
         with pytest.raises(UserError, match=r'incompatible with GuardrailResult.replace'):
-            await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=handler)
+            await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=handler)
 
     async def test_no_dangling_tasks_when_guard_blocks(self):
         """`finally` must cancel and drain the handler a block interrupts so it doesn't outlive the call."""
@@ -1313,7 +1515,7 @@ class TestInputGuardrailParallel:
         with no_leaked_tasks():
             ig = InputGuardrail(guard=guard, parallel=True)
             with pytest.raises(SkipModelRequest):
-                await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=slow_handler)
+                await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=slow_handler)
 
     async def test_no_dangling_tasks_on_outer_cancellation(self):
         """If the caller cancels the run mid-flight, the `finally` block must still drain
@@ -1338,7 +1540,9 @@ class TestInputGuardrailParallel:
             ig = InputGuardrail(guard=slow_guard, parallel=True)
 
             async def runner() -> ModelResponse:
-                return await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=slow_handler)
+                return await ig.wrap_model_request(
+                    run_ctx.attributed_to(ig), request_context=req_ctx, handler=slow_handler
+                )
 
             runner_task = asyncio.create_task(runner())
             for _ in range(5):
@@ -1386,7 +1590,7 @@ class TestInputGuardrailParallel:
 
         async def runner() -> None:
             with scope:
-                await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=slow_handler)
+                await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=slow_handler)
 
         task = asyncio.create_task(runner())
         await started.wait()
@@ -1445,6 +1649,14 @@ class TestInputGuardrailParallelStreamTeardown:
         assert model.open_streams == 0
 
 
+def _refuse_nope(_: object) -> GuardrailResult:
+    return GuardrailResult.block('nope')
+
+
+def _redact_all(_: object) -> GuardrailResult:
+    return GuardrailResult.replace('[redacted]')
+
+
 class TestInputGuardrailTracing:
     """Spans emitted on block and redaction."""
 
@@ -1452,16 +1664,21 @@ class TestInputGuardrailTracing:
         tracer, exporter = _recording_tracer()
         run_ctx, req_ctx = _build_ctx_and_req(tracer=tracer, trace_include_content=True)
 
-        ig = InputGuardrail(guard=lambda _: GuardrailResult.block('nope'))
+        ig = InputGuardrail(guard=_refuse_nope)
         with pytest.raises(SkipModelRequest):
-            await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=_unreachable_handler)
+            await ig.wrap_model_request(
+                run_ctx.attributed_to(ig), request_context=req_ctx, handler=_unreachable_handler
+            )
 
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked input'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'input',
-            'guardrail.action': 'block',
-            'guardrail.message': 'nope',
+            'pydantic_ai.capability.namespace': 'guardrail',
+            'pydantic_ai.guardrail.direction': 'input',
+            'pydantic_ai.guardrail.action': 'block',
+            'pydantic_ai.guardrail.guard': '_refuse_nope',
+            'pydantic_ai.guardrail.position': 0,
+            'pydantic_ai.guardrail.message': 'nope',
         }
 
     async def test_block_span_omits_message_by_default(self):
@@ -1469,27 +1686,36 @@ class TestInputGuardrailTracing:
         tracer, exporter = _recording_tracer()
         run_ctx, req_ctx = _build_ctx_and_req(tracer=tracer)
 
-        ig = InputGuardrail(guard=lambda _: GuardrailResult.block('nope'))
+        ig = InputGuardrail(guard=_refuse_nope)
         with pytest.raises(SkipModelRequest):
-            await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=_unreachable_handler)
+            await ig.wrap_model_request(
+                run_ctx.attributed_to(ig), request_context=req_ctx, handler=_unreachable_handler
+            )
 
         span = _only_span(exporter)
         assert span.name == 'guardrail blocked input'
-        assert dict(span.attributes or {}) == {'guardrail.direction': 'input', 'guardrail.action': 'block'}
+        assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
+            'pydantic_ai.guardrail.direction': 'input',
+            'pydantic_ai.guardrail.action': 'block',
+            'pydantic_ai.guardrail.guard': '_refuse_nope',
+            'pydantic_ai.guardrail.position': 0,
+        }
 
     async def test_redaction_span_records_only_the_replacement_when_enabled(self):
         tracer, exporter = _recording_tracer()
         run_ctx, req_ctx = _build_ctx_and_req(tracer=tracer, trace_include_content=True)
 
-        ig = InputGuardrail(guard=lambda _: GuardrailResult.replace('[redacted]'))
-        await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=_sentinel_handler)
+        ig = InputGuardrail(guard=_redact_all)
+        await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=_sentinel_handler)
 
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted input'
         assert dict(span.attributes or {}) == {
-            'guardrail.direction': 'input',
-            'guardrail.action': 'replace',
-            'guardrail.replacement': '[redacted]',
+            'pydantic_ai.capability.namespace': 'guardrail',
+            'pydantic_ai.guardrail.direction': 'input',
+            'pydantic_ai.guardrail.action': 'replace',
+            'pydantic_ai.guardrail.replacement': '[redacted]',
         }
 
     async def test_redacted_prompt_reaches_no_span_when_content_is_traced(self):
@@ -1512,12 +1738,16 @@ class TestInputGuardrailTracing:
         tracer, exporter = _recording_tracer()
         run_ctx, req_ctx = _build_ctx_and_req(tracer=tracer)
 
-        ig = InputGuardrail(guard=lambda _: GuardrailResult.replace('[redacted]'))
-        await ig.wrap_model_request(run_ctx, request_context=req_ctx, handler=_sentinel_handler)
+        ig = InputGuardrail(guard=_redact_all)
+        await ig.wrap_model_request(run_ctx.attributed_to(ig), request_context=req_ctx, handler=_sentinel_handler)
 
         span = _only_span(exporter)
         assert span.name == 'guardrail redacted input'
-        assert dict(span.attributes or {}) == {'guardrail.direction': 'input', 'guardrail.action': 'replace'}
+        assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.namespace': 'guardrail',
+            'pydantic_ai.guardrail.direction': 'input',
+            'pydantic_ai.guardrail.action': 'replace',
+        }
 
 
 class TestInputGuardrailStreaming:
@@ -2133,6 +2363,21 @@ class _AppendSecretToPrompt(AbstractCapability[Any]):
         prompt = next(part for part in last.parts if isinstance(part, UserPromptPart))
         assert isinstance(prompt.content, str)
         prompt.content = f'{prompt.content}\ncontext: {_SECRET}'
+        return await handler(request_context)
+
+
+class _RoundTripHistory(AbstractCapability[None]):
+    """Replaces this request's messages with a copy made by saving and loading them, as a durable resume would.
+
+    It wraps the request, so placed before `InputGuardrail` the copy is made before the guard screens the request.
+    """
+
+    async def wrap_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        request_context.messages = ModelMessagesTypeAdapter.validate_json(
+            ModelMessagesTypeAdapter.dump_json(request_context.messages)
+        )
         return await handler(request_context)
 
 

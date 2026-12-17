@@ -11,11 +11,12 @@ does. The payloads are mirrored by `web-ui/src/protocol.ts`.
 """
 
 import difflib
+import ntpath
 import posixpath
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Literal
 
 from anyio import to_thread
@@ -252,11 +253,11 @@ def _undiffed(path: str, status: FileStatus, note: str) -> FileChange:
     return FileChange(path=path, status=status, diff=Diff(path=path, diff=''), note=note)
 
 
-def _shown_path(path: str, workspace: Path) -> str:
-    """`path` as the workspace-relative POSIX path it names, or the absolute path of one outside the workspace."""
-    full = posixpath.normpath(posixpath.join(workspace.as_posix(), path))
-    root = workspace.as_posix().rstrip('/') + '/'
-    return full.removeprefix(root)
+def _shown_path(path: str, workspace: PurePath) -> str:
+    """`path`, in the workspace's own syntax, as the workspace-relative POSIX path it names, or else as absolute."""
+    syntax = ntpath if isinstance(workspace, PureWindowsPath) else posixpath
+    full = type(workspace)(syntax.normpath(syntax.join(workspace, path)))
+    return (full.relative_to(workspace) if full.is_relative_to(workspace) else full).as_posix()
 
 
 class _Undiffable(Exception):
@@ -325,6 +326,8 @@ async def _committed(workspace: Path, paths: list[str]) -> dict[str, str]:
     """The content in the last commit of each of `paths` the workspace's Git repository tracks, in one Git call."""
     # Git reads one name a line, so a name with a line break in it is never asked for.
     relative = [path for path in paths if not posixpath.isabs(path) and '\n' not in path and '\r' not in path]
+    if not relative:
+        return {}
     try:
         # Outside a repository `cat-file` would quit before reading its input, breaking the pipe.
         await run_git(workspace, 'rev-parse', '--verify', '--quiet', 'HEAD', timeout=GIT_TIMEOUT)

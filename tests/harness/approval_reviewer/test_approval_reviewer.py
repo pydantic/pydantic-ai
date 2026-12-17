@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Awaitable, Callable
 from dataclasses import is_dataclass
 from datetime import timedelta
 from typing import Any, Literal
 
 import anyio
-import httpx2
 import pytest
-from openai import AsyncOpenAI
+from inline_snapshot import snapshot
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -30,7 +28,6 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.decision import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -53,6 +50,7 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
+from tests.conftest import RequestCapture
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
 from tests.harness._recording_durability import RecordingDurability
 
@@ -663,45 +661,6 @@ class TestDurableExecution:
             self._durable_agent(_reviewer(_reviewer_model('no')), name='unnamed_reviewer')
 
 
-class TestRunSettings:
-    async def test_a_review_on_the_runs_own_model_keeps_its_data_handling_settings(self) -> None:
-        ran: list[str] = []
-        seen: list[object] = []
-        outer = _outer_model(_danger())
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if not info.output_tools:
-                assert outer.function is not None
-                response = outer.function(messages, info)
-                assert isinstance(response, ModelResponse)
-                return response
-            seen.append(info.model_settings)
-            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
-
-        model = FunctionModel(respond)
-        agent = _agent(_reviewer(model), outer=model, ran=ran)
-
-        await agent.run('go', model_settings=OpenAIResponsesModelSettings(openai_store=False, temperature=0.5))
-
-        assert ran == ['danger:1']
-        assert seen == [{'openai_store': False}]
-
-    async def test_a_review_on_its_own_model_does_not_inherit_the_runs_settings(self) -> None:
-        seen: list[object] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            seen.append(info.model_settings)
-            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
-
-        ran: list[str] = []
-        agent = _agent(_reviewer(FunctionModel(respond)), outer=_outer_model(_danger()), ran=ran)
-
-        await agent.run('go', model_settings=OpenAIResponsesModelSettings(openai_store=False))
-
-        assert ran == ['danger:1']
-        assert seen == [None]
-
-
 class TestReviewOneCall:
     async def test_review_answers_for_one_call_and_tools_empty_leaves_the_approval_flow_alone(self) -> None:
         ran: list[str] = []
@@ -1036,36 +995,18 @@ class TestObservability:
 
 
 class TestCheapModelDefault:
-    async def test_no_model_reviews_on_the_small_sibling_of_the_run_model(self) -> None:
-        """The review keeps the run's data-handling settings, not the ones tuned for the run's model.
+    @pytest.mark.vcr
+    async def test_no_model_reviews_on_the_small_sibling_of_the_run_model(
+        self, allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+    ) -> None:
+        """The review goes to the run model's small sibling with the run's data-handling settings, not its token budget.
 
-        Hand-built Responses payloads, not a cassette: no OpenAI key was available to record one (#17846).
+        The recording also shows `api.openai.com` accepts the reviewer's `final_result` output-tool request on `gpt-6-luna`.
         """
-        seen: list[str] = []
-        reviews: list[dict[str, object]] = []
-
-        def handler(request: httpx2.Request) -> httpx2.Response:
-            body = json.loads(request.content)
-            seen.append(body['model'])
-            if body['model'] == 'gpt-6-luna':
-                reviews.append(body)
-                return _response(body['model'], _call('final_result', {'response': 'no'}))
-            if any(item.get('type') == 'function_call_output' for item in body['input']):
-                return _response(
-                    body['model'],
-                    {
-                        'type': 'message',
-                        'id': 'msg_1',
-                        'role': 'assistant',
-                        'status': 'completed',
-                        'content': [{'type': 'output_text', 'text': 'done', 'annotations': []}],
-                    },
-                )
-            return _response(body['model'], _call('danger', {'x': 1}))
-
-        client = AsyncOpenAI(api_key='key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
         outer = OpenAIResponsesModel(
-            'gpt-6.2-sol', provider=OpenAIProvider(openai_client=client), settings=ModelSettings(max_tokens=50_000)
+            'gpt-6.2-sol',
+            provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client),
+            settings=ModelSettings(max_tokens=50_000),
         )
         agent = Agent(
             outer,
@@ -1075,17 +1016,37 @@ class TestCheapModelDefault:
         ran: list[int] = []
 
         @agent.tool_plain(requires_approval=True)
-        def danger(x: int) -> str:
+        def add_one(x: int) -> int:
+            """Add one to `x`."""
             ran.append(x)
-            return 'ran'
+            return x + 1
 
-        with override_allow_model_requests(True):
-            result = await agent.run('go', model_settings=OpenAIResponsesModelSettings(openai_store=False))
-        assert result.output == 'done'
+        result = await agent.run(
+            'Call `add_one` with x=1, then reply with only the result.',
+            model_settings=OpenAIResponsesModelSettings(openai_store=False),
+        )
+        assert result.output == snapshot('2')
         assert ran == [1]
-        assert seen == ['gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.2-sol']
-        [review] = reviews
+        bodies = request_capture.bodies('/responses')
+        assert [body['model'] for body in bodies] == ['gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.2-sol']
+        review = bodies[1]
         assert review['store'] is False and 'max_output_tokens' not in review
+        assert review['tools'] == snapshot(
+            [
+                {
+                    'name': 'final_result',
+                    'parameters': {
+                        'properties': {'response': {'enum': ['yes', 'no', 'unsure'], 'type': 'string'}},
+                        'required': ['response'],
+                        'type': 'object',
+                        'additionalProperties': False,
+                    },
+                    'type': 'function',
+                    'description': 'The final response which ends this conversation',
+                    'strict': True,
+                }
+            ]
+        )
 
     async def test_no_model_reviews_on_the_run_model_without_a_small_sibling(self) -> None:
         reviews: list[str] = []
@@ -1141,38 +1102,3 @@ class TestCheapModelDefault:
     def test_from_spec_model_is_optional(self) -> None:
         reviewer = ApprovalReviewer[None].from_spec(question='Could this cause harm?')
         assert reviewer.model is None
-
-
-def _call(name: str, args: dict[str, object]) -> dict[str, object]:
-    return {
-        'type': 'function_call',
-        'id': 'fc_1',
-        'call_id': 'call-1',
-        'name': name,
-        'arguments': json.dumps(args),
-        'status': 'completed',
-    }
-
-
-def _response(model: str, item: dict[str, object]) -> httpx2.Response:
-    return httpx2.Response(
-        200,
-        json={
-            'id': 'resp_1',
-            'object': 'response',
-            'created_at': 0,
-            'model': model,
-            'status': 'completed',
-            'output': [item],
-            'parallel_tool_calls': True,
-            'tool_choice': 'auto',
-            'tools': [],
-            'usage': {
-                'input_tokens': 1,
-                'output_tokens': 1,
-                'total_tokens': 2,
-                'input_tokens_details': {'cached_tokens': 0},
-                'output_tokens_details': {'reasoning_tokens': 0},
-            },
-        },
-    )

@@ -877,7 +877,7 @@ def test_account_settings_sit_beneath_each_models_own(tmp_path: Path) -> None:
     context.store.save_model_settings('openai@work:gpt-5', {'temperature': 0.2})
     applied = context.model_settings('openai@work:gpt-5')
     assert applied is not None and applied.get('max_tokens') == 7 and applied.get('temperature') == 0.2
-    assert context.model_overrides('openai@work:gpt-5') == {'temperature': 0.2}
+    assert context.live_model_overrides('openai@work:gpt-5')(None) == {'temperature': 0.2}
     own = context.model_defaults('openai@work:gpt-5')('openai@work:gpt-5')
     assert own is not None and own.get('max_tokens') == 7 and 'temperature' not in own
     # A chain's or pool's models each get their own account's settings beneath the selection's.
