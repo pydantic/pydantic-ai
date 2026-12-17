@@ -55,12 +55,13 @@ def unwrap(capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
 
 
 def recording_context(ctx: RunContext[AgentDepsT], capability: AbstractCapability[Any]) -> RunContext[AgentDepsT]:
-    """`ctx` for recording `capability`'s spans, even when another capability's hook passed its own context.
+    """`ctx` for recording `capability`'s spans, even when it comes from another capability's hook or no hook.
 
-    A capability can delegate to `capability`'s hook with the context of its own hook, whose
-    `ctx.instrumentation` refuses `capability`'s attribute keys, so the spans are recorded for `capability`.
+    A capability can delegate to `capability`'s hook with the context of its own hook, and code can call a
+    public method such as `ApprovalReviewer.review` with a plain context. Neither context's `ctx.instrumentation`
+    accepts `capability`'s attribute keys, so the spans are recorded for `capability`.
     """
     own = ctx._own_capability()  # pyright: ignore[reportPrivateUsage]
-    if own is None or unwrap(own).telemetry_namespace == capability.telemetry_namespace:
+    if own is not None and unwrap(own).telemetry_namespace == capability.telemetry_namespace:
         return ctx
     return ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
