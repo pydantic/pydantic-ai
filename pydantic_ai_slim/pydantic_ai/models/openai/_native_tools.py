@@ -271,8 +271,9 @@ def map_web_search_tool_call(
 
     if item.results is not None:
         # `exclude_unset` keeps only the fields the API returned, so optional fields it never sent don't persist
-        # as `null`s in message history or drift with each SDK release that adds one.
-        result['results'] = [r.model_dump(mode='json', exclude_unset=True) for r in item.results]
+        # as `null`s in message history or drift with each SDK release that adds one. `warnings=False` because a
+        # result variant the SDK doesn't know yet is built as the first union member, whose `type` literal then warns.
+        result['results'] = [r.model_dump(mode='json', exclude_unset=True, warnings=False) for r in item.results]
 
     return (
         NativeToolCallPart(

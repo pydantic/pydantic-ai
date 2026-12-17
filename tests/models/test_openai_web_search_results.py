@@ -552,6 +552,37 @@ async def test_openai_responses_web_search_results_background_retrieve(allow_mod
     )
 
 
+async def test_openai_responses_web_search_results_unknown_variant(allow_model_requests: None):
+    """A result variant the SDK doesn't know yet is kept as returned, without a serialization warning.
+
+    `construct_type` builds it as the first union member, so dumping it can warn about the `type` literal;
+    warnings are suppressed, as in `map_mcp_call`.
+    """
+    search = construct_type(
+        type_=ResponseFunctionWebSearch,
+        value={
+            'id': 'ws_1',
+            'type': 'web_search_call',
+            'status': 'completed',
+            'action': {'type': 'search', 'query': 'pydantic'},
+            'results': [{'type': 'future_result', 'url': 'https://example.com', 'custom': 'v'}],
+        },
+    )
+    assert isinstance(search, ResponseFunctionWebSearch)
+    mock_client = MockOpenAIResponses.create_mock(response_message([search, text_message('Done.')]))
+    agent = Agent(
+        OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client)),
+        capabilities=[NativeTool(WebSearchTool())],
+        model_settings=OpenAIResponsesModelSettings(openai_include_web_search_results=True),
+    )
+    result = await agent.run('Search for pydantic.')
+
+    response = result.all_messages()[-1]
+    assert [part.content for part in response.parts if isinstance(part, NativeToolReturnPart)] == snapshot(
+        [{'status': 'completed', 'results': [{'type': 'future_result', 'url': 'https://example.com', 'custom': 'v'}]}]
+    )
+
+
 async def test_openai_responses_web_search_results_from_another_endpoint(allow_model_requests: None):
     """Results from another endpoint of the same API are sent back too, with their note.
 
