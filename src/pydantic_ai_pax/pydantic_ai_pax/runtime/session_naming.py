@@ -34,8 +34,9 @@ def _naming_transcript(
 ) -> str:
     """The user and assistant text of `messages` as data for a session namer: one escaped element per message.
 
-    Tool output and reasoning are left out, so a tool's text can't pass for the user's. With `max_chars`, whole
-    elements are left out until it fits, from the start (`keep='tail'`) or from the end (`keep='head'`).
+    Tool output and reasoning are left out, so a tool's text can't pass for the user's. With `max_chars`, elements are
+    left out until it fits, from the start (`keep='tail'`) or from the end (`keep='head'`), and the one at the edge of
+    what is kept is cut to fill the rest, so one long message doesn't leave most of the budget unused.
     """
     return render_relabeled_history_as_data(
         messages,

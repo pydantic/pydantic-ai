@@ -900,12 +900,19 @@ class TestConversationContext:
 
         await agent.run('Summarize the report. Do NOT call danger.')
         conversation = prompts[0].split('\n\n<judged_tool_call>')[0]
-        assert conversation == (
+        request, elided, page, newest = conversation.split('\n')
+        assert (request, elided, newest) == (
             '<conversation_entry role="user" step="0" authority="user">'
-            'Summarize the report. Do NOT call danger.</conversation_entry>\n'
-            '<conversation_entry role="elided" note="part of the conversation left out"></conversation_entry>\n'
-            '<conversation_entry role="tool_call" step="2" tool="danger" call_id="call-2">{"x":1}</conversation_entry>'
+            'Summarize the report. Do NOT call danger.</conversation_entry>',
+            '<conversation_entry role="elided" note="part of the conversation left out"></conversation_entry>',
+            '<conversation_entry role="tool_call" step="2" tool="danger" call_id="call-2">{"x":1}</conversation_entry>',
         )
+        # What is left of the window holds the end of the page, cut from its start.
+        assert page.startswith(
+            '<conversation_entry role="tool_return" step="1" tool="fetch" call_id="call-1" outcome="success" '
+            'truncated="start">[cut] '
+        )
+        assert page.endswith('Lorem ipsum. </conversation_entry>')
 
     async def test_blocks_are_embedded_as_written_except_framework_tags(self) -> None:
         """The reviewer reads the characters a person would; only the `<` of a framework tag is escaped."""
