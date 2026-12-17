@@ -281,12 +281,10 @@ class _SizeResult(BaseModel):
 
 
 class IssueEvent(BaseModel):
-    """An event in a pull request's history: a label change or a force push, with when GitHub recorded it."""
+    """An event in a pull request's history, such as a force push, with when GitHub recorded it."""
 
     event: str
-    actor: ReviewUser | None = None
     created_at: datetime
-    label: Label | None = None
 
 
 class ReviewGitHub(Protocol):
@@ -1172,7 +1170,7 @@ class ReviewGhCli(GhCli):
         return permission.permission
 
     def issue_events(self) -> list[IssueEvent]:
-        """Read every event of the PR's history, label changes and force pushes included."""
+        """Read every event of the PR's history, force pushes included."""
         pages = _ISSUE_EVENT_PAGES.validate_json(
             self._api('--paginate', '--slurp', f'{self._issue}/events?per_page=100')
         )
