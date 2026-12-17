@@ -1498,6 +1498,50 @@ async def test_a_statement_loaded_before_its_kind_was_imported_is_followed_by_th
     assert getattr(records(project_state(history))[-1], 'form') == 'full'
 
 
+async def test_a_state_part_a_capability_states_may_leave_out_its_source():
+    class Step(StatePart, namespace='shop', name='step'):
+        """The step of the checkout."""
+
+    @dataclass
+    class Checkout(AbstractCapability[Any]):
+        authority = 'user'
+
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'step': Step(content='payment'), 'plain': StatePart(content='kept')}
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.enqueue(StatePart(key='enqueued', content='from a hook'))
+            return request_context
+
+    received = Received()
+    agent = Agent(recording_model(received), capabilities=[Checkout(id='checkout')])
+
+    @agent.state(authority='none')
+    def weather() -> StatePart:
+        return StatePart(content='clear')
+
+    result = await agent.run('Hi')
+    # Each takes the authority of the capability that states it.
+    assert {part.key: part.source for part in records(result.all_messages())} == {
+        'step': CapabilitySource('checkout', authority='user'),
+        'plain': CapabilitySource('checkout', authority='user'),
+        'enqueued': CapabilitySource('checkout', authority='user'),
+        'weather': CapabilitySource(':state:weather', authority='none'),
+    }
+
+    # Code that isn't a capability's has no authority to lend it, so it has to say where the value came from.
+    def learn(ctx: RunContext[Any]) -> str:
+        ctx.enqueue(StatePart(key='learned', content='a fact'))
+        return 'ok'  # pragma: no cover
+
+    with pytest.raises(UserError, match=r"The enqueued `StatePart` for 'learned' has no `source`"):
+        await Agent(recording_model(Received(), [ModelResponse(parts=[ToolCallPart('learn', {})])]), tools=[learn]).run(
+            'Hi'
+        )
+
+
 async def test_state_is_not_recorded_onto_a_resumed_suspended_response():
     """Resuming a turn a provider suspended sends nothing new, so no state is recorded for it.
 

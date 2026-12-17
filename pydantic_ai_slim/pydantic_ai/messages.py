@@ -5902,7 +5902,10 @@ class CapabilityPart:
                 f'Duplicate capability part kind {part_kind!r}: already registered by {existing.__qualname__}. '
                 f'Pass an explicit `name`.'
             )
-        if not recreated and (shadowed := _shadowed_envelope_fields(cls, _CAPABILITY_PART_ENVELOPE_FIELDS)):
+        # `StatePart` gives `source` a default, as a statement a capability makes takes the capability's.
+        own_state_part = cls.__module__ == __name__ and cls.__qualname__ == 'StatePart'
+        envelope = _CAPABILITY_PART_ENVELOPE_FIELDS - ({'source'} if own_state_part else set())
+        if not recreated and (shadowed := _shadowed_envelope_fields(cls, envelope)):
             raise UserError(
                 f'Capability part {cls.__qualname__} declares field(s) reserved for the part envelope: {shadowed}.'
             )
@@ -6239,6 +6242,17 @@ class _CapabilityInstructionsPart(InstructionCapabilityPart, namespace='pydantic
     """
 
 
+_UNSOURCED: Final = CapabilitySource('', authority='none')
+"""The `source` of a [`StatePart`][pydantic_ai.messages.StatePart] built without one, which takes the authority of the
+capability that states it when it's recorded or enqueued. No capability has an empty id, and the authority is the
+lowest, should one ever be stored."""
+
+
+def _is_unsourced(part: StatePart) -> bool:
+    """Whether `part` was built without a `source`, to take its stater's."""
+    return part.source == _UNSOURCED
+
+
 _STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}')
 """What a [`StatePart.key`][pydantic_ai.messages.StatePart.key] may be: it's written into the frame as an attribute."""
 
@@ -6338,6 +6352,15 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], which takes the key it's returned under.
     """
 
+    source: CapabilityPartSource = field(default_factory=lambda: _UNSOURCED)
+    """Where the value came from, which gives the statement its [`Authority`][pydantic_ai.messages.Authority].
+
+    Leave it out on a part a capability states, returned from a state function or
+    [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state] or enqueued from its hook or tool: it takes
+    the capability's authority. Set it to state a value with less, such as `UserSource()` for what the user
+    controls. Code that isn't a capability's, such as a plain agent tool, has to set it to enqueue the part.
+    """
+
     base_hash: str | None = None
     """The SHA-256 hex digest of the text of the statement this one changes, filled in when it's recorded.
 
@@ -6379,6 +6402,10 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     """
 
     def __post_init__(self) -> None:
+        content = self.content
+        if _is_unsourced(self) and isinstance(content, OperatorText) and content._source is not None:  # pyright: ignore[reportPrivateUsage]
+            # Text read from a workspace never has more authority than the workspace, whoever states it.
+            self.source = content._source  # pyright: ignore[reportPrivateUsage]
         super().__post_init__()
         # Empty until it's recorded, on a part a `get_state()` mapping gives its key; `ctx.enqueue` refuses it.
         if self.key and not _STATE_KEY.fullmatch(self.key):
