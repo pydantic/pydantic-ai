@@ -256,6 +256,50 @@ class TestTraceMessages:
             (None, 'c2'),
         ]
 
+    async def test_content_left_out_of_the_trace_reads_as_not_recorded(self) -> None:
+        # What `include_content=False` records: the part structure, without `content`, `arguments` or `result`.
+        raw: list[object] = [
+            {'role': 'system', 'parts': [{'type': 'text'}]},
+            {'role': 'user', 'parts': [{'type': 'text'}]},
+            {
+                'role': 'assistant',
+                'parts': [{'type': 'thinking'}, {'type': 'text'}, {'type': 'tool_call', 'id': 'c1', 'name': 'lookup'}],
+            },
+            {'role': 'user', 'parts': [{'type': 'tool_call_response', 'id': 'c1', 'name': 'lookup'}]},
+            {'role': 'assistant', 'parts': [{'type': 'tool_call_response', 'id': 'w1', 'name': 'web_search'}]},
+        ]
+        not_recorded = '[content not recorded]'
+        assert await _history(raw) == [
+            ModelRequest(parts=[SystemPromptPart(content=not_recorded, timestamp=IsDatetime())]),
+            ModelRequest(parts=[UserPromptPart(content=not_recorded, timestamp=IsDatetime())]),
+            ModelResponse(
+                parts=[
+                    ThinkingPart(content=not_recorded),
+                    TextPart(content=not_recorded),
+                    ToolCallPart(tool_name='lookup', args={'arguments': not_recorded}, tool_call_id='c1'),
+                ],
+                timestamp=IsDatetime(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(tool_name='lookup', content=not_recorded, tool_call_id='c1', timestamp=IsDatetime())
+                ]
+            ),
+            ModelResponse(
+                parts=[
+                    NativeToolReturnPart(
+                        tool_name='web_search', content=not_recorded, tool_call_id='w1', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+            ),
+        ]
+
+    async def test_leaves_out_records_of_state_changes(self) -> None:
+        change = {'type': 'text', 'content': 'Tool availability changed: +lookup', 'kind': 'tool-availability-delta'}
+        raw: list[object] = [{'role': 'user', 'parts': [change, {'type': 'text', 'content': 'ship it'}]}]
+        assert await _history(raw) == [ModelRequest(parts=[UserPromptPart(content='ship it', timestamp=IsDatetime())])]
+
     async def test_ignores_what_is_not_a_message_list(self) -> None:
         assert await _history('not json') == []
         assert await _history(None) == []
@@ -347,6 +391,16 @@ class TestLogfireHistorySource:
         source = LogfireHistorySource(client, service_name='svc')
         await source.search('what did we do on retry', conversation_id=None, run_id=None, limit=3, context_lines=0)
         assert _selecting_terms(client.calls[0][0]) == ['what', 'did', 'retry']
+
+    async def test_the_trace_formats_own_words_do_not_select_runs(self) -> None:
+        client = FakeClient()
+        source = LogfireHistorySource(client, service_name='svc')
+        await source.search(
+            'what did the user name the courier', conversation_id=None, run_id=None, limit=3, context_lines=0
+        )
+        await source.search('user text', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        assert _selecting_terms(client.calls[0][0]) == ['what', 'did', 'the', 'courier']
+        assert _selecting_terms(client.calls[1][0]) == ['user', 'text']
 
     async def test_short_words_select_only_when_no_longer_word_remains(self) -> None:
         client = FakeClient()

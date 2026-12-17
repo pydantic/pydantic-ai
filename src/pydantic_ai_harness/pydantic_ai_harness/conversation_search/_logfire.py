@@ -51,6 +51,12 @@ __all__ = ['LogfireHistorySource']
 DEFAULT_LOOKBACK = timedelta(days=30)
 DEFAULT_MAX_RUNS = 20
 MIN_SELECTING_TERM_LENGTH = 3
+# The trace format's own keys and values, which the stored history of nearly every run holds.
+_FORMAT_WORDS = frozenset(
+    {'role', 'parts', 'type', 'content', 'text', 'user', 'assistant', 'system', 'name', 'arguments', 'result'}
+)
+_NOT_RECORDED = '[content not recorded]'
+"""Stands in for what a run recorded with `include_content=False` left out, so it doesn't read as an empty value."""
 MAX_LISTED_RUNS = 10_000
 _RUN_ID = "attributes->>'gen_ai.agent.call.id'"
 """The agent's run id (`ctx.run_id`), which the run span records, so it is the id compaction receipts reference."""
@@ -161,43 +167,58 @@ def _str_or_none(value: object) -> str | None:
     return None if value is None or value == '' else str(value)
 
 
+def _content(part: dict[str, object]) -> str:
+    return _text(part['content']) if 'content' in part else _NOT_RECORDED
+
+
+def _result(part: dict[str, object]) -> object:
+    return part['result'] if 'result' in part else _NOT_RECORDED
+
+
 def _response_part(part: dict[str, object]) -> ModelResponsePart:
     kind = part.get('type')
     if kind == 'text':
-        return TextPart(content=_text(part.get('content', '')))
+        return TextPart(content=_content(part))
     if kind == 'thinking':
-        return ThinkingPart(content=_text(part.get('content', '')))
+        return ThinkingPart(content=_content(part))
     if kind == 'tool_call':
         call_type = NativeToolCallPart if part.get('builtin') else ToolCallPart
         return call_type(
             tool_name=str(part.get('name', '')),
-            args=_arguments(part.get('arguments')),
+            args=_arguments(part),
             tool_call_id=str(part.get('id', '')),
         )
     if kind == 'tool_call_response':
         # A native tool's result (web search, code execution) is part of the model's response.
         return NativeToolReturnPart(
-            tool_name=str(part.get('name', '')), content=part.get('result'), tool_call_id=str(part.get('id', ''))
+            tool_name=str(part.get('name', '')), content=_result(part), tool_call_id=str(part.get('id', ''))
         )
     return TextPart(content=f'[{kind}]')
 
 
-def _arguments(value: object) -> dict[str, object] | str | None:
+def _arguments(part: dict[str, object]) -> dict[str, object] | str | None:
+    if 'arguments' not in part:
+        return {'arguments': _NOT_RECORDED}
+    value = part['arguments']
     if isinstance(value, dict):
         return cast(dict[str, object], value)
     return value if isinstance(value, str) else None
 
 
-def _request_part(part: dict[str, object], role: object) -> ModelRequestPart:
+def _request_part(part: dict[str, object], role: object) -> ModelRequestPart | None:
     kind = part.get('type')
+    if 'kind' in part:
+        # A record of a change between requests (tool availability, loaded capabilities, model settings), not
+        # something said in the conversation.
+        return None
     if kind == 'tool_call_response':
         return ToolReturnPart(
-            tool_name=str(part.get('name', '')), content=part.get('result'), tool_call_id=str(part.get('id', ''))
+            tool_name=str(part.get('name', '')), content=_result(part), tool_call_id=str(part.get('id', ''))
         )
     if kind == 'text' and role == 'system':
-        return SystemPromptPart(content=_text(part.get('content', '')))
+        return SystemPromptPart(content=_content(part))
     if kind == 'text':
-        return UserPromptPart(content=_text(part.get('content', '')))
+        return UserPromptPart(content=_content(part))
     return UserPromptPart(content=f'[{kind}]')
 
 
@@ -206,8 +227,9 @@ def otel_to_messages(otel_messages: object) -> list[ModelMessage]:
 
     The format keeps the text, tool calls, tool results and thinking of each message, not every field of the original
     parts, so the result is for reading and searching, not for continuing a run. Parts the format holds by reference
-    (images, files) become a short text placeholder. Every stored entry yields one message, an empty one if it holds no
-    parts, so a message's position matches its position in the stored history.
+    (images, files) become a short text placeholder, as does content a run recorded with `include_content=False` left
+    out, and records of state changes between requests are left out. Every stored entry yields one message, an empty
+    one if it holds no parts, so a message's position matches its position in the stored history.
     """
     messages: list[ModelMessage] = []
     for entry in _list(otel_messages):
@@ -217,7 +239,8 @@ def otel_to_messages(otel_messages: object) -> list[ModelMessage]:
         if role == 'assistant':
             messages.append(ModelResponse(parts=[_response_part(part) for part in parts]))
         else:
-            messages.append(ModelRequest(parts=[_request_part(part, role) for part in parts]))
+            request_parts = [_request_part(part, role) for part in parts]
+            messages.append(ModelRequest(parts=[part for part in request_parts if part is not None]))
     return messages
 
 
@@ -441,9 +464,11 @@ class LogfireHistorySource:
         if not terms or not _valid_run_id(run_id) or not _quotable(conversation_id or ''):
             return []
         text = "lower(attributes->>'pydantic_ai.all_messages')"
-        # Words under 3 characters ("we", "a") match nearly every run, so they don't select runs, unless nothing else
-        # is left. They still count in the ranking below.
-        selecting = [term for term in terms if len(term) >= MIN_SELECTING_TERM_LENGTH] or terms
+        # Words under 3 characters ("we", "a") and the trace format's own words ("user", "text") match nearly every
+        # run, so they don't select runs, unless nothing else is left. They still count in the ranking below.
+        selecting = [
+            term for term in terms if len(term) >= MIN_SELECTING_TERM_LENGTH and term not in _FORMAT_WORDS
+        ] or terms
         held = [f'CASE WHEN strpos({text}, {_literal(term)}) > 0 THEN 1 ELSE 0 END' for term in selecting]
         hits = '(' + ' + '.join(held) + ')'
         # A run without a conversation id is a conversation of its own, not one shared by all such runs.
