@@ -52,6 +52,7 @@ from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityPart,
     CapabilityPartSource,
+    CapabilitySource,
     CompactionPart,
     DataCapabilityPart,
     ImageUrl,
@@ -161,6 +162,10 @@ class Transform:
     of what it replaces; instead it fails if the note carries any text (of at least `_MIN_CARRIED_TEXT` characters) of a
     part with less authority than the note, kept or replaced, or of the model's own text. A note still counts as
     created for the nothing-new check."""
+    carried_text: Callable[[ModelRequestPart], str] | None = None
+    """The text of a note that could carry another part's text: without the transformation's own wording, which it
+    fills in from facts alone. The authority check reads only this, so a note that shares a common phrase with a part
+    by wording alone doesn't fail. All of the note's text when `None`."""
     allowed_authority: Authority = 'none'
     """The authority a part it creates may have even when what it replaces or carries had less: `'user'` for a
     transformation that turns client-supplied input into user text, which is the client's own voice.
@@ -216,7 +221,32 @@ def _signatures(parts: Sequence[ModelRequestPart]) -> list[Signature]:
     instruction changes before the latest `InstructionBaselinePart` are superseded by it."""
     standing = next((i for i, part in enumerate(parts) if not isinstance(part, SystemPromptPart)), len(parts))
     baseline = max((i for i, part in enumerate(parts) if isinstance(part, InstructionBaselinePart)), default=-1)
-    return [signature(part, standing=i < standing, superseded=i < baseline) for i, part in enumerate(parts)]
+    signatures = [signature(part, standing=i < standing, superseded=i < baseline) for i, part in enumerate(parts)]
+    return [_with_stable_id(sig, stable) for sig in signatures] if (stable := _stable_ids(signatures)) else signatures
+
+
+_RUN_LOCAL_ID = re.compile(r'<([a-z0-9_]+):[0-9a-f]{6}>')
+"""The key core gives a capability with no `id`: its random suffix differs every run, so a rerun gets a new one."""
+
+
+def _stable_ids(signatures: Sequence[Signature]) -> dict[str, str]:
+    """Each run-local capability key the signatures' sources name, numbered per class in order of first appearance,
+    so a part keeps its signature when a transformation reruns the case."""
+    stable: dict[str, str] = {}
+    counts: Counter[str] = Counter()
+    for _, source, _, _, _ in signatures:
+        if isinstance(source, CapabilitySource) and source.capability_id not in stable:
+            if (match := _RUN_LOCAL_ID.fullmatch(source.capability_id)) is not None:
+                stable[source.capability_id] = f'<{match.group(1)}:{counts[match.group(1)]}>'
+                counts[match.group(1)] += 1
+    return stable
+
+
+def _with_stable_id(sig: Signature, stable: Mapping[str, str]) -> Signature:
+    kind, source, authority, frame, scope = sig
+    if isinstance(source, CapabilitySource) and source.capability_id in stable:
+        source = replace(source, capability_id=stable[source.capability_id])
+    return kind, source, authority, frame, scope
 
 
 def _request_parts(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
@@ -514,6 +544,8 @@ class _Compared:
 
         def gains(part: ModelRequestPart) -> bool:
             text = _text(part)
+            if self.transform.notes(part) and self.transform.carried_text is not None:
+                text = self.transform.carried_text(part)
             drawn = [other for other in retained_parts if _shares_text(text, _text(other))]
             from_model = any(_shares_text(text, other) for other in self.model_texts)
             if self.transform.notes(part):

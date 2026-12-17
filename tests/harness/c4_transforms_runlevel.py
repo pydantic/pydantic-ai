@@ -11,13 +11,14 @@ model here is a `FunctionModel`, and the provider trim runs offline.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import HistoryProcessor, ModelFallback, ProcessHistory
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelHTTPError
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -39,13 +40,16 @@ from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai_harness.compaction import (
     CompactionReceiptPart,
     ResetCompaction,
+    ResetNotice,
     ResetNoticePart,
     SlidingWindowCompaction,
     SummarizingCompaction,
+    default_reset_notice,
 )
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
 from ..append_only import OneCallPerResponse, drain_events
+from ..manifests import Exempt
 from .capability_runs import RouteRun, build_lowered
 from .compaction._compact import compacted
 from .test_history_transformations import NativeRun, Transform, Transformation
@@ -92,7 +96,10 @@ async def _model_fallback_switch(native: RouteRun, directory: Path) -> list[Mode
     primary, backup = _failing_primary(native)
     capabilities, observer = await build_lowered(native.calls, directory)
     agent = Agent(FallbackModel(primary, backup), deps_type=type(None), capabilities=[*capabilities, observer])
-    result = await agent.run('go', event_stream_handler=drain_events)
+    with warnings.catch_warnings():
+        # `Coder` warns that it can't give each model of a `FallbackModel` its own instructions, as intended.
+        warnings.filterwarnings('ignore', "`Coder` can't read model-specific instructions from `FallbackModel`")
+        result = await agent.run('go', event_stream_handler=drain_events)
     return result.all_messages()
 
 
@@ -109,7 +116,11 @@ async def _model_fallback_capability_switch(native: RouteRun, directory: Path) -
     primary, backup = _failing_primary(native)
     capabilities, observer = await build_lowered(native.calls, directory)
     agent = Agent(primary, deps_type=type(None), capabilities=[*capabilities, observer, ModelFallback[None](backup)])
-    result = await agent.run('go', event_stream_handler=drain_events)
+    try:
+        result = await agent.run('go', event_stream_handler=drain_events)
+    except FallbackExceptionGroup as error:
+        # A switch no model finishes is a finding for the registry's strict `xfail`, not an error in the test.
+        raise AssertionError('every model failed, so the switch has no history') from error
     return result.all_messages()
 
 
@@ -137,7 +148,7 @@ async def _reset(native: RouteRun, directory: Path) -> list[ModelMessage]:
     agent = Agent(
         FunctionModel(_summarize),
         deps_type=type(None),
-        capabilities=[work_log, ResetCompaction[None](work_log, keep_messages=1)],
+        capabilities=[work_log, ResetCompaction[None](work_log, keep_messages=1, notice=_recorded_notice)],
     )
     result = await agent.compact_history(list(native.messages), reason='manual')
     assert result.compactions
@@ -147,6 +158,25 @@ async def _reset(native: RouteRun, directory: Path) -> list[ModelMessage]:
 def is_reset_notice(part: ModelRequestPart) -> bool:
     """The reset's notice: the application's own note about the clearing, not cleared content."""
     return isinstance(part, ResetNoticePart)
+
+
+_RESET_WORDING: set[str] = set()
+"""Every notice `default_reset_notice` wrote for `_reset`: the reset's own wording, filled in from facts alone."""
+
+
+def _recorded_notice(facts: ResetNotice) -> str:
+    _RESET_WORDING.add(notice := default_reset_notice(facts))
+    return notice
+
+
+def reset_notice_carried_text(part: ModelRequestPart) -> str:
+    """A reset notice's text without the default wording, which may share a phrase like "in this conversation" with a
+    capability's instructions but carries none of the history."""
+    assert isinstance(part, ResetNoticePart)
+    text = str(part.content)
+    for wording in _RESET_WORDING:
+        text = text.replace(wording, '\n')
+    return text
 
 
 # --- compaction_part -----------------------------------------------------------------------------------------------
@@ -206,6 +236,12 @@ RUN_LEVEL_TRANSFORMS: dict[Transformation, Transform] = {
     'model_fallback_capability_switch': Transform(
         'model_fallback_capability_switch',
         _model_fallback_capability_switch,
+        exempt={
+            'ModelFallback': Exempt(
+                "the case's own `ModelFallback` makes every model but its scripted fallback unavailable, "
+                "so this switch's backup fails too and the run can't finish"
+            )
+        },
     ),
     'summarizing': Transform(
         'summarizing',
@@ -232,6 +268,7 @@ RUN_LEVEL_TRANSFORMS: dict[Transformation, Transform] = {
         # The note saying how much was cleared, at no authority, and the notice pointing at the work log.
         creates_part=lambda part: isinstance(part, CompactionPart) or is_reset_notice(part),
         notes=is_reset_notice,
+        carried_text=reset_notice_carried_text,
         functions=(
             'pydantic_ai_harness.compaction._reset_compaction.without_reset_parts',
             'pydantic_ai_harness.compaction._reset_compaction._first_user_content',
