@@ -61,12 +61,8 @@ class PrefixTools(WrapperCapability[AgentDepsT]):
         if toolset is None:
             return None
         if isinstance(toolset, AbstractToolset):
-            # Pyright can't narrow Callable type aliases out of unions after isinstance check
-            return _prefixed(toolset, self.prefix)  # pyright: ignore[reportUnknownArgumentType]
+            # `prefixed` rather than `PrefixedToolset`, so a toolset whose tools are called through another, like an
+            # MCP bridge, prefixes them too. Pyright can't narrow Callable type aliases out of unions after isinstance.
+            return toolset.prefixed(self.prefix)  # pyright: ignore[reportUnknownVariableType]
         # ToolsetFunc callable — wrap in DynamicToolset so PrefixedToolset can delegate
         return PrefixedToolset(DynamicToolset[AgentDepsT](toolset_func=toolset), prefix=self.prefix)
-
-
-def _prefixed(toolset: AbstractToolset[AgentDepsT], prefix: str) -> AbstractToolset[AgentDepsT]:
-    """`toolset.prefixed`, so a toolset whose tools are called through another, like an MCP bridge, prefixes them too."""
-    return toolset.prefixed(prefix)
