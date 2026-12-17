@@ -27,6 +27,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import tempfile
+import warnings
 from collections.abc import Callable
 from dataclasses import replace
 from functools import cache
@@ -425,6 +426,18 @@ def _check_working_directory(merged: AnnounceWorkingDirectory[None]) -> None:
 
 def _check_current_time(merged: AnnounceCurrentTime[None]) -> None:
     assert (merged.timezone, merged.precision) == ('Asia/Tokyo', 'hour')
+
+
+def _old_current_times() -> tuple[AbstractCapability[None], AbstractCapability[None]]:
+    """The deprecated `CurrentTime`, built quietly: its own tests assert the warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        from pydantic_ai_harness.current_time import CurrentTime  # pyright: ignore[reportDeprecated]
+
+        return (
+            CurrentTime[None](timezone='Europe/Amsterdam'),  # pyright: ignore[reportDeprecated]
+            CurrentTime[None](timezone='Asia/Tokyo', precision='hour'),  # pyright: ignore[reportDeprecated]
+        )
 
 
 def _check_label_cross_model_history(merged: LabelCrossModelHistory[None]) -> None:
@@ -1206,6 +1219,14 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'OpenSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='opensandbox'),
     'DockerContainer': CapabilityCase(Anonymous(_SANDBOX)),
+    'CurrentTime': CapabilityCase(
+        Combines(
+            'deprecated alias of `AnnounceCurrentTime`, and combines the same way',
+            _old_current_times,
+            _check_current_time,
+        )
+    ),
+    'DockerSandbox': CapabilityCase(Anonymous('deprecated alias of `DockerContainer`, and combines the same way')),
     'Agent37Sandbox': CapabilityCase(Anonymous(_SANDBOX)),
     'E2BSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='e2b'),
     'KubernetesSandbox': CapabilityCase(
@@ -1966,6 +1987,12 @@ CASES: dict[str, CapabilityCase] = {
         build=_hosted(Notion),
         calls=_hosted_calls(Notion, 'search'),
         durable_steps=_mcp_steps('notion'),
+    ),
+    'PyaiDocs': CapabilityCase(
+        Narrows(
+            'deprecated alias of `PydanticAIDocs`, and combines the same way',
+            lambda cls: (cls(), cls(cache=False)),
+        )
     ),
     'Macroscope': CapabilityCase(
         Narrows(
