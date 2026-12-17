@@ -1530,6 +1530,24 @@ class TestWorkLogStores:
         assert [entry['key'] for entry in await cold.read(workspace, 'log', 1, 2)] == ['k1']
         assert await cold.append(workspace, 'log', _record('k3')) == 3
 
+    async def test_workspace_store_rewrites_an_entry_a_crash_left_empty(self, tmp_path: Path) -> None:
+        """A crash between truncating an entry file and writing it leaves it empty (#17604)."""
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        store = WorkspaceWorkLogStore()
+        for key in ('k1', 'k2'):
+            await store.append(workspace, 'log', _record(key))
+        directory = tmp_path / '.pydantic-ai-harness' / 'work-log' / _name('log')
+        (directory / f'00000002-{hashlib.sha256(b"k2").hexdigest()[:16]}.json').write_bytes(b'')
+
+        cold = WorkspaceWorkLogStore()
+        assert [entry['key'] for entry in await cold.read(workspace, 'log')] == ['k1']
+        assert await cold.append(workspace, 'log', _record('k2', 'retried')) == 2
+        assert await cold.append(workspace, 'log', _record('k2', 'again')) == 2
+        assert [(entry['key'], entry['content']) for entry in await cold.read(workspace, 'log')] == [
+            ('k1', 'result'),
+            ('k2', 'retried'),
+        ]
+
     async def test_workspace_store_forget_drops_cached_names_and_keeps_the_entries(self, tmp_path: Path) -> None:
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
         store = WorkspaceWorkLogStore()

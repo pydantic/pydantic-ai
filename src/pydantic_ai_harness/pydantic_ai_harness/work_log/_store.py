@@ -283,6 +283,8 @@ class _LogDirectory:
     """`path` with symlinks resolved, to check entry paths against."""
     seqs: dict[str, int] | None = None
     """`seq` by key digest, listed from the directory on the first append."""
+    empty: set[str] = field(default_factory=set[str])
+    """Digests of entries listed empty, which a crash between truncating and writing the file leaves: not written."""
 
 
 @dataclass
@@ -295,7 +297,9 @@ class WorkspaceWorkLogStore:
     each entry file is created `0600`, and a `.pydantic-ai-harness` owned by another user is refused, with
     `PermissionError` or, when `work-log` or `.gitignore` cannot be created in it, `WorkspaceError`. The store also
     refuses it when reading. The `Workspace` protocol has no append, so each entry is its own file, named after its
-    `seq` and its key's digest: idempotency is checked from file names alone.
+    `seq` and its key's digest: idempotency is checked from file names alone. An entry file left empty, as a crash
+    between creating and writing it can leave it, counts as not written: `read` skips it, and the next append of its
+    key writes it again under the same `seq`.
 
     The store caches only file names and keys, never entries, for the 256 most recently used logs
     per workspace: `read` loads the files it returns, so a search reads every entry file, one round
@@ -358,13 +362,14 @@ class WorkspaceWorkLogStore:
             directory = await self._directory(workspace, log_id)
             seqs = directory.seqs
             if seqs is None:
-                seqs = directory.seqs = {
-                    match[2]: int(match[1])
-                    for entry in await workspace.list_dir(directory.path)
-                    if (match := _ENTRY_FILE.fullmatch(entry.name)) is not None
-                }
-            if (seq := seqs.get(digest)) is None:
-                seq = len(seqs) + 1
+                seqs = directory.seqs = {}
+                for entry in await workspace.list_dir(directory.path):
+                    if (match := _ENTRY_FILE.fullmatch(entry.name)) is not None:
+                        seqs[match[2]] = int(match[1])
+                        if entry.size == 0:
+                            directory.empty.add(match[2])
+            if (seq := seqs.get(digest)) is None or digest in directory.empty:
+                seq = seq or len(seqs) + 1
                 name = f'{seq:08d}-{digest}.json'
                 path = posixpath.join(directory.path, name)
                 # A symlink planted under the name would carry the write out of the store directory.
@@ -375,6 +380,7 @@ class WorkspaceWorkLogStore:
                 await restrict_metadata_dir(workspace, file=(WORK_LOG_DIR, file_name(log_id), name))
                 await workspace.write_bytes(path, _ENTRY.dump_json(WorkLogEntry(**record, seq=seq)))
                 seqs[digest] = seq
+                directory.empty.discard(digest)
             return seq
 
     async def read(
@@ -400,7 +406,9 @@ class WorkspaceWorkLogStore:
             name = posixpath.basename(path)
             if await workspace.realpath(path) != posixpath.join(directory.real_path, name):
                 raise WorkspaceError(f'`{self.locate(log_id)}{name}` in the workspace is a symlink, so it is not used.')
-            entries.append(_ENTRY.validate_json(await workspace.read_bytes(path)))
+            # An empty entry was cut short by a crash before its write, so it was never written.
+            if content := await workspace.read_bytes(path):
+                entries.append(_ENTRY.validate_json(content))
         return entries
 
     async def _directory(self, workspace: Workspace, log_id: str) -> _LogDirectory:
