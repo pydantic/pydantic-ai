@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from .. import _utils
 from .._run_context import AgentDepsT, RunContext, without_tool_name_path
 from ..exceptions import UserError
-from ..messages import _lower_authority  # pyright: ignore[reportPrivateUsage]
+from ..messages import Authority, _lower_authority  # pyright: ignore[reportPrivateUsage]
 from ..tools import ToolDefinition, ToolsPrepareFunc
 from .abstract import ToolsetTool
 from .wrapper import WrapperToolset
@@ -33,7 +33,9 @@ class PreparedToolset(WrapperToolset[AgentDepsT]):
             tool.tool_def if tool.tool_def.description_authority == 'operator' else replace(tool.tool_def)
             for tool in original_tools.values()
         ]
-        came_in_with = {name: tool.tool_def.description_authority for name, tool in original_tools.items()}
+        came_in_with: dict[str, Authority] = {
+            name: tool.tool_def.description_authority for name, tool in original_tools.items()
+        }
         result = self.prepare_func(without_tool_name_path(ctx), original_tool_defs)
         if inspect.isawaitable(result):
             result = await result
@@ -50,11 +52,18 @@ class PreparedToolset(WrapperToolset[AgentDepsT]):
             name: replace(
                 original_tools[name],
                 tool_def=_with_original_owner(
-                    tool_def, replace(original_tools[name].tool_def, description_authority=came_in_with[name])
+                    tool_def, _as_it_came_in(original_tools[name].tool_def, came_in_with[name])
                 ),
             )
             for name, tool_def in prepared_tool_defs_by_name.items()
         }
+
+
+def _as_it_came_in(tool_def: ToolDefinition, authority: Authority) -> ToolDefinition:
+    """`tool_def` at the authority it came in with, which a prepare function may have lowered in place."""
+    if tool_def.description_authority == authority:
+        return tool_def
+    return replace(tool_def, description_authority=authority)
 
 
 def _with_original_owner(tool_def: ToolDefinition, original: ToolDefinition) -> ToolDefinition:

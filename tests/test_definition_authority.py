@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 import pytest
 from dirty_equals import IsStr
@@ -54,6 +55,7 @@ from pydantic_ai.toolsets import (
     ToolsetTool,
     WrapperToolset,
     _definition_gate as definition_gate,
+    prepared as prepared_module,
 )
 from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset, GateWording
 from pydantic_ai.toolsets._definition_gate import DefinitionGate, gate_tool_name, visible_tool_names
@@ -563,6 +565,48 @@ async def test_a_prepare_function_cannot_raise_the_authority_by_mutating_a_defin
     lowered = DefinitionAuthorityToolset(tools_toolset(), authority='none').prepared(raise_in_place)
 
     assert await authorities(lowered) == {'echo': 'none'}
+
+
+async def test_a_prepare_function_that_lowers_an_operator_definition_in_place_can_return_a_fresh_operator_copy() -> (
+    None
+):
+    """The clamp is against what the definition came in with, not what the prepare function left it at."""
+
+    def lower_in_place_then_rebuild(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        rebuilt: list[ToolDefinition] = []
+        for tool_def in tool_defs:
+            tool_def.description_authority = 'none'
+            rebuilt.append(replace(tool_def, description_authority='operator'))
+        return rebuilt
+
+    assert await authorities(tools_toolset().prepared(lower_in_place_then_rebuild)) == {'echo': 'operator'}
+
+
+async def test_a_prepare_pass_over_operator_definitions_copies_none_of_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An all-operator agent's prepare pass, which runs every step, hands on the definitions it got and builds no copies.
+
+    The returned objects alone don't show it: a copy made only to compare against is thrown away, so the module's
+    `replace` is counted too.
+    """
+    copied: list[ToolDefinition] = []
+
+    def counting_replace(obj: Any, /, **changes: Any) -> Any:
+        if isinstance(obj, ToolDefinition):
+            copied.append(obj)
+        return replace(obj, **changes)
+
+    monkeypatch.setattr(prepared_module, 'replace', counting_replace)
+    passed: list[ToolDefinition] = []
+
+    def keep(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        passed.extend(tool_defs)
+        return tool_defs
+
+    tools = await tools_toolset().prepared(keep).get_tools(run_context())
+
+    assert [tool.tool_def.name for tool in tools.values()] == ['echo']
+    assert all(tool.tool_def is tool_def for tool, tool_def in zip(tools.values(), passed, strict=True))
+    assert copied == []
 
 
 @dataclass
