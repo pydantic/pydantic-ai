@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import dataclasses
 import inspect
+import sys
 import time
 import warnings
 import weakref
@@ -326,13 +327,21 @@ def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
         _AGENT_GRAPH_SLEEP.reset(token)
 
 
-async def _agent_graph_sleep(delay: float) -> None:
+async def _agent_graph_sleep(delay: float, *, skip_default: bool = False) -> None:
     """Sleep using the registered agent graph sleep function, or anyio.sleep."""
     sleep_func = _AGENT_GRAPH_SLEEP.get()
     if sleep_func is not None:
         await sleep_func(delay)
-    else:
-        await anyio.sleep(max(delay, 0))
+        return
+    if skip_default:
+        # A Temporal workflow records even the default sleep as a timer on its event loop.
+        if 'temporalio.workflow' not in sys.modules:
+            return
+        from temporalio import workflow
+
+        if not workflow.in_workflow():
+            return
+    await anyio.sleep(max(delay, 0))
 
 
 DepsT = TypeVar('DepsT')

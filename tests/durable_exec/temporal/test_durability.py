@@ -18,7 +18,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -131,6 +131,7 @@ from pydantic_ai.exceptions import (
     ModelSchemaTooComplexError,
     ModelTimeoutError,
     ModelUnavailableError,
+    RetryModelRequest,
     SkipModelRequest,
     UnexpectedModelBehavior,
     UnsupportedSettingWarning,
@@ -1649,48 +1650,58 @@ async def test_durability_retry_waits_on_a_durable_timer(client: Client):
     assert len([e for e in history.events if e.HasField('timer_started_event_attributes')]) == 1
 
 
-terminal_retry_agent = Agent(
-    FunctionModel(_unavailable_model_fn, model_name='unavailable'),
-    name='terminal_retry_timer',
-    capabilities=[RetryOnModelErrors(max_attempts=3), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
-)
+async def _terminal_retry_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    raise ModelOverloadedError('unavailable', 'overloaded', retry_after=0.01)
+
+
+terminal_retry_agent = Agent(FunctionModel(_terminal_retry_model_fn), capabilities=[RetryOnModelErrors(max_attempts=3)])
+
+
+@activity.defn
+async def _finish_terminal_retry(message: str) -> str:
+    return message
 
 
 @workflow.defn(sandboxed=False)
 class TerminalRetryWorkflow:
     @workflow.run
-    async def run(self, prompt: str) -> str:
-        try:
-            return (await terminal_retry_agent.run(prompt)).output
-        except UserError as exc:
-            return str(exc)
+    async def run(self, custom_sleep: bool) -> str:
+        with Agent.using_sleep(workflow.sleep) if custom_sleep else nullcontext():
+            try:
+                await terminal_retry_agent.run('hello')
+            except UserError as exc:
+                message = str(exc)
+            else:
+                raise AssertionError('expected the model attempt limit')
+        return await workflow.execute_activity(
+            _finish_terminal_retry, message, start_to_close_timeout=timedelta(seconds=5)
+        )
 
 
-@pytest.mark.parametrize('patched', [True, False], ids=['new', 'recorded before the patch'])
-async def test_terminal_retry_timer_replays(client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool):
+@pytest.mark.parametrize('custom_sleep', [False, True], ids=['default sleep', 'custom sleep'])
+async def test_terminal_retry_timer_replays(client: Client, monkeypatch: pytest.MonkeyPatch, custom_sleep: bool):
     monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 2)
+
+    async def always_wait(self: RetryOnModelErrors, *, attempt: int, delay: float) -> None:
+        await _agent_graph._agent_graph_sleep(delay)  # pyright: ignore[reportPrivateUsage]
+        raise RetryModelRequest()
+
+    # Record the history as it was before terminal waits were skipped, then replay with the current code.
     with monkeypatch.context() as mp:
-        if not patched:
-            real_patched = workflow.patched
-
-            def before_the_patch(patch_id: str) -> bool:
-                return patch_id != 'pydantic_ai:skip_terminal_model_retry_sleep' and real_patched(patch_id)
-
-            mp.setattr(workflow, 'patched', before_the_patch)
+        mp.setattr(RetryOnModelErrors, '_retry_later', always_wait)
         async with Worker(
             client,
             task_queue=TASK_QUEUE,
             workflows=[TerminalRetryWorkflow],
-            plugins=[AgentPlugin(terminal_retry_agent)],
+            activities=[_finish_terminal_retry],
         ):
             handle = await client.start_workflow(
-                TerminalRetryWorkflow.run, 'hello', id=f'terminal-retry-{uuid.uuid4()}', task_queue=TASK_QUEUE
+                TerminalRetryWorkflow.run, custom_sleep, id=f'terminal-retry-{uuid.uuid4()}', task_queue=TASK_QUEUE
             )
             assert 'maximum of 2 times' in await handle.result()
             history = await handle.fetch_history()
 
-    assert _scheduled_activity_count(history) == 2
-    assert sum(event.HasField('timer_started_event_attributes') for event in history.events) == (1 if patched else 2)
+    assert sum(event.HasField('timer_started_event_attributes') for event in history.events) == 2
     replay = await Replayer(workflows=[TerminalRetryWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
     assert replay.replay_failure is None
 
