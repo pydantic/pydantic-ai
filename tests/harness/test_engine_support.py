@@ -28,6 +28,7 @@ from .. import capability_cases as core
 from .._inline_snapshot import snapshot
 from ..append_only import discover_capabilities
 from ..capability_cases import (
+    DURABLE_ABSURD,
     DURABLE_AWS_LAMBDA,
     DURABLE_DBOS,
     DURABLE_PREFECT,
@@ -74,6 +75,7 @@ SUITES: Mapping[Engine, tuple[str, str]] = {
     'temporal': ('tests/harness/test_durable_temporal_replay.py', 'TestTemporal'),
     'prefect': ('tests/harness/test_durable_prefect.py', 'TestPrefect'),
     'aws_lambda': ('tests/harness/test_durable_aws_lambda.py', 'TestAWSLambda'),
+    'absurd': ('tests/harness/test_durable_absurd.py', 'TestAbsurd'),
 }
 """The `DurableEngineSuite` subclass of each engine that runs the suite: its module and class."""
 
@@ -151,7 +153,7 @@ def test_every_durability_capability_has_a_suite() -> None:
     """
     assert set(SUITES).isdisjoint(PENDING_ENGINES)
     assert {*SUITES, *PENDING_ENGINES} == set(ENGINES) == set(ENGINE_CAPABILITIES)
-    assert PENDING_ENGINES == snapshot(('absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'))
+    assert PENDING_ENGINES == snapshot(('pgtask', 'azure_durable_task', 'render', 'hatchet'))
     assert set(ENGINE_SUPPORT_MODULES) == set(ENGINES)
     for path, class_name in SUITES.values():
         tree = ast.parse((REPO_ROOT / path).read_text())
@@ -183,7 +185,7 @@ def test_measured_cells_only_go_up() -> None:
             'temporal': 68,
             'prefect': 68,
             'aws_lambda': 68,
-            'absurd': 1,
+            'absurd': 68,
             'pgtask': 1,
             'azure_durable_task': 1,
             'render': 1,
@@ -210,7 +212,6 @@ def test_pending_engines_keep_their_measured_scenarios() -> None:
     ]
     assert listed == snapshot(
         {
-            'absurd': every,
             'pgtask': every,
             'azure_durable_task': every,
             'render': every,
@@ -281,6 +282,7 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
         'temporal': DURABLE_TEMPORAL,
         'prefect': DURABLE_PREFECT,
         'aws_lambda': DURABLE_AWS_LAMBDA,
+        'absurd': DURABLE_ABSURD,
     }
     for engine, contract in contracts.items():
         cells = _table(engine).support

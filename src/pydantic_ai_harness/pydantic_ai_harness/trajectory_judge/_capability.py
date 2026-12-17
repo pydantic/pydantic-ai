@@ -46,6 +46,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._judge import claim_offset_limits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
+from pydantic_ai_harness._usage import claimed_request
 from pydantic_ai_harness._warn import warn_deferred_control
 
 if TYPE_CHECKING:
@@ -338,13 +339,11 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         if self._steps % self.every == 0 and not busy and self._claim_request(ctx):
             prompt = _judge_prompt(self._record, self.window, ctx.run_id)
             if ctx.durability.active:
-                # The claim stands in for the parent's request, committed only after this hook returns.
-                await self._evaluate(ctx, prompt, ctx.usage_limits)
+                await self._evaluate(ctx, prompt)
             else:
-                limits = claim_offset_limits(ctx.usage_limits)
                 name = self._judge_name()
                 self._work = ctx.in_flight.start(
-                    lambda: self._evaluate(ctx, prompt, limits),
+                    lambda: self._evaluate(ctx, prompt),
                     kind=_IN_FLIGHT_KIND,
                     name=name,
                     id=_work_id(ctx.in_flight, f'{name}@{ctx.run_step}'),
@@ -387,7 +386,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         ctx.usage.requests += 1
         return True
 
-    async def _evaluate(self, ctx: RunContext[AgentDepsT], prompt: str, usage_limits: UsageLimits | None) -> None:
+    async def _evaluate(self, ctx: RunContext[AgentDepsT], prompt: str) -> None:
         """Run the judge once and enqueue attributed steering when it says to steer.
 
         `output_type=[AllGood, Steer]` is set here, at the run boundary, so the verdict
@@ -404,7 +403,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         durable execution.
         """
         try:
-            verdict, ref = await self._judge_verdict(ctx, prompt, usage_limits)
+            with claimed_request(ctx.usage):
+                verdict, ref = await self._judge_verdict(ctx, prompt)
         finally:
             ctx.usage.requests -= 1
         if isinstance(verdict, Steer):
@@ -414,7 +414,13 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
 
     @durable_operation('evaluate')
     async def _judge_verdict(
-        self, ctx: RunContext[AgentDepsT], prompt: str, usage_limits: UsageLimits | None
+        self,
+        ctx: RunContext[AgentDepsT],
+        prompt: str,
+        # Never read. Keeps an `evaluate` scheduled before the upgrade valid, since its schema forbids extra keys. The
+        # judge runs under `claim_offset_limits(ctx.usage_limits)` instead: on such a call that is one request looser
+        # than before, which only matters for a second judge request on an evaluation pending across the upgrade.
+        usage_limits: UsageLimits | None = None,
     ) -> tuple[TrajectoryVerdict, str]:
         """Run the judge, as a durable operation inside a workflow or flow, returning its verdict and a steering `ref`.
 
@@ -427,7 +433,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                 output_type=[AllGood, Steer],
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
-                usage_limits=usage_limits,
+                usage_limits=claim_offset_limits(ctx.usage_limits),
                 # The built-in judge is traced under the run's instrumentation; a caller-supplied `agent` keeps its own.
                 capabilities=[*parent_instrumentation(ctx), *parent_egress(ctx)] if self.agent is None else None,
             )
