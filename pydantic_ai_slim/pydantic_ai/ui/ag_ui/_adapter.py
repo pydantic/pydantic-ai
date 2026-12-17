@@ -585,12 +585,12 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
 
     @cached_property
     def conversation_entry_id(self) -> str | None:
-        """The `entryId` key of the AG-UI `RunAgentInput.forwardedProps`: the last stored entry the client was told about.
+        """The `pydanticAiEntryId` key of the AG-UI `RunAgentInput.forwardedProps`: the last stored entry the client was told about.
 
         See [`UIAdapter.conversation_entry_id`][pydantic_ai.ui.UIAdapter.conversation_entry_id].
         """
         forwarded_props = self.run_input.forwarded_props
-        entry_id = forwarded_props.get('entryId') if is_str_dict(forwarded_props) else None
+        entry_id = forwarded_props.get('pydanticAiEntryId') if is_str_dict(forwarded_props) else None
         return entry_id if isinstance(entry_id, str) else None
 
     @cached_property

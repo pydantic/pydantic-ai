@@ -15128,7 +15128,7 @@ async def test_conversation_store_saves_each_tool_return_once_after_a_frontend_t
 
 
 async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_moved_on_from():
-    """A run naming, as `forwardedProps.entryId`, the last stored entry the client was told about runs only while that entry is the thread's last.
+    """A run naming, as `forwardedProps.pydanticAiEntryId`, the last stored entry the client was told about runs only while that entry is the thread's last.
 
     Tab A and tab B show the same thread. Tab B sends a turn, so tab A's next turn would follow a reply tab A
     doesn't show. Not a VCR test: the rejection happens before any model request, against an in-memory store.
@@ -15146,7 +15146,9 @@ async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_mov
     tab_b = await _stored_turn(
         agent,
         store,
-        create_input(UserMessage(id='u2', content='from b'), thread_id='chat', forwarded_props={'entryId': both_tabs}),
+        create_input(
+            UserMessage(id='u2', content='from b'), thread_id='chat', forwarded_props={'pydanticAiEntryId': both_tabs}
+        ),
     )
     stored = await store.load('chat')
     sent = len(requests)
@@ -15154,7 +15156,9 @@ async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_mov
     tab_a = await _stored_turn(
         agent,
         store,
-        create_input(UserMessage(id='u3', content='from a'), thread_id='chat', forwarded_props={'entryId': both_tabs}),
+        create_input(
+            UserMessage(id='u3', content='from a'), thread_id='chat', forwarded_props={'pydanticAiEntryId': both_tabs}
+        ),
     )
 
     assert len(requests) == sent
@@ -15164,19 +15168,23 @@ async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_mov
         ]
     )
     assert await store.load('chat') == stored
-    # Tab B is on the thread's last entry, so its turn runs; an `entryId` that isn't a string is ignored.
+    # Tab B is on the thread's last entry, so its turn runs; a `pydanticAiEntryId` that isn't a string is ignored.
     tab_b_entry = entry_ids(tab_b)[-1]
     await _stored_turn(
         agent,
         store,
         create_input(
-            UserMessage(id='u4', content='b again'), thread_id='chat', forwarded_props={'entryId': tab_b_entry}
+            UserMessage(id='u4', content='b again'),
+            thread_id='chat',
+            forwarded_props={'pydanticAiEntryId': tab_b_entry},
         ),
     )
     await _stored_turn(
         agent,
         store,
-        create_input(UserMessage(id='u5', content='no entry'), thread_id='chat', forwarded_props={'entryId': 1}),
+        create_input(
+            UserMessage(id='u5', content='no entry'), thread_id='chat', forwarded_props={'pydanticAiEntryId': 1}
+        ),
     )
     assert conversation_view(requests[-1]) == snapshot(
         [

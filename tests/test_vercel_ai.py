@@ -16445,14 +16445,14 @@ async def test_conversation_store_regenerate_branches():
 
 
 def _submit_from_entry(messages: list[UIMessage], entry_id: str) -> SubmitMessage:
-    """A submit whose body names, as `entryId`, the last stored entry the client was told about."""
-    return SubmitMessage.model_validate({'id': 'chat', 'messages': messages, 'entryId': entry_id})
+    """A submit whose body names, as `pydanticAiEntryId`, the last stored entry the client was told about."""
+    return SubmitMessage.model_validate({'id': 'chat', 'messages': messages, 'pydanticAiEntryId': entry_id})
 
 
 def _regenerate_from_entry(messages: list[UIMessage], entry_id: str) -> RegenerateMessage:
-    """A regenerate of the last reply whose body names, as `entryId`, the last stored entry the client was told about."""
+    """A regenerate of the last reply whose body names, as `pydanticAiEntryId`, the last stored entry the client was told about."""
     return RegenerateMessage.model_validate(
-        {'trigger': 'regenerate-message', 'id': 'chat', 'messages': messages, 'entryId': entry_id}
+        {'trigger': 'regenerate-message', 'id': 'chat', 'messages': messages, 'pydanticAiEntryId': entry_id}
     )
 
 

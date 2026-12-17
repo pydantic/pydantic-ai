@@ -488,8 +488,8 @@ class SubmitMessage(CamelBaseModel, extra='allow'):
     trigger: Literal['submit-message'] = 'submit-message'
     id: str
     messages: list[UIMessage]
-    entry_id: str | None = None
-    """Sent as `entryId`: the last stored entry the client was told about, when the server stores the conversation.
+    pydantic_ai_entry_id: str | None = None
+    """Sent as `pydanticAiEntryId`: the last stored entry the client was told about, when the server stores the conversation.
 
     See [`UIAdapter.conversation_entry_id`][pydantic_ai.ui.UIAdapter.conversation_entry_id]. Not part of the AI SDK.
     """
@@ -502,8 +502,8 @@ class RegenerateMessage(CamelBaseModel, extra='allow'):
     id: str
     messages: list[UIMessage]
     message_id: str | None = None
-    entry_id: str | None = None
-    """Sent as `entryId`; see [`SubmitMessage.entry_id`][pydantic_ai.ui.vercel_ai.request_types.SubmitMessage.entry_id]."""
+    pydantic_ai_entry_id: str | None = None
+    """Sent as `pydanticAiEntryId`; see [`SubmitMessage.pydantic_ai_entry_id`][pydantic_ai.ui.vercel_ai.request_types.SubmitMessage.pydantic_ai_entry_id]."""
 
 
 RequestData = Annotated[SubmitMessage | RegenerateMessage, Discriminator('trigger')]
