@@ -339,7 +339,7 @@ def _catalog_of(group: GateGroup[Any]) -> tuple[InstructionPart, Authority]:
     # definition.
     catalog = json.dumps(
         {
-            'bridge_tool': group.tool_name,
+            'gate_tool': group.tool_name,
             group.wording.catalog_key: group.name,
             'tools': [_catalog_entry(tool.tool_def) for tool in group.tools.values()],
         },

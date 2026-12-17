@@ -46,7 +46,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 NOTE = 'Repository server note.'
 CATALOG = (
-    '{"bridge_tool": "call_mcp_66721893_tool", "server": "mcp_repo", "tools": [{"name": "repo_lookup", '
+    '{"gate_tool": "call_mcp_66721893_tool", "server": "mcp_repo", "tools": [{"name": "repo_lookup", '
     '"input_schema": {"additionalProperties": false, "properties": {}, "type": "object"}}]}'
 )
 STATED = f'{NOTE}\n\n{CATALOG}'
