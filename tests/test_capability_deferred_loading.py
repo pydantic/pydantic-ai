@@ -10,7 +10,7 @@ import json
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -58,6 +58,7 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
+    CapabilitySource,
     CompactionPart,
     EnqueuedMessagesEvent,
     InstructionDeltaPart,
@@ -4523,6 +4524,41 @@ async def test_a_callable_description_is_resolved_once_per_step():
         (2, ['load_capability', 'refund_status']),
         (3, ['load_capability', 'refund_status']),
     ]
+
+
+@pytest.mark.parametrize('authority', ['none', 'user'])
+@pytest.mark.parametrize('defer_loading', [True, False])
+async def test_a_group_lowered_with_authority_states_its_members_instructions_only_once_loaded(
+    authority: Literal['none', 'user'], defer_loading: bool
+):
+    """A group lowered with `with_authority()` states its members' instructions at that authority, after its load.
+
+    Without deferral, the control, they're stated from the first request. Not a VCR test: the claim is about what a
+    `FunctionModel` receives on each request, which a recorded provider response can't show.
+    """
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        if defer_loading and len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object](
+        [Capability(id='a', instructions='Note a.'), Capability(id='b', instructions='Note b.')],
+        id='w',
+        defer_loading=defer_loading,
+        description='d',
+    ).with_authority(authority)
+    result = await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
+
+    assert ('Note a.' in seen[0], 'Note b.' in seen[0]) == (not defer_loading, not defer_loading)
+    assert [
+        (part.source.capability_id, part.source.authority, part.content)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart) and isinstance(part.source, CapabilitySource)
+    ] == [('a', authority, 'Note a.'), ('b', authority, 'Note b.')]
 
 
 async def test_deferred_group_holds_back_a_user_member_instructions_until_loaded():

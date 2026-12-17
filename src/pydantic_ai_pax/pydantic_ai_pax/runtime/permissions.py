@@ -6,13 +6,15 @@ plugin answers questions binds `approval_handler` with its answerer, an `Approva
 harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
 `full` by `KeepDelegatesChecked`. Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks: see `protected_paths`.
-In `auto`, `review_call` puts the calls no rule decides to the run's model first.
+In `auto`, `review_call` puts the calls no rule decides to the provider's small model first.
 """
 
 import copy
 import difflib
 import glob
 import inspect
+import json
+import sys
 import unicodedata
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
@@ -55,7 +57,6 @@ from pydantic_ai.tools import (
     ToolDenied,
 )
 from pydantic_ai_harness._capability_tree import capabilities_of_type
-from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._shell_command import shell_command
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
@@ -93,11 +94,11 @@ from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
     'auto': (
-        'Auto: file edits run; a reviewer model clears commands or asks you; commands matching a risky pattern '
-        "(rm -rf, git push, sudo, curl, installs) always ask, changes to Pax's own settings always ask, and run_code "
-        'gets the workspace read-only.'
+        'Auto: file edits run; a reviewer model clears commands and tools that are not read-only, or asks you; '
+        'commands matching a risky pattern (rm -rf, git push, sudo, curl, installs) always ask, changes to '
+        "Pax's own settings always ask, and run_code gets the workspace read-only."
     ),
-    'read-only': 'Read only: every file write and command asks first.',
+    'read-only': 'Read only: every file write, command, and tool that is not read-only asks first.',
 }
 
 HEADER = 'Approve?'
@@ -287,12 +288,14 @@ class _CellRecord(BaseModel):
 
 @dataclass
 class _Denials:
-    """The denied calls in a run's messages, read incrementally: a review reads only the messages added since the last.
+    """The calls the user denied this session and the denied calls in the run's messages.
 
-    Each is read when its denial is, so a later call that reuses its id can't change what was denied. A message list
-    whose start or read prefix changed, as compaction does, is read again from the start.
+    Match each denial to its call as it's read, so a later call that reuses its id can't change what was denied.
+    Read a changed message prefix from the start, keeping the user's decisions even when compaction drops the calls.
     """
 
+    remembered: set[tuple[str, str, str]] = field(default_factory=set[tuple[str, str, str]])
+    """Denied calls by conversation id, tool name and `_denial_key`."""
     messages: Sequence[ModelMessage] = ()
     read_count: int = 0
     first: ModelMessage | None = None
@@ -320,6 +323,13 @@ class _Denials:
         return self.denied
 
 
+@dataclass(kw_only=True)
+class _SessionPermissions(Permissions[AgentDepsT]):
+    """The session's permissions share their denials with the approval handler bound to each run."""
+
+    denials: _Denials = field(repr=False, compare=False)
+
+
 def session_permissions(
     mode: Callable[[], PermissionMode],
     *,
@@ -337,13 +347,14 @@ def session_permissions(
     the session's own conversation `conversation_id` only: a delegate's or fork's run gets no user prompt, as its
     prompt isn't what the user typed for it. A user's own `/monty` cell runs its commands unreviewed. Each review's
     messages go to `record_usage` with the run's conversation id. A verdict doesn't count once `plan_mode` turned on
-    or the user steered during its review. The runtime keeps these for the session, so approvals remembered for its
+    or the user steered during its review. The runtime keeps these for the session, so approvals and denials for its
     conversations end with it. It binds the `DenyUnanswered` backstop only to runs no one can be asked in: see
     `unattended_only`.
 
     With `managed`, its `max_permission_mode` is the ceiling over `mode` and its rules are `managed_rules`. Since
     `SubAgents` carries that layer to every delegate, `KeepDelegatesChecked` needs no change for it.
     """
+    reviewers: dict[str, ApprovalReviewer[AgentDepsT]] = {}
     cells: _CellVerdicts = {}
     denials = _Denials()
     # One review at a time: each claims its request before the call, but not its tokens, so parallel reviews could
@@ -358,14 +369,17 @@ def session_permissions(
         typed, planning = typed_prompt(), plan_mode()
         async with one_at_a_time:
             with capture_run_messages() as reviewed:
-                cleared = await review_call(ctx, call, typed if mine else None, cells=cells, denials=denials)
+                cleared = await review_call(
+                    ctx, call, typed if mine else None, reviewers=reviewers, cells=cells, denials=denials
+                )
         if reviewed and record_usage is not None:
             await record_usage(ctx.conversation_id, reviewed)
         # A steer during the review may withdraw what the user asked for in this conversation.
         return cleared and (not mine or typed_prompt() is typed) and plan_mode() == planning
 
-    permissions = Permissions[AgentDepsT](
+    permissions = _SessionPermissions[AgentDepsT](
         lambda ctx: mode(),
+        denials=denials,
         ask_commands=ASK_COMMANDS,
         protected_paths=protected_paths(store, managed),
         protected_commands=PROTECTED_COMMANDS,
@@ -384,19 +398,20 @@ async def review_call(
     call: ToolCallPart,
     prompt: str | Sequence[UserContent] | None = None,
     *,
+    reviewers: dict[str, ApprovalReviewer[AgentDepsT]] | None = None,
     cells: _CellVerdicts | None = None,
     denials: _Denials | None = None,
 ) -> bool:
-    """Whether a command `auto` leaves undecided runs: the provider's small model clears it, through `ApprovalReviewer`.
+    """Whether a call `auto` leaves undecided runs: the provider's small model clears it, through `ApprovalReviewer`.
 
     The reviewer sees the call the model made, or for a command inside a `run_code` cell, that cell, when the command
     is written in it. It also sees `prompt`, what the user typed for the turn and steered it with, never tool
-    results, so text the agent read can't talk it into approving. A command the user denied before, one computed in
-    a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
-    the user. Without a request-response model, `auto` stays rule-based and the command runs.
+    results, so text the agent read can't talk it into approving. A call the user denied before, a command computed
+    in a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
+    the user. Without a request-response model, `auto` stays rule-based and the call runs.
 
     The latest cell's verdict is kept in `cells`, by run step, cell and prompt, so its other commands reuse it, and
-    `denials` keeps the denials found in the run's messages, so each review reads only what was added since.
+    `denials` remembers the user's denials and reads only the messages added since the previous review.
     """
     if not is_request_response_model(ctx.model):
         return True
@@ -412,13 +427,7 @@ async def review_call(
     key = (ctx.run_id or '', ctx.run_step, made.tool_call_id, made.args_as_json_str(), prompt)
     if made is not call and cells is not None and key in cells:
         return cells[key]
-    reviewer = ApprovalReviewer[AgentDepsT](
-        None,
-        question=REVIEW_QUESTION if prompt else HARM_QUESTION,
-        include_conversation=True,
-        # Room for the whole prompt, so nothing the user wrote is cut.
-        conversation_window=len(prompt or '') // CHARS_PER_TOKEN + 1_000,
-    )
+    reviewer = _reviewer_for_prompt(reviewers, prompt)
     messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
     cleared = (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
     if made is not call and cells is not None:
@@ -426,6 +435,20 @@ async def review_call(
         cells.clear()
         cells[key] = cleared
     return cleared
+
+
+def _reviewer_for_prompt(
+    reviewers: dict[str, ApprovalReviewer[AgentDepsT]] | None, prompt: str | None
+) -> ApprovalReviewer[AgentDepsT]:
+    # The reviewer binds its question when constructed. Delegates must not be judged against the user's intent.
+    question = REVIEW_QUESTION if prompt else HARM_QUESTION
+    if reviewers is None:
+        reviewers = {}
+    if question not in reviewers:
+        reviewers[question] = ApprovalReviewer[AgentDepsT](
+            None, question=question, include_conversation=True, conversation_window=sys.maxsize
+        )
+    return reviewers[question]
 
 
 def _model_call(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> ToolCallPart | None:
@@ -454,15 +477,35 @@ def _written_in(ctx: RunContext[AgentDepsT], call: ToolCallPart, code: str) -> b
 
 
 def _denied_before(ctx: RunContext[AgentDepsT], call: ToolCallPart, denials: _Denials) -> bool:
-    """Whether the same command was denied earlier in the run's messages or the running cell, also in a `run_code` cell.
+    """Whether the user denied this call in this conversation, also inside a `run_code` cell, even after compaction.
 
-    Only the command counts, so a retry that changes how it runs, such as its timeout, is still the denied command.
+    For a command, only the command counts, so a retry that changes how it runs, such as its timeout, is still the
+    denied command. Any other call, such as a tool that is not read-only, counts only with the same arguments, so a
+    retry of the denied call goes back to the user instead of to the reviewer.
     """
-    command = _command(ctx, call.tool_name, call.args_as_dict())
-    return command is not None and any(
-        name == call.tool_name and _command(ctx, name, earlier) == command
+    args = _as_model_sent(ctx, call.tool_name, call.args_as_dict())
+    command = _command(ctx, call.tool_name, args)
+    if (ctx.conversation_id, call.tool_name, _denial_key(command, args)) in denials.remembered:
+        return True
+    return any(
+        name == call.tool_name
+        and (
+            _command(ctx, name, earlier) == command
+            if command is not None
+            else _as_model_sent(ctx, name, earlier) == args
+        )
         for name, earlier in denials.read(ctx.messages) + _denied_in_running_cell(ctx)
     )
+
+
+_UNSET = object()
+
+
+def _as_model_sent(ctx: RunContext[AgentDepsT], tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """`args` without the parameters a model may leave out at their defaults, so a call compares the same either way."""
+    tool_def = ctx.tool_manager.get_tool_def(tool_name) if ctx.tool_manager is not None else None
+    properties: dict[str, Any] = tool_def.parameters_json_schema.get('properties', {}) if tool_def is not None else {}
+    return {key: value for key, value in args.items() if properties.get(key, {}).get('default', _UNSET) != value}
 
 
 def _command(ctx: RunContext[AgentDepsT], tool_name: str, args: dict[str, Any]) -> str | None:
@@ -750,6 +793,21 @@ def _answered(approvals: dict[str, bool | DeferredToolApprovalResult]) -> Deferr
     )
 
 
+def _remember_denial(ctx: RunContext[AgentDepsT], held: PermissionRequest) -> None:
+    """Remember a denied command or tool call as soon as the user denies it, before compaction can drop its return."""
+    if held.action == 'write' or ctx.conversation_id is None:
+        return
+    args = _as_model_sent(ctx, held.call.tool_name, held.call.args_as_dict())
+    key = _denial_key(held.subject if held.action == 'command' else None, args)
+    for session in capabilities_of_type(ctx.capabilities.values(), _SessionPermissions):
+        session.denials.remembered.add((ctx.conversation_id, held.call.tool_name, key))
+
+
+def _denial_key(command: str | None, args: dict[str, Any]) -> str:
+    """What a remembered denial matches: a command's text, or any other call's arguments as JSON."""
+    return command if command is not None else json.dumps(args, sort_keys=True, default=repr)
+
+
 def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = None) -> ApprovalHandler[AgentDepsT]:
     """Answer the calls `Permissions`, `require_tool_approval` and, when given, `PlanMode` hold.
 
@@ -759,9 +817,16 @@ def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = N
     """
 
     async def ask(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
-        del ctx, token
+        del token
+
+        async def decide(held: PermissionRequest) -> PermissionDecision:
+            choice = await approve(held)
+            if not choice.approved:
+                _remember_denial(ctx, held)
+            return choice
+
         answered = [
-            await ask_permissions(requests, approve),
+            await ask_permissions(requests, decide),
             await _ask_each(_tool_call_requests(requests), approve),
             await _ask_each(plain_requests(requests), approve),
         ]
@@ -906,11 +971,16 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
     text = _question_text(request)
     if len(text) > _QUESTION_LENGTH:
         text = text[: _QUESTION_LENGTH - 1] + '…'
-    noun = 'command' if request.action == 'command' else 'file'
+    noun = {'command': 'command', 'write': 'file', 'tool': 'tool call'}[request.action]
     options: list[QuestionOption] = [QuestionOption(label=APPROVE, description='Run it this once.')]
     if not isinstance(request, _ToolCallRequest) and not request.person_only:
         options.append(
-            QuestionOption(label=APPROVE_SESSION, description=f'Run it on this {noun} without asking again.')
+            QuestionOption(
+                label=APPROVE_SESSION,
+                description='Run it with these arguments without asking again.'
+                if request.action == 'tool'
+                else f'Run it on this {noun} without asking again.',
+            )
         )
     options.append(
         QuestionOption(label=DENY, description='Do not run it. Type a reason instead to send it to the model.')
@@ -1004,6 +1074,8 @@ def _question_text(request: PermissionRequest) -> str:
         return printable(f'{reason} Run {request.call.tool_name}?\n{request.subject}')
     if request.action == 'command':
         return printable(f'{reason} Run this command?\n{request.subject}')
+    if request.action == 'tool':
+        return printable(f'{reason} Allow this tool call?\n{request.subject}')
     return printable(f'{reason} Write {request.subject}?')
 
 

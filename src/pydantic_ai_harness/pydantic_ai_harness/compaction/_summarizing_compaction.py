@@ -54,7 +54,7 @@ from pydantic_ai_harness._inherited_settings import (
     inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import request_step_usage_limits
 from pydantic_ai_harness.compaction._context_window import resolve_context_window
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
@@ -1203,7 +1203,7 @@ async def write_summary(
                     model_settings=run_settings,
                     conversation_id=ctx.conversation_id,
                     usage=usage.usage,
-                    usage_limits=reserved_usage_limits(ctx.usage_limits),
+                    usage_limits=request_step_usage_limits(ctx),
                     event_stream_handler=summarizer.event_stream_handler,
                 )
             summary = result.output

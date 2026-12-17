@@ -10,6 +10,7 @@ from dataclasses import KW_ONLY, dataclass, field
 from typing import Any
 
 import anyio.to_thread
+from opentelemetry.util.types import AttributeValue
 from pydantic_core import to_jsonable_python
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
@@ -84,25 +85,22 @@ def _diagnostics(verdict: DefenseResult) -> dict[str, object]:
 
 
 def _trace(ctx: RunContext[Any], call: ToolCallPart, verdict: DefenseResult) -> None:
-    """Mark a flagged verdict with a zero-duration span.
-
-    Sanitized field names come from the tool result, so they are only recorded with `trace_include_content`.
-    """
-    span = ctx.tracer.start_span('prompt_injection flagged')
-    if span.is_recording():
-        attributes: dict[str, str | float | list[str]] = {
-            'gen_ai.tool.name': call.tool_name,
-            'gen_ai.tool.call.id': call.tool_call_id,
-            'prompt_injection.action': 'reported' if verdict.allowed else 'blocked',
-            'prompt_injection.risk_level': verdict.risk_level,
-            'prompt_injection.detections': list(verdict.detections),
-        }
-        if verdict.tier2_score is not None:
-            attributes['prompt_injection.tier2_score'] = verdict.tier2_score
-        if ctx.trace_include_content:
-            attributes['prompt_injection.fields_sanitized'] = list(verdict.fields_sanitized)
-        span.set_attributes(attributes)
-    span.end()
+    """Record a flagged verdict as a decision."""
+    attributes: dict[str, AttributeValue] = {
+        'gen_ai.tool.name': call.tool_name,
+        'gen_ai.tool.call.id': call.tool_call_id,
+        'pydantic_ai.prompt_injection.action': 'reported' if verdict.allowed else 'blocked',
+        'pydantic_ai.prompt_injection.risk_level': verdict.risk_level,
+        'pydantic_ai.prompt_injection.detections': list(verdict.detections),
+    }
+    if verdict.tier2_score is not None:
+        attributes['pydantic_ai.prompt_injection.tier2_score'] = verdict.tier2_score
+    ctx.instrumentation.record_decision(
+        'prompt_injection flagged',
+        attributes=attributes,
+        # Sanitized field names come from the tool result.
+        content={'pydantic_ai.prompt_injection.fields_sanitized': list(verdict.fields_sanitized)},
+    )
 
 
 def _payload(value: object) -> object:
