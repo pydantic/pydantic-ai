@@ -104,8 +104,8 @@ async def test_commands_run_in_bwrap_on_the_wrapped_host(tools: FakeRemoteTools,
 async def test_a_command_is_one_span_recording_the_command_the_tool_gave(
     tools: FakeRemoteTools, tmp_path: Path, instrumented: Instrumented
 ) -> None:
-    """The `cwd` check and the login-path probes the sandbox runs nest under the tool's call, which records the
-    command the tool gave, not the `bwrap` argv that carries `env`."""
+    """The sandboxed `cwd` check nests under the tool's call, which records the command the tool gave, not the
+    `bwrap` argv that carries `env`."""
     (tmp_path / 'src').mkdir()
     instrumentation, exporter = instrumented(True)
     agent = Agent(TestModel(call_tools=['list_files']), capabilities=[instrumentation])

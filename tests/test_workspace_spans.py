@@ -78,7 +78,8 @@ def file_agent(capabilities: Sequence[AbstractCapability[object]] = ()) -> Agent
     @agent.tool
     async def use_files(ctx: RunContext[object]) -> str:
         await ctx.workspace.make_dir('docs')
-        await ctx.workspace.write_text('docs/notes.txt', 'hello')
+        # A buffer that isn't `bytes` is sized too, as callers pass one and backends accept it.
+        await ctx.workspace.write_bytes('docs/notes.txt', bytearray(b'hello'))  # pyright: ignore[reportArgumentType]
         text = await ctx.workspace.read_text('docs/notes.txt')
         await ctx.workspace.stat('docs/notes.txt')
         await ctx.workspace.copy('docs/notes.txt', 'docs/copy.txt')
@@ -315,7 +316,8 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
     async def use(ctx: RunContext[object]) -> str:
         assert ctx.workspace is workspace
         await workspace.run(['true'])
-        await workspace.run(iter(['true']))  # pyright: ignore[reportArgumentType]
+        # `false`, so a command the span used up, which runs bare `nice` and exits 0, fails the test.
+        await workspace.run(iter(['false']))  # pyright: ignore[reportArgumentType]
         await workspace.exists('status')
         return (await workspace.read_bytes()).decode()
 
@@ -324,7 +326,7 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
     assert workspace_spans(exporter, tmp_path) == snapshot(
         [
             {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('true',), 'process.exit.code': 0},
-            {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 0},
+            {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 1},
             {'name': 'workspace exists', 'status': 'UNSET'},
             {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 2, 'file.path': '<root>/status'},
         ]
