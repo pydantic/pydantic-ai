@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import html
 import re
-import warnings
 from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -56,11 +55,6 @@ from pydantic_ai_harness._inherited_settings import (
 )
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._usage import reserved_usage_limits
-from pydantic_ai_harness._warn import (
-    HarnessDeprecationWarning,
-    positional_args_deprecated,
-    stacklevel_past_positional_shim,
-)
 from pydantic_ai_harness.compaction._context_window import resolve_context_window
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
@@ -600,21 +594,6 @@ def _is_valid_summary_prompt(prompt: str) -> bool:
         )
     },
 )
-@positional_args_deprecated(
-    'model',
-    'max_messages',
-    'max_tokens',
-    'keep_messages',
-    'keep_tokens',
-    'summary_prompt',
-    'tokenizer',
-    'preserve_first_user_message',
-    'incremental',
-    'bridge_prefix',
-    'keep_user_messages',
-    'keep_user_messages_max_chars',
-    'receipts',
-)
 @dataclass
 class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     """Compact the conversation by summarizing older messages with a model call.
@@ -815,13 +794,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         if self.tool_return_max_chars is not None and self.tool_return_max_chars < 1:
             raise ValueError('tool_return_max_chars must be positive.')
         if not _is_valid_summary_prompt(self.summary_prompt):
-            # Such a prompt used to be accepted here, and either fails at the first compaction or
-            # sends no transcript, so warn now rather than break code that constructs one.
-            warnings.warn(
+            raise ValueError(
                 '`summary_prompt` must contain a `{messages}` placeholder and no other replacement field; '
-                'write a literal brace as `{{` or `}}`. This will raise `ValueError` in a future release.',
-                HarnessDeprecationWarning,
-                stacklevel=stacklevel_past_positional_shim(3),
+                'write a literal brace as `{{` or `}}`.'
             )
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:

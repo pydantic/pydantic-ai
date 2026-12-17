@@ -61,7 +61,8 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 
 - `'full'`: every call runs without asking.
 - `'auto'`: file writes, commands, and IPython cells run, except commands and cells matching
-  `Permissions.ask_commands` and changes to `Permissions.protected_paths`.
+  `Permissions.ask_commands` and changes to `Permissions.protected_paths`. With `Permissions.review`, the other
+  commands run only once it clears them; cells and other tools run unreviewed.
 - `'read-only'`: every file write, command, and IPython cell asks first, and `CodeMode`'s `'read-write'` mounts
   are read-only.
 """
@@ -87,6 +88,7 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
 
+_REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
 _PROTECTED_REASONS: dict[PermissionAction, str] = {
     'command': 'This command may change a protected path, so only a person can approve it.',
     'write': 'This file write changes a protected path, so only a person can approve it.',
@@ -113,11 +115,13 @@ class _PersonOnlyMetadata(BaseModel):
 
 class _Decision(NamedTuple):
     verdict: PermissionVerdict
-    source: Literal['rule', 'protected', 'mode', 'approved', 'remembered']
+    source: Literal['rule', 'protected', 'mode', 'approved', 'remembered', 'reviewed']
     asked: _Asked | None = None
     reason: str | None = None
     action: PermissionAction | None = None
     """What a denied call would have done, `None` for a call that runs no command and writes no file."""
+    review: bool = False
+    """Whether `Permissions.review` may clear the call in place of a person."""
     managed: bool = False
     """Whether one of `managed_rules` decided the call, so only a person may approve it."""
 
@@ -288,6 +292,17 @@ class Permissions(AbstractCapability[AgentDepsT]):
     """Regular expressions for the commands and IPython cells `'auto'` asks about, searched for anywhere in the command
     or in the cell's whole code, Python included, so a name such as `dd` matches too."""
 
+    review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    """In `'auto'`, decides the calls no rule or mode decides, which otherwise run: `True` runs the call, and
+    `False` holds it for the person like any other ask.
+
+    These are the shell commands no rule allows and no `ask_commands` pattern matches; IPython cells and other tools
+    aren't reviewed. Calls approved or remembered before are not reviewed again, and a call whose arguments
+    validation or a hook changed is held for the person unreviewed.
+    """
+
     protected_paths: Sequence[str] = ()
     """Globs for paths only a person may approve a change to, such as the agent's own settings.
 
@@ -427,7 +442,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: dict[str, Any],
     ) -> dict[str, Any]:
-        """Refuse a call a rule denies, and hold one asked about until it is approved, unless remembered."""
+        """Refuse a call a rule denies, and hold one asked about until it is approved, unless remembered or reviewed."""
         # Decide again rather than reuse what `after_tool_validate` decided: core validates every call in a model
         # response before running any, and an earlier call can change the workspace in between (a symlink into a
         # protected folder, then a write through it), so the protected check has to read the workspace now.
@@ -435,11 +450,35 @@ class Permissions(AbstractCapability[AgentDepsT]):
         decision = await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)
         mode = _stricter(person, ceiling)
         decision = self._settle(ctx, call.tool_name, decision)
+        if (
+            decision.verdict == 'ask'
+            and decision.review
+            and await self._cleared(ctx, call, tool_def, args, person, ceiling)
+        ):
+            decision = decision._replace(verdict='allow', source='reviewed', reason=None)
         _trace(ctx, mode, decision)
         if decision.verdict == 'allow':
             _carry_layer(ctx, call)
             return args
         raise _refusal(decision)
+
+    async def _cleared(
+        self,
+        ctx: RunContext[AgentDepsT],
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        person: PermissionMode,
+        ceiling: PermissionMode,
+    ) -> bool:
+        """Whether `review` clears a call it may decide, with the modes and rules unchanged while it ran."""
+        if self.review is None or not _as_sent(call, tool_def, args):
+            return False
+        if not await self.review(ctx, replace(call, args=args)):
+            return False
+        # Read the modes last: they may change while the review or this decision awaits.
+        decided = await self._decide(ctx, person, ceiling, tool_def=tool_def, args=args)
+        return decided.review and self._modes(ctx) == (person, ceiling)
 
     def _settle(self, ctx: RunContext[AgentDepsT], tool_name: str, decision: _Decision) -> _Decision:
         """Allow a call asked about that was approved, remembering it if asked to, or was remembered before."""
@@ -541,7 +580,16 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if asked is not None:
             return _Decision('ask', 'mode', asked, asked.reason)
         allowing = rule or managed
-        return _Decision('allow', 'mode') if allowing is None else _Decision('allow', 'rule', reason=allowing.reason)
+        if allowing is not None:
+            return _Decision('allow', 'rule', reason=allowing.reason)
+        return self._undecided(_stricter(person, ceiling), command)
+
+    def _undecided(self, mode: PermissionMode, command: str | None) -> _Decision:
+        """A call no rule or mode decides: in `'auto'`, a command `review` decides; anything else runs."""
+        if self.review is not None and mode == 'auto' and command is not None:
+            asked = _Asked(action='command', subject=command, reason=_REVIEW_REASON)
+            return _Decision('ask', 'mode', asked, _REVIEW_REASON, review=True)
+        return _Decision('allow', 'mode')
 
     async def _protected(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str] | None, *, posix: bool
@@ -684,6 +732,22 @@ def _may_be_string(schema: object) -> bool:
         return any(_may_be_string(variant) for variant in variants)
     kind = schema.get('type')
     return kind is None or kind == 'string' or (is_object_list(kind) and 'string' in kind)
+
+
+_NO_DEFAULT = object()
+
+
+def _as_sent(call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]) -> bool:
+    """Whether `args` are the model's own arguments plus parameter defaults, so a review sees nothing the model didn't.
+
+    A call whose arguments validation coerced or a hook changed is not, and goes to the person unreviewed.
+    """
+    sent = call.args_as_dict()
+    properties: dict[str, Any] = tool_def.parameters_json_schema.get('properties', {})
+    return sent.keys() <= args.keys() and all(
+        value == sent[key] if key in sent else value == properties.get(key, {}).get('default', _NO_DEFAULT)
+        for key, value in args.items()
+    )
 
 
 def _subject(
