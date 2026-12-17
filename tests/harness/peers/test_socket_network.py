@@ -268,7 +268,7 @@ class TestLocalSocketPeerNetwork:
             before = names(group)
             with pytest.raises(UserError, match="'alice' is already in use"):
                 async with network.join(handle='alice'):
-                    raise AssertionError('joined')
+                    raise AssertionError('joined')  # pragma: no cover
             assert names(group) == before
             async with network.join(handle='Alice'):
                 pass
@@ -291,7 +291,7 @@ class TestLocalSocketPeerNetwork:
     async def test_identity_too_long_for_a_frame_is_refused(self, network: LocalSocketPeerNetwork) -> None:
         with pytest.raises(UserError, match='at most 512'):
             async with network.join(handle='alice', title='t' * 513):
-                raise AssertionError('joined')
+                raise AssertionError('joined')  # pragma: no cover
 
     @pytest.mark.parametrize('platform', ['freebsd15', 'openbsd7'])
     async def test_a_platform_without_peer_credentials_cannot_join(
@@ -300,7 +300,7 @@ class TestLocalSocketPeerNetwork:
         monkeypatch.setattr('pydantic_ai_harness.peers._socket.sys.platform', platform)
         with pytest.raises(UserError, match='peer credentials'):
             async with network.join(handle='alice'):
-                raise AssertionError('joined')
+                raise AssertionError('joined')  # pragma: no cover
 
     async def test_an_oversized_reply_to_is_refused_not_unreachable(self, network: LocalSocketPeerNetwork) -> None:
         async with network.join(handle='bob', inbox=LocalPeerInbox()), network.join(handle='alice') as alice:
@@ -316,12 +316,12 @@ class TestLocalSocketPeerNetwork:
         async with serve_raw(group, DEAD_ID, None):
             with pytest.raises(UserError, match='already in use'):
                 async with network.join(handle='alice'):
-                    raise AssertionError('joined')
+                    raise AssertionError('joined')  # pragma: no cover
 
     async def test_an_empty_handle_is_refused(self, network: LocalSocketPeerNetwork) -> None:
         with pytest.raises(UserError, match='must not be empty'):
             async with network.join(handle=' '):
-                raise AssertionError('joined')
+                raise AssertionError('joined')  # pragma: no cover
 
     async def test_files_are_private(self, network: LocalSocketPeerNetwork, group: Path) -> None:
         async with network.join(handle='alice'):
@@ -338,7 +338,7 @@ class TestLocalSocketPeerNetwork:
         group.chmod(mode)
         with pytest.raises(UserError, match='0700'):
             async with LocalSocketPeerNetwork(group).join(handle='alice'):
-                raise AssertionError('joined')
+                raise AssertionError('joined')  # pragma: no cover
 
     async def test_a_file_or_relative_path_is_refused(self, group: Path) -> None:
         file = group / 'file'
@@ -346,13 +346,13 @@ class TestLocalSocketPeerNetwork:
         for path, message in ((file, '0700'), (Path('relative'), 'absolute')):
             with pytest.raises(UserError, match=message):
                 async with LocalSocketPeerNetwork(path).join(handle='alice'):
-                    raise AssertionError('joined')
+                    raise AssertionError('joined')  # pragma: no cover
 
     async def test_a_directory_too_deep_for_a_socket_is_refused(self, group: Path) -> None:
         deep = group / ('d' * 90)
         with pytest.raises(UserError, match='shorter'):
             async with LocalSocketPeerNetwork(deep).join(handle='alice'):
-                raise AssertionError('joined')
+                raise AssertionError('joined')  # pragma: no cover
 
     async def test_limits_must_be_positive(self, group: Path) -> None:
         for kwargs in ({'max_message_bytes': 0}, {'timeout': 0}):
@@ -365,7 +365,7 @@ class TestLocalSocketPeerNetwork:
         monkeypatch.setattr('pydantic_ai_harness.peers._socket.os', SimpleNamespace(name='nt'))
         with pytest.raises(UserError, match='Unix sockets'):
             async with network.join(handle='alice'):
-                raise AssertionError('joined')
+                raise AssertionError('joined')  # pragma: no cover
 
     async def test_peers_rejects_the_network_itself(self, network: LocalSocketPeerNetwork) -> None:
         with pytest.raises(UserError, match=r'async with network\.join'):
@@ -380,7 +380,7 @@ class TestLocalSocketPeerNetwork:
         monkeypatch.setattr('pydantic_ai_harness.peers._socket.asyncio.start_unix_server', refuse)
         with pytest.raises(OSError, match='no server'):
             async with network.join(handle='alice'):
-                raise AssertionError('joined')
+                raise AssertionError('joined')  # pragma: no cover
         assert names(group) == []
 
     async def test_cancelling_the_block_still_removes_every_file(
@@ -453,6 +453,9 @@ class TestStaleRegistrations:
                 await alice.send(DEAD_ID, 'hi', key='k')
             with pytest.raises(LookupError, match='unexpected reply'):
                 await alice.send(DEAD_ID, 'x' * 16_385, key='k')
+        async with serve_raw(group, DEAD_ID, wrong), network.join(handle='alice') as alice:
+            write_record(group, DEAD_ID)
+            assert await alice.peers() == []
         async with serve_raw(group, DEAD_ID, b'garbage'), network.join(handle='alice') as alice:
             with pytest.raises(LookupError, match='not reachable'):
                 await alice.send(DEAD_ID, 'hi', key='k')
@@ -490,10 +493,15 @@ class TestServer:
             assert await inbox.pending() == []
 
     async def test_a_sender_whose_process_is_gone_is_refused(
-        self, network: LocalSocketPeerNetwork, group: Path
+        self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         bind_stale(group, DEAD_ID)
-        write_record(group, DEAD_ID, pid=2**22 + 1)
+        write_record(group, DEAD_ID)
+
+        def kill(pid: int, signal: int) -> None:
+            raise ProcessLookupError
+
+        monkeypatch.setattr('pydantic_ai_harness.peers._socket.os.kill', kill)
         async with self.member(network, group) as (path, _, bob_id):
             reply = json.loads(await request(path, send_frame(peer_message(bob_id, DEAD_ID))))
             assert reply['delivery']['reason'] == 'unknown sender'
