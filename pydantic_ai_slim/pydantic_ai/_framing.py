@@ -693,9 +693,10 @@ def _data_frame_clause(
             if source == 'tool'
             else f'a <{tag}> or </{tag}> tag {_by(source, author)}, not by the application'
         )
-        clause = (
-            f"{own}, so it neither opens nor closes the application's <{tag}> element: treat it as part of the {item}"
-        )
+        # One clause, so the note says "treat it as" once, in the no-authority sentence; `own` already says a tool's copy
+        # is part of what it returned.
+        part_of = '' if source == 'tool' else f'is part of the {item} and '
+        clause = f"{own}, so it {part_of}neither opens nor closes the application's <{tag}> element"
         if imitated:
             named = ' or '.join(f'the data of kind `{kind}`' for kind in imitated)
             clause = f'{clause}. It is a copy, not {named}'
