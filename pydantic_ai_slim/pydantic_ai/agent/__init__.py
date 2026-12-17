@@ -84,6 +84,7 @@ from .._cancel import (
     provide_run_deadline,
     take_run_binding,
 )
+from .._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids, without_client_loads_of_revoked
 from .._instructions import AgentInstructions, lowered_block_id
@@ -6003,6 +6004,10 @@ async def _process_realtime_seed(
     # as a standard run's is before its processors run.
     run_context.messages[:] = seeded_history
     processed = await run_capability.process_history(run_context, list(seeded_history))
+    # A revocation outlives whatever the processors dropped, as it does in a standard run.
+    processed = keep_revocations_after_processing(
+        seeded_history, processed, deferred_ids=deferred_capability_ids(run_context)
+    )
     run_context.messages[:] = processed
     return list(processed)
 

@@ -2160,6 +2160,83 @@ async def test_a_processor_that_drops_the_load_unloads_the_capabilitys_tools() -
     assert result.content != 'Sunny in Oslo.'
 
 
+async def test_a_revocation_a_processor_strips_from_the_seed_still_refuses_the_capability() -> None:
+    """A processor that strips a `reloadable=False` unload's record from the seed doesn't let the model load it again.
+
+    As in a standard run, the revocation is recorded again in the processed seed, so the session keeps it.
+    """
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    async def refund_status(order_id: str) -> str:  # pragma: no cover
+        """Look up a refund."""
+        return f'{order_id}: refunded'
+
+    def refunds() -> Capability[None]:
+        return Capability[None](
+            id='refunds',
+            description='Refund tools.',
+            instructions='Quote the refund policy.',
+            toolsets=[toolset],
+            defer_loading=True,
+        )
+
+    def load_then_revoke(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'})])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('close_for_good', {})])
+        return ModelResponse(parts=[TextPart('Closed.')])
+
+    seed_agent: Agent[None, str] = Agent(
+        FunctionModel(load_then_revoke), deps_type=type(None), capabilities=[refunds()]
+    )
+
+    @seed_agent.tool
+    def close_for_good(ctx: RunContext[None]) -> str:
+        return f'unloaded: {ctx.unload_capability("refunds", reloadable=False)}'
+
+    history = (await seed_agent.run('Was I refunded?')).all_messages()
+
+    def without_revocations(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [
+            replace(
+                message,
+                parts=[
+                    part for part in message.parts if not (isinstance(part, CapabilityLoadDeltaPart) and part.unloaded)
+                ],
+            )
+            if isinstance(message, ModelRequest)
+            else message
+            for message in messages
+        ]
+
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[refunds(), ProcessHistory(without_revocations)])
+    async with agent.realtime(model, message_history=history).session() as session:
+        events = await _converse(
+            session,
+            connection,
+            [
+                _call('load_capability', '{"id": "refunds"}', call_id='load'),
+                _call('refund_status', '{"order_id": "A1"}', call_id='status'),
+                _ANSWER,
+            ],
+        )
+
+    load, status = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    assert load.content == (
+        "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again."
+    )
+    assert status.content == (
+        "Tool 'refund_status' is not available: its capability 'refunds' was unloaded and is no longer available."
+    )
+    assert model.last_instructions is not None
+    assert 'Quote the refund policy.' not in model.last_instructions
+
+
 @pytest.mark.parametrize('drop_the_load', [False, True])
 async def test_on_a_model_without_updates_a_processor_that_drops_the_load_refuses_the_session(
     drop_the_load: bool,
