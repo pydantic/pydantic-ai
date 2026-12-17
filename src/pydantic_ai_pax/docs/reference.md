@@ -3033,7 +3033,7 @@ belongs in a [gateway](../../../docs/gateway.md).
 | Windows | `%ProgramData%\Pax\managed-settings.json` |
 
 No environment variable moves it. Without the file, nothing changes. A file the current user can write, or whose folder they can write, still
-applies, but `pax config show` warns that it is not locked down. On Windows, where `os.access` ignores ACLs, Pax reads the ACLs of the file it opened, from the same handle it read the settings from, and of its folder: they are locked down only when the owner and every account that can write the file, or delete or take over it or its folder, is the `Administrators` group, `SYSTEM` or `TrustedInstaller`. A user who may only add files to the folder, as the default `%ProgramData%` ACL allows, does not unlock it. It does not matter who runs Pax, so an elevated administrator gets the same answer as anyone. A file or folder reached through a junction or link counts as not locked down.
+applies, but `pax config show` warns that it is not locked down. On Windows, where `os.access` ignores ACLs, Pax reads the ACLs of the file it opened, from the same handle it read the settings from, and of its folder: they are locked down only when the owner and every account that can write the file, or delete or take over it or its folder, is the `Administrators` group, `SYSTEM` or `TrustedInstaller`. A user who may only add files to the folder, as the default `%ProgramData%` ACL allows, does not unlock it. It does not matter who runs Pax, as long as they can read the ACLs; ACLs they cannot read count as not locked down. A junction or symbolic link at the file or its folder counts as not locked down. A hard link is not detected, and on POSIX the check is by path.
 
 ```json
 {
