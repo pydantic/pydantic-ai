@@ -583,9 +583,14 @@ class FramedKinds:
         """Count the framed capability parts in `request`, a lowered capability's instructions included.
 
         Those are capability parts by the time the lookalike pass runs: `prepare_messages` projects each statement
-        below `'operator'` as one first (`lowered_instruction_statement`).
+        below `'operator'` as one first (`lowered_instruction_statement`). A request-scoped one isn't counted:
+        `prepare_messages` leaves it out once its request is answered, so a note naming its kind would change then.
         """
-        self._kinds.update(kind for part in request.parts if (kind := _framed_kind(part)) is not None)
+        self._kinds.update(
+            kind
+            for part in request.parts
+            if not is_downgraded_request_scoped(part) and (kind := _framed_kind(part)) is not None
+        )
 
     def imitated(self, kinds: Sequence[str]) -> list[str]:
         """Each of `kinds` that framed parts here have.
