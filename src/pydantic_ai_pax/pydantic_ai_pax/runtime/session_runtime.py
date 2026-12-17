@@ -38,7 +38,6 @@ from pydantic_ai._context_size import context_tokens
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -542,7 +541,8 @@ def create_shell(
 
     status = Status(
         fields=lambda: context.settings.footer_fields,
-        permissions=lambda: context.settings.permissions,
+        permissions=context.effective_permissions,
+        permissions_managed=lambda: context.effective_permissions() != context.settings.permissions,
         unwrapped=lambda: shell.runs_unwrapped(),
     )
     _attach_trust(session, trust, process=process, status=status, commands=commands)
@@ -1468,7 +1468,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.status.plan_mode = lambda: self.plan_mode.active
         self.permissions = session_permissions(
             lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions,
+            conversation_id=lambda: self.session.summary.id,
+            typed_prompt=lambda: self.session.typed_prompt,
+            record_usage=lambda conversation_id, messages: self.session.record_usage(
+                'permissions_review', messages, conversation_id=conversation_id
+            ),
+            plan_mode=lambda: self.plan_mode.active,
             store=self.context.store,
+            managed=self.context.managed,
         )
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
@@ -2254,10 +2261,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     )
                 )
             if place is None and (supplier := unreachable_workspace(configured, session.messages)) is not None:
-                raise UserError(
-                    f"This conversation's commands run in {type(supplier).__name__}, "
-                    'which `!` lines cannot reach. Nothing ran.'
-                )
+                # Off this machine, such as an `SSHWorkspace`: Pax asks the agent for it, as the next run would.
+                place = await session.agent_shell_line_workspace(run_level, supplier)
         except Exception as exc:  # noqa: BLE001 -- a refused line, or a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
