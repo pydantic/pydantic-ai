@@ -23,7 +23,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
@@ -95,6 +95,38 @@ async def test_failed_turn_does_not_replace_history() -> None:
     assert session.messages == prior
     session.plugins = []
     await session.prompt('retry')
+
+
+async def test_a_failed_turn_keeps_its_tool_results_without_a_store() -> None:
+    """A 429 after a tool ran keeps the call and its result, so the next prompt does not run the tool again.
+
+    Not a VCR test: the failure is a scripted rate limit, which a recording cannot replay on demand.
+    """
+    calls: list[str] = []
+    rate_limited = [True]
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield {0: DeltaToolCall(name='push', json_args='{}', tool_call_id='push-1')}
+        elif rate_limited:
+            rate_limited.clear()
+            raise ModelHTTPError(429, 'test', {'message': 'rate limited'})
+        else:
+            yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=model))
+
+    @agent.tool_plain
+    def push() -> str:
+        calls.append('push')
+        return 'pushed'
+
+    session = Session(agent, deps=None)
+    with pytest.raises(ModelHTTPError):
+        await session.prompt('push it')
+    result = await session.prompt('continue')
+    assert result.output == 'done'
+    assert calls == ['push']
 
 
 DepsT = TypeVar('DepsT')
