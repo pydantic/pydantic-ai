@@ -797,7 +797,10 @@ class TestSubAgentsTaskAuthorityUser:
         steered = (
             [('user', 'Hurry.')]
             if raise_steering
-            else [('user', AGENT_MESSAGE_NOTE), ('user', '<agent_message>Hurry.</agent_message>')]
+            else [
+                ('user', AGENT_MESSAGE_NOTE),
+                ('user', '<pyai:data kind="subagents.parent_message">Hurry.</pyai:data>'),
+            ]
         )
         assert rendered(seen[-1]) == [('user', 'Slow.'), ('tool', 'resumed'), *steered]
 
