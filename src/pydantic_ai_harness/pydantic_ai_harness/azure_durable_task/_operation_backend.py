@@ -33,8 +33,14 @@ from pydantic_ai.durable_exec import (
     is_non_retryable,
     model_error_retry_after,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelAPIError, UserError
 
+from .._model_errors import (
+    ModelErrorCrossing,
+    fails_every_attempt,
+    model_error_in,
+    rebuild_model_error,
+)
 from .._non_retryable import failure_record, rebuild_failure
 from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS
 from ._bridge import current_loop
@@ -84,6 +90,11 @@ class _ActivityResult:
 
     The SDK's retry policy retries every activity failure, so the activity completes with the error instead.
     """
+    model_error: dict[str, JsonValue] | None = None
+    """The model error a retry can't fix that a model activity failed with, which the orchestration raises.
+
+    Recorded with `model_error_record`, so the orchestration raises it as its own class.
+    """
 
 
 _RESULT = TypeAdapter(_ActivityResult)
@@ -93,19 +104,19 @@ def _failure(error: UserError) -> object:
     return _RESULT.dump_python(_ActivityResult(format=_RESULT_FORMAT, error=str(error)), mode='json')
 
 
-def _retry_after_result(error: Exception) -> object | None:
+def _retry_after_result(error: Exception, failed_with: Exception) -> object | None:
     """The result a model activity records instead of failing with `error`, when a model error asked to wait.
 
     The SDK's retry policy can't wait longer or shorter than its own backoff for one failure, so the activity completes
     with the wait instead, and the orchestration waits it on a durable timer before attempting the activity again; see
     `_BoundOperation._call_waiting_retry_after`. The failure details travel with it, so an orchestration that doesn't
-    attempt the activity again fails the way the activity would have.
+    attempt the activity again fails the way the activity would have, with `failed_with`.
     """
     retry_after = model_error_retry_after(error, maximum=math.inf)
     if retry_after is None:
         return None
     # The SDK builds an activity's failure details with this internal helper; there is no public equivalent.
-    failure = _JSON_OBJECT.validate_python(MessageToDict(_helpers.new_failure_details(error)))
+    failure = _JSON_OBJECT.validate_python(MessageToDict(_helpers.new_failure_details(failed_with)))
     return _RESULT.dump_python(
         _ActivityResult(format=_RESULT_FORMAT, retry_after=retry_after, failure=failure), mode='json'
     )
@@ -166,13 +177,23 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
             config, task.RetryPolicy
         ):  # pragma: no cover - typed resolvers return a policy
             raise UserError('Durable Task activity configuration must be a `durabletask.task.RetryPolicy`.')
-        recorded = await self._call_waiting_retry_after(
-            _JSON.validate_python(self.operation.parameter_transport.dump(params)), config
-        )
+        try:
+            recorded = await self._call_waiting_retry_after(
+                _JSON.validate_python(self.operation.parameter_transport.dump(params)), config
+            )
+        except task.TaskFailedError as failed:
+            # The activity raised a `ModelErrorCrossing`, whose message the failure keeps.
+            if (model_error := model_error_in(failed)) is not None:
+                raise model_error from failed
+            raise
         if recorded.error is not None:
             raise UserError(recorded.error)
         if recorded.non_retryable is not None:
             raise rebuild_failure(recorded.non_retryable)
+        if recorded.model_error is not None:
+            raise rebuild_model_error(recorded.model_error) or UserError(
+                f'Activity {self._name!r} failed with a model error this worker cannot rebuild.'
+            )
         return self.operation.result_codec.load(recorded.value)
 
     async def _call_waiting_retry_after(self, payload: JsonValue, policy: task.RetryPolicy | None) -> _ActivityResult:
@@ -213,16 +234,29 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
 async def _run_operation(
     operation: DurableOperation[ParamsT, WireT, ResultT], params: ParamsT, *, wait_retry_after: bool
 ) -> object:
-    """Run the operation in its activity, and record its result, an error a retry can't fix, or a model error's wait."""
+    """Run the operation in its activity, and record its result, an error a retry can't fix, or a model error's wait.
+
+    A model activity's model error crosses with its type, see `_model_errors`.
+    """
     try:
         result = await operation.handler(params)
     except Exception as exc:
+        crossing = (
+            ModelErrorCrossing.of(exc)
+            if isinstance(exc, ModelAPIError) and isinstance(operation.operation_id, MODEL_OPERATION_IDS)
+            else None
+        )
+        if crossing is not None and fails_every_attempt(exc):
+            return _RESULT.dump_python(_ActivityResult(format=_RESULT_FORMAT, model_error=crossing.record), mode='json')
         if is_non_retryable(exc):
             return _RESULT.dump_python(
                 _ActivityResult(format=_RESULT_FORMAT, non_retryable=failure_record(exc)), mode='json'
             )
-        if not wait_retry_after or (waiting := _retry_after_result(exc)) is None:
-            raise
+        # A model error the retry policy retries fails the activity with the error encoded in its message.
+        if not wait_retry_after or (waiting := _retry_after_result(exc, crossing or exc)) is None:
+            if crossing is None:
+                raise
+            raise crossing from exc
         return waiting
     try:
         value = _JSON.validate_python(operation.result_codec.dump(result))

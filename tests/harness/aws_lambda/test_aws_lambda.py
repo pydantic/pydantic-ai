@@ -22,6 +22,7 @@ from aws_durable_execution_sdk_python.exceptions import (
     ExecutionError,
     NonDeterministicExecutionError,
     SerDesError,
+    StepError,
     SuspendExecution,
 )
 from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
@@ -29,15 +30,24 @@ from aws_durable_execution_sdk_python.serdes import DEFAULT_JSON_SERDES
 from inline_snapshot import snapshot
 from logfire.testing import CaptureLogfire
 from opentelemetry.sdk.metrics.export import ExponentialHistogramDataPoint, HistogramDataPoint
+from pydantic import BaseModel
 
 from pydantic_ai import Agent, RunContext, RunUsage
+from pydantic_ai._model_request_attempts import attempt_timing
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
     Instrumentation,
     ModelFallback,
+    NativeCompaction,
     durable_operation,
+)
+from pydantic_ai.durable_exec._utils import (
+    mark_resolved_output_mode,
+    mark_streamed_before_failing,
+    resolved_output_mode,
+    streamed_before_failing,
 )
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -45,6 +55,7 @@ from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelHTTPError,
     ModelRateLimitError,
+    ModelRequestRejectedError,
     ModelRetry,
     UserError,
 )
@@ -53,6 +64,7 @@ from pydantic_ai.messages import (
     BinaryContent,
     FunctionToolCallEvent,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     ModelResponseOrigin,
     PartStartEvent,
@@ -61,8 +73,11 @@ from pydantic_ai.messages import (
     ToolReturn,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets._dynamic import DynamicToolset
@@ -734,6 +749,173 @@ class TestRetryAfter:
         model_config = configs['a__model.request']
         assert model_config is not None and model_config.retry_strategy is not None
         assert model_config.retry_strategy(_rate_limited(30.0), 1) == RetryDecision.retry(Duration(seconds=30))
+
+
+class _ApplicationModelError(ModelHTTPError):
+    """A model error class an application defines, which only Pydantic AI's own classes are rebuilt as."""
+
+
+class _Out(BaseModel):
+    x: int
+
+
+def _answer_out(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'x': 1})])
+
+
+def _falling_back_agent(primary: FunctionModel) -> Agent[None, _Out]:
+    """An agent whose model request falls back to `backup` on the error `primary` fails with."""
+    return Agent(
+        primary,
+        name='a',
+        output_type=_Out,
+        capabilities=[ModelFallback('backup'), AWSLambdaDurability(models={'backup': FunctionModel(_answer_out)})],
+    )
+
+
+class TestModelErrorsAcrossSteps:
+    """A model step's error reaches workflow code with its own class, though the SDK fails the step with its own
+    error that keeps only the message; and a request a retry can't fix isn't retried (#13318)."""
+
+    def test_unsupported_feature_falls_back_without_a_retry(self) -> None:
+        """A model whose profile can't serve Tool Output raises `ModelFeatureUnsupportedError` in its step, which
+        fails once and reaches `ModelFallback` as itself."""
+        agent = _falling_back_agent(
+            FunctionModel(_answer_out, model_name='primary', profile=ModelProfile(supports_tools=False))
+        )
+        ctx = FakeDurableContext(sdk_failures=True)
+
+        result = run_durable(lambda: agent.run('go'), context=ctx)
+
+        assert result.output == _Out(x=1)
+        assert ctx.retry_decisions == [('a__model.request', 1, False)]
+        [failed] = ctx.failed
+        assert not isinstance(failed.error, ModelAPIError)
+
+    def test_rejected_request_fails_once_and_replays_as_itself(self) -> None:
+        def reject(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelHTTPError.for_category(
+                ModelRequestRejectedError, status_code=400, model_name='primary', body={'error': 'bad request'}
+            )
+
+        agent = Agent(FunctionModel(reject), name='a', capabilities=[AWSLambdaDurability()])
+        first = FakeDurableContext(sdk_failures=True)
+        with pytest.raises(ModelRequestRejectedError) as raised:
+            run_durable(lambda: agent.run('go'), context=first)
+        assert first.retry_decisions == [('a__model.request', 1, False)]
+        assert isinstance(raised.value, ModelHTTPError)
+        assert (raised.value.status_code, raised.value.body) == (400, {'error': 'bad request'})
+
+        # A replay serves the failed step from its checkpoint and raises the same error.
+        resumed = FakeDurableContext(journal=first.operations, sdk_failures=True)
+        with pytest.raises(ModelRequestRejectedError):
+            run_durable(lambda: agent.run('go'), context=resumed)
+        assert resumed.invoked == []
+
+    def test_retried_server_error_falls_back_once_retries_run_out(self) -> None:
+        def unavailable(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelHTTPError(500, 'primary')
+
+        ctx = FakeDurableContext(sdk_failures=True)
+
+        result = run_durable(lambda: _falling_back_agent(FunctionModel(unavailable)).run('go'), context=ctx)
+
+        assert result.output == _Out(x=1)
+        # The SDK's default strategy retries five times, and then the step fails with the server error.
+        assert ctx.retry_decisions == [('a__model.request', attempt, attempt < 6) for attempt in range(1, 7)]
+
+    def test_fallback_group_of_rejections_is_not_retried(self) -> None:
+        def reject(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary')
+
+        agent = Agent(
+            FallbackModel(FunctionModel(reject), FunctionModel(reject)), name='a', capabilities=[AWSLambdaDurability()]
+        )
+        ctx = FakeDurableContext(sdk_failures=True)
+        with pytest.raises(StepError):
+            run_durable(lambda: agent.run('go'), context=ctx)
+        assert ctx.retry_decisions == [('a__model.request', 1, False)]
+
+    @pytest.mark.parametrize(
+        'error',
+        [
+            pytest.param(ModelHTTPError(500, 'primary', body=b'\xff'), id='unencodable-body'),
+            pytest.param(_ApplicationModelError(500, 'primary'), id='application-defined-class'),
+        ],
+    )
+    def test_error_that_cant_cross_fails_as_the_sdks_error(self, error: ModelHTTPError) -> None:
+        def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise error
+
+        agent = Agent(
+            FunctionModel(fail),
+            name='a',
+            capabilities=[AWSLambdaDurability(step_config={'retry_strategy': RetryPresets.none()})],
+        )
+        with pytest.raises(StepError) as raised:
+            run_durable(lambda: agent.run('go'), context=FakeDurableContext(sdk_failures=True))
+        assert raised.value.message == str(error)
+
+    def test_what_the_stream_produced_crosses_with_the_error(self) -> None:
+        partial = ModelResponse(parts=[TextPart('partial')], model_name='primary')
+
+        def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            error = ModelHTTPError(500, 'primary')
+            mark_streamed_before_failing(error, partial)
+            mark_resolved_output_mode(error, 'tool')
+            raise error
+
+        agent = Agent(
+            FunctionModel(fail),
+            name='a',
+            capabilities=[AWSLambdaDurability(step_config={'retry_strategy': RetryPresets.none()})],
+        )
+        with pytest.raises(ModelHTTPError) as raised:
+            run_durable(lambda: agent.run('go'), context=FakeDurableContext(sdk_failures=True))
+        assert streamed_before_failing(raised.value) == partial
+        assert resolved_output_mode(raised.value) == 'tool'
+        assert attempt_timing(raised.value) is not None
+
+    def test_compaction_error_crosses_as_itself(self) -> None:
+        """A model error from a compaction step, which isn't timed like a request's, crosses as itself too."""
+
+        class RejectingCompaction(FunctionModel):
+            async def compact_messages(
+                self, request_context: ModelRequestContext, *, instructions: str | None = None
+            ) -> ModelResponse:
+                raise ModelHTTPError.for_category(ModelRequestRejectedError, status_code=400, model_name='primary')
+
+        model = RejectingCompaction(_answer_out, profile=ModelProfile(supports_compaction_on_demand=True))
+        agent = Agent(model, name='a', capabilities=[NativeCompaction(), AWSLambdaDurability()])
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Hello')]),
+            ModelResponse(parts=[TextPart('Hello!')]),
+        ]
+        ctx = FakeDurableContext(sdk_failures=True)
+
+        with pytest.raises(ModelRequestRejectedError) as raised:
+            run_durable(lambda: agent.run('go', message_history=history, compact=True), context=ctx)
+        assert attempt_timing(raised.value) is None
+        assert ctx.retry_decisions == [('a__model.compact_messages', 1, False)]
+
+    def test_user_retry_strategy_sees_the_model_error(self) -> None:
+        seen: list[type[Exception]] = []
+
+        def strategy(error: Exception, attempts_made: int) -> RetryDecision:
+            seen.append(type(error))
+            return RetryDecision.no_retry()
+
+        def unavailable(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelHTTPError(500, 'primary')
+
+        agent = Agent(
+            FunctionModel(unavailable),
+            name='a',
+            capabilities=[AWSLambdaDurability(step_config={'retry_strategy': strategy})],
+        )
+        with pytest.raises(ModelHTTPError):
+            run_durable(lambda: agent.run('go'), context=FakeDurableContext(sdk_failures=True))
+        assert seen == [ModelHTTPError]
 
 
 class TestNesting:

@@ -359,7 +359,10 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   resumes. On top of that, the SDK's default retry policy is six attempts with exponential backoff
   (5s to 60s), applied to every model request and every tool call. A step that fails with an error
   a retry can't fix (`pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`, such as
-  `UserError` or `UsageLimitExceeded`) isn't retried, whatever its `retry_strategy`. Keep tool side effects
+  `UserError` or `UsageLimitExceeded`) isn't retried, whatever its `retry_strategy`; nor is a model step whose
+  request the provider rejected (`ModelRequestRejectedError`, such as a 400). A failed model step reaches the agent
+  as the model error it raised, not as the SDK's step error, so `ModelFallback` and `on_model_request_error` hooks
+  see it, and the `retry_strategy` you configure is called with it too. Keep tool side effects
   idempotent. `AT_MOST_ONCE_PER_RETRY` alone is not enough to make a tool run once: it prevents
   re-execution after an interruption *within* an attempt, but the retry policy still starts further
   attempts that do execute the body. For a tool that must not repeat, set both:

@@ -12,7 +12,9 @@ reproduces the behaviours this capability depends on:
 - a wait suspends the execution until a test elapses it, and a resumed execution then passes it
   straight away;
 - the checkpoint at the next position can be looked up without consuming it, as `_peek_next_checkpoint`
-  does on the real one.
+  does on the real one;
+- with `sdk_failures=True`, a failed step body is retried as the step's retry strategy decides, and the step
+  then fails with the error the SDK raises, which keeps only the original's message and type name.
 """
 
 from __future__ import annotations
@@ -28,6 +30,8 @@ pytest.importorskip('aws_durable_execution_sdk_python')
 
 from aws_durable_execution_sdk_python.config import CallbackConfig, Duration, StepConfig
 from aws_durable_execution_sdk_python.exceptions import CallbackError, NonDeterministicExecutionError, SuspendExecution
+from aws_durable_execution_sdk_python.lambda_service import ErrorObject
+from aws_durable_execution_sdk_python.retries import RetryPresets
 from aws_durable_execution_sdk_python.serdes import deserialize as _deserialize, serialize as _serialize
 
 # The SDK's helpers are generic over an unbound TypeVar when no SerDes is supplied.
@@ -89,6 +93,23 @@ class FakeCallback:
         raise SuspendExecution('Callback result not received yet. Suspending execution while waiting for result.')
 
 
+def _sdk_step_error(error: Exception) -> Exception:
+    """The error the SDK raises for a step that failed with `error`, on the first run and on a replay alike."""
+    error_object = ErrorObject.from_exception(error)
+    try:
+        if hasattr(error_object, 'raise_as_operation_error'):
+            from aws_durable_execution_sdk_python.exceptions import StepError
+
+            error_object.raise_as_operation_error(StepError)
+        # SDK versions before 2.0 raise a `CallableRuntimeError` instead of a `StepError`.
+        to_callable_runtime_error: Callable[[], Exception] = getattr(  # pragma: no cover
+            error_object, 'to_callable_runtime_error'
+        )
+        raise to_callable_runtime_error()  # pragma: no cover
+    except Exception as sdk_error:
+        return sdk_error
+
+
 class FakeDurableContext:
     """Records the durable steps run against it.
 
@@ -96,8 +117,11 @@ class FakeDurableContext:
     served from their checkpoints and their bodies are not run.
     """
 
-    def __init__(self, journal: list[Operation] | None = None) -> None:
+    def __init__(self, journal: list[Operation] | None = None, *, sdk_failures: bool = False) -> None:
         self.state = ExecutionState()
+        self.sdk_failures = sdk_failures
+        self.retry_decisions: list[tuple[str | None, int, bool]] = []
+        """Each retry decision made with `sdk_failures`: the step, the attempt that failed, and whether it's retried."""
         self.journal: list[Operation] = journal or []
         self.operations: list[Operation] = []
         self.invoked: list[str | None] = []
@@ -118,12 +142,29 @@ class FakeDurableContext:
             return self._load(recorded.payload)
 
         self.invoked.append(name)
-        try:
-            value = func(StepContext(self.step_attempt) if self.step_attempt is not None else object())
-            payload = self._dump(value)
-        except BaseException as exc:
-            self.operations.append(Operation(name=name, status='failed', error=exc, config=config))
-            raise
+        attempt = self.step_attempt or 1
+        while True:
+            try:
+                value = func(StepContext(attempt) if self.step_attempt is not None else object())
+                payload = self._dump(value)
+            except Exception as exc:
+                if not self.sdk_failures:
+                    self.operations.append(Operation(name=name, status='failed', error=exc, config=config))
+                    raise
+                strategy = (config.retry_strategy if config is not None else None) or RetryPresets.default()
+                retry = strategy(exc, attempt).should_retry
+                self.retry_decisions.append((name, attempt, retry))
+                if retry:
+                    # Lambda would suspend the execution and run the step again in a later invocation.
+                    attempt += 1
+                    continue
+                error = _sdk_step_error(exc)
+                self.operations.append(Operation(name=name, status='failed', error=error, config=config))
+                raise error from None
+            except BaseException as exc:
+                self.operations.append(Operation(name=name, status='failed', error=exc, config=config))
+                raise
+            break
         self.operations.append(
             Operation(
                 name=name,
