@@ -3341,6 +3341,47 @@ async def test_cancel_from_before_tool_validate_is_delivered_at_the_hooks_next_a
     assert capability.awaits_raised == [True]
 
 
+class _CancelAnotherRun(AbstractCapability[None]):
+    def __init__(self, other: asyncio.Future[RunContext[None]]) -> None:
+        self.other = other
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        (await self.other).cancel()
+        await asyncio.sleep(0)
+        return request_context
+
+
+async def test_cancelling_a_run_from_a_hook_of_another_run_leaves_that_hook_running():
+    """`RunContext.cancel()` of one run, called from a hook of a concurrent run, cancels the first run only (#16334)."""
+    other_ctx: asyncio.Future[RunContext[None]] = asyncio.get_running_loop().create_future()
+
+    def model_a(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('wait', {})])
+
+    agent_a = Agent(FunctionModel(model_a), deps_type=type(None))
+
+    @agent_a.tool
+    async def wait(ctx: RunContext[None]) -> str:
+        other_ctx.set_result(ctx)
+        await anyio.Event().wait()
+        return 'never returned'  # pragma: no cover
+
+    agent_b = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        deps_type=type(None),
+        capabilities=[_CancelAnotherRun(other_ctx)],
+    )
+
+    run_a = asyncio.create_task(agent_a.run('go'))
+    result_b = await agent_b.run('go')
+    with pytest.raises(RunCancelled):
+        await run_a
+
+    assert result_b.output == 'done'
+
+
 class _CancelBeforeRequest(AbstractCapability[None]):
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext

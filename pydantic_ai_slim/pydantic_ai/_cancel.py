@@ -210,7 +210,7 @@ class RunCancellation:
         """
         self.cancel()
         work = _run_work.get()
-        if work is None:
+        if work is None or work.cancellation is not self:
             return
         try:
             task = asyncio.current_task()
