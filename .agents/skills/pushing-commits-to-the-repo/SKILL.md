@@ -75,6 +75,7 @@ Its findings still count. Triage each one in step 4, and each inline one needs i
 [`.github/workflows/AGENTS.md`](../../../.github/workflows/AGENTS.md#pr-review-checks-reviews-every-same-repository-pull-request-head) and [`publish_pr_review_checks.py`](../../../.github/scripts/publish_pr_review_checks.py) define the workflow and its verdict.
 A maintainer can turn its status green despite its findings by applying `pr-review-checks:accepted`. That label covers only the current head; a push removes it.
 Never apply `pr-review-checks:accepted` yourself.
+Never approve a pull request that changes a compliance-locked file, even when you post as a maintainer, and never change a [compliance-locked](../../../.github/workflows/AGENTS.md#pr-metadata-gates-enforce-the-merge-bar) file to make a test pass: hand the failure to a maintainer.
 `PR Review Checks` posts as `github-actions[bot]` with its own `<!-- pr-review-checks run=… head=… -->` receipt. Its comments are not douwebot comments.
 
 ### Who merges
