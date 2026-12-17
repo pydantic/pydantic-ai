@@ -2252,8 +2252,7 @@ class TestSafeDownload:
     async def test_blocked_ip_entry_covers_every_spelling_of_the_address(
         self, entry: str, host: str, mock_dns: AsyncMock
     ) -> None:
-        with pytest.raises(ValueError, match='is blocked'):
-            _check_domain(host.strip('[]'), allowed_domains=None, blocked_domains=[entry])
+        """Not a VCR test: the domain check refuses the host before any request is made, so no exchange exists to record."""
         with pytest.raises(ValueError, match='is blocked'):
             await safe_download(f'http://{host}/', allow_local=True, blocked_domains=[entry])
 
@@ -2270,14 +2269,16 @@ class TestSafeDownload:
     async def test_allowed_ip_entry_matches_only_its_own_spelling(
         self, entry: str, host: str, mock_dns: AsyncMock
     ) -> None:
-        with pytest.raises(ValueError, match='is not in the allowed domains list'):
-            _check_domain(host.strip('[]'), allowed_domains=[entry], blocked_domains=None)
+        """Not a VCR test: the domain check refuses the host before any request is made, so no exchange exists to record."""
         with pytest.raises(ValueError, match='is not in the allowed domains list'):
             await safe_download(f'http://{host}/', allow_local=True, allowed_domains=[entry])
 
     async def test_blocked_ip_entry_wins_over_an_allowed_spelling(self, mock_dns: AsyncMock) -> None:
+        """Not a VCR test: the domain check refuses the host before any request is made, so no exchange exists to record."""
         with pytest.raises(ValueError, match='is blocked'):
-            _check_domain('127.0.0.1', allowed_domains=['127.0.0.1'], blocked_domains=['127.1'])
+            await safe_download(
+                'http://127.0.0.1/', allow_local=True, allowed_domains=['127.0.0.1'], blocked_domains=['127.1']
+            )
 
     @pytest.mark.parametrize(
         ('entry', 'host'),
@@ -2294,7 +2295,11 @@ class TestSafeDownload:
         ],
     )
     def test_blocked_ip_entry_leaves_other_hosts_alone(self, entry: str, host: str) -> None:
-        """Entries and hosts that are not an IP address, or not a valid one, key as they did before."""
+        """Entries and hosts that are not an IP address, or not a valid one, key as they did before.
+
+        A unit test of `_check_domain` rather than a `safe_download` test: a host the check lets through goes on to
+        be resolved and fetched, which needs a full exchange that says nothing about the domain check.
+        """
         _check_domain(host, allowed_domains=None, blocked_domains=[entry])
 
     async def test_host_longer_than_a_dns_name_is_not_encoded(self, mock_dns: AsyncMock) -> None:
