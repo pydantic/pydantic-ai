@@ -119,7 +119,7 @@ class Agent37Sandbox(AbstractCapability[AgentDepsT]):
         )
 
     async def destroy(self, ref: WorkspaceRef) -> None:
-        """Permanently delete an instance. Return normally if it is already gone."""
+        """Delete an instance and end its billing. Return normally if it is already gone."""
         check_provider(ref, PROVIDER)
         await Agent37API(self.api_key, self.http_client).destroy(ref.id)
 

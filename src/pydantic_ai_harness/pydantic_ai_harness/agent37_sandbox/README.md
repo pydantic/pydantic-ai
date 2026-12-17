@@ -47,7 +47,7 @@ Store `result.workspace.ref` or continue from message history to reuse the insta
 
 ## Instance lifecycle
 
-An instance persists and can accrue charges after the run. When you are done, `await sandbox.destroy(ref)` permanently deletes it and its files.
+An instance persists and can accrue charges after the run. When you are done, `await sandbox.destroy(ref)` deletes it and ends its billing. Save any files you need before deletion. Agent37 keeps a recovery copy for seven days under its [privacy policy](https://www.agent37.com/privacy#data-retention).
 
 To tag newly created instances, pass `metadata`. To sleep when idle, pass `auto_sleep=True` and optionally set `idle_timeout_seconds`. An exec request can wake a sleeping instance. A manually stopped instance needs an explicit start in Agent37. To delete an instance after it stays asleep or stopped for a period, set `auto_delete_seconds`. These options apply at creation.
 

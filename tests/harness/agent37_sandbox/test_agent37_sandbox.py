@@ -4,6 +4,8 @@ import base64
 import shlex
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from functools import partial
+from importlib.util import find_spec
 from pathlib import Path
 
 import anyio
@@ -26,6 +28,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness import Agent37Sandbox, Agent37SandboxBackend, FileSystem, Shell
+from tests.clock_utils import LONG_TIMEOUT, Clock
 
 REF = WorkspaceRef(provider='agent37', id='ab12cd34ef')
 CWD = '/home/node/workspace'
@@ -47,6 +50,7 @@ class Agent37Wire:
         self.exec_responses: list[httpx2.Response | Exception] = []
         self.create_error: httpx2.RequestError | None = None
         self.create_response: httpx2.Response | None = None
+        self.get_response: httpx2.Response | None = None
         self.setup_response: httpx2.Response | None = None
         self.delete_response: httpx2.Response | None = None
         self.instance: str | None = None
@@ -75,7 +79,7 @@ class Agent37Wire:
                 self.instance = None
                 return httpx2.Response(200, json={'id': REF.id, 'deleted': True})
             assert request.method == 'GET'
-            return httpx2.Response(200, json={'id': REF.id, 'status': 'sleeping'})
+            return self.get_response or httpx2.Response(200, json={'id': REF.id, 'status': 'sleeping'})
         assert request.url == f'https://sandbox.agent37.app/v1/instances/{REF.id}/exec'
         assert request.method == 'POST'
         assert request.headers['X-Agent37-Key'] == 'control-secret'
@@ -112,7 +116,14 @@ class Agent37Wire:
 
 
 class TestAgent37Sandbox:
-    async def test_lazy_create_attach_and_destroy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize(
+        'anyio_backend',
+        [
+            'asyncio',
+            pytest.param('trio', marks=pytest.mark.skipif(find_spec('trio') is None, reason='trio is not installed')),
+        ],
+    )
+    async def test_lazy_create_attach_and_destroy(self, monkeypatch: pytest.MonkeyPatch, anyio_backend: str) -> None:
         monkeypatch.setenv('AGENT37_API_KEY', 'control-secret')
         wire = Agent37Wire()
         async with wire.client() as client:
@@ -216,6 +227,21 @@ class TestAgent37Sandbox:
             assert result.workspace.ref is None
             assert not wire.requests
 
+    async def test_default_http_client_is_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        wire = Agent37Wire()
+        opened: list[httpx2.AsyncClient] = []
+        default_client = partial(httpx2.AsyncClient, transport=httpx2.MockTransport(wire.handle))
+
+        def connect() -> httpx2.AsyncClient:
+            client = default_client()
+            opened.append(client)
+            return client
+
+        monkeypatch.setattr(httpx2, 'AsyncClient', connect)
+        sandbox = Agent37Sandbox(api_key='control-secret')
+        assert await sandbox.backend().working_dir() == CWD
+        assert [client.is_closed for client in opened] == [True, True]
+
     async def test_exec_preserves_argv_env_exit_and_streams(self) -> None:
         wire = Agent37Wire()
         wire.exec_responses = [exec_result('out\n', 'err\n', 7)]
@@ -294,6 +320,30 @@ class TestAgent37Sandbox:
             assert backend.ref == REF
             assert not wire.commands()
 
+    @pytest.mark.parametrize('ready', [True, False])
+    async def test_create_response_during_provisioning(self, monkeypatch: pytest.MonkeyPatch, ready: bool) -> None:
+        wire = Agent37Wire()
+        wire.create_response = httpx2.Response(200, json={'id': REF.id, 'status': 'provisioning'})
+        clock = Clock()
+        clock.install(monkeypatch)
+
+        async def sleep(seconds: float) -> None:
+            assert seconds == 1
+            if not ready:
+                clock.advance(121)
+                await anyio.sleep_forever()
+
+        monkeypatch.setattr(anyio, 'sleep', sleep)
+        async with wire.client() as client:
+            backend = Agent37Sandbox(api_key='control-secret', http_client=client).backend()
+            if ready:
+                assert await backend.working_dir() == CWD
+                assert [request.method for request in wire.requests] == ['POST', 'GET', 'POST']
+            else:
+                with pytest.raises(WorkspaceError, match='did not become ready'):
+                    await backend.working_dir()
+            assert backend.ref == REF
+
     @pytest.mark.parametrize(
         ('status', 'message'),
         [(401, 'rejected'), (402, 'funded'), (403, 'rejected'), (404, 'not found')],
@@ -319,6 +369,9 @@ class TestAgent37Sandbox:
             assert backend.ref is None
             wire.create_response = None
             await backend.working_dir()
+            wire.get_response = httpx2.Response(200, json={'id': 'other', 'status': 'running'})
+            with pytest.raises(WorkspaceError, match='invalid instance response'):
+                await sandbox.backend(REF).working_dir()
             wire.exec_responses = [httpx2.Response(200, json={'exit_code': True}), exec_result()]
             with pytest.raises(WorkspaceError, match='invalid command result'):
                 await backend.run(['true'])
@@ -370,6 +423,18 @@ class TestAgent37Sandbox:
         assert (error.value.stdout, error.value.stderr, error.value.limit) == ('part', 'warning', 512 * 1024)
         assert len(wire.commands()) == 2
 
+    async def test_oversized_exec_response_and_failed_stop(self, caplog: pytest.LogCaptureFixture) -> None:
+        wire = Agent37Wire()
+        wire.exec_responses = [
+            httpx2.Response(200, content=b'x' * (7 * 1024 * 1024)),
+            exec_result(stderr='supervisor has not started', exit_code=1),
+        ]
+        async with wire.client() as client:
+            backend = Agent37Sandbox(api_key='control-secret', http_client=client).backend()
+            with pytest.raises(WorkspaceError, match='oversized response'):
+                await backend.run(['true'])
+        assert 'Could not signal the command supervisor' in caplog.text
+
     async def test_cancel_sends_distinct_stop_request(self) -> None:
         wire = Agent37Wire()
         wire.exec_responses = [exec_result()]
@@ -384,6 +449,27 @@ class TestAgent37Sandbox:
         _, launch, stop = wire.commands()
         assert shlex.split(stop) == shlex.split(launch)[:5]
         assert backend.ref == REF
+
+    async def test_command_deadline_stops_foreground(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        wire = Agent37Wire()
+        wire.exec_responses = [exec_result()]
+        entered = anyio.Event()
+        wire.exec_entered = entered
+        clock = Clock()
+        clock.install(monkeypatch)
+        async with wire.client() as client:
+            backend = Agent37Sandbox(api_key='control-secret', http_client=client).backend()
+
+            async def command() -> None:
+                with pytest.raises(WorkspaceTimeoutError, match='command timed out'):
+                    await backend.run(['long-job'], timeout=LONG_TIMEOUT)
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(command)
+                await entered.wait()
+                clock.advance(LONG_TIMEOUT + 1)
+        _, launch, stop = wire.commands()
+        assert shlex.split(stop) == shlex.split(launch)[:5]
 
     async def test_key_and_ref_validation(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv('AGENT37_API_KEY', raising=False)
