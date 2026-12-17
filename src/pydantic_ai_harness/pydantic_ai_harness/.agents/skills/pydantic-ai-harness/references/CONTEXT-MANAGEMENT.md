@@ -190,11 +190,11 @@ It runs when a result is cleared (again on a later request when `min_clear_token
 `min_clear_fraction` drops a clear that reclaims too little), must be deterministic so the cache prefix stays stable, skips results
 whose `metadata` isn't `None` or a `dict`, and can't be set from an agent spec (strings only).
 `min_clear_tokens` skips clears too small to be worth a cache bust. `min_clear_fraction=0.25` (which `Coder`
-sets) makes a `'threshold'` request that another capability may serve (`request.capabilities is None`, or
-`request.fallback`) clear only when that reclaims a quarter of the history, and otherwise returns `None` so
+sets) makes a `'threshold'` request that another capability may serve (`request.capabilities is None`,
+`request.fallback`, or a scope that also names another capability) clear only when that reclaims a quarter of the history, and otherwise returns `None` so
 the next compaction capability, like a summarizer, compacts instead; with none after it, the request goes
 unserved. A threshold scoped to it alone, like `Coder`'s own 70% one, and other reasons clear as without
-it, but `Coder`'s request merged with an open threshold's is open, so the fraction applies there too. Past
+it, but `Coder`'s request merged with an open threshold's or a summarizer's own is handed on, so the fraction applies there too. Past
 90% of the model's known context window (as `CompactionThreshold` measures it) the fraction never applies
 and it clears whatever it can, so the history stays bounded; with a default `CompactionThreshold()` at
 85%, a small clear hands over between 85% and 90%. With an unknown window it applies at any size. Core `search_tools` /

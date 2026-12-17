@@ -3281,15 +3281,25 @@ class TestClearToolResults:
         assert _return_contents(result) == (['[tool result cleared]'] if clears else ['tiny'])
 
     @pytest.mark.parametrize(
-        ('fallback', 'clears'),
+        ('scope', 'fallback', 'clears'),
         [
-            pytest.param(False, True, id='scoped-without-fallback-clears'),
-            pytest.param(True, False, id='scoped-with-fallback-declines'),
+            pytest.param('self', False, True, id='scoped-without-fallback-clears'),
+            pytest.param('self', True, False, id='scoped-with-fallback-declines'),
+            pytest.param('wrapper', False, True, id='scoped-to-a-wrapper-of-it-clears'),
+            pytest.param('self-and-other', False, False, id='also-scoped-to-another-declines'),
         ],
     )
-    async def test_min_clear_fraction_on_a_threshold_scoped_to_it(self, fallback: bool, clears: bool):
-        """A threshold scoped to it without `fallback` has no one else to compact, so a small clear still clears."""
+    async def test_min_clear_fraction_on_a_threshold_scoped_to_it(self, scope: str, fallback: bool, clears: bool):
+        """A threshold scoped to it without `fallback` has no one else to compact, so a small clear still clears.
+
+        A request also scoped to another capability, like a summarizer's threshold merged with its own, is left to it.
+        """
         cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        scopes: dict[str, tuple[AbstractCapability[Any], ...]] = {
+            'self': (cap,),
+            'wrapper': (WrapperCapability(cap),),
+            'self-and-other': (cap, SlidingWindowCompaction()),
+        }
         model = TestModel()
         request = CompactionRequest(
             reason='threshold',
@@ -3297,7 +3307,7 @@ class TestClearToolResults:
             conversation_request=CompactionModelRequest(
                 model=model, settings=None, parameters=ModelRequestParameters()
             ),
-            capabilities=(cap,),
+            capabilities=scopes[scope],
             fallback=fallback,
         )
         result = await cap.compact_history(RunContext[None](deps=None, model=model, usage=RunUsage()), request)

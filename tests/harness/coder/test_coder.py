@@ -69,6 +69,7 @@ from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgents, TaskControl
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, wrapped_up_by
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._authority import untrusted
 from tests.harness._bundled_skills import shrink_bundled_skills_budget
 from tests.harness._strict_requests import PROVIDERS, capturing_model, strict_tools
@@ -1311,18 +1312,77 @@ async def test_coder_threshold_and_a_users_threshold_both_request(
     assert cleared_for == ['primary']
 
 
+_COMPACTS = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+
+
 @pytest.mark.parametrize(
     ('users_threshold', 'summarizer', 'input_tokens', 'oldest_result', 'handler'),
     [
-        pytest.param('tokens', True, 60_000, 'found', 'summarizing', id='open-threshold-small-clear-hands-over'),
-        pytest.param('tokens', True, 60_000, 'found ' * 10_000, 'clear_tool_results', id='open-threshold-large-clear'),
-        pytest.param(None, False, 145_000, 'found', 'clear_tool_results', id='coders-own-threshold-alone'),
-        pytest.param(None, True, 145_000, 'found', 'clear_tool_results', id='coders-own-threshold-with-summarizer'),
+        pytest.param(
+            'tokens', True, 60_000, 'found', 'summarizing', id='open-threshold-small-clear-hands-over', marks=_COMPACTS
+        ),
+        pytest.param(
+            'tokens',
+            True,
+            60_000,
+            'found ' * 10_000,
+            'clear_tool_results',
+            id='open-threshold-large-clear',
+            marks=_COMPACTS,
+        ),
+        pytest.param(
+            None, False, 145_000, 'found', 'clear_tool_results', id='coders-own-threshold-alone', marks=_COMPACTS
+        ),
+        pytest.param(
+            None,
+            True,
+            145_000,
+            'found',
+            'clear_tool_results',
+            id='coders-own-threshold-with-summarizer',
+            marks=_COMPACTS,
+        ),
+        pytest.param(
+            'summarizers',
+            True,
+            145_000,
+            'found',
+            'summarizing',
+            id='coders-own-and-summarizers-own-small-clear-hands-over',
+            marks=_COMPACTS,
+        ),
+        pytest.param(
+            'summarizers',
+            True,
+            185_000,
+            'found',
+            'clear_tool_results',
+            id='coders-own-and-summarizers-own-past-ceiling',
+            marks=_COMPACTS,
+        ),
         pytest.param('tokens', False, 60_000, 'found', None, id='open-threshold-alone-under-ceiling'),
         pytest.param('tokens', False, 145_000, 'found', None, id='open-threshold-alone-merged-under-ceiling'),
-        pytest.param('tokens', False, 185_000, 'found', 'clear_tool_results', id='open-threshold-alone-past-ceiling'),
-        pytest.param('default', True, 175_000, 'found', 'summarizing', id='default-threshold-under-ceiling'),
-        pytest.param('default', True, 185_000, 'found', 'clear_tool_results', id='default-threshold-past-ceiling'),
+        pytest.param(
+            'tokens',
+            False,
+            185_000,
+            'found',
+            'clear_tool_results',
+            id='open-threshold-alone-past-ceiling',
+            marks=_COMPACTS,
+        ),
+        pytest.param(
+            'default', True, 175_000, 'found', 'summarizing', id='default-threshold-under-ceiling', marks=_COMPACTS
+        ),
+        pytest.param(
+            'default',
+            True,
+            185_000,
+            'found',
+            'clear_tool_results',
+            id='default-threshold-past-ceiling',
+            marks=_COMPACTS,
+        ),
     ],
 )
 async def test_coder_clears_past_an_open_threshold_only_in_large_batches(
@@ -1340,7 +1400,8 @@ async def test_coder_clears_past_an_open_threshold_only_in_large_batches(
     Without one, nothing compacts, until the history passes 90% of the window: there a clear can't wait any longer,
     so it clears whatever it can, also when Coder's own 70% threshold was merged into the open one. Coder's own
     threshold alone is for its `ClearToolResults` alone, so nothing else would compact if it declined: past it, a small
-    clear still clears, with or without a summarizer.
+    clear still clears, with or without a summarizer, unless the summarizer's own threshold asks at the same time: the
+    merged request is for the summarizer too, so a small clear hands it over.
     """
 
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1358,14 +1419,20 @@ async def test_coder_clears_past_an_open_threshold_only_in_large_batches(
         return ModelResponse(parts=[TextPart('done')])
 
     # The summarizer is listed after `Coder`, so it only runs where Coder's `ClearToolResults` declines.
-    thresholds = {None: [], 'tokens': [CompactionThreshold(tokens=50_000)], 'default': [CompactionThreshold()]}
+    summarizing = SummarizingCompaction[object](FunctionModel(summarize), keep_messages=1)
+    thresholds = {
+        None: [],
+        'tokens': [CompactionThreshold(tokens=50_000)],
+        'default': [CompactionThreshold()],
+        'summarizers': [CompactionThreshold(tokens=50_000, capability=summarizing)],
+    }
     agent = Agent[object](
         FunctionModel(respond, profile=ModelProfile(context_window=200_000)),
         capabilities=[
             LocalWorkspace(tmp_path),
             *thresholds[users_threshold],
             Coder[object](repo_context=False),
-            *([SummarizingCompaction[object](FunctionModel(summarize), keep_messages=1)] if summarizer else []),
+            *([summarizing] if summarizer else []),
         ],
     )
 
