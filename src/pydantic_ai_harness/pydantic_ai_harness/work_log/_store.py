@@ -287,6 +287,18 @@ class _LogDirectory:
     """Digests of entries listed empty, which a crash between truncating and writing the file leaves: not written."""
 
 
+async def _list_seqs(workspace: Workspace, directory: _LogDirectory) -> dict[str, int]:
+    """`seq` by key digest of the entries in `directory`, noting those listed empty in `directory.empty`."""
+    seqs: dict[str, int] = {}
+    for entry in await workspace.list_dir(directory.path):
+        if (match := _ENTRY_FILE.fullmatch(entry.name)) is None:
+            continue
+        seqs[match[2]] = int(match[1])
+        if entry.size == 0:
+            directory.empty.add(match[2])
+    return seqs
+
+
 @dataclass
 class WorkspaceWorkLogStore:
     """One file per entry in the run's workspace, or in a workspace of its own.
@@ -362,12 +374,7 @@ class WorkspaceWorkLogStore:
             directory = await self._directory(workspace, log_id)
             seqs = directory.seqs
             if seqs is None:
-                seqs = directory.seqs = {}
-                for entry in await workspace.list_dir(directory.path):
-                    if (match := _ENTRY_FILE.fullmatch(entry.name)) is not None:
-                        seqs[match[2]] = int(match[1])
-                        if entry.size == 0:
-                            directory.empty.add(match[2])
+                seqs = directory.seqs = await _list_seqs(workspace, directory)
             if (seq := seqs.get(digest)) is None or digest in directory.empty:
                 seq = seq or len(seqs) + 1
                 name = f'{seq:08d}-{digest}.json'
