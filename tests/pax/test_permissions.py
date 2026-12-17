@@ -31,6 +31,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.exceptions import CallDeferred, SkipToolExecution
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -49,6 +50,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
+from pydantic_ai_harness.compaction import SummarizingCompaction, compact_now
 from pydantic_ai_harness.deny_unanswered import DEFAULT_MESSAGE, DenyUnanswered
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.permissions import (
@@ -99,6 +101,7 @@ from pydantic_ai_pax.runtime.permissions import (
     require_tool_approval,
     review_call,
     session_permissions,
+    unattended_only,
     wait_for_approval,
     without_interactive_handlers,
 )
@@ -107,6 +110,7 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.pax.function_models import streamed
 
 COMMAND = 'rm -rf doomed'
@@ -872,6 +876,94 @@ async def test_a_command_denied_earlier_in_the_run_asks_again_without_a_review(t
 
     assert [request.subject for request in asked] == ['ls doomed', 'ls doomed']
     assert len(reviews) == 1
+
+
+_COMPACTED = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+
+
+@pytest.mark.parametrize(
+    ('code_mode', 'compact', 'conversation', 'tool', 'command', 'expected'),
+    [
+        pytest.param(False, False, 'c', 'shell', 'preview draft', ['ask'], id='direct-history'),
+        pytest.param(True, False, 'c', 'shell', 'preview draft', ['ask'], id='cell-history'),
+        pytest.param(False, True, 'c', 'shell', 'preview draft', ['ask'], marks=_COMPACTED, id='direct-compacted'),
+        pytest.param(True, True, 'c', 'shell', 'preview draft', ['ask'], marks=_COMPACTED, id='cell-compacted'),
+        pytest.param(False, False, 'other', 'shell', 'preview draft', ['review', 'run'], id='other-conversation'),
+        pytest.param(False, True, 'c', 'other', 'preview draft', ['review', 'run'], marks=_COMPACTED, id='other-tool'),
+        pytest.param(
+            False, True, 'c', 'shell', 'preview notes', ['review', 'run'], marks=_COMPACTED, id='other-command'
+        ),
+    ],
+)
+async def test_auto_remembers_denied_commands_across_compaction(
+    code_mode: bool, compact: bool, conversation: str, tool: str, command: str, expected: list[str]
+) -> None:
+    """A retry of a denied command asks the user even when the reviewer would clear it."""
+    events: list[str] = []
+
+    async def deny(held: PermissionRequest) -> PermissionDecision:
+        events.append('ask')
+        return PermissionDecision(approved=False)
+
+    async def shell(command: str, timeout: int | None = None) -> str:
+        events.append('run')
+        return 'ran'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools:
+            answer = 'yes' if not events else 'no'
+            events.append('review')
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': answer})])
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[next(calls)])
+
+    permissions = session_permissions(lambda: 'auto', conversation_id=lambda: 'c')
+
+    def capabilities() -> list[AgentCapability[None]]:
+        handlers = [approval_handler(deny)]
+        granted = [*handlers, *unattended_only(permissions, handlers)]
+        sandbox = speculative_capabilities(SpeculationCounters(), granted, speculate=False) if code_mode else []
+        return [*granted, *sandbox]
+
+    if code_mode:
+        # Finish the cell so its return records the nested denial.
+        code = "try:\n    await shell(command='preview draft', timeout=5)\nexcept RuntimeError:\n    pass"
+        first = ToolCallPart('run_code', {'code': code})
+        retry = ToolCallPart('run_code', {'code': f'await {tool}(command={command!r})'})
+    else:
+        first = ToolCallPart('shell', {'command': 'preview draft', 'timeout': 5})
+        retry = ToolCallPart(tool, {'command': command})
+    calls = iter([first, retry])
+    metadata = {'code_arg_name': 'command', 'code_arg_language': 'shell'}
+    agent = Agent(
+        streamed(respond),
+        deps_type=type(None),
+        tools=[Tool(shell, metadata=metadata), Tool(shell, name='other', metadata=metadata)],
+    )
+    denied = await agent.run('preview', capabilities=capabilities(), conversation_id='c')
+    assert events == ['review', 'ask']
+    history = denied.all_messages()
+    [returned] = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    if code_mode:
+        assert returned.tool_name == 'run_code' and returned.outcome == 'success'
+        [returned] = returned.metadata['tool_returns'].values()
+    assert returned.tool_name == 'shell' and returned.outcome == 'denied'
+    if compact:
+        history = await compact_now(
+            SummarizingCompaction(keep_messages=1), history, model=TestModel(custom_output_text='Done')
+        )
+        parts = [part for message in history for part in message.parts]
+        assert any(isinstance(part, CompactionPart) for part in parts)
+        assert not any(isinstance(part, ToolReturnPart) for part in parts)
+
+    await agent.run(
+        'retry',
+        capabilities=capabilities(),
+        message_history=history if conversation == 'c' else None,
+        conversation_id=conversation,
+    )
+    assert events[2:] == expected
 
 
 @dataclass
