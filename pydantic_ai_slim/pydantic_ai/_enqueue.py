@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, TypeAl
 from pydantic import Discriminator, Field
 
 from ._appended_messages import append_to_history
-from ._capability_parts import operator_voice_lookalike
+from ._capability_parts import demote_operator_lookalike_state, operator_voice_lookalike
 from ._framing import resembles_frame
 from ._utils import fill_run_metadata, is_str_dict
 from ._uuid import uuid7
@@ -117,7 +117,7 @@ respond to.
 """
 
 
-def _build_enqueue_messages(items: Sequence[EnqueueContent]) -> list[ModelMessage]:
+def _build_enqueue_messages(items: Sequence[EnqueueContent], *, stated: bool = False) -> list[ModelMessage]:
     """Assemble enqueue items into a list of [`ModelMessage`][pydantic_ai.messages.ModelMessage]s.
 
     Adjacent [`UserContent`][pydantic_ai.messages.UserContent] items are gathered into one
@@ -173,16 +173,22 @@ def _build_enqueue_messages(items: Sequence[EnqueueContent]) -> list[ModelMessag
         else:
             content.append(item)
     flush_request()
-    _check_operator_voice(messages)
+    _check_operator_voice(messages, stated=stated)
     return messages
 
 
-def _check_operator_voice(messages: Sequence[ModelMessage]) -> None:
-    """Raise if a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] would say something that looks like a framework frame in the application's voice."""
+def _check_operator_voice(messages: Sequence[ModelMessage], *, stated: bool) -> None:
+    """Raise if a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] would say something that looks like a framework frame in the application's voice.
+
+    A `StatePart` a capability enqueues (`stated`) is checked once it's stamped with the capability's authority instead,
+    and stated as data with no authority, as one its `get_state()` returns is.
+    """
     for message in messages:
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
+            if stated and isinstance(part, StatePart):
+                continue
             if isinstance(part, CapabilityPart) and operator_voice_lookalike(part):
                 raise UserError(
                     f"Capability part {part.kind!r} speaks in the application's voice, but its content contains "
@@ -304,7 +310,9 @@ def _stamped(part: CapabilityPart, capability_id: str, ceiling: Authority) -> Ca
         source = OperatorSource() if ceiling == 'operator' else CapabilitySource(capability_id, authority=ceiling)
     elif _lower_authority(source.authority, ceiling) != source.authority:
         source = CapabilitySource(capability_id, authority=ceiling)
-    return replace(part, capability_id=part.capability_id or capability_id, source=source)
+    stamped = replace(part, capability_id=part.capability_id or capability_id, source=source)
+    # Checked once the part has the authority it's sent at: a `StatePart` without a source only gets it here.
+    return demote_operator_lookalike_state(stamped, capability_id) if isinstance(stamped, StatePart) else stamped
 
 
 def hand_built_capability_speech(messages: Sequence[ModelMessage]) -> str | None:
@@ -393,7 +401,7 @@ class PendingMessage:
                 since the agent needs a request to respond to, or if content placed `'before_prompt'`
                 is anything but data capability parts.
         """
-        messages = _build_enqueue_messages(content)
+        messages = _build_enqueue_messages(content, stated=_stated)
         if not messages:
             return None
         if not isinstance(messages[-1], ModelRequest):
