@@ -7418,7 +7418,8 @@ def _keep_loaded_state_across_response_compaction(
     which would put a request between the response's tool calls and their results, or after a final answer. A no-op
     once recorded. Returns the records ahead of `delivered`, the loads already on `request`: a discovery's reveal
     right after a `CapabilityLoadDeltaPart` would pass for what that load revealed. The capability parts that must
-    survive compaction it dropped go on `request` too, ahead of the records.
+    survive compaction it dropped go on `request` too, ahead of the records, unless a newer part of the same key is
+    on its way: on `request` already, or queued `'asap'`, which this step delivers once hooks run.
     """
     history = ctx.state.message_history
     index = latest_compaction_index(history)
@@ -7441,7 +7442,17 @@ def _keep_loaded_state_across_response_compaction(
     ]
     surviving = [
         part
-        for message in keep_surviving_parts(history[:index], history, kept_from=len(history))
+        for message in keep_surviving_parts(
+            history[:index],
+            history,
+            kept_from=len(history),
+            upcoming=[
+                message
+                for pending in list(ctx.state.pending_messages)
+                if pending.priority == 'asap'
+                for message in pending.messages
+            ],
+        )
         if isinstance(message, _messages.ModelRequest) and id(message) not in existing
         for part in message.parts
     ]

@@ -258,22 +258,34 @@ def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
 
 
 def keep_surviving_parts(
-    original: Sequence[ModelMessage], compacted: list[ModelMessage], *, kept_from: int
+    original: Sequence[ModelMessage],
+    compacted: list[ModelMessage],
+    *,
+    kept_from: int,
+    upcoming: Sequence[ModelMessage] = (),
 ) -> list[ModelMessage]:
     """Add again each capability part that must survive compaction that *compacted* dropped from *original*.
 
     Such a part is the latest of its kind for its key, as its kind's `keep_latest_by` policy says, in *original*'s
     post-compaction window. It's dropped when no capability part with its `record_id` is in *compacted*'s, and then
-    it's added again as stored, in a request of its own where the load records go. A no-op when nothing was dropped,
+    it's added again as stored, in a request of its own where the load records go. Unless *compacted*'s window already
+    holds a part of its key created as late or later, such as a fresher state or a redacted replacement a
+    `compact_history` hook wrote: that one supersedes it. So does one in *upcoming*, the messages on their way into
+    that window, such as what a tool enqueued for the request being prepared. A no-op when nothing was dropped,
     including on its own result.
     """
-    kept = {
-        part.record_id
-        for message in post_compaction_window(compacted)
-        for part in message.parts
-        if isinstance(part, CapabilityPart)
-    }
-    dropped = [part for part in _surviving_parts(original) if part.record_id not in kept]
+    window = post_compaction_window(compacted)
+    kept = {part.record_id for message in window for part in message.parts if isinstance(part, CapabilityPart)}
+    newest = {part._compaction_survival_key(): part for part in _surviving_parts([*window, *upcoming])}  # pyright: ignore[reportPrivateUsage]
+    dropped = [
+        part
+        for part in _surviving_parts(original)
+        if part.record_id not in kept
+        and not (
+            (superseding := newest.get(part._compaction_survival_key())) is not None  # pyright: ignore[reportPrivateUsage]
+            and (superseding.timestamp, superseding.record_id) >= (part.timestamp, part.record_id)
+        )
+    ]
     if not dropped:
         return compacted
     index = _insert_index(compacted, kept_from)

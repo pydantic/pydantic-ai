@@ -3871,3 +3871,99 @@ async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_olde
     )
 
     assert _capability_contents(second.all_messages()) == ['a v2']
+
+
+def _after_the_compaction(messages: Sequence[ModelMessage]) -> Sequence[ModelMessage]:
+    """The messages from the latest one holding a `CompactionPart` on."""
+    [*_, compacted_at] = (
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, CompactionPart) for part in message.parts)
+    )
+    return messages[compacted_at:]
+
+
+def _supersede_board_a(content: str) -> CompactionBuilder:
+    """A hook that summarizes the history and writes a part of its own for board `a`, as a redaction would."""
+
+    def build(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), ModelRequest(parts=[_board('a', content)]), request.messages[-1]],
+            part=part,
+            handler='supersede',
+        )
+
+    return build
+
+
+async def test_a_fresher_part_from_the_hook_is_not_preceded_by_the_one_it_supersedes():
+    """A compaction that writes a newer part of a key keeps it the only one; only the other keys are added again."""
+    seen: list[list[ModelMessage]] = []
+    agent = Agent(seen_by(seen), capabilities=[RequestOnce(), Returns(_supersede_board_a('a fresh'))])
+    result = await agent.run('three', message_history=_board_history())
+
+    assert _capability_contents(result.all_messages()) == ['b v2', 'a fresh']
+    [sent] = seen
+    assert 'a fresh' in repr(sent) and 'b v2' in repr(sent)
+    assert 'a v2' not in repr(sent)
+
+
+async def test_a_redacted_part_from_the_hook_keeps_the_original_out():
+    """The original of a part a compaction replaced with a redacted one is neither sent nor stored again."""
+    seen: list[list[ModelMessage]] = []
+    agent = Agent(seen_by(seen), capabilities=[RequestOnce(), Returns(_supersede_board_a('[redacted]'))])
+    result = await agent.run('three', message_history=_board_history())
+
+    assert _capability_contents(result.all_messages()) == ['b v2', '[redacted]']
+    [sent] = seen
+    assert 'a v2' not in repr(sent) and 'a v1' not in repr(sent)
+
+
+async def test_a_newer_part_after_an_in_request_provider_compaction_is_not_preceded_by_an_older_one():
+    """A tool that writes a newer part of a key on the request after the compaction response keeps it the only one."""
+
+    def get_forecast(ctx: RunContext[None], city: str) -> str:
+        if city == 'Paris':
+            ctx.enqueue(_board('a', 'a fresh'))
+        return f'Sunny in {city}'
+
+    forecaster = Capability[None](
+        id='weather',
+        description='Weather forecasts.',
+        instructions='Weather runbook.',
+        tools=[Tool(get_forecast, name='get_forecast')],
+        defer_loading=True,
+    )
+    provider = _InRequestCompaction(then_calls=2)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[forecaster])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('before'), _board('a', 'a v1'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    messages = (await agent.run('hi', message_history=history)).all_messages()
+
+    assert _capability_contents(_after_the_compaction(messages)) == ['a fresh']
+    sent = repr(_after_the_compaction(provider.sent[-1]))
+    assert 'a fresh' in sent and 'a v2' not in sent
+
+
+@pytest.mark.parametrize('answers', [True, False])
+async def test_resuming_on_an_in_request_compaction_response_restores_the_latest_part(answers: bool):
+    """A history that ends on the compaction response adds the latest part again on the next run."""
+    provider = _InRequestCompaction(answers=answers, then_calls=0)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    before: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('before'), _board('a', 'a v1'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    history = (await agent.run('hi', message_history=before)).all_messages()[:6]
+    assert isinstance(history[-1], ModelResponse) and isinstance(history[-1].parts[0], CompactionPart)
+    assert _capability_contents(_after_the_compaction(history)) == []
+
+    resumed = len(provider.offered)
+
+    result = await agent.run('again' if answers else None, message_history=history)
+
+    assert _capability_contents(_after_the_compaction(result.all_messages())) == ['a v2']
+    assert 'a v2' in repr(_after_the_compaction(provider.sent[resumed]))
