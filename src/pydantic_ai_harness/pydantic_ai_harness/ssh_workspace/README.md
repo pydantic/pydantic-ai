@@ -105,7 +105,7 @@ Passwords aren't supported. `ssh` runs with `BatchMode=yes`, so a host that asks
 
 ## Telemetry
 
-`SSHWorkspace` emits no spans of its own. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` (`ssh`) and `pydantic_ai.workspace.id` (the host and directory) on the agent run span, and each command or file operation runs inside its tool call's span.
+`SSHWorkspace` emits no spans of its own. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` (`ssh`) and `pydantic_ai.workspace.id` (the host and directory) on the agent run span, and each command or file operation is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under its tool call's span.
 
 ## API reference
 

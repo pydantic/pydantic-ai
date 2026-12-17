@@ -1242,6 +1242,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_in_flight',  # runtime-only registry holding live tasks; `ctx.in_flight` raises inside an activity
         '_durable_operations',  # workflow-side callables cannot cross the activity boundary; worker dispatch is pre-registered
         '_run_capabilities_by_id',  # live per-run capability instances are recovered from the worker agent instead
+        '_capability_resolutions',  # what binding and `for_run` replaced, read only by the workflow-side run span
         '_output_submitter',  # live view of the workflow's graph state; output can only be submitted from workflow code
         'workspace',  # live facade cannot cross the activity boundary; only a concrete ref is optionally carried
         'network',  # the egress proxy carries credentials, so only its fingerprint crosses; the worker rebuilds it from the agent's capabilities
@@ -1250,6 +1251,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_dispatched_tool_name',  # names a tool in the workflow-side `tool_manager`, which an activity doesn't have
         '_dispatched_capability',  # the workflow-side capability that owned that tool
         '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
+        '_enclosing_runs',  # live contexts of the runs this one was started in; a run in an activity starts afresh
         '_tool_call',  # read only where the workflow dispatches the call, as `args_as_sent`
     }
     carried_only_when_set = {

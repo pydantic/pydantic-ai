@@ -397,6 +397,7 @@ How a handler that takes a token waits depends on where the run executes. A hand
 | [AWS Lambda durable functions](../harness/aws-lambda.md#approvals) | A Lambda callback; resolve it with `SendDurableExecutionCallbackSuccess` |
 | [Absurd](../harness/absurd.md#waiting-for-approvals-and-answers) | An Absurd event; resolve the token with `resolve_external_event` from `pydantic_ai_harness.absurd`, which emits it |
 | [Prefect](../harness/prefect.md#waiting-for-approvals-and-answers) | Polling the Prefect API in the flow's process; resolve the token with `resolve_external_event` from `pydantic_ai.durable_exec.prefect`, which stores it as a flow run input |
+| [Hatchet](../durable_execution/hatchet.md#waiting-for-approvals-and-answers) | A Hatchet event the durable task waits for; resolve the token with `resolve_external_event` from `pydantic_ai.durable_exec.hatchet`, which pushes it |
 | [Azure Durable Task](../harness/azure-durable-task.md#waiting-for-approvals-and-answers) | An Azure Durable Task external event; resolve the token with `resolve_external_event` from `pydantic_ai_harness.azure_durable_task`, which raises it |
 | Other durable engines | Not supported yet: the engine refuses the wait, so a call that needs an answer fails the run with a `UserError`. Use a handler without a token, or end the run with `DeferredToolRequests` output instead |
 

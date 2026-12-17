@@ -431,8 +431,10 @@ compacted history, and retention may delete older ones.
 
 `from_spec(backend='file')` and `from_spec(backend='sqlite')` default to
 `.pydantic-ai-harness/step-persistence` and
-`.pydantic-ai-harness/step-persistence.db`, which `FileSystem`'s default
-read-only patterns cover (see its [security
+`.pydantic-ai-harness/step-persistence.db`, relative to the agent process's
+current directory on the machine running the agent, not in the workspace. When
+a local workspace shares that directory, `FileSystem`'s default read-only
+patterns cover it (see its [security
 model](https://pydantic.dev/docs/ai/harness/filesystem/#security-model));
 `Shell` can still write there. It is git-ignored only once another harness
 capability has created `.pydantic-ai-harness/.gitignore`. A store at the old

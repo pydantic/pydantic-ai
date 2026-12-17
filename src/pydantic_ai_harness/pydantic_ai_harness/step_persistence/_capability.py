@@ -249,8 +249,10 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         non-durability or data written somewhere unexpected.
 
         `directory` and `database` default to `.pydantic-ai-harness/step-persistence`
-        and `.pydantic-ai-harness/step-persistence.db`, which `FileSystem`'s default
-        read-only patterns cover (`Shell` can still write there). A store at the old
+        and `.pydantic-ai-harness/step-persistence.db`, relative to the agent process's
+        current directory on the machine running the agent, not in the workspace. When a
+        local workspace shares that directory, `FileSystem`'s default read-only patterns
+        cover it (`Shell` can still write there). A store at the old
         `.step-persistence` or `.step-persistence.db` default is still used while the
         new one does not exist.
 

@@ -463,6 +463,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
     _run_capabilities_by_id: dict[str, AbstractCapability[Any]] | None = field(default=None, repr=False)
     """Per-run capability instances used for durable recovery, for internal use only."""
 
+    _capability_resolutions: Mapping[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = field(
+        default_factory=lambda: {}, repr=False
+    )
+    """What binding and `for_run` replaced each configured capability with, for the agent run span; internal only."""
+
     _output_submitter: OutputSubmitter | None = field(default=None, repr=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -645,6 +650,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     The `execute_tool` span of the tool call a durable unit's context belongs to, carried in from the dispatching
     process, where the span is bound for the call instead. Read through `RunInstrumentation.tool_call_span`.
+    """
+
+    _enclosing_runs: tuple[RunContext[Any], ...] = field(default=(), repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The contexts of the agent runs this run was started in, outermost first, such as the run whose capability started
+    this one for a summary or a review. Their capabilities' `resolve_model_settings` add to this run's model requests
+    too. Not carried into a durable unit: a run started there is started in the unit's context.
     """
 
     _permission_layers: _PermissionLayers = field(default_factory=_PermissionLayers, repr=False, compare=False)
@@ -1977,6 +1990,49 @@ def get_current_run_context() -> RunContext[Any] | None:
         The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` outside an agent run.
     """
     return _CURRENT_RUN_CONTEXT.get()
+
+
+_TOOL_FUNCTION_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
+    'pydantic_ai.tool_function_run_context',
+    default=None,
+)
+"""The run context that was current when the running tool function was called, if any; see `current_enclosing_runs`."""
+
+
+def current_enclosing_runs() -> tuple[RunContext[Any], ...]:
+    """The contexts of the runs a run started now is started in, outermost first: the current one and its own.
+
+    A run a tool function starts, such as a sub-agent it delegates to, is started in none of them: it may send its
+    requests to another model or provider, which a credential the enclosing runs' capabilities add must not reach.
+    """
+    current = _CURRENT_RUN_CONTEXT.get()
+    if current is None or _in_tool_function(current, _TOOL_FUNCTION_RUN_CONTEXT.get()):
+        return ()
+    return (*current._enclosing_runs, current)  # pyright: ignore[reportPrivateUsage]
+
+
+def _in_tool_function(current: RunContext[Any], marked: RunContext[Any] | None) -> bool:
+    """Whether `current` is the context of the tool call `marked` marks, or a copy of it, as a durable unit makes."""
+    if marked is None:
+        return False
+    return current is marked or (
+        current.run_id is not None and (current.run_id, current.tool_call_id) == (marked.run_id, marked.tool_call_id)
+    )
+
+
+@contextmanager
+def tool_function_scope() -> Generator[None]:
+    """Mark the current run context as the one a tool function is called in, for `current_enclosing_runs`.
+
+    Restored by setting the previous value rather than with a `reset` token: an abandoned tool coroutine is closed
+    in whatever `Context` collects it, where a token from the call's own `Context` raises.
+    """
+    previous = _TOOL_FUNCTION_RUN_CONTEXT.get()
+    _TOOL_FUNCTION_RUN_CONTEXT.set(_CURRENT_RUN_CONTEXT.get())
+    try:
+        yield
+    finally:
+        _TOOL_FUNCTION_RUN_CONTEXT.set(previous)
 
 
 _GUARDED_TOOL_CALL: ContextVar[RunContext[Any] | None] = ContextVar('_GUARDED_TOOL_CALL', default=None)

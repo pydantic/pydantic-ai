@@ -151,6 +151,12 @@ _CLOUD_METADATA_IPV6: frozenset[ipaddress.IPv6Address] = frozenset(
         'fd00:ec2::23',  # AWS EKS Pod Identity Agent IPv6
         'fd20:ce::254',  # GCP IPv6 (IPv6-only instances)
         'fd00:42::42',  # Scaleway IPv6
+        # Oracle Cloud, IPv6-only VNICs: https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/gettingmetadata.htm
+        'fd00:c1::a9fe:a9fe',
+        # Akamai (Linode): https://techdocs.akamai.com/cloud-computing/docs/access-the-metadata-service-api
+        'fd00:a9fe:a9fe::1',
+        # OpenStack Nova: https://docs.openstack.org/nova/latest/user/metadata.html
+        'fe80::a9fe:a9fe',
     )
 )
 
