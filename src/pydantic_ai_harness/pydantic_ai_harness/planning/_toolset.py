@@ -12,7 +12,6 @@ import anyio
 from pydantic import BaseModel
 
 from pydantic_ai.framing import register_tag, wrap
-from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolFuncContext
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 from pydantic_ai_harness._run_capability import find_run_capability
@@ -164,18 +163,6 @@ def frame_plan_text(plan: str) -> str:
     framing tag is escaped as `&lt;`.
     """
     return wrap(_PLAN_REMINDER_TAG, f'\n{plan}\n')
-
-
-class _PlanReply(str):
-    """A plan tool's reply that ends with the plan it left, so `call_tool` can mark that plan in the tool return."""
-
-    plan: str
-
-    def __new__(cls, message: str, items: list[PlanItem], suffix: str = '') -> _PlanReply:
-        plan = framed_plan(items)
-        reply = super().__new__(cls, f'{message}\n\n{plan}{suffix}')
-        reply.plan = plan
-        return reply
 
 
 def find_item(items: list[PlanItem], item_id: str) -> PlanItem | None:
@@ -417,8 +404,6 @@ class PlanStoreOperations(Generic[AgentDepsT]):
     add_item: Callable[[RunContext[AgentDepsT], PlanItem], Awaitable[PlanItem]]
     update_item: Callable[[RunContext[AgentDepsT], str, PlanItemUpdate], Awaitable[PlanItem | None]]
     remove_item: Callable[[RunContext[AgentDepsT], str], Awaitable[bool]]
-    plan_calls: Callable[[RunContext[AgentDepsT]], set[str]]
-    """The ids of the run's plan tool calls that are running or replied with the plan."""
 
 
 @dataclass(frozen=True)
@@ -525,7 +510,7 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
-        """Run the tool, marking the plan a plan-changing tool returns so `Planning` can find it in the history.
+        """Run the tool, taking turns with the run's and the store's other plan tool calls.
 
         Plan tools write back changes built from an earlier read, so calls from the same run, and calls on the
         same store, take turns: two running at once could each overwrite the other's change. A run's calls take
@@ -533,29 +518,15 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
         store is resolved once for the call, so each durable operation it makes uses that store.
         """
         store = await resolve_run_store(ctx, self._capability, self)
-        # Tracked from the start, as a background call can change the store before its reply arrives.
-        call_id = ctx.tool_call_id
-        calls = set[str]() if self._operations is None else self._operations.plan_calls(ctx)
-        if call_id is not None:
-            calls.add(call_id)
-        result: Any = None
-        try:
-            # Always the run's turn first, so two calls can't each hold the lock the other waits for.
-            async with self._turn(('run', ctx.run_id)), self._turn(('store', id(store))):
-                if self._operations is None:
-                    result = await super().call_tool(name, tool_args, ctx, tool)
-                else:
-                    token = _TOOL_CALL_STORE.set(store)
-                    try:
-                        result = await super().call_tool(name, tool_args, ctx, tool)
-                    finally:
-                        _TOOL_CALL_STORE.reset(token)
-        finally:
-            if call_id is not None and not isinstance(result, _PlanReply):
-                calls.discard(call_id)
-        if isinstance(result, _PlanReply):
-            return ToolReturn(str(result), metadata={'origin': PLAN_ORIGIN, 'plan': result.plan})
-        return result
+        # Always the run's turn first, so two calls can't each hold the lock the other waits for.
+        async with self._turn(('run', ctx.run_id)), self._turn(('store', id(store))):
+            if self._operations is None:
+                return await super().call_tool(name, tool_args, ctx, tool)
+            token = _TOOL_CALL_STORE.set(store)
+            try:
+                return await super().call_tool(name, tool_args, ctx, tool)
+            finally:
+                _TOOL_CALL_STORE.reset(token)
 
     @asynccontextmanager
     async def _turn(self, key: tuple[str, object]) -> AsyncGenerator[None]:
@@ -568,14 +539,11 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
                 del self._locks[key]
 
     def _plan_reply(self, message: str, items: list[PlanItem], suffix: str = '', *, bare_plan: bool = False) -> str:
-        """A plan-changing tool's reply: ending with the framed plan when `Planning` shows the model its plan.
+        """A plan-changing tool's reply: the message, as `Planning` states the plan it left before the next request.
 
-        With `inject=False`, the reply doesn't carry the plan: it's the message, with the bare checklist after it for
-        `write_plan` (`bare_plan`).
+        With `inject=False`, the plan isn't stated, so `write_plan` (`bare_plan`) replies with the bare checklist too.
         """
-        if self._capability.inject:
-            return _PlanReply(message, items, suffix)
-        if bare_plan:
+        if bare_plan and not self._capability.inject:
             return f'{message}\n\n{render_plan(items)}{suffix}'
         return f'{message}{suffix}'
 

@@ -14,15 +14,14 @@ description: "Give a Pydantic AI agent a todo list it plans and updates itself, 
 ```mermaid
 flowchart TB
     accTitle: Planning: a task list the model keeps up to date
-    accDescr: The model calls the Planning tools write_plan, add_task and update_task_status, which read and write a PlanStore in memory, SQLite, Postgres or Redis. After each change, a plan_reminder block with the whole plan as a checklist reaches the model in the conversation. Before each request, the plan from the PlanStore also goes into a plan_reminder block if the model can't see it.
+    accDescr: The model calls the Planning tools write_plan, add_task and update_task_status, which read and write a PlanStore in memory, SQLite, Postgres or Redis. Before each request, Planning states the plan from the PlanStore as a plan block with the whole plan as a checklist, which reaches the model in the conversation when it changed.
     model(["model"])
     tools["Planning()<br/>write_plan, add_task,<br/>update_task_status"]:::capability
     store[("PlanStore<br/>in memory, SQLite,<br/>Postgres or Redis")]:::external
-    reminder["&lt;plan_reminder&gt;<br/>the whole plan<br/>as a checklist"]:::capability
+    reminder["&lt;plan&gt;<br/>the whole plan<br/>as a checklist"]:::capability
     model -->|"tool call"| tools
     tools <-->|"reads, writes"| store
-    tools -->|"after each change"| reminder
-    store -.->|"before each request,<br/>if the model can't see it"| reminder
+    store -->|"before each request,<br/>when it changed"| reminder
     reminder -->|"in the conversation"| model
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
@@ -34,19 +33,11 @@ Long agentic runs drift: the model loses track of what it set out to do and what
 
 ## The solution
 
-Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask`, and `set_dependency`) appends the full plan as a checklist in a `<plan_reminder>` tag to its tool result. Because the plan is model-written text, it stays on the tool-result channel rather than in system voice, and tags in step text are escaped so they cannot close the frame or speak as the system. A fixed note in `Planning`'s instructions tells the model that the latest `<plan_reminder>` tag holds its current plan, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
+Before each model request, `Planning` reads the plan from its store and states it as a `PlanState` (from `pydantic_ai_harness.planning`), [state](../capabilities/custom.md#state) holding the whole plan as a checklist in a `<plan>` tag. The framework records it only when the plan changed since the model last received it: after a plan tool changed it, the plan goes on the request carrying that tool's result, sent as a change when that's shorter (when only steps' statuses changed, the steps whose status changed), and a request that changes nothing adds nothing. The plan tools reply with a short confirmation, such as `Plan updated: 3 step(s).`. Because the plan is model-written text, it's data on the user channel, never in system voice, with a note in the application's voice that the agent wrote it; text in step names that looks like a framing tag gets a further note saying so. A fixed note in `Planning`'s instructions tells the model that the latest `<plan>` tag holds its current plan, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
 
-In a normal tool loop, the latest plan is already in the conversation and `Planning` adds nothing to the request. The cached prefix holds turn over turn, and on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) earlier reasoning stays valid.
+The history only grows, so the cached prefix holds turn over turn, and on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) earlier reasoning stays valid. The plan is stated again in full after a compaction, in a run that starts with a plan the history doesn't hold, such as an executor reading from a shared store, and after code outside the plan tools updated the store. If the plan is emptied after the model has seen one, the statement is withdrawn, so the stale plan does not read as current. Read the current plan with `PlanState.current(messages, 'plan')`; histories from earlier releases hold `PlanReminderPart`s and plan tool results that end with the plan, which still load.
 
-Before each model request, `Planning` checks whether the model can still see the current plan from its store. When it cannot, `Planning` records the plan on the user channel as a `PlanReminderPart` (from `pydantic_ai_harness.planning`) in the same `<plan_reminder>` tag:
-
-- after compaction removed or cleared (`ClearToolResults`) the plan tools' results;
-- at the start of a run whose history has no plan tool results, such as an executor reading from a shared store;
-- after code outside the plan tools updated the store.
-
-In a request that holds the user's prompt, `PlanReminderPart` goes [before the prompt](../message-history.md#placing-context-before-the-prompt) so the question comes last; in a tool loop it goes after the tool results. It goes out with a note in the application's voice stating that the agent wrote it rather than the user, and compaction distinguishes it from user messages. If code outside the plan tools empties the plan after the model has seen one, `Planning` records `No plan yet.` once so the stale plan does not read as current.
-
-Pass a custom `guidance` to replace the tool guidance while keeping the plan note, or `inject=False` to drop the note, the `PlanReminderPart` record, and the framed plan in tool results (`write_plan` still replies with the bare checklist, the other tools with just their message).
+Pass a custom `guidance` to replace the tool guidance while keeping the plan note, or `inject=False` to drop the note and the statement (`write_plan` then replies with the bare checklist, the other tools with just their message).
 
 ## Usage
 
@@ -149,7 +140,7 @@ The planner's read-only discipline is a property of how you configure that agent
 
 ## Telemetry
 
-`Planning` emits no spans of its own. Each plan tool is a tool call in core's tool spans. Plan changes made through its tools are typed capability events, below, and before each model request it reads the plan store and adds the plan as a `plan_reminder` block when the model can't see it, which shows in the `chat` span's messages. It makes no model or network calls of its own.
+`Planning` emits no spans of its own. Each plan tool is a tool call in core's tool spans. Plan changes made through its tools are typed capability events, below, and before each model request it reads the plan store and states the plan as a `<plan>` block when it changed, which shows in the `chat` span's messages. It makes no model or network calls of its own.
 
 ### Events
 
@@ -181,11 +172,11 @@ Addressing steps by mutable integer index (insert/remove/reorder) is error-prone
 
 ## Prompt caching
 
-The system prompt and instructions carry only the static guidance and the note on the plan's tag. The plan reaches the model in the plan tools' results, or in a part `Planning` records when the latest plan isn't visible; both are appended to the history, so the cached prefix stays valid. With `inject=True`, a tool that changes the plan returns a `ToolReturn` with `metadata` when called through the agent, and a plain string when you call the `PlanningToolset` method directly; the read tools and refusals return plain strings.
+The system prompt and instructions carry only the static guidance and the note on the plan's tag. The plan reaches the model as a `PlanState` statement, appended to the history only when it changed, so the cached prefix stays valid. On a model without mid-conversation system messages, such as Anthropic's, the statement's note is an inline system block, and the first one adds the framework's preamble on those blocks to the system prompt, so the cached prefix moves once per conversation. The plan tools return plain strings.
 
-`Planning` doesn't place a cache breakpoint of its own. Turn on caching for your model (for example `anthropic_cache` or `anthropic_cache_messages`, `bedrock_cache_messages`, or `openrouter_cache_messages`), and the breakpoints it places cover the plan tools' results with the rest of the history. The tag was `<plan-reminder>` in earlier releases; update any prompt or parser that names the old spelling.
+`Planning` doesn't place a cache breakpoint of its own. Turn on caching for your model (for example `anthropic_cache` or `anthropic_cache_messages`, `bedrock_cache_messages`, or `openrouter_cache_messages`), and the breakpoints it places cover the plan statements with the rest of the history. The tag was `<plan_reminder>`, and before that `<plan-reminder>`, in earlier releases; update any prompt or parser that names an old spelling.
 
-With a [UI adapter](../ui/overview.md#trust-model-for-client-submitted-messages), history that goes through the client may lose the metadata that marks a plan tool's result (AG-UI drops it), and leaves out the plan records `Planning` made, which are capability parts. Then when the client sends that history back, `Planning` records the plan on the next request. Keep history on the server when that matters.
+With a [UI adapter](../ui/overview.md#trust-model-for-client-submitted-messages), history that goes through the client leaves out the plan statements, which are capability parts. Then when the client sends that history back, the plan is stated again in full on the next request. Keep history on the server when that matters.
 
 ## Durable execution
 
@@ -254,3 +245,5 @@ There is no connection-string convenience (`create_storage(backend=...)` is gone
 ## API reference
 
 ::: pydantic_ai_harness.planning.Planning
+
+::: pydantic_ai_harness.planning.PlanState
