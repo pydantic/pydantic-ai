@@ -78,7 +78,7 @@ from ._framing import (
     model_visible_name_error,
 )
 from ._instrumentation import serialize_any, tool_result_otel_value
-from ._media_types import MEDIA_TYPE_EXTENSIONS, guess_media_type
+from ._media_types import MEDIA_TYPE_EXTENSIONS, guess_media_type, media_type_for_file_name
 from ._utils import generate_tool_call_id as _generate_tool_call_id, now_utc as _now_utc
 from ._uuid import uuid7
 from ._warnings import PydanticAIDeprecationWarning
@@ -862,11 +862,7 @@ class BinaryContent:
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f'File not found: {path}')
-        media_type = guess_media_type(path)
-        if media_type is None:
-            media_type = 'application/octet-stream'
-
-        return cls.narrow_type(cls(data=path.read_bytes(), media_type=media_type))
+        return cls.narrow_type(cls(data=path.read_bytes(), media_type=media_type_for_file_name(path)))
 
     @pydantic.computed_field
     @property
