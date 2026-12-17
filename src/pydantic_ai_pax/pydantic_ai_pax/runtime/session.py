@@ -258,8 +258,8 @@ class SessionStepStore(SqliteStepStore):
     and dropped rather than failing the tool call or the turn. Resume then uses an earlier checkpoint.
     """
 
-    async def register_run(self, record: RunRecord) -> None:
-        await _unless_locked('run', super().register_run(record))
+    async def _write_run(self, record: RunRecord, *, admit: bool) -> None:
+        await _unless_locked('run', super()._write_run(record, admit=admit))
 
     async def append_event(self, event: StepEvent) -> None:
         await _unless_locked('step event', super().append_event(event))

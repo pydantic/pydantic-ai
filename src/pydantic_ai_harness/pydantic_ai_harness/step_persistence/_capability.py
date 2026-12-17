@@ -38,7 +38,7 @@ from pydantic_ai_harness.step_persistence._store import (
     InMemoryStepStore,
     SqliteStepStore,
     StepStore,
-    register_run,
+    admit_run,
 )
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
@@ -383,7 +383,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     ) -> None:
         existing = await self.store.get_run(run_id=run_id)
         if existing is None:
-            existing = await register_run(
+            existing = await admit_run(
                 self.store,
                 RunRecord(
                     run_id=run_id,

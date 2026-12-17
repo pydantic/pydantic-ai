@@ -339,6 +339,8 @@ async def set_label(ctx: RunContext[Deps], issue: int, label: str) -> str:
 
 All implement the async `StepStore` protocol. File and SQLite I/O runs through `anyio.to_thread`, so hooks never block the event loop; Mongo and Postgres are natively async.
 
+With built-in SQLite registration, `StepPersistence` atomically admits one registration per run ID. A retry of that registration can proceed, and a competing registration with the same run ID raises `ValueError`. Direct `SqliteStepStore.register_run()` calls still raise `sqlite3.IntegrityError` on duplicates. Custom stores and overrides of `register_run()` own their concurrency behavior.
+
 `FileStepStore` validates `run_id` against `[A-Za-z0-9_.-]{1,200}` and rejects `..` to prevent path traversal; still sanitize user-controlled IDs.
 
 ### What `MongoStepStore` creates on first write

@@ -444,6 +444,13 @@ capability has created `.pydantic-ai-harness/.gitignore`. A store at the old
 `.step-persistence` or `.step-persistence.db` default stays in use until the new
 one exists.
 
+With built-in SQLite registration, `StepPersistence` atomically admits one
+registration per run ID. A retry of that registration can proceed, and a
+competing registration with the same run ID raises `ValueError`. Direct
+`SqliteStepStore.register_run()` calls still raise `sqlite3.IntegrityError` on
+duplicates. Custom stores and overrides of `register_run()` own their
+concurrency behavior.
+
 All implement the async `StepStore` protocol. File and SQLite I/O runs through
 `anyio.to_thread`, so hooks never block the event loop; Mongo and Postgres are
 natively async.

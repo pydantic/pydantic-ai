@@ -16,10 +16,10 @@ import logging
 import sqlite3
 import threading
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Concatenate, ParamSpec
+from typing import Any, Concatenate, Literal, ParamSpec
 
 import anyio
 import anyio.to_thread
@@ -107,38 +107,76 @@ class TestSqliteStepStoreProtocol:
         assert fetched.metadata == {'k': 'v'}
 
     async def test_register_duplicate_run_raises(self, tmp_path: Path) -> None:
-        store = SqliteStepStore(database=tmp_path / 'runs.db')
-        await store.register_run(RunRecord(run_id='r1'))
-        with pytest.raises(sqlite3.IntegrityError):
-            await store.register_run(RunRecord(run_id='r1'))
+        with closing(sqlite3.connect(tmp_path / 'runs.db', isolation_level=None, check_same_thread=False)) as conn:
+            store = SqliteStepStore(connection=conn, media_store=None)
+            assert await store.get_run(run_id='r1') is None
+            conn.executescript(
+                """
+                CREATE TABLE run_audit (run_id TEXT);
+                CREATE TRIGGER record_run BEFORE INSERT ON runs
+                BEGIN
+                    INSERT INTO run_audit VALUES (NEW.run_id);
+                END;
+                """
+            )
 
-    async def test_agent_registration_preserves_direct_insert_in_another_store(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+            def deny_savepoint(action: int, *_: object) -> int:
+                return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_SAVEPOINT else sqlite3.SQLITE_OK
+
+            conn.set_authorizer(deny_savepoint)
+            await store.register_run(RunRecord(run_id='r1'))
+            conn.execute('DELETE FROM run_audit')
+            with pytest.raises(sqlite3.IntegrityError) as exc:
+                await store.register_run(RunRecord(run_id='r1'))
+            assert type(exc.value) is sqlite3.IntegrityError
+            assert exc.value.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY
+            assert conn.execute('SELECT * FROM run_audit').fetchall() == []
+
+    @pytest.mark.parametrize('override', ['class', 'instance'])
+    async def test_agent_registration_calls_public_override(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: Literal['class', 'instance']
     ) -> None:
-        store = SqliteStepStore(database=tmp_path / 'runs.db')
         other_store = SqliteStepStore(database=tmp_path / 'other.db')
         original = RunRecord(run_id='r1', conversation_id='other')
         await other_store.register_run(original)
-        register = store.register_run
+        calls: list[RunRecord] = []
 
-        async def register_with_separate_store(record: RunRecord) -> None:
+        async def register_in_other_store(record: RunRecord) -> None:
+            calls.append(record)
             with pytest.raises(sqlite3.IntegrityError):
                 await other_store.register_run(record)
-            await register(record)
 
-        monkeypatch.setattr(store, 'register_run', register_with_separate_store)
+        class ForwardingStore(SqliteStepStore):
+            async def register_run(self, record: RunRecord) -> None:
+                await register_in_other_store(record)
+                await super().register_run(record)
+
+        if override == 'class':
+            store = ForwardingStore(database=tmp_path / 'runs.db')
+        else:
+            store = SqliteStepStore(database=tmp_path / 'runs.db')
+            register = store.register_run
+
+            async def register_override(record: RunRecord) -> None:
+                await register_in_other_store(record)
+                await register(record)
+
+            monkeypatch.setattr(store, 'register_run', register_override)
         agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r1')])
 
         await agent.run('register a run', conversation_id='primary')
 
         record = await store.get_run(run_id='r1')
         assert record is not None and record.conversation_id == 'primary'
+        assert calls == [record]
         assert await other_store.get_run(run_id='r1') == original
 
-    @pytest.mark.parametrize(
-        ('sql', 'constraint'),
-        [
-            pytest.param(
+    async def test_registration_preserves_integrity_error_from_another_table(self, tmp_path: Path) -> None:
+        database = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=database)
+        assert await store.get_run(run_id='fresh') is None
+        with closing(sqlite3.connect(database)) as conn:
+            conn.executescript(
                 """
                 CREATE TABLE run_audit (audit_id TEXT PRIMARY KEY);
                 INSERT INTO run_audit VALUES ('existing');
@@ -146,33 +184,11 @@ class TestSqliteStepStoreProtocol:
                 BEGIN
                     INSERT INTO run_audit VALUES ('existing');
                 END;
-                """,
-                r'run_audit\.audit_id',
-                id='other-table',
-            ),
-            pytest.param(
                 """
-                CREATE TRIGGER rewrite_run_id AFTER INSERT ON runs
-                BEGIN
-                    UPDATE runs SET run_id = 'existing' WHERE run_id = NEW.run_id;
-                END;
-                """,
-                r'runs\.run_id',
-                id='other-value',
-            ),
-        ],
-    )
-    async def test_register_run_preserves_other_integrity_errors(
-        self, tmp_path: Path, sql: str, constraint: str
-    ) -> None:
-        database = tmp_path / 'runs.db'
-        store = SqliteStepStore(database=database)
-        await store.register_run(RunRecord(run_id='existing'))
-        with closing(sqlite3.connect(database)) as conn:
-            conn.executescript(sql)
+            )
 
         agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='fresh')])
-        with pytest.raises(sqlite3.IntegrityError, match=constraint):
+        with pytest.raises(sqlite3.IntegrityError, match=r'run_audit\.audit_id'):
             await agent.run('register a run')
         assert await store.get_run(run_id='fresh') is None
 
@@ -193,17 +209,17 @@ class TestSqliteStepStoreProtocol:
                 """
             )
 
-        register = store.register_run
+        write_run = getattr(store, '_write_run')
         winner = RunRecord(run_id='fresh', conversation_id='winner')
 
-        async def overlapping_registration(record: RunRecord) -> None:
+        async def overlapping_registration(record: RunRecord, *, admit: bool) -> None:
             try:
-                await register(record)
+                await write_run(record, admit=admit)
             except sqlite3.IntegrityError:
                 await SqliteStepStore(database=database).register_run(winner)
                 raise
 
-        monkeypatch.setattr(store, 'register_run', overlapping_registration)
+        monkeypatch.setattr(store, '_write_run', overlapping_registration)
         agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='fresh')])
         with pytest.raises(sqlite3.IntegrityError, match=r'runs\.run_id'):
             await agent.run('register a run', conversation_id='loser')
@@ -223,15 +239,45 @@ class TestSqliteStepStoreProtocol:
             async def stale_read(*, run_id: str) -> RunRecord | None:
                 return None
 
+            statements: list[str] = []
+            conn.set_trace_callback(statements.append)
             with monkeypatch.context() as patch:
                 patch.setattr(store, 'get_run', stale_read)
                 with pytest.raises(ValueError, match=r"run_id 'r1' is already in the store"):
                     await agent.run('duplicate registration')
 
+            assert 'RELEASE step_store' in statements
+            assert 'ROLLBACK TO step_store' not in statements
             assert conn.in_transaction
             assert await store.get_run(run_id='r1') is not None
             conn.rollback()
             assert await store.get_run(run_id='r1') is None
+
+    @pytest.mark.parametrize('isolation_level', [None, 'DEFERRED'])
+    async def test_idle_caller_reports_existing_run_without_write_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolation_level: Literal['DEFERRED'] | None
+    ) -> None:
+        database = tmp_path / 'runs.db'
+        with (
+            closing(
+                sqlite3.connect(database, isolation_level=isolation_level, check_same_thread=False, timeout=0)
+            ) as conn,
+            closing(sqlite3.connect(database, isolation_level=None)) as writer,
+        ):
+            conn.execute('PRAGMA journal_mode=WAL')
+            store = SqliteStepStore(connection=conn, media_store=None)
+            await store.register_run(RunRecord(run_id='r1'))
+            conn.commit()
+            writer.execute('BEGIN IMMEDIATE')
+
+            async def stale_read(*, run_id: str) -> RunRecord | None:
+                return None
+
+            monkeypatch.setattr(store, 'get_run', stale_read)
+            agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r1')])
+            with pytest.raises(ValueError, match=r"run_id 'r1' is already in the store"):
+                await agent.run('duplicate registration')
+            assert not conn.in_transaction
 
     async def test_concurrent_registration_preserves_winner_on_a_shared_connection(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -286,20 +332,20 @@ class TestSqliteStepStoreProtocol:
                 monkeypatch.setattr(store, '_registration_lock', ObservedLock(lock), raising=False)
             conn.execute('BEGIN')
             loser_read_empty = anyio.Event()
-            winner_register = winner_store.register_run
-            loser_register = loser_store.register_run
+            winner_write = getattr(winner_store, '_write_run')
+            loser_write = getattr(loser_store, '_write_run')
 
-            async def register_winner(record: RunRecord) -> None:
+            async def register_winner(record: RunRecord, *, admit: bool) -> None:
                 await loser_read_empty.wait()
-                await winner_register(record)
+                await winner_write(record, admit=admit)
 
-            async def register_loser(record: RunRecord) -> None:
+            async def register_loser(record: RunRecord, *, admit: bool) -> None:
                 loser_read_empty.set()
                 assert await anyio.to_thread.run_sync(winner_releasing.wait, READINESS_WAIT_TIMEOUT)
-                await loser_register(record)
+                await loser_write(record, admit=admit)
 
-            monkeypatch.setattr(winner_store, 'register_run', register_winner)
-            monkeypatch.setattr(loser_store, 'register_run', register_loser)
+            monkeypatch.setattr(winner_store, '_write_run', register_winner)
+            monkeypatch.setattr(loser_store, '_write_run', register_loser)
 
             async def run_winner() -> None:
                 agent: Agent[None, str] = Agent(
@@ -324,45 +370,63 @@ class TestSqliteStepStoreProtocol:
             conn.rollback()
             assert await winner_store.get_run(run_id='r1') is None
 
-    async def test_agent_registration_preserves_trigger_rollback_error(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('action', ['IGNORE', "ROLLBACK, 'registration rejected'"])
+    async def test_agent_registration_preserves_trigger_outcome(self, tmp_path: Path, action: str) -> None:
         database = tmp_path / 'runs.db'
         with closing(sqlite3.connect(database, check_same_thread=False)) as conn:
             store = SqliteStepStore(connection=conn)
             assert await store.get_run(run_id='r1') is None
             conn.executescript(
-                """
-                CREATE TRIGGER reject_run AFTER INSERT ON runs
+                f"""
+                CREATE TRIGGER reject_run BEFORE INSERT ON runs
                 BEGIN
-                    SELECT RAISE(ROLLBACK, 'registration rejected');
+                    SELECT RAISE({action});
                 END;
                 """
             )
             agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r1')])
 
-            with pytest.raises(sqlite3.IntegrityError, match='registration rejected'):
+            expect = (
+                nullcontext()
+                if action == 'IGNORE'
+                else pytest.raises(sqlite3.IntegrityError, match='registration rejected')
+            )
+            with expect:
                 await agent.run('register a run')
+            assert await store.get_run(run_id='r1') is None
 
     async def test_run_id_conflict_survives_deletion_of_the_winner(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         database = tmp_path / 'runs.db'
         store = SqliteStepStore(database=database)
-        register = store.register_run
+        write_run = getattr(store, '_write_run')
         competing_store = SqliteStepStore(database=database)
+        assert await store.get_run(run_id='r1') is None
+        with closing(sqlite3.connect(database)) as conn:
+            conn.executescript(
+                """
+                CREATE TRIGGER reject_duplicate BEFORE INSERT ON runs
+                WHEN EXISTS (SELECT 1 FROM runs WHERE run_id = NEW.run_id)
+                BEGIN
+                    SELECT RAISE(ABORT, 'duplicate reached the insert trigger');
+                END;
+                """
+            )
 
         def delete_winner(run_id: str) -> None:
             with closing(sqlite3.connect(database)) as conn, conn:
                 conn.execute('DELETE FROM runs WHERE run_id = ?', (run_id,))
 
-        async def register_and_remove_winner(record: RunRecord) -> None:
+        async def register_and_remove_winner(record: RunRecord, *, admit: bool) -> None:
             await competing_store.register_run(RunRecord(run_id=record.run_id, conversation_id='winner'))
             try:
-                await register(record)
-            except (sqlite3.IntegrityError, ValueError):
+                await write_run(record, admit=admit)
+            except ValueError:
                 await anyio.to_thread.run_sync(delete_winner, record.run_id)
                 raise
 
-        monkeypatch.setattr(store, 'register_run', register_and_remove_winner)
+        monkeypatch.setattr(store, '_write_run', register_and_remove_winner)
         agent: Agent[None, str] = Agent(TestModel(), capabilities=[StepPersistence(store=store, run_id='r1')])
         with pytest.raises(ValueError, match=r"run_id 'r1' is already in the store"):
             await agent.run('register a run')
