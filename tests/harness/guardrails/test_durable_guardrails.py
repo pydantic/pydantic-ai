@@ -349,7 +349,8 @@ async def test_a_deliberate_plain_data_replacement_is_not_rebuilt() -> None:
 
 
 async def test_a_carried_guard_error_does_not_outlive_its_run() -> None:
-    def refuse(prompt: str) -> bool:
+    # A worker thread can still hold a sync guard's error after the run ends (#18571).
+    async def refuse(prompt: str) -> bool:
         raise InputBlocked('no')
 
     agent = Agent(FunctionModel(_respond), capabilities=[InputGuardrail(guard=refuse)])
@@ -358,10 +359,6 @@ async def test_a_carried_guard_error_does_not_outlive_its_run() -> None:
         await agent.run('go')
     except InputBlocked as error:
         error_ref = weakref.ref(error)
-    # The guard runs in a task, which the loop holds until it has run the task's done callbacks, scheduled when the
-    # task finished. Yield once so it runs them before collecting: otherwise whether the error is still alive depends
-    # on scheduling (#18571).
-    await anyio.sleep(0)
     gc.collect()
 
     assert error_ref is not None and error_ref() is None
