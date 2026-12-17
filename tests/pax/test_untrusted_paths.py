@@ -438,7 +438,10 @@ def _links_to_a_share(monkeypatch: pytest.MonkeyPatch, link: Path) -> list[str]:
 def test_workspace_path_authority_does_not_follow_a_windows_link_to_a_network_share(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Resolving `vendor` or an agent workspace entry through a Windows link to a share must not connect to it."""
+    """Resolving `vendor` or an agent workspace entry through a Windows link to a share must not connect to it.
+
+    No VCR: local path logic with no model request, on a fake Windows `os`, as CI cannot link to a network share.
+    """
     folder = tmp_path / 'repo'
     folder.mkdir()
     vendor = folder.resolve() / 'vendor'
@@ -463,7 +466,10 @@ def test_workspace_path_authority_does_not_follow_a_windows_link_to_a_network_sh
 async def test_judging_a_skill_command_does_not_follow_a_windows_link_to_a_network_share(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A lowered `vendor` linking to a share is not followed when judging a personal skill's authority."""
+    """A lowered `vendor` linking to a share is not followed when judging a personal skill's authority.
+
+    No VCR: local path logic with no model request, on a fake Windows `os`, as CI cannot link to a network share.
+    """
     repository = (tmp_path / 'repo').resolve()
     repository.mkdir()
     vendor = repository / 'vendor'
