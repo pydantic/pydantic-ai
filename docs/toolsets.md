@@ -608,7 +608,7 @@ _(This example is complete, it can be run "as is")_
 
 A tool definition's text (its description, and every description, title and example in its parameter and return JSON schemas) reaches the model as the application's own. When a toolset builds its definitions from data its operator doesn't control, such as an [MCP server](capabilities/mcp.md), that text carries someone else's authority, so [`ToolDefinition.description_authority`][pydantic_ai.tools.ToolDefinition.description_authority] records who wrote it: `'operator'` by default, and `'user'` or `'none'` for a source below it. A toolset built from data sets it from its source; a tool defined in code stays `'operator'`.
 
-It only goes down. Wrappers such as `prefixed()` and `filtered()` keep it, and a [`prepare`](#preparing-tool-definitions) function can lower it but not raise it: a higher value it returns is reset to the level the definition came in with.
+It only goes down. Wrappers such as `prefixed()` and `filtered()` keep it, and a [`prepare`](#preparing-tool-definitions) function can lower it but not raise it: a higher value it returns is reset to the level the definition came in with. A custom wrapper that builds a fresh `ToolDefinition` must copy `description_authority` itself, or the new definition defaults to `'operator'`.
 
 Where a toolset's definitions are below `'operator'`, Pydantic AI doesn't put them in the model's tool list. It offers that toolset's tools through one gate tool, whose own description is the framework's, and states the tools' names, descriptions and schemas in the conversation as data at their authority, with the gate tool's name and the toolset's namespace, restating them when they change.
 

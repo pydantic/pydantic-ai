@@ -881,6 +881,24 @@ async def test_the_gate_passes_operator_tools_through_without_resolving_supersed
     assert await gate.catalogs(ctx) == []
 
 
+async def test_reading_the_catalogs_before_the_steps_collection_raises_rather_than_stating_stale_ones() -> None:
+    """A real error, not an `assert`, so `python -O` can't turn it into the previous step's catalogs."""
+
+    def stamp_toolset_id(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [replace(td, toolset_id='docs') for td in tool_defs]
+
+    gate: DefinitionGate[None] = DefinitionGate(docs_toolset('none').prepared(stamp_toolset_id))
+    ctx = run_context()
+    with pytest.raises(RuntimeError, match='before its tools were collected'):
+        await gate.catalogs(ctx)
+
+    await gate.get_tools(ctx)
+    assert [group.name for group, _, _ in await gate.catalogs(ctx)] == ['docs']
+
+    with pytest.raises(RuntimeError, match=r'read at step 1 before its tools were collected for that step'):
+        await gate.catalogs(replace(ctx, run_step=1))
+
+
 async def test_a_below_operator_local_fallback_is_not_offered_beside_its_native_tool() -> None:
     """A fallback steps aside for its native tool per model, which a catalog in history can't, so the gate leaves it out.
 
