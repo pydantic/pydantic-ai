@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from typing import Any, ClassVar, Concatenate, Literal, ParamSpec, Protocol, TypeVar, cast
 
 import anyio
+from opentelemetry.trace import Span
 from opentelemetry.util.types import AttributeValue
 from typing_extensions import get_protocol_members
 
@@ -74,28 +75,54 @@ def _argument(args: tuple[Any, ...], kwargs: Mapping[str, Any], position: int, n
     return args[position] if len(args) > position else kwargs.get(name)
 
 
-async def _call_content(
-    workspace: Workspace, operation: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]
-) -> dict[str, AttributeValue]:
-    """What a call asked for, from its own arguments: the command it gave or the path it named.
+def _command_content(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> dict[str, AttributeValue]:
+    """The command a `run` call gave, as it gave it.
 
     Read at the outermost layer, before any wrapper rewrites it: a sandbox wrapper can add `env` to the argv it
     passes on (`BubblewrapWorkspace` adds `--setenv NAME VALUE`), and `env` is never recorded.
     """
-    try:
-        if operation == 'run':
-            command = _argument(args, kwargs, 0, 'command')
-            # Semantic conventions: `process.command_line` is the command as one string, set only when it is one;
-            # an argv is `process.command_args`, never joined into a line just for telemetry.
-            if isinstance(command, str):
-                return {'process.command_line': command}
-            return {'process.command_args': tuple(command)}
-        path = _argument(args, kwargs, 0, 'src' if operation in ('move', 'copy') else 'path')
-        # `file.path` is the full path, so a relative one is resolved as the call itself resolves it.
-        return {'file.path': await workspace.resolve(path)}
-    except Exception:
-        # A malformed argument fails the call itself, with its own error: telemetry records nothing for it.
-        return {}
+    command = _argument(args, kwargs, 0, 'command')
+    # Semantic conventions: `process.command_line` is the command as one string, set only when it is one; an argv is
+    # `process.command_args`, never joined into a line just for telemetry.
+    if isinstance(command, str):
+        return {'process.command_line': command}
+    return {'process.command_args': tuple(command)}
+
+
+def _call_content(
+    workspace: Workspace, operation: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]
+) -> tuple[dict[str, AttributeValue], str | None]:
+    """What a call asked for, from its own arguments: the span's content, and a relative path to record later."""
+    if operation == 'run':
+        return _command_content(args, kwargs), None
+    path = _argument(args, kwargs, 0, 'src' if operation in ('move', 'copy') else 'path')
+    if workspace._is_absolute(path):  # pyright: ignore[reportPrivateUsage]
+        # `file.path` is the full path the call asks the backend for: a file method normalizes it as text, while
+        # `realpath` keeps `..` as written, to climb from a symlink's target.
+        return {'file.path': path if operation == 'realpath' else workspace.paths.normpath(path)}, None
+    return {}, path
+
+
+async def _record_relative_path(span: Span, workspace: Workspace, operation: str, path: str | None) -> None:
+    """Record a relative `path` as `file.path`, resolved: only once the backend has answered the call.
+
+    Resolving asks the backend for its working directory, which can start a sandbox: the call has done that already,
+    while a call a wrapper refused never reached the backend, and records no relative path.
+    """
+    if path is not None:
+        with suppress(Exception):  # Telemetry never changes the call's outcome.
+            if operation == 'realpath':
+                full_path = workspace.paths.join(await workspace.working_dir(), path)
+            else:
+                full_path = await workspace.resolve(path)
+            span.set_attribute('file.path', full_path)
+
+
+def _record_result(span: Span, result: object) -> None:
+    if isinstance(result, CommandResult):
+        span.set_attribute('process.exit.code', result.exit_code)
+    elif isinstance(result, bytes):
+        span.set_attribute('file.size', len(result))
 
 
 async def _call_in_span(
@@ -107,24 +134,24 @@ async def _call_in_span(
     kwargs: Mapping[str, Any],
 ) -> _R:
     """Make `call`, a call to `operation` with `args` and `kwargs`, inside its `workspace {operation}` span."""
+    content, relative_path = (
+        _call_content(workspace, operation, args, kwargs) if core_span_records_content(run) else ({}, None)
+    )
     token = _IN_TRACED_CALL.set(True)
     try:
-        # Inside the flag: a wrapper's `resolve` can make calls of its own, which add no spans.
-        content = await _call_content(workspace, operation, args, kwargs) if core_span_records_content(run) else {}
         with open_core_span(run, f'workspace {operation}', content=content) as span:
             if operation == 'write_bytes' and isinstance(data := _argument(args, kwargs, 1, 'data'), bytes):
                 span.set_attribute('file.size', len(data))
             try:
                 result = await call()
-                if isinstance(result, CommandResult):
-                    span.set_attribute('process.exit.code', result.exit_code)
-                elif isinstance(result, bytes):
-                    span.set_attribute('file.size', len(result))
+                await _record_relative_path(span, workspace, operation, relative_path)
+                _record_result(span, result)
                 return result
             except FileNotFoundError as error:
                 # A missing file is an answer, often to a probe for a file that may not exist, not a failure: it
                 # leaves the status unset, like a non-zero exit code. Raised once the span ends.
                 span.set_attribute('error.type', 'FileNotFoundError')
+                await _record_relative_path(span, workspace, operation, relative_path)
                 missing = error
             finally:
                 # Read at the end: a sandbox backend creates its environment, and gets its ref, on its first call.

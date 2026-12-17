@@ -74,7 +74,7 @@ def file_agent(capabilities: Sequence[AbstractCapability[object]] = ()) -> Agent
         await ctx.workspace.copy('docs/notes.txt', 'docs/copy.txt')
         await ctx.workspace.move('docs/copy.txt', 'docs/moved.txt')
         await ctx.workspace.list_dir('docs')
-        await ctx.workspace.realpath('docs')
+        await ctx.workspace.realpath('docs/..')
         assert not await ctx.workspace.exists('missing.txt')
         await ctx.workspace.remove('docs')
         result = await ctx.workspace.run(['sh', '-c', 'exit 3'])
@@ -98,7 +98,7 @@ async def test_operations_are_traced(tmp_path: Path, instrumented: Instrumented)
             {'name': 'workspace copy', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'},
             {'name': 'workspace move', 'status': 'UNSET', 'file.path': '<root>/docs/copy.txt'},
             {'name': 'workspace list_dir', 'status': 'UNSET', 'file.path': '<root>/docs'},
-            {'name': 'workspace realpath', 'status': 'UNSET', 'file.path': '<root>/docs'},
+            {'name': 'workspace realpath', 'status': 'UNSET', 'file.path': '<root>/docs/..'},
             {'name': 'workspace exists', 'status': 'UNSET', 'file.path': '<root>/missing.txt'},
             {'name': 'workspace remove', 'status': 'UNSET', 'file.path': '<root>/docs'},
             {
@@ -212,12 +212,18 @@ async def test_a_failed_call_is_an_error_without_its_message(tmp_path: Path, ins
 class _UnreachableWorkingDir(LocalWorkspaceBackend):
     """A backend that can't find its working directory, as a sandbox that fails to start."""
 
+    asked = 0
+
     async def working_dir(self) -> str:
+        self.asked += 1
         raise ConnectionError('sandbox did not start')
 
 
 async def test_a_call_that_fails_before_the_backend_is_one_span(tmp_path: Path, instrumented: Instrumented) -> None:
-    """A call a wrapper refuses, and one whose path can't be resolved, are each one span with the error."""
+    """A call a wrapper refuses, and one whose path can't be resolved, are each one span with the error.
+
+    Recording a relative path never reaches the backend for a call that didn't: a refusal asks it nothing.
+    """
     instrumentation, exporter = instrumented(True)
     agent = Agent(TestModel(call_tools=['fail']), capabilities=[instrumentation])
 
@@ -225,11 +231,15 @@ async def test_a_call_that_fails_before_the_backend_is_one_span(tmp_path: Path, 
     async def fail(ctx: RunContext[object]) -> str:
         with pytest.raises(WorkspaceReadOnlyError):
             await ctx.workspace.write_text(str(tmp_path / 'notes.txt'), 'data')
+        with pytest.raises(WorkspaceReadOnlyError):
+            await ctx.workspace.remove('notes.txt')
+        assert backend.asked == 0
         with pytest.raises(ConnectionError):
             await ctx.workspace.read_bytes('notes.txt')
         return 'failed'
 
-    await agent.run('go', workspace=ReadOnlyWorkspace(Workspace(_UnreachableWorkingDir(tmp_path))))
+    backend = _UnreachableWorkingDir(tmp_path)
+    await agent.run('go', workspace=ReadOnlyWorkspace(Workspace(backend)))
 
     # The path is left out when it can't be resolved: the call itself fails the same way.
     assert workspace_spans(exporter, tmp_path) == snapshot(
@@ -239,6 +249,11 @@ async def test_a_call_that_fails_before_the_backend_is_one_span(tmp_path: Path, 
                 'status': 'ERROR',
                 'file.path': '<root>/notes.txt',
                 'file.size': 4,
+                'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceReadOnlyError',
+            },
+            {
+                'name': 'workspace remove',
+                'status': 'ERROR',
                 'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceReadOnlyError',
             },
             {'name': 'workspace read_bytes', 'status': 'ERROR', 'error.type': 'ConnectionError'},
