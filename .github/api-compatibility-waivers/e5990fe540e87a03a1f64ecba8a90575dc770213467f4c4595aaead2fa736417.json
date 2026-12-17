@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "Harness 1.0 removes the 0.x deprecation shims (#12997): `pydantic_ai_harness.compaction._manual`, compact_now(tokenizer): Parameter was removed. The ignored argument emitted a `HarnessDeprecationWarning` since v2.81.0 (#16582); the span measures with the strategy's own `tokenizer`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15602"
+}

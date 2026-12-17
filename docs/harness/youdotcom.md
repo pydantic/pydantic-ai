@@ -100,7 +100,6 @@ page exceeds the cap the output ends with a
 `[... page text truncated at N characters]` marker. The number of results is
 limited the same way: `max_results` is sent to You.com, and applied again to
 the response that comes back.
-`num_results` is the deprecated name of `max_results` and still works, with a warning.
 
 A `web_search` query that matches nothing is a valid answer, not an error: the
 tool returns `No results found for {query!r}.`. Other failures reach the model
@@ -140,8 +139,8 @@ an error when you create the capability.
 Every tool returns a
 [`ToolReturn`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#advanced-tool-returns).
 Its `return_value` is the text the model sees, with a `Sources:` block added
-when the tool has citations. Its `metadata['sources']` holds the same sources
-as `YouSource` records (`{'url': ..., 'title': ...}`). `web_search` also puts
+when the tool has citations. Its `metadata['sources']` holds those with an
+absolute `http`/`https` URL as `YouSource` records (`{'url': ..., 'title': ...}`). `web_search` also puts
 the response's `search_uuid` and `latency` in metadata, for tracing. The model
 does not see metadata: your application reads it from the `ToolReturnPart` in
 the message history, so you can show citations without parsing any text:
@@ -259,7 +258,7 @@ exceed: it waits up to `timeout_ms`, 600 seconds by default. Give the tool calls
 longer with
 `TemporalDurability(toolset_activity_config={'you_research': ActivityConfig(...)})`,
 keyed by the capability's `id`,
-as in [Temporal timeouts](../durable_execution/temporal.md#harness-command-timeouts).
+as in [Temporal timeouts](temporal.md#harness-command-timeouts).
 
 The records are named after the capability's `id`, which defaults to
 `you_search` for `YouSearch` and `you_research` for `YouResearch`, so durable
@@ -303,14 +302,16 @@ To use the provider's search where there is one and You.com's elsewhere, either:
   You.com's `web_search` instead, so the filter still holds: on Gemini, whose
   native search takes no domain filters, setting either list means You.com
   searches.
-- Or pass You.com's search as the fallback of core `WebSearch`, to configure the
-  native search with `WebSearch`'s own options:
+- Or pass You.com's search and page reader as the fallbacks of core `WebSearch` and
+  `WebFetch`, to configure the native tools with their own options; the model
+  then sees `web_search` and `web_fetch` on every model:
 
   ```python
-  from pydantic_ai.capabilities import WebSearch
+  from pydantic_ai.capabilities import WebFetch, WebSearch
   from pydantic_ai_harness.youdotcom import YouSearch
 
-  WebSearch(local=YouSearch(max_results=10).web_search_tool())
+  search = YouSearch(max_results=10)
+  capabilities = [WebSearch(local=search.web_search_tool()), WebFetch(local=search.web_fetch_tool())]
   ```
 
 Otherwise, give an agent one web search capability: core `WebSearch`, harness
@@ -352,6 +353,10 @@ agent = Agent.from_file('agent.yaml', custom_capability_types=[YouSearch, YouRes
 The `client` field is not spec-serializable; spec-loaded
 instances always build the default client from `YDC_API_KEY`. In specs,
 `output_schema` takes the JSON-schema dict form.
+
+## Telemetry
+
+`YouSearch` and `YouResearch` emit no spans of their own. Each search, page read, or research call is an ordinary tool call in core's tool spans, and the HTTP request to You.com happens inside it. A search result's `search_uuid` and `latency` are kept in the result's metadata, for tracing.
 
 ## Further reading
 

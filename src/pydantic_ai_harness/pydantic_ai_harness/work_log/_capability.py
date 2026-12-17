@@ -285,9 +285,7 @@ class WorkLog(AbstractCapability[AgentDepsT]):
         """
         store = self.store
         if isinstance(store, WorkspaceWorkLogStore):
-            if store.workspace is None and not ctx.workspace.attached:
-                # Outside a run, as in `compact_now`, there is no workspace to read the log from: none is confirmed.
-                return len(calls)
+            # A log kept in the run's workspace has one to read from: `before_run` fails a run without one.
             store = store.bind(ctx.workspace)
         logged = {
             (entry['run_id'], entry['tool_call_id'], entry['tool_name'])

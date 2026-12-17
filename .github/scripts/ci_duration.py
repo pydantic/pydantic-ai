@@ -21,7 +21,7 @@ SCHEMA_VERSION = 2
 CI_WORKFLOW_FILE = 'ci.yml'
 REPORT_MARKER = '<!-- ci-duration-report -->'
 REPORT_LABEL = 'trigger:ci-duration-report'
-BASELINE_MAIN_RUN_LIMIT = 30
+BASELINE_MERGE_GROUP_RUN_LIMIT = 30
 BASELINE_PR_RUN_LIMIT = 60
 BASELINE_COLLECTION_MAX_SECONDS = 90
 MIN_BASELINE_SAMPLES = 10
@@ -270,9 +270,9 @@ def find_latest_ci_run(client: GitHubClient, head_sha: str) -> JsonObject | None
 
 def collect_baselines(client: GitHubClient, current_head_sha: str) -> dict[str, Baseline]:
     try:
-        main_runs = client.request_paginated(
-            f'actions/workflows/{CI_WORKFLOW_FILE}/runs?branch=main&event=push&status=success',
-            max_items=BASELINE_MAIN_RUN_LIMIT,
+        merge_group_runs = client.request_paginated(
+            f'actions/workflows/{CI_WORKFLOW_FILE}/runs?event=merge_group&status=success',
+            max_items=BASELINE_MERGE_GROUP_RUN_LIMIT,
         )
         pr_runs = client.request_paginated(
             f'actions/workflows/{CI_WORKFLOW_FILE}/runs?event=pull_request&status=success',
@@ -285,7 +285,7 @@ def collect_baselines(client: GitHubClient, current_head_sha: str) -> dict[str, 
     durations: dict[str, list[float]] = {}
     seen_run_ids: set[int] = set()
     baseline_deadline = time.monotonic() + BASELINE_COLLECTION_MAX_SECONDS
-    for run in [*main_runs, *pr_runs]:
+    for run in [*merge_group_runs, *pr_runs]:
         if time.monotonic() >= baseline_deadline:
             print('Baseline collection time budget exhausted; using partial baseline samples', file=sys.stderr)
             break
@@ -579,7 +579,7 @@ def render_report(pr_number: int, head_sha: str, workflow: JsonObject, rows: lis
         f'- Slow jobs: {len(slow_rows)}',
         f'- Fast jobs: {len(fast_rows)}',
         f'- Failed/cancelled jobs: {len(failed_rows)}',
-        f'- Baseline: up to {BASELINE_MAIN_RUN_LIMIT} successful `main` CI runs and {BASELINE_PR_RUN_LIMIT} successful PR CI runs, matched by job signature and runner class',
+        f'- Baseline: up to {BASELINE_MERGE_GROUP_RUN_LIMIT} successful merge-group CI runs and {BASELINE_PR_RUN_LIMIT} successful PR CI runs, matched by job signature and runner class',
         f'- Minimum baseline sample: {MIN_BASELINE_SAMPLES} successful matching jobs',
         f'- Slow threshold: duration > max(p75 * {SLOW_THRESHOLD_MULTIPLIER}, median + 2 * MAD), with at least {WARNING_MIN_SECONDS}s increase',
         '',

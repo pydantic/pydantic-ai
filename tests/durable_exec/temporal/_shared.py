@@ -542,6 +542,10 @@ class DurableCheckpointEvent(CapabilityEvent, namespace='durability_test', name=
 
 @dataclass(kw_only=True)
 class DurableUnserializableEvent(CapabilityEvent, namespace='durability_test', name='unserializable'):
-    """A capability event whose payload can't cross an activity boundary."""
+    """A capability event whose payload can't cross an activity boundary.
 
-    blob: Any
+    Its field is annotated with a builtin: a workflow sandbox that doesn't import this module can't resolve a name
+    such as `Any` from it, and every durable unit result decoded in that sandbox includes the registered events.
+    """
+
+    blob: object

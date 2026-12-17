@@ -125,6 +125,7 @@ class Memory(AbstractCapability[AgentDepsT]):
 
     `FileMemoryStore` keeps Markdown files in the run's workspace, or in a workspace of its own."""
 
+    _: KW_ONLY
     store_resolver: Callable[[RunContext[AgentDepsT]], MemoryStore] | None = None
     """Optional per-run store resolver. Resolver failures always propagate."""
 
@@ -170,7 +171,6 @@ class Memory(AbstractCapability[AgentDepsT]):
     """Whether store failures during automatic injection are ignored or raised."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'memory'
 
     write_metadata: Mapping[str, str] | WriteMetadataFunc[AgentDepsT] | None = None
@@ -543,7 +543,11 @@ class Memory(AbstractCapability[AgentDepsT]):
         description: str | None = None,
         defer_loading: bool = False,
     ) -> Memory[AgentDepsT]:
-        """Construct a memory capability from serializable options."""
+        """Construct a memory capability from serializable options.
+
+        `backend='file'` keeps `directory` in the run's workspace. `backend='sqlite'` keeps `database`
+        on the machine running the agent, not in the workspace.
+        """
         if backend != 'file' and directory != '.agent-memory':
             raise ValueError('directory is only valid with backend="file"')
         if backend != 'sqlite' and database != '.agent-memory.db':

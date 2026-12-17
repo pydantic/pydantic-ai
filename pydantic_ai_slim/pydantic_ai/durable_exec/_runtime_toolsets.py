@@ -15,22 +15,15 @@ Classification mirrors the engines' own wrapping: only the leaf types the wrappe
 are rejected. A custom `AbstractToolset` leaf that executes I/O isn't recognized and passes through —
 the same blind spot the constructor-time `dbosify`/`prefectify`/`temporalize` wrapping already has for
 unknown leaf types.
-
-The deprecated durable wrapper agents also check their agent's capabilities here at construction time, in
-`reject_durable_unsupported_capabilities`, since they add no durability capability for one to refuse.
 """
 
 from __future__ import annotations
 
 from collections.abc import Collection, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
-from ..capabilities.abstract import leaf_capabilities
 from ..exceptions import UserError
 from ..toolsets import AbstractToolset
-
-if TYPE_CHECKING:
-    from ..agent.abstract import AbstractAgent
 
 RuntimeToolsetKind = Literal['function', 'mcp', 'dynamic']
 """A leaf toolset kind that a durable execution engine may need to reject when passed per-run."""
@@ -69,22 +62,6 @@ def realtime_in_container_error(*, engine: str, container_noun: str, unit_noun: 
     )
 
 
-def reject_durable_unsupported_capabilities(agent: AbstractAgent[Any, Any], *, wrapper: str) -> None:
-    """Reject a capability that cannot run durably when a deprecated durable wrapper agent wraps `agent`.
-
-    Such a capability refuses a durability capability in its own `for_agent`, but the wrapper adds none, and the
-    capabilities of the agent it wraps are already bound, so the wrapper refuses them itself.
-    """
-    for capability in leaf_capabilities(agent.root_capability):
-        reason = capability._durable_unsupported_reason  # pyright: ignore[reportPrivateUsage]
-        if reason is not None:
-            raise UserError(
-                f'`{type(capability).__name__}` does not support durable execution, so the deprecated `{wrapper}` '
-                f'cannot wrap an agent that uses it: {reason}. Use it on an agent that runs outside the durable '
-                'workflow or flow.'
-            )
-
-
 def _runtime_toolset_kind(toolset: AbstractToolset[Any]) -> RuntimeToolsetKind | None:
     """Classify a leaf toolset for durable-execution runtime support, or `None` if it needs no wrapping."""
     from ..toolsets._dynamic import DynamicToolset
@@ -106,7 +83,7 @@ def _runtime_toolset_kind(toolset: AbstractToolset[Any]) -> RuntimeToolsetKind |
     return None
 
 
-def _all_tools_opt_out(toolset: AbstractToolset[Any], tool_config_key: str | None) -> bool:
+def all_tools_opt_out(toolset: AbstractToolset[Any], tool_config_key: str | None) -> bool:
     """Whether every tool of a `FunctionToolset` opts out of durable wrapping, so it needs no registration.
 
     A tool opts out with `False` under the engine's own `tool_config_key`, or, when that isn't set, as an async tool
@@ -168,7 +145,7 @@ def reject_unsupported_runtime_toolsets(
 
     def collect(leaf: AbstractToolset[Any]) -> None:
         kind = _runtime_toolset_kind(leaf)
-        if kind == 'function' and _all_tools_opt_out(leaf, tool_config_key):
+        if kind == 'function' and all_tools_opt_out(leaf, tool_config_key):
             return
         if kind in unsupported_kinds:
             bad_toolsets.setdefault(kind, []).append(leaf)

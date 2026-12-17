@@ -8,15 +8,21 @@ run's `deps`, and the worker validates them back and rebuilds the `RunContext` f
 from __future__ import annotations
 
 import types
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, Union, cast, get_args, get_origin, get_type_hints
 
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, with_config
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 
 from pydantic_ai import messages as _messages
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
-from pydantic_ai.durable_exec._capability_operation import CapabilityMethodDeclaration, CapabilityOperationParams
+from pydantic_ai.durable_exec._capability_operation import (
+    CapabilityMethodDeclaration,
+    CapabilityOperationParams,
+    serialized_with_history_processed,
+    split_history_processed,
+)
+from pydantic_ai.durable_exec._engine_support import without_rejected_computed_fields
 from pydantic_ai.durable_exec._operation import (
     DynamicToolsetCallToolParams,
     EventStreamHandlerParams,
@@ -28,7 +34,7 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetCallToolParams,
     ToolsetGetToolsParams,
 )
-from pydantic_ai.durable_exec._toolset import dump_json_function_args, revalidate_function_call
+from pydantic_ai.durable_exec._toolset import revalidate_function_call
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallParams
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
@@ -170,6 +176,20 @@ class _CallToolWire:
 
 
 @dataclass(kw_only=True)
+class _DynamicCallToolWire(_CallToolWire):
+    """A dynamic toolset's tool call, which also carries the fingerprint of the definition the run discovered.
+
+    A class of its own, so the task inputs of function and MCP tool calls stay what they were before it existed.
+    """
+
+    discovered_fingerprint: str | None = None
+    """A fingerprint of the definition the dynamic toolset returned at discovery.
+
+    It decodes as `None` from an input recorded before it existed, which skips the check.
+    """
+
+
+@dataclass(kw_only=True)
 class _RunContextWire:
     serialized_run_context: dict[str, Any]
 
@@ -187,8 +207,7 @@ class _FunctionCallTransport(_JSONTransport[ToolsetCallToolParams, _CallToolWire
         return (
             _CallToolWire(
                 name=params.name,
-                # `_JSONTransport.dump` dumps the wire with `TypeAdapter.dump_python`'s defaults.
-                tool_args=dump_json_function_args(self._toolset, tool, params.tool_args, by_alias=None),
+                tool_args=params.tool_args,
                 serialized_run_context=self._serialize(params.ctx),
                 tool_def=tool.tool_def,
                 original_name=tool.original_name if isinstance(tool, FunctionToolsetTool) else None,
@@ -239,23 +258,30 @@ class _MCPCallTransport(_JSONTransport[ToolsetCallToolParams, _CallToolWire]):
         )
 
 
-class _DynamicCallTransport(_JSONTransport[DynamicToolsetCallToolParams, _CallToolWire]):
-    wire_type = _CallToolWire
+class _DynamicCallTransport(_JSONTransport[DynamicToolsetCallToolParams, _DynamicCallToolWire]):
+    wire_type = _DynamicCallToolWire
 
-    def to_wire(self, params: DynamicToolsetCallToolParams) -> tuple[_CallToolWire, Any]:
+    def to_wire(self, params: DynamicToolsetCallToolParams) -> tuple[_DynamicCallToolWire, Any]:
         return (
-            _CallToolWire(
+            _DynamicCallToolWire(
                 name=params.name,
                 tool_args=params.tool_args,
                 serialized_run_context=self._serialize(params.ctx),
                 tool_def=params.tool_def,
+                discovered_fingerprint=params.discovered_fingerprint,
             ),
             params.ctx.deps,
         )
 
-    def from_wire(self, wire: _CallToolWire, ctx_deps: Any) -> DynamicToolsetCallToolParams:
+    def from_wire(self, wire: _DynamicCallToolWire, ctx_deps: Any) -> DynamicToolsetCallToolParams:
         ctx = self._deserialize(wire.serialized_run_context, ctx_deps)
-        return DynamicToolsetCallToolParams(wire.name, tool_args=wire.tool_args, ctx=ctx, tool_def=wire.tool_def)
+        return DynamicToolsetCallToolParams(
+            wire.name,
+            tool_args=wire.tool_args,
+            ctx=ctx,
+            tool_def=wire.tool_def,
+            discovered_fingerprint=wire.discovered_fingerprint,
+        )
 
 
 class _GetToolsTransport(_JSONTransport[ToolsetGetToolsParams, _RunContextWire]):
@@ -440,15 +466,18 @@ class _CapabilityOperationTransport(_JSONTransport[CapabilityOperationParams, _C
         return (
             _CapabilityOperationWire(
                 arguments=params.arguments,
-                serialized_run_context=self._serialize(params.run_context),
+                serialized_run_context=serialized_with_history_processed(self._serialize(params.run_context), params),
                 model_id=params.model_id,
             ),
             params.run_context.deps,
         )
 
     def from_wire(self, wire: _CapabilityOperationWire, ctx_deps: Any) -> CapabilityOperationParams:
-        ctx = self._deserialize(wire.serialized_run_context, ctx_deps)
-        return CapabilityOperationParams(ctx, arguments=wire.arguments, model_id=wire.model_id)
+        serialized_run_context, history_processed = split_history_processed(wire.serialized_run_context)
+        ctx = self._deserialize(serialized_run_context, ctx_deps)
+        return CapabilityOperationParams(
+            ctx, arguments=wire.arguments, model_id=wire.model_id, history_processed=history_processed
+        )
 
 
 @dataclass(kw_only=True)
@@ -475,6 +504,9 @@ class _WorkspaceCallTransport(_JSONTransport[WorkspaceCallParams, _WorkspaceCall
 
 class HatchetParameterTransports(ParameterTransports):
     """Carry every operation's parameters into a Hatchet task as JSON."""
+
+    # `_JSONTransport.dump` dumps the wire with `TypeAdapter.dump_python`'s defaults.
+    _function_args_by_alias = None
 
     def __init__(self, runtime: TransportRuntime) -> None:
         self._runtime = runtime
@@ -504,7 +536,21 @@ class HatchetParameterTransports(ParameterTransports):
         self, toolset: FunctionToolset[Any], params: ToolsetCallToolParams
     ) -> ToolsetCallToolParams:
         # The arguments crossed as JSON, so the tool gets them revalidated against its schema.
-        return await revalidate_function_call(toolset, params, engine_spec=HATCHET_ENGINE_SPEC)
+        try:
+            return await revalidate_function_call(toolset, params, engine_spec=HATCHET_ENGINE_SPEC)
+        except ValidationError as error:
+            # They're dumped with their computed fields, which a model with `extra='forbid'` rejects. Leaving them
+            # out of the dump instead would change the input of the call's child task, which a replay compares
+            # against the recorded one, so a durable task in flight across the upgrade would fail to replay.
+            if (
+                params.tool is None
+                or (tool_args := without_rejected_computed_fields(toolset, params.tool, params.tool_args, error))
+                is None
+            ):
+                raise
+        return await revalidate_function_call(
+            toolset, replace(params, tool_args=tool_args), engine_spec=HATCHET_ENGINE_SPEC
+        )
 
     def mcp_call(self, toolset: AbstractToolset[Any]) -> _MCPCallTransport:
         return _MCPCallTransport(self._runtime, toolset)

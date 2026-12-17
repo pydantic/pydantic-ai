@@ -15,6 +15,7 @@ On Windows, which locks the files of a running program, the install runs in a ne
 Pax exits.
 """
 
+import atexit
 import os
 import re
 import secrets
@@ -24,9 +25,10 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cache, partial
 from importlib import metadata
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Annotated
@@ -35,11 +37,13 @@ from anyio import CancelScope, open_process, run_process, to_thread
 from pydantic import StringConstraints, TypeAdapter
 from typing_extensions import TypedDict
 
+from pydantic_ai import _version_check
 from pydantic_ai_pax.cli.install import (
     COMMAND,
     DISTRIBUTION,
     LEGACY_DISTRIBUTION,
     RECEIPT,
+    command_name,
     tool_distribution,
     tool_extras,
     with_extras,
@@ -61,14 +65,17 @@ PACKAGES = (
 )
 """Requirements installed together from one commit's sdists; `scripts/build_bleeding.sh` builds the same list."""
 BLEEDING_URL = 'https://github.com/pydantic/pydantic-ai/releases/download/clai2-bleeding'
-"""The release the `clai2-bleeding` workflow publishes: one sdist per package and the manifest."""
-BLEEDING_URL_VARIABLE = 'CLAI_BLEEDING_URL'
+"""The release the `pax-bleeding` workflow publishes: one sdist per package and the manifest."""
+BLEEDING_URL_VARIABLE = 'PAX_BLEEDING_URL'
 """Points `main` at another copy of the release, such as a fork's or a local folder served over HTTP."""
+_LEGACY_BLEEDING_URL_VARIABLE = 'CLAI_BLEEDING_URL'
+"""Fallback variable for `BLEEDING_URL_VARIABLE`."""
 MANIFEST = 'clai2-bleeding.json'
 """Names the commit the release's sdists were built from."""
 _COMMIT_ARCHIVE = re.compile(r'.*[/-]([0-9a-f]{40})\.tar\.gz')
 """A `main` sdist, or the commit archive earlier builds installed: the full commit ends the file name."""
 PYPI_URL = 'https://pypi.org/pypi/pydantic-ai-pax/json'
+"""Where `stable` looks: every install, and the update status whenever the version check doesn't answer."""
 TIMEOUT = 10.0
 """Seconds a release lookup may take."""
 
@@ -90,18 +97,37 @@ class _PyPIProject(TypedDict):
     info: _ProjectInfo
 
 
+_Version = Annotated[str, StringConstraints(pattern=r'^\d+(\.\d+)*$')]
+"""A final release, the only text from the endpoint the status row prints; anything else falls back to PyPI."""
+
+
+class _Release(TypedDict):
+    latest: _Version
+
+
+class _Registries(TypedDict):
+    pypi: dict[str, object]
+    """Only Pax's entry is read, so another package's never keeps Pax from its answer."""
+
+
 class _Manifest(TypedDict):
     commit: Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{40}$')]
 
 
 _DIRECT_URL = TypeAdapter(_DirectURL)
 _PYPI_PROJECT = TypeAdapter(_PyPIProject)
+_REGISTRIES = TypeAdapter(_Registries)
+_RELEASE = TypeAdapter(_Release)
 _MANIFEST = TypeAdapter(_Manifest)
 
 
 def bleeding_url(*, environ: Mapping[str, str] = os.environ) -> str:
-    """The `clai2-bleeding` release's download folder: `CLAI_BLEEDING_URL` when set, otherwise Pax's own release."""
-    return environ.get(BLEEDING_URL_VARIABLE, '').rstrip('/') or BLEEDING_URL
+    """The `clai2-bleeding` release's download folder: `PAX_BLEEDING_URL` (or `CLAI_BLEEDING_URL`), else Pax's own release."""
+    return (
+        environ.get(BLEEDING_URL_VARIABLE, '').rstrip('/')
+        or environ.get(_LEGACY_BLEEDING_URL_VARIABLE, '').rstrip('/')
+        or BLEEDING_URL
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -141,6 +167,16 @@ def _installed(distribution: metadata.Distribution, prefix: Path) -> Installed:
     )
 
 
+@cache
+def running() -> Installed:
+    """The build this process runs, read once: another process's `uv tool install` can replace the files later.
+
+    Each web UI session builds its own shell and `Updates`, so reading `installed()` there would take a newer
+    install's metadata for the code still in memory.
+    """
+    return installed()
+
+
 def _runs(current: Installed, channel: UpdateChannel, target: str) -> bool:
     """Whether `current` is `target`: its commit on `main`; on `stable`, its version, from a release, not Git."""
     return current.commit == target if channel == 'main' else current.commit is None and current.version == target
@@ -156,6 +192,31 @@ def latest(channel: UpdateChannel, *, transport: 'httpx.BaseTransport | None' = 
             return _PYPI_PROJECT.validate_json(response.content)['info']['version']
         response = client.get(f'{bleeding_url()}/{MANIFEST}').raise_for_status()
     return _MANIFEST.validate_json(response.content)['commit']
+
+
+def checked_latest(*, transport: 'httpx.BaseTransport | None' = None) -> str | None:
+    """The newest Pax release from Pydantic AI's version check, or `None` when PyPI should answer instead.
+
+    The check keeps the library's limits: only once a banner has announced it, and at most once per 24 hours
+    shared with the banner, see https://pydantic.dev/docs/ai/production/network-requests/. Every other lookup,
+    and any that fails, goes to PyPI.
+    """
+    import httpx
+
+    if (checked_at := _version_check.claim_due_check()) is None:
+        return None
+    try:
+        with httpx.Client(transport=transport, timeout=TIMEOUT, follow_redirects=True) as client:
+            response = client.get(
+                _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent(pax=True)}
+            ).raise_for_status()
+        body = response.json()
+        _version_check.record_response(checked_at, body)
+        if (entry := _REGISTRIES.validate_python(body)['pypi'].get(DISTRIBUTION)) is None:
+            return None
+        return _RELEASE.validate_python(entry)['latest']
+    except (httpx.HTTPError, ValueError):
+        return None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -332,7 +393,7 @@ def _start_detached(argv: Sequence[str], env: Mapping[str, str]) -> None:  # pra
     subprocess.Popen(argv, creationflags=_CREATE_NEW_CONSOLE, close_fds=True, env=env)
 
 
-_SCRIPT_VARIABLE = 'CLAI_UPDATE_SCRIPT'
+_SCRIPT_VARIABLE = 'PAX_UPDATE_SCRIPT'
 
 
 def install_after_exit(
@@ -377,11 +438,14 @@ class Relaunch(SystemExit):
         new_session_id: str | None = None,
         web: WebHandoff | None = None,
         launch_plugins: Sequence[str] = (),
+        only_plugins: Collection[str] | None = None,
         workspace: str | None = None,
     ) -> None:
         """Resume `session_id` when set, or else start the new conversation under `new_session_id`; serve `web` again.
 
         `launch_plugins` are the `-x` plugins still loaded for the launch, which the new build loads too.
+        `only_plugins` are the plugins a `--minimal` launch may load by now, with those enabled or added since, which
+        the new build's `--minimal` launch may load too.
         `workspace` is the directory to start in, when the session may have left the one Pax started in.
         """
         super().__init__(0)
@@ -390,6 +454,7 @@ class Relaunch(SystemExit):
         self.new_session_id = new_session_id
         self.web = web
         self.launch_plugins = tuple(launch_plugins)
+        self.only_plugins = None if only_plugins is None else frozenset(only_plugins)
         self.workspace = workspace
 
 
@@ -425,6 +490,9 @@ async def tool_build(uv: str) -> Installed | None:
 RUNNING = 'clai2-running'
 """The folder in a `uv tool` environment where each `pax` running from it locks a `PID-NAMESPACE-TOKEN.lock` file."""
 
+_PENDING_MAX_AGE = 60.0
+"""Seconds after which a `.pending` file is one a process left when it crashed before locking it."""
+
 
 def _process_prefix() -> str:
     # Containers sharing the environment can reuse a PID; on Linux, their PID namespaces tell them apart.
@@ -436,7 +504,8 @@ def hold_environment(prefix: Path = Path(sys.prefix)) -> IO[bytes] | None:
     """Mark this process as running from the `uv tool` environment at `prefix` while the returned file stays open.
 
     `None` outside a `uv tool` environment, on Windows (whose install waits for Pax to exit), or where the lock
-    cannot be taken. The kernel releases the lock however the process ends; `running_elsewhere` then removes the file.
+    cannot be taken. A normal interpreter exit removes the file; after a crash or the `/update` restart's `execv`, the
+    kernel releases the lock and `running_elsewhere` removes it.
     """
     if sys.platform == 'win32' or not (prefix / RECEIPT).is_file():
         return None
@@ -452,12 +521,19 @@ def hold_environment(prefix: Path = Path(sys.prefix)) -> IO[bytes] | None:
     try:
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Named `.lock` only once locked, so `running_elsewhere` never takes it for one left behind.
-        pending.rename(pending.with_suffix('.lock'))
+        lock = pending.with_suffix('.lock')
+        pending.rename(lock)
     except OSError:
         file.close()
         pending.unlink(missing_ok=True)
         return None
+    atexit.register(_release, file, lock)
     return file
+
+
+def _release(file: IO[bytes], lock: Path) -> None:
+    lock.unlink(missing_ok=True)
+    file.close()
 
 
 def running_elsewhere(environment: Path) -> list[str]:
@@ -466,9 +542,15 @@ def running_elsewhere(environment: Path) -> list[str]:
         return []
     import fcntl
 
+    running = environment / RUNNING
+    stale = time.time() - _PENDING_MAX_AGE
+    for path in running.glob('*.pending'):
+        with suppress(OSError):
+            if path.stat().st_mtime < stale:
+                path.unlink()
     pids: list[str] = []
     own = _process_prefix()
-    for path in (environment / RUNNING).glob('*.lock'):
+    for path in running.glob('*.lock'):
         if path.name.startswith(own):
             continue
         try:
@@ -576,6 +658,8 @@ class Updates:
     channel: Callable[[], UpdateChannel]
     current: Installed = field(default_factory=installed)
     fetch: Callable[[UpdateChannel], str] = latest
+    checked: Callable[[], str | None] = checked_latest
+    """The day's version check, which only `check` uses, for a `uv tool` install: `/update` installs what `fetch` finds."""
     spawn: Callable[[Callable[[], None]], None] = _in_thread
     """Runs the background check; tests run it inline."""
     clock: Callable[[], float] = time.monotonic
@@ -596,6 +680,10 @@ class Updates:
     """Finds the installed `pax` from the uv executable."""
     others: Callable[[str], Awaitable[list[str]]] = sibling_processes
     """Finds the other `pax` processes the install would break, from the uv executable."""
+    on_disk: Callable[[], Installed] = installed
+    """Reads the install again: another process's `uv tool install` can replace it under this one."""
+    resume: Callable[[], str | None] = lambda: None
+    """The saved conversation to resume once Pax starts again, for a refusal that asks for a restart."""
     tool: Callable[[str], Awaitable[Installed | None]] = tool_build
     """Reads the Pax a `uv tool` environment of its own holds, from the uv executable."""
     restart_required: bool = False
@@ -654,12 +742,33 @@ class Updates:
             return _with_notice(f'{done} Exiting; start {COMMAND} to use it.')
         return f'{done} Restarting...'
 
+    async def _refusal(self, args: list[str]) -> str | None:
+        """Why this process cannot update at all: another one replaced its `uv tool` install since it started.
+
+        The new files are not the code it runs, so `/update` would import modules it does not match.
+        Raises `ValueError` for arguments `/update` does not take.
+        """
+        if args not in ([], ['now']):
+            raise ValueError(
+                'Usage: /update opens the update menu; /update now installs the newest Pax. '
+                'Pick the channel with /set updates.channel stable|main.'
+            )
+        if not self.current.tool or (now := await to_thread.run_sync(self.on_disk)) == self.current:
+            return None
+        self.failed = True
+        again = f'{command_name()} --resume {session}' if (session := self.resume()) else command_name()
+        return (
+            f'Not updating: another process installed Pax {now.label} in place of the {self.current.label} this '
+            f'one runs, so this one cannot update or restart itself. Quit, then run {again} to use it.'
+        )
+
     def segment(self) -> str:
         """A status-row hint once a background check finds an update; checks again on a channel change or after an hour.
 
-        Only `uv tool` installs check, so a source checkout never contacts PyPI or GitHub on its own.
+        Only `uv tool` installs check, so a source checkout never contacts PyPI or GitHub on its own; neither does
+        any install with `PYDANTIC_AI_NO_VERSION_CHECK` or `DO_NOT_TRACK` set. `/update` still looks when asked.
         """
-        if not self.current.tool:
+        if not self.current.tool or not _version_check.version_check_enabled():
             return ''
         found = self.check()
         if found is None or found.update is None:
@@ -687,9 +796,14 @@ class Updates:
 
     def _check(self, channel: UpdateChannel, done: threading.Event) -> None:
         import httpx
+        from packaging.version import Version
 
         try:
-            update = find_update(channel, self.current, self.fetch(channel))
+            # Just after a release the endpoint can lag PyPI; an answer no newer than what runs asks PyPI too.
+            version = self.checked() if channel == 'stable' and self.current.tool else None
+            if version is None or Version(version) <= Version(self.current.version):
+                version = self.fetch(channel)
+            update = find_update(channel, self.current, version)
             found = UpdateCheck(channel=channel, update=update, checked=self.clock())
         except (httpx.HTTPError, ValueError) as exc:
             # Offline or rate-limited: no footer notice. The menu says why, and `/update now` reports it too.
@@ -704,11 +818,8 @@ class Updates:
 
         `/update now` in a session, where bare `/update` opens the menu; `pax --update` passes no arguments.
         """
-        if args not in ([], ['now']):
-            raise ValueError(
-                'Usage: /update opens the update menu; /update now installs the newest Pax. '
-                'Pick the channel with /set updates.channel stable|main.'
-            )
+        if (refusal := await self._refusal(args)) is not None:
+            return refusal
         channel = self.channel()
         update = find_update(channel, self.current, await to_thread.run_sync(self.fetch, channel))
         if update is None:
@@ -727,8 +838,7 @@ class Updates:
             shown = powershell(command) if self.windows else shlex.join(command)
             return update.by_hand(shown)
         if self.windows:
-            # The script removes the overrides file once uv has read it.
-            self.hand_off(after_exit_script(command, pid=os.getpid(), overrides=overrides))
+            await self._hand_off(command, overrides)
             self.restart_required = True
             return _with_notice(
                 f'Installing Pax {update.label} ({channel}) in a new window once Pax exits. '
@@ -753,9 +863,7 @@ class Updates:
                 await tell('installing')
                 code = await self.run(command, line if report is not None and self.capture() else None)
         finally:
-            if overrides is not None:
-                with CancelScope(shield=True):
-                    await to_thread.run_sync(partial(overrides.unlink, missing_ok=True))
+            await _remove(overrides)
             if code != 0:  # Also when uv could not run at all.
                 await tell('failed')
         if code != 0:
@@ -770,6 +878,20 @@ class Updates:
             return _with_notice(f'{done} Exiting; start {COMMAND} again to use it.')
         # The CLI tells the person about the move to `pax` as it restarts, once it knows the conversation to resume.
         return f'{done} Restarting...'
+
+    async def _hand_off(self, command: Sequence[str], overrides: Path | None) -> None:
+        try:
+            # The script removes the overrides file once uv has read it.
+            self.hand_off(after_exit_script(command, pid=os.getpid(), overrides=overrides))
+        except BaseException:
+            await _remove(overrides)
+            raise
+
+
+async def _remove(overrides: Path | None) -> None:
+    if overrides is not None:
+        with CancelScope(shield=True):
+            await to_thread.run_sync(partial(overrides.unlink, missing_ok=True))
 
 
 def _with_notice(result: str) -> str:

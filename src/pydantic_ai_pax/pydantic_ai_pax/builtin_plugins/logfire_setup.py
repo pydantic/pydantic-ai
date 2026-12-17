@@ -15,7 +15,7 @@ import webbrowser
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import anyio
 import httpx
@@ -217,7 +217,8 @@ async def _projects(http: httpx.AsyncClient, base_url: str, user_token: str) -> 
 
 
 async def _write_token(http: httpx.AsyncClient, base_url: str, user_token: str, project: Project) -> str:
-    path = f'/v1/organizations/{project.organization_name}/projects/{project.project_name}/write-tokens/'
+    organization, name = quote(project.organization_name, safe=''), quote(project.project_name, safe='')
+    path = f'/v1/organizations/{organization}/projects/{name}/write-tokens/'
     response = await _call(http.post(f'{base_url}{path}', headers={'Authorization': user_token}))
     return _parse(_UserToken, response).token
 

@@ -43,7 +43,7 @@ print(result.usage.requests)  # (2)!
 ```
 
 1. JSON bytes for a `jsonb` column or equivalent, keyed by `result.conversation_id`.
-2. The second run counts on from the first, so a [`UsageLimits`][pydantic_ai.usage.UsageLimits] budget covers the whole conversation rather than each run. Each run adds only what the provider billed during it, so this stays the conversation's true total when a run resumes a turn an earlier run left suspended.
+2. The second run counts on from the first, so a [`UsageLimits`][pydantic_ai.usage.UsageLimits] budget covers the whole conversation rather than each run. Each run adds only what the provider billed during it, so this stays the conversation's true total when a run resumes a turn an earlier run left suspended. To cap each run instead, see [Limiting each turn of a conversation](agent.md#limiting-each-turn-of-a-conversation).
 
 It round-trips with the same fidelity as the message history's own [`ModelMessagesTypeAdapter`](message-history.md#storing-and-loading-messages-to-json), including fields that are never sent to the model, like a part's application-only `metadata`. Because that field is typed `Any`, values with no JSON form are normalized on the way through: a `tuple` reloads as a `list`, a `datetime` as its ISO string, and raw `bytes` as their base64 string. The ["What survives a round-trip"](message-history.md#storing-and-loading-messages-to-json) note covers the edges. No schema migration is needed when Pydantic AI adds a message part, because a conversation serialized by an older version still deserializes.
 
@@ -110,11 +110,11 @@ async def main():
 
 Each save is checked against the conversation's [`revision`][pydantic_ai.conversation.Conversation.revision], which `load` sets and a run carries through to its result. If someone else saved the conversation in between, or a new conversation reuses a stored one's ID, `save` raises [`ConversationConflict`][pydantic_ai.conversation_store.ConversationConflict] instead of overwriting it. Load the conversation again and decide what to do: the conflict doesn't undo the model requests or tool calls the run already made, so run the turn again only if repeating them is safe. For a run whose tool calls must happen exactly once, see [durable execution](durable_execution/overview.md). `save` takes a run's result, as above, or a [`Conversation`][pydantic_ai.conversation.Conversation], and advances its revision, so `result.conversation` can be continued or saved again afterwards.
 
-A run that fails can still be stored, so the user can see what it did before it stopped. An [`AgentRunError`][pydantic_ai.exceptions.AgentRunError], like [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] or a model API error, carries the run's conversation as far as it got as its [`conversation`][pydantic_ai.exceptions.AgentRunError.conversation], including a response cut short with `state='interrupted'`, so `await store.save(error.conversation)` appends the failed turn. It's set once the error leaves the `run`, `iter` or `run_stream` call or block, so catch it outside the `async with`. For any other exception, including one a tool's own code raises and the [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] raised when every fallback model fails, wrap the run in [`capture_run_conversation`][pydantic_ai.agent.capture_run_conversation]. In a [Temporal](durable_execution/temporal.md) workflow, the error a client gets from the workflow keeps only the error's type and message, without its `conversation`: catch the error inside the workflow and save `error.conversation` through an activity, as you would a successful run's.
+A run that fails can still be stored, so the user can see what it did before it stopped. An [`AgentRunError`][pydantic_ai.exceptions.AgentRunError], like [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] or a model API error, carries the run's conversation as far as it got as its [`conversation`][pydantic_ai.exceptions.AgentRunError.conversation], including a response cut short with `state='interrupted'`, so `await store.save(error.conversation)` appends the failed turn. It's set once the error leaves the `run`, `iter` or `run_stream` call or block, so catch it outside the `async with`. For any other exception, including one a tool's own code raises and the [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] raised when every fallback model fails, wrap the run in [`capture_run_conversation`][pydantic_ai.agent.capture_run_conversation]. In a [Temporal](harness/temporal.md) workflow, the error a client gets from the workflow keeps only the error's type and message, without its `conversation`: catch the error inside the workflow and save `error.conversation` through an activity, as you would a successful run's.
 
 Pass `scope=` to `save` to record whose conversation it is, such as a user ID, and [`list_conversations`][pydantic_ai.conversation_store.ConversationStore.list_conversations] by it, most recently saved first, with `limit=` for the newest few. Pass the same `scope=` to `load` and the other methods that read or change a conversation, to keep it to its owner: one saved with another scope is treated as one the store doesn't have, so a guessed `conversation_id` doesn't reach it.
 
-[`fork`][pydantic_ai.conversation_store.ConversationStore.fork] is the exception: its `scope=` is the scope of the new conversation, and it forks a conversation saved with any scope unless you also pass the owner's scope as `source_scope=`:
+[`fork`][pydantic_ai.conversation_store.ConversationStore.fork] checks the owner too: its `scope=` is the scope of the new conversation, and it only forks a conversation saved with that same scope. To copy a conversation into another owner's scope, pass the original owner's scope as `source_scope=`, or `source_scope=None` to fork one saved with any scope:
 
 ```python {title="conversation_store_fork.py"}
 from pydantic_ai import Conversation
@@ -128,21 +128,25 @@ async def main():
     conversation = Conversation(conversation_id='support-42', messages=[ModelRequest.user_text_prompt('Hello!')])
     await store.save(conversation, scope='alice')
 
-    fork = await store.fork('support-42', scope='alice', source_scope='alice')
+    fork = await store.fork('support-42', scope='alice')
     print(len(fork.messages))
     #> 1
     try:
-        await store.fork('support-42', scope='bob', source_scope='bob')
+        await store.fork('support-42', scope='bob')
     except UserError as e:
         print(e)
         #> Conversation 'support-42' is not in the store.
+
+    shared = await store.fork('support-42', scope='bob', source_scope='alice')
+    print(len(shared.messages))
+    #> 1
 ```
 
 A conversation's record also has a [`title`][pydantic_ai.conversation_store.ConversationRecord.title], for a list of conversations to show, and [`metadata`][pydantic_ai.conversation_store.ConversationRecord.metadata] for anything else the app keeps about it. Set them with [`update`][pydantic_ai.conversation_store.ConversationStore.update]. An update doesn't change the conversation's revision, so it never makes the next save conflict, and a save never undoes it. `metadata` is replaced whole, and of two updates at once the last one written wins, so keep a value that several writers change at once in a field of its own.
 
 An agent that titles a conversation after its first turn passes `expected_title=None`, so the title is written only while the conversation has none, and a title the user set is never replaced:
 
-```python {test="skip" lint="skip"}
+```python {test="skip - fragment: awaits at the top level, inside your own handler" lint="skip"}
 try:
     await store.update(conversation_id, title=title, expected_title=None)
 except ConversationConflict:
@@ -165,7 +169,7 @@ To store sessions, use a [`ConversationStore`](#using-a-conversation-store), or 
 
 What it adds is a record of each run: an append-only event log of what the agent did at each boundary, continuable snapshots you can resume or fork a run from, and a tool-effect ledger that records whether each tool call started, returned or raised. After a crash, a call that never finished has an unknown outcome, and one that raised may still have had its effect, so check the external system before running it again.
 
-[`ConversationSearch`](https://pydantic.dev/docs/ai/harness/conversation-search/) builds on that without storing anything of its own: it ranks the history `StepPersistence` already wrote and gives the model a tool to pull earlier turns back into context on demand, including turns [compaction](capabilities/compaction.md) dropped. Pair the two on one store instance and recall needs no extra write path.
+[`ConversationSearch`](https://pydantic.dev/docs/ai/harness/conversation-search/) builds on storage without storing anything of its own: it ranks the history saved in a `ConversationStore`, through a [`ConversationStoreHistorySource`](harness/conversation-search.md#conversation-store), and gives the model a tool to pull earlier turns back into context on demand. For runs recorded with `StepPersistence`, a `SnapshotHistorySource` over the same store instance searches those instead, including turns [compaction](capabilities/compaction.md) dropped.
 
 [`WorkLog`](https://pydantic.dev/docs/ai/harness/work-log/) keeps a store of its own, keyed by `conversation_id`: each tool call with its full result, including calls made inside Code Mode, and the model's replies, in memory, in one file per conversation, or in the run's workspace. The model searches and reads it with its own tools, so after compaction clears a result from context it can read the result back instead of running the tool again.
 

@@ -88,11 +88,15 @@ from ..messages import (
     UserPromptPart,
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
 )
-from ..models import _conversation_summary_text  # pyright: ignore[reportPrivateUsage]
+from ..models import (
+    _conversation_summary_text,  # pyright: ignore[reportPrivateUsage]
+    _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
+)
 from ..models._speech import assistant_speech_text
 from ..models._tool_choice import ResolvedToolChoice
 from ..profiles import DEFAULT_THINKING_TAGS
 from ..tools import ToolDefinition
+from . import _websocket
 from ._utils import (
     read_rejected_upgrade,
     reject_forced_tool_choice,
@@ -130,6 +134,7 @@ CONVERSATION_ITEM_ADDED_EVENTS = frozenset({'conversation.item.added', 'conversa
 """The frames that say an item joined the conversation: GA's `.added`, and the beta protocol's `.created`."""
 INPUT_AUDIO_BUFFER_APPEND_EVENT = 'input_audio_buffer.append'
 INPUT_AUDIO_BUFFER_COMMIT_EVENT = 'input_audio_buffer.commit'
+INPUT_AUDIO_BUFFER_COMMITTED_EVENT = 'input_audio_buffer.committed'
 INPUT_AUDIO_BUFFER_CLEAR_EVENT = 'input_audio_buffer.clear'
 INPUT_AUDIO_BUFFER_TIMEOUT_TRIGGERED_EVENT = 'input_audio_buffer.timeout_triggered'
 RESPONSE_CREATE_EVENT = 'response.create'
@@ -526,6 +531,7 @@ async def replay_items(
     )
 
 
+@_within_request_download_budget
 async def seed_items(
     messages: Sequence[ModelMessage], *, profile: RealtimeModelProfile, provider_name: str
 ) -> list[dict[str, Any]]:
@@ -785,6 +791,7 @@ def _message_item(role: Literal['user', 'assistant'], content: list[dict[str, An
     return {'type': 'message', 'role': role, 'content': content}
 
 
+@_within_request_download_budget
 async def user_message_item(
     content: str | Sequence[UserContent], *, provider_name: str, supports_images: bool
 ) -> dict[str, Any] | None:
@@ -1212,7 +1219,7 @@ async def connect_openai_protocol(
         if cm is not None:
             previous, cm = cm, None
             await previous.__aexit__(None, None, None)
-        opening = websockets.connect(dial_url(), additional_headers=await dial_headers())
+        opening = _websocket.RealtimeConnect(dial_url(), additional_headers=await dial_headers())
         ws = await opening.__aenter__()
         cm = opening
         created = await expect_event(ws, SESSION_CREATED_EVENT, timeout=handshake_timeout)
