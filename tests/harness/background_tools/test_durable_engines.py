@@ -171,7 +171,14 @@ def _model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=calls)
     if 'delete' in tools and not _returns(messages, 'delete'):
         return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id='delete-call')])
-    inline = [part.content for name in ('research', 'summarize') for part in _returns(messages, name)]
+    # In history order, so `summarize` returning ahead of `research` doesn't read as foreground.
+    inline = [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name in ('research', 'summarize')
+    ]
     if inline[:1] == [RESULT] and ('summarize' not in tools or SUMMARY in inline):
         return ModelResponse(parts=[TextPart(FOREGROUND)])
     seen = ''.join(str(part) for message in messages for part in message.parts)
