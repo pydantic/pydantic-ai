@@ -27,9 +27,9 @@ From `capability-authoring.md` "Telemetry" and `review-checklist.md`; nothing ne
 
 | Class | Meaning | Harness capabilities |
 | --- | --- | --- |
-| (a) | Uses `ctx.instrumentation` | `BackgroundTools`, `Guardrails`, `SubAgents`, `SpendLimits` |
+| (a) | Uses `ctx.instrumentation` | `BackgroundTools`, `Guardrails`, `SubAgents`, `SpendLimits`, `ToolOutputLimits` |
 | (b) | Records through `ctx.tracer` or `get_current_span()`; needs the move [#14250](https://github.com/pydantic/pydantic-ai/pull/14250) made | `ApprovalReviewer`, `ArtifactScanning`, `CDPBrowser`, `Compaction`, `ConvertFiles`, `DetectLoops` (one span), `Goal`, `Memory`, `ModelRouter`, `Permissions`, `PlanMode`, `Playwright`, `PromptInjectionDefender`, `RepairToolArguments`, `RequireVerification`, `Skills`, `SmartSearch`, `ToolBudgets`, `ToolCallJudge`, `WrapUpAtLimits` |
-| (c) | Hidden work #9366 names, no span, no stated reason | `ToolOutputLimits`, `ComputerUse`, `DenyUnanswered` |
+| (c) | Hidden work #9366 names, no span, no stated reason | `ComputerUse`, `DenyUnanswered` |
 | (d) | Relies on core spans and says so | All others |
 
 ## (a) Covered
@@ -40,6 +40,7 @@ From `capability-authoring.md` "Telemetry" and `review-checklist.md`; nothing ne
 | `SubAgents` | `sub_agents` | `annotate_tool_call` on `execute_tool delegate_task`; `open_span` and `record_decision` for task control | none |
 | `Guardrails` | `guardrail` | `record_decision('guardrail blocked/redacted/retried/deferred {direction}')`, `pydantic_ai.guardrail.*` keys | Heading is `## Tracing`; `test_docs_parity.py` still skips it as pending on merged #14249 |
 | `SpendLimits` | `spend` | `record_decision('spend budget exhausted')` | Heading is `## Tracing`; `test_docs_parity.py` still skips it as pending on merged #14250 |
+| `ToolOutputLimits` | `tool_output_limits` | `annotate_tool_call` on the call's `execute_tool` span for each reduction, `pydantic_ai.tool_output_limits.*` keys | The `Summarize` nested agent is traced only under `Agent.instrument_all()`, as its docs say. #13151 |
 
 ## (b) Records through `ctx.tracer`
 
@@ -72,7 +73,6 @@ Each documents its spans accurately except where noted.
 
 | Capability | Hidden work | Docs say | Tracking |
 | --- | --- | --- | --- |
-| `ToolOutputLimits` | Rewrites results the model sees; `Summarize` runs a model not on the run's instrumentation | No `## Telemetry` heading | #13151 |
 | `ComputerUse` | Display setup (Xvfb, `apt-get`) outside any tool call, can take minutes | "Not traced", no reason | none |
 | `DenyUnanswered` | Denies held approvals and answers unanswered questions | "Emits nothing", no reason. Core's `pydantic_ai.approval.decision` event may cover it: possibly docs only | none |
 
@@ -95,7 +95,7 @@ Each documents its spans accurately except where noted.
 | `ManagedPrompt` | Remote prompt lookup | Logfire's `Resolve variable` span, run baggage |
 | `PydanticAIDocs` | HTTP fetch | Tool span |
 | `RefineOutput` | Extra model rounds | Model request spans |
-| `RepoContext` | Instruction loading | `workspace {operation}` spans for its `before_run` reads; instructions and context parts in history. Its README still says the reads are not traced |
+| `RepoContext` | Instruction loading | `workspace {operation}` spans for its `before_run` reads; instructions and context parts in history |
 | `ReportToolErrors` | Rewrites a failed result | `execute_tool` span |
 | `StepPersistence` | Checkpoint writes | Run spans, `SnapshotSavedEvent` |
 | `ConversationSearch`, `Peers`, `Timers`, `ToolBridge`, `WarnOnCacheBusts`, `WorkLog` | none | Tool or model request spans |
@@ -117,7 +117,7 @@ No `## Telemetry` requirement applies to `docs/capabilities/`. Apart from `Instr
 
 1. **Key renames.** Moving a (b) capability renames its keys to `pydantic_ai.<namespace>.*`. Old span names stay for dashboards; are key renames fine before V1 GA?
 2. **Shared helpers.** Does each caller of `judge_span` and `record_flagged` record under its own namespace (as #17186 proposes), or does the helper get one?
-3. **Internal models off the run's instrumentation.** The `ToolCallJudge`, `ApprovalReviewer`, `DetectLoops` and `RelevanceCompaction` judges are uninstrumented on purpose; the `ToolOutputLimits` summarizer is uninstrumented with no reason given. Should they follow #15569?
+3. **Internal models off the run's instrumentation.** The `ToolCallJudge`, `ApprovalReviewer`, `DetectLoops` and `RelevanceCompaction` judges are uninstrumented on purpose; the `ToolOutputLimits` summarizer is traced only under `Agent.instrument_all()`, and its docs say so. Should they follow #15569?
 4. **Setup outside tool calls.** `ComputerUse` display setup (it runs through the backend's own `run_command`, not a `Workspace` method) and `Skills`' library reads (in `for_run`, before the run context exists) have no span. `Workspace` calls made inside a run open `workspace {operation}` spans (#11598); calls made outside a run record nothing. Should setup that skips `Workspace` methods, or runs outside a run, get a span?
 5. **Events instead of spans.** Can typed events and callbacks stand in for spans? No rule says.
 6. **Instruction loading and steering.** Visible only in `chat` messages, so only with content on. Do they need a content-free decision?
