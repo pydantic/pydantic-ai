@@ -14766,6 +14766,26 @@ def test_tool_availability_delta_treats_blank_tool_call_id_as_absent(tool_call_i
     ]
 
 
+def test_records_after_a_user_prompt_load_back_after_it():
+    """A load and a reveal recorded behind a user prompt, as after an in-request compaction (#17183), keep their place.
+
+    Loaded ahead of the prompt instead, the next request would send them in another order than the server's history.
+    """
+    request = ModelRequest(
+        parts=[
+            UserPromptPart(content='Question 1'),
+            CapabilityLoadDeltaPart(loaded=['refunds']),
+            ToolAvailabilityDeltaPart(tools_added=['refund_status']),
+        ]
+    )
+
+    [loaded] = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages([request]))
+
+    assert [type(part).__name__ for part in loaded.parts] == snapshot(
+        ['UserPromptPart', 'CapabilityLoadDeltaPart', 'ToolAvailabilityDeltaPart']
+    )
+
+
 @pytest.mark.parametrize(
     'added, expected_added',
     [

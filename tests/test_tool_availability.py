@@ -29,6 +29,7 @@ from pydantic_ai.exceptions import (
     UnexpectedModelBehavior,
 )
 from pydantic_ai.messages import (
+    CapabilityLoadDeltaPart,
     CompactionPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
@@ -168,6 +169,13 @@ async def test_capability_loaded_before_a_compaction_response_stays_callable(
     result = await agent.run('go', message_history=history)
 
     assert result.output == 'done'
+    assert [
+        (part.content, part.outcome)
+        for part in iter_message_parts(result.new_messages(), ModelRequest, ToolReturnPart)
+        if part.tool_name == 'guarded_tool'
+    ] == [('ran', 'success')]
+    first_request = result.new_messages()[0]
+    assert [part.loaded for part in first_request.parts if isinstance(part, CapabilityLoadDeltaPart)] == [['guarded']]
 
 
 @pytest.mark.parametrize(('boundary', 'provider_name'), _INVALID_WIRE_BOUNDARIES)
@@ -177,9 +185,10 @@ async def test_capability_prepare_tools_governs_a_tool_of_a_load_recorded_again(
     """A tool of a load recorded again after a compaction still answers to its owner's `prepare_tools`.
 
     The mirror of `test_capability_loaded_before_a_compaction_response_stays_callable`, which pins
-    that such a call is *not* refused. Admitting it is only half an answer: authorization and
-    filtering have to read the same set. A capability using `prepare_tools` as a permission filter
-    must not be bypassed, so the filter runs with the capability loaded and removes its tool.
+    that, without a filter, the load is recorded again and the call runs. Admitting it is only half
+    an answer: authorization and filtering have to read the same set. A capability using
+    `prepare_tools` as a permission filter must not be bypassed, so the filter runs with the
+    capability loaded and removes its tool, and the call is refused.
 
     The test explicitly stamps `ModelResponse.provider_name`, so the serving provider skips the boundary.
     """

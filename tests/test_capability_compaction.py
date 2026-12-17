@@ -98,6 +98,7 @@ from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 with try_import() as ui_adapters_available:
     from pydantic_ai.ui.ag_ui import AGUIAdapter
+    from pydantic_ai.ui.ag_ui._utils import ENCRYPTED_VALUE_VERSION, detect_ag_ui_version, parse_ag_ui_version
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 COMPACTION_USAGE = RequestUsage(input_tokens=1000, output_tokens=50)
@@ -3579,9 +3580,20 @@ def _through_ag_ui(messages: list[ModelMessage]) -> list[ModelMessage]:
 
 
 @pytest.mark.skipif(not ui_adapters_available(), reason='UI adapter dependencies not installed')
-# The lowest `ag-ui-protocol` can't carry `tool_kind` either, and says so.
-@pytest.mark.filterwarnings('ignore:ag-ui-protocol 0.1.10 predates:UserWarning')
-@pytest.mark.parametrize('round_trip', [_through_vercel_ai, _through_ag_ui])
+@pytest.mark.parametrize(
+    'round_trip',
+    [
+        _through_vercel_ai,
+        pytest.param(
+            _through_ag_ui,
+            # Below it, the `load_capability` exchange loads back as a plain tool call, so the history has no load.
+            marks=pytest.mark.skipif(
+                not ui_adapters_available() or parse_ag_ui_version(detect_ag_ui_version()) < ENCRYPTED_VALUE_VERSION,
+                reason='`ag-ui-protocol` before 0.1.11 has no carrier for `tool_kind`',
+            ),
+        ),
+    ],
+)
 async def test_a_history_rebuilt_without_run_id_keeps_the_load(
     round_trip: Callable[[list[ModelMessage]], list[ModelMessage]],
 ):
