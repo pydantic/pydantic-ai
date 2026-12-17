@@ -139,7 +139,6 @@ class PGTaskEngine:
         later = datetime.now(UTC) + timedelta(hours=1)
         handle = await self.client.enqueue(self.definition.request(None, max_attempts=10, run_at=later))
         run = self.runs[handle.id] = _Run(handle.id, agent, prompt)
-        await self._make_due(run)
         await self._attempt(run)
         run.record = await self._checkpoints(run)
         # No step had a checkpoint when the first attempt began, so none of its steps ran again.
@@ -160,7 +159,6 @@ class PGTaskEngine:
                         (started.task_id, name, occurrence),
                     )
         retained = set(await self._checkpoints(started))
-        await self._make_due(started)
         await self._attempt(started)
         return await self._engine_run(started, retained=retained)
 
@@ -173,8 +171,12 @@ class PGTaskEngine:
             )
 
     async def _attempt(self, run: _Run) -> None:
-        """Wait for the worker to claim the task and for its next attempt to fail."""
+        """Make the task's pending attempt due, and wait for the worker to claim it and for that attempt to fail.
+
+        The attempts are counted before the task is due, so an attempt that ends before the wait starts still counts.
+        """
         attempts = len(run.outputs)
+        await self._make_due(run)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             # real-wait: the worker is a native thread pool, so the task's state in Postgres is all there is to await
             while not await self._failed_attempt(run, attempts + 1):  # real-wait: see above
