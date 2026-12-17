@@ -2831,6 +2831,29 @@ async def test_a_session_cancelled_while_activating_deactivates_what_had_activat
     assert log == ['audit: activate', 'audit: deactivate']
 
 
+async def test_a_failing_on_deactivate_does_not_replace_the_cancellation_of_a_session() -> None:
+    """The cancellation stays what the session leaves with, so the scope that cancelled it catches it."""
+    log: list[str] = []
+    scope = anyio.CancelScope()
+
+    @dataclass
+    class _FailsToDeactivate(_ActivationLog):
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            await super().on_deactivate(ctx)
+            raise RuntimeError('cannot deactivate')
+
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_FailsToDeactivate(log=log, id='audit')])
+
+    with scope:
+        async with agent.realtime(FakeRealtimeModel(_ScriptedConnection(), profile=_UPDATES)).session():
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+            raise NotImplementedError  # pragma: no cover
+
+    assert scope.cancelled_caught
+    assert log == ['audit: activate', 'audit: deactivate']
+
+
 async def test_model_instructions_match_a_realtime_model() -> None:
     """A realtime model has no `Model.profile`, but its name is matched like any other model's."""
     agent = Agent(instructions='Be helpful.')
