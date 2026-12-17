@@ -7,6 +7,7 @@ provider, and the event types and run-context guards, which make no provider req
 from __future__ import annotations
 
 import copy
+import json
 import pickle
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -95,6 +96,7 @@ from .batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .conftest import IsDatetime, IsInstance, IsStr, conversation_view, try_import
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
+from .gated_calls import gate_tool
 
 with try_import() as ui_adapters_available:
     from pydantic_ai.ui.ag_ui import AGUIAdapter
@@ -2187,8 +2189,22 @@ async def test_capability_loads_recorded_again_state_their_instructions_on_the_c
     ] == [(1, 'Weather runbook.')]
 
 
-LOWERED_WEATHER_BLOCK = IsStr(
-    regex=r'Weather runbook\.\n\n\{"gate_tool": "call_toolset_\w+_tool", .*"get_forecast".*\}'
+LOWERED_WEATHER_BLOCK = 'Weather runbook.\n\n' + json.dumps(
+    {
+        'gate_tool': gate_tool('weather'),
+        'toolset': 'weather',
+        'tools': [
+            {
+                'name': 'get_forecast',
+                'input_schema': {
+                    'additionalProperties': False,
+                    'properties': {'city': {'type': 'string'}},
+                    'required': ['city'],
+                    'type': 'object',
+                },
+            }
+        ],
+    }
 )
 """The block of the `weather` capability below operator authority: its instructions, then its tools' gate catalog."""
 
@@ -2222,7 +2238,7 @@ async def test_lowered_instructions_a_compaction_drops_are_stated_on_the_compact
     assert result.output == 'done'
     assert len(result.compactions) == 1
     # Request 1 is the compacted one. The block is rendered as user-channel data, never as instructions.
-    assert [user_channel_statements(messages, 'Weather runbook.') for messages in sent] == [1, 1, 1]
+    assert [user_channel_statements(messages, LOWERED_WEATHER_BLOCK) for messages in sent] == [1, 1, 1]
     assert [
         (index, part.content, part.authority)
         for index, message in enumerate(result.all_messages())
@@ -2232,8 +2248,7 @@ async def test_lowered_instructions_a_compaction_drops_are_stated_on_the_compact
 
 
 def user_channel_statements(messages: Sequence[ModelMessage], text: str) -> int:
-    """How many user-channel parts in `messages` hold an item that opens with `text`, as a block below operator authority
-    is sent: a lowered capability's block carries its tools' catalog after its instructions."""
+    """How many user-channel parts in `messages` hold `text` as an item, as a block below operator authority is sent."""
     return sum(
         1
         for message in messages
@@ -2241,7 +2256,7 @@ def user_channel_statements(messages: Sequence[ModelMessage], text: str) -> int:
         for part in message.parts
         if isinstance(part, UserPromptPart)
         and not isinstance(part.content, str)
-        and any(isinstance(item, TextContent) and item.content.startswith(text) for item in part.content)
+        and any(isinstance(item, TextContent) and item.content == text for item in part.content)
     )
 
 
@@ -2279,7 +2294,7 @@ async def test_a_lowered_deferred_capability_s_load_a_compaction_drops_states_it
     assert result.output == 'done'
     assert len(result.compactions) == 1
     # Request 2 is the compacted one.
-    assert [user_channel_statements(messages, 'Weather runbook.') for messages in sent] == [0, 1, 1, 1]
+    assert [user_channel_statements(messages, LOWERED_WEATHER_BLOCK) for messages in sent] == [0, 1, 1, 1]
     assert [
         (index, part.content, part.authority)
         for index, message in enumerate(result.all_messages())
