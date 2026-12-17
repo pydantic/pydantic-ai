@@ -1124,6 +1124,87 @@ async def test_an_unlowered_wrapper_keeps_a_wrapped_containers_instructions_in_t
     ]
 
 
+def _deferred_children() -> CombinedCapability[None]:
+    return CombinedCapability[None](
+        [
+            Capability[None](id='first', instructions='First note.'),
+            Capability[None](id='second', instructions='Second note.').with_authority('none'),
+        ],
+        id='w',
+        defer_loading=True,
+        description='W.',
+    )
+
+
+@pytest.mark.parametrize(
+    'capability',
+    [
+        pytest.param(
+            lambda: WrapperCapability[None](
+                _children_with_instructions(), id='w', defer_loading=True, description='W.'
+            ).with_authority('user'),
+            id='deferred_lowered_wrapper',
+        ),
+        pytest.param(
+            lambda: WrapperCapability[None](_deferred_children()).with_authority('user'),
+            id='lowered_wrapper_over_deferred_container',
+        ),
+    ],
+)
+async def test_a_deferred_lowered_wrapper_states_each_child_at_its_ceiling_once_loaded(
+    capability: Callable[[], AbstractCapability[None]],
+):
+    """Nothing is stated before the load; after it, each child is stated at no more than the wrapper's ceiling."""
+    received = Received()
+    responses = [ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'}, tool_call_id='load')])]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        received.messages.append(messages)
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability()])
+    result = await agent.run('Hi')
+
+    assert statements(received.messages[0]) == []
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('first')), 'First note.', 'user'),
+        (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none'),
+    ]
+    assert last_request_texts(received.messages[-1])[1::2] == [
+        '<capability_instructions>First note.</capability_instructions>',
+        '<capability_instructions>Second note.</capability_instructions>',
+    ]
+    assert not any('note.' in (instructions or '') for instructions in received.instructions)
+
+
+async def test_an_unlowered_wrapper_over_a_deferred_container_states_its_lowered_child_once_loaded():
+    received = Received()
+    responses = [ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'}, tool_call_id='load')])]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.instructions.append(info.instructions)
+        received.messages.append(messages)
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[WrapperCapability[None](_deferred_children())],
+    )
+    result = await agent.run('Hi')
+
+    assert statements(received.messages[0]) == []
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('w')), 'First note.', 'operator'),
+        (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none'),
+    ]
+    assert last_request_texts(received.messages[-1])[-1] == (
+        '<capability_instructions>Second note.</capability_instructions>'
+    )
+    assert not any('note.' in (instructions or '') for instructions in received.instructions)
+
+
 async def test_an_operator_container_that_writes_its_own_instructions_warns_it_replaces_a_lowered_childs():
     received = Received()
 
