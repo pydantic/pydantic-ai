@@ -5453,7 +5453,7 @@ class TestDynamicCatalog:
             return None  # pragma: no cover - only the signature reaches the model here
 
         tool = Tool.from_schema(function=_search, name='search', description='A search.', json_schema=json_schema)
-        toolset = CodeModeToolset(wrapped=FunctionToolset([tool]), tool_selector='all', dynamic_catalog=True)
+        toolset = CodeModeToolset(wrapped=FunctionToolset([tool]), tools='all', dynamic_catalog=True)
         ctx = build_run_context(None)
         await toolset.get_tools(ctx)
         instructions = await toolset.get_instructions(ctx)
