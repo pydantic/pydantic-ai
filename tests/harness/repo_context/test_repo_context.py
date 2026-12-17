@@ -3867,13 +3867,13 @@ class TestDurableReplayPatch:
     async def test_run_recorded_before_the_patch_keeps_a_configured_nested_exclude(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Only the default `nested_exclude` replays as the earlier default: a configured one applies as it is."""
+        """Only the default `nested_exclude` replays as the earlier default: a configured one applies as written."""
 
         async def _unpatched(self: RunDurability, patch_id: str) -> bool:
             return False
 
         monkeypatch.setattr(RunDurability, '_patched', _unpatched)
-        for directory in ('node_modules', 'generated'):
+        for directory in ('node_modules', 'generated', 'Build'):
             _write(tmp_path / directory / 'AGENTS.md', directory)
             _write(tmp_path / directory / 'x.py', 'x')
 
@@ -3885,14 +3885,21 @@ class TestDurableReplayPatch:
                     index: DeltaToolCall(
                         name='read_file', json_args=f'{{"path":"{path}"}}', tool_call_id=f'read{index}'
                     )
-                    for index, path in enumerate(('node_modules/x.py', 'generated/x.py'))
+                    for index, path in enumerate(('node_modules/x.py', 'generated/x.py', 'Build/x.py'))
                 }
 
         result = await Agent(
             FunctionModel(stream_function=stream),
-            capabilities=[FileSystem(), RepoContext(autoload_instructions=False, nested_exclude=('generated',))],
+            capabilities=[
+                FileSystem(),
+                RepoContext(autoload_instructions=False, nested_exclude=('generated', 'build')),
+            ],
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
-        # `node_modules` was in the earlier default, so only the configured `generated` is left out.
-        assert _repo_notes(result.all_messages()) == snapshot(
-            ['<context_file path="node_modules/AGENTS.md">node_modules</context_file>']
+        # `node_modules` was in the earlier default, and v2.81.0 matched case-sensitively, so only the configured
+        # `generated` is left out: `build` doesn't match `Build`. The reads run in parallel, so their notes are sorted.
+        assert sorted(_repo_notes(result.all_messages())) == snapshot(
+            [
+                '<context_file path="Build/AGENTS.md">Build</context_file>',
+                '<context_file path="node_modules/AGENTS.md">node_modules</context_file>',
+            ]
         )
