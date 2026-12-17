@@ -55,6 +55,7 @@ from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
+from tests.pax.function_models import without_working_directory
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -84,7 +85,7 @@ class Script:
         self.tools: list[list[str]] = []
 
     def respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        request = messages[-1]
+        request = without_working_directory(messages[-1:])[0]
         assert isinstance(request, ModelRequest)
         part = request.parts[-1]
         if isinstance(part, UserPromptPart):

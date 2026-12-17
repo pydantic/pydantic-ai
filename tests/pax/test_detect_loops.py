@@ -25,6 +25,7 @@ from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from tests.pax.function_models import without_working_directory
 
 Reply = Sequence[str] | Sequence[DeltaToolCall] | Sequence[DeltaThinkingPart]
 """One scripted model response, as the chunks it streams: text, a single tool call's pieces, or thinking."""
@@ -87,7 +88,7 @@ async def run(
 
 def newest_request(messages: list[ModelMessage]) -> list[str]:
     """The newest request's parts: user text in full, every other part by its kind."""
-    request = messages[-1]
+    request = without_working_directory(messages[-1:])[0]
     assert isinstance(request, ModelRequest)
     return [str(part.content) if isinstance(part, UserPromptPart) else part.part_kind for part in request.parts]
 
