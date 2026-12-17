@@ -212,3 +212,37 @@ def test_a_capability_that_reads_authority_off_a_source_is_a_site():
 )
 def test_the_scan_detects(source: str, expected: set[Site]):
     assert set(scan_source_lines('m.py', source)) == expected
+
+
+_CORE_MODULE = 'pydantic_ai_slim/pydantic_ai/capabilities/m.py'
+
+
+@pytest.mark.parametrize(
+    'path, source, expected',
+    [
+        (
+            _CORE_MODULE,
+            'from .._framing import TOOL_RESULT_TAG\ndef f(text):\n    return TOOL_RESULT_TAG in text',
+            {(_CORE_MODULE, 'f', FRAME_MATCH)},
+        ),
+        (
+            _CORE_MODULE,
+            'from .. import _framing\ndef f(text):\n    return _framing.TOOL_RESULT_TAG in text',
+            {(_CORE_MODULE, 'f', FRAME_MATCH)},
+        ),
+        (
+            _CORE_MODULE,
+            'from .._framing import resembles_frame as has_frame\ndef f(text):\n    return has_frame(text)',
+            {(_CORE_MODULE, 'f', FRAME_MATCH)},
+        ),
+        # Pax has its own `framing` module, which a relative import outside core reaches instead.
+        (
+            'src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/m.py',
+            'from .framing import PAGE_TAG\ndef f(text):\n    return PAGE_TAG in text',
+            set[Site](),
+        ),
+    ],
+)
+def test_the_scan_resolves_relative_imports(path: str, source: str, expected: set[Site]):
+    """Core's capabilities import framing relatively, as `from .._framing import ...` or `from .. import _framing`."""
+    assert set(scan_source_lines(path, source)) == expected

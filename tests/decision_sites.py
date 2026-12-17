@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import re
 from collections.abc import Iterator
+from pathlib import PurePosixPath
 
 from .site_scan import REPO, Site, SiteVisitor, call_name, scan_roots
 
@@ -88,7 +89,7 @@ class _ModuleNames:
     add sites, never hide one.
     """
 
-    def __init__(self, tree: ast.Module) -> None:
+    def __init__(self, tree: ast.Module, path: str) -> None:
         self.tags: set[str] = set()
         self.re_modules: set[str] = {'re'}
         self.re_functions: set[str] = set()
@@ -98,9 +99,10 @@ class _ModuleNames:
         """Core's frame detectors under the names this module calls them by, aliases included."""
         bindings: list[tuple[list[ast.expr], ast.expr]] = []
         for node in ast.walk(tree):
+            module = _imported_module(node, path) if isinstance(node, ast.ImportFrom) else None
             if isinstance(node, ast.Import):
                 self.re_modules.update(alias.asname or alias.name for alias in node.names if alias.name == 're')
-            elif isinstance(node, ast.ImportFrom) and node.module == 're':
+            elif isinstance(node, ast.ImportFrom) and module == 're':
                 self.re_functions.update(
                     alias.asname or alias.name for alias in node.names if alias.name in _REGEX_FUNCTIONS
                 )
@@ -110,13 +112,13 @@ class _ModuleNames:
                     for alias in node.names
                     if alias.name in _FRAMING_MODULES
                 )
-            elif isinstance(node, ast.ImportFrom) and node.module == 'pydantic_ai':
+            elif isinstance(node, ast.ImportFrom) and module == 'pydantic_ai':
                 self.framing_modules.update(
                     alias.asname or alias.name
                     for alias in node.names
                     if f'pydantic_ai.{alias.name}' in _FRAMING_MODULES
                 )
-            if isinstance(node, ast.ImportFrom) and node.module in _FRAMING_MODULES:
+            if isinstance(node, ast.ImportFrom) and module in _FRAMING_MODULES:
                 self.tags.update(alias.asname or alias.name for alias in node.names if alias.name.isupper())
                 self.detectors.update(
                     alias.asname or alias.name for alias in node.names if alias.name in _FRAME_DETECTORS
@@ -147,6 +149,18 @@ class _ModuleNames:
         if isinstance(node, ast.Attribute) and node.attr.isupper() and call_name(node.value) in self.framing_modules:
             return True
         return isinstance(node, (ast.Tuple, ast.List, ast.Set)) and any(self._holds_tags(elt) for elt in node.elts)
+
+
+def _imported_module(node: ast.ImportFrom, path: str) -> str | None:
+    """The absolute name of the module `node` imports from, a relative import resolved against the file at `path`."""
+    if not node.level:
+        return node.module
+    package = PurePosixPath(path).parent.parts
+    # Only core reaches core's framing modules by a relative import, and core's modules are under `pydantic_ai_slim/`.
+    if package[:1] != ('pydantic_ai_slim',):
+        return None
+    base = package[1 : len(package) - node.level + 1]
+    return '.'.join([*base, *([node.module] if node.module else [])])
 
 
 def _bound_names(target: ast.expr) -> Iterator[str]:
@@ -252,7 +266,7 @@ class _Visitor(SiteVisitor):
 def scan_source_lines(path: str, source: str) -> dict[Site, int]:
     """The decision sites in one module's `source`, reported under `path`, each with the line it is on."""
     tree = ast.parse(source, filename=path)
-    visitor = _Visitor(path, _ModuleNames(tree))
+    visitor = _Visitor(path, _ModuleNames(tree, path))
     visitor.visit(tree)
     return visitor.sites
 
