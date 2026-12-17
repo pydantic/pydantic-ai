@@ -116,7 +116,7 @@ async def test_a_command_is_one_span_recording_the_command_the_tool_gave(
 
     await agent.run('go', workspace=BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
 
-    # The login-path probe, then the command: both inside the one call.
+    # The sandboxed check that `cwd` is a directory, then the command: both inside the one call.
     assert len(tools.bwrap_calls) == 2
     spans = [span for span in exporter.get_finished_spans() if span.name.startswith('workspace ')]
     assert [
