@@ -7,6 +7,7 @@ from pathlib import Path
 
 import anyio
 import pytest
+from pydantic import BaseModel
 from rich.console import Console
 from rich.text import Text
 
@@ -17,9 +18,10 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import Plugin, TurnStart
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, is_plain_followup
@@ -640,7 +642,7 @@ async def test_interrupt_batching_stops_if_candidate_vanishes_during_override_ch
         return name
 
     shell.session.resolve_model = vanish
-    assert await shell._take_batched_followups('first') == ()  # pyright: ignore[reportPrivateUsage]
+    assert await shell._take_batched_followups() == ()  # pyright: ignore[reportPrivateUsage]
     await shell.close('exit')
 
 
@@ -709,3 +711,193 @@ async def test_queue_helpers_respect_held_edits_control_signals_and_explicit_ste
         # Control signal at head stops batching.
         live.submit(KeyboardInterrupt())
         assert live.peek_plain_followup() is None
+
+
+@pytest.mark.parametrize('use_editor', [False, True])
+async def test_interrupt_batching_does_not_batch_entry_edited_in_place_during_override_await(
+    tmp_path: Path, use_editor: bool
+) -> None:
+    first_streaming = anyio.Event()
+    all_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield f'reply {len(seen_requests)}'
+        if len(seen_requests) == 3:
+            all_done.set()
+
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript, headless=not use_editor)
+    edited = False
+
+    def edit_during_resolve(name: str) -> str:
+        nonlocal edited
+        assert not edited and name == 'unknown:probe'
+        edited = True
+        target = next(item for item in shell.queue if 'original' in item.text)
+        shell.edit_queued(target.id, 'edited in place')
+        return name
+
+    shell.session.resolve_model = edit_during_resolve
+
+    if use_editor:
+        async with _bound_editor(shell) as live:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(shell.loop)
+                _queue(live, 'start')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await first_streaming.wait()
+                _queue(live, 'alpha', '$unknown:probe original')
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await all_done.wait()
+                await anyio.sleep(0)
+                live.submit(EOFError())
+    else:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            shell.send_input('start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            shell.send_input('alpha')
+            shell.send_input('$unknown:probe original')
+            assert shell.interrupts.cancel(exit_on_repeat=False)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_done.wait()
+            await anyio.sleep(0)
+            tasks.cancel_scope.cancel()
+    await shell.close('eof' if use_editor else 'exit')
+
+    assert edited is True
+    assert seen_requests == [['start'], ['alpha'], ['edited in place']]
+
+
+class _TurnHookSettings(BaseModel):
+    action: str = 'cancel'
+
+
+class _TurnHookPlugin(Plugin[_TurnHookSettings]):
+    async def on_turn_start(self, event: TurnStart) -> None:
+        if event.text != 'first':
+            return
+        if self.settings.action == 'cancel':
+            event.cancel('blocked by policy')
+        elif self.settings.action == 'error':
+            raise RuntimeError('hook failed')
+        elif self.settings.action == 'blank':
+            event.text = '   '
+        else:
+            event.text = 'rewritten first'
+
+
+@pytest.mark.parametrize('action', ['cancel', 'error', 'blank'])
+async def test_turn_start_cancel_or_blank_rewrite_preserves_batched_followups(tmp_path: Path, action: str) -> None:
+    first_streaming = anyio.Event()
+    all_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+    expected_requests = 4 if action == 'blank' else 3
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield f'reply {len(seen_requests)}'
+        if len(seen_requests) == expected_requests:
+            all_done.set()
+
+    transcript = StringIO()
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=transcript, force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='turn-hook',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': action},
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=False,
+    )
+    await shell.loader.load_all()
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'first', 'second', 'third')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    if action == 'blank':
+        assert seen_requests == [['start'], ['   '], ['second'], ['third']]
+    else:
+        assert seen_requests == [['start'], ['second'], ['third']]
+
+
+async def test_turn_start_non_empty_rewrite_still_batches_followups(tmp_path: Path) -> None:
+    first_streaming = anyio.Event()
+    second_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield 'batched rewritten'
+        second_done.set()
+
+    transcript = StringIO()
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=transcript, force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='turn-hook',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': 'rewrite'},
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=False,
+    )
+    await shell.loader.load_all()
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'first', 'second', 'third')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await second_done.wait()
+            await anyio.sleep(0)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert seen_requests == [['start'], ['rewritten first', 'second', 'third']]

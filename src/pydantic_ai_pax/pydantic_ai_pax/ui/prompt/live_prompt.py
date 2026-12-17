@@ -43,6 +43,7 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import (
     can_steer,
     input_kind,
     is_plain_followup,
+    plain_followup_prefix,
     queue_index,
     requeue_index,
 )
@@ -465,6 +466,11 @@ class LivePrompt:
             raise value
         return value.text
 
+    def plain_followups(self) -> tuple[QueuedPrompt, ...]:
+        """Leading consecutive plain prompts ahead of any held edit, without removing them."""
+        limit = self._return_index() if self._editing is not None else len(self._submissions)
+        return plain_followup_prefix(tuple(islice(self._submissions, limit)))
+
     def peek_plain_followup(self) -> QueuedPrompt | None:
         """The next runnable entry if it is a plain prompt ahead of any held edit, without removing it."""
         if not self._submissions or (self._editing is not None and self._return_index() == 0):
@@ -472,9 +478,9 @@ class LivePrompt:
         head = self._submissions[0]
         return head if is_plain_followup(head) else None
 
-    def pop_followup(self, entry: QueuedPrompt) -> bool:
-        """Consume `entry` if it is still the next runnable plain follow-up."""
-        if self.peek_plain_followup() is not entry:
+    def pop_followup(self, entry: QueuedPrompt, *, expected_text: str | None = None) -> bool:
+        """Consume `entry` if it is still the next runnable plain follow-up and matches `expected_text`."""
+        if self.peek_plain_followup() is not entry or (expected_text is not None and entry.text != expected_text):
             return False
         self._submissions.popleft()
         if not self._submissions and not self._wake_pending:

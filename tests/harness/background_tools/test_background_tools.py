@@ -3362,8 +3362,8 @@ class TestRunningCalls:
 
     async def test_two_simultaneous_calls_with_only_one_backgrounded(self) -> None:
         calls = RunningCalls()
-        both_started = asyncio.Event()
-        started_count = 0
+        fast_started = asyncio.Event()
+        slow_started = asyncio.Event()
         release_fast = asyncio.Event()
         release_slow = asyncio.Event()
         step_returns: list[tuple[str, str]] = []
@@ -3377,8 +3377,8 @@ class TestRunningCalls:
                 last = messages[-1]
                 assert isinstance(last, ModelRequest)
                 for part in last.parts:
-                    if isinstance(part, ToolReturnPart):
-                        step_returns.append((part.tool_name, str(part.content)))
+                    assert isinstance(part, ToolReturnPart)
+                    step_returns.append((part.tool_name, str(part.content)))
                 release_slow.set()
                 return ModelResponse(parts=[TextPart(content='waiting')])
             return ModelResponse(
@@ -3392,26 +3392,23 @@ class TestRunningCalls:
 
         @agent.tool_plain
         async def fast() -> str:
-            nonlocal started_count, fast_invocations
+            nonlocal fast_invocations
             fast_invocations += 1
-            started_count += 1
-            if started_count == 2:
-                both_started.set()
+            fast_started.set()
             await release_fast.wait()
             return 'fast-ok'
 
         @agent.tool_plain
         async def slow() -> str:
-            nonlocal started_count, slow_invocations
+            nonlocal slow_invocations
             slow_invocations += 1
-            started_count += 1
-            if started_count == 2:
-                both_started.set()
+            slow_started.set()
             await release_slow.wait()
             return 'slow-ok'
 
         run_task = asyncio.create_task(agent.run('go'))
-        await asyncio.wait_for(both_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await asyncio.wait_for(fast_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await asyncio.wait_for(slow_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
         assert set(calls.live()) == {('c_fast', 'fast', False), ('c_slow', 'slow', False)}
         assert calls.background('c_slow') is True
@@ -3687,3 +3684,111 @@ class TestRunningCalls:
             custom_capability_types=[BackgroundTools],
         )
         assert spec_agent is not None
+
+    @pytest.mark.parametrize('yield_before_cancel', [False, True])
+    async def test_cancel_adopted_work_before_first_await(self, yield_before_cancel: bool) -> None:
+        calls = RunningCalls()
+        started = asyncio.Event()
+        cleaned_up = asyncio.Event()
+        completed = False
+
+        class CancelAfterAdopt(AbstractCapability[Any]):
+            async def wrap_tool_execute(
+                self,
+                ctx: RunContext[Any],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: dict[str, Any],
+                handler: WrapToolExecuteHandler,
+            ) -> Any:
+                result = await handler(args)
+                if yield_before_cancel:
+                    await asyncio.sleep(0)
+                for work in ctx.in_flight.live(kind='background_tool'):
+                    work.cancel()
+                return result
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}', tool_call_id='call_adopt_cancel')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            capabilities=[CancelAfterAdopt(), BackgroundTools(calls=calls)],
+        )
+
+        @agent.tool_plain
+        async def slow() -> str:
+            nonlocal completed
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned_up.set()
+            completed = True  # pragma: no cover
+            return 'never'  # pragma: no cover
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert calls.background('call_adopt_cancel') is True
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+        assert result.output == 'done'
+        await asyncio.wait_for(cleaned_up.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        assert completed is False
+        assert calls.live() == ()
+
+    async def test_token_rejects_stale_call_id_reuse(self) -> None:
+        calls = RunningCalls()
+        assert calls.token('missing') is None
+        first_started = asyncio.Event()
+        first_release = asyncio.Event()
+        second_started = asyncio.Event()
+        second_release = asyncio.Event()
+        invocations = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = [
+                part.content
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+            if not returns:
+                return ModelResponse(parts=[ToolCallPart(tool_name='step', args='{}', tool_call_id='same_id')])
+            if returns == ['first']:
+                return ModelResponse(parts=[ToolCallPart(tool_name='step', args='{}', tool_call_id='same_id')])
+            return ModelResponse(parts=[TextPart(content='done')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(calls=calls)])
+
+        @agent.tool_plain
+        async def step() -> str:
+            nonlocal invocations
+            invocations += 1
+            if invocations == 1:
+                first_started.set()
+                await first_release.wait()
+                return 'first'
+            second_started.set()
+            await second_release.wait()
+            return 'second'
+
+        run_task = asyncio.create_task(agent.run('go'))
+        await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        first_token = calls.token('same_id')
+        assert first_token is not None
+        first_release.set()
+        await asyncio.wait_for(second_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        second_token = calls.token('same_id')
+        assert second_token is not None and second_token != first_token
+        # Stale token from the first invocation must not promote the replacement call reusing `same_id`.
+        assert calls.background('same_id', token=first_token) is False
+        assert calls.live() == (('same_id', 'step', False),)
+        assert calls.background('same_id', token=second_token) is True
+        second_release.set()
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+        assert result.output == 'done'
+        assert calls.token('same_id') is None

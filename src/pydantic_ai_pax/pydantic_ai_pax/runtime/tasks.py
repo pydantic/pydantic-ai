@@ -320,6 +320,10 @@ class TaskRouter:
 _CLOSED_BEFORE_START = 'This session closed before the task could start.'
 
 
+PickerRequest = Literal['opened', 'pending', 'unavailable']
+"""Outcome of requesting the mid-turn Ctrl+B background picker."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class BackgroundCandidate:
     """One foreground delegated task or tool call eligible to move to the background."""
@@ -329,6 +333,7 @@ class BackgroundCandidate:
     name: str
     label: str
     detail: str
+    token: int | None = None
 
 
 class Tasks:
@@ -353,7 +358,7 @@ class Tasks:
         task_renderers: Callable[[], Sequence[TaskRenderer]] = lambda: (),
         delegate_tool: Callable[[], str] = lambda: SubAgents.tool_name,
         calls: RunningCalls | None = None,
-        request_picker: Callable[[], bool] | None = None,
+        request_picker: Callable[[], PickerRequest] | None = None,
     ) -> None:
         """`fire` tells plugins about the current conversation's tasks, while `listening` says one handles them.
 
@@ -591,6 +596,7 @@ class Tasks:
                     name=name,
                     label=f'Task: {name} [{record.id[:8]}]',
                     detail='\n'.join(detail_lines),
+                    token=record.generation,
                 )
             )
         for call_id, tool_name in self._foreground_tools():
@@ -606,19 +612,28 @@ class Tasks:
                         'Moves the running call to the background without restarting it; '
                         'its result arrives automatically.'
                     ),
+                    token=self.calls.token(call_id) if self.calls is not None else None,
                 )
             )
         return tuple(candidates)
 
+    def _background_task(self, candidate: BackgroundCandidate) -> tuple[bool, str]:
+        if candidate.token is not None:
+            record = self.owner.records.get(candidate.id)
+            if record is None or record.generation != candidate.token:
+                return False, 'No foreground tasks. /tasks opens the task inspector.'
+        try:
+            self.owner.background(candidate.id)
+        except (LookupError, ValueError) as exc:
+            return False, str(exc)
+        return True, f'Moved task {candidate.name} [{candidate.id[:8]}] to background. /tasks to inspect.'
+
     def background_candidate(self, candidate: BackgroundCandidate) -> str:
         """Move one selected task or tool call to the background and report what moved."""
         if candidate.kind == 'task':
-            try:
-                self.owner.background(candidate.id)
-            except (LookupError, ValueError) as exc:
-                return str(exc)
-            return f'Moved task {candidate.name} [{candidate.id[:8]}] to background. /tasks to inspect.'
-        if self.calls is not None and self.calls.background(candidate.id):
+            _, message = self._background_task(candidate)
+            return message
+        if self.calls is not None and self.calls.background(candidate.id, token=candidate.token):
             return f'Moved `{candidate.name}` to background.'
         return 'No foreground tasks. /tasks opens the task inspector.'
 
@@ -628,12 +643,10 @@ class Tasks:
         moved_tools: list[str] = []
         for candidate in candidates:
             if candidate.kind == 'task':
-                try:
-                    self.owner.background(candidate.id)
-                except (LookupError, ValueError):
-                    continue
-                moved_tasks += 1
-            elif self.calls is not None and self.calls.background(candidate.id):
+                moved, _ = self._background_task(candidate)
+                if moved:
+                    moved_tasks += 1
+            elif self.calls is not None and self.calls.background(candidate.id, token=candidate.token):
                 moved_tools.append(candidate.name)
         if moved_tasks and moved_tools:
             return f'Moved {moved_tasks} task(s) and {len(moved_tools)} tool(s) to background. /tasks to inspect.'
@@ -665,8 +678,12 @@ class Tasks:
             if self.calls is not None and self.calls.background(call_id):
                 return f'Moved `{terminal_text(tool_name)}` to background.'
             return 'No foreground tasks. /tasks opens the task inspector.'
-        if self.request_picker is not None and self.request_picker():
-            return ''
+        if self.request_picker is not None:
+            status = self.request_picker()
+            if status == 'opened':
+                return ''
+            if status == 'pending':
+                return 'Background picker already opening.'
         return self.background_all(self.background_candidates())
 
     def _task_rows(self, glyph: str) -> tuple[list[str], bool]:

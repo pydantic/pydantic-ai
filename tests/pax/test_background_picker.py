@@ -7,12 +7,15 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 from termflow.tui.keys import Key
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.background_tools import BackgroundTools, RunningCalls
 from pydantic_ai_harness.sub_agents import DelegationTask
@@ -26,11 +29,12 @@ from pydantic_ai_pax.plugins import PluginHost, SessionStart, TurnStart, prepare
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.runtime.tasks import BackgroundCandidate, Tasks
+from pydantic_ai_pax.runtime.tasks import BackgroundCandidate, PickerRequest, Tasks
 from pydantic_ai_pax.ui.menus.background_picker import BACKGROUND_ALL, build_background_menu, open_background_picker
 from pydantic_ai_pax.ui.rendering import theme
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.menu_script import Script, pick
+from tests.pax.surface_terminal import SurfaceTerminal
 from tests.pax.test_tasks import task
 
 
@@ -56,7 +60,7 @@ class _StubCalls(RunningCalls):
     def live(self) -> tuple[tuple[str, str, bool], ...]:
         return tuple(self.entries)
 
-    def background(self, call_id: str) -> bool:
+    def background(self, call_id: str, *, token: int | None = None) -> bool:
         self.requested.append(call_id)
         if not self.accept:
             return False
@@ -70,9 +74,9 @@ class _StubCalls(RunningCalls):
 def _tasks_with(calls: RunningCalls | None = None, *, request_picker: bool | None = None) -> tuple[Tasks, list[bool]]:
     picker_calls: list[bool] = []
 
-    def req() -> bool:
+    def req() -> PickerRequest:
         picker_calls.append(True)
-        return bool(request_picker)
+        return 'opened' if request_picker else 'unavailable'
 
     ui = Tasks(
         console=Console(file=io.StringIO()),
@@ -319,14 +323,20 @@ async def test_background_picker_menu_and_actions(monkeypatch: pytest.MonkeyPatc
         == 'Moved `run_command`, `run_code` to background.'
     )
 
-    # Edge cases on `background_candidate` and `background_all`: already-gone task/tool.
+    # Edge cases on `background_candidate` and `background_all`: already-gone or stale-generation task/tool.
     stale_task = BackgroundCandidate(kind='task', id='missing', name='worker', label='Task: worker', detail='')
+    stale_gen_task = BackgroundCandidate(
+        kind='task', id='missing', name='worker', label='Task: worker', detail='', token=1
+    )
     stale_tool = BackgroundCandidate(
         kind='tool', id='missing', name='run_command', label='Tool: run_command', detail=''
     )
     assert 'Unknown' in ui_all.background_candidate(stale_task) or ui_all.background_candidate(stale_task)
+    assert ui_all.background_candidate(stale_gen_task) == 'No foreground tasks. /tasks opens the task inspector.'
     assert ui_all.background_candidate(stale_tool) == 'No foreground tasks. /tasks opens the task inspector.'
-    assert ui_all.background_all([stale_task, stale_tool]) == 'No foreground tasks. /tasks opens the task inspector.'
+    assert ui_all.background_all([stale_task, stale_gen_task, stale_tool]) == (
+        'No foreground tasks. /tasks opens the task inspector.'
+    )
 
     # `background_all` with only tasks.
     started2 = asyncio.Event()
@@ -428,8 +438,8 @@ async def test_session_runtime_ctrl_b_backgrounds_running_tool_in_real_turn(
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             first_notice = shell.tasks.promote()
             if mode == 'picker':
-                # Second press while picker is pending is ignored rather than opening a duplicate overlay.
-                assert shell._request_background_picker() is False  # pyright: ignore[reportPrivateUsage]
+                # Second press while picker is pending returns 'pending' rather than opening a duplicate overlay.
+                assert shell._request_background_picker() == 'pending'  # pyright: ignore[reportPrivateUsage]
             return first_notice
 
         trigger_task = asyncio.create_task(trigger_ctrl_b())
@@ -462,8 +472,8 @@ async def test_session_runtime_picker_updates_editor_notice_and_handles_cancel(
         workspace=tmp_path,
         load_plugins=False,
     )
-    # Without an active turn, `_request_background_picker` returns False.
-    assert shell._request_background_picker() is False  # pyright: ignore[reportPrivateUsage]
+    # Without an active turn, `_request_background_picker` returns 'unavailable'.
+    assert shell._request_background_picker() == 'unavailable'  # pyright: ignore[reportPrivateUsage]
 
     # With a bound editor, `_run_background_picker` writes the notice to the editor and repaints.
     class _FakeEditor:
@@ -553,3 +563,187 @@ async def test_create_shell_interactive_vs_headless_coder_background_tools(tmp_p
     assert headless_shell.loader.live_session.running_calls is None
     assert not any(isinstance(cap, BackgroundTools) for cap in headless_shell.loader.run_capabilities())
     await headless_shell.close('exit')
+
+
+async def test_second_ctrl_b_while_picker_pending_is_noop_through_terminal_chords(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    both_started = asyncio.Event()
+    release_tools = asyncio.Event()
+    picker_entered = asyncio.Event()
+    picker_release = asyncio.Event()
+    started_count = 0
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if any(
+            isinstance(part, ToolReturnPart)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        ):
+            release_tools.set()
+            yield 'done'
+            return
+        yield {
+            0: DeltaToolCall(name='slow_tool', json_args='{"label": "a"}', tool_call_id='call_a'),
+            1: DeltaToolCall(name='slow_tool', json_args='{"label": "b"}', tool_call_id='call_b'),
+        }
+
+    agent = Agent(FunctionModel(stream_function=stream_fn))
+
+    @agent.tool_plain
+    async def slow_tool(label: str) -> str:
+        nonlocal started_count
+        started_count += 1
+        if started_count == 2:
+            both_started.set()
+        await release_tools.wait()
+        return f'finished-{label}'
+
+    async def fake_picker(tasks: Tasks) -> str:
+        picker_entered.set()
+        await picker_release.wait()
+        return ''
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.background_picker.open_background_picker', fake_picker)
+
+    surface = SurfaceTerminal(width=80, height=24)
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=surface, force_terminal=True, width=80, height=24),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+    )
+    assert shell.terminal is not None
+    assert shell.tasks.calls is not None
+    shell.plugins = (BackgroundTools(calls=shell.tasks.calls),)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        async with shell.process, agent, shell.terminal._opened(shell):  # pyright: ignore[reportPrivateUsage]
+            editor = shell.terminal.editor
+            assert editor is not None
+            turn_task = asyncio.create_task(shell.run_turn(TurnStart(text='run both')))
+            await asyncio.wait_for(both_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            # Two Ctrl+B presses through the real terminal chord handler before the overlay opens.
+            editor.feed('ctrl-b')
+            assert editor.notice == ''
+            editor.feed('ctrl-b')
+            assert editor.notice == 'Background picker already opening.'
+            # Neither tool was backgrounded by the second Ctrl+B.
+            assert all(not bg for _, _, bg in shell.tasks.calls.live())
+
+            await asyncio.wait_for(picker_entered.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # Pressing Ctrl+B again while the picker overlay is active also stays a no-op.
+            editor.feed('ctrl-b')
+            assert editor.notice == 'Background picker already opening.'
+            assert all(not bg for _, _, bg in shell.tasks.calls.live())
+
+            picker_release.set()
+            release_tools.set()
+            outcome = await asyncio.wait_for(turn_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert outcome.outcome == 'completed', outcome.error
+
+
+@pytest.mark.parametrize('choose', ['reused', 'all'])
+async def test_picker_does_not_promote_replacement_when_call_id_is_reused(
+    monkeypatch: pytest.MonkeyPatch, choose: Literal['reused', 'all']
+) -> None:
+    calls = RunningCalls()
+    first_started = asyncio.Event()
+    first_release = asyncio.Event()
+    other_started = asyncio.Event()
+    replacement_started = asyncio.Event()
+    replacement_release = asyncio.Event()
+    other_release = asyncio.Event()
+    picker_waiting = asyncio.Event()
+    picker_continue = asyncio.Event()
+    dup_invocations = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        if not returns:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name='dup_tool', args='{}', tool_call_id='dup'),
+                    ToolCallPart(tool_name='other_tool', args='{}', tool_call_id='other'),
+                ]
+            )
+        if (
+            'dup-1' in returns
+            and 'dup-2' not in returns
+            and not any(isinstance(r, str) and 'running in background' in r for r in returns)
+        ):
+            return ModelResponse(parts=[ToolCallPart(tool_name='dup_tool', args='{}', tool_call_id='dup')])
+        other_release.set()
+        replacement_release.set()
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(calls=calls)])
+
+    @agent.tool_plain
+    async def dup_tool() -> str:
+        nonlocal dup_invocations
+        dup_invocations += 1
+        if dup_invocations == 1:
+            first_started.set()
+            await first_release.wait()
+            return 'dup-1'
+        replacement_started.set()
+        await replacement_release.wait()
+        return 'dup-2'
+
+    @agent.tool_plain
+    async def other_tool() -> str:
+        other_started.set()
+        await other_release.wait()
+        return 'other-done'
+
+    # Pause inside the picker worker while call 'dup' finishes and a replacement call reuses 'dup'.
+    async def paused_worker(fn: object) -> object:
+        picker_waiting.set()
+        await picker_continue.wait()
+        assert callable(fn)
+        return fn()
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.background_picker.run_worker', paused_worker)
+    ui, _ = _tasks_with(calls=calls)
+
+    async with agent:
+        run_task = asyncio.create_task(agent.run('start'))
+        await asyncio.wait_for(first_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        await asyncio.wait_for(other_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        initial = ui.background_candidates()
+        assert len(initial) == 2
+        choice_target = initial[0] if choose == 'reused' else BACKGROUND_ALL
+        script = Script(lists=[pick(choice_target)], choices=[], texts=[])
+
+        picker_task = asyncio.create_task(open_background_picker(ui, runners=script.runners))
+        await asyncio.wait_for(picker_waiting.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        # Finish step 1 so step 2 starts a brand-new call reusing tool_call_id='dup'.
+        first_release.set()
+        other_release.set()
+        await asyncio.wait_for(replacement_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        picker_continue.set()
+        message = await asyncio.wait_for(picker_task, timeout=READINESS_WAIT_TIMEOUT)
+        assert calls.live() == (('dup', 'dup_tool', False),)
+        assert 'No foreground tasks' in message
+
+        replacement_release.set()
+        result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+        assert result.output == 'done'

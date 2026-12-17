@@ -163,7 +163,9 @@ for call_id, tool_name, backgrounded in calls.live():
 ```
 
 `calls.live()` lists each running eligible foreground call and each call moved to the background that has not
-finished yet. `calls.background(call_id)` returns `True` only on the first accepted request; unknown, completed,
+finished yet. `calls.token(call_id)` returns a per-invocation token you can pass to
+`calls.background(call_id, token=...)` when a UI awaits user input so a later call reusing the same ID is not
+promoted by mistake. `calls.background(call_id)` returns `True` only on the first accepted request; unknown, completed,
 already-backgrounded, or ineligible calls (output tools, sequential tools or sequential runs, realtime sessions,
 durable runs, nested tool dispatches, and delegated sub-agent runs) return `False`. When the request wins, the
 same task is transferred to `ctx.in_flight`, the model receives the started receipt immediately, and the final

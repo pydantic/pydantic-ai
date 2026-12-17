@@ -167,7 +167,7 @@ from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
-from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
+from pydantic_ai_pax.runtime.tasks import PickerRequest, Tasks, question_row, resume_prompt
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
     folder_pax_picked,
@@ -2036,13 +2036,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return ()
         return [block for part in surface.transcript.parts() if (block := self._block_of(part))]
 
-    def _request_background_picker(self) -> bool:
+    def _request_background_picker(self) -> PickerRequest:
         """Schedule the Ctrl+B picker as a mid-turn overlay when a turn is running."""
-        if self._mid_turn_commands is None or self._picker_pending:
-            return False
+        if self._picker_pending:
+            return 'pending'
+        if self._mid_turn_commands is None:
+            return 'unavailable'
         self._picker_pending = True
         self._mid_turn_commands.send_nowait(self._run_background_picker)
-        return True
+        return 'opened'
 
     async def _run_background_picker(self) -> None:
         from pydantic_ai_pax.ui.menus.background_picker import open_background_picker
@@ -2308,13 +2310,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             command, console=self.console, interrupts=self.interrupts, cwd=Path(session.workspace)
         )
 
-    def _peek_plain_followup(self) -> QueuedPrompt | None:
-        return self.editor.peek_plain_followup() if self.editor is not None else self._inbox.peek_plain_followup()
+    def _plain_followups(self) -> tuple[QueuedPrompt, ...]:
+        return self.editor.plain_followups() if self.editor is not None else self._inbox.plain_followups()
 
-    def _pop_followup(self, entry: QueuedPrompt) -> bool:
+    def _pop_followup(self, entry: QueuedPrompt, *, expected_text: str) -> bool:
         if self.editor is not None:
-            return self.editor.pop_followup(entry)
-        if not self._inbox.pop_followup(entry):
+            return self.editor.pop_followup(entry, expected_text=expected_text)
+        if not self._inbox.pop_followup(entry, expected_text=expected_text):
             return False
         self.live_session.changed()
         return True
@@ -2338,21 +2340,23 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return True
         return override.active
 
-    async def _take_batched_followups(self, first_text: str) -> tuple[tuple[str, Sequence[BinaryContent]], ...]:
-        """Drain consecutive plain queued follow-ups after an interrupt, stopping at commands or overrides."""
-        if await self._has_prompt_override(first_text):
-            return ()
-        extra: list[tuple[str, Sequence[BinaryContent]]] = []
-        while (candidate := self._peek_plain_followup()) is not None:
+    async def _take_batched_followups(self) -> tuple[tuple[str, Sequence[BinaryContent]], ...]:
+        """Drain consecutive plain queued follow-ups after an interrupt, stopping at commands, overrides, or edits."""
+        planned: list[tuple[QueuedPrompt, str, str, Sequence[BinaryContent]]] = []
+        for candidate in self._plain_followups():
+            raw_text = candidate.text
             try:
-                next_text, next_images = self.images.resolve(candidate.text)
+                next_text, next_images = self.images.resolve(raw_text)
             except ValueError:
                 break
             if await self._has_prompt_override(next_text):
                 break
-            if not self._pop_followup(candidate):
+            planned.append((candidate, raw_text, next_text, next_images))
+        extra: list[tuple[str, Sequence[BinaryContent]]] = []
+        for candidate, raw_text, next_text, next_images in planned:
+            if not self._pop_followup(candidate, expected_text=raw_text):
                 break
-            print_prompt(self.console, candidate.text)
+            print_prompt(self.console, raw_text)
             extra.append((next_text, next_images))
         return tuple(extra)
 
@@ -2367,10 +2371,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         except ValueError as exc:
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             return False
-        extra_prompts = await self._take_batched_followups(resolved_text) if batch and self.prompt is None else ()
         try:
             async with self.forks.busy():
-                return await self._turn(resolved_text, images, extra_prompts=extra_prompts)
+                return await self._turn(resolved_text, images, batch=batch and self.prompt is None)
         finally:
             if self.editor is not None:
                 await self.editor.output.drain()
@@ -2451,7 +2454,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         text: str | None,
         images: Sequence[BinaryContent] = (),
         *,
-        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
+        batch: bool = False,
     ) -> bool:
         """Run a turn on `text` and its resolved `images`, or an automated one, as a task's report, on `None`."""
         # Any pending plugin wake-up is drained by this turn's capabilities; clear the flag so a queued
@@ -2463,7 +2466,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
         async def run_turn() -> None:
             nonlocal ended
-            ended = await self.run_turn(start, images=images, extra_prompts=extra_prompts, automated=automated)
+            ended = await self.run_turn(start, images=images, batch=batch, automated=automated)
 
         previous_tasks = {(record.id, record.generation) for record in self.tasks.records()}
         started = time.monotonic()
@@ -2502,7 +2505,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         start: TurnStart,
         *,
         images: Sequence[BinaryContent] = (),
-        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
+        batch: bool = False,
         headless: bool = False,
         automated: bool = False,
     ) -> TurnEnd:
@@ -2511,9 +2514,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.turning = True
         self.live_session.changed()
         try:
-            ended = await self._run_turn(
-                start, images=images, extra_prompts=extra_prompts, headless=headless, automated=automated
-            )
+            ended = await self._run_turn(start, images=images, batch=batch, headless=headless, automated=automated)
         finally:
             self.turning = False
             self.live_session.changed()
@@ -2527,7 +2528,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         start: TurnStart,
         *,
         images: Sequence[BinaryContent],
-        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]],
+        batch: bool,
         headless: bool,
         automated: bool,
     ) -> TurnEnd:
@@ -2560,6 +2561,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 automated=automated,
                 images=images,
             )
+        # Drain follow-ups only after `TurnStart` and override checks leave a non-empty plain prompt.
+        extra_prompts = (
+            await self._take_batched_followups()
+            if batch and not override.active and (override.text.strip() or images)
+            else ()
+        )
         return await self._run_interactive_turn(
             start,
             override,
@@ -2736,6 +2743,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     finally:
                         self._mid_turn_commands = None
                         self._steering = None
+                        self._picker_pending = False
                         steering_send.close()
                         steering_receive.close()
                         send.close()
