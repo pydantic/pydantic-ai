@@ -1198,8 +1198,13 @@ class TestPermissionRules:
             (PermissionRule('deny', tools=['save'], args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'deny'),
             (PermissionRule('ask', tools=['save'], args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'ask'),
             (PermissionRule('deny', tools='save', args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'deny'),
-            (PermissionRule('deny', tools=['raw'], args={'nope': 'x*'}), 'full', ('raw', {}), 'deny'),
-            (PermissionRule('deny', tools=['loose'], args={'nope': 'x*'}), 'full', ('loose', {}), 'deny'),
+            (PermissionRule('deny', tools=['raw'], args={'nope': 'x*'}), 'full', ('raw', dict[str, object]()), 'deny'),
+            (
+                PermissionRule('deny', tools=['loose'], args={'nope': 'x*'}),
+                'full',
+                ('loose', dict[str, object]()),
+                'deny',
+            ),
             # So does an aliased parameter named by its Python name whose value isn't text.
             (PermissionRule('deny', tools=['fetch'], args={'count': '1*'}), 'full', _FETCH_INTERNAL, 'deny'),
             # But not one left at `None`, which a call that sends it can still match.
@@ -1228,7 +1233,7 @@ class TestPermissionRules:
             (PermissionRule('deny', tools=['read'], args={'file_path': 'notes/*'}), 'full', _READ_NOTES, 'deny'),
             (PermissionRule('deny', tools=['read'], args={'file': 'secrets/*'}), 'full', _READ_NOTES, 'deny'),
             # So are an optional argument the call leaves out and any name a `**kwargs` tool accepts.
-            (PermissionRule('deny', tools=['raw'], args={'opt': 'x*'}), 'full', ('raw', {}), 'ran'),
+            (PermissionRule('deny', tools=['raw'], args={'opt': 'x*'}), 'full', ('raw', dict[str, object]()), 'ran'),
             (PermissionRule('deny', tools=['tag'], args={'label': 'x*'}), 'full', ('tag', {'other': 'y'}), 'ran'),
             # Rules not naming the tool, and allow rules, are unchanged.
             (PermissionRule('deny', args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'ran'),
