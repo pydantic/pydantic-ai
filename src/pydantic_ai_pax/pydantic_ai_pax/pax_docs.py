@@ -46,6 +46,7 @@ _HARNESS_DOCS = (
     'announce_current_time',
     'approval_reviewer',
     'ask_user',
+    'background_tools',
     'boxd_sandbox',
     'boxlite_sandbox',
     'bubblewrap_sandbox',
