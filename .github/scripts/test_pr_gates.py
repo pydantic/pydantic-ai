@@ -3361,6 +3361,30 @@ def test_merge_group_fails_the_compliance_lock_for_a_carried_pull_request_whose_
     }
 
 
+def test_merge_group_judges_the_compliance_lock_on_the_files_of_a_head_pushed_while_it_reads(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A push during the reads can add a locked file, so the files are read again for the new head."""
+    carried = queued_pull()
+    new_head = 'c' * 40
+    reads = 0
+    read_reviews = carried.reviews
+
+    def reviews() -> list[review_gates.Review]:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            carried.head = new_head
+            carried.files = [LOCKED]
+            carried.trees[new_head] = {}
+        return read_reviews()
+
+    monkeypatch.setattr(carried, 'reviews', reviews)
+    github = merge_group_with(carried)
+    review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP})
+    assert merge_group_statuses(github)['compliance'] == 'failure'
+
+
 def test_the_lock_covers_the_compliance_tests_and_itself():
     assert compliance_lock.LOCKED_PATHS == {
         'tests/models/test_claude_agent_compliance.py',

@@ -810,10 +810,12 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[CarriedPull]:
 
 def _live_review_verdicts(
     queued: ReviewGitHub, pull: ReviewPullRequest, number: int, files: list[ChangedFile]
-) -> tuple[dict[ReviewGate, Verdict], bool, ReviewPullRequest]:
+) -> tuple[dict[ReviewGate, Verdict], bool, ReviewPullRequest, list[ChangedFile]]:
     """The live review verdicts for a queued pull request, from one consistent read of its reviews.
 
-    These are `douwebot`, `compliance` and `dispositions`. `files` is the pull request's changed files. Also returns the pull request read they were judged on, so the `.github/` verdict can use the same snapshot.
+    These are `douwebot`, `compliance` and `dispositions`. `files` is the pull request's changed files, read again when
+    its head moves during the reads. Also returns the pull request read and the changed files they were judged on, so
+    the `.github/` verdict can use the same snapshot.
     """
     for _ in range(3):
         reviews, comments, resolved = queued.reviews(), queued.review_comments(), queued.resolved_comment_ids()
@@ -832,7 +834,10 @@ def _live_review_verdicts(
             and queued.review_comments() == comments
             and queued.resolved_comment_ids() == resolved
         ):
-            return verdicts, lookup_failed, pull
+            return verdicts, lookup_failed, pull, files
+        if latest.head.sha != pull.head.sha:
+            # A new head can change the files, such as adding a compliance-locked one.
+            files = queued.changed_files()
         pull = latest
     raise GateError(f'#{number} changed repeatedly while evaluating its reviews; retry the gate.')
 
@@ -874,7 +879,7 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                 verdict.failures.append(f'#{number} is closed without merging.')
             else:
                 files = queued.changed_files()
-                results, lookup_failed, pull = _live_review_verdicts(queued, pull, number, files)
+                results, lookup_failed, pull, files = _live_review_verdicts(queued, pull, number, files)
                 failed = failed or lookup_failed
                 for gate, result in results.items():
                     reviewed[gate].summary += [f'#{number}: {line}' for line in result.summary]
