@@ -98,7 +98,7 @@ def history_scan() -> tuple[set[str], set[str]]:
     for source in SOURCES:
         for path in sorted(source.rglob('*.py')):
             relative = f'{source.name}/{path.relative_to(source).as_posix()}'
-            for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'), filename=str(path))):
                 if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _reads_history_as_text(node):
                     readers.add(f'{relative}:{node.name}')
                 elif isinstance(node, ast.JoinedStr) and (prefix := _role_prefix(node)):
