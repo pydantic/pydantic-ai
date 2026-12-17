@@ -83,6 +83,9 @@ PromptTask = Callable[[DelegationTask, str], Coroutine[object, object, object]]
 REVIEW_AGENT_NAME = 'Review'
 """The isolated, opt-in specialist allowed to select another working directory."""
 
+TOOL_HINT_DELAY = 1.5
+"""Seconds a foreground tool call runs before the live panel shows the `Ctrl+B` background hint."""
+
 
 def specialists() -> dict[str, SubAgent[object]]:
     """Read-only agents have neither parent plugin tools nor an executable-code escape."""
@@ -555,6 +558,7 @@ class Tasks:
         detach_tools: bool = False,
         can_wake: Callable[[], bool] = lambda: False,
         wake_session: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
         request_picker: Callable[[], PickerRequest] | None = None,
     ) -> None:
         """`fire` tells plugins about the current conversation's tasks, while `listening` says one handles them.
@@ -575,13 +579,16 @@ class Tasks:
         self.show_task_models = show_task_models
         self.task_renderers = task_renderers
         self.delegate_tool = delegate_tool
+        self.clock = clock
         self._tool_queue = _DetachedToolQueue(
             conversation_id=conversation_id,
             can_wake=can_wake,
             wake=wake_session or (lambda: None),
         )
         self._tool_reports = BackgroundToolReports(queue=self._tool_queue)
-        self.calls = RunningCalls(on_complete=self._on_tool_complete) if calls is None and detach_tools else calls
+        self.calls = (
+            RunningCalls(on_complete=self._on_tool_complete, clock=clock) if calls is None and detach_tools else calls
+        )
         self._tool_records: dict[str, BackgroundToolRecord] = {}
         self._tool_keys: dict[tuple[str | None, str], str] = {}
         self.request_picker = request_picker
@@ -894,6 +901,11 @@ class Tasks:
         """Eligible foreground tool calls that Ctrl+B can move to the background."""
         return [call for call in self._live_tools() if not call.backgrounded]
 
+    def _hint_tools(self) -> list[RunningCall]:
+        """Foreground tool calls running at least `TOOL_HINT_DELAY` seconds, avoiding sub-second hint flicker."""
+        now = self.clock()
+        return [call for call in self._foreground_tools() if now - call.started_at >= TOOL_HINT_DELAY]
+
     def background_candidates(self) -> tuple[BackgroundCandidate, ...]:
         """Eligible foreground tasks and tool calls that Ctrl+B can move to the background."""
         candidates: list[BackgroundCandidate] = []
@@ -1028,7 +1040,7 @@ class Tasks:
         rows, has_tasks = self._task_rows(glyph)
         live_tools = self._live_tools()
         rows.extend(self._tool_panel_row(call, glyph=glyph) for call in live_tools if call.backgrounded)
-        if has_tasks or any(not call.backgrounded for call in live_tools):
+        if has_tasks or self._hint_tools():
             rows.append(self._panel_hint(has_tasks=has_tasks))
         return tuple(rows)
 
@@ -1066,7 +1078,7 @@ class Tasks:
     def _panel_hint(self, *, has_tasks: bool = True) -> str:
         """The panel's last row: `/tasks` inspect, and `Ctrl+B` background while a task or tool can be."""
         accent, muted = theme.sgr(theme.ACCENT), theme.sgr(theme.MUTED)
-        tools = self._foreground_tools()
+        tools = self._hint_tools()
         can_background = bool(tools) or any(record.backgroundable for record in self._foreground_tasks())
         if not has_tasks:
             target = f' {terminal_text(tools[0].tool_name, keep="")}' if len(tools) == 1 else ''

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import warnings
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextvars import ContextVar
@@ -144,11 +145,6 @@ def _dispatched_by_tool(ctx: RunContext[Any]) -> bool:
     # A nested `ToolManager` carries the context of the call that dispatched it.
     dispatcher = ctx.tool_manager.ctx if ctx.tool_manager is not None else None
     return dispatcher is not None and dispatcher.tool_call_id is not None
-
-
-def _is_empty_tool_sequence(tools: ToolSelector[Any]) -> bool:
-    """Whether `tools` is an empty name sequence (`[]` or `()`), which selects no tools."""
-    return isinstance(tools, Sequence) and not isinstance(tools, str) and not tools
 
 
 def _marked_or_long_running(ctx: RunContext[Any], tool_def: ToolDefinition) -> bool:
@@ -486,6 +482,7 @@ class RunningCall:
     tool_name: str
     backgrounded: bool
     run_id: str | None = None
+    started_at: float = field(default=0.0, compare=False)
     _token: object = field(default=None, repr=False, compare=False, kw_only=True)
 
 
@@ -510,6 +507,7 @@ class _TrackedCall:
     tool_name: str
     scoped: ScopedTask[Any]
     conversation_id: str | None = None
+    started_at: float = 0.0
     token: object = field(default_factory=object)
     request: anyio.Event = field(default_factory=anyio.Event)
     backgrounded: bool = False
@@ -525,6 +523,7 @@ class _TrackedCall:
             tool_name=self.tool_name,
             backgrounded=self.backgrounded,
             run_id=self.run_id,
+            started_at=self.started_at,
             _token=self.token,
         )
 
@@ -532,8 +531,9 @@ class _TrackedCall:
 class _CallRegistry:
     """Internal per-handle registry backing `RunningCalls`."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self.entries: dict[tuple[str | None, str], _TrackedCall] = {}
+        self._clock = clock
 
     def track(
         self,
@@ -553,6 +553,7 @@ class _CallRegistry:
             tool_name=call.tool_name,
             scoped=scoped,
             conversation_id=conversation_id,
+            started_at=self._clock(),
         )
         self.entries[key] = entry
         scoped.task.add_done_callback(lambda _: self.discard(entry))
@@ -607,8 +608,13 @@ class RunningCalls:
     thread running the agent.
     """
 
-    def __init__(self, *, on_complete: Callable[[BackgroundCallCompletion], None] | None = None) -> None:
-        self._registry = _CallRegistry()
+    def __init__(
+        self,
+        *,
+        on_complete: Callable[[BackgroundCallCompletion], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._registry = _CallRegistry(clock=clock)
         self._on_complete = on_complete
         self._detached: dict[asyncio.Task[_DetachedOutcome], _TrackedCall] = {}
 
@@ -717,6 +723,15 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     `run_code` makes from its sandbox run normally.
     """
 
+    model_facing: bool = True
+    """Whether to expose backgrounding to the model.
+
+    When `False`, `BackgroundTools` injects no background-execution instructions and does not add
+    the `run_in_background` argument for `metadata={'background': 'optional'}` tools. `tools`
+    still governs which tools always run in the background; combine `tools=[]`, `model_facing=False`,
+    and `calls=RunningCalls(...)` for strictly host- or user-driven backgrounding.
+    """
+
     calls: RunningCalls | None = field(default=None, kw_only=True)
     """Optional handle for inspecting foreground calls and moving one to the background mid-execution."""
 
@@ -727,12 +742,13 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         cls,
         tools: ToolSelector[AgentDepsT] = _marked_or_long_running,
         *,
+        model_facing: bool = True,
         id: str | None = 'background_tools',
         description: str | None = None,
         defer_loading: bool = False,
     ) -> BackgroundTools[AgentDepsT]:
         """Build from an agent spec, where `calls` stays unset."""
-        return cls(tools=tools, id=id, description=description, defer_loading=defer_loading)
+        return cls(tools=tools, model_facing=model_facing, id=id, description=description, defer_loading=defer_loading)
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -744,8 +760,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         for capability in capabilities:
             assert isinstance(capability, cls)
             typed.append(capability)
-        if all(_is_empty_tool_sequence(capability.tools) for capability in typed):
-            return replace(merged, tools=[])
+        model_facing = any(capability.model_facing for capability in typed)
 
         async def matches_any(ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
             for capability in typed:
@@ -753,7 +768,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                     return True
             return False
 
-        return replace(merged, tools=matches_any)
+        return replace(merged, tools=matches_any, model_facing=model_facing)
 
     _receipts: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     """Tools whose started message core counted as a success since the last node boundary."""
@@ -791,13 +806,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     _warned_foreground: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this run has warned that its tools run in the foreground, because it can't run them in the background."""
 
-    @property
-    def _calls_only(self) -> bool:
-        """Whether only explicit `calls.background()` moves tools, with no automatic selection or prompt instructions."""
-        return self.calls is not None and _is_empty_tool_sequence(self.tools)
-
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None] | None:
-        return None if self._calls_only else _instructions
+        return _instructions if self.model_facing else None
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # `before_node_run` and `after_node_run` only settle and deliver background outcomes, and no
@@ -820,11 +830,11 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition
     ) -> Literal['always', 'optional'] | None:
         """How `tool_def` is configured to run, whatever the run's parallel execution mode."""
-        if self._calls_only or ctx.realtime or tool_def.sequential:
+        if ctx.realtime or tool_def.sequential:
             return None
         if await matches_tool_selector(self.tools, ctx, tool_def):
             return 'always'
-        if (tool_def.metadata or {}).get('background') == 'optional':
+        if self.model_facing and (tool_def.metadata or {}).get('background') == 'optional':
             return 'optional'
         return None
 
@@ -1166,14 +1176,6 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             return await handler()
         finally:
             await self._release_settled(ctx, all_adopted=True)
-
-    async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
-        await self._release_settled(ctx, all_adopted=True)
-        return result
-
-    async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
-        await self._release_settled(ctx, all_adopted=True)
-        raise error
 
     async def _wait(self, ctx: RunContext[AgentDepsT], *, until: Literal['first', 'all']) -> bool:
         """Wait until a call has finished (`'first'`) or all have (`'all'`), or one has failed, which ends the run.

@@ -3460,8 +3460,9 @@ you cancel waits for your next prompt.
   delegated tasks qualify, Ctrl+B backgrounds them directly; when a single tool
   call qualifies, it backgrounds that call directly; when multiple eligible
   tasks or tool calls are running, Ctrl+B opens a picker to move one or all of
-  them. The hint appears only while a foreground task or tool call can be
-  backgrounded. In tmux, send Ctrl+B through to the application or change the
+  them. The foreground-tool hint appears once a call has been running for 1.5
+  seconds so fast calls do not flicker the panel (Ctrl+B itself works
+  immediately). In tmux, send Ctrl+B through to the application or change the
   tmux prefix.
 
 Task rows use the selected `/theme`: foreground and background modes, running

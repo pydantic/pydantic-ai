@@ -640,12 +640,17 @@ argument the model sets per call (your function never receives it; a tool with i
 `run_in_background` parameter raises `UserError`).
 
 Pass `calls=RunningCalls()` (from `pydantic_ai_harness`) to let external code move a running foreground
-call to the background without restarting it; add `tools=[]` alongside `calls=...` for user-driven
-backgrounding only (no model instructions, automatic backgrounding, or `run_in_background` schema
-arguments). `calls.live()` returns `RunningCall` snapshots (`call_id`, `tool_name`, `backgrounded`,
-`run_id`) scoped by `(run_id, call_id)` across concurrent runs, and `calls.background(call)` returns
-`True` only on the first accepted request (`False` for stale, foreign-handle, finished,
-already-backgrounded, or ineligible calls).
+call to the background without restarting it; combine `tools=[]` and `model_facing=False` alongside
+`calls=...` for host- or user-driven backgrounding only (no model instructions, automatic backgrounding,
+or `run_in_background` schema arguments; `tools` still governs automatic backgrounding independently when
+non-empty). `calls.live(conversation_id=...)` returns `RunningCall` snapshots (`call_id`, `tool_name`,
+`backgrounded`, `run_id`, `started_at`) scoped by `(run_id, call_id)` across concurrent runs,
+`calls.background(call)` returns `True` only on the first accepted request, and `calls.cancel(call)`
+cancels a live foreground or backgrounded call (`False` for stale, foreign-handle, finished, or
+ineligible calls). Pass `RunningCalls(on_complete=...)` to detach backgrounded calls from the originating
+run (`on_end='detach'`) so the turn can end while the call keeps running; `on_complete` receives a
+`BackgroundCallCompletion` when it settles, and `await calls.aclose()` cancels and drains any remaining
+detached calls.
 
 Gotchas:
 

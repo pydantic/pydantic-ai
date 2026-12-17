@@ -2736,7 +2736,7 @@ class Session(Generic[DepsT, OutputT]):
         if self.shell_jobs is not None:
             capabilities.append(self.shell_jobs.reports())
         if (calls := self.running_calls()) is not None:
-            capabilities.append(BackgroundTools[DepsT](tools=[], calls=calls, id=None))
+            capabilities.append(BackgroundTools[DepsT](tools=[], model_facing=False, calls=calls, id=None))
             if (tool_reports := self.tool_reports()) is not None:
                 capabilities.append(tool_reports)
         if self.usage_limits is not None:

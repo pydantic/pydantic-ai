@@ -4049,10 +4049,13 @@ class TestRunningCalls:
                 )
             return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}', tool_call_id='c_slow')])
 
-        # Combining two empty-selector instances with `calls` preserves calls-only mode.
+        # Combining two `model_facing=False` instances with empty selectors keeps `model_facing=False`.
         agent = Agent(
             FunctionModel(model_fn),
-            capabilities=[BackgroundTools(tools=[]), BackgroundTools(tools=[], calls=calls)],
+            capabilities=[
+                BackgroundTools(tools=[], model_facing=False),
+                BackgroundTools(tools=[], model_facing=False, calls=calls),
+            ],
         )
 
         @agent.tool_plain(metadata={'background': True})
@@ -4083,7 +4086,7 @@ class TestRunningCalls:
         result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
 
         assert result.output == 'all-done'
-        # Calls-only mode adds no instructions and exposes no `run_in_background` parameter.
+        # `model_facing=False` adds no instructions and exposes no `run_in_background` parameter.
         assert all(instructions is None for instructions in seen_instructions)
         assert all(
             'run_in_background' not in tool_def.parameters_json_schema.get('properties', {})
@@ -4103,24 +4106,106 @@ class TestRunningCalls:
         assert delivered[0].tool_name == 'slow'
         assert delivered[0].content == 'slow-bg'
 
-        # Without `calls`, `tools=[]` keeps existing semantics: instructions and optional `run_in_background` stay on.
-        legacy_instructions: list[str | None] = []
-        legacy_tools: list[list[ToolDefinition]] = []
+        # Default `model_facing=True` keeps instructions and optional `run_in_background` even with `tools=[]` and `calls`.
+        # Combining `model_facing=False` with `model_facing=True` also yields `model_facing=True`.
+        for cap_list in (
+            [BackgroundTools(tools=[], calls=RunningCalls())],
+            [BackgroundTools(tools=[], model_facing=False), BackgroundTools(tools=[], model_facing=True)],
+        ):
+            seen_inst: list[str | None] = []
+            seen_defs: list[list[ToolDefinition]] = []
 
-        def legacy_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            legacy_instructions.append(info.instructions)
-            legacy_tools.append(list(info.function_tools))
-            return ModelResponse(parts=[TextPart(content='ok')])
+            def probe_model(
+                messages: list[ModelMessage],
+                info: AgentInfo,
+                inst_out: list[str | None] = seen_inst,
+                defs_out: list[list[ToolDefinition]] = seen_defs,
+            ) -> ModelResponse:
+                inst_out.append(info.instructions)
+                defs_out.append(list(info.function_tools))
+                return ModelResponse(parts=[TextPart(content='ok')])
 
-        legacy_agent = Agent(FunctionModel(legacy_model), capabilities=[BackgroundTools(tools=[])])
+            probe_agent = Agent(FunctionModel(probe_model), capabilities=cap_list)
 
-        @legacy_agent.tool_plain(metadata={'background': 'optional'})
-        async def opt_legacy() -> str:
-            return 'legacy'  # pragma: no cover
+            @probe_agent.tool_plain(metadata={'background': 'optional'})
+            async def opt_probe() -> str:
+                return 'probe'  # pragma: no cover
 
-        await legacy_agent.run('go')
-        assert legacy_instructions == [IsStr()]
-        assert 'run_in_background' in legacy_tools[0][0].parameters_json_schema['properties']
+            await probe_agent.run('go')
+            assert seen_inst == [IsStr()]
+            assert 'run_in_background' in seen_defs[0][0].parameters_json_schema['properties']
+
+    async def test_model_facing_false_keeps_tools_selector_from_spec_and_clock(self) -> None:
+        # `tools` still governs `'always'` backgrounding when `model_facing=False`, and `from_spec` forwards it.
+        spec_cap = BackgroundTools.from_spec(tools=['auto_bg'], model_facing=False)
+        assert spec_cap.model_facing is False
+        auto_instructions: list[str | None] = []
+        auto_defs: list[list[ToolDefinition]] = []
+        auto_release = asyncio.Event()
+
+        def auto_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            auto_instructions.append(info.instructions)
+            auto_defs.append(list(info.function_tools))
+            if _follow_up_seen(messages, '<tool_result tool_name="auto_bg"'):
+                return ModelResponse(parts=[TextPart(content='auto-done')])
+            if _ack_seen(messages):
+                auto_release.set()
+                return ModelResponse(parts=[TextPart(content='waiting')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='auto_bg', args='{}', tool_call_id='c_auto')])
+
+        auto_agent = Agent(FunctionModel(auto_model), capabilities=[spec_cap])
+
+        @auto_agent.tool_plain
+        async def auto_bg() -> str:
+            await auto_release.wait()
+            return 'auto-result'
+
+        @auto_agent.tool_plain(metadata={'background': 'optional'})
+        async def opt_hidden() -> str:
+            return 'hidden'  # pragma: no cover
+
+        auto_res = await auto_agent.run('go')
+        assert auto_res.output == 'auto-done'
+        assert all(inst is None for inst in auto_instructions)
+        assert all(
+            'run_in_background' not in td.parameters_json_schema.get('properties', {})
+            for step_tools in auto_defs
+            for td in step_tools
+        )
+
+        # `RunningCalls(clock=...)` stamps `RunningCall.started_at` using the supplied monotonic clock.
+        tick = [42.5]
+        clocked_calls = RunningCalls(clock=lambda: tick[0])
+        clk_started = asyncio.Event()
+        clk_release = asyncio.Event()
+
+        def clk_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(
+                isinstance(part, ToolReturnPart)
+                for msg in messages
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+            ):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='clk_tool', args='{}', tool_call_id='clk_1')])
+
+        clk_agent = Agent(
+            FunctionModel(clk_model),
+            capabilities=[BackgroundTools(tools=[], model_facing=False, calls=clocked_calls)],
+        )
+
+        @clk_agent.tool_plain
+        async def clk_tool() -> str:
+            clk_started.set()
+            await clk_release.wait()
+            return 'ok'
+
+        clk_run = asyncio.create_task(clk_agent.run('go'))
+        await asyncio.wait_for(clk_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        [clk_snap] = clocked_calls.live()
+        assert clk_snap.started_at == 42.5
+        clk_release.set()
+        assert (await asyncio.wait_for(clk_run, timeout=READINESS_WAIT_TIMEOUT)).output == 'done'
 
     async def test_adopted_call_telemetry_span_success_and_failure(self, instrumented: Instrumented) -> None:
         # 1. Success after adoption opens `background_tools execute <tool>` under the run span and links to execute_tool.

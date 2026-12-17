@@ -46,7 +46,13 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, TurnStart, prepare_plugin
 from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.runtime.tasks import BackgroundCandidate, BackgroundToolRecord, PickerRequest, Tasks
+from pydantic_ai_pax.runtime.tasks import (
+    TOOL_HINT_DELAY,
+    BackgroundCandidate,
+    BackgroundToolRecord,
+    PickerRequest,
+    Tasks,
+)
 from pydantic_ai_pax.ui.menus.background_picker import BACKGROUND_ALL, build_background_menu, open_background_picker
 from pydantic_ai_pax.ui.menus.task_view import open_tasks
 from pydantic_ai_pax.ui.rendering import theme
@@ -223,6 +229,60 @@ def test_panel_rows_and_hint_for_foreground_and_backgrounded_tools() -> None:
         calls.entries = [('call1234abcd', 'run_command', False)]
         rows_mixed = ui.rows('*')
         assert '/tasks' in rows_mixed[-1] and 'Ctrl+B' in rows_mixed[-1]
+
+
+def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() -> None:
+    """The live panel suppresses `Ctrl+B background <tool>` for sub-threshold calls while Ctrl+B stays immediate."""
+    now = [100.0]
+
+    class _ClockedStubCalls(RunningCalls):
+        def __init__(self) -> None:
+            super().__init__(clock=lambda: now[0])
+            self.calls = [RunningCall('call_fast_1', 'run_command', False, started_at=100.0)]
+            self.backgrounded: list[str] = []
+
+        def live(self, *, conversation_id: str | None = None) -> tuple[RunningCall, ...]:
+            return tuple(self.calls)
+
+        def background(self, call: RunningCall) -> bool:
+            self.backgrounded.append(call.call_id)
+            self.calls = [RunningCall(call.call_id, call.tool_name, True, started_at=call.started_at)]
+            return True
+
+    calls = _ClockedStubCalls()
+    ui = Tasks(
+        console=Console(file=io.StringIO()),
+        conversation_id=lambda: 'root',
+        directory=None,
+        calls=calls,
+        clock=lambda: now[0],
+    )
+
+    with theme.use(lambda: 'default'):
+        # Under `TOOL_HINT_DELAY` (1.5s): no hint row appears, preventing flicker for quick tools.
+        assert ui.rows('*') == ()
+        now[0] = 100.0 + TOOL_HINT_DELAY - 0.1
+        assert ui.rows('*') == ()
+
+        # Even with a background delegated task present, the Ctrl+B hint stays hidden until the threshold passes.
+        bg_task = task()
+        bg_task.background = True
+        ui.owner.records[bg_task.id] = bg_task
+        assert 'Ctrl+B' not in ui.rows('*')[-1]
+
+        # At `TOOL_HINT_DELAY`: hint appears both alongside tasks and standalone.
+        now[0] = 100.0 + TOOL_HINT_DELAY
+        assert 'Ctrl+B' in ui.rows('*')[-1]
+        ui.owner.records.clear()
+        standalone_rows = ui.rows('*')
+        assert len(standalone_rows) == 1
+        assert 'Ctrl+B' in standalone_rows[0] and 'run_command' in standalone_rows[0]
+
+        # Pressing Ctrl+B itself works immediately even before `TOOL_HINT_DELAY` elapses.
+        now[0] = 100.1
+        assert ui.rows('*') == ()
+        assert ui.promote() == 'Moved `run_command` to background.'
+        assert calls.backgrounded == ['call_fast_1']
 
 
 async def test_background_picker_menu_and_actions(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -146,16 +146,19 @@ agent = Agent(
 
 Pass a [`RunningCalls`][pydantic_ai_harness.background_tools.RunningCalls] handle to `BackgroundTools(calls=...)`
 to inspect eligible foreground calls from outside the agent loop (for example, a terminal shortcut) and move one
-to the background without restarting it. Pass `tools=[]` alongside `calls=...` to keep backgrounding strictly
-user-driven, without adding background instructions, auto-backgrounding marked tools, or exposing
-`run_in_background` arguments:
+to the background without restarting it. Set `tools=[]` and `model_facing=False` alongside `calls=...` to keep
+backgrounding strictly host- or user-driven, without adding background instructions, auto-backgrounding marked
+tools, or exposing `run_in_background` arguments:
 
 ```python
 from pydantic_ai import Agent
 from pydantic_ai_harness import BackgroundTools, RunningCalls
 
 calls = RunningCalls()
-agent = Agent('{{ openai:medium }}', capabilities=[BackgroundTools(calls=calls)])
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[BackgroundTools(tools=[], model_facing=False, calls=calls)],
+)
 
 # While a foreground tool runs:
 for call in calls.live():
@@ -164,14 +167,23 @@ for call in calls.live():
 ```
 
 `calls.live()` returns a [`RunningCall`][pydantic_ai_harness.background_tools.RunningCall] snapshot
-(`call_id`, `tool_name`, `backgrounded`, `run_id`) for each running eligible foreground call and each call moved to
-the background that has not finished yet. Entries are scoped by `(run_id, call_id)` so concurrent runs sharing one
-handle do not collide, and each snapshot carries its handle-and-invocation identity, so `calls.background(call)`
-rejects foreign handles and later calls that reused the same ID. `calls.background(call)` returns `True` only on
-the first accepted request; unknown, foreign, completed, already-backgrounded, superseded, or ineligible calls
-(output tools, sequential tools or sequential runs, realtime sessions, durable runs, and nested tool dispatches)
-return `False`. When the request wins, the same task is transferred to `ctx.in_flight`, the model receives the
-started receipt immediately, and the final result arrives once as a `BackgroundToolResultPart`.
+(`call_id`, `tool_name`, `backgrounded`, `run_id`, `started_at`) for each running eligible foreground call and
+each call moved to the background that has not finished yet; pass `conversation_id=...` to filter by conversation.
+Entries are scoped by `(run_id, call_id)` so concurrent runs sharing one handle do not collide, and each snapshot
+carries its handle-and-invocation identity, so `calls.background(call)` and `calls.cancel(call)` reject foreign
+handles and later calls that reused the same ID. `calls.background(call)` returns `True` only on the first accepted
+request; unknown, foreign, completed, already-backgrounded, superseded, or ineligible calls (output tools,
+sequential tools or sequential runs, realtime sessions, durable runs, and nested tool dispatches) return `False`.
+`calls.cancel(call)` cancels a live foreground or backgrounded call tracked by the handle and returns `True` when
+cancellation was requested.
+
+By default, backgrounded calls stay attached to the originating run (`on_end='drain'`): the same task transfers to
+`ctx.in_flight`, the model receives the started receipt immediately, and the final result arrives once as a
+`BackgroundToolResultPart` before the run ends. Pass `RunningCalls(on_complete=...)` to detach backgrounded calls
+from the originating run instead (`on_end='detach'`): the run can finish while the call keeps running, `on_complete`
+receives a [`BackgroundCallCompletion`][pydantic_ai_harness.background_tools.BackgroundCallCompletion] once it
+settles, and `await calls.aclose()` cancels and drains any detached calls still running when the owning session
+closes.
 
 ## What happens during a run
 
@@ -351,6 +363,8 @@ agent = Agent.from_file('agent.yaml', custom_capability_types=[BackgroundTools])
 ## API reference
 
 ::: pydantic_ai_harness.BackgroundTools
+
+::: pydantic_ai_harness.background_tools.BackgroundCallCompletion
 
 ::: pydantic_ai_harness.background_tools.BackgroundToolResultPart
 

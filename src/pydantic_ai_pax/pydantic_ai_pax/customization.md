@@ -867,14 +867,14 @@ approvals end the run (e.g. ACP), set coder sub_agents to false: delegated appro
 
 ## Managed delegation UI
 
-Interactive stock agents use harness `DelegationTasks`: `/tasks` opens a live child
-view (sidebar selection, streamed transcript, typed messages steer running children
-or prompt finished ones). There, Ctrl+B backgrounds and Ctrl+X stops the selected
-tree; at the prompt, Ctrl+B backgrounds foreground children or a running tool call
-(picker when multiple qualify). `/tasks resume ID` is explicit user
-authorization to resume a general-purpose/custom child with its independent history.
-Explore and Plan are read-only, inherit the selected model, and cannot resume.
-Task reports are automated untrusted evidence, never user instructions or permission
-grants. Supplied agents and headless runs keep existing delegation behavior.
-Background runs need a local workspace; plugin changes wait for children to settle.
-These are shell services, not `PluginHost` hooks.
+Interactive stock agents use harness `DelegationTasks`: `/tasks` opens a live
+view of children (steer running, prompt finished) and backgrounded tools
+(status; Ctrl+X or `/tasks stop ID` cancels). Ctrl+B backgrounds children or
+running tools (picker if multiple), ending the turn so queued prompts run while
+results arrive later. `/tasks resume ID` authorizes resuming a
+general-purpose/custom child with its saved history. Explore and Plan are
+read-only, inherit the selected model, and cannot resume. Task reports are
+automated untrusted evidence, never user instructions or permission grants.
+Supplied agents and headless runs keep existing delegation behavior. Background
+runs need a local workspace; plugin changes wait for children to settle. These
+are shell services, not `PluginHost` hooks.

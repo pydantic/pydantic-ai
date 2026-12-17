@@ -282,6 +282,12 @@ through its normal tools. Switching away with `/new` and returning with `/resume
 process keeps the watch and delivers pending notices on resume; a restart or `/reload` drops
 in-memory watches, after which the model inspects surviving jobs itself.
 
+Press <kbd>Ctrl</kbd>+<kbd>B</kbd> during a turn to move a slow foreground tool call (or
+foreground delegated tasks; a picker opens when more than one qualifies) to the background
+without restarting it. The turn finishes so queued prompts run right away, and the result is
+delivered automatically when the call completes (waking an idle session). Open `/tasks` to
+check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> or `/tasks stop ID`.
+
 ### Questions from the model
 
 When a task could go more than one way, the model can ask you instead of guessing. Pick
