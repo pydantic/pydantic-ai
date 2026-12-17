@@ -489,10 +489,6 @@ class BoxLiteSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay)
         """The box's desktop, when created with `desktop=True`."""
         return self._display
 
-    async def _pydantic_ai_start(self) -> None:
-        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
-        await self.get_sandbox()
-
     async def get_sandbox(self) -> Any:
         """Return the SDK's `boxlite.Box`, for BoxLite features the workspace API does not cover.
 
@@ -508,16 +504,17 @@ class BoxLiteSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay)
         async with self._lock:
             if self._box is not None:
                 return self._box
-            boxes = runtime()
             if (ref := self._ref) is not None:
-                return await self._acquire(boxes, ref.id, create=False)
+                return await self._acquire(ref.id, create=False)
             # Named and recorded before the creation starts, so cleanup has the ref whatever ends the run.
             ref = self._ref = WorkspaceRef(provider='boxlite', id=f'{_NAME_PREFIX}{uuid.uuid4().hex}')
             logger.info('Creating BoxLite box %s', ref.id)
-            return await self._acquire(boxes, ref.id, create=True)
+            return await self._acquire(ref.id, create=True)
 
-    async def _acquire(self, boxes: _Runtime, name: str, *, create: bool) -> _Box:
+    async def _acquire(self, name: str, *, create: bool) -> _Box:
         with lifecycle_span(self, 'boxlite', attach=not create):
+            # Opened here, so a runtime that fails to open, such as one whose home is locked, fails this span.
+            boxes = runtime()
             with _marking(_acquiring, name):
                 if create:
                     try:

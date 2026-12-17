@@ -176,10 +176,6 @@ class SmolvmCliBackend(WorkspaceBackend, SupportsCommands):
         """Identity of the VM, or `None` before one is created; set before the VM boots, so cleanup can delete it."""
         return self._ref
 
-    async def _pydantic_ai_start(self) -> None:
-        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
-        await self._vm()
-
     async def _vm(self) -> str:
         # Concurrent first uses wait here, so they boot one VM.
         async with self._lock:

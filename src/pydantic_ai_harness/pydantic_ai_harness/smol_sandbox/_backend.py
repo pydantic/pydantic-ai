@@ -321,10 +321,6 @@ class SmolSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay):
             self._sandbox = smol.AsyncMachine(machine)
         return self._sandbox
 
-    async def _pydantic_ai_start(self) -> None:
-        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
-        await self._vm()
-
     async def _vm(self) -> smol.Machine:
         require_asyncio(ASYNCIO_ONLY)
         if self._machine is not None:

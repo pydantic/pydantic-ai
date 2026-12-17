@@ -635,21 +635,15 @@ class BoxdSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
             forked = await run_to_completion(make_copy)
         return WorkspaceRef(provider='boxd', id=forked.id)
 
-    async def _pydantic_ai_start(self) -> None:
-        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
-        if not self._ready or self._working_dir_pending:
-            # Not an operation: a backend that closes after each one would close what it just acquired.
-            await self._acquire()
-
     async def _acquire(self) -> tuple[AsyncBoxd, str]:
         """The API client and the id of a machine that is ready for commands, creating or attaching on first use."""
         require_asyncio(_ASYNCIO_ONLY)
         async with self._lock:
-            if self._client is None:
-                self._client = _new_client()
             client = self._client
             if not self._ready:
                 with lifecycle_span(self, 'boxd', attach=self._ref is not None):
+                    if client is None:
+                        client = self._client = _new_client()
                     if (ref := self._ref) is None:
                         # Creation finishes even if the caller is cancelled, so a billed machine is never left unrecorded.
                         ref = await run_to_completion(lambda: self._create(client))
@@ -661,7 +655,8 @@ class BoxdSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
                     await self._make_pending_working_dir(client, ref.id)
             else:
                 ref = self._ref
-                assert ref is not None
+                # Dropping the client also clears `_ready`, so a ready machine always has one.
+                assert ref is not None and client is not None
             await self._make_pending_working_dir(client, ref.id)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return client, ref.id

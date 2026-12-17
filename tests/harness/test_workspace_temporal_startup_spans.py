@@ -48,10 +48,10 @@ class StartupSpansWorkflow(PydanticAIWorkflow):
 
 
 async def test_temporal_creates_the_sandbox_only_in_ensure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The sandbox is created once, in the `ensure` activity; the tool's activity attaches to it beside its call.
+    """The sandbox is created once, in the `ensure` activity; the tool's activity attaches to it inside its call.
 
-    A tool's activity rebuilds the backend from the ref `ensure` journaled, so the startup hook there can only
-    attach: if it created, the run would hold two sandboxes.
+    A tool's activity rebuilds the backend from the ref `ensure` journaled, so its first call can only attach:
+    if it created, the run would hold two sandboxes.
     """
     docker = install_fake_docker(tmp_path, monkeypatch)
     working_dir = tmp_path / 'container'
@@ -96,9 +96,7 @@ async def test_temporal_creates_the_sandbox_only_in_ensure(tmp_path: Path, monke
     workspace_spans = [span for span in spans if span.name.startswith('workspace ')]
     assert [(span.name, names[span.parent.span_id]) for span in workspace_spans if span.parent is not None] == [
         ('workspace create', 'RunActivity:agent__temporal_startup_spans__capability__workspace__call'),
-        ('workspace attach', 'RunActivity:agent__temporal_startup_spans__toolset__<agent>__call_tool'),
         ('workspace run', 'RunActivity:agent__temporal_startup_spans__toolset__<agent>__call_tool'),
+        ('workspace attach', 'workspace run'),
     ]
-    _, attach, run = workspace_spans
-    assert (attach.end_time or 0) <= (run.start_time or 0)
     assert [call.split()[0] for call in docker.calls].count('run') == 1

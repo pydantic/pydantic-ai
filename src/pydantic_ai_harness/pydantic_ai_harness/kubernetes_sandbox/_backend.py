@@ -449,26 +449,17 @@ class KubernetesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDispl
                     client, self._client, self._session = self._client, None, None
                     await run_to_completion(client.close)
 
-    async def _pydantic_ai_start(self) -> None:
-        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
-        if self._session is not None:
-            return
-        require_asyncio(_ASYNCIO_ONLY)
-        # Not an operation: a backend that closes after each one would close what it just acquired.
-        async with self._lock:
-            await self._acquire()
-
     async def _acquire(self) -> _Session:
         """Claim or attach on first use; the caller holds `_lock`, so concurrent first operations share one claim."""
         if self._session is not None:
             return self._session
-        if self._client is None:
-            # `cleanup=False`: by default the SDK deletes the claims it created when the interpreter exits,
-            # and a backend never destroys its environment; whoever holds the ref does. This also skips the
-            # SDK's exit hook that stops `kubectl port-forward` processes, so `aclose()` is what stops them.
-            self._client = AsyncSandboxClient(connection_config=self._connection_config, cleanup=False)
         acquired: tuple[WorkspaceRef, AsyncSandbox] | None = None
         with lifecycle_span(self, 'kubernetes', attach=self._ref is not None):
+            if self._client is None:
+                # `cleanup=False`: by default the SDK deletes the claims it created when the interpreter exits,
+                # and a backend never destroys its environment; whoever holds the ref does. This also skips the
+                # SDK's exit hook that stops `kubectl port-forward` processes, so `aclose()` is what stops them.
+                self._client = AsyncSandboxClient(connection_config=self._connection_config, cleanup=False)
             # A cancelled claim is still deleted: `_claim` rolls back under its own shield.
             with anyio.move_on_after(_ACQUIRE_TIMEOUT):
                 acquired = await self._claim_or_attach(self._client)

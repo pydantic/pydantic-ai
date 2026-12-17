@@ -646,7 +646,32 @@ The span goes on the run that made the call, even when several runs share one wo
 
 An exception sets `error.type` and an error status, and with content on its message, as the backend wrote it. A `FileNotFoundError` sets only `error.type`: a missing file is usually the answer to a check, not a failure.
 
-The [harness](harness/index.md) sandboxes also record the slow step before a workspace's first call: `workspace create` when the backend creates its sandbox, container or VM because the run gave it no `ref`, and `workspace attach` when it reconnects to, or starts, the one a `ref` names. The span covers what the backend waits on to get the sandbox ready: building its client, the provider calls that create or reconnect, and making `working_dir`. In an instrumented run the backend gets ready before the `workspace {operation}` span of the call that needed it opens, so the two are normally siblings under the same parent, and the call's duration leaves startup out. When something else needs the sandbox first, such as a tool calling the backend's own `get_sandbox()`, the span sits under whatever span is current then. Waking a cold Sprite on its first command, and E2B's keep-alive, stay in the call's span. The span carries `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`; if startup fails, it records the error the same way and no call span follows. Under [durable execution](workspace.md#durable-execution), the sandbox is created in the run's `ensure` unit before any tool runs, so `workspace create` sits there; under [Temporal](harness/temporal.md), an activity that has to reconnect to the sandbox records its own `workspace attach` before its call. Destroying a sandbox isn't traced: `destroy(ref)` is called by application code, usually after the run has ended.
+The [harness](harness/index.md) sandboxes also record the slow step before a workspace's first call: `workspace create` when the backend creates its sandbox, container or VM because the run gave it no `ref`, and `workspace attach` when it reconnects to, or starts, the one a `ref` names. The span sits under the `workspace {operation}` span of the call that needed the sandbox, and covers all of the backend's startup: building its client, the provider calls that create or reconnect, and making `working_dir`. Its duration is what startup cost, and the rest of the call's span is the operation itself:
+
+```text
+execute_tool read_file                  5.1s
+└── workspace read_bytes                5.0s
+    └── workspace create                1.0s
+```
+
+The span carries `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and if startup fails, it records the error the same way the call does. To see how long calls take without startup, leave out the calls that have a startup span under them:
+
+```sql
+SELECT call.span_name, approx_percentile_cont(call.duration, 0.95) AS p95_seconds
+FROM records AS call
+LEFT JOIN records AS startup
+  ON startup.trace_id = call.trace_id
+  AND startup.parent_span_id = call.span_id
+  AND startup.span_name IN ('workspace create', 'workspace attach')
+WHERE call.span_name LIKE 'workspace %'
+  AND call.span_name NOT IN ('workspace create', 'workspace attach')
+  AND startup.span_id IS NULL
+GROUP BY call.span_name
+```
+
+To keep those calls instead and only take startup out of them, drop `AND startup.span_id IS NULL` and use `call.duration - coalesce(startup.duration, 0)`.
+
+Some startup work isn't in the span. The Kubernetes and Bedrock AgentCore sandboxes make `working_dir` in the first command they run, so that time is in the call's span. Waking a cold Sprite on its first command, and E2B's keep-alive, are too. When something other than a workspace call needs the sandbox first, such as a tool calling the backend's own `get_sandbox()`, the startup span sits under whatever span is current then. Under [durable execution](workspace.md#durable-execution), the sandbox is created in the run's `ensure` unit before any tool runs, so `workspace create` sits there, with no call span above it; under [Temporal](harness/temporal.md), an activity that has to reconnect to the sandbox records its own `workspace attach` under its first call. Destroying a sandbox isn't traced: `destroy(ref)` is called by application code, usually after the run has ended.
 
 ### Adding Custom Metadata
 

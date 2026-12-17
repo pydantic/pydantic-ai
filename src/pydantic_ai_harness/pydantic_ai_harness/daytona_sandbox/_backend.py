@@ -552,12 +552,6 @@ class DaytonaSandboxBackend(
         """
         return self._ref
 
-    async def _pydantic_ai_start(self) -> None:
-        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
-        if self._sandbox is None or self._working_dir_pending:
-            # Not an operation: a backend that closes after each one would close what it just acquired.
-            await self.get_sandbox()
-
     async def get_sandbox(self) -> AsyncSandbox:
         """Return the typed `daytona.AsyncSandbox`, creating or attaching to it on first use.
 

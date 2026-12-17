@@ -360,10 +360,6 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
     async def working_dir(self) -> str:
         return await self._acquire()
 
-    async def _pydantic_ai_start(self) -> None:
-        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
-        await self._acquire()
-
     async def _acquire(self) -> str:
         """Create or start the container once, however many first operations race, and return the working directory."""
         async with self._lock:

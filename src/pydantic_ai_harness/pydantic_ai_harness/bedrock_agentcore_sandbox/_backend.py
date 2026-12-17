@@ -479,10 +479,6 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         """Identity of the session, or `None` before one has been started."""
         return self._ref
 
-    async def _pydantic_ai_start(self) -> None:
-        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
-        await self._session()
-
     async def _session(self) -> tuple[tuple[BedrockAgentCoreClient, BedrockAgentCoreClient], str]:
         async with self._lock:
             if self._session_id is None:

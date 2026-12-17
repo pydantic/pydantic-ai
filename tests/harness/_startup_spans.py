@@ -1,4 +1,4 @@
-"""A test every harness sandbox backend runs through its conformance class: startup is timed apart from the call."""
+"""A test every harness sandbox backend runs through its conformance class: startup is a span of its own."""
 
 from __future__ import annotations
 
@@ -21,17 +21,16 @@ class StartupSpanCases:
     attaching_is_traced: ClassVar[bool] = True
     """False for a backend whose `ref` names an environment that is already running, so there is no startup to time."""
 
-    async def test_startup_is_a_span_that_ends_before_the_call_that_needed_it(
+    async def test_startup_is_a_span_under_the_call_that_needed_it(
         self,
         fresh_backend: Callable[[], WorkspaceBackend],
         attach_backend: Callable[[WorkspaceRef], WorkspaceBackend] | None,
         instrumented: Instrumented,
     ) -> None:
-        """The call's span times the call alone, with the sandbox's startup beside it under the same tool call.
+        """The call's span holds the sandbox's startup as a child, so the child's duration is what startup cost.
 
         A run with no `ref` records `workspace create`, and a run given the `ref` it made records `workspace attach`,
-        each naming the backend's own provider and id. If the backend stopped getting ready before the call's span
-        opened, startup would nest inside the call and stretch its duration.
+        each naming the backend's own provider and id.
         """
         instrumentation, exporter = instrumented(False)
         agent = Agent(TestModel(call_tools=['run_command']), deps_type=type(None), capabilities=[instrumentation])
@@ -44,32 +43,25 @@ class StartupSpanCases:
         await agent.run('go', workspace=created)
         ref = created.ref
         assert ref is not None
-        expected = [('workspace create', 'execute_tool run_command', 'workspace run', True, ref.provider, ref.id)]
+        expected = [('workspace create', 'workspace run', ref.provider, ref.id)]
         if attach_backend is not None:
             await agent.run('go', workspace=attach_backend(ref))
-        if attach_backend is not None and self.attaching_is_traced:
-            expected.append(
-                ('workspace attach', 'execute_tool run_command', 'workspace run', True, ref.provider, ref.id)
-            )
+            if self.attaching_is_traced:
+                expected.append(('workspace attach', 'workspace run', ref.provider, ref.id))
 
         spans = sorted(exporter.get_finished_spans(), key=lambda span: span.start_time or 0)
         names = {span.context.span_id: span.name for span in spans if span.context is not None}
-        shapes: list[tuple[str, str, str | None, bool, object, object]] = []
-        for index, span in enumerate(spans):
-            if span.name not in ('workspace create', 'workspace attach'):
-                continue
-            assert span.parent is not None
-            after = next((later for later in spans[index + 1 :] if later.parent == span.parent), None)
-            attributes = span.attributes or {}
-            shapes.append(
-                (
-                    span.name,
-                    names[span.parent.span_id],
-                    after.name if after is not None else None,
-                    # The call starts once startup has ended, so the call's duration leaves startup out.
-                    after is not None and (span.end_time or 0) <= (after.start_time or 0),
-                    attributes.get('pydantic_ai.workspace.provider'),
-                    attributes.get('pydantic_ai.workspace.id'),
+        shapes: list[tuple[str, str, object, object]] = []
+        for span in spans:
+            if span.name in ('workspace create', 'workspace attach'):
+                assert span.parent is not None
+                attributes = span.attributes or {}
+                shapes.append(
+                    (
+                        span.name,
+                        names[span.parent.span_id],
+                        attributes.get('pydantic_ai.workspace.provider'),
+                        attributes.get('pydantic_ai.workspace.id'),
+                    )
                 )
-            )
         assert shapes == expected

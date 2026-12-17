@@ -105,9 +105,6 @@ _TRACED_OPERATIONS = (
 )
 """The operations a call on a workspace is traced as, each as one `workspace {operation}` span."""
 
-_READ_OPERATIONS = ('read_bytes', 'stat', 'list_dir', 'exists', 'realpath')
-"""The operations a read-only workspace still makes: it refuses the rest without reaching the backend."""
-
 _W = TypeVar('_W', bound='Workspace')
 _P = ParamSpec('_P')
 _R = TypeVar('_R')
@@ -162,26 +159,6 @@ def _record_result(
         span.set_attribute('file.size', len(result))
 
 
-async def _start_backend(workspace: Workspace, operation: str) -> None:
-    """Have a sandbox backend get its sandbox ready, in a span of its own, before the call's span opens.
-
-    Then the call's span times the call alone, with startup beside it. `_traced` calls it only in a traced run, so an
-    untraced run starts its sandbox inside the operation, as it always has; and it skips a call a read-only workspace
-    refuses, which never reaches the backend. `_pydantic_ai_start` is private to the harness sandbox backends: other backends don't have it.
-    A wrapper that doesn't trace its own calls, `DurableWorkspace`, ends the search: its durable unit gets the sandbox
-    ready, and its `backend` refuses in workflow code.
-    """
-    if workspace.read_only and operation not in _READ_OPERATIONS:
-        return
-    backend: WorkspaceBackend = workspace
-    while isinstance(backend, Workspace):
-        if not backend._traces_own_calls:  # pyright: ignore[reportPrivateUsage]
-            return
-        backend = backend._backend  # pyright: ignore[reportPrivateUsage]
-    if (start := getattr(backend, '_pydantic_ai_start', None)) is not None:
-        await start()
-
-
 async def _call_in_span(
     workspace: Workspace,
     operation: str,
@@ -204,7 +181,6 @@ async def _call_in_span(
             call_paths = _CallPaths(operation)
     token = _IN_TRACED_CALL.set(True)
     try:
-        await _start_backend(workspace, operation)
         with open_core_span(run, f'workspace {operation}', content=content) as span:
             paths_token = _CALL_PATHS.set(call_paths)
             try:

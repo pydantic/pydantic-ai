@@ -387,14 +387,6 @@ class E2BSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, 
             return task.result()
         return await self._acquire()
 
-    async def _pydantic_ai_start(self) -> None:
-        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart.
-
-        Unlike an operation it skips the keep-alive, so once the sandbox is ready it makes no request.
-        """
-        require_asyncio(_ASYNCIO_ONLY)
-        await self.get_sandbox()
-
     async def _sandbox_for_operation(self) -> e2b.AsyncSandbox:
         """`get_sandbox()` for the backend's own operations, which all make E2B requests."""
         # Also for a sandbox the caller passed in: `get_sandbox()` returns that one on Trio too.

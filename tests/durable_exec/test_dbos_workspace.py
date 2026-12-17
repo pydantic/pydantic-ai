@@ -22,7 +22,6 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, RunContext, Tool, ToolOutput
 from pydantic_ai.capabilities import (
     AbstractCapability,
-    Instrumentation,
     SetToolMetadata,
     Toolset,
     ValidatedToolArgs,
@@ -40,11 +39,9 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.workspaces import ReadOnlyWorkspace
 from pydantic_ai_harness import BackgroundTools, ToolBridge
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -53,9 +50,6 @@ from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenar
 
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID, StepReservation, WorkflowHandleAsync
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     from pydantic_ai.durable_exec.dbos import (
         DBOSDurability,
@@ -963,39 +957,3 @@ async def test_dbos_workflow_recorded_before_the_token_patch_replays_without_the
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
     assert await handle.get_result() == output
     assert named_provider.log == ['create:env-1']
-
-
-traced_provider = InMemoryProvider('traced', in_unit=lambda: DBOS.step_id is not None)
-traced_spans = InMemorySpanExporter()
-traced_tracer_provider = TracerProvider()
-traced_tracer_provider.add_span_processor(SimpleSpanProcessor(traced_spans))
-traced_agent = Agent(
-    TestModel(call_tools=['look']),
-    name='dbos_traced_wrapper',
-    capabilities=[
-        traced_provider.capability(),
-        Instrumentation(settings=InstrumentationSettings(tracer_provider=traced_tracer_provider)),
-        DBOSDurability(),
-    ],
-)
-
-
-@traced_agent.tool
-async def look(ctx: RunContext[object]) -> bool:
-    # A function tool runs in the workflow, where the durable workspace's `backend` is refused.
-    return await ReadOnlyWorkspace(ctx.workspace).exists('notes.txt')
-
-
-@DBOS.workflow()
-async def traced_wrapper_workflow() -> str:
-    return (await traced_agent.run('go')).output
-
-
-async def test_dbos_traced_call_through_a_wrapper_in_the_workflow_leaves_the_backend_alone(dbos: DBOS) -> None:
-    """A traced call through a wrapper around the run's durable workspace runs as a step, never asking for `backend`."""
-    traced_provider.reset()
-    traced_spans.clear()
-    assert await traced_wrapper_workflow() == snapshot('{"look":false}')
-    assert [span.name for span in traced_spans.get_finished_spans() if span.name.startswith('workspace ')] == snapshot(
-        ['workspace exists']
-    )

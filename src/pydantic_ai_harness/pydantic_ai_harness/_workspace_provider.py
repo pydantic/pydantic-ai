@@ -90,11 +90,10 @@ def check_provider(ref: WorkspaceRef, provider: str) -> None:
 def lifecycle_span(backend: WorkspaceBackend, provider: str, *, attach: bool) -> Generator[None]:
     """Trace the backend creating its environment, or attaching to the one its `ref` names, as `workspace create` or `workspace attach`.
 
-    Opened on the run making the call. In a traced run the backend's `_pydantic_ai_start` hook gets the
-    environment ready before the `workspace {operation}` span of the call that needed it opens, so the two are
-    siblings and the call's duration leaves startup out. A first use the hook doesn't reach, such as an
-    acquisition after the backend dropped its environment, still opens this span inside the call's span.
-    Outside a run, such as on `result.workspace` after it, it records nothing.
+    Opened on the run making the call, like the `workspace {operation}` span of the call that needed the
+    environment, which it nests under. A backend wraps all of its startup in it (building its client, creating or
+    reconnecting, making `working_dir`), so its duration is the whole startup cost and the rest of the call's
+    span is the operation itself. Outside a run, such as on `result.workspace` after it, it records nothing.
     The id is read from `backend.ref` at the end, so the block should end once the backend has recorded its ref.
     """
     run = get_current_run_context()

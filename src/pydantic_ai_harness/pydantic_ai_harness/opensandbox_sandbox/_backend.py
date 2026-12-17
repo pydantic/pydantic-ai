@@ -622,14 +622,6 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
                     sandbox, self._sandbox = self._sandbox, None
                     await run_to_completion(sandbox.close)
 
-    async def _pydantic_ai_start(self) -> None:
-        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart."""
-        if self._sandbox is None or self._resolved_working_dir is None:
-            require_asyncio(_ASYNCIO_ONLY)
-            # Not an operation: a backend that closes after each one would close what it just acquired. Skipped
-            # once ready, as acquiring then renews the idle timeout, which the call itself does.
-            await self._acquire()
-
     async def _acquire(self) -> Sandbox:
         """Create or attach once, however many first operations race; renew an idle timeout on the way."""
         async with self._lock:

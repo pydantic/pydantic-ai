@@ -544,15 +544,6 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         """
         return await self._get_sandbox(fetched=True)
 
-    async def _pydantic_ai_start(self) -> None:
-        """Get the sandbox ready before a traced workspace call opens its span, so startup is timed apart.
-
-        A cold Sprite still wakes on the call's first command, inside the call's span.
-        """
-        if self._sandbox is None or self._working_dir_pending:
-            # Not an operation: a backend that closes after each one would close what it just acquired.
-            await self._get_sandbox()
-
     async def _get_sandbox(self, *, fetched: bool = False) -> AsyncSprite:
         """The Sprite handle, looked up at most once per backend unless `fetched` asks for a fresh lookup.
 
@@ -593,10 +584,7 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         self._working_dir_pending = False
 
     async def _acquire_locked(self, *, fetched: bool) -> AsyncSprite:
-        """Create or attach to the Sprite; the caller holds `_lock`."""
-        if (sandbox := self._sandbox) is not None and not (fetched and self._unfetched):
-            return sandbox
-
+        """Create or attach to the Sprite; the caller holds `_lock` and has no handle it can reuse."""
         client = self._client
         if client is None:
             client = await _new_client()
