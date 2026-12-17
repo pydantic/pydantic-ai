@@ -9,13 +9,16 @@ import pytest
 from pydantic import JsonValue
 from rich.console import Console
 
-from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai import Agent, AgentRunResult
+from pydantic_ai.messages import Authority, ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
+from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.repo_context import ContextFileInstructionPart, ContextFilePart, RepoContext
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import TurnStart
+from pydantic_ai_pax.plugins import TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session import global_files_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
@@ -115,6 +118,76 @@ async def test_the_notice_belongs_to_its_conversation(tmp_path: Path) -> None:
     assert NOTICE in _fragments(shell), 'a new title keeps the conversation'
     await shell.session.clear()
     assert NOTICE not in _fragments(shell)
+
+
+def _tool_returns(messages: list[ModelMessage]) -> int:
+    return sum(
+        isinstance(part, ToolReturnPart)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
+
+
+async def _read_nested(
+    root: Path, history: list[ModelMessage], *, path_authority: dict[str, Authority]
+) -> AgentRunResult[str]:
+    """A run that reads `sub/x.py` under `root`, so `RepoContext` surfaces `sub/AGENTS.md` at its authority."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if _tool_returns(messages) > _tool_returns(history):
+            yield 'done'
+        else:
+            yield {0: DeltaToolCall(name='read_file', json_args='{"path":"sub/x.py"}', tool_call_id='read')}
+
+    return await Agent(
+        FunctionModel(stream_function=stream),
+        capabilities=[FileSystem(root_dir=root), RepoContext(autoload_instructions=False)],
+    ).run(
+        'go',
+        message_history=history,
+        workspace=AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(working_dir=root)), authority='operator', path_authority=path_authority
+        ),
+    )
+
+
+async def test_a_nested_file_sent_as_the_other_kind_is_a_reload_only_when_its_text_changed(tmp_path: Path) -> None:
+    """A file lowered after it was sent in the application's voice is sent again as data, which reloads nothing."""
+    shell, _ = await _shell(tmp_path)
+    root = tmp_path / 'nested'
+    (root / 'sub').mkdir(parents=True)
+    (root / 'sub' / 'AGENTS.md').write_text('Nested rule one.\n')
+    (root / 'sub' / 'x.py').write_text('x')
+    (root / 'other').mkdir()
+    # `other` is lowered throughout, so lowering `sub` too changes no `RepoContext` instructions: only `sub`'s kind.
+    before: dict[str, Authority] = {str(root / 'other'): 'none'}
+    lowered: dict[str, Authority] = {**before, str(root / 'sub'): 'none'}
+
+    async def turn(result: AgentRunResult[str]) -> list[str]:
+        await shell.loader.fire(TurnStart(text='go'))
+        await shell.loader.fire(TurnEnd(text='go', outcome='completed', result=result))
+        return _fragments(shell)
+
+    first = await _read_nested(root, [], path_authority=before)
+    assert NOTICE not in await turn(first)
+    second = await _read_nested(root, first.all_messages(), path_authority=lowered)
+    assert [type(part).__name__ for part in _nested_notes(first)] == ['ContextFileInstructionPart']
+    assert [type(part).__name__ for part in _nested_notes(second)] == ['ContextFilePart']
+    assert NOTICE not in await turn(second)
+    (root / 'sub' / 'AGENTS.md').write_text('Nested rule two.\n')
+    third = await _read_nested(root, second.all_messages(), path_authority=lowered)
+    assert NOTICE in await turn(third)
+
+
+def _nested_notes(result: AgentRunResult[str]) -> list[ContextFilePart | ContextFileInstructionPart]:
+    return [
+        part
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ContextFilePart | ContextFileInstructionPart)
+    ]
 
 
 async def test_the_full_system_prompt_shows_an_appended_instruction_change(tmp_path: Path) -> None:
