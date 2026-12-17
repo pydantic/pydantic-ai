@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 
 from pydantic_ai import Agent, RunContext
@@ -38,7 +36,7 @@ def delegating_model(create: bool, agent_name: str) -> FunctionModel:
             if not returns:
                 return ModelResponse(parts=[ToolCallPart('fetch', {})])
             return ModelResponse(parts=[TextPart(returns[-1])])
-        steps: list[tuple[str, dict[str, Any]]] = [
+        steps: list[tuple[str, dict[str, str]]] = [
             *(
                 [('create_agent', {'name': agent_name, 'description': 'Fetches.', 'instructions': 'Fetch pages.'})]
                 if create
@@ -59,7 +57,7 @@ class Fetcher:
     def __init__(self) -> None:
         self.networks: list[Network] = []
 
-        async def fetch(ctx: RunContext[Any]) -> str:
+        async def fetch(ctx: RunContext[None]) -> str:
             self.networks.append(ctx.network)
             if ctx.network.proxy is None:
                 return 'not fetched'
@@ -73,7 +71,7 @@ async def test_a_created_sub_agent_fetches_through_the_parent_proxy_on_the_paren
     """A sub-agent the model creates runs on the parent's model, and its fetch reaches the parent's proxy."""
     fetcher = Fetcher()
 
-    def factory(spec: DynamicAgentSpec) -> Agent[Any, str]:
+    def factory(spec: DynamicAgentSpec) -> Agent[None, str]:
         return Agent(name=spec.name, tools=[fetcher.tool])
 
     async with proxied_origin() as (proxy, origin):
@@ -112,7 +110,9 @@ async def test_delegating_to_the_running_agent_keeps_a_run_level_route() -> None
 async def test_a_supplied_sub_agent_keeps_its_own_network() -> None:
     """An agent the application supplies is the application's to configure, so it doesn't take the parent's route."""
     fetcher = Fetcher()
-    helper = Agent(delegating_model(create=False, agent_name='helper'), name='helper', tools=[fetcher.tool])
+    helper = Agent(
+        delegating_model(create=False, agent_name='helper'), name='helper', deps_type=type(None), tools=[fetcher.tool]
+    )
     agent = Agent(
         delegating_model(create=False, agent_name='helper'),
         deps_type=type(None),
@@ -129,7 +129,7 @@ async def test_a_supplied_sub_agent_keeps_its_own_network() -> None:
 async def test_a_parent_without_a_proxy_passes_no_route() -> None:
     fetcher = Fetcher()
 
-    def factory(spec: DynamicAgentSpec) -> Agent[Any, str]:
+    def factory(spec: DynamicAgentSpec) -> Agent[None, str]:
         return Agent(name=spec.name, tools=[fetcher.tool])
 
     agent = Agent(
@@ -145,8 +145,10 @@ async def test_a_parent_without_a_proxy_passes_no_route() -> None:
 async def test_a_created_sub_agent_on_another_proxy_is_refused() -> None:
     """A child may name the parent's proxy again, but not a different one, which would route around it."""
 
-    def factory(spec: DynamicAgentSpec) -> Agent[Any, str]:
-        return Agent(name=spec.name, tools=[Fetcher().tool], capabilities=[Egress('http://127.0.0.1:4751')])
+    def factory(spec: DynamicAgentSpec) -> Agent[None, str]:
+        return Agent(
+            name=spec.name, deps_type=type(None), tools=[Fetcher().tool], capabilities=[Egress('http://127.0.0.1:4751')]
+        )
 
     agent = Agent(
         delegating_model(create=True, agent_name='fetcher'),
