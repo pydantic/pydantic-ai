@@ -58,7 +58,7 @@ class LocalClient:
 
     async def send(self, text: str) -> None:
         """Enter a prompt or `/command`; a bare command that opens a menu in the page raises `ValueError`."""
-        if (menu := self._channel().send(text)) is not None:
+        if (menu := await self._channel().send(text)) is not None:
             raise ValueError(f'/{menu} opens a menu in the page; send it with arguments instead.')
 
     async def interrupt(self) -> bool:

@@ -93,8 +93,6 @@ agent = Agent(
 | `guidance` | `None` | Replaces the default research instructions, including their untrusted-content rule; `''` contributes none. |
 | `client` | `None` | A `KeenableClient` to use instead of the default HTTP client. |
 
-`num_results` is the deprecated name of `max_results` and still works, with a warning.
-
 `max_snippet_chars` exists because Keenable's snippets run to thousands of
 characters, far more than the excerpt a typical search API returns. Left
 unbounded, a single `web_search` would spend the context window
@@ -173,15 +171,15 @@ have two tools with the same name, so adding one of them next to
 capability, or wrap the extra one in [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] to rename its tools.
 
 To use the provider's native search where there is one and Keenable's
-elsewhere, pass its tool to core `WebSearch` instead of adding the capability.
-This adds only `web_search`, not `get_page`, so the agent needs another tool to
-read the pages it finds.
+elsewhere, pass its tools to core `WebSearch` and `WebFetch` instead of adding the capability;
+the model then sees `web_search` and `web_fetch` on every model:
 
 ```python {title="keenable_fallback.py" lint="skip"}
-from pydantic_ai.capabilities import WebSearch
+from pydantic_ai.capabilities import WebFetch, WebSearch
 from pydantic_ai_harness import KeenableSearch
 
-WebSearch(local=KeenableSearch().web_search_tool())
+search = KeenableSearch()
+capabilities = [WebSearch(local=search.web_search_tool()), WebFetch(local=search.web_fetch_tool())]
 ```
 
 ## Durable execution

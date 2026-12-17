@@ -11,6 +11,7 @@ from prefect.utilities.importtools import to_qualified_name
 from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
+from pydantic_ai._run_context import permission_layers
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
 from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
@@ -30,6 +31,8 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
+
+from ._request_settings import dispatched_request_settings
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -197,6 +200,9 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # A tool reading `user_id` must not replay a result computed for another user. Projected only
         # when set, so the keys of runs without one are unchanged.
         **({'user_id': value.user_id} if value.user_id is not None else {}),
+        # A delegation run under a different managed permission layer can end differently, so it must not replay
+        # another's result. Projected only when set, so the keys of runs without one are unchanged.
+        **({'_permission_layers': layers} if (layers := permission_layers(value)) is not None else {}),
     }
 
 
@@ -462,6 +468,12 @@ class PrefectAgentInputs(CachePolicy):
         inputs_without_toolset_tools = _replace_toolset_tools(inputs)
         inputs_with_hashable_context = _replace_run_context(inputs_without_toolset_tools)
         filtered_inputs = _strip_cache_excluded_fields(inputs_with_hashable_context)
+        if (dispatched := dispatched_request_settings()) is not None and dispatched.digest is not None:
+            # A model request whose capabilities added settings with `resolve_model_settings`, like a tenant's
+            # credential, must not share a cache entry with one that got different ones: the inputs alone can be
+            # the same for two tenants' nested runs in one flow. Only the digest is keyed, and only when there are
+            # settings, so the keys of requests without them are what they were before.
+            filtered_inputs = {**filtered_inputs, '_resolved_settings_digest': dispatched.digest}
 
         return INPUTS.compute_key(task_ctx, filtered_inputs, flow_parameters, **kwargs)
 

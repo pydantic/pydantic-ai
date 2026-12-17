@@ -1,13 +1,15 @@
 """Declarative plugins: settings, host events, capabilities, commands, and renderers."""
 
 import ast
+import importlib
 import inspect
 import io
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Generic, TypeVar, get_args
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, RootModel, ValidationError
@@ -27,17 +29,24 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, Hooks, ValidatedToolArgs, on_event
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
+from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_pax import Session, StreamRenderer, plugins as plugins_module
-from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.commands import Command, CommandOptions
+from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.plugins import (
+    HostEvent,
     InstallProgress,
+    ModelProvider,
     NoSettings,
+    PanelView,
     Plugin,
     PluginHost,
+    PluginLogin,
     SessionEnd,
     SessionStart,
+    SidePanel,
     TaskInfo,
     TaskProgress,
     Transcript,
@@ -45,11 +54,15 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
     keys as plugin_keys,
     load_plugin,
+    loader,
     menus as plugin_menus,
     prepare_plugin,
+    sign_in,
 )
+from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import plugin_handles, plugin_summary
 from pydantic_ai_pax.runtime.session import WorkspacelessCapability
+from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 
 
@@ -154,6 +167,27 @@ def test_a_generic_settings_model_is_specialized_by_the_plugin(plugin: type[Plug
         load_plugin(plugin, host(value='not-an-int'))
 
 
+@pytest.mark.parametrize('scope', ['Process', 'global'])
+def test_an_unknown_scope_is_refused(scope: str) -> None:
+    with pytest.raises(ValueError, match=rf"^Bad.scope must be 'session' or 'process', not '{scope}'.$"):
+        type('Bad', (Plugin,), {'scope': scope})
+
+
+@pytest.mark.parametrize(
+    'credentials', [KeySlot('bad', default_name='BAD', service='Bad', setup='Run /bad.'), ['token'], 'x']
+)
+def test_credentials_that_are_not_key_slots_or_sign_ins_are_refused(credentials: object) -> None:
+    with pytest.raises(TypeError, match=r'^Bad.credentials must be a tuple of `KeySlot`s and sign-ins'):
+        type('Bad', (Plugin,), {'credentials': credentials})
+
+
+def test_settings_that_are_not_a_model_are_refused() -> None:
+    with pytest.raises(TypeError, match=r'^Bad settings must be a pydantic `BaseModel`, not int.$'):
+
+        class Bad(Plugin[int]):  # pyright: ignore[reportInvalidTypeArguments, reportUnusedClass]
+            pass
+
+
 def test_settings_validate_against_plugin_model() -> None:
     assert host(greeting='hi').settings(Options) == Options(greeting='hi')
     with pytest.raises(ValidationError):
@@ -176,6 +210,41 @@ def test_a_plugin_that_overrides_nothing_contributes_nothing() -> None:
     assert plugin_summary(loaded) == 'nothing yet'
     assert loaded.plugin.settings_menu() is None
     assert loaded.plugin.render(FunctionToolCallEvent(part=ToolCallPart(tool_name='shout', args={}))) is None
+
+
+class Contributes(Plugin):
+    def get_spinners(self) -> Sequence[Spinner]:
+        return (Spinner(name='dots', frames=('.',), interval=0.1),)
+
+    def get_model_providers(self) -> Sequence[ModelProvider]:
+        return (ModelProvider(prefix='acme', resolve=self.model),)
+
+    def get_logins(self) -> Sequence[PluginLogin]:
+        return (PluginLogin(name='acme', handler=self.sign_in), PluginLogin(name='other', handler=self.sign_in))
+
+    def get_side_panels(self) -> Sequence[SidePanel]:
+        return (SidePanel(id='live', title='Live', view=self.view),)
+
+    def model(self, name: str) -> Model:
+        return TestModel()  # pragma: no cover
+
+    async def sign_in(self) -> str:
+        return ''  # pragma: no cover
+
+    async def view(self) -> PanelView:
+        return PanelView()  # pragma: no cover
+
+
+def test_the_summary_counts_every_contribution() -> None:
+    assert plugin_summary(load_plugin(Contributes, host())) == '1 spinner, 1 model provider, 2 logins, 1 side panel'
+
+
+def test_only_turn_start_is_mutable() -> None:
+    assert [event for event in get_args(HostEvent) if event.__setattr__ is object.__setattr__] == [TurnStart]
+
+
+def test_command_options_include_ahead() -> None:
+    assert 'ahead' in CommandOptions.__optional_keys__
 
 
 async def test_a_plugin_without_a_settings_menu_says_so() -> None:
@@ -235,6 +304,16 @@ def progress_events() -> tuple[TaskProgress, InstallProgress]:
 MENU_INTERNAL = r'` is a `/plugins` menu internal and will be removed in 1\.0'
 
 
+def test_host_workspace_is_a_deprecated_alias_of_directory(tmp_path: Path) -> None:
+    """A local `PluginHost` property check; no model request, so no VCR."""
+    plugin_host = PluginHost(name='test', console=Console(file=io.StringIO()), settings={}, directory=lambda: tmp_path)
+    assert plugin_host.directory == tmp_path
+    with pytest.warns(
+        PydanticAIDeprecationWarning, match=r'`PluginHost\.workspace` is deprecated, use `PluginHost\.directory`'
+    ):
+        assert plugin_host.workspace == tmp_path  # pyright: ignore[reportDeprecated]
+
+
 async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
     seen: list[str] = []
 
@@ -269,6 +348,18 @@ def test_plugins_all_exports_curated_public_surface() -> None:
         assert not hasattr(plugins_module, removed)
     assert plugins_module.WorkspacelessCapability is WorkspacelessCapability
     assert {'WorkspacelessCapability', 'prepare_plugin'} <= set(plugins_module.__all__)
+    documented = {
+        'NOT_SET': plugin_menus.NOT_SET,
+        'PluginError': loader.PluginError,
+        'PluginSettingsError': loader.PluginSettingsError,
+        'SIGNING_IN': sign_in.SIGNING_IN,
+        'SUBCOMMANDS': sign_in.SUBCOMMANDS,
+        'prompt_api_key': api_keys.prompt_api_key,
+        'save_key': api_keys.save_key,
+    }
+    assert documented.keys() <= set(plugins_module.__all__)
+    assert {name: getattr(plugins_module, name) for name in documented} == documented
+    assert 'NOT_SET' in plugin_menus.__all__
 
 
 class Prepared(Plugin):
@@ -296,6 +387,15 @@ def test_what_a_plugin_declares_lists_every_contribution() -> None:
     contributions = [name for name in vars(Plugin) if name.startswith('get_')]
     contributions += ['prepare', 'render', 'render_task', 'settings_menu', 'configure']
     assert [name for name in contributions if f'`{name}(' not in table] == []
+
+
+@pytest.mark.parametrize('guide', ['PLUGINS.md', 'docs/writing-plugins.md'])
+def test_documented_imports_resolve(guide: str) -> None:
+    text = (Path(__file__).parents[2] / 'src' / 'pydantic_ai_pax' / guide).read_text()
+    for module, names in re.findall(r'^from (pydantic_ai_pax[\w.]*) import ([\w, ]+)$', text, re.MULTILINE):
+        imported = importlib.import_module(module)
+        for name in names.split(','):
+            getattr(imported, name.strip())
 
 
 def test_authoring_submodules_export_only_what_plugins_re_exports() -> None:

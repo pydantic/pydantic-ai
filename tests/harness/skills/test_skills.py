@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import re
 import shutil
@@ -20,7 +21,7 @@ from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import DurableTraits, LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     InstructionDeltaPart,
@@ -41,8 +42,10 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
+from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.skills import Skills, SkippedSkill
 from tests.harness._authority import untrusted
+from tests.harness._bundled_skills import shrink_bundled_skills_budget
 from tests.harness.conftest import IsStr
 from tests.harness.file_system.test_windows_paths import DriveBackend
 from tests.workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend, RunOnlyWorkspaceBackend
@@ -351,6 +354,45 @@ class TestSkills:
 
         # The directory tells the model where `references/guide.md` is; reading it is up to the model's tools.
         assert run.loaded == _loaded(tmp_path.resolve() / 'skills', 'portable', 'Follow the portable workflow.')
+
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_agent_run_span_records_each_skill_and_whether_it_was_loaded(
+        self, tmp_path: Path, include_content: bool
+    ) -> None:
+        """A skill's name comes from a workspace directory, so it is recorded only with content."""
+        _write_skill(tmp_path / 'skills', 'review')
+        _write_skill(tmp_path / 'skills', 'deploy')
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent: Agent[None, str] = Agent(_model(_Run(), 'review'), capabilities=[Skills('skills')])
+        agent.instrument = InstrumentationSettings(tracer_provider=provider, include_content=include_content)
+
+        await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+
+        (run_span,) = [span for span in exporter.get_finished_spans() if span.name.startswith('invoke_agent')]
+        records = json.loads(str((run_span.attributes or {})['pydantic_ai.capabilities']))
+        assert records['pydantic_ai_harness.skills.Skills'] == [
+            {
+                'id': 'skills',
+                'defer_loading': False,
+                'active': True,
+                'members': {
+                    'pydantic_ai.capabilities.AbstractCapability': [
+                        {'id': 'deploy', 'defer_loading': True, 'active': False},
+                        {'id': 'review', 'defer_loading': True, 'active': True},
+                    ]
+                    if include_content
+                    else [{'defer_loading': True, 'active': False}, {'defer_loading': True, 'active': True}]
+                },
+            }
+        ]
+        loaded = ('review',) if include_content else ()
+        assert [
+            span.attributes['pydantic_ai.active_capabilities']
+            for span in exporter.get_finished_spans()
+            if span.name.startswith('chat ') and span.attributes
+        ] == [('instrumentation', 'tool_search'), ('instrumentation', 'tool_search', *loaded)]
 
     @pytest.mark.parametrize(
         ('suffix', 'spec_text'),
@@ -1082,6 +1124,37 @@ class TestSkillValidation:
             warnings.simplefilter('error')
             await _run(Skills('skills'), tmp_path)
 
+    async def test_plain_skills_loads_skills_over_the_bundled_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The discovery budget applies only to `Coder`'s bundled auto-discovery, leaving explicit `Skills` uncapped.
+
+        Not a VCR test: it loads skill files directly and makes no model request.
+        """
+        shrink_bundled_skills_budget(
+            monkeypatch, skill_directories=1, total_bytes=64, skill_bytes=64, frontmatter_bytes=8
+        )
+        _write_skill(tmp_path / '.agents' / 'skills', 'large', description='Large skill.', body='x' * 200)
+        _write_skill(tmp_path / '.agents' / 'skills', 'wordy', description='Wordy skill.')
+        [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
+        workspace = LocalWorkspaceBackend(tmp_path)
+
+        plain = await Skills('.agents/skills').load(workspace)
+        capped = await bundled.load(workspace)
+
+        assert [skill.name for skill in plain.skills] == ['large', 'wordy']
+        assert capped.skills == ()
+
+    async def test_many_blank_lines_after_frontmatter_trim_cleanly(self, tmp_path: Path) -> None:
+        """Not a VCR test: it loads a skill file directly and makes no model request."""
+        body = '\n' * 5 + 'Actual body.' + '\n' * 5
+        _write_skill(tmp_path / 'skills', 'spaced', description='Spaced.', body=body)
+
+        catalog = await Skills('skills').load(LocalWorkspaceBackend(tmp_path))
+
+        assert len(catalog.skills) == 1
+        assert catalog.skills[0].body == 'Actual body.'
+
 
 class TestSkillLibraryLayering:
     """Conventional libraries layered the way coding agents use them: project over personal, `.agents` over `.claude`."""
@@ -1598,7 +1671,7 @@ class TestSkillScanning:
         assert repr(Skills('skills', scanner=ArtifactScanner(threats=['html_comment']))) == (
             "Skills(directories=('skills',), include=None, exclude=frozenset(), "
             "missing_directories='skip', duplicate_names='error', unknown_names='error', "
-            "scanner=ArtifactScanner(threats=frozenset({'html_comment'}), extra_patterns=mappingproxy({})))"
+            "scanner=ArtifactScanner(threats=frozenset({'html_comment'}), extra_patterns=mappingproxy({}), max_added_chars=1000000))"
         )
 
 
@@ -1978,3 +2051,10 @@ class TestSkillFiles:
 
     def test_repr_shows_read_files(self) -> None:
         assert repr(Skills('skills', read_files=True)).endswith("unknown_names='error', read_files=True)")
+
+
+def test_only_bundled_skills_declare_the_replay_patch() -> None:
+    """Not a VCR test: it checks declared durable traits and makes no model request."""
+    [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
+    assert bundled.durable_traits() == DurableTraits(replay_patches=('pydantic_ai_harness.coder.bundled_skills',))
+    assert Skills('skills').durable_traits() == DurableTraits()

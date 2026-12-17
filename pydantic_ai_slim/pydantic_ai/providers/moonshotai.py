@@ -61,6 +61,8 @@ def _thinking_false_body(model_name: str) -> dict[str, Any] | None:
 class MoonshotAIProvider(_OpenAISDKProvider):
     """Provider for MoonshotAI platform (Kimi models)."""
 
+    credential_env_vars = ('MOONSHOTAI_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'moonshotai'
@@ -150,7 +152,7 @@ class MoonshotAIProvider(_OpenAISDKProvider):
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('MOONSHOTAI_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `MOONSHOTAI_API_KEY` environment variable or pass it via '

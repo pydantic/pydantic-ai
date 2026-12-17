@@ -118,20 +118,20 @@ def test_the_keys_menu_adds_renames_and_deletes_without_sending_secrets(make_web
     assert 'Add an API key' in web_.post('/api/commands/keys/fields/add', {'value': 'x'}).json()['detail']
 
 
-async def test_key_operations_ask_through_dialogs(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_key_operations_ask_through_dialogs(monkeypatch: pytest.MonkeyPatch, store: SettingsStore) -> None:
     api_keys.save_key(name='KEY', value='secret')
-    menu = keys_menu()
+    menu = keys_menu(store=store)
     assert list(menu.actions) == ['KEY', ADD]
     replaced = await menu.actions['KEY'](ScriptedDialogs([Pick(value='replace'), Type(text='new-secret')]))
     assert replaced == ['Saved KEY in the OS keyring.']
     assert await menu.actions['KEY'](ScriptedDialogs([Pick(value='replace'), Back()])) == []
     renamed = await menu.actions['KEY'](ScriptedDialogs([Pick(value='rename'), Type(text='other')]))
     assert renamed == ['Renamed KEY to OTHER.']
-    assert await key_menu.rename_key('OTHER', ScriptedDialogs([Back()])) == ''
+    assert await key_menu.rename_key('OTHER', ScriptedDialogs([Back()]), store=store) == ''
     assert await key_menu.add_key(ScriptedDialogs([Back()])) == ''
     names = key_menu._name_problem  # pyright: ignore[reportPrivateUsage]
     assert names('bad-name') is not None and names('fine') is None
-    source = KeysSource()
+    source = KeysSource(store=store)
     add = source.rows()[-1]
     assert (add.key, source.current(add)) == (ADD, '')
     # A credential store that fails says so, without the error's text, which could hold a secret.
@@ -141,10 +141,18 @@ async def test_key_operations_ask_through_dialogs(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(api_keys, 'save_key', broken)
     with pytest.raises(ValueError, match='Check your credential backend'):
-        await keys_menu().actions['OTHER'](ScriptedDialogs([Pick(value='replace'), Type(text='x')]))
+        await keys_menu(store=store).actions['OTHER'](ScriptedDialogs([Pick(value='replace'), Type(text='x')]))
     # A connection that cannot be read is named instead of where the key is used.
     save_credentials(account='vllm', value='not json')
     assert 'Reconfigure the invalid vllm connection' in source.rows()[0].description
+
+
+async def test_the_keys_menu_checks_the_session_store(store: SettingsStore) -> None:
+    api_keys.save_key(name='KEY', value='secret')
+    store.save_model_settings('openai:gpt-6', {'api_key': 'KEY'})
+    assert KeysSource(store=store).rows()[0].description == 'Used by model openai:gpt-6.'
+    with pytest.raises(ValueError, match='used by model openai:gpt-6'):
+        await keys_menu(store=store).actions['KEY'](ScriptedDialogs([Pick(value='rename'), Type(text='NEW')]))
 
 
 def store_at(tmp_path: Path) -> SettingsStore:

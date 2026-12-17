@@ -98,6 +98,7 @@ from pydantic_ai.capabilities import (
     RetryOnModelErrors,
     SelectModel,
     SetToolMetadata,
+    Thinking,
     Toolset,
     WrapperCapability,
     XSearch,
@@ -514,6 +515,7 @@ def test_durability_engine_spec_declares_how_workflow_code_runs():
     """
     spec = TemporalDurability.engine_spec
     assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, False)
+    assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: Client):
@@ -8603,6 +8605,97 @@ async def test_durability_tool_reveals_survive_workflow_and_activity(allow_model
     assert returns['durability_opener'] == 'opened'
 
 
+def _deferred_billing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Loads `billing` and calls its tool only when asked about an invoice, then answers with what the tool said."""
+    prompt = ''.join(
+        str(part.content)
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, UserPromptPart)
+    )
+    returns = {
+        part.tool_name: part.content
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for part in m.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    if 'billing_invoice' in returns:
+        return ModelResponse(parts=[TextPart(str(returns['billing_invoice']))])
+    if any(tool.name == 'billing_invoice' for tool in info.function_tools):
+        return ModelResponse(parts=[ToolCallPart('billing_invoice', {})])
+    if 'invoice' in prompt and 'load_capability' not in returns:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'})])
+    return ModelResponse(parts=[TextPart('Nothing to bill.')])
+
+
+def _deferred_billing_tools(ctx: RunContext[None]) -> FunctionToolset[None]:
+    toolset = FunctionToolset[None](id='deferred_billing_inner')
+
+    @toolset.tool_plain
+    def billing_invoice() -> str:
+        return 'Invoice paid.'
+
+    return toolset
+
+
+# A dynamic toolset, which `main` listed in a discovery activity on every step even while its capability was unloaded.
+_deferred_billing_agent = Agent(
+    FunctionModel(_deferred_billing_model),
+    name='deferred_billing_agent',
+    deps_type=type(None),
+    capabilities=[
+        Capability[None](
+            id='billing',
+            description='Billing tools.',
+            toolsets=[DynamicToolset(_deferred_billing_tools, id='invoice_lookup')],
+            defer_loading=True,
+        ),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class DeferredBillingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _deferred_billing_agent.run(prompt)).output
+
+
+async def test_durability_deferred_capability_toolset_is_listed_by_an_activity_only_once_loaded(client: Client):
+    """A run that never loads a deferred dynamic toolset's capability schedules nothing for it; one that does, at the load, and replays.
+
+    Not a VCR test: it pins the activity history and replay of a `FunctionModel` workflow, which a provider cassette
+    can't show.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DeferredBillingWorkflow],
+        plugins=[AgentPlugin(_deferred_billing_agent)],
+    ):
+        quiet = await client.start_workflow(
+            DeferredBillingWorkflow.run, args=['Hello'], id='quiet-deferred', task_queue=TASK_QUEUE
+        )
+        assert await quiet.result() == 'Nothing to bill.'
+        quiet_history = await quiet.fetch_history()
+        loading = await client.start_workflow(
+            DeferredBillingWorkflow.run, args=['Was my invoice paid?'], id='loading-deferred', task_queue=TASK_QUEUE
+        )
+        assert await loading.result() == 'Invoice paid.'
+        loading_history = await loading.fetch_history()
+
+    assert [name for name in scheduled_activity_types(quiet_history) if 'invoice_lookup' in name] == []
+    assert [name for name in scheduled_activity_types(loading_history) if 'invoice_lookup' in name]
+    for history in (quiet_history, loading_history):
+        replay = await Replayer(workflows=[DeferredBillingWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(
+            history
+        )
+        assert replay.replay_failure is None
+
+
 # A fallback model cannot exercise Temporal's re-preparation seam: `FallbackModel.request()`
 # prepares the history separately for every inner model, so the required mutation would still pass.
 # Use raw model IDs across workflow executions instead, so only the worker-side concrete model can
@@ -11123,6 +11216,42 @@ async def test_temporal_workspace_restores_ref_and_replays_without_side_effects(
     assert before_replay == after_replay
 
 
+async def test_temporal_workspace_spans_are_recorded_once_in_the_activity(
+    client_with_logfire: Client, capfire: CaptureLogfire
+):
+    """A workspace call from a tool is traced in the tool's activity, and replaying the workflow traces nothing again."""
+    _workspace_probe_backends.clear()
+
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[WorkspaceProbeWorkflow],
+        plugins=[AgentPlugin(_workspace_probe_agent)],
+    ):
+        handle = await client_with_logfire.start_workflow(
+            WorkspaceProbeWorkflow.run,
+            id=f'{WorkspaceProbeWorkflow.__name__}-spans-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        await handle.result()
+        history = await handle.fetch_history()
+
+    def workspace_spans() -> list[tuple[str, str]]:
+        """Each workspace span's name and its parent's."""
+        spans = capfire.exporter.exported_spans_as_dict()
+        names = {span['context']['span_id']: span['name'] for span in spans}
+        return [
+            (span['name'], names[span['parent']['span_id']]) for span in spans if span['name'].startswith('workspace ')
+        ]
+
+    recorded = workspace_spans()
+    activity = 'RunActivity:agent__workspace_probe_agent__toolset__<agent>__call_tool'
+    assert recorded == [('workspace run', activity), ('workspace run', activity)]
+    replay = await Replayer(workflows=[WorkspaceProbeWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert workspace_spans() == recorded
+
+
 @workflow.defn
 class DecideDurableAgentWorkflow:
     @workflow.run
@@ -11178,6 +11307,56 @@ async def test_durability_decide_span_in_activity(
     # Without content an answer keeps its numbers, which a yes/no's answer is all of.
     assert attributes['pydantic_ai.decision.answers'] == '{"ship":{"type":"noul","noul":0.9}}'
     assert ('instructions' in attributes['pydantic_ai.decision.questions']) is include_content
+
+
+@dataclass
+class _ReplacedDesk(AbstractCapability[Any]):
+    """A capability whose `for_run` replaces it with a group, as Harness `Skills` does."""
+
+    async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        # A member with no toolset: Temporal refuses a toolset added at run time.
+        return CombinedCapability([Thinking()])
+
+
+replaced_desk_durable_agent = Agent(
+    TestModel(),
+    name='durability_replaced_desk_agent',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG), _ReplacedDesk(id='support')],
+)
+
+
+@workflow.defn
+class ReplacedDeskWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await replaced_desk_durable_agent.run(prompt)).output
+
+
+async def test_durability_run_span_records_a_capability_its_for_run_replaced(
+    allow_model_requests: None, client_with_logfire: Client, capfire: CaptureLogfire
+):
+    """The workflow's run span records the configured capability with the id the user gave it and what it became."""
+    async with Worker(
+        client_with_logfire,
+        task_queue=TASK_QUEUE,
+        workflows=[ReplacedDeskWorkflow],
+        plugins=[AgentPlugin(replaced_desk_durable_agent)],
+    ):
+        await client_with_logfire.execute_workflow(
+            ReplacedDeskWorkflow.run, args=['Hello'], id=ReplacedDeskWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+
+    [run_span] = [
+        span
+        for span in capfire.exporter.exported_spans_as_dict()
+        if span['name'] == 'invoke_agent durability_replaced_desk_agent'
+    ]
+    capabilities = json.loads(run_span['attributes']['pydantic_ai.capabilities'])
+    [desk] = capabilities['pydantic_ai.capabilities.AbstractCapability']
+    assert desk['id'] == 'support'
+    assert desk['members'] == {
+        'pydantic_ai.capabilities.Thinking': [{'id': 'thinking', 'defer_loading': False, 'active': True}]
+    }
 
 
 _content_flags_seen: list[bool] = []
@@ -11478,7 +11657,7 @@ async def test_delta_event_handler_activity_breaks_replay_of_earlier_histories(
     """A delta event takes a handler activity of its own, so a history recorded without it fails replay with `TMPRL1100`.
 
     Pins the activity sequence these events produce today: changing it breaks replay of in-flight workflows the
-    same way again, which `docs/durable_execution/temporal.md` documents for the upgrades that introduced them.
+    same way again, which `docs/harness/temporal.md` documents for the upgrades that introduced them.
 
     The earlier history is recorded with the event left out of handler dispatch, which is the activity sequence
     the releases before it recorded, since they didn't emit it. Unsandboxed, so the patched dispatch is the one the

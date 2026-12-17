@@ -26,12 +26,14 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'coder-cache-notices',
         'coder-report-stale-files',
         'logfire-variables-key',
-        'compaction-background',
+        # `compaction-background` is retired with background compaction: never list or reuse it, so every
+        # build ignores the `background_compaction` and `background_start` that older builds saved with it.
         'compaction-threshold-tokens',
         'compaction-search-history',
         'compaction-reset',
         'compaction-native',
         'mcp-defer-loading',
+        'mcp-authority',
         'aoe-titles',
         'sandbox-bubblewrap',
         'repo-context-global-files',

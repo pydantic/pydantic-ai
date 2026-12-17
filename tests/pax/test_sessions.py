@@ -1,5 +1,6 @@
 """Saved sessions restore context, never tool execution or executable configuration."""
 
+import json
 import logging
 import os
 import sqlite3
@@ -56,6 +57,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     SessionConflict,
     SqliteSessionStore,
 )
+from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax import DEFAULT_PLUGINS, create_agent
 from pydantic_ai_pax.app import STOCK_PLUGINS, create_stock_agent
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -70,8 +72,11 @@ from pydantic_ai_pax.runtime.session import (
     SessionStepStore,
 )
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
+from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
+from pydantic_ai_pax.ui.rendering.status import Status
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.test_session_browser import repository
 
 
@@ -152,7 +157,7 @@ async def test_cross_workspace_and_bad_id_leave_active_session_unchanged(tmp_pat
     with pytest.raises(ValueError, match='belongs to'):
         await second.resume(first.summary.id)
     assert second.messages == []
-    await second.resume(first.summary.id, allow_other_workspace=True)
+    await second.resume(first.summary.id, allow_other_directory=True)
     assert second.workspace == str((tmp_path / 'elsewhere').resolve())
     assert second.summary.workspace == first.workspace
     previous = second.messages
@@ -755,7 +760,7 @@ async def test_resume_from_another_directory_runs_in_this_session_directory(tmp_
     first = Session(agent, deps=None, conversations=conversations, workspace=original)
     await first.prompt('first')
     second = Session(agent, deps=None, conversations=conversations, workspace=elsewhere)
-    await second.resume(first.summary.id, allow_other_workspace=True)
+    await second.resume(first.summary.id, allow_other_directory=True)
     await second.prompt('second')
     await second.prompt('third')
     assert working_dirs == [str(original.resolve()), str(elsewhere.resolve()), str(elsewhere.resolve())]
@@ -782,7 +787,7 @@ async def test_a_session_saved_in_a_git_checkout_records_it(tmp_path: Path) -> N
 
     # Elsewhere it keeps the checkout it saved; outside Git, a session records none.
     elsewhere = Session(agent, deps=None, conversations=conversations, workspace=plain)
-    await elsewhere.resume(session.conversation_id, allow_other_workspace=True)
+    await elsewhere.resume(session.conversation_id, allow_other_directory=True)
     await elsewhere.prompt('second')
     assert elsewhere.summary.checkout == checkout
     await elsewhere.clear()
@@ -932,20 +937,18 @@ async def test_stock_agent_delegates_with_plugin_tools_instructions_and_guardrai
         assert 'Follow the plugin guardrail.' in (info.instructions or '')
         assert (info.instructions or '').count('Dynamic plugin instructions.') == 1
         assert {'delegate_task', 'plugin_tool', 'read_file'} <= {tool.name for tool in info.function_tools}
-        first = messages[0]
-        assert isinstance(first, ModelRequest)
-        [prompt] = first.parts
-        assert isinstance(prompt, UserPromptPart)
+        # The child reads its task as the delegating agent's message.
+        [prompt] = sent_texts(messages[:1])
         if len(messages) == 1:
-            if prompt.content == 'parent task':
+            if prompt == 'parent task':
                 return ModelResponse(
                     parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'child task'})]
                 )
-            assert prompt.content == 'child task'
+            assert prompt == 'child task'
             return ModelResponse(
                 parts=[ToolCallPart('plugin_tool', {}), ToolCallPart('read_file', {'path': 'note.txt'})]
             )
-        if prompt.content == 'child task':
+        if prompt == 'child task':
             returns = [
                 part
                 for message in messages
@@ -1207,7 +1210,7 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     explicit_repl = session.repl_states.path(explicit_id)
     assert explicit_repl is not None and explicit_repl.read_bytes() == b'branch-b-repl'
     assert replayed == 1
-    assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused', workspace=tmp_path.resolve())]
+    assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused', directory=tmp_path.resolve())]
 
     # Out-of-range message counts fail fast; forks with `repl_states = None` and no `on_resumed` work.
     with pytest.raises(ValueError, match='out of range'):
@@ -1450,3 +1453,56 @@ async def test_fork_copies_the_write_diffs_its_history_keeps(tmp_path: Path) -> 
     assert session.write_diff_entries() == {'w1': ('a.py', '-a', False)}
     truncated_rows = SqliteWriteDiffs(database=database, conversation_id=truncated.id)
     assert await anyio.to_thread.run_sync(truncated_rows.load) == {'w1': ('a.py', '-a', False)}
+
+
+async def test_deleting_a_conversation_deletes_its_delegated_tasks(tmp_path: Path) -> None:
+    """Its tasks and their descendants leave the task directory, its index and the router; others' stay.
+
+    Not a VCR test: local session, SQLite and task-directory state, with no provider request to record.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    for conversation in ('gone', 'kept'):
+        await store.save(
+            summary=ConversationSummary(id=conversation, workspace=str(tmp_path)),
+            messages=[ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('hello')])],
+        )
+    directory = tmp_path / 'sessions.db.tasks'
+    router = TaskRouter(directory=directory)
+    session = Session[None, str](Agent(TestModel(), deps_type=type(None)), deps=None, workspace=tmp_path)
+    view = Tasks(console=Console(file=StringIO()), conversation_id=lambda: session.conversation_id, router=router)
+    parent, child, other = (
+        DelegationTask(
+            id=task_id, parent_id=parent_id, agent_name='worker', prompt='inspect', conversation_id=conversation
+        )
+        for task_id, parent_id, conversation in (
+            ('a' * 32, None, 'gone'),
+            ('b' * 32, 'a' * 32, 'gone'),
+            ('c' * 32, None, 'kept'),
+        )
+    )
+    sessions = Sessions(
+        session=session,
+        store=store,
+        context=CommandContext(
+            settings=Settings(), store=SettingsStore(tmp_path / 'config.db'), apply_setting=lambda _key, _settings: None
+        ),
+        tasks=router,
+    )
+    try:
+        async with router.opened(view=view) as owner:
+            for record in (parent, child, other):
+                record.status, record.outcome = 'finished', 'ok'
+                await owner.restore(record)
+                router.progress[record.id] = Status(activity='done')
+                router.partial[record.id] = 'streamed'
+                router.partial_truncated.add(record.id)
+                router.started[record.id] = view
+            await sessions.delete('gone')
+            assert list(owner.records) == list(router.progress) == list(router.partial) == [other.id]
+            assert router.partial_truncated == set(router.started) == {other.id}
+        assert sorted(path.name for path in directory.glob('*.json')) == [f'{other.id}.json']
+        assert list(json.loads((directory / '.index').read_bytes())['tasks']) == [other.id]
+        async with router.opened(view=view) as reopened:
+            assert list(reopened.records) == [other.id]
+    finally:
+        sessions.close()
