@@ -13,7 +13,7 @@ import json
 import logging
 import socket
 from collections.abc import AsyncIterator, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import anyio
 import pytest
@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
     BinaryContent,
     ImageUrl,
     ModelMessage,
+    ModelResponse,
     ToolCallPart,
     ToolReturnPart,
     UserContent,
@@ -87,6 +88,16 @@ class _ToolCapability(AbstractCapability[None]):
 
     def get_toolset(self) -> AbstractToolset[None]:
         return self._toolset
+
+
+@dataclass
+class _RefuseWhenNoText(AbstractCapability[None]):
+    """Mark every response a refusal, so a response with no text ends the run in `ContentFilterError`."""
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        return replace(response, finish_reason='content_filter')
 
 
 def _v2_text(text: str) -> v2_schema.TextContentBlock:
@@ -374,6 +385,36 @@ class TestV2LifecycleAndStreaming:
         assert idle.stop_reason == 'max_turn_requests'
         assert idle.usage is not None
         assert adapter.session_history(session_id)
+
+    @pytest.mark.parametrize(
+        'chunks', [[''], [{0: DeltaThinkingPart(content='I should refuse.')}]], ids=['empty', 'thinking-only']
+    )
+    async def test_refusal_without_text_reports_refusal_and_rolls_the_turn_back(
+        self, chunks: list[str | dict[int, DeltaThinkingPart]]
+    ) -> None:
+        """A refusal with no text ends the turn `refusal`, not `error`, and the turn is rolled back.
+
+        Not a VCR test: no provider recording yields this refusal on demand, so it is synthesized with a
+        `FunctionModel` and a capability that marks the response `content_filter`.
+        """
+
+        async def refuse(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaThinkingPart]]:
+            for chunk in chunks:
+                yield chunk
+
+        agent = Agent(FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=[_RefuseWhenNoText()])
+        adapter: PydanticAIACPv2Agent[None, object] = PydanticAIACPv2Agent(agent)
+        client = V2WireClient()
+        session_id = await _start_v2(adapter, client)
+        await adapter.prompt(session_id=session_id, prompt=[_v2_text('go')])
+        idle = await client.wait_for_idle()
+        assert idle.stop_reason == 'refusal'
+        assert idle.error is None
+        assert idle.usage is not None and idle.usage.input_tokens > 0
+        assert not any('content_filter' in str(update) for update in client.updates)
+        assert adapter.session_history(session_id) == []
 
     async def test_unhandled_error_and_request_error_emit_idle_error(self, caplog: pytest.LogCaptureFixture) -> None:
         async def boom(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:

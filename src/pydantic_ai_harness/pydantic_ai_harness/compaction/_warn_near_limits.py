@@ -17,7 +17,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._shared import (
     estimate_context_tokens,
@@ -54,14 +53,6 @@ class _Warning:
     details: str
 
 
-@positional_args_deprecated(
-    'max_iterations',
-    'max_context_tokens',
-    'max_total_tokens',
-    'warn_on',
-    'warning_threshold',
-    'critical_remaining_iterations',
-)
 @dataclass
 class WarnNearLimits(AbstractCapability[AgentDepsT]):
     """Warns the model when the run approaches configured limits.

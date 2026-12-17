@@ -47,7 +47,8 @@ class Support:
     """How a durable engine runs a case's calls or a scenario: one cell of its support table.
 
     - `supported`: the suite runs it under the engine and checks what the engine records and recovers.
-    - `limited`: the same, and `check` asserts the limit, which `reason` documents.
+    - `limited`: the same, and `check` asserts the limit, which `reason` documents. It owns the count of the run's
+      model requests, for a run that records them differently by design.
     - `refused`: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] matching the `match` regex
       before the refused operation records a result: its unit, if it runs in one, is in `EngineRun.failed`, with no
       result in `EngineRun.units`. The record it leaves recovers unaffected, though it may hold the operation's
@@ -115,3 +116,16 @@ def ran_in_foreground(run: EngineRun) -> None:
     The engine runs tool calls one at a time, so `BackgroundTools` runs the call in the foreground.
     """
     assert run.output == INLINE_ANSWER, f'the call ran in the background, or failed: {run.output!r}'
+
+
+def fell_back(step: str, fallback: str) -> Callable[[EngineRun], None]:
+    """The `limited` check of an engine that records the fallback model's request as a unit of its own, `fallback`.
+
+    The step model's first request fails, so the fallback's unit replaces one of the step model's `step` units.
+    """
+
+    def check(run: EngineRun) -> None:
+        recorded = run.units.count(step), run.units.count(fallback)
+        assert recorded == (1, 1), f'the run recorded {recorded[0]} `{step}` and {recorded[1]} `{fallback}` units'
+
+    return check

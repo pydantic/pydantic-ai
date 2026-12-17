@@ -444,14 +444,14 @@ print(should_retry(ModelHTTPError.for_category(ModelRateLimitError, status_code=
 [`ModelContextWindowExceededError`][pydantic_ai.exceptions.ModelContextWindowExceededError],
 [`ModelSchemaTooComplexError`][pydantic_ai.exceptions.ModelSchemaTooComplexError] and
 [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] are all a
-`ModelRequestRejectedError`, so `should_retry` skips them too. Under [Temporal](../durable_execution/temporal.md#activity-retries), the activity
+`ModelRequestRejectedError`, so `should_retry` skips them too. Under [Temporal](../harness/temporal.md#activity-retries), the activity
 doesn't retry them either, as they're in `non_retryable_model_errors` by default.
 
 Match model errors by type, with `except` or `isinstance`, or by a `ModelHTTPError`'s `status_code`, not by
 comparing the class name, as in `type(error).__name__ == 'ModelHTTPError'`. A later version may raise an error as a
 more specific category, which `except ModelHTTPError` still catches but a name comparison doesn't. A Temporal retry
 policy's `non_retryable_error_types` can only match names, so it sees every categorized error as `ModelHTTPError` or
-`ModelAPIError`; see [Activity Retries](../durable_execution/temporal.md#activity-retries).
+`ModelAPIError`; see [Activity Retries](../harness/temporal.md#activity-retries).
 
 !!! tip "Logging error class names to Logfire"
     Logfire's [default scrubbing](https://pydantic.dev/docs/logfire/instrument/python/scrubbing/) redacts any value
