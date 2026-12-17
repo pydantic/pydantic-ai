@@ -203,11 +203,9 @@ async def resume(run_id: str):
 Gotchas:
 
 - Shapes a test sees: when a streamed model request fails, the saved history (default read included)
-  ends with an empty or partial-text `ModelResponse`. With `Planning`, each plan tool's `ToolReturnPart`
-  ends with the plan in a `<plan_reminder>` tag and carries
-  `metadata={'origin': 'pydantic-ai-harness.planning.plan_reminder.v1', 'plan': ...}`; a `PlanReminderPart`
-  (from `pydantic_ai_harness.planning`) records the plan only when the latest plan isn't visible (after
-  compaction, say).
+  ends with an empty or partial-text `ModelResponse`. With `Planning`, plan tools reply with a confirmation
+  and the plan is a `PlanState` statement (from `pydantic_ai_harness.planning`) on the request that follows a
+  change; read the current one with `PlanState.current(messages, 'plan')`.
   Assert on the parts you need, not exact message shapes.
 - `run_id` is per `Agent.run`. Reusing one instance with the same explicit `run_id` raises `ValueError`.
   Group turns with `conversation_id=` on `Agent.run`.

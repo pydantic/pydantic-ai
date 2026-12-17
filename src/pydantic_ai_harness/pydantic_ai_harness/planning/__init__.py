@@ -1,6 +1,6 @@
 """Planning capability: model-owned task planning, with the plan returned in the plan tools' results."""
 
-from pydantic_ai_harness.planning._capability import Planning, PlanReminderPart
+from pydantic_ai_harness.planning._capability import Planning, PlanReminderPart, PlanState
 from pydantic_ai_harness.planning._events import (
     PLANNING_EVENTS,
     PlanCompletedEvent,
@@ -23,6 +23,7 @@ __all__ = [
     'PlanDeletedEvent',
     'PlanItem',
     'PlanReminderPart',
+    'PlanState',
     'PlanStatusUpdate',
     'PlanStatusChangedEvent',
     'PlanStore',
