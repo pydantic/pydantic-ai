@@ -445,14 +445,11 @@ _TELEMETRY_HEADING = re.compile(r'^## Telemetry[ \t]*$', re.MULTILINE)
 # PR; remove the entry when that PR merges, which `test_telemetry_allowlist_entries_are_still_missing` enforces: it fails
 # as soon as either document gains the section, so both surfaces are documented in the same change.
 _TELEMETRY_PENDING = {
-    'ask_user': '#13153',
     'code_mode': '#13154',
     'compaction': '#13585',
     'approval_reviewer': '#13585',
     'dynamic_workflow': '#13154',
-    'guardrails': '#14249',
     'playwright': '#13585',
-    'spend_limits': '#14250',
     'tool_call_judge': '#13585',
 }
 
