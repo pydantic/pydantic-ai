@@ -7,15 +7,17 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
 import anyio
 import pytest
-from pydantic import TypeAdapter
+from inline_snapshot import snapshot
+from pydantic import BaseModel, TypeAdapter
 
 import pydantic_ai_harness.work_log
-from pydantic_ai import Agent, RunContext, ToolReturn
+from pydantic_ai import Agent, RunContext, ToolOutput, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs
 from pydantic_ai.exceptions import CallDeferred, ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -26,6 +28,8 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelResponsePart,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     OperatorSource,
     TextContent,
     TextPart,
@@ -60,6 +64,8 @@ from .._recording_durability import RecordingDurability
 _CONVERSATION = 'conv'
 _SEARCH = TypeAdapter(WorkLogSearchResult)
 _READ = TypeAdapter(WorkLogRead)
+_CONVERSATIONS = 300
+"""More conversations than a persistent store keeps the keys of in memory."""
 
 
 def _record(
@@ -99,6 +105,15 @@ def _scripted(*turns: Sequence[ModelResponsePart]) -> FunctionModel:
 
 def _tool_entries(entries: list[WorkLogEntry]) -> list[tuple[str | None, str | None, str]]:
     return [(entry['tool_name'], entry['outcome'], entry['content']) for entry in entries if entry['kind'] == 'tool']
+
+
+def _tool_calls(entries: list[WorkLogEntry]) -> list[tuple[str | None, str | None, str | None, str | None, str]]:
+    """Each tool entry with the call it records: name, call id, arguments, outcome and content."""
+    return [
+        (entry['tool_name'], entry['tool_call_id'], entry['args'], entry['outcome'], entry['content'])
+        for entry in entries
+        if entry['kind'] == 'tool'
+    ]
 
 
 def _returned(messages: Sequence[ModelMessage], tool_call_id: str) -> object:
@@ -333,6 +348,164 @@ class TestWorkLog:
         assert isinstance(result.output, DeferredToolRequests)
         assert await store.read(_CONVERSATION) == []
 
+    async def test_a_native_tool_call_is_logged_with_its_result(self) -> None:
+        store = InMemoryWorkLogStore()
+        agent = Agent(
+            _scripted(
+                [
+                    NativeToolCallPart('web_search', {'query': 'paris'}, tool_call_id='n1', provider_name='function'),
+                    NativeToolReturnPart(
+                        'web_search',
+                        [{'title': 'Paris', 'snippet': '31C'}],
+                        tool_call_id='n1',
+                        provider_name='function',
+                    ),
+                    NativeToolCallPart('code_execution', {'code': '1/0'}, tool_call_id='n2', provider_name='function'),
+                    NativeToolReturnPart(
+                        'code_execution',
+                        'ZeroDivisionError',
+                        tool_call_id='n2',
+                        provider_name='function',
+                        outcome='failed',
+                    ),
+                    # A result whose call came in another response has no arguments to record.
+                    NativeToolReturnPart('web_fetch', 'page', tool_call_id='n3', provider_name='function'),
+                    TextPart('Paris is hot.'),
+                ]
+            ),
+            capabilities=[WorkLog(store)],
+        )
+
+        await agent.run('Weather?', conversation_id=_CONVERSATION)
+
+        assert [
+            (
+                entry['kind'],
+                entry['tool_name'],
+                entry['tool_call_id'],
+                entry['args'],
+                entry['outcome'],
+                entry['content'],
+            )
+            for entry in await store.read(_CONVERSATION)
+        ] == snapshot(
+            [
+                (
+                    'tool',
+                    'web_search',
+                    'n1',
+                    '{"query":"paris"}',
+                    'success',
+                    """\
+[
+  {
+    "title": "Paris",
+    "snippet": "31C"
+  }
+]\
+""",
+                ),
+                ('tool', 'code_execution', 'n2', '{"code":"1/0"}', 'failed', 'ZeroDivisionError'),
+                ('tool', 'web_fetch', 'n3', None, 'success', 'page'),
+                ('text', None, None, None, None, 'Paris is hot.'),
+            ]
+        )
+
+    async def test_an_output_tool_call_is_logged_with_its_output(self) -> None:
+        class Plan(BaseModel):
+            city: str
+            days: int
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(
+            _scripted([ToolCallPart('final_result', {'city': 'Paris', 'days': 2}, tool_call_id='o1')]),
+            capabilities=[WorkLog(store)],
+            output_type=Plan,
+        )
+
+        await agent.run('Plan it.', conversation_id=_CONVERSATION)
+
+        assert _tool_calls(await store.read(_CONVERSATION)) == snapshot(
+            [
+                (
+                    'final_result',
+                    'o1',
+                    '{"city":"Paris","days":2}',
+                    'success',
+                    """\
+{
+  "city": "Paris",
+  "days": 2
+}\
+""",
+                )
+            ]
+        )
+
+    async def test_an_output_functions_return_value_is_not_logged(self) -> None:
+        def book(city: str) -> str:
+            return 'booking reference SECRET-42'
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(
+            _scripted([ToolCallPart('book', {'city': 'Paris'}, tool_call_id='o1')]),
+            capabilities=[WorkLog(store)],
+            output_type=ToolOutput(book, name='book'),
+        )
+
+        result = await agent.run('Book it.', conversation_id=_CONVERSATION)
+
+        # The application gets the return value; the model only wrote the arguments, and only those are logged.
+        assert result.output == 'booking reference SECRET-42'
+        entries = await store.read(_CONVERSATION)
+        assert not any('SECRET-42' in entry['content'] for entry in entries)
+        assert _tool_calls(entries) == snapshot(
+            [
+                (
+                    'book',
+                    'o1',
+                    '{"city":"Paris"}',
+                    'success',
+                    """\
+{
+  "city": "Paris"
+}\
+""",
+                )
+            ]
+        )
+
+    async def test_streamed_output_is_logged_once_not_per_partial(self) -> None:
+        class Plan(BaseModel):
+            city: str
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+            yield {0: DeltaToolCall(name='final_result', json_args='{"city": "Pa', tool_call_id='o1')}
+            yield {0: DeltaToolCall(json_args='ris"}')}
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(FunctionModel(stream_function=stream), capabilities=[WorkLog(store)], output_type=Plan)
+
+        async with agent.run_stream('Plan it.', conversation_id=_CONVERSATION) as result:
+            await result.get_output()
+
+        # One entry for the call, as a call that isn't streamed gets, not one per partial output.
+        assert _tool_calls(await store.read(_CONVERSATION)) == snapshot(
+            [
+                (
+                    'final_result',
+                    'o1',
+                    '{"city":"Paris"}',
+                    'success',
+                    """\
+{
+  "city": "Paris"
+}\
+""",
+                )
+            ]
+        )
+
     @pytest.mark.parametrize(
         ('record_text', 'record_thinking', 'expected'),
         [
@@ -544,6 +717,22 @@ class TestWorkLog:
             'agent__capability__work_log.append',
         ]
         assert len(await store.read(_CONVERSATION)) == 2
+
+    async def test_append_input_is_the_same_when_the_run_runs_again(self) -> None:
+        """An engine that keys a unit by its input, as Prefect does, finds the first run's `append` on a retry."""
+        store = InMemoryWorkLogStore()
+        model = _scripted([ToolCallPart('lookup', {'city': 'Paris'}, tool_call_id='c1')])
+        inputs: list[list[object]] = []
+        for _ in range(2):
+            durability = RecordingDurability()
+            agent = Agent(model, name='agent', capabilities=[WorkLog(store), durability], tools=[lookup])
+            await agent.run('Go', conversation_id=_CONVERSATION, run_id='run-1')
+            inputs.append([key[1] for name, key in durability.calls if name == 'agent__capability__work_log.append'])
+
+        assert len(inputs[0]) == 2
+        assert inputs[0] == inputs[1]
+        entries = await store.read(_CONVERSATION)
+        assert [entry['timestamp'] for entry in entries] == [IsStr(), IsStr()]
 
 
 class TestWorkLogCodeMode:
@@ -1228,6 +1417,25 @@ class TestWorkLogStores:
         entries = await FileWorkLogStore(tmp_path).read('log')
         assert sorted(entry['seq'] for entry in entries) == list(range(1, 21))
         assert len({entry['key'] for entry in entries}) == 20
+        assert len(store._locks) == 0  # pyright: ignore[reportPrivateUsage]
+
+    async def test_file_store_keeps_bounded_state_across_conversations(self, tmp_path: Path) -> None:
+        """A store usually lives as long as the app, and gets a new log id per conversation.
+
+        The key index is observable through the store's API: with `conv-0`'s file gone, a store that still held its
+        keys would see `k1` as already written and write nothing, while one that dropped them reads the (empty)
+        storage and writes it again. The lock registry isn't observable, so that one is checked directly: it may not
+        keep an entry per conversation the store has seen.
+        """
+        store = FileWorkLogStore(tmp_path)
+
+        for index in range(_CONVERSATIONS):
+            assert await store.append(f'conv-{index}', _record('k1')) == 1
+
+        assert len(store._locks) == 0  # pyright: ignore[reportPrivateUsage]
+        (tmp_path / f'{_name("conv-0")}.jsonl').unlink()
+        assert await store.append('conv-0', _record('k1')) == 1
+        assert [entry['key'] for entry in await store.read('conv-0')] == ['k1']
 
     async def test_workspace_store_keeps_the_log_in_the_run_workspace(self, tmp_path: Path) -> None:
         store = WorkspaceWorkLogStore()
@@ -1249,6 +1457,62 @@ class TestWorkLogStores:
         assert await cold.append(_CONVERSATION, _record(entries[1]['key'])) == 2
         assert len(list(directory.iterdir())) == 2
         assert cold.locate(_CONVERSATION) == store.locate(_CONVERSATION)
+
+    @pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+    async def test_workspace_store_keeps_a_local_directory_owner_only(self, tmp_path: Path) -> None:
+        old_umask = os.umask(0o022)
+        try:
+            # Already there and open to others, so the store tightens it.
+            (tmp_path / '.pydantic-ai-harness').mkdir()
+            await WorkspaceWorkLogStore().append(Workspace(LocalWorkspaceBackend(tmp_path)), 'log', _record('k1'))
+        finally:
+            os.umask(old_umask)
+        assert oct((tmp_path / '.pydantic-ai-harness').stat().st_mode & 0o777) == '0o700'
+
+    @pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+    async def test_workspace_store_creates_entry_files_owner_only(self, tmp_path: Path) -> None:
+        old_umask = os.umask(0o022)
+        try:
+            store = WorkspaceWorkLogStore()
+            workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+            await store.append(workspace, 'log', _record('k1'))
+            await store.append(workspace, 'log', _record('k2'))
+        finally:
+            os.umask(old_umask)
+        files = sorted((tmp_path / '.pydantic-ai-harness' / 'work-log').rglob('*.json'))
+        assert len(files) == 2
+        assert {oct(file.stat().st_mode & 0o777) for file in files} == {'0o600'}
+
+    @pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX ownership check')
+    async def test_workspace_store_refuses_a_local_directory_another_user_owns(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        other_uid = tmp_path.stat().st_uid + 1
+        monkeypatch.setattr(os, 'geteuid', lambda: other_uid)
+
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            await WorkspaceWorkLogStore().append(Workspace(LocalWorkspaceBackend(tmp_path)), 'log', _record('k1'))
+        assert list((tmp_path / '.pydantic-ai-harness' / 'work-log').iterdir()) == []
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            await WorkspaceWorkLogStore().read(Workspace(LocalWorkspaceBackend(tmp_path)), 'log')
+
+    @pytest.mark.skipif(not hasattr(os, 'geteuid'), reason='POSIX permissions')
+    async def test_workspace_store_restricts_a_cached_log_again(self, tmp_path: Path) -> None:
+        store, workspace = WorkspaceWorkLogStore(), Workspace(LocalWorkspaceBackend(tmp_path))
+        directory = tmp_path / '.pydantic-ai-harness'
+        await store.append(workspace, 'log', _record('k1'))
+
+        directory.chmod(0o755)
+        await store.append(workspace, 'log', _record('k2'))
+        assert oct(directory.stat().st_mode & 0o777) == '0o700'
+
+        directory.chmod(0o755)
+        await store.read(workspace, 'log')
+        assert oct(directory.stat().st_mode & 0o777) == '0o700'
+
+        shutil.rmtree(directory)
+        await store.append(workspace, 'log', _record('k3'))
+        assert oct(directory.stat().st_mode & 0o777) == '0o700'
 
     async def test_workspace_store_names_entries_by_seq_and_key(self, tmp_path: Path) -> None:
         store = WorkspaceWorkLogStore()
@@ -1276,6 +1540,41 @@ class TestWorkLogStores:
 
         assert await store.append(workspace, 'log', _record('k3')) == 3
         assert [entry['key'] for entry in await store.read(workspace, 'log')] == ['k1', 'k2', 'k3']
+
+    async def test_workspace_store_keeps_bounded_state_across_conversations(self, tmp_path: Path) -> None:
+        """A store with a workspace of its own lives as long as the app, and gets a new log id per conversation.
+
+        The file-name cache is observable through the store's API: with `conv-0`'s entries gone, a store that still
+        held its names would see `k1` as already written and write nothing, while one that dropped them lists the
+        (empty) directory and writes it again. The lock registry isn't observable, so that one is checked directly:
+        it may not keep an entry per conversation the store has seen.
+        """
+        (tmp_path / 'logs').mkdir()
+        store = WorkspaceWorkLogStore(LocalWorkspaceBackend(tmp_path / 'logs'))
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path / 'run'))
+
+        for index in range(_CONVERSATIONS):
+            assert await store.append(workspace, f'conv-{index}', _record('k1')) == 1
+
+        assert len(store._locks) == 0  # pyright: ignore[reportPrivateUsage]
+        directory = tmp_path / 'logs' / '.pydantic-ai-harness' / 'work-log' / _name('conv-0')
+        for entry_path in directory.iterdir():
+            entry_path.unlink()
+        assert await store.append(workspace, 'conv-0', _record('k1')) == 1
+        assert [entry['key'] for entry in await store.read(workspace, 'conv-0')] == ['k1']
+
+    async def test_workspace_store_appends_concurrently_without_gaps(self, tmp_path: Path) -> None:
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        store = WorkspaceWorkLogStore()
+
+        async with anyio.create_task_group() as group:
+            for index in range(20):
+                group.start_soon(store.append, workspace, 'log', _record(f'k{index}'))
+
+        entries = await WorkspaceWorkLogStore().read(workspace, 'log')
+        assert sorted(entry['seq'] for entry in entries) == list(range(1, 21))
+        assert len({entry['key'] for entry in entries}) == 20
+        assert len(store._locks) == 0  # pyright: ignore[reportPrivateUsage]
 
     async def test_workspace_store_with_its_own_workspace_needs_none_on_the_run(self, tmp_path: Path) -> None:
         (tmp_path / 'logs').mkdir()

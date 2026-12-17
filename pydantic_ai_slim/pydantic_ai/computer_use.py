@@ -335,6 +335,10 @@ class ComputerResult(TypedDict):
     """Set by the runner when a person approved this call; providers that need an acknowledgement send one only when it
     is set."""
 
+    display_restarted: NotRequired[Literal[True]]
+    """Set by the runner when the display restarted before this call's screenshot, so the windows open on it before
+    are gone. It's for the application: model adapters don't send it, and the screenshot shows the new screen."""
+
 
 COMPUTER_KIND = ToolKind(
     'computer_use', 'computer', args=ComputerArgs, content=ComputerContent, metadata=ComputerResult

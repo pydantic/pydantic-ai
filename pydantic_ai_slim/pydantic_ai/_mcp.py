@@ -207,6 +207,9 @@ def _map_user_prompt(part: messages.UserPromptPart) -> Iterator[mcp_types.TextCo
             yield mcp_types.ImageContent.model_validate(
                 {'type': 'image', 'data': chunk.base64, 'mimeType': chunk.media_type}
             )
+        elif isinstance(chunk, messages.CachePoint):
+            # MCP sampling has no cache markers, so `CachePoint` is dropped.
+            pass
         # TODO(Marcelo): Add support for audio content.
         else:
             raise NotImplementedError(f'Unsupported content type: {type(chunk)}')

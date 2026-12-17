@@ -20,7 +20,10 @@ from .._inline_snapshot import snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
+    from openai import AsyncAzureOpenAI, AsyncOpenAI
+
     from pydantic_ai.exceptions import UserError
+    from pydantic_ai.models.openai import OpenAIResponsesModel
     from pydantic_ai.profiles.openai import (
         OpenAIJsonSchemaTransformer,
         OpenAIModelProfile,
@@ -262,6 +265,16 @@ REASONING_CASES = [
         efforts=('low', 'medium', 'high', 'xhigh', 'max'),
         chat_function_tools_require_reasoning_off=True,
     ),
+    # gpt-6.3-astra: as gpt-6.2-astra, but `reasoning.mode` is rejected (live-verified 2026-12-11).
+    ReasoningCase(
+        model='gpt-6.3-astra',
+        enabled_by_default=True,
+        supports_minimal_reasoning_effort=False,
+        supports_max_reasoning_effort=True,
+        supports_context=True,
+        efforts=('low', 'medium', 'high', 'xhigh', 'max'),
+        chat_function_tools_require_reasoning_off=True,
+    ),
     ReasoningCase(
         model='gpt-6-sol',
         enabled_by_default=True,
@@ -333,6 +346,25 @@ def test_reasoning_matrix(case: ReasoningCase):
         provider_profile.get('openai_chat_function_tools_require_reasoning_off', False)
         is case.chat_function_tools_require_reasoning_off
     )
+
+
+def test_openai_responses_rejects_cut_off_reasoning():
+    """OpenAI-only, as the 404 is unverified on the endpoints that share the OpenAI profile."""
+    profile = openai_model_profile('gpt-5.6-luna')
+    assert profile.get('openai_responses_rejects_cut_off_reasoning', False) is False
+    provider_profile = OpenAIProvider.model_profile('gpt-5.6-luna')
+    assert provider_profile is not None
+    assert provider_profile.get('openai_responses_rejects_cut_off_reasoning', False) is True
+    azure_profile = AzureProvider.model_profile('gpt-5.6-luna')
+    assert azure_profile is not None
+    assert azure_profile.get('openai_responses_rejects_cut_off_reasoning', False) is False
+
+    def resolved(client: AsyncOpenAI) -> bool:
+        model = OpenAIResponsesModel('gpt-5.6-luna', provider=OpenAIProvider(openai_client=client))
+        return bool(model.profile.get('openai_responses_rejects_cut_off_reasoning'))
+
+    assert resolved(AsyncOpenAI(api_key='x', base_url='https://proxy.example.com/v1'))
+    assert not resolved(AsyncAzureOpenAI(api_key='x', azure_endpoint='https://x.openai.azure.com', api_version='x'))
 
 
 def test_openai_compatible_endpoints_fall_back_from_max_effort():

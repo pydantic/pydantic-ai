@@ -1,0 +1,157 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.deepseek.com/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "288"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: true
+        messages:
+        - role: user
+          content: >-
+            Read https://httpbin.org/json using the URL reading tool. Reply only READY,
+            without quoting the page.
+        reasoning_effort: none
+        stream_options:
+          include_usage: true
+        tools:
+        - type: deepseek_read_url
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      cache-control:
+      - no-cache
+      content-type:
+      - text/event-stream
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: text
+      content: |+
+        data: {"id":"6d2310f2-10ff-4829-82d3-f28166518bd6","object":"chat.completion.chunk","created":1796135115,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"6d2310f2-10ff-4829-82d3-f28166518bd6","object":"chat.completion.chunk","created":1796135115,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{},"server_tool_event":{"type":"step_reasoning_done","step":0},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"6d2310f2-10ff-4829-82d3-f28166518bd6","object":"chat.completion.chunk","created":1796135115,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{},"server_tool_event":{"type":"call_started","step":0,"call":{"index":0,"id":"srvtoolu_rl_00_86d9e4d37a214a989eb431006eacbfa6","type":"deepseek_read_url","kind":"read_link","action":{"type":"read_link","url":"https://httpbin.org/json"}}},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"6d2310f2-10ff-4829-82d3-f28166518bd6","object":"chat.completion.chunk","created":1796135115,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{},"server_tool_event":{"type":"call_completed","step":0,"call":{"index":0,"id":"srvtoolu_rl_00_86d9e4d37a214a989eb431006eacbfa6","status":"completed","page":{"url":"https://httpbin.org/json","title":"","published_at":null}}},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"6d2310f2-10ff-4829-82d3-f28166518bd6","object":"chat.completion.chunk","created":1796135115,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"READ"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"6d2310f2-10ff-4829-82d3-f28166518bd6","object":"chat.completion.chunk","created":1796135115,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"Y"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"id":"6d2310f2-10ff-4829-82d3-f28166518bd6","object":"chat.completion.chunk","created":1796135115,"model":"deepseek-flash","system_fingerprint":"bc19ba97cbe016479903222bb1578db6","choices":[{"index":0,"delta":{"content":"","server_tool_calls":[{"index":0,"calls":[{"index":0,"id":"srvtoolu_rl_00_86d9e4d37a214a989eb431006eacbfa6","type":"deepseek_read_url","kind":"read_link","action":{"type":"read_link","url":"https://httpbin.org/json"},"status":"completed","page":{"url":"https://httpbin.org/json","title":"","published_at":null},"signature":"Vq8cuq7MBFsb1PHsbotTSzK6HQg3Hcvn1G0nVjJoqv9avgPY4I/ys8Lf3pPW4zB4w29eR+8kRdfbPYF6jriiJUWyFwMj2FW5mzpi//VCYFsEm0KaNE3fz60H92Ymt0qIKvT3s4PHCaTXDulRMsuES0V6Wk4934+MNR3LSMwPyyzgV1BZFKsqlrBPBTRKalIra/DPcmRQGfT5oE5VxOPVaLX/XJt4r7FoXPTtxGrfFX1txqeB7C6o8XU4wApZ7M7Rgc4Gbu6CLd8nivq3P0jckyMvbTr4stXcISDLIxJjJEdViE2CA4V+9ufQ9wgqeaAK8H8K62Bk3EMznRk/caqg/lZ3lf0Zbmdrm5iqp4hxq7Fp9bTHSStytRU6BKZebpRwXjprW8a8wt5OT7ip+IvlvHUT2yfb3ipsoa8sWPd76biQhuVBbnCmKvVd1zGcUa8C55Vd66MDeMJcX6g5l42XsfCLHOIA6z+/V3B1Rq1QnretSbTfIjsSNiBFZ9Zz2TelK6RSZoRUXzGvcD9bijjyuE50Xl2EVDqNd5m522GyGOhofg2g1CcpGpKEiHPxDS9wDoFmWT7tXv3ltT5gbQ5F1Tucn7kStVUiT3X3zVjZQBJNgcX6hArpPmXlb3dsgHj47PXCzI/c1+Pq99mM+uwDm9IG/3PJDAl+7xuA5x3cy/R3vDqtM6knnSdY1a9YXWn0LpqDhcBahdxMvp7NzQ4L2LFOhMKVlv4B3xgDDyh5LBNzmb6qHMrm1ZTJOc4J5rWRCXBhEnOUEMeYCMSJ+iMpgQ=="}]}]},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":220,"completion_tokens":2,"total_tokens":222,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":220,"server_tool_use":{"tool_search":0,"tool_fetch":1,"tool_image_search":0}}}
+
+        data: [DONE]
+
+  recorded_at: 2026-12-01T14:25:16.487519+00:00
+- request:
+    method: POST
+    uri: https://api.deepseek.com/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1479"
+      content-type:
+      - application/json
+      host:
+      - api.deepseek.com
+    body:
+      type: json
+      content:
+        model: deepseek-flash
+        stream: false
+        messages:
+        - role: user
+          content: >-
+            Read https://httpbin.org/json using the URL reading tool. Reply only READY,
+            without quoting the page.
+        - role: assistant
+          content: READY
+          server_tool_calls:
+          - index: 0
+            calls:
+            - index: 0
+              id: srvtoolu_rl_00_86d9e4d37a214a989eb431006eacbfa6
+              status: completed
+              page:
+                url: https://httpbin.org/json
+                title: ""
+                published_at: null
+              type: deepseek_read_url
+              kind: read_link
+              action:
+                type: read_link
+                url: https://httpbin.org/json
+              signature: >-
+                Vq8cuq7MBFsb1PHsbotTSzK6HQg3Hcvn1G0nVjJoqv9avgPY4I/ys8Lf3pPW4zB4w29eR+8kRdfbPYF6jriiJUWyFwMj2FW5mzpi//VCYFsEm0KaNE3fz60H92Ymt0qIKvT3s4PHCaTXDulRMsuES0V6Wk4934+MNR3LSMwPyyzgV1BZFKsqlrBPBTRKalIra/DPcmRQGfT5oE5VxOPVaLX/XJt4r7FoXPTtxGrfFX1txqeB7C6o8XU4wApZ7M7Rgc4Gbu6CLd8nivq3P0jckyMvbTr4stXcISDLIxJjJEdViE2CA4V+9ufQ9wgqeaAK8H8K62Bk3EMznRk/caqg/lZ3lf0Zbmdrm5iqp4hxq7Fp9bTHSStytRU6BKZebpRwXjprW8a8wt5OT7ip+IvlvHUT2yfb3ipsoa8sWPd76biQhuVBbnCmKvVd1zGcUa8C55Vd66MDeMJcX6g5l42XsfCLHOIA6z+/V3B1Rq1QnretSbTfIjsSNiBFZ9Zz2TelK6RSZoRUXzGvcD9bijjyuE50Xl2EVDqNd5m522GyGOhofg2g1CcpGpKEiHPxDS9wDoFmWT7tXv3ltT5gbQ5F1Tucn7kStVUiT3X3zVjZQBJNgcX6hArpPmXlb3dsgHj47PXCzI/c1+Pq99mM+uwDm9IG/3PJDAl+7xuA5x3cy/R3vDqtM6knnSdY1a9YXWn0LpqDhcBahdxMvp7NzQ4L2LFOhMKVlv4B3xgDDyh5LBNzmb6qHMrm1ZTJOc4J5rWRCXBhEnOUEMeYCMSJ+iMpgQ==
+        - role: user
+          content: What is the exact title of the first slide in the slideshow from that JSON page?
+        reasoning_effort: none
+  response:
+    status: 200
+    headers:
+      access-control-allow-credentials:
+      - "true"
+      content-type:
+      - application/json
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+      vary:
+      - >-
+        accept-encoding,origin, access-control-request-method,
+        access-control-request-headers
+    body:
+      type: json
+      content:
+        id: 2947a6de-c149-464a-9fcd-dbe0b611e9e7
+        object: chat.completion
+        created: 1796135116
+        model: deepseek-flash
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: The exact title of the first slide is "Wake up to WonderWidgets!".
+          logprobs: null
+          finish_reason: stop
+        usage:
+          prompt_tokens: 217
+          completion_tokens: 17
+          total_tokens: 234
+          prompt_tokens_details:
+            cached_tokens: 0
+          prompt_cache_hit_tokens: 0
+          prompt_cache_miss_tokens: 217
+        system_fingerprint: bc19ba97cbe016479903222bb1578db6
+  recorded_at: 2026-12-01T14:25:17.272254+00:00

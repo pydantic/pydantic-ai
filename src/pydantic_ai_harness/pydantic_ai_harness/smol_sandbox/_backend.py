@@ -70,7 +70,7 @@ try:
     import smol
 except ImportError as _import_error:
     raise ImportError(
-        'Install `pydantic-ai-harness[smol]` to use SmolSandbox. smolmachines has wheels for macOS on Apple silicon '
+        'Install `pydantic-ai-harness[smol]` to use SmolSandbox. smolmachines has CPython wheels for macOS on Apple silicon '
         'and for Linux on x86_64 and aarch64 (glibc 2.34 or newer).'
     ) from _import_error
 

@@ -259,6 +259,10 @@ with the configured mode because rewriting would invalidate signed URLs. When us
 URL, include `tool-mode=search_execute` before signing. Prebuilt clients are used as-is; configure their HTTPS
 transport, auth, account selection, and tool mode yourself.
 
+## Telemetry
+
+`StackOne` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records each StackOne tool call as a tool span.
+
 ## Further reading
 
 - [StackOne is now a Pydantic AI capability](https://pydantic.dev/articles/stackone-pydantic-ai-harness) (Pydantic)

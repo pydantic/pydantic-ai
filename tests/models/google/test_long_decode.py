@@ -225,7 +225,7 @@ _ONE_REQUEST_CASES = [
                         provider_details={'thought_signature': _b64(b'signature')},
                     )
                 ],
-                usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00008')),
+                usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00016')),
                 model_name='gemini-4-argon',
                 model_id='google:gemini-4-argon',
                 timestamp=IsDatetime(),
@@ -253,7 +253,7 @@ _ONE_REQUEST_CASES = [
                         provider_details={'thought_signature': _b64(b'signature')},
                     )
                 ],
-                usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00008')),
+                usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00016')),
                 model_name='gemini-4-argon',
                 model_id='google:gemini-4-argon',
                 timestamp=IsDatetime(),
@@ -394,7 +394,7 @@ async def test_continued_requests_are_one_response(stream: bool, allow_model_req
                 ),
                 TextPart(content='4\n5'),
             ],
-            usage=RequestUsage(input_tokens=26, output_tokens=8, cost=Decimal('0.000132')),
+            usage=RequestUsage(input_tokens=26, output_tokens=8, cost=Decimal('0.000264')),
             model_name='gemini-4-argon',
             model_id='google:gemini-4-argon',
             timestamp=IsDatetime(),
@@ -562,7 +562,7 @@ async def test_failed_continuation_request_raises(
                             provider_details={'thought_signature': _b64(b'signature')},
                         )
                     ],
-                    usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00008')),
+                    usage=RequestUsage(input_tokens=10, output_tokens=6, cost=Decimal('0.00016')),
                     model_name='gemini-4-argon',
                     model_id='google:gemini-4-argon',
                     timestamp=IsDatetime(),
@@ -653,7 +653,7 @@ async def test_stream_drop_that_would_repeat_output_raises(allow_model_requests:
         [
             ModelResponse(
                 parts=[TextPart(content='1\n2\n')],
-                usage=RequestUsage(input_tokens=18, output_tokens=8, cost=Decimal('0.000116')),
+                usage=RequestUsage(input_tokens=18, output_tokens=8, cost=Decimal('0.000232')),
                 model_name='gemini-4-argon',
                 model_id='google:gemini-4-argon',
                 timestamp=IsDatetime(),
@@ -693,7 +693,7 @@ _RECORDED_CASES = [
                     input_text_tokens=32986,
                     output_text_tokens=36396,
                     output_tokens=36396,
-                    cost=Decimal('0.429932'),
+                    cost=Decimal('0.859864'),
                 ),
                 model_name='gemini-4-argon',
                 model_id='google:gemini-4-argon',
@@ -723,7 +723,7 @@ _RECORDED_CASES = [
                     input_text_tokens=65756,
                     output_text_tokens=72897,
                     output_tokens=72897,
-                    cost=Decimal('0.860482'),
+                    cost=Decimal('1.720964'),
                 ),
                 model_name='gemini-4-argon',
                 model_id='google:gemini-4-argon',

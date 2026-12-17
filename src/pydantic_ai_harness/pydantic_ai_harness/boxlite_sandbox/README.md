@@ -46,7 +46,7 @@ pip:
 pip install "pydantic-ai-harness[coder,boxlite,anthropic]"
 ```
 
-The `boxlite` extra installs [BoxLite's Python SDK](https://github.com/boxlite-ai/boxlite/tree/main/sdks/python), which runs VMs in your process, with no daemon. It needs Python 3.14 or older on one of:
+The `boxlite` extra installs [BoxLite's Python SDK](https://github.com/boxlite-ai/boxlite/tree/main/sdks/python), which runs VMs in your process, with no daemon. It needs CPython 3.14 or older on one of:
 
 - macOS 14 or newer on Apple silicon.
 - Linux on x86_64 or aarch64 with glibc 2.28 or newer. The user running the agent needs read and write access to `/dev/kvm`.

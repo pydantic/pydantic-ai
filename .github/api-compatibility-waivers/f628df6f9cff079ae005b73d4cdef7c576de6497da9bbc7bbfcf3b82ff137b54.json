@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "The deprecated `json_mode_schema_prompt` argument of `MistralModel` now defaults to `None` so that only passing it warns; it had no effect.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15691"
+}

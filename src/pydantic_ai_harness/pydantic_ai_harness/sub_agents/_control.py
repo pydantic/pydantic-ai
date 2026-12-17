@@ -14,7 +14,6 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, TypeAlias
 from uuid import uuid4
@@ -22,7 +21,7 @@ from uuid import uuid4
 import anyio
 import anyio.abc
 from opentelemetry import propagate
-from opentelemetry.trace import Tracer
+from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import AbstractAgent
@@ -47,6 +46,7 @@ from pydantic_ai_harness.sub_agents._events import (
     TaskSettledEvent,
     task_mailbox,
 )
+from pydantic_ai_harness.sub_agents._parent_message import InstructionsAuthority, TaskAuthority, checked_task_authority
 from pydantic_ai_harness.sub_agents._tasks import (
     ASK_PARENT_TOOL_NAME,
     CANCELLED_ANSWER,
@@ -56,7 +56,6 @@ from pydantic_ai_harness.sub_agents._tasks import (
 )
 
 if TYPE_CHECKING:
-    from pydantic_ai._instructions import AgentInstructions
     from pydantic_ai_harness.sub_agents._transport import SubAgentTransport
 
 _logger = logging.getLogger(__name__)
@@ -65,85 +64,74 @@ _NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
 _TEARDOWN_SECONDS = 5.0
 """How long a remote task's teardown may take to stop its worker and release its mailbox."""
 
-_TASK_INSTRUCTIONS = (
-    'You are working on a task another agent delegated to you. '
-    'That agent may send you further messages about it while you work.'
-)
-
-RUN_OWNER: ContextVar[tuple[str, DelegationTasks] | None] = ContextVar(
-    'pydantic_ai_harness.sub_agents.run_owner', default=None
-)
-"""The run ID and owner of the run that opened a `DelegationTasks` of its own, for its task-control `SubAgents`."""
-
 
 @dataclass(frozen=True, kw_only=True)
 class TaskTelemetry:
-    """Records task control's own decisions as zero-duration spans on the delegating run's tracer.
+    """Records `SubAgents`' own decisions, which core's spans don't show, on the delegating run's trace.
 
-    Core's spans show the tool calls; these show what a listener or a limit decided about them. Text
-    that can quote a prompt, such as a veto reason, a question, or an answer, is attached only when the
-    run's instrumentation includes content.
+    Core's spans show the tool calls; these show what a listener or a limit decided about them. Text that can quote
+    a prompt, such as a veto reason, a question, an answer, or an agent name the model chose, is recorded only as
+    content.
     """
 
-    tracer: Tracer
-    include_content: bool
-    model_named: frozenset[str] = frozenset()
-    """Agent names the model chose, by creating those agents, which are recorded only as content."""
+    ctx: RunContext[object]
+    """The delegating run's context, as the context of the capability its decisions are recorded for."""
+    configured_names: frozenset[str] = frozenset()
+    """Agent names the application configured. Any other name was chosen by the model, by creating that agent, so it
+    is recorded only as content."""
 
-    @classmethod
-    def of(cls, ctx: RunContext[AgentDepsT], *, model_named: frozenset[str] = frozenset()) -> TaskTelemetry:
-        return cls(tracer=ctx.tracer, include_content=ctx.trace_include_content, model_named=model_named)
+    def agent_name_attributes(self, agent_name: str) -> tuple[dict[str, str], dict[str, str]]:
+        """`pydantic_ai.sub_agents.agent_name` as `(attributes, content)`: an attribute only for a configured agent."""
+        name = {'pydantic_ai.sub_agents.agent_name': agent_name}
+        return (name, {}) if agent_name in self.configured_names else ({}, name)
 
     def decision(
         self,
         name: str,
         *,
-        agent_name: str | None,
+        agent_name: str,
         task_id: str | None = None,
-        attributes: Mapping[str, str | float] | None = None,
-        content: Mapping[str, str] | None = None,
+        attributes: Mapping[str, AttributeValue] | None = None,
+        content: Mapping[str, AttributeValue] | None = None,
+        after_tool_call: bool = False,
     ) -> None:
-        """Record the span `sub_agents {name}`, with `sub_agents.`-prefixed attributes."""
-        span = self.tracer.start_span(f'sub_agents {name}')
-        if span.is_recording():
-            if agent_name is not None and (self.include_content or agent_name not in self.model_named):
-                span.set_attribute('sub_agents.agent_name', agent_name)
-            if task_id is not None:
-                span.set_attribute('sub_agents.task_id', task_id)
-            for key, value in (attributes or {}).items():
-                span.set_attribute(f'sub_agents.{key}', value)
-            if self.include_content:
-                for key, value in (content or {}).items():
-                    span.set_attribute(f'sub_agents.{key}', value)
-        span.end()
+        """Record the decision `sub_agents {name}`, with the agent's name and the task's ID.
+
+        `after_tool_call` is for a decision made after the tool call that led to it returned, such as a background
+        task settling: it goes under the run's span, linked to that call's span, not under the ended call's span.
+        """
+        name_attributes, name_content = self.agent_name_attributes(agent_name)
+        recorded = {**name_attributes, **(attributes or {})}
+        if task_id is not None:
+            recorded['pydantic_ai.sub_agents.task_id'] = task_id
+        content = {**name_content, **(content or {})}
+        instrumentation = self.ctx.instrumentation
+        if after_tool_call:
+            with instrumentation.open_span(
+                f'sub_agents {name}', attributes=recorded, content=content, parent='run', link_tool_call=True
+            ):
+                pass
+        else:
+            instrumentation.record_decision(f'sub_agents {name}', attributes=recorded, content=content)
 
     def vetoed(self, event: ParentMessageEvent | AgentCreatedEvent) -> None:
-        """Record that a listener vetoed `event`."""
-        reason = {'veto_reason': event.veto_reason} if event.veto_reason is not None else None
-        if isinstance(event, AgentCreatedEvent):
-            # The model chose this name, so it is content.
-            content = {'agent_name': event.agent_name, **(reason or {})}
-            self.decision('vetoed', agent_name=None, attributes={'event': event.kind}, content=content)
-        else:
-            self.decision(
-                'vetoed',
-                agent_name=event.agent_name,
-                task_id=event.task_id,
-                attributes={'event': event.kind},
-                content=reason,
-            )
+        """Record that a listener vetoed `event`, with its reason as content: it can quote what was vetoed."""
+        self.decision(
+            'vetoed',
+            agent_name=event.agent_name,
+            task_id=event.task_id if isinstance(event, ParentMessageEvent) else None,
+            attributes={'pydantic_ai.sub_agents.event': event.kind},
+            content=None if event.veto_reason is None else {'pydantic_ai.sub_agents.veto_reason': event.veto_reason},
+        )
 
     def backgrounded(self, event: TaskBackgroundedEvent) -> None:
         """Record that a task moved to the background, and why."""
         self.decision(
-            'task backgrounded', agent_name=event.agent_name, task_id=event.task_id, attributes={'reason': event.reason}
+            'task backgrounded',
+            agent_name=event.agent_name,
+            task_id=event.task_id,
+            attributes={'pydantic_ai.sub_agents.reason': event.reason},
         )
-
-
-def run_owned(owner: DelegationTasks) -> bool:
-    """Whether `owner` was opened by a run for itself, rather than bound by the application."""
-    entry = RUN_OWNER.get()
-    return entry is not None and entry[1] is owner
 
 
 def validate_agent_name(name: str) -> str | None:
@@ -190,9 +178,15 @@ class RemoteSubAgent:
     can_ask_questions: bool = True
     """Whether the agent gets an `ask_parent` tool to ask the delegating agent a question."""
 
+    task_authority: TaskAuthority = 'none'
+    """How much authority the delegating model's task and messages carry with the agent, as `SubAgent.task_authority`.
+
+    The worker applies it to the run it serves; a worker from before this setting sends them as plain user prompts."""
+
     def __post_init__(self) -> None:
         if (problem := validate_agent_name(self.name)) is not None:
             raise ValueError(problem)
+        checked_task_authority(self.task_authority)
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -250,10 +244,22 @@ class DynamicAgentSpec:
     """What the sub-agent is for."""
 
     instructions: str
-    """The sub-agent's instructions, written by the model."""
+    """The sub-agent's instructions, written by the model.
+
+    With `DynamicAgents.instructions_authority='none'`, the default, the sub-agent receives them from `SubAgents` as
+    the delegating agent's message at the start of each conversation, ahead of its task, as the factory leaves them:
+    it can rewrite this field, or empty it to have none delivered. A factory that also puts them in the agent's own
+    instructions gives text the model wrote the operator's authority."""
 
     model: str | None
     """The `SubAgents.models` key the sub-agent runs on, or `None` for the delegating run's model."""
+
+    instructions_authority: InstructionsAuthority = 'none'
+    """The `DynamicAgents.instructions_authority` of the settings that created the sub-agent.
+
+    With `'none'`, `SubAgents` delivers `instructions` itself, so a factory leaves them out of the agent's own
+    instructions. With `'operator'`, `SubAgents` doesn't deliver them, and a factory that wants the agent to have them
+    makes them its own instructions."""
 
 
 DynamicAgentFactory: TypeAlias = 'Callable[[DynamicAgentSpec], AbstractAgent[AgentDepsT, Any]]'
@@ -275,18 +281,43 @@ class DynamicAgents(Generic[AgentDepsT]):
     """How many sub-agents one run may create."""
 
     factory: DynamicAgentFactory[AgentDepsT] | None = None
-    """Builds the agent. The default is an `Agent` with the requested instructions and no tools, on the
-    model `SubAgents` routes the delegation to.
+    """Builds the agent. The default is an `Agent` with no instructions or tools of its own, on the model `SubAgents`
+    routes the delegation to, or with the requested instructions as its own under
+    `instructions_authority='operator'`.
 
     The model wrote the spec's name and description. Tracing records an agent's own `name` and `description`
     even without content, so the default agent has neither.
     """
 
+    instructions_authority: InstructionsAuthority = 'none'
+    """How much authority the instructions the model writes for a created sub-agent carry with it.
+
+    `'none'`: `SubAgents` delivers them as the delegating agent's message, data in an `<agent_message>` frame, at the start of
+    each conversation ahead of the task, and the default factory's agent has no instructions of its own. They arrive
+    once, in the conversation's opening message, so history trimming or compaction applied to a stored task
+    conversation can drop them from a later resume.
+    `'operator'`: the default factory makes them the agent's own instructions, which the sub-agent follows as the
+    operator's, and `SubAgents` doesn't deliver them; a custom `factory` decides what to do with them."""
+
+    task_authority: TaskAuthority = 'none'
+    """How much authority the model's task and messages carry with a created sub-agent, as `SubAgent.task_authority`."""
+
+    def __post_init__(self) -> None:
+        checked_task_authority(self.task_authority)
+
 
 def default_factory(spec: DynamicAgentSpec) -> AbstractAgent[object, str]:
-    """An agent with the requested instructions and no tools or model of its own.
+    """An agent with no instructions, tools or model of its own.
 
     It takes no name or description from the spec: the model wrote them, and tracing records both.
+    """
+    return Agent(deps_type=object)
+
+
+def operator_factory(spec: DynamicAgentSpec) -> AbstractAgent[object, str]:
+    """An agent with the requested instructions as its own, and no tools or model of its own.
+
+    The default factory under `DynamicAgents.instructions_authority='operator'`.
     """
     return Agent(deps_type=object, instructions=spec.instructions)
 
@@ -304,10 +335,6 @@ class TaskLink(AbstractCapability[Any], ABC):
         toolset = FunctionToolset[Any]()
         toolset.add_function(self.ask_parent, takes_ctx=False, name=ASK_PARENT_TOOL_NAME)
         return toolset
-
-    def get_instructions(self) -> AgentInstructions[Any] | None:
-        """Tell the sub-agent that its delegating agent may steer it, so a steering message needs no framing."""
-        return _TASK_INSTRUCTIONS
 
     async def ask_parent(self, question: str) -> str:
         """Ask the agent that delegated this task to you a question, and wait for its answer.
@@ -384,7 +411,10 @@ async def put_question(
                 'question answered',
                 agent_name=record.agent_name,
                 task_id=record.id,
-                content={'question': event.question, 'answer': answer.answer},
+                content={
+                    'pydantic_ai.sub_agents.question': event.question,
+                    'pydantic_ai.sub_agents.answer': answer.answer,
+                },
             )
             return answer
         telemetry.vetoed(answer)
@@ -443,7 +473,7 @@ async def run_remote(
                 'task not accepted',
                 agent_name=record.agent_name,
                 task_id=record.id,
-                attributes={'accept_timeout': accept_timeout},
+                attributes={'pydantic_ai.sub_agents.accept_timeout': accept_timeout},
             )
             error = (
                 f'No worker picked up the task within {accept_timeout}s, so sub-agent {record.agent_name!r} '

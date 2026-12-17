@@ -8,10 +8,11 @@ from urllib.parse import urlparse
 
 from pydantic_ai import _utils
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.native_tools import MCPServerTool
+from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
+from ._native_restrictions import NativeRestriction
 from .native_or_local import NativeOrLocalTool
 
 if TYPE_CHECKING:
@@ -61,7 +62,10 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
     each run."""
 
     allowed_tools: list[str] | None
-    """Filter to only these tools. Applied to both native and local."""
+    """Filter to only these tools. Applied to both native and local.
+
+    A tool passed as `native` has to set the same value.
+    """
 
     tool_prefix: str | bool | None
     """Prepended with `_` to the names of the server's tools, as in `<prefix>_<tool>`, so they don't collide with other tools.
@@ -275,6 +279,12 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
 
     def _native_unique_id(self) -> str:
         return f'mcp_server:{self._resolved_id}'
+
+    def _native_restrictions(
+        self, native: AbstractNativeTool | None
+    ) -> dict[str, tuple[NativeRestriction, NativeRestriction]]:
+        allowed_tools = native.allowed_tools if isinstance(native, MCPServerTool) else None
+        return {'allowed_tools': (self.allowed_tools, allowed_tools)}
 
     def _default_local(self) -> Tool[AgentDepsT] | AbstractToolset[AgentDepsT] | None:
         if self.url is None:

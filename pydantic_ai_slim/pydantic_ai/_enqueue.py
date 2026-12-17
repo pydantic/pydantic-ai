@@ -7,9 +7,13 @@ state for the pending message queue, not part of the wire-serializable message h
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, SupportsIndex, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, TypeAlias
+
+from pydantic import Discriminator, Field
 
 from ._appended_messages import append_to_history
 from ._capability_parts import operator_voice_lookalike
@@ -19,10 +23,12 @@ from ._uuid import uuid7
 from .exceptions import UserError
 from .messages import (
     Authority,
+    CapabilityEvent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
     CompactionPart,
+    CustomEvent,
     DataCapabilityPart,
     EnqueuedMessagesEvent,
     InstructionBaselinePart,
@@ -429,12 +435,15 @@ class PendingMessageQueue(list[PendingMessage]):
         self._capability_loads: list[CapabilityLoadRecord] = list(capability_loads)
         self._closed = False
         self._lock = threading.Lock()
+        self._on_append: list[Callable[[], None]] = []
         # The request content was last put into, as `(request it replaced first, current copy)`, and the last part
         # put next to each call's return and before the prompt in it, so a later delivery in the same step puts its
         # content after those.
         self._spliced_request: tuple[ModelRequest, ModelRequest] | None = None
         self._last_delivered_for_call: dict[str, ModelRequestPart] = {}
         self._last_delivered_before_prompt: ModelRequestPart | None = None
+        # The `(run step, call position)` of content a durable run queued for a tool call, by `enqueue_id`.
+        self._call_order: dict[str, tuple[int, int]] = {}
 
     def __reduce_ex__(
         self, protocol: SupportsIndex
@@ -446,6 +455,47 @@ class PendingMessageQueue(list[PendingMessage]):
             if self._closed:
                 raise UserError('`enqueue` is not available because the agent run has ended.')
             super().append(pending)
+            listeners = list(self._on_append)
+        for listener in listeners:
+            listener()
+
+    @contextmanager
+    def watch_append(self, callback: Callable[[], None]) -> Generator[None]:
+        """Call `callback` whenever a message is appended while this context is open."""
+        with self._lock:
+            self._on_append.append(callback)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._on_append.remove(callback)
+
+    def append_in_call_order(self, pending: PendingMessage, call_order: tuple[int, int]) -> None:
+        """Queue content a durable run queued for a tool call, in call order among the step's other calls' content.
+
+        The content is what the call's durable unit carried, or what was enqueued for the call from the run's own
+        context, such as by an `after_tool_execute` hook. Parallel tool calls' units complete in an order a replay
+        doesn't reproduce, so the content goes before the first content already queued for a later call of the same
+        step, which `call_order` (the run step and the call's position in its model response) identifies, and so
+        before anything queued after that content. Content for the same call keeps the order it was queued in, which
+        doesn't depend on timing: the unit's carried content, then what a hook enqueued once the unit completed.
+        Other queued content keeps its place.
+        """
+        with self._lock:
+            if self._closed:
+                raise UserError('`enqueue` is not available because the agent run has ended.')
+            index = next(
+                (
+                    index
+                    for index, queued in enumerate(self)
+                    if (earlier := self._call_order.get(queued.enqueue_id)) is not None
+                    and earlier[0] == call_order[0]
+                    and earlier[1] > call_order[1]
+                ),
+                len(self),
+            )
+            super().insert(index, pending)
+            self._call_order[pending.enqueue_id] = call_order
 
     def pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
         with self._lock:
@@ -526,6 +576,16 @@ class PendingMessageQueue(list[PendingMessage]):
             return self._spliced_request[1]
         return request
 
+    def release_when_idle(self) -> None:
+        """Deliver the queued `'when_idle'` content with the next request, as the run would otherwise have ended.
+
+        Used when a validated output is refused because content was pending (see `end_strategy`): that content then
+        reaches the model before it gives its output again, whatever its priority. Content keeps its queue order.
+        """
+        with self._lock:
+            for pending in self:
+                pending.priority = 'asap'
+
     def _pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
         selected = [pending for pending in self if pending.priority == priority]
         self[:] = [pending for pending in self if pending.priority != priority]
@@ -550,13 +610,130 @@ def set_pending_priority(messages: list[PendingMessage], enqueue_id: str, priori
     return False
 
 
+@dataclass
+class UnitSideEffects:
+    """What code inside a durable unit enqueued and emitted, carried in the unit's recorded result.
+
+    A durable unit's recorded result is replayed on recovery (DBOS), cache hit (Prefect), or across the
+    activity boundary (Temporal) without re-running its code. So messages can't reach the run while the unit
+    runs: they're recorded here, and the container queues them when it gets the result, on the first run and on
+    every replay alike. Events are recorded too, and the container emits them when it gets the result, except
+    those of a body that ran in the container's process, which delivered them live (see `execution_id`).
+    """
+
+    enqueued: list[PendingMessage] = field(default_factory=list[PendingMessage])
+    """Messages from `ctx.enqueue()`, in the order they were enqueued."""
+
+    emitted: list[Annotated[CustomEvent | CapabilityEvent, Discriminator('event_kind')]] = field(
+        default_factory=list[CustomEvent | CapabilityEvent]
+    )
+    """Events from `ctx.emit()`, in the order they were emitted."""
+
+    events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True
+    """Whether `emit` checked each event against its emitter and stamped its capability inside the unit.
+
+    A unit whose context was rebuilt outside the run can't, so the container does it when it emits them.
+    """
+
+    execution_id: str = field(default_factory=lambda: str(uuid7()), compare=False)
+    """The execution of the unit's body that recorded these.
+
+    A body that runs in the container's own process delivers its events live, as outside durable execution, and
+    the container skips emitting them again for the execution it saw run (see `unit_bodies_run_here`). A replayed
+    result names an execution that didn't run here, so its events are emitted from the recording.
+    """
+
+    def __bool__(self) -> bool:
+        return bool(self.enqueued or self.emitted)
+
+
+RecordedSideEffects: TypeAlias = Annotated[UnitSideEffects | None, Field(exclude_if=lambda effects: effects is None)]
+"""What a durable unit's body enqueued and emitted, as a field of its recorded result.
+
+Left out of the payload when there are none, so such results journal as they did before the field existed,
+and payloads recorded before it existed load as having none.
+"""
+
+
+@dataclass
+class _UnitRecording:
+    effects: UnitSideEffects
+    open: bool = True
+
+
+_UNIT_RECORDING: ContextVar[_UnitRecording | None] = ContextVar('pydantic_ai.unit_recording', default=None)
+
+
+@contextmanager
+def recording_unit_side_effects() -> Generator[UnitSideEffects]:
+    """Record what the durable unit body running inside this scope enqueues and emits, for its recorded result.
+
+    The recording closes when the body returns. A task the body started without awaiting it keeps a copy of
+    this scope, but what it enqueues or emits later can't reach a result that's already recorded, so it's
+    refused as in a unit that doesn't carry side effects rather than silently dropped.
+    """
+    recording = _UnitRecording(UnitSideEffects())
+    # Restored with `set` rather than `reset`: a Temporal workflow torn down while the body is suspended, such as
+    # a cancelled tool-call child workflow, closes the body's coroutine (`GeneratorExit`) in a different `Context`,
+    # where `ContextVar.reset` raises `ValueError: ... created in a different Context`.
+    previous = _UNIT_RECORDING.get()
+    _UNIT_RECORDING.set(recording)
+    try:
+        yield recording.effects
+    finally:
+        recording.open = False
+        _UNIT_RECORDING.set(previous)
+
+
+def recorded_unit_side_effects() -> UnitSideEffects | None:
+    """The side effects the durable unit running now records in its result, or `None` outside such a unit."""
+    recording = _UNIT_RECORDING.get()
+    return recording.effects if recording is not None and recording.open else None
+
+
+_UNIT_BODIES_RUN_HERE: ContextVar[set[str] | None] = ContextVar('pydantic_ai.unit_bodies_run_here', default=None)
+
+
+@contextmanager
+def unit_bodies_run_here() -> Generator[set[str]]:
+    """Collect, around a call to a durable unit, the executions of its body that ran in this process and context.
+
+    Only a body the engine runs where it can see this scope, such as a DBOS step or a Prefect task, adds itself;
+    a replayed result, a cache hit, or a body that runs on another worker, like a Temporal activity, doesn't.
+    """
+    run_here: set[str] = set()
+    token = _UNIT_BODIES_RUN_HERE.set(run_here)
+    try:
+        yield run_here
+    finally:
+        _UNIT_BODIES_RUN_HERE.reset(token)
+
+
+def delivers_unit_events_live() -> bool:
+    """Whether the durable unit body running now runs where its container waits, so it delivers its events live.
+
+    When it does, the body's execution is marked as run here, so the container doesn't emit its recorded events
+    again. Otherwise the events are only recorded, and the container emits them when it gets the result.
+    """
+    effects = recorded_unit_side_effects()
+    run_here = _UNIT_BODIES_RUN_HERE.get()
+    if effects is None or run_here is None:
+        return False
+    run_here.add(effects.execution_id)
+    return True
+
+
 class EnqueueGuard(list[PendingMessage]):
-    """Replaces `ctx.pending_messages` inside a durable unit, where enqueueing can't be supported.
+    """Replaces `ctx.pending_messages` inside a durable unit, where the run's queue can't be reached.
 
     A durable unit's recorded output is replayed on recovery (DBOS), cache hit (Prefect), or
-    across the activity boundary (Temporal) without re-running the code, so messages enqueued
-    inside it would be silently dropped; enqueueing raises an explanatory `UserError` instead.
-    `RunContext.dequeue` and `RunContext.set_enqueue_priority` raise `change_error` for the same reason.
+    across the activity boundary (Temporal) without re-running the code. A unit whose result
+    carries its side effects records an enqueued message in its
+    [`UnitSideEffects`][pydantic_ai._enqueue.UnitSideEffects], so the container queues it on
+    every replay. In any other unit the message would be silently dropped, so enqueueing raises
+    an explanatory `UserError` instead. `RunContext.dequeue` and `RunContext.set_enqueue_priority`
+    raise `change_error`, since the change would be lost on replay, and `RunContext.in_flight` raises
+    `in_flight_error`.
     """
 
     def __init__(self, unit_noun: str, container_noun: str):
@@ -566,18 +743,29 @@ class EnqueueGuard(list[PendingMessage]):
         self._container_noun = container_noun
 
     def append(self, pending: PendingMessage) -> None:
-        raise self._error('enqueue', 'the enqueued messages would be dropped', 'Enqueue messages')
+        if (effects := recorded_unit_side_effects()) is None:
+            raise self._error('`ctx.enqueue()`', 'the enqueued messages would be dropped', 'Enqueue messages')
+        effects.enqueued.append(pending)
 
     def change_error(self, method: QueueChangeMethod) -> UserError:
         """The error for `ctx.<method>()`, a change to a queued message, inside the durable unit."""
-        return self._error(method, 'the change to the queued message would be lost', 'Change queued messages')
-
-    def _error(self, method: str, consequence: str, advice: str) -> UserError:
-        return UserError(
-            f'`ctx.{method}()` is not supported inside a durable {self._unit_noun}: the durable runtime replays '
-            f"the {self._unit_noun}'s recorded result without re-running your code, so {consequence}. "
-            f'{advice} from {self._container_noun}-level code instead.'
+        return self._error(
+            f'`ctx.{method}()`', 'the change to the queued message would be lost', 'Change queued messages'
         )
+
+    def in_flight_error(self) -> UserError:
+        """The error for `ctx.in_flight` inside the durable unit."""
+        # No advice to move it to workflow-level code: some engines, like AWS Lambda, refuse it there too.
+        return self._error('`ctx.in_flight`', 'work it started or registered would be lost')
+
+    def _error(self, usage: str, consequence: str, advice: str | None = None) -> UserError:
+        message = (
+            f'{usage} is not supported inside a durable {self._unit_noun}: the durable runtime replays '
+            f"the {self._unit_noun}'s recorded result without re-running your code, so {consequence}."
+        )
+        if advice is not None:
+            message += f' {advice} from {self._container_noun}-level code instead.'
+        return UserError(message)
 
 
 def stamped_messages(
