@@ -220,10 +220,16 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
     ) -> RawToolArgs:
         """Refuse a new call from a `refuse_oversized_calls_from` provider whose arguments are over `max_part_chars`."""
         limit = self.max_part_chars
-        if limit is None or not _from_provider(ctx.messages, call, self.refuse_oversized_calls_from):
+        if limit is None or not self.refuse_oversized_calls_from:
             return args
         size = len(call.args_as_json_str())
-        if size <= limit or _started_eagerly(ctx, call):
+        # Checked by size first: only a few calls in a response can each be over the limit, so the scan of the
+        # response's parts stays cheap however many calls it has.
+        if (
+            size <= limit
+            or not _from_provider(ctx.messages, call, self.refuse_oversized_calls_from)
+            or _started_eagerly(ctx, call)
+        ):
             return args
         raise ModelRetry(
             f'Tool call {call.tool_call_id} was not run: its arguments are {size:,} characters, over the '
@@ -285,8 +291,6 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
 
 def _from_provider(messages: Sequence[ModelMessage], call: ToolCallPart, providers: frozenset[str]) -> bool:
     """Whether `call` is in the latest model response, and that response came from one of `providers`."""
-    if not providers:
-        return False
     response = next((message for message in reversed(messages) if isinstance(message, ModelResponse)), None)
     return response is not None and response.provider_name in providers and any(part is call for part in response.parts)
 

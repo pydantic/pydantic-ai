@@ -1213,6 +1213,8 @@ CASES: dict[str, CapabilityCase] = {
     'ClampOversizedMessages': CapabilityCase(
         Anonymous('clamping twice is a no-op; several thresholds compose'),
         build=lambda _: ClampOversizedMessages(max_part_chars=100_000),
+        calls=CALLS['ClampOversizedMessages'],
+        durable_steps=ECHO_STEPS,
     ),
     'DelegationReports': CapabilityCase(
         Anonymous('one per task owner and conversation; each delivers only its own reports'),
