@@ -264,7 +264,8 @@ Gotchas:
 - `ctx.prompt` is still the task text, so the child's `InputGuardrail` screens it. Text an application steers in with
   `DelegationTasks.steer(task_id, text)` stays a user prompt; a `TaskAssignedEvent`/`TaskResumedEvent` listener can set
   `task_authority='user'` for text sent on the user's behalf. That covers its prompt alone; a `message_task` message carries
-  its own `TaskSteeredEvent.task_authority`, the delegate's setting.
+  its own `TaskSteeredEvent.task_authority`, which the start event's `steering_authority` sets (the delegate's setting
+  unless a listener raises it).
 - Earlier voices: `SubAgent(task_authority='user')`, `RemoteSubAgent(task_authority='user')`,
   `DynamicAgents(instructions_authority='operator', task_authority='user')`.
 
@@ -304,7 +305,9 @@ orchestrator = Agent(
   `veto()` the ones sent to a task, and answer a `TaskQuestionAskedEvent` by setting `answer`.
 - Remote agents: `TaskControl(remote_agents=[RemoteSubAgent(name=...)], transport=...)` (`SubAgentTransport`;
   `InMemoryTransport` in process), served by `SubAgentWorker(agents={name: agent}, transport=..., deps=...)`
-  in the other process. `accept_timeout=30.0` fails a task no worker picks up.
+  in the other process. `accept_timeout=30.0` fails a task no worker picks up. A task goes only to a worker that
+  applies task authority unless its `task_authority` and `steering_authority` are both `'user'`, so upgrade workers
+  before the delegating side: an older worker leaves every other task unaccepted.
 - `dynamic_agents=DynamicAgents(models=['fast'])` adds `create_agent`, with a vetoable
   `AgentCreatedEvent`; works with or without task control.
 - One `SubAgents` per agent may set `task_control` (or `dynamic_agents`). Don't use either with the deprecated
