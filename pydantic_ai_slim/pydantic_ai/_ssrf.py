@@ -748,11 +748,13 @@ def _check_domain(hostname: str, *, allowed_domains: list[str] | None, blocked_d
     if blocked_domains is not None:
         blocked_key = _domain_key(hostname, canonical_ip=True)
         host_keys = {blocked_key}
-        if ':' in blocked_key:
+        try:
+            ip = ipaddress.IPv6Address(blocked_key)
+        except ValueError:
+            pass
+        else:
             # An IPv6 literal that embeds an IPv4 address also names that address, as `_embedded_ipv4s` explains.
-            host_keys.update(
-                str(ipv4) for ipv4 in _embedded_ipv4s(ipaddress.IPv6Address(blocked_key), exhaustive=False)
-            )
+            host_keys.update(str(ipv4) for ipv4 in _embedded_ipv4s(ip, exhaustive=False))
         if not host_keys.isdisjoint(_domain_key(d, canonical_ip=True) for d in blocked_domains):
             raise ValueError(f'Domain {hostname!r} is blocked.')
 
