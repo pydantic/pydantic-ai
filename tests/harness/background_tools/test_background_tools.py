@@ -4833,8 +4833,9 @@ class TestRunningCalls:
 
         monkeypatch.setattr(InFlightRegistry, 'live', counting_live)
 
-        # 1. Dispatch 2,000 parallel background calls in one response without scanning `ctx.in_flight.live()`.
-        count = 2000
+        # 1. Dispatch many parallel background calls in one response without scanning `ctx.in_flight.live()`:
+        #    a per-start scan would count at least once per call, so a small batch proves the bound.
+        count = 60
 
         def _delivered_count(messages: list[ModelMessage], tool_name: str) -> int:
             needle = f'<tool_result tool_name="{tool_name}"'
