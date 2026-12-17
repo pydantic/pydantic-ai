@@ -10,10 +10,11 @@ source = "uv-dynamic-versioning"
 # `[minor - K, 0]` below. `src/pydantic_ai_pax/pyproject.toml` repeats this `format-jinja` and pins the
 # harness with it, and the version policy in `docs/harness/index.md` and `README.md` names K;
 # `tests/pax/test_provider_extras.py` and `tests/harness/test_docs_parity.py` fail if they disagree.
-# TODO(harness-v1 cut): set K to the pydantic-ai minor the V1 tag ships (`v2.91.0` means `minor - 91`)
-# in all of those places. Until then K is the latest tag's minor, so off-tag builds render 1.N.x.devN.
-# The minor is clamped at 0 (`| max`): a checkout without tags (CI's shallow clones) has minor 0, and
-# `0 - K` alone would render a negative minor that fails the build's PEP 440 check.
+# TODO(harness-v1 cut): K is 84, the projected V1 tag (`v2.84.0`, after the final 0.x `v2.83.0`).
+# Confirm it once the final 0.x tag is known; if V1 is `v2.91.0`, change it to `minor - 91` in all of
+# those places. The minor is clamped at 0 (`| max`): a checkout without tags (CI's shallow clones) has
+# minor 0, and any tag below K would render a negative minor that fails the build's PEP 440 check.
+# Builds from a tag below K therefore render 1.0.x too, so this must not merge before the final 0.x is tagged.
 # The dependency templates below pin `pydantic-ai-slim` to the release it was built with, spelled out
 # rather than `{{ version }}`, which ignores `bump` once `format-jinja` is set and would not match
 # slim's own off-tag version.
@@ -21,7 +22,7 @@ source = "uv-dynamic-versioning"
 vcs = "git"
 style = "pep440"
 bump = true
-format-jinja = "1.{{ [minor - 77, 0] | max }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"
+format-jinja = "1.{{ [minor - 84, 0] | max }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"
 
 [project]
 name = "pydantic-ai-harness"

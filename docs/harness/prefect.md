@@ -10,8 +10,6 @@ description: "Make Pydantic AI agents durable with Prefect, running model reques
 
 Import [`PrefectDurability`][pydantic_ai.durable_exec.prefect.PrefectDurability] and its supporting types from `pydantic_ai_harness.prefect`, and install the `pydantic-ai-harness[prefect]` extra. The code lives in `pydantic_ai.durable_exec.prefect` until Pydantic AI v3, when it moves to the harness. Both paths give the same objects, so imports from `pydantic_ai.durable_exec.prefect` keep working until v3, and switching between them doesn't change any recorded flow or task name. The deprecated `PrefectAgent`, `PrefectFunctionToolset`, and `PrefectMCPToolset` are not re-exported here; they stay importable from the core path until v3.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Durable Execution
 
 Prefect 3.0 brings [transactional semantics](https://www.prefect.io/blog/transactional-ml-pipelines-with-prefect-3-0) to your Python workflows: every task runs within a transaction that governs when and where its result record is persisted.

@@ -499,7 +499,7 @@ make testcov   # pytest with 100% branch coverage
 
 ## Version policy
 
-Harness 1.0.0 shipped with Pydantic AI 2.77.0. From then on, Harness 1.N ships with Pydantic AI 2.(77+N), with the same patch number, and pins that exact `pydantic-ai-slim` version, so upgrading the Harness upgrades Pydantic AI with it and every installable pair has been tested together. The pin is listed in the package metadata on PyPI, and the release notes name the Pydantic AI release each Harness release ships with.
+Harness 1.0.0 shipped with Pydantic AI 2.84.0. From then on, Harness 1.N ships with Pydantic AI 2.(84+N), with the same patch number, and pins that exact `pydantic-ai-slim` version, so upgrading the Harness upgrades Pydantic AI with it and every installable pair has been tested together. The pin is listed in the package metadata on PyPI, and the release notes name the Pydantic AI release each Harness release ships with.
 
 ### Stability within 1.x
 
