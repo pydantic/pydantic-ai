@@ -304,7 +304,7 @@ orchestrator = Agent(
   `veto()` the ones sent to a task, and answer a `TaskQuestionAskedEvent` by setting `answer`.
 - Remote agents: `TaskControl(remote_agents=[RemoteSubAgent(name=...)], transport=...)` (`SubAgentTransport`;
   `InMemoryTransport` in process), served by `SubAgentWorker(agents={name: agent}, transport=..., deps=...)`
-  in the other process. `accept_timeout=30.0` fails a task no worker picks up.
+  in the other process. `accept_timeout=30.0` fails a task no worker picks up. While the parent run has `Egress`, a delegation to a remote agent raises `UserError`.
 - `dynamic_agents=DynamicAgents(models=['fast'])` adds `create_agent`, with a vetoable
   `AgentCreatedEvent`; works with or without task control.
 - One `SubAgents` per agent may set `task_control` (or `dynamic_agents`). Don't use either with the deprecated

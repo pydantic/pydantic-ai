@@ -62,8 +62,8 @@ builds for it: a sub-agent the model creates, a delegation to the running agent 
 [`FileUnderstanding`][pydantic_ai.capabilities.FileUnderstanding] or a judge run on the run's behalf. Their fetches go
 through the run's proxy too, whichever model they run on. A child's own `Egress` may name the same proxy; a different
 one raises [`UserError`][pydantic_ai.exceptions.UserError]. An agent your application supplies, as a
-[`SubAgent`][pydantic_ai_harness.sub_agents.SubAgent] or one a tool runs, is yours to configure: it has its own
-`Network` and connects directly unless it also has `Egress`. A
+[`SubAgent`][pydantic_ai_harness.sub_agents.SubAgent], a judge's `agent=`, or one a tool runs, is yours to configure:
+it has its own `Network` and connects directly unless it also has `Egress`. A delegation to a
 [`RemoteSubAgent`][pydantic_ai_harness.sub_agents.RemoteSubAgent] raises
 [`UserError`][pydantic_ai.exceptions.UserError] under `Egress`: its worker runs its own agent in another process,
 outside the run's proxy.
@@ -73,12 +73,12 @@ message. A request your application's own code makes does not go through it, suc
 own HTTP client or a model provider's SDK client, except a call to [`safe_download`][pydantic_ai.models.safe_download]
 made inside the run, which is covered like the downloads above.
 
+[`Agent.override(capabilities=...)`][pydantic_ai.agent.Agent.override] replaces the agent's capabilities, `Egress`
+included: list `Egress` in the override to keep the route. An `Egress` passed to a run may repeat the agent's proxy;
+one that names a different proxy raises [`UserError`][pydantic_ai.exceptions.UserError] instead of replacing it.
+
 Every run has a [`RunContext.network`][pydantic_ai.tools.RunContext.network], a [`Network`][pydantic_ai.network.Network]
 that says where its requests go. `Egress` sets the proxy on it, and the paths below read it.
-[`Agent.override(capabilities=...)`][pydantic_ai.agent.Agent.override] replaces the agent's capabilities, `Egress`
-included: list `Egress` in the override to keep the route.
-An `Egress` passed to a run may repeat the agent's proxy; one that names a different proxy raises
-[`UserError`][pydantic_ai.exceptions.UserError] instead of replacing it.
 
 | Outbound path | Routed by `Egress`? | Notes |
 | --- | --- | --- |
@@ -112,7 +112,7 @@ With a proxy, the destination is its call. Pydantic AI still applies what it kno
   or return from `per_request_headers`. Send credentials only to `https://` destinations, where the proxy sees only
   the `CONNECT` request unless it intercepts TLS with a CA the application trusts. A `Proxy-Authorization` header
   among them raises [`UserError`][pydantic_ai.exceptions.UserError]: set the proxy's credential on
-  [`EgressProxy`][pydantic_ai.network.EgressProxy].
+  [`EgressProxy`][pydantic_ai.capabilities.EgressProxy].
 - The size limit from `max_bytes` still applies.
 
 `allow_local` no longer decides anything: private IP literals and names alike are left to the proxy, which is what

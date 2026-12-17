@@ -256,7 +256,7 @@ class Site:
     - `routed`: takes its client or transport from the run's network, so `Egress` routes it.
     - `refused`: raises `UserError` under `Egress`.
     - `direct`: a model or untrusted configuration steers it, and `Egress` neither routes nor refuses it.
-    - `application`: traffic the application's own code configures, such as a model provider or an MCP server.
+    - `application`: traffic the application's own code configures, such as a model provider's client.
     - `operator`: framework or operator infrastructure, such as the update check, telemetry or a store.
     - `workload`: a process or sandbox that makes its own connections.
     """

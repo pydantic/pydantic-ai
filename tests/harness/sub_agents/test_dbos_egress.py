@@ -55,9 +55,8 @@ async def test_a_created_sub_agent_takes_the_route_in_its_step_and_is_refused_as
     Nothing connects to the proxy: the created agent's model records the route its own run holds.
 
     In the `delegate` step the parent's live run context passes its proxy on to the created agent. With
-    `child_workflow` metadata on the delegate tool, the child workflow rebuilds the parent's route from the parent
-    agent's own `Egress`, then refuses `dynamic_agents` before any created agent runs, so it is a `UserError`, not a
-    missing route and not a direct connection.
+    `child_workflow` metadata on the delegate tool, the existing check that refuses `dynamic_agents` in a child
+    workflow raises before any created agent runs, so `Egress` adds no failure of its own there.
     """
     proxies: list[EgressProxy | None] = []
 

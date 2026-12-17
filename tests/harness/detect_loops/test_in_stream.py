@@ -931,6 +931,24 @@ class TestLoopJudge:
 
         assert proxies == [EgressProxy('http://127.0.0.1:4750')]
 
+    async def test_a_judge_agent_the_application_supplies_keeps_its_own_network(self):
+        proxies: list[EgressProxy | None] = []
+
+        def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            proxies.append(current_run_proxy())
+            args = {'looping': True, 'repeated_passage': LOOP.strip()}
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+        supplied = LoopJudge[object](agent=Agent(FunctionModel(judge)))
+        agent = Agent(
+            _script([LOOP] * 60).model(),
+            capabilities=[Egress('http://127.0.0.1:4750'), DetectLoops[object](stream_detector=supplied)],
+        )
+
+        await agent.run('Explain', event_stream_handler=_drain)
+
+        assert proxies == [None]
+
     async def test_a_judge_agent(self):
         verdicts = [True]
         script = _script([LOOP] * 60)
