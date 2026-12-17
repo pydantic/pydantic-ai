@@ -19,7 +19,7 @@ from pathlib import Path
 
 import anyio.to_thread
 
-from pydantic_ai_harness.memory import FileMemoryStore, MemoryConflictError
+from pydantic_ai_harness.memory import FileMemoryStore, Memory, MemoryConflictError
 from pydantic_ai_pax.runtime import claude_code_sessions
 
 BEGIN = '## From Claude Code memory'
@@ -28,8 +28,8 @@ END = '## End of Claude Code memory'
 """The heading that closes it."""
 
 INDEX = 'MEMORY.md'
-MAX_CHARS = 65_536
-"""The largest file imported: `Memory` reads and edits no more of a file than this."""
+MAX_CHARS: int = Memory.max_memory_size
+"""The largest file imported: the `memory` plugin's `Memory` keeps its default limit, and reads and edits no more."""
 
 
 def claude_folder(project: Path) -> Path:
