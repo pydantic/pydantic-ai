@@ -1590,9 +1590,13 @@ class Summaries(AbstractCapability):
 agent = Agent(TestModel(), capabilities=[Summaries()])
 ```
 
+Mark each operation method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names and must remain stable, while the Python method can be freely renamed. When a durability capability is bound, calling the method during a run dispatches it through that engine. Without durability, the same call awaits the original method directly. Only the capabilities the run holds dispatch: one that another capability keeps in a field, like a compaction strategy, runs its operations directly, even when it shares its `id` with a capability the run holds. A [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] that keeps the `id` of the capability it wraps, as it does by default, stands in for it: the wrapped capability's operations dispatch as the wrapper, with the wrapper's authority, so a wrapper lowered with `with_authority('none')` stays lowered inside the durable unit. A wrapper given an `id` of its own, or one that declares durable operations of its own, runs the wrapped capability's operations directly; dispatching them in the second case is tracked in [#17048](https://github.com/pydantic/pydantic-ai/issues/17048).
+
 Use `when=` to register an operation only for instances that need it. The synchronous predicate must depend only on stable configuration. When it returns `False`, calls run inline.
 
 ```python
+from datetime import UTC, datetime
+
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.models.test import TestModel
@@ -1609,8 +1613,6 @@ class Greeting(AbstractCapability):
 
     @durable_operation(name='greet', when=needs_clock)
     async def greet(self, ctx: RunContext) -> str:
-        from datetime import UTC, datetime
-
         return f'Hello at {datetime.now(UTC)}' if self.timestamped else 'Hello'
 
     async def before_run(self, ctx: RunContext) -> None:
@@ -1622,8 +1624,6 @@ agent.run_sync('Hi')
 ```
 
 A per-run replacement with the same `id` can disable a registered operation and run it inline. Enabling an operation that wasn't registered raises `UserError` in a durable run.
-
-Mark each operation method with `@durable_operation(name='...')`. The required name becomes part of persisted durable-unit names and must remain stable, while the Python method can be freely renamed. When a durability capability is bound, calling the method during a run dispatches it through that engine. Without durability, the same call awaits the original method directly. Only the capabilities the run holds dispatch: one that another capability keeps in a field, like a compaction strategy, runs its operations directly, even when it shares its `id` with a capability the run holds. A [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] that keeps the `id` of the capability it wraps, as it does by default, stands in for it: the wrapped capability's operations dispatch as the wrapper, with the wrapper's authority, so a wrapper lowered with `with_authority('none')` stays lowered inside the durable unit. A wrapper given an `id` of its own, or one that declares durable operations of its own, runs the wrapped capability's operations directly; dispatching them in the second case is tracked in [#17048](https://github.com/pydantic/pydantic-ai/issues/17048).
 
 Inside a durable container, a capability added by `run(capabilities=...)` or `override(capabilities=...)` with unbound operations raises a `UserError`. Attach it when constructing the agent. On [Prefect](../harness/prefect.md), [AWS Lambda](../harness/aws-lambda.md), [Absurd](../harness/absurd.md) and [pgtask](../harness/pgtask.md), a replacement can reuse the agent's bound operations if it keeps the same `id` and operation implementations. The wrapper rules above still apply. Engines that register units up front reject per-run capabilities with durable operations even under the same `id`.
 

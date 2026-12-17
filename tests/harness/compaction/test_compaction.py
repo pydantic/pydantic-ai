@@ -7886,6 +7886,9 @@ async def test_per_run_cheap_composite_on_callable_backend(strategy: AbstractCap
 
 
 class _ExtraFallback(_CheapFallback):
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        assert await self.extra(ctx) == 'extra'
+
     @durable_operation('extra')
     async def extra(self, ctx: RunContext[object]) -> str:
         return 'extra'
@@ -7909,3 +7912,12 @@ async def test_per_run_composite_rejects_unbound_operations(strategy: AbstractCa
     agent = Agent(TestModel(custom_output_text='done'), name='unbound', capabilities=[SerializedContextDurability()])
     with pytest.raises(UserError, match='did not bind'):
         await agent.run('go', capabilities=[strategy], compact=True)
+
+
+async def test_registered_extra_operation_is_recorded() -> None:
+    strategy = _ExtraFallback([ClearToolResults()], id='extra')
+    agent = Agent(TestModel(), name='bound', capabilities=[strategy, SerializedContextDurability()])
+    await agent.run('go')
+    durability = SerializedContextDurability.from_agent(agent)
+    assert durability is not None
+    assert 'bound__capability__extra.extra' in [name for name, _ in durability.calls]
