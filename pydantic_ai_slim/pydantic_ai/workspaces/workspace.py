@@ -580,6 +580,12 @@ class Workspace(WorkspaceBackend):
             label: The path to show the model instead of `path`, as for
                 [`WorkspaceSource.from_workspace`][pydantic_ai.messages.WorkspaceSource.from_workspace].
             encoding: The text encoding; undecodable bytes raise `UnicodeDecodeError`.
+
+        Raises:
+            WorkspaceError: Resolving the file's authority failed, for example because the workspace is unavailable
+                or timed out. This raises rather than refusing, so a run doesn't go on without its configuration.
+            OSError: Resolving the authority or reading an accepted file failed. A refused file isn't read, so
+                `FileNotFoundError` only comes from a file that was accepted.
         """
         source = await WorkspaceSource.from_workspace(self, path, label=label, configured_roots=configured_roots)
         if AUTHORITY_RANK[source.authority] < AUTHORITY_RANK[require]:

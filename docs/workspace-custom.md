@@ -158,7 +158,7 @@ instructions or code the agent imports, pass `require='operator'`: a file below 
 ```python {test="skip - needs a workspace with this file"}
 import warnings
 
-from pydantic_ai.workspaces import LocalWorkspaceBackend, RefusedText, Workspace
+from pydantic_ai.workspaces import RefusedText, Workspace
 
 
 async def load_reviewer(workspace: Workspace) -> str | None:
@@ -167,9 +167,6 @@ async def load_reviewer(workspace: Workspace) -> str | None:
         warnings.warn(loaded.reason)
         return None
     return loaded.text  # send it with `loaded.source` as its source
-
-
-workspace = Workspace(LocalWorkspaceBackend('.'))
 ```
 
 - What a tool returns, such as a file `read_file` read, is tool output whatever the authority.
