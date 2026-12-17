@@ -2077,6 +2077,23 @@ class TestSafeDownload:
         with pytest.raises(TimeoutError, match='inner timeout'):
             await safe_download('https://example.com/file.txt', total_timeout=total_timeout)
 
+    async def test_total_timeout_before_first_request_raises_request_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A deadline passing before any hop builds a request still raises a request error."""
+
+        async def block_forever(*_args: object, **_kwargs: object) -> httpx2.Response:
+            await anyio.Event().wait()
+            raise AssertionError('unreachable')  # pragma: no cover
+
+        monkeypatch.setattr('pydantic_ai._ssrf._download_following_redirects', block_forever)
+
+        with pytest.raises(httpx2.RequestError, match=r'total timeout of 0\.05 seconds') as exc_info:
+            await safe_download('https://example.com/file.txt', total_timeout=0.05)
+
+        if httpx is not None:
+            assert isinstance(exc_info.value, httpx.RequestError)
+
     async def test_total_timeout_covers_redirect_hop(self, serve_requests: Callable[[RequestHandler], None]) -> None:
         """The deadline runs across a redirect into the body it lands on, not per hop."""
         started, release = anyio.Event(), anyio.Event()

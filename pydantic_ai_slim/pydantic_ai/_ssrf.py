@@ -902,11 +902,12 @@ async def safe_download(
         # inside the download before the deadline passes keeps its own type.
         if total_timeout is None or anyio.current_time() - started_at < total_timeout:
             raise
-        raise _compatible_request_error(
-            httpx2.TimeoutException(
-                f'Download exceeded the total timeout of {total_timeout} seconds.', request=deadline_request[0]
-            )
-        ) from None
+        message = f'Download exceeded the total timeout of {total_timeout} seconds.'
+        if deadline_request[0] is None:
+            # No hop had built a request yet; an `httpx2` timeout without one cannot be converted
+            # through its `request` property, which raises `RuntimeError` while unset.
+            raise _CompatibleRequestError(message) from None
+        raise _compatible_request_error(httpx2.TimeoutException(message, request=deadline_request[0])) from None
 
 
 async def _download_following_redirects(

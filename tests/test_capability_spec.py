@@ -3659,6 +3659,7 @@ def test_model_json_schema_with_capabilities():
                             'anyOf': [{'type': 'integer'}, {'type': 'null'}],
                             'title': 'Max Content Tokens',
                         },
+                        'total_timeout': {'anyOf': [{'type': 'number'}, {'type': 'null'}], 'title': 'Total Timeout'},
                         'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
