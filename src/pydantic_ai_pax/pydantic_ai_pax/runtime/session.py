@@ -94,6 +94,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 )
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.git_command import without_api_keys
+from pydantic_ai_pax.runtime.imported_history import with_imported_parts
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
 from pydantic_ai_pax.runtime.peer_input import PeerInput
@@ -2032,6 +2033,8 @@ class Session(Generic[DepsT, OutputT]):
             messages, warning, pending = await self._restore_messages(
                 saved.summary, saved.messages, forking=forking, unattended=unattended, fork=fork
             )
+            # Converted as it loads, not in the store: what an older Pax saved of an import's harness context.
+            messages = with_imported_parts(messages)
             summary = saved.summary
             notice = f'Resumed {summary.title} ({summary.id}).{warning}'
             if busy is not None:
