@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
@@ -369,26 +369,65 @@ class HatchetBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gene
                 'and configure it with `toolset_task_config`.'
             )
         payload = cast(TaskInput, self._operation.parameter_transport.dump(params))
-        metadata = {
-            'pydantic_ai_agent': self._agent_name,
-            **_summary_metadata(self._operation.operation_id, params),
-            **resolved.get('additional_metadata', {}),
-        }
+        metadata = _summary_metadata(self._operation.operation_id, params)
         try:
-            output = await self.task.aio_run(
-                payload,
-                additional_metadata=metadata,
-                priority=resolved.get('priority'),
-                sticky=resolved.get('sticky', False),
-                desired_worker_labels=resolved.get('desired_worker_labels'),
-            )
+            output = await run_task(self.task, payload, resolved, agent_name=self._agent_name, metadata=metadata)
         except TaskRunError as error:
             rebuilt = _rebuild_error(error)
             if rebuilt is not None:
                 raise rebuilt from error
             raise
         advance_durable_clock(output.completed_at)
-        return self._operation.result_codec.load(output.payload)
+        return self._operation.result_codec.load(_stored_key_order(output.payload))
+
+
+def register_task(
+    hatchet: Hatchet,
+    name: str,
+    fn: Callable[[TaskInput, Context], Coroutine[Any, Any, TaskOutput]],
+    config: HatchetTaskConfig,
+) -> Standalone[TaskInput, TaskOutput]:
+    """Register `fn` as a Hatchet task with `config`'s registration options."""
+    registration: dict[str, Any] = {key: config[key] for key in _REGISTRATION_KEYS if key in config}
+    return hatchet.task(name=name, input_validator=TaskInput, **registration)(fn)
+
+
+async def run_task(
+    task: Standalone[TaskInput, TaskOutput],
+    payload: TaskInput,
+    config: HatchetTaskConfig,
+    *,
+    agent_name: str,
+    metadata: Mapping[str, str] | None = None,
+) -> TaskOutput:
+    """Spawn `task` from the durable task with `config`'s run options."""
+    return await task.aio_run(
+        payload,
+        additional_metadata={
+            'pydantic_ai_agent': agent_name,
+            **(metadata or {}),
+            **config.get('additional_metadata', {}),
+        },
+        priority=config.get('priority'),
+        sticky=config.get('sticky', False),
+        desired_worker_labels=config.get('desired_worker_labels'),
+    )
+
+
+def _stored_key_order(value: JsonValue) -> JsonValue:
+    """`value` with its objects' keys in the order Hatchet's `jsonb` storage keeps: shorter keys first, then by bytes.
+
+    A replay reads a child task's result back from storage in that order, while a live run gets it as the task
+    returned it. Anything built from the result, like a later task's input, has to come out the same on both.
+    """
+    if isinstance(value, dict):
+        return {
+            key: _stored_key_order(value[key])
+            for key in sorted(value, key=lambda key: (len(key.encode()), key.encode()))
+        }
+    if isinstance(value, list):
+        return [_stored_key_order(item) for item in value]
+    return value
 
 
 class HatchetOperationBackend(RegisteredOperationBackend[HatchetTaskConfig]):
@@ -427,8 +466,7 @@ class HatchetOperationBackend(RegisteredOperationBackend[HatchetTaskConfig]):
                 operation, input, runtime=runtime, non_retryable_model_errors=non_retryable_model_errors
             )
 
-        registration: dict[str, Any] = {key: config[key] for key in _REGISTRATION_KEYS if key in config}
-        task = self._hatchet.task(name=name, input_validator=TaskInput, **registration)(operation_task)
+        task = register_task(self._hatchet, name, operation_task, config)
         runtime._register_task(task)  # pyright: ignore[reportPrivateUsage]
         bound = HatchetBoundOperation(operation, task=task, name=name, config=config, agent_name=self._agent_name)
         return bound, (cast(Callable[..., object], task),)

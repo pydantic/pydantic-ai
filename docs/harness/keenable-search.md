@@ -93,8 +93,6 @@ agent = Agent(
 | `guidance` | `None` | Replaces the default research instructions, including their untrusted-content rule; `''` contributes none. |
 | `client` | `None` | A `KeenableClient` to use instead of the default HTTP client. |
 
-`num_results` is the deprecated name of `max_results` and still works, with a warning.
-
 `max_snippet_chars` exists because Keenable's snippets run to thousands of
 characters, far more than the excerpt a typical search API returns. Left
 unbounded, a single `web_search` would spend the context window
