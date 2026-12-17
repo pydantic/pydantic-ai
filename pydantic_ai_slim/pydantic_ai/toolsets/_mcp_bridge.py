@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
@@ -31,6 +31,7 @@ from pydantic_core import SchemaValidator, core_schema
 
 from .._instructions import normalize_toolset_instruction_parts
 from .._run_context import AgentDepsT, RunContext
+from .._tool_call_reservations import ToolCallReservation, reserved_tool_calls
 from .._utils import is_str_dict
 from ..exceptions import (
     ApprovalRequired,
@@ -43,7 +44,6 @@ from ..exceptions import (
 )
 from ..messages import InstructionPart, ToolCallPart, ToolReturnPart
 from ..tools import ToolDefinition, ToolDenied, ToolUIVisibility
-from ..usage import RunUsage
 from .abstract import AbstractToolset, ToolsetTool
 from .combined import _CombinedToolsetTool  # pyright: ignore[reportPrivateUsage]
 from .prefixed import PrefixedToolset
@@ -269,9 +269,8 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         parent = ctx.tool_manager
         if parent is None:  # pragma: no cover -- the run sets it before any tool runs.
             raise UserError("`MCPBridgeToolset` needs the run's tool manager, so the server's tools run through hooks.")
-        pending = _PendingCalls(ctx.usage, _reserve_inner_call(ctx))
         manager = ToolManager(
-            toolset=_CountOnReturn(toolset, pending),
+            toolset=toolset,
             root_capability=parent.root_capability,
             ctx=ctx,
             tools=server_tools,
@@ -283,8 +282,10 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         assert ctx.tool_call_id is not None, 'the run sets the ID of the bridge call being executed'
         # One bridge call runs one server call, so they share an ID, as a direct call would keep its own.
         call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=ctx.tool_call_id)
+        reservation = _reserve_inner_call(ctx, call)
         try:
-            result = await manager.handle_call(call)
+            with reservation.running(call) if reservation is not None else nullcontext():
+                result = await manager.handle_call(call)
         except (ApprovalRequired, CallDeferred) as exc:
             raise UserError(
                 f'Tool {tool_name!r} of the MCP server {self.server!r} needs `{type(exc).__name__}`, and no '
@@ -296,8 +297,6 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             raise ModelRetry(retry.model_response_str(wrap_if_error=False)) from exc
         except ToolFailedError as exc:
             raise ToolFailed(exc.tool_failed.model_response_str(wrap_if_error=False)) from exc
-        finally:
-            pending.release_all()
         if isinstance(result, ToolDenied):
             raise ToolFailed(result.message)
         return result
@@ -456,57 +455,25 @@ def _add_folded(folded: dict[str, ToolsetTool[AgentDepsT]], name: str, tool: Too
     folded[name] = tool
 
 
-def _reserve_inner_call(ctx: RunContext[Any]) -> int:
-    """Check `tool_calls_limit` for the server call before it runs, and count it as pending; returns what to release.
+def _reserve_inner_call(ctx: RunContext[Any], call: ToolCallPart) -> ToolCallReservation | None:
+    """Check `tool_calls_limit` for the server call `call` before it runs, and reserve it until it's counted.
 
-    The server call and the bridge call each count once they succeed, as `run_code` and the calls its code makes do,
-    so the check is for both. Counting both as pending keeps bridge calls started together from all passing it.
+    The server call and the bridge call each count once they succeed, as `run_code` and the calls its code makes do.
+    The bridge call is already reserved with the rest of its batch, so the check adds the server call to every call
+    that's counted or reserved against the run's usage. The reservation keeps bridge calls started together, and runs
+    sharing the usage, from all passing it, without changing the usage the run reports.
 
     Raises:
-        UsageLimitExceeded: the server call and the bridge call would exceed `tool_calls_limit`.
+        UsageLimitExceeded: the server call would exceed `tool_calls_limit`.
     """
     usage_limits = ctx.usage_limits
     if usage_limits is None or usage_limits.tool_calls_limit is None:
-        return 0
-    usage_limits.check_before_tool_call(replace(ctx.usage, tool_calls=ctx.usage.tool_calls + 2))
-    # usage-attribution: a temporary pending-call reservation, released by the caller
-    ctx.usage.tool_calls += 2
-    return 2
-
-
-@dataclass
-class _PendingCalls:
-    """The calls `_reserve_inner_call` counted ahead in `usage.tool_calls`, until each counts for real or is released."""
-
-    usage: RunUsage
-    count: int
-
-    def release_one(self) -> None:
-        if self.count:
-            self.usage.tool_calls -= 1
-            self.count -= 1
-
-    def release_all(self) -> None:
-        self.usage.tool_calls -= self.count
-        self.count = 0
-
-
-@dataclass
-class _CountOnReturn(WrapperToolset[AgentDepsT]):
-    """The server's tools, giving back the server call's reserved place once it returns.
-
-    The tool manager counts a server call that returned before it runs its `after_tool_execute` hooks, so the
-    reservation goes then too: otherwise a bridge call started meanwhile sees the server call counted twice.
-    """
-
-    pending: _PendingCalls
-
-    async def call_tool(
-        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
-    ) -> Any:
-        result = await super().call_tool(name, tool_args, ctx, tool)
-        self.pending.release_one()
-        return result
+        return None
+    usage = ctx.usage
+    usage_limits.check_before_tool_call(replace(usage, tool_calls=usage.tool_calls + reserved_tool_calls(usage) + 1))
+    reservation = ToolCallReservation(usage)
+    reservation.hold([call])
+    return reservation
 
 
 @dataclass

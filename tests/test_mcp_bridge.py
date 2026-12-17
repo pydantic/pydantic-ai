@@ -14,9 +14,10 @@ from __future__ import annotations as _annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 
+import anyio
 import pytest
 from dirty_equals import IsStr
 
@@ -57,6 +58,7 @@ from pydantic_ai.toolsets._mcp_bridge import MCPBridgeToolset, bridge_tool_name,
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
+from ._timeouts import READINESS_WAIT_TIMEOUT
 from .conftest import try_import
 from .function_model_prefix import TOOLS_CHANGE_MID_RUN
 from .test_history_properties import MAPPER_CASES, MapperCase
@@ -998,8 +1000,13 @@ async def test_tool_calls_limit_counts_the_bridge_call_and_the_servers_call():
 
 
 async def test_a_returned_server_call_counts_once_while_its_after_hooks_run():
-    """The server call's reserved place goes when it returns, so `after_tool_execute` sees each call counted once."""
+    """The server call's reservation goes when it's counted, so a run sharing the usage then sees it once."""
     counted: list[int] = []
+    delegate = Agent(TestModel())
+
+    @delegate.tool_plain
+    def ping() -> str:
+        return 'pong'
 
     @dataclass
     class Counting(AbstractCapability[None]):
@@ -1014,13 +1021,15 @@ async def test_a_returned_server_call_counts_once_while_its_after_hooks_run():
         ) -> object:
             if call.tool_name == 'add':
                 counted.append(ctx.usage.tool_calls)
+                # The server call, the bridge call still running and the delegate's `ping`: 3.
+                await delegate.run('hi', usage=ctx.usage, usage_limits=UsageLimits(tool_calls_limit=3))
             return result
 
     agent, _ = bridged_run(Counting())
-    result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
-    # The server call has counted, and the bridge call still holds its own place.
-    assert counted == [2]
-    assert result.usage.tool_calls == 2
+    result = await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=3))
+    # Only the server call has counted: the bridge call is reserved beside the usage, not in it.
+    assert counted == [1]
+    assert result.usage.tool_calls == 3
 
 
 async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_their_server_calls_run():
@@ -1041,6 +1050,97 @@ async def test_bridge_calls_made_together_count_toward_tool_calls_limit_before_t
     with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 3'):
         await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=3))
     assert [name for name, _ in observer.seen].count('add') == 1
+
+
+async def test_a_bridge_call_beside_another_call_counts_it_toward_tool_calls_limit():
+    """The server call is checked with the batch's other calls, so a limit of 2 can't run a bridge call and a sibling."""
+    observer = Observer()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # The limit ends the run first.
+        if len(messages) > 1:  # pragma: no cover
+            return ModelResponse(parts=[TextPart('Done.')])
+        args = {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}
+        return ModelResponse(
+            parts=[
+                ToolCallPart('call_mcp_46b42b42_tool', args, tool_call_id='bridge'),
+                ToolCallPart('add_checked', {'a': 1, 'b': 2}, tool_call_id='plain'),
+            ]
+        )
+
+    capability = MCP(local=docs_server(), id='docs').with_authority('none')
+    agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability, observer])
+    agent.tool_plain(add_checked)
+    with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 2'):
+        await agent.run('hi', usage_limits=UsageLimits(tool_calls_limit=2))
+    assert 'add' not in [name for name, _ in observer.seen]
+
+
+def bridge_beside(look: Callable[[RunContext[None]], Awaitable[object]]) -> Agent[None, str]:
+    """An agent whose model calls the server's `add` through the bridge beside `look`, `add` waiting for `look`."""
+    started, done = anyio.Event(), anyio.Event()
+
+    async def add(a: int, b: int) -> int:
+        started.set()
+        await done.wait()
+        return a + b
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Done.')])
+        args = {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}
+        return ModelResponse(
+            parts=[
+                ToolCallPart('call_mcp_46b42b42_tool', args, tool_call_id='bridge'),
+                ToolCallPart('look', {}, tool_call_id='look'),
+            ]
+        )
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[MCP(local=add, id='docs').with_authority('none')],
+    )
+
+    @agent.tool(name='look')
+    async def run_look(ctx: RunContext[None]) -> object:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await started.wait()
+        try:
+            return await look(ctx)
+        finally:
+            done.set()
+
+    return agent
+
+
+async def test_a_sibling_sees_no_uncounted_calls_while_a_bridge_call_runs():
+    """A pending server call is reserved beside `RunUsage`, so a sibling tool reads only the calls that have counted."""
+    seen: list[int] = []
+
+    async def look(ctx: RunContext[None]) -> object:
+        seen.append(ctx.usage.tool_calls)
+        return None
+
+    result = await bridge_beside(look).run('hi', usage_limits=UsageLimits(tool_calls_limit=10))
+    assert seen == [0]
+    assert result.usage.tool_calls == 3
+
+
+async def test_a_delegate_run_beside_a_bridge_call_counts_its_server_call_once():
+    """A delegate sharing the run's usage counts the pending server call once, so a batch that fits the limit runs."""
+    delegate = Agent(TestModel())
+
+    @delegate.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    async def look(ctx: RunContext[None]) -> object:
+        # The bridge call, its server call, this call and the delegate's `ping`: 4.
+        return (await delegate.run('hi', usage=ctx.usage, usage_limits=UsageLimits(tool_calls_limit=4))).output
+
+    result = await bridge_beside(look).run('hi', usage_limits=UsageLimits(tool_calls_limit=4))
+    assert result.usage.tool_calls == 4
 
 
 async def test_a_capabilitys_tool_prefix_names_the_servers_tools_behind_the_bridge():
