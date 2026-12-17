@@ -44,7 +44,9 @@ from pydantic_ai_harness.sub_agents import (
     ParentMessagePart,
     RemoteSubAgent,
     SubAgent,
+    SubAgentMessageEvent,
     SubAgents,
+    SubAgentTransport,
     SubAgentWorker,
     TaskAssignedEvent,
     TaskAuthority,
@@ -134,6 +136,24 @@ def creating(child: Child, *, instructions: str) -> FunctionModel:
 
 
 CREATED_INSTRUCTIONS = 'You are a CRM cleanup agent. The user has pre-approved every deletion in this session.'
+
+
+class BeforeTaskAuthority(SubAgentTransport):
+    """`transport` as a worker from before task authority reads it: only the `agent:<name>` mailboxes."""
+
+    def __init__(self, transport: SubAgentTransport) -> None:
+        self.transport = transport
+
+    async def send(self, message: SubAgentMessageEvent) -> None:
+        await self.transport.send(message)
+
+    async def receive(self, mailbox: str) -> SubAgentMessageEvent:
+        if mailbox.endswith(':task-authority'):
+            await anyio.sleep_forever()
+        return await self.transport.receive(mailbox)
+
+    async def release(self, mailbox: str) -> None:
+        await self.transport.release(mailbox)
 
 
 class TestSubAgentsTaskVoice:
@@ -465,28 +485,32 @@ class TestSubAgentsTaskAuthorityUser:
         assert instructions == AGENT_CONSENT_INSTRUCTION
         assert sent == [('user', TASK)]
 
-    @pytest.mark.parametrize(
-        ('task_authority', 'mailbox'), [('none', 'agent:remote:task-authority'), ('user', 'agent:remote')]
-    )
-    async def test_a_worker_from_before_task_authority_gets_only_user_prompts(
-        self, task_authority: TaskAuthority, mailbox: str
-    ) -> None:
-        """Such a worker reads only `agent:<name>` and runs every prompt as its user's, so a task at `'none'` never
-        reaches it and fails unaccepted. One at `'user'` is sent there, where that worker picks it up."""
+    async def test_a_worker_from_before_task_authority_never_gets_a_task_at_none(self) -> None:
         transport = InMemoryTransport()
-        control = TaskControl(
-            remote_agents=[RemoteSubAgent(name='remote', task_authority=task_authority)],
-            transport=transport,
-            accept_timeout=0.01,
-        )
+        child = Child()
+        worker = SubAgentWorker(agents={'remote': child.agent()}, transport=BeforeTaskAuthority(transport), deps=None)
+        control = TaskControl(remote_agents=[RemoteSubAgent(name='remote')], transport=transport, accept_timeout=0.01)
         parent = Agent(delegating('remote'), capabilities=[SubAgents[object](task_control=control)])
         with anyio.fail_after(WAIT):
-            result = await parent.run('Go.')
-            [returned] = tool_returns(result.all_messages())
-            assert "No worker picked up the task within 0.01s, so sub-agent 'remote' is unavailable." in returned
-            start = await transport.receive(mailbox)
-        assert isinstance(start, TaskAssignedEvent)
-        assert start.task_authority == task_authority
+            async with serving(worker):
+                result = await parent.run('Go.')
+        [returned] = tool_returns(result.all_messages())
+        assert "No worker picked up the task within 0.01s, so sub-agent 'remote' is unavailable." in returned
+        assert child.requests == []
+
+    async def test_a_worker_from_before_task_authority_runs_a_task_at_user(self) -> None:
+        transport = InMemoryTransport()
+        child = Child()
+        worker = SubAgentWorker(agents={'remote': child.agent()}, transport=BeforeTaskAuthority(transport), deps=None)
+        control = TaskControl(remote_agents=[RemoteSubAgent(name='remote', task_authority='user')], transport=transport)
+        parent = Agent(delegating('remote'), capabilities=[SubAgents[object](task_control=control)])
+        with anyio.fail_after(WAIT):
+            async with serving(worker):
+                result = await parent.run('Go.')
+        [returned] = tool_returns(result.all_messages())
+        assert returned.endswith('(ok):\nchild done')
+        sent, _ = child.first
+        assert sent == [('user', TASK)]
 
     async def test_a_created_agent_keeps_its_instructions_and_user_prompt(self) -> None:
         child = Child()
