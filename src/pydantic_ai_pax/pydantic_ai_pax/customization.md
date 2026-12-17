@@ -39,7 +39,8 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   parameter, `Plugin[MySettings]`, and read self.settings.
 - Offer a settings menu: return SettingsMenu(source=ModelFieldSource(self.host, MySettings,
   title=..., rows=...), actions=...) from settings_menu() (subclass for custom rows); actions
-  ask via Dialogs (choose, text, confirm, wait). Declare menus with settings_menu(); overriding configure() is deprecated.
+  ask via Dialogs (choose, text, confirm, wait). Pass on_open/on_close to run code as the menu
+  opens and closes; overriding configure() is deprecated.
 - Use a custom model/provider: return ModelProvider(prefix=..., resolve=...,
   models=...) from get_model_providers, where resolve returns a Pydantic AI
   Model, or supply a Pydantic AI Agent to chat from a Python launcher.
