@@ -354,12 +354,28 @@ class TestEgressRouting:
     async def test_an_unreachable_proxy_fails_closed(self) -> None:
         """With the proxy down the request fails, though the origin is reachable directly."""
         async with proxied_origin() as (_, origin):
-            with pytest.raises(httpx2.RequestError, match='All connection attempts failed'):
+            with pytest.raises(httpx2.RequestError) as exc_info:
                 await download_under_egress(
                     f'http://127.0.0.1:{origin.port}/hello', 'http://127.0.0.1:1', allow_local=True
                 )
 
+        assert isinstance(exc_info.value.__cause__, httpx2.ConnectError)
         assert origin.hits == []
+
+    async def test_a_failure_on_the_proxy_hop_names_neither_the_proxy_nor_its_credentials(self) -> None:
+        """Any download under `Egress`, not only `WebFetch`'s, raises an error that leaves the proxy out of its message.
+
+        Its message can reach whoever is shown the run's errors, such as a UI client, and a proxy URL can carry a
+        credential; the original error stays its cause, for the application's own logs.
+        """
+        with pytest.raises(httpx2.RequestError) as exc_info:
+            await download_under_egress(
+                'http://origin.internal/hello', EgressProxy('http://gate-user:gate-pass@127.0.0.1:1/route?key=k')
+            )
+
+        message = str(exc_info.value)
+        assert message == 'The request through the egress proxy failed.'
+        assert exc_info.value.__cause__ is not None
 
     async def test_a_refusing_proxy_fails_closed(self) -> None:
         """A refused `CONNECT` is an error, and nothing is fetched directly afterwards."""
@@ -565,9 +581,9 @@ class TestEgressRouting:
         assert networks == [Network(proxy=EgressProxy('http://127.0.0.1:4750')) if egress else Network()]
 
     async def test_a_proxy_failure_does_not_name_the_proxy_to_the_model(self) -> None:
-        """The error a model reads says the proxy request failed, and leaves out the proxy's address and headers."""
+        """The error a model reads says the request through the proxy failed, and leaves out its address and headers."""
         agent = Agent(
-            calls_then_replies('web_fetch', {'url': 'http://origin.internal/hello'}),
+            calls_then_replies('web_fetch', {'url': 'https://origin.internal/hello'}),
             capabilities=[
                 Egress(EgressProxy('http://127.0.0.1:1', headers={'X-Custom-Gate': 'gate-token'})),
                 WebFetch(native=False, local=True),
@@ -576,7 +592,7 @@ class TestEgressRouting:
         result = await agent.run('fetch it')
 
         assert retry_messages(result.all_messages()) == [
-            'Failed to fetch http://origin.internal/hello: proxy request failed'
+            'Failed to fetch https://origin.internal/hello: The request through the egress proxy failed.'
         ]
 
     async def test_without_egress_the_fetch_error_keeps_its_text(self) -> None:
@@ -589,7 +605,7 @@ class TestEgressRouting:
 
         (message,) = retry_messages(result.all_messages())
         assert message.startswith('Failed to fetch http://127.0.0.1:1/hello: ')
-        assert 'proxy request failed' not in message
+        assert 'egress proxy' not in message
         assert 'All connection attempts failed' in message
 
 
@@ -768,10 +784,11 @@ class TestEgressProxy:
         """Under the default `verify=True` a self-signed proxy fails the TLS handshake, and nothing is fetched."""
         _, server_context = self_signed_loopback_tls(tmp_path)
         async with proxied_origin(proxy_ssl_context=server_context) as (proxy, origin):
-            with pytest.raises(httpx2.RequestError, match='CERTIFICATE_VERIFY_FAILED') as exc_info:
+            with pytest.raises(httpx2.RequestError, match='through the egress proxy failed') as exc_info:
                 await download_under_egress('http://origin.internal/hello', EgressProxy(proxy.url))
 
-        assert isinstance(exc_info.value.__cause__, httpx2.ConnectError)
+        assert isinstance(cause := exc_info.value.__cause__, httpx2.ConnectError)
+        assert 'CERTIFICATE_VERIFY_FAILED' in str(cause)
         assert proxy.requests == []
         assert origin.hits == []
 

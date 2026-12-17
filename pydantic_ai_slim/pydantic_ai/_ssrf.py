@@ -206,11 +206,19 @@ def _compatible_request_error(error: httpx2.RequestError) -> Exception:
     return _CompatibleRequestError(str(error), request=error.request)
 
 
-async def _send_request(client: httpx2.AsyncClient, request: httpx2.Request) -> httpx2.Response:
+async def _send_request(client: httpx2.AsyncClient, request: httpx2.Request, *, proxied: bool) -> httpx2.Response:
     try:
         return await client.send(request, follow_redirects=False, stream=True)
     except httpx2.RequestError as e:
+        if proxied and not isinstance(e, httpx2.ProxyError):
+            # A connection or TLS failure on the hop to the egress proxy can name the proxy's host, and the message
+            # reaches whoever is shown the run's errors. A `ProxyError` carries only the proxy's answer, such as its
+            # status line, so it keeps its message. The original stays the cause.
+            raise _CompatibleRequestError(_PROXIED_REQUEST_FAILED, request=e.request) from e
         raise _compatible_request_error(e) from e
+
+
+_PROXIED_REQUEST_FAILED = 'The request through the egress proxy failed.'
 
 
 async def _read_body(response: httpx2.Response) -> None:
@@ -910,7 +918,7 @@ async def safe_download(
             )
 
             request = client.build_request('GET', request_url, headers=request_headers, extensions=extensions)
-            response = await _send_request(client, request)
+            response = await _send_request(client, request, proxied=proxy is not None)
 
             # Store response cookies using the original hostname, then remove the
             # unsafe copies HTTPX automatically stored against the resolved IP.

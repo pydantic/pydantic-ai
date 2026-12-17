@@ -20,7 +20,6 @@ import httpx2
 from anyio.lowlevel import RunVar
 from typing_extensions import TypedDict
 
-from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai._ssrf import OutgoingRequest, PerRequestHeadersFunc, safe_download
 from pydantic_ai._utils import is_text_like_media_type, run_in_executor
 from pydantic_ai.exceptions import ModelRetry
@@ -181,7 +180,7 @@ class WebFetchLocalTool:
         # act on. `InvalidURL` (an IDNA hostname httpx2 rejects, say) subclasses neither `ValueError`
         # nor `HTTPError`, so it needs naming separately.
         except (ValueError, httpx2.InvalidURL, httpx2.HTTPStatusError, httpx2.RequestError) as e:
-            raise ModelRetry(_fetch_error_message(url, e)) from e
+            raise ModelRetry(f'Failed to fetch {url}: {redact_echoed_header_value(str(e))}') from e
 
         media_type = response.headers.get('content-type', '')
         media_type = media_type.split(';')[0].strip().lower()
@@ -232,14 +231,6 @@ class WebFetchLocalTool:
             content = content[: self.max_content_length] + '\n\n[Content truncated]'
 
         return WebFetchResult(url=url, title=title, content=content)
-
-
-def _fetch_error_message(url: str, exc: Exception) -> str:
-    """The error the model reads, which leaves out what a failure on the proxy hop can name: the proxy's address."""
-    run_context = get_current_run_context()
-    if isinstance(exc, httpx2.RequestError) and run_context is not None and run_context.network.proxy is not None:
-        return f'Failed to fetch {url}: proxy request failed'
-    return f'Failed to fetch {url}: {redact_echoed_header_value(str(exc))}'
 
 
 def _decode_text(response: httpx2.Response) -> str:
