@@ -114,6 +114,10 @@ ROLE_SITES: dict[Site, str] = {
         'the same fixed no-output feedback, `<system>`-tagged user text in the standing run '
         '(`_retry_feedback_speaks_for_the_harness`)'
     ),
+    (CORE + 'models/__init__.py', '_with_plain_state_statements', SYSTEM_PART): (
+        "the same text an 'operator' statement of state rendered in system voice (`_render_state_part`), returned "
+        'as the public part type once `prepare_messages` no longer needs its private mark; never raised'
+    ),
     (CORE + 'models/__init__.py', '_wrapped_system_prompt', SYSTEM_FRAME): (
         'degrades a mid-conversation `SystemPromptPart` to `<system>`-tagged user text on a model without inline '
         'system messages; same text and authority as the part, never raised'
@@ -265,7 +269,7 @@ ROLE_SITES: dict[Site, str] = {
         "the framework's note about a lookalike (`lookalike_frame_note`): it names the source, tool or capability, and "
         "doesn't carry the lookalike's text"
     ),
-    (CORE + 'models/__init__.py', 'Model._note_lookalike_frames', SYSTEM_PART): (
+    (CORE + 'models/__init__.py', 'Model._insert_inline_announcement', SYSTEM_PART): (
         "the framework's own announcement (`lookalike_note_announcement`), a fixed line that quotes no one"
     ),
     (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._responses_text_config', ROLE_LITERAL): (

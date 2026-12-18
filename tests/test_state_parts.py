@@ -3753,6 +3753,44 @@ async def test_every_adapter_sends_state_statements_in_the_channel_of_their_auth
             assert 'pyai:context' not in json.dumps(body.system)
 
 
+_ANNOUNCEMENT_OPENING = 'Mid-conversation system messages from the application'
+"""How the announcement opens on a model without inline system messages."""
+
+
+@pytest.mark.parametrize('authority', ['user', 'operator'])
+@pytest.mark.parametrize(
+    'case',
+    [pytest.param(case, id=case.id, marks=case.marks) for case in MAPPER_CASES if case.id not in _INLINE_SYSTEM_CASES],
+)
+async def test_a_first_statement_of_state_mid_conversation_leaves_the_system_prompt_alone(
+    case: MapperCase, authority: Authority
+):
+    """State that first appears mid-conversation doesn't move the cached prefix by adding the announcement to the system prompt.
+
+    On a model without inline system messages, the announcement of what `<system>` blocks mean otherwise joins the
+    system prompt at the first request that needs it. For state, it goes in the user turn ahead of the statement
+    instead, and stays there on later requests. Where something else needs it too, it's sent once.
+    """
+    source = OperatorSource() if authority == 'operator' else UserSource()
+    opening: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('Be brief.'), UserPromptPart('One')]),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    statement = StatePart(key='cart', content='honey', source=source)
+    stated = [*opening, ModelRequest(parts=[UserPromptPart('Two'), statement])]
+    later = [*stated, ModelResponse(parts=[TextPart('Done.')]), ModelRequest(parts=[UserPromptPart('Three')])]
+
+    before, after, then = [await case.body(history) for history in (opening, stated, later)]
+    assert after.system == before.system == then.system
+    assert case.wire(after.messages)[0] == case.wire(before.messages)[0]
+    assert json.dumps(after.messages).count(_ANNOUNCEMENT_OPENING) == 1
+    assert case.wire(then.messages)[: len(case.wire(after.messages))] == case.wire(after.messages)
+
+    changed = [*opening, ModelRequest(parts=[UserPromptPart('Two'), statement, SystemPromptPart('Be kind.')])]
+    both = await case.body(changed)
+    assert json.dumps([both.system, both.messages]).count(_ANNOUNCEMENT_OPENING) == 1
+
+
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id, marks=case.marks) for case in MAPPER_CASES])
 async def test_operator_state_goes_out_in_the_same_channel_and_framing_as_an_instruction_change(case: MapperCase):
     """An operator statement takes the route an appended instruction change takes on every adapter's wire.
