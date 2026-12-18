@@ -67,7 +67,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/pr [confirm\|TITLE]` | Show a pull request the model drafts; `confirm`, or a `TITLE` of your own, pushes the branch and opens it with `gh` |
 | `/update [now]` | Show whether a newer Pax is out on `updates.channel`, with **Update…** to install it; `/update now` installs at once and restarts |
 | `/reload` | Reload Pax's own code without restarting |
-| `/exit` | Quit, listing queued input and unread steering, which are not saved; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
+| `/exit` | Quit, listing unsaved queued input; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
 | `/SKILL-NAME [ARGS]` | Send an Agent Skill as your next prompt |
 | `!COMMAND` | Run a shell command, in the sandbox in a `/workspace` conversation; the command and output are saved for the next prompt |
 | `!!COMMAND` | Give an interactive program the whole terminal, on this machine only; only its exit status is saved |
@@ -117,7 +117,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `input.keyboard_labels` | `neutral` | User-only keyboard labels: `neutral`, `mac`, or `pc`. Neutral navigation hints include compact Mac alternatives. Labels describe your keyboard, independently of the server OS or terminal transport. |
 | `input.question_submit` | `ask` | User-only interaction preference: `ask`, `answer`, or `follow-up`. Never grants tool approval. |
 | `input.questions` | `picker` | User-only: where questions and tool approvals wait. `picker` takes the keys as each one arrives; opt-in `composer` keeps your draft and keys, and the question binding (F2 by default) reviews them. |
-| `input.busy_delivery` | `after-turn` | User-only busy composer delivery: `after-turn` or opt-in `next-checkpoint`. The queue binding (F4 by default) inspects/changes it. |
+| `input.busy_delivery` | `next-checkpoint` | User-only busy composer delivery: `next-checkpoint` steers Enter into the running turn and the steer key (Alt+Enter) queues after the turn; `after-turn` swaps the two. The queue binding (F4 by default) inspects/changes it. |
 | `display.thinking` | `true` | Show the model's thinking as it streams. |
 | `display.task_models` | `true` | Name the model each sub-agent runs on in its start row, which waits for the child to report it. Off, the row prints at once without it. |
 | `display.theme` | `default` | Keep Pax colours, readable on light and dark terminals, or select a bundled Termflow palette with /theme. |
@@ -161,12 +161,14 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 |---|---|
 | Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Shell commands the agent runs do not see them. |
 | `PAX_MODEL` | The model for every turn, above saved and project settings, below `-m` (falls back to `CLAI_MODEL`) |
-| `PAX_NO_SPLASH` | Any non-empty value, even `0`, skips the animated startup splash (falls back to `CLAI_NO_SPLASH`) |
+| `PAX_NO_SPLASH` | Any non-empty value, even `0`, skips the animated startup splash (falls back to `CLAI_NO_SPLASH`); set it in your environment, as the splash starts before a `.env` loads |
 | `NO_COLOR` | Also skips the splash |
 | `PAX_BLEEDING_URL` | Where the `main` update channel looks for builds; see [Updating](#updating) (falls back to `CLAI_BLEEDING_URL`) |
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
-| `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`); an empty or relative value is ignored |
-| `XDG_STATE_HOME` | When absolute, moves Pax's state, such as workspaces, to `$XDG_STATE_HOME/pydantic-ai-pax/` (default `~/.local/state/pydantic-ai-pax/`) |
+| `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`); an empty or relative value is ignored; a `.env` cannot set it |
+| `XDG_STATE_HOME` | When absolute, moves Pax's state, such as workspaces, to `$XDG_STATE_HOME/pydantic-ai-pax/` (default `~/.local/state/pydantic-ai-pax/`); a `.env` cannot set it |
+| `CHROME_PATH` | The Chrome or Chromium binary the `cdp_browser` plugin launches when its `chrome_path` setting is blank; a `.env` cannot set it |
+| `LOGFIRE_BASE_URL` | The Logfire endpoint the `observability` plugin sends to when no destination is saved; a `.env` cannot set it |
 | `PAX_KUBERNETES_WARM_POOL`, `PAX_KUBERNETES_NAMESPACE` | The warm pool and namespace of the `kubernetes` sandbox, when not saved in `/keys`; see [Sandboxes](#sandboxes-workspace) (fall back to `CLAI_KUBERNETES_*`) |
 | `VISUAL`, `EDITOR` | The editor `/system-prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
 | `BROWSER` | The command sign-ins open their page with, instead of the system's browser, as Python's [`webbrowser`](https://docs.python.org/3/library/webbrowser.html) reads it. On Windows, sign-ins Pax opens itself, such as Logfire's, take a program named without a folder, such as `firefox` or `C:firefox`, from absolute `PATH` directories other than Pax's working directory, and try only the first browser: Pax shows the link if that fails. An MCP server or plugin sign-in through FastMCP starts it without that lookup, and stops when any browser `webbrowser` could try is a program named without a folder, such as `firefox` or `C:firefox`, and its file is in the folder Pax runs in |
@@ -224,7 +226,7 @@ From a source checkout, launch with `uv run --package pydantic-ai-pax pax`.
 
 For API-key providers, export the provider's API key before starting, or put it in
 a `.env` in the launch directory. See [Environment variables](#environment-variables)
-for discovery, precedence, and trust requirements.
+for discovery, precedence, and when it loads.
 Codex uses subscription OAuth instead, not `OPENAI_API_KEY`. The default Coder
 can read and modify files and execute commands with your user permissions. Run it
 in a workspace you trust. Pax does not add a sandbox or approval layer.
@@ -596,21 +598,47 @@ saves nothing; in the terminal, the menu shows the reason and stays open.
 
 ### Environment variables
 
-Pax trusts the launch directory and its parents for automatic dotenv loading.
-A `.env` can change provider endpoints while reusing your exported API keys, and
-alter how tool subprocesses execute. Set `PYTHON_DOTENV_DISABLED=1` in your
-environment before launching Pax in an untrusted directory.
+A `.env` in the launch directory is Pax's own configuration, such as provider API keys for its models
+and `PAX_MODEL`. Pax loads it once with `python-dotenv`, from the launch directory only: a parent
+directory's `.env` is never read, nor is one in the directory `--worktree`, `--resume` or `/update`
+moves the session to. To use another `.env`, source it in your shell before starting Pax. Missing
+files, named pipes and `PYTHON_DOTENV_DISABLED` leave it unloaded. Unreadable or non-UTF-8 files are
+skipped with a diagnostic on stderr.
 
-Pax loads the nearest `.env` file at startup using `python-dotenv`, before reading
-settings or importing agents and plugins. It searches the launch directory first,
-then its parents, and loads only the first file found. The search is not limited
-to Git repository boundaries. With `--worktree`, loading happens before switching
-directories. Missing files and named pipes are ignored. Unreadable or non-UTF-8
-files are skipped with a diagnostic on stderr.
+Pax loads it only when the launch directory is trusted, as other apps load a `.env` from the folder
+they start in, whatever the session's workspace is (on your machine, in a sandbox, remote, or none,
+as for `pax config`). The launch directory's trust decision is kept, inside a Git repository, for
+its main checkout:
 
-Use `.env` for provider API keys and settings such as `PAX_MODEL` or
-`PAX_NO_SPLASH`. Existing environment variables take precedence, including empty
-values. Keep `.env` files containing credentials out of version control. For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher. Names match in any case. When a `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
+- saved as trusted (see `/trust`): the `.env` loads at startup, before Pax reads settings, imports
+  agents and plugins, or starts a model;
+- not decided yet: when the session's trust question is about the same folder or repository, it
+  names the variables the `.env` sets (names only, never values, and none from a `.env` that is a
+  link), and the `.env` loads right after your **Yes**. A value that is read at startup, such as
+  `PAX_MODEL`, then applies from the next start. After **No**, or when you dismiss the question, it
+  stays unloaded, with a notice. When the question is about another folder, or none is asked, it
+  stays unloaded, with a notice;
+- saved as not trusted: the `.env` stays unloaded, with a notice that `/trust` changes it.
+
+Only the terminal session asks. A headless run (`pax -p`), `pax --web`, `pax acp`, `pax config`,
+`pax plugins`, `--login`, `pax update` and a run without a terminal have nobody to ask, so there an
+undecided launch directory's `.env` stays unloaded, with the notice.
+
+In your home folder or the filesystem root, no trust decision is saved (see [Folder trust](#folder-trust)),
+so a `.env` there loads only after a **Yes** at the trust question of a terminal session started
+there, never in the runs above nor through `/trust`, and the notice says so. To have those variables everywhere, set them in your environment, for
+example by sourcing the `.env` in your shell's startup file.
+
+The trust decision, and where Pax keeps its settings and state, are read before the `.env` loads. A
+`.env` never moves Pax's own folders, picks its browser or sets its telemetry endpoint: values it sets for
+`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH` and
+`LOGFIRE_BASE_URL` are ignored, with a notice on stderr. Set them in your environment instead. `PAX_NO_SPLASH` is read before the `.env` loads, too.
+
+Existing environment variables take precedence, including empty values, and
+`PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out
+of version control.
+
+For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher, even when the launch directory is trusted. Names match in any case. When a trusted `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
 
 - `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, and `HOMEPATH`, which the plugin folder follows
 - `LOGFIRE_*` (including `LOGFIRE_TOKEN`), `OTEL_EXPORTER_*`, `AWS_ENDPOINT_URL*`, and any name ending in `_URL`, `_API_BASE`, or `_ENDPOINT`, such as `OPENAI_BASE_URL` or `PAX_BLEEDING_URL`, which choose where telemetry, model requests and downloads go, and the credentials they carry
@@ -956,14 +984,15 @@ command shows completion suggestions. Press Tab to pick a suggestion; Up/down
 then move through the suggestions. Editing recalled text keeps the walk when it
 protects a nonempty original draft; otherwise editing ends the walk (see
 [Input history](#input-history)). Esc closes the suggestions, and Tab brings them back.
-Enter submits a prompt when idle and queues a separate follow-up turn when busy.
-To steer the active run instead, press Alt+M (Option+M if your terminal
-[sends Option as Alt](#option-keys-on-macos)) or
-Alt+Enter (Option+Enter; Ctrl+Enter on [Windows](#windows-terminal)). With a typed
-draft, this immediately shows the message in the transcript and enqueues it for
-the run's next model request. It does not interrupt the current response or
-cancel in-flight tools. Messages already queued stay queued. With an empty
-draft, it sends the oldest queued follow-up instead. Each press sends one
+Enter submits a prompt when idle. While a turn runs, Enter steers the message into
+it (see [Prompt area](#prompt-area)): the message shows in the transcript at once and
+the run reads it at its next model request. It does not interrupt the current response or
+cancel in-flight tools, and messages already queued stay queued. To queue a separate
+follow-up turn after the current one instead, press the steer key: Alt+Enter
+(Option+Enter; Ctrl+Enter on [Windows](#windows-terminal)), or Alt+M (Option+M if your terminal
+[sends Option as Alt](#option-keys-on-macos)). With `input.busy_delivery=after-turn`
+the two swap: Enter queues after the turn and the steer key steers. With an empty
+draft, the steer key sends the oldest queued follow-up to the run instead. Each press sends one
 message. Slash commands, `!` shell commands, and exit signals are never steered.
 A draft that cannot steer, including any draft while idle, is taken as if you
 pressed Enter. A queued message that cannot steer stays queued and is not
@@ -981,8 +1010,8 @@ Use Ctrl+J there, or a terminal that supports modified-key reporting, such as
 Kitty or xterm. Pax enables xterm and Kitty keyboard reporting only while the
 editor is active and releases it for menus and on exit.
 Ctrl+R searches history; Enter accepts a search
-result without submitting it. Ctrl+D exits when the draft is empty; as with `/exit`, queued messages and steering the
-model has not read are not saved, and Pax lists them as it quits. Ctrl+C at
+result without submitting it. Ctrl+D exits when the draft is empty; as with `/exit`, Pax lists unsaved queued messages
+as it quits. It reports undelivered steering when the turn ends, before any queued prompt starts. Ctrl+C at
 input clears the line; during a run it cancels the turn and returns to input. No cancelled run is automatically retried.
 
 ## Models and accounts
@@ -1853,10 +1882,11 @@ Holding Shift (Option in iTerm2) still uses the terminal's own selection in most
 terminals. On exit, Pax prints the retained
 transcript into native terminal scrollback, without output cleared by Ctrl+L. Typing updates the draft row; a
 nonblinking highlighted cell marks the cursor. Full-screen menus temporarily hide it along
-with the editor. By default, Enter submits a message to an in-memory queue.
-Pending text appears above the editor as `Follow-up:` previews, with queued
-slash commands labeled `Command:`; in next-checkpoint mode they read
-`Follow-up (after turn):` and `Command (after turn):`. Previews are shown in
+with the editor. While a turn runs, Enter steers a message into it (described below), and
+slash commands, `!` lines, and the steer key's follow-ups go to an in-memory queue.
+Pending text appears above the editor as `Follow-up (after turn):` previews, with queued
+slash commands labeled `Command (after turn):`; with `input.busy_delivery=after-turn` they read
+`Follow-up:` and `Command:`. Previews are shown in
 execution order and disappear as each submission starts. A queued `/compact` or
 `/auto-compact VALUE` goes ahead of the prompts queued since the last command, so they
 run on the compacted context, but stays behind earlier commands. An edit that turns a
@@ -1869,51 +1899,47 @@ the number waiting when the `queued` footer field is visible, excluding the entr
 Up/Down chooses an entry; `e` edits, `d` removes, `s` steers, and Esc closes without
 interrupting. Any other key closes the panel and acts as it would without it, so typing keeps its letters. Edit shows **Editing - won't send while you edit it**.
 The held entry cannot run and keeps its reserved ordering slot. The send key
-**Save/requeue** returns it to that slot in after-turn mode. In next-checkpoint
-mode, the send key opens **Choose delivery**, described below. Esc, **Stop editing**,
+**Save/requeue** returns it to that slot. Esc, **Stop editing**,
 restores the original entry unchanged, unless you cleared it to remove it.
-The steer key explicitly sends eligible text to the active run. If no run accepts
-it, after-turn mode sends/queues it as usual; next-checkpoint mode asks instead.
+The steer key explicitly sends eligible edited text to the active run. If the run
+refuses it, the entry goes back to its slot with the reason in the footer.
 Saving or stopping the edit restores your earlier composer, including cursor and undo history. An entry
 that has already run cannot be removed or steered accidentally in its place.
 Up also recalls queued messages (see Up/down above). Control bytes in completion-derived
 text are escaped in previews and prompt echoes; the submitted text is unchanged.
 
-With the default `input.busy_delivery=after-turn`, messages and slash commands
-run in submission order after the current turn and cleanup finish; queued
-entries do not steer the active turn. After an interrupted turn, consecutive
-plain queued prompts go into one turn as separate user parts; the batch stops
-at a slash command, a `!` line, a `$MODEL`/`+EFFORT` override, a held edit, or
-an `on_turn_start` cancellation.
-
-For new busy composer prompts, press F4 (configurable in `/input`) then `m` to switch delivery persistently,
-or use `/set input.busy_delivery next-checkpoint`. **Next checkpoint** transfers
-the prompt to the active run through native steering, without cancelling current
+With the default `input.busy_delivery=next-checkpoint`, Enter on a message while a
+turn runs transfers it to the active run through native steering, without cancelling current
 work. It waits for current tool work, including parallel tools and explicit
 approval questions, then reaches the next feasible model request. If a response
 would end the run, native enqueue requests another response. It cannot change a
-request already sent. Accepted prompts show a **Next checkpoint (sent to active
-run)** preview and join the transcript; they are no longer editable queue entries.
-This never answers a question or approves a tool.
+request already sent. Older queued entries keep their after-turn timing: Enter never
+opens a menu or waits for them. The line below the draft shows checkpoint status without
+replacing the model footer. **Steering at next checkpoint** counts accepted messages still
+waiting for the next model request. **Steering delivered** counts those the turn's run included in its history,
+which is not an acknowledgement from the provider; it stays until the next turn starts. If the run stops first, **Not delivered** tells
+you to recall and retry. A draft the run does not take, because it has already ended
+while the turn finishes or is not accepting steering, is queued once after any older
+entries to run when the turn ends, and the footer says why (`Run was ending; queued to
+run after it.` or `Run not accepting steering; queued after this turn.`) until the turn
+ends or you press a key. Nothing is dropped. This never answers a question or
+approves a tool.
 
-With older queued entries or a saved edit, **next-checkpoint** mode asks before
-changing delivery order. The draft stays intact and the held edit stays non-runnable:
+The steer key (Alt+Enter by default; the working row names it as `to queue after turn`)
+is the explicit follow-up: it queues the draft as a separate turn after the current one
+and its cleanup, including after an interrupt. Slash commands and `!` lines always queue
+this way and are never steered.
 
-- `s` **Steer/promote** sends only the eligible draft text at the next checkpoint.
-  Earlier queued entries keep their after-turn timing; this explicitly bypasses them.
-- `q` **Keep queue position** chooses after-turn delivery, or a separate turn if
-  work has already ended. A saved edit retains its stable ID and reserved slot.
-- Esc or Ctrl+C cancels the delivery choice, preserving the draft/edit. Cancelling
-  the edit itself is a separate Esc action after closing this choice.
-
-If steering is unavailable, the draft and choice remain; nothing silently changes
-to after-turn delivery. Pasted text and same-batch typeahead cannot select a delivery
-action. Commands and shell lines retain their explicit routing and are never steered.
-Delivery actions never answer questions or approve tools.
-
-Changing delivery mode does not promote existing entries. F4 (configurable in `/input`) opens delivery controls
-even with an empty queue, showing only the delivery mode then. `/input` and `/set` also edit/reset the preference; reset
-restores `after-turn`. Bare settings menus such as
+With `input.busy_delivery=after-turn`, Enter queues messages and slash commands
+in submission order after the current turn, and the steer key steers instead.
+After an interrupted turn, consecutive plain queued prompts go into one turn as
+separate user parts; the batch stops at a slash command, a `!` line, a
+`$MODEL`/`+EFFORT` override, a held edit, or an `on_turn_start` cancellation.
+F4 (configurable in `/input`) then `m` switches delivery persistently,
+or use `/set input.busy_delivery after-turn`. Changing delivery mode does not promote
+existing entries. F4 opens delivery controls even with an empty queue, showing only the
+delivery mode then. `/input` and `/set` also edit/reset the preference; reset
+restores `next-checkpoint`. A saved `after-turn` stays in effect. Bare settings menus such as
 `/set` are the exception: they open during the turn (see "Settings and commands"). An unsubmitted draft stays
 in the editor as turns finish. Queued messages are not saved as conversation turns
 until execution starts, and are discarded on exit or `/reload`.
@@ -3837,12 +3863,17 @@ gives (default `cli`), never as your words, so it cannot run a `/command` or `!`
 an open question or approval, or carry your approvals. It prints how the session took it:
 
 - `started`: the session was idle, and starts a turn on it.
-- `queued`: a turn runs, and reads it before it ends, without touching your queued input
-  or draft. While the turn waits for you, it adds what it waits for. One that arrives too
-  late for a turn that completes starts the next; after a failed or interrupted turn it
-  waits for your next turn instead. `/clear`, `/new`, `/fork` and `/resume` drop unread
-  messages, as closing the session does, which lists them.
-- `steered`: with `--steer`, the running turn reads it at its next model request.
+- `queued`: with `--when-idle`, a turn runs, and reads it before it ends, without touching your queued input
+  or draft. While the turn waits for you, it adds what it waits for.
+- `steered`: the session accepts it for the next feasible model request or, if the run has none
+  left, the next turn. This is the default while a turn runs; `--steer` asks for it explicitly.
+
+A `queued` or `steered` message that arrives too late for a turn that completes starts the next;
+after a failed or interrupted turn it waits for your next turn instead. `/clear`, `/new`, `/fork`
+and `/resume` drop unread messages, as closing the session does, which lists them.
+
+These replies confirm acceptance, not inclusion in history or provider acknowledgment.
+Use `pax sessions` to check status without starting a turn.
 
 The transcript shows each message as a muted `message from NAME: ...` row when the session
 takes it, and again after `/resume`.
@@ -4184,8 +4215,10 @@ for the lock, so it can delay a tool result or a cancel by up to 30 seconds; one
 still locked out then is skipped instead of failing the turn. Resume then uses an
 earlier checkpoint, and a tool whose completion was skipped is listed under
 unknown effects. Saving the conversation waits up to 30 seconds too. If it is
-still locked out when a turn ends, the turn still finishes, and Pax saves it with
-your next prompt, before switching conversations, or when the session closes.
+locked out as a turn starts, Pax tries twice more before the turn fails, so the
+prompt can wait up to 90 seconds before it runs. If it is still locked out when
+a turn ends, the turn still finishes, and Pax saves it with your next prompt,
+before switching conversations, or when the session closes.
 A [sandbox](#sandboxes-workspace) run reads its saved trust there too, and stops
 if it is still locked out.
 

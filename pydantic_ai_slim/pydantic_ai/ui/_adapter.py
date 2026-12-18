@@ -865,6 +865,10 @@ _CONVERSATION_CHANGED_WHILE_LOADING = (
     'The conversation was changed by another request while it was being loaded, so this request did not run. '
     'Reload the conversation from the server and try again.'
 )
+_CONVERSATION_MOVED_ON = (
+    'The stored conversation has changed since the client last saw it, say on another branch or in another tab, '
+    'so this request did not run. Reload the conversation from the server and try again.'
+)
 _CONVERSATION_LOAD_FAILED = 'The conversation could not be loaded, so this request did not run. Try again later.'
 _CONVERSATION_SAVE_FAILED = 'The conversation could not be saved, so this turn was not saved. Try again later.'
 
@@ -1414,6 +1418,27 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         """
         return None
 
+    @cached_property
+    def conversation_entry_id(self) -> str | None:
+        """The id of the last stored entry the client was told about, if the request says.
+
+        That's the last of the `entry_ids` sent after the client's latest save, or the stored conversation's
+        last entry id when the client loaded it. An edit or a regenerate sends that same id, not the id
+        of the message it resubmits.
+
+        With a [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store], a request whose
+        entry isn't the stored conversation's last one is rejected before the run: the client shows a
+        history the stored conversation has moved on from, as a tab on another branch does, so its turn
+        would follow messages it doesn't show. A request that doesn't say is appended to the stored
+        conversation as it is.
+
+        The client gets the entry ids from the `data-conversation-saved` part or `pydantic_ai_conversation_saved`
+        event sent after each save, and from the app when it loads the conversation, say as the
+        [`ConversationRecord.head_id`][pydantic_ai.conversation_store.ConversationRecord.head_id].
+        Subclasses for protocols that carry it should override this.
+        """
+        return None
+
     def sanitize_messages(
         self,
         messages: Sequence[ModelMessage],
@@ -1652,6 +1677,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             raise UserError(f'Conversation {conversation_id!r} was not found.')
         if loaded is not None and (record is None or record.revision != loaded.revision):
             raise UserError(_CONVERSATION_CHANGED_WHILE_LOADING)
+        if (entry_id := self.conversation_entry_id) is not None and entry_id != (
+            record.head_id if record is not None else None
+        ):
+            raise UserError(_CONVERSATION_MOVED_ON)
         return loaded
 
     async def _save_conversation(self, result: AgentRunResult[Any]) -> None:

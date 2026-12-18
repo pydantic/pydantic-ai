@@ -8491,6 +8491,28 @@ async def test_dbos_durability_override_capabilities_entered_inside_a_workflow(d
         await run_with_function_toolset()
 
 
+async def test_dbos_durability_nested_override_built_from_effective_root_capability(dbos: DBOS) -> None:
+    """A nested override built from `effective_root_capability.capabilities` that adds nothing runs in a workflow.
+
+    The outer list leaves out the agent's auto-injected capabilities, so the outer override builds them afresh. The
+    nested list passes them through from the outer tree, and they stay infrastructure rather than additions that
+    would be refused like `run(capabilities=[ToolSearch()])`.
+    """
+    agent = Agent(
+        TestModel(custom_output_text='Echo: Hello'), name='durability_override_nested', capabilities=[DBOSDurability()]
+    )
+    bound = DBOSDurability.from_agent(agent)
+    assert bound is not None
+
+    @DBOS.workflow()
+    async def run_nested() -> str:
+        with agent.override(capabilities=[*agent.effective_root_capability.capabilities]):
+            return (await agent.run('Hello')).output
+
+    with agent.override(capabilities=[bound]):
+        assert await run_nested() == snapshot('Echo: Hello')
+
+
 @pytest.mark.parametrize('kind', ['mcp', 'dynamic'])
 async def test_dbos_durability_rejects_overridden_executing_toolsets(dbos: DBOS, kind: str) -> None:
     toolsets = {
