@@ -3,7 +3,7 @@
 Harness capabilities that touch files or run commands (`Coder`, `FileSystem`, `Shell`, `RepoContext`,
 `Macroscope`) act in the run's **workspace**, never on a path they pick themselves. Attach the
 workspace as its own capability: `LocalWorkspace` for this machine, or `ModalSandbox` / `E2BSandbox` /
-`RenderSandbox` / `SpritesSandbox` / `DaytonaSandbox` / `BoxdSandbox` / `BedrockAgentCoreSandbox` for an isolated cloud machine, `KubernetesSandbox` for a pod on your own cluster, or `SmolSandbox` / `BoxLiteSandbox` for a microVM on this machine, or `DockerContainer` for a container on this machine (it shares your kernel, so it is not a security boundary), or `OpenSandbox` for a sandbox on your own OpenSandbox server. Core workspace semantics (refs, `workspace=`
+`RenderSandbox` / `Agent37Sandbox` / `SpritesSandbox` / `DaytonaSandbox` / `BoxdSandbox` / `BedrockAgentCoreSandbox` for an isolated cloud machine, `KubernetesSandbox` for a pod on your own cluster, or `SmolSandbox` / `BoxLiteSandbox` for a microVM on this machine, or `DockerContainer` for a container on this machine (it shares your kernel, so it is not a security boundary), or `OpenSandbox` for a sandbox on your own OpenSandbox server. Core workspace semantics (refs, `workspace=`
 precedence, `ReadOnlyWorkspace`, continuing from message history) are in the
 `building-pydantic-ai-agents` skill's WORKSPACES.md reference; this file covers the harness side.
 
@@ -46,7 +46,7 @@ except UserError as e:
   `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec) or a sandbox capability, or pass
   `workspace=` to `run()`. `working_dir=` with any other workspace fails the run at its start, whatever the order.
 - Set the directory with `working_dir=` or **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
-  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` are removed.
+  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` warn and are **ignored**.
 - `LocalWorkspace` needs a POSIX host and is not a sandbox.
   Commands inherit only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`; pass the rest with
   `LocalWorkspace('.', env={'GH_TOKEN': ...})`. Never pass `os.environ` (leaks LLM API keys to the
@@ -556,6 +556,16 @@ async def end_conversation(conv: Conversation) -> None:  # or on a TTL sweep
 - `SpritesSandbox(desktop=True)` gives the Sprite a 1280x800 screen for `ComputerUse()`, with a window manager, a
   panel and a terminal, whose programs the first use installs with `apt-get`. A cold wake closes the agent's windows. Within the same run, the display restarts on the next screenshot or action, and
   until then a program started from the shell can't open a window; a later run's first command starts it.
+
+### Agent37Sandbox
+
+Use [`Agent37Sandbox`](https://pydantic.dev/docs/ai/harness/agent37-sandbox/) with
+`AGENT37_API_KEY` or `api_key=`. It creates an `agent37-base` instance on first use.
+Save the ref to reattach and call `destroy(ref)` when finished. Set `metadata` at creation
+to label application-owned instances. See [Agent37 auto-sleep](https://www.agent37.com/docs/agents-api/instance-auto-sleep)
+and [auto-delete](https://www.agent37.com/docs/agents-api/instance-auto-delete)
+before setting `auto_sleep` or `auto_delete_seconds`. Inspect timed-out commands
+before rerunning them. See [Agent37 exec timeout behavior](https://www.agent37.com/docs/agents-api/exec#response).
 
 ### KubernetesSandbox
 
