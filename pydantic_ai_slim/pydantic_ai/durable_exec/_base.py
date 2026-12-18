@@ -122,8 +122,6 @@ from ._capability_operation import (
     call_declaration,
     capability_operation_result_type,
     collect_capability_operations,
-    dispatches_history_processed,
-    history_processed_scope,
     operation_capability,
     recover_capability,
 )
@@ -1207,7 +1205,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                                 HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
                             )
                             usage_before = copy.copy(durable_ctx.usage)
-                            with recording_unit_side_effects() as effects, history_processed_scope(params):
+                            with recording_unit_side_effects() as effects:
                                 result = await call_declaration(
                                     declaration,
                                     recovered,
@@ -1346,12 +1344,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             result = cast(
                 CapabilityOperationResult[Any],
                 await self._bound_capability_operations[key](
-                    CapabilityOperationParams(
-                        run_context=ctx,
-                        arguments=arguments,
-                        model_id=model_id,
-                        history_processed=dispatches_history_processed(declaration, capability),
-                    )
+                    CapabilityOperationParams(run_context=ctx, arguments=arguments, model_id=model_id)
                 ),
             )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
@@ -1595,7 +1588,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
         """Validate what `override(capabilities=...)` keeps of the agent's own capabilities.
 
-        `capabilities` are the leaves of the list's items taken unchanged from `root_capability.capabilities`.
+        `capabilities` are the leaves of the list's items taken unchanged from `effective_root_capability.capabilities`.
         A durability capability refuses a list that doesn't pass its bound copy through: dropping it would run
         the agent without durability, and reaching it any other way, as a copy you constructed or inside
         another capability, would bind it again and register this engine's durable units a second time.
@@ -1610,10 +1603,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         name = type(self).__name__
         raise UserError(
             "`override(capabilities=...)` replaces the agent's capabilities, so the list must keep, unchanged, "
-            f'the item of `agent.root_capability.capabilities` that holds the bound `{name}` the agent registered '
+            f'the item of `agent.effective_root_capability.capabilities` that holds the bound `{name}` the agent registered '
             f'its durable {self.durable_unit_plural} with. A `{name}` you construct, or the bound one inside '
-            'another capability, would be bound again. Build the list from `agent.root_capability.capabilities`, '
-            'for example `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.'
+            'another capability, would be bound again. Build the list from `agent.effective_root_capability.capabilities`, '
+            'for example `agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`.'
         )
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:

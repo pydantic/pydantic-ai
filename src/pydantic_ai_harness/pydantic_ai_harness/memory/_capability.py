@@ -147,6 +147,8 @@ class Memory(AbstractCapability[AgentDepsT]):
     operations.
     """
 
+    telemetry_namespace = 'memory'
+
     store: MemoryStore = field(default_factory=InMemoryMemoryStore)
     """Storage backend. The default persists only for the process lifetime.
 
@@ -403,16 +405,13 @@ class Memory(AbstractCapability[AgentDepsT]):
                 ctx.enqueue(_snapshot_part(self._run_snapshot, metadata, self._run_source))
             return request_context
         self._run_snapshot = latest
-        with ctx.tracer.start_as_current_span(
-            'memory.inject', record_exception=False, set_status_on_exception=False
+        with ctx.instrumentation.open_span(
+            'memory.inject',
+            attributes={
+                'pydantic_ai.memory.backend': type(store).__name__,
+                'pydantic_ai.memory.scope_hash': scope_hash,
+            },
         ) as span:
-            if span.is_recording():
-                span.set_attributes(
-                    {
-                        'memory.backend': type(store).__name__,
-                        'memory.scope_hash': scope_hash,
-                    }
-                )
             try:
                 loaded = await self._load_snapshot(ctx)
             except Exception as exc:
@@ -467,14 +466,14 @@ class Memory(AbstractCapability[AgentDepsT]):
         span.set_attributes(
             {
                 # The guidance can fill the whole budget, leaving no room to inject what is stored.
-                'memory.outcome': 'ok' if snapshot is not None or not has_memory else 'budget_exhausted',
-                'memory.main_chars': 0 if main is None else len(main.content),
-                'memory.files': len(subfiles),
-                'memory.files_truncated': files_truncated,
-                'memory.main_truncated': main is not None and main.truncated,
-                'memory.appended': appended is not None,
-                'memory.injected_chars': len(appended or ''),
-                **({} if self.scanner is None else {'memory.main_withheld': withheld}),
+                'pydantic_ai.memory.outcome': 'ok' if snapshot is not None or not has_memory else 'budget_exhausted',
+                'pydantic_ai.memory.main_chars': 0 if main is None else len(main.content),
+                'pydantic_ai.memory.files': len(subfiles),
+                'pydantic_ai.memory.files_truncated': files_truncated,
+                'pydantic_ai.memory.main_truncated': main is not None and main.truncated,
+                'pydantic_ai.memory.appended': appended is not None,
+                'pydantic_ai.memory.injected_chars': len(appended or ''),
+                **({} if self.scanner is None else {'pydantic_ai.memory.main_withheld': withheld}),
             }
         )
 
@@ -680,7 +679,9 @@ def _snapshot_to_append(
 
 def _record_load_error(span: Span, exception_type: str) -> None:
     if span.is_recording():
-        span.set_attributes({'memory.outcome': 'error', 'memory.exception_type': exception_type})
+        span.set_attributes(
+            {'pydantic_ai.memory.outcome': 'error', 'pydantic_ai.memory.exception_type': exception_type}
+        )
 
 
 def _part_snapshot(
