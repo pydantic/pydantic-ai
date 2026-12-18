@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -103,6 +103,9 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
     id: str | None = 'capability_creation'
     """Stable identity for durable execution, which records each store read and write under it."""
 
+    _toolset: CapabilityCreationToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    """The one authoring toolset, so a deferred load does not register a second one."""
+
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
         """Two under one `id` are one configuration stated twice; two that disagree raise rather than merge."""
@@ -161,12 +164,16 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         return guidance or None
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        """Toolset providing the authoring tools over this capability's store."""
-        return CapabilityCreationToolset[AgentDepsT](
-            self.store,
-            id=self.id,
-            operations=CapabilityCreationOperations(write=self._write, list_all=self._list_all, disable=self._disable),
-        )
+        """The one authoring toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
+        if self._toolset is None:
+            self._toolset = CapabilityCreationToolset[AgentDepsT](
+                self.store,
+                id=self.id,
+                operations=CapabilityCreationOperations(
+                    write=self._write, list_all=self._list_all, disable=self._disable
+                ),
+            )
+        return self._toolset
 
     @durable_operation('absolute_directory')
     async def _absolute_directory(self) -> str:

@@ -1176,6 +1176,10 @@ class TestCapabilityCreationCapability:
     def test_get_toolset_type(self, tmp_path: Path) -> None:
         assert isinstance(CapabilityCreation[object](directory=tmp_path).get_toolset(), CapabilityCreationToolset)
 
+    def test_get_toolset_is_stable(self, tmp_path: Path) -> None:
+        capability = CapabilityCreation[object](directory=tmp_path)
+        assert capability.get_toolset() is capability.get_toolset()
+
     async def test_invalid_name_model_retry_through_the_capability(self, tmp_path: Path) -> None:
         toolset = CapabilityCreation[object](directory=tmp_path).get_toolset()
         assert isinstance(toolset, CapabilityCreationToolset)
