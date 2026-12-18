@@ -515,6 +515,25 @@ def book(*, trip: Trip, travellers: int) -> str:
         assert run_code.metadata == {'code_arg_name': 'code', 'code_arg_language': 'python'}
         assert run_code.sequential
 
+    async def test_a_tool_with_extra_keyword_arguments_lists_and_receives_them(self, kernel: IPythonKernel) -> None:
+        received: list[dict[str, int]] = []
+
+        def search(q: str, **kwargs: int) -> str:
+            """Search."""
+            received.append(kwargs)
+            return q
+
+        seen: list[AgentInfo] = []
+        agent = Agent(
+            _scripted("search(q='x', limit=3)", seen=seen),
+            capabilities=[IPythonCodeMode(kernel=kernel)],
+            tools=[Tool(search)],
+        )
+        await agent.run('Hi')
+        (run_code,) = seen[0].function_tools
+        assert 'def search(*, q: str, **kwargs: int) -> str:' in (run_code.description or '')
+        assert received == [{'limit': 3}]
+
     async def test_without_a_timeout_the_description_states_none(self, kernel: IPythonKernel) -> None:
         seen: list[AgentInfo] = []
         agent = Agent(_scripted(seen=seen), capabilities=[IPythonCodeMode(kernel=kernel, timeout=None)])
