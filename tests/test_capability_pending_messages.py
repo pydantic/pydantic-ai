@@ -3311,7 +3311,7 @@ def test_run_context_queue_changes_need_a_live_queue(
 
 
 @dataclass(kw_only=True)
-class _ContextPart(DataCapabilityPart[str], namespace='test_before_prompt', name='context', tag='context'):
+class _ContextPart(DataCapabilityPart[str], namespace='test_before_prompt', name='context'):
     pass
 
 

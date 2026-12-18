@@ -4314,7 +4314,7 @@ class _CachedNotePart(InstructionCapabilityPart, namespace='test_prefect', name=
 
 
 @dataclass(kw_only=True)
-class _CachedPagePart(DataCapabilityPart, namespace='test_prefect', name='page', tag='page'):
+class _CachedPagePart(DataCapabilityPart, namespace='test_prefect', name='page'):
     pass
 
 

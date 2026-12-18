@@ -43,7 +43,7 @@ _PINNED_TAG = register_tag('pinned')
 
 
 @dataclass(kw_only=True)
-class PinnedPart(DataCapabilityPart[str], namespace='compaction', name='pinned', tag='pinned'):
+class PinnedPart(DataCapabilityPart[str], namespace='compaction', name='pinned'):
     """A tool- or model-sourced pin, preserved verbatim across compaction.
 
     Reaches the model as `<pyai:data kind="compaction.pinned">` data on the user channel with a note in the application's

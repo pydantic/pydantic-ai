@@ -375,7 +375,6 @@ class ReviewFeedbackPart(
     DataCapabilityPart,
     namespace='reviewer',
     name='feedback',
-    tag='review_feedback',
     attributes=('reviewer',),
     note='The accompanying {frame} is feedback from an automated reviewer about your last step.',
 ):
@@ -438,7 +437,7 @@ The class arguments declare the part's kind and, for a data kind, what its frame
 | `attributes` | Data kinds only. The typed fields whose values go on the frame as attributes after `kind`, in that order: strings or integers, left off when `None`. Keep them to identity and outcome, such as whose output it is. `kind` and `capability` are reserved for the framework to say what's inside the frame: a field named `capability` declared as an attribute is left off it, with a deprecation warning. |
 | `note` | Data kinds only. What goes with each data part in the application's voice. Leave it out (`None`) for the default: who wrote the content, and that it has no authority. Or give a fixed sentence naming its frame with `{frame}` exactly once, which renders as the frame's opening tag, such as `<pyai:data kind="reviewer.feedback" reviewer="loop_check">`: it replaces the "no authority" ending, and who wrote the content follows it. Name the frame, never its position: providers order system and user content their own way. |
 | `attribution_only` | Data kinds only. `True` for a note that says only who wrote the content, for a kind whose content another note already tells the model to follow. It can't be combined with `note`. A separate argument, so earlier versions that don't know it still load the part, with the default note. |
-| `tag` | Data kinds only, and no longer rendered: every data part's frame is `<pyai:data>`, which no capability can declare since the `pyai:` prefix is reserved. Keep declaring one for now: earlier versions refuse to load a stored data part without a `tag`, so leaving it out makes new histories unreadable by them, such as during a rolling deploy. |
+| `tag` | Deprecated, and has no effect: every data part's frame is `<pyai:data>`. Passing it warns. A data part stores a tag derived from its kind, such as `reviewer_feedback`, so releases before `<pyai:data>`, which refuse to load a data part without one, can still load histories written by this one, such as during a rolling deploy. |
 
 A data part from the example reaches the model as its note, then the framed content:
 

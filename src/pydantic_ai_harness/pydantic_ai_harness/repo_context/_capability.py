@@ -101,9 +101,7 @@ surfaced `directory`; still recognized in a saved history, so a note in it isn't
 
 
 @dataclass(kw_only=True)
-class ContextFilePart(
-    DataCapabilityPart[str], namespace='repo_context', name='context_file', tag='context_file', attributes=('path',)
-):
+class ContextFilePart(DataCapabilityPart[str], namespace='repo_context', name='context_file', attributes=('path',)):
     """An instruction file's contents, sent as repository data rather than as instructions.
 
     `RepoContext(nested_inject='contents')` surfaces nested files this way, and the walk-up sends an ancestor's file
@@ -124,7 +122,6 @@ class ContextFilePathPart(
     DataCapabilityPart[str],
     namespace='repo_context',
     name='context_file_path',
-    tag='context_file_path',
     note=_POINTER_NOTE,
 ):
     """A pointer to a nested instruction file, as `RepoContext(nested_inject='pointer')` surfaces it.

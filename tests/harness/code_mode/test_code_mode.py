@@ -4443,7 +4443,7 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
                             'metadata': None,
                             'rendering': {
                                 'voice': 'data',
-                                'tag': 'capability_content',
+                                'tag': 'pydantic_ai_capability_content',
                                 'note': None,
                                 'attributes': [],
                             },

@@ -23,7 +23,6 @@ class TaskOutputPart(
     DataCapabilityPart[str],
     namespace='subagents',
     name='task_output',
-    tag='task_output',
     attributes=('task_id', 'agent_name', 'outcome'),
 ):
     """A settled background task's report: the child's output, as its parent receives it.
@@ -51,7 +50,6 @@ class TaskQuestionPart(
     DataCapabilityPart[str],
     namespace='subagents',
     name='task_question',
-    tag='task_question',
     attributes=('task_id', 'agent_name'),
 ):
     """A running task's question to its parent, as the parent receives it.

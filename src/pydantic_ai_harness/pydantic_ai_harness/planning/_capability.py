@@ -70,7 +70,7 @@ _PLAN_SOURCE = ModelSource('agent')
 
 
 @dataclass(kw_only=True)
-class PlanReminderPart(DataCapabilityPart[str], namespace='planning', name='plan_reminder', tag='plan_reminder'):
+class PlanReminderPart(DataCapabilityPart[str], namespace='planning', name='plan_reminder'):
     """The current plan, as `Planning` records it when the model can no longer see the plan its tools last returned.
 
     Data on the user channel in a `<pyai:data kind="planning.plan_reminder">` frame, with a note that the agent wrote

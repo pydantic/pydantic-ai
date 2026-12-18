@@ -2216,7 +2216,7 @@ class TestExports:
 
 
 @dataclass(kw_only=True)
-class _NotePart(DataCapabilityPart, namespace='test_compaction', name='note', tag='note'):
+class _NotePart(DataCapabilityPart, namespace='test_compaction', name='note'):
     pass
 
 

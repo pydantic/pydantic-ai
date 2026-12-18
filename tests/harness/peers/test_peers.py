@@ -733,7 +733,7 @@ class TestPeers:
         "record_id": "<id>",
         "rendering": {
           "voice": "data",
-          "tag": "peer_message",
+          "tag": "peers_message",
           "note": null,
           "attributes": [
             "sender",

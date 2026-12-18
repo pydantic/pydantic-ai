@@ -46,7 +46,6 @@ def is_monty_cell(ctx: RunContext[object]) -> bool:
 class MontyCellPart(
     DataCapabilityPart[str],
     namespace='pax',
-    tag='monty_cell',
     attributes=('outcome',),
     note=(
         'The accompanying {frame} holds a cell the user ran between turns in Monty, the sandbox your `run_code` runs in, '

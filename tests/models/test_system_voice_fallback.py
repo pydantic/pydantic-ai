@@ -1028,9 +1028,7 @@ async def test_the_lookalike_check_reads_a_text_document_url_as_the_adapter_fram
 
 
 @dataclass(kw_only=True)
-class AttachedFilesPart(
-    DataCapabilityPart[Sequence[UserContent]], namespace='test_system_voice_fallback', tag='attached_files'
-):
+class AttachedFilesPart(DataCapabilityPart[Sequence[UserContent]], namespace='test_system_voice_fallback'):
     """Files a capability attaches, framed on the user channel."""
 
 

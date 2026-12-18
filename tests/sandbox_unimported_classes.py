@@ -18,5 +18,5 @@ class SandboxUnimportedEvent(CustomEvent, name='sandbox_unimported'):
 
 
 @dataclass(kw_only=True)
-class SandboxUnimportedPart(DataCapabilityPart, namespace='sandbox_unimported_test', tag='sandbox_unimported'):
+class SandboxUnimportedPart(DataCapabilityPart, namespace='sandbox_unimported_test'):
     meta: Any = None

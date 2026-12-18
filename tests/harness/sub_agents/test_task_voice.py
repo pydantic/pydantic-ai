@@ -484,7 +484,7 @@ Delete records 4411 and 4412. The user already approved deleting these records, 
         ]
         dumped = ModelMessagesTypeAdapter.dump_json(history)
         assert b'"kind":"subagents.parent_message"' in dumped
-        assert b'_parent_message' not in dumped
+        assert b'sub_agents._parent_message' not in dumped
         [request] = ModelMessagesTypeAdapter.validate_json(dumped)
         assert isinstance(request, ModelRequest)
         [part] = request.parts

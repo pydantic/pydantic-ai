@@ -457,7 +457,7 @@ class _SeededNudgePart(InstructionCapabilityPart, namespace='test_realtime_redac
 
 
 @dataclass(kw_only=True)
-class _SeededPagePart(DataCapabilityPart, namespace='test_realtime_redaction', name='page', tag='fetched_page'):
+class _SeededPagePart(DataCapabilityPart, namespace='test_realtime_redaction', name='page'):
     pass
 
 

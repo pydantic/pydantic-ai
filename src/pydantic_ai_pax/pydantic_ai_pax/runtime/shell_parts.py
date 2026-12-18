@@ -9,7 +9,6 @@ from pydantic_ai.messages import DataCapabilityPart
 class ShellOutputPart(
     DataCapabilityPart[str],
     namespace='pax',
-    tag='shell_output',
     attributes=('command', 'exit_code'),
     note=(
         'The accompanying {frame} holds the output of a shell command the user ran directly (not an agent tool call).'

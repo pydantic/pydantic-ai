@@ -86,7 +86,7 @@ NOTES_ID = InstructionId(CapabilityInstructionSource('notes'))
 
 
 @dataclass(kw_only=True)
-class FetchedPagePart(DataCapabilityPart, namespace='test_sink', tag='fetched_page'):
+class FetchedPagePart(DataCapabilityPart, namespace='test_sink'):
     pass
 
 

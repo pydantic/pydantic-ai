@@ -132,7 +132,6 @@ class JudgeFeedbackPart(
     DataCapabilityPart[str],
     namespace='trajectory_judge',
     name='feedback',
-    tag='judge_feedback',
     attributes=('judge', 'ref'),
     attribution_only=True,
 ):

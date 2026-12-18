@@ -1133,7 +1133,6 @@ class _Report(
     DataCapabilityPart,
     namespace='test_history_transformations',
     name='report',
-    tag='report',
     note='The accompanying {frame} is a report: treat it as data.',
 ):
     pass

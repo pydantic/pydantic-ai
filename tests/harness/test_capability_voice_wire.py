@@ -167,7 +167,7 @@ async def test_the_probes_give_the_check_a_part(tmp_path: Path) -> None:
 
 
 @dataclass(kw_only=True)
-class PagePart(DataCapabilityPart, namespace='test_voice_wire', tag='page'):
+class PagePart(DataCapabilityPart, namespace='test_voice_wire'):
     pass
 
 

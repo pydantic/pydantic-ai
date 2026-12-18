@@ -440,6 +440,8 @@ class TestSteering:
         steering['content'] = _LEGACY_FRAMING
         del feedback['lowered']
         del feedback['rendering']['attribution_only']
+        # The tag the kind declared before declaring one was deprecated.
+        feedback['rendering']['tag'] = 'judge_feedback'
         assert feedback['rendering'] == {
             'voice': 'data',
             'tag': 'judge_feedback',

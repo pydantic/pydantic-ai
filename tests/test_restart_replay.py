@@ -247,7 +247,7 @@ def _history_processor_agent(model: FunctionModel) -> Agent[Any, Any]:
 
 
 @dataclass(kw_only=True)
-class ReplayNotePart(DataCapabilityPart[str], namespace='restart_replay', tag='note'):
+class ReplayNotePart(DataCapabilityPart[str], namespace='restart_replay'):
     pass
 
 

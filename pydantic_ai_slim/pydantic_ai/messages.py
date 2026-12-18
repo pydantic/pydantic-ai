@@ -5676,7 +5676,10 @@ class CapabilityPartRendering:
     """How the part reaches the model. See [`CapabilityPartVoice`][pydantic_ai.messages.CapabilityPartVoice]."""
 
     tag: str | None = None
-    """The tag a data kind declared, if any. Not rendered: every data part's content goes in `<pyai:data>`."""
+    """The tag stored for a data kind: one derived from its kind, or the deprecated one it declared.
+
+    Not rendered: every data part's content goes in `<pyai:data>`. It's stored so releases before `<pyai:data>`, which
+    refuse to load a data part without one, can still load the part."""
 
     note: str | None = None
     """A fixed note in the application's voice that goes with a data part.
@@ -5919,7 +5922,7 @@ class CapabilityPart:
         else:
             part_kind = _capability_part_kind(cls, namespace, name)
             rendering = _class_rendering(
-                cls, tag=tag, attributes=attributes, note=note, attribution_only=attribution_only
+                cls, part_kind, tag=tag, attributes=attributes, note=note, attribution_only=attribution_only
             )
         existing = CAPABILITY_PART_TYPES.get(part_kind)
         if existing is not None and not recreated and not _is_redefinition(existing, cls):
@@ -6037,7 +6040,7 @@ def _capability_part_kind(cls: type[CapabilityPart], namespace: str | None, name
     if namespace is None:
         raise UserError(
             f'Capability part {cls.__qualname__} requires a namespace, e.g. '
-            f"`class {cls.__name__}(DataCapabilityPart, namespace='my_capability', tag='my_data')`."
+            f"`class {cls.__name__}(DataCapabilityPart, namespace='my_capability')`."
         )
     part_name = name or to_snake(cls.__name__.removesuffix('Part'))
     if not all(_KIND_SEGMENT.fullmatch(segment) for segment in (*namespace.split('.'), part_name)):
@@ -6060,6 +6063,7 @@ def _capability_part_kind(cls: type[CapabilityPart], namespace: str | None, name
 
 def _class_rendering(
     cls: type[CapabilityPart],
+    part_kind: str,
     *,
     tag: str | None,
     attributes: Sequence[str] | None,
@@ -6070,6 +6074,9 @@ def _class_rendering(
     voice = cls._voice  # pyright: ignore[reportPrivateUsage]
     assert voice is not None  # checked by `_capability_part_kind`
     inherited = cls._class_rendering or CapabilityPartRendering(voice=voice)  # pyright: ignore[reportPrivateUsage]
+    declared_tag = tag
+    if voice == 'data' and tag is None and inherited.tag is None:
+        tag = _stored_data_tag(part_kind)
     rendering = CapabilityPartRendering(
         voice=voice,
         tag=tag if tag is not None else inherited.tag,
@@ -6096,7 +6103,30 @@ def _class_rendering(
         rendering.attributes,
         stacklevel=3,  # user's class statement -> `__init_subclass__` -> here
     )
+    if voice == 'data' and declared_tag is not None:
+        warnings.warn(
+            f'Capability part {cls.__qualname__} passes `tag`, which is deprecated and will be removed in v3: every '
+            'data part renders in a `<pyai:data>` frame, so it has no effect. Remove it, and declare `attributes` for '
+            'any value the frame should show.',
+            PydanticAIDeprecationWarning,
+            stacklevel=3,  # user's class statement -> `__init_subclass__` -> here
+        )
     return rendering
+
+
+def _stored_data_tag(part_kind: str) -> str | None:
+    """The `tag` stored for a data kind that declares none, such as `tasks_progress` for `tasks.progress`.
+
+    It isn't rendered, but releases before `<pyai:data>` refuse to load a stored data part without a `tag` and frame
+    the part in it, so it keeps a history written here readable by them, such as during a rolling deploy. `None` for a
+    kind whose name can't be a tag.
+    """
+    tag = part_kind.replace('.', '_')
+    try:
+        check_capability_frame(tag, ())
+    except UserError:
+        return None
+    return tag
 
 
 _DataContentT = TypeVar(
@@ -6125,9 +6155,7 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
 
 
     @dataclass(kw_only=True)
-    class ProgressPart(
-        DataCapabilityPart[str], namespace='tasks', tag='progress_report', attributes=('task_id',)
-    ):
+    class ProgressPart(DataCapabilityPart[str], namespace='tasks', attributes=('task_id',)):
         task_id: str
 
 
@@ -6148,9 +6176,9 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
       the content. Leave it out for the default note, which says who wrote the content and that it has no authority.
     - `attribution_only`: `True` for a note that says only who wrote the content, for a kind whose content another
       note already tells the model to follow. It can't be combined with `note`.
-    - `tag`: no longer rendered, since every data kind's frame is `<pyai:data>`, but keep declaring one (a lowercase
-      snake_case name): earlier versions refuse to load a stored data part without a `tag`, so leaving it out makes new
-      histories unreadable by them.
+
+    `tag` is deprecated and has no effect: every data kind's frame is `<pyai:data>`. A part still stores a tag derived
+    from its kind, such as `tasks_progress`, which releases before `<pyai:data>` need to load it.
     """
 
     content: _DataContentT
@@ -6256,14 +6284,11 @@ class _ConversationSummaryPart(DataCapabilityPart[str], _register=False):
 
 
 @dataclass(repr=False, kw_only=True)
-class _CapabilityContentPart(
-    DataCapabilityPart, namespace='pydantic_ai', name='capability_content', tag='capability_content'
-):
+class _CapabilityContentPart(DataCapabilityPart, namespace='pydantic_ai', name='capability_content'):
     """User content a capability with no more than `'none'` authority enqueued, as data framed on the user channel.
 
     `ctx.enqueue` turns such a capability's user content into this, so it can't reach the model as the user's words.
-    It renders as `<pyai:data capability="<id>">`. The `tag` isn't rendered, but it stays so new parts still load on
-    earlier versions, which refuse a data part without one.
+    It renders as `<pyai:data capability="<id>">`.
     """
 
 
