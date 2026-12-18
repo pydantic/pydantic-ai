@@ -446,6 +446,22 @@ class RecordDelegation(Protocol):
         ...
 
 
+@dataclass
+class RunDelegations:
+    """What one run of a `SubAgents` capability's delegate tools keeps, as the capability's `CapabilityState`."""
+
+    call_counts: Counter[str] = dataclass_field(default_factory=Counter[str])
+    """How many delegations to each sub-agent with `max_calls` this run charged, by name."""
+
+    created: dict[str, tuple[DynamicAgentSpec, SubAgent[Any]]] = dataclass_field(
+        default_factory=dict[str, 'tuple[DynamicAgentSpec, SubAgent[Any]]']
+    )
+    """The sub-agents this run created with `create_agent`, by name, with the spec each was built from."""
+
+    creating: set[str] = dataclass_field(default_factory=set[str])
+    """The names `create_agent` calls hold while listeners see them, so parallel calls see them taken."""
+
+
 _NOT_STARTED_KEY = 'pydantic_ai_harness.sub_agents.not_started'
 """The `ToolReturn.metadata` key marking a delegate call that never started, for `CountedDelegations` to refund and
 unwrap.
@@ -467,7 +483,7 @@ _start: ContextVar[_Start | None] = ContextVar('pydantic_ai_harness.sub_agents.s
 
 @dataclass
 class CountedDelegations(WrapperToolset[AgentDepsT]):
-    """Counts the calls to a `SubAgentToolset`'s delegate tool against each delegate's `max_calls`, in `counts`.
+    """Counts the calls to a `SubAgentToolset`'s delegate tool against each delegate's `max_calls`.
 
     `SubAgents` wraps its toolset in it, inside every other capability's hooks and toolset wrappers, so a call one of
     them stops never reaches it, and outside the delegate tool's durable unit, so under durable execution it counts in
@@ -480,8 +496,8 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
 
     delegates: SubAgentToolset[AgentDepsT]
     """The toolset `wrapped` holds, perhaps behind a durable engine's wrapper, which resolves a call's delegate."""
-    counts: Counter[str]
-    """This run's delegations by sub-agent name."""
+    run_delegations: Callable[[RunContext[AgentDepsT]], RunDelegations]
+    """Resolve the run's counters only when the workflow charges a delegation."""
     refuse_in_workflow: bool
     """False for the entire lifetime of a run that scheduled a unit even for a refusal."""
 
@@ -496,9 +512,10 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
         if (budget := delegates._max_calls_budget(ctx, tool_args)) is not None:  # pyright: ignore[reportPrivateUsage]
             agent_name, sub_agent = budget
             assert sub_agent.max_calls is not None
-            if self.counts[agent_name] < sub_agent.max_calls:
-                self.counts[agent_name] += 1
-                charged = agent_name
+            counts = self.run_delegations(ctx).call_counts
+            if counts[agent_name] < sub_agent.max_calls:
+                counts[agent_name] += 1
+                charged = counts, agent_name
             else:
                 telemetry = delegates._telemetry(ctx)  # pyright: ignore[reportPrivateUsage]
                 _record_ended(telemetry, agent_name=agent_name, record=None, outcome='max_calls', model=None)
@@ -514,12 +531,14 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
             # A run recorded before the upgrade replays the old unit's results, in which a refusal before the start
             # was raised unmarked, without using a slot. Refunding every retry on that path keeps those runs' counts.
             if charged is not None and not self.refuse_in_workflow:
-                self.counts[charged] -= 1
+                counts, agent_name = charged
+                counts[agent_name] -= 1
             raise
         if (refusal := _refusal(result)) is None:
             return result
         if charged is not None:
-            self.counts[charged] -= 1
+            counts, agent_name = charged
+            counts[agent_name] -= 1
         # A refusal the tool raised as a `ModelRetry` is raised again here, inside the tool call, so the run counts the
         # retry and every capability's `on_tool_execute_error` sees it run out, as when nothing wraps the tool.
         message, retry = refusal
@@ -823,13 +842,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         forward_deferred_calls: bool = False,
         deferred_state_store: DeferredStateStore | None = None,
         _record_delegation: RecordDelegation | None = None,
+        _run_delegations: Callable[[RunContext[Any]], RunDelegations] | None = None,
         _charged_by_capability: bool = False,
     ) -> None:
         super().__init__(id=id)
-        if dynamic_agents is not None and created is None:
-            raise ValueError(
-                '`dynamic_agents` needs a `created` mapping that is cleared as each run ends, as `SubAgents` does.'
-            )
+        if dynamic_agents is not None and created is None and _run_delegations is None:
+            raise ValueError('`dynamic_agents` needs a `created` mapping that its owner clears as each run ends.')
         self._task_control = task_control
         control = task_control if task_control is not None else TaskControl()
         self._remote: dict[str, RemoteSubAgent] = {remote.name: remote for remote in control.remote_agents}
@@ -839,8 +857,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         self._max_running_tasks = control.max_running_tasks
         self._forward_events = control.forward_events
         self._dynamic_agents = dynamic_agents
-        # Agents created with `create_agent`, keyed by run_id then name. Shared with the capability, which
-        # clears each run's entry in wrap_run.
+        # The run's own delegation state, which `SubAgents` keeps in a `CapabilityState`. A toolset built without it
+        # keeps it in `created`, `call_counts` and `_creating` instead, keyed by `run_id`.
+        self._run_delegations = _run_delegations
+        # Agents created with `create_agent`, keyed by run_id then name. Cleared by whoever passed it, as each run ends.
         self._created: dict[str, dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]] = (
             created if created is not None else {}
         )
@@ -1270,7 +1290,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         record = self._record_delegation
         if record is None or not ctx.in_durable_context or self._is_self(agent_name):
             return None
-        created = self._created.get(ctx.run_id or '', {}).get(agent_name)
+        created = self._created_by_run(ctx).get(agent_name) if self._dynamic_agents is not None else None
         spec = created[0] if created else None
         overrides: dict[str, TaskAuthority | list[CarriedLayer]] = {}
         if task_authority is not None:
@@ -1588,10 +1608,17 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
     def _created_agents(self, ctx: RunContext[AgentDepsT]) -> dict[str, SubAgent[AgentDepsT]]:
         """The sub-agents this run created with `create_agent`."""
-        # Read only when agents can be created: a durable activity's context may not carry `run_id`.
+        # Read only when agents can be created, which keeps it out of a delegation's durable unit, such as a Temporal
+        # activity, which can't read the run's state.
         if self._dynamic_agents is None:
             return {}
-        return {name: sub_agent for name, (_, sub_agent) in self._created.get(ctx.run_id or '', {}).items()}
+        return {name: sub_agent for name, (_, sub_agent) in self._created_by_run(ctx).items()}
+
+    def _created_by_run(self, ctx: RunContext[AgentDepsT]) -> dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]:
+        """The sub-agents this run created, with their specs, read only in the run's own code."""
+        if self._run_delegations is not None:
+            return self._run_delegations(ctx).created
+        return self._created.get(ctx.run_id or '', {})
 
     def _telemetry(self, ctx: RunContext[AgentDepsT]) -> TaskTelemetry:
         # Decided by name, not by this run's created agents: a task outlives the run that created its agent.
@@ -1797,9 +1824,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         assert dynamic is not None, '`create_agent` is only offered with `dynamic_agents` set.'
         if (problem := validate_agent_name(name)) is not None:
             raise ModelRetry(problem)
-        run_key = ctx.run_id or ''
-        created = self._created.setdefault(run_key, {})
-        reserved = self._creating.get(run_key, set())
+        created, reserved = self._creation_state(ctx)
         taken = {*self._agents, *self._remote, *created, *reserved}
         if self._include_self:
             taken.add(SELF_AGENT_NAME)
@@ -1819,9 +1844,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry('You cannot choose a model; omit `model` to use your own.')
         event = AgentCreatedEvent(agent_name=name, description=description, instructions=instructions, model=model)
         # Reserved before listeners see it, so a parallel call cannot take the name or the last place meanwhile.
-        creating = self._creating.setdefault(run_key, set())
-        creating.add(name)
-        try:
+        with self._reserving(ctx, reserved, name):
             if _emits_events(ctx):
                 await ctx.emit(event)
             if event.vetoed:
@@ -1836,11 +1859,31 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 instructions_authority=dynamic.instructions_authority,
             )
             created[name] = (spec, self._build_created(spec))
-        finally:
-            creating.discard(name)
-            if not creating:
-                del self._creating[run_key]
         return f'Created sub-agent {name!r}. Delegate tasks to it with `{self._tool_name}`.'
+
+    def _creation_state(
+        self, ctx: RunContext[AgentDepsT]
+    ) -> tuple[dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]], set[str]]:
+        """The sub-agents this run created, and the names `create_agent` calls hold for it."""
+        if self._run_delegations is not None:
+            state = self._run_delegations(ctx)
+            return state.created, state.creating
+        run_key = ctx.run_id or ''
+        return self._created.setdefault(run_key, {}), self._creating.get(run_key, set())
+
+    @contextmanager
+    def _reserving(self, ctx: RunContext[AgentDepsT], reserved: set[str], name: str) -> Generator[None]:
+        """Hold `name` in `reserved`, the names `_creation_state` returned, while the body runs."""
+        run_key = ctx.run_id or ''
+        if self._run_delegations is None:
+            reserved = self._creating.setdefault(run_key, reserved)
+        reserved.add(name)
+        try:
+            yield
+        finally:
+            reserved.discard(name)
+            if not reserved and self._run_delegations is None:
+                del self._creating[run_key]
 
     def _build_created(self, spec: DynamicAgentSpec) -> SubAgent[AgentDepsT]:
         dynamic = self._dynamic_agents

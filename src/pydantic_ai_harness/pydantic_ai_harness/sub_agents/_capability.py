@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import warnings
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import anyio
 
@@ -18,6 +17,7 @@ from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    CapabilityState,
     DurableTraits,
     WrapRunHandler,
     durable_operation,
@@ -63,6 +63,7 @@ from pydantic_ai_harness.sub_agents._toolset import (
     SELF_AGENT_NAME,
     CountedDelegations,
     RecordedDelegation,
+    RunDelegations,
     SubAgent,
     SubAgentToolset,
     WorkspaceResolver,
@@ -422,23 +423,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
 
     `False` for the whole of a run recorded before over-budget calls were refused in workflow code, so that run keeps
     running the delegate tool's durable unit and refusing inside it, as its recorded history expects."""
-    _calls: Counter[str] = field(default_factory=Counter[str], init=False, repr=False, compare=False)
-    """This run's delegations by sub-agent name, on the instance `for_run` returns. Backs `SubAgent.max_calls`.
-
-    Charged and refunded by the `CountedDelegations` wrapper `get_toolset` returns, which runs in workflow code under
-    durable execution, so a durable engine rebuilds the counts when it replays the run, and none are left on a worker."""
 
     _counted_toolset: CountedDelegations[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
-    """The toolset `get_toolset` last returned, wrapped to count against `_calls`."""
+    """The toolset `get_toolset` last returned, wrapped to count against each delegate's `max_calls`."""
 
-    _created: dict[str, dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]] = field(
-        default_factory=dict[str, 'dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]'],
-        init=False,
-        repr=False,
-        compare=False,
-    )
-    """Run-scoped sub-agents created with `create_agent` (run_id -> name -> spec and sub-agent), shared with the
-    toolset and cleared per run in `wrap_run`."""
+    _run_delegations: ClassVar[CapabilityState[RunDelegations]] = CapabilityState(RunDelegations)
 
     def __post_init__(self) -> None:
         if not isinstance(self.tool_retries, _Unset):
@@ -588,7 +577,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         """
         if at_max_depth(self.max_depth):
             return replace_no_init(self, _delegation_off=True)
-        run = replace_no_init(self, _calls=Counter[str]())
+        # Workers also reconstruct this copy. Only the workflow wrapper can read the run's counters.
+        run = replace_no_init(self, _counted_toolset=None)
         if self._needs_replay_patch(_REFUSAL_PATCH):
             run._refuse_in_workflow = await replay_patched(ctx, _REFUSAL_PATCH)
         if self.agent_folders is None:
@@ -649,33 +639,30 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                     return
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Run the parent agent, then drop the agents this run created so they don't accumulate.
+        """Run the parent agent with its task owner.
 
         With `task_control` set, the run gets a `DelegationTasks` owner unless the application bound one, and
         the task events of its children are published into its event stream.
         """
         if self.include_self:
             self._require_bound_to(ctx.agent)
-        try:
-            owner = DelegationTasks.current()
-            if ctx.in_durable_context:
-                self._require_durable_support(ctx, owner)
-            task = owner.delegation_of(ctx.run_id) if owner is not None else None
-            if self.task_control is None or self._delegation_off:
-                return await self._run_plain(ctx, handler, owner, task)
-            self._require_single(ctx)
-            if owner is not None and task is not None:
-                with owner.publishing(conversation_id=task.conversation_id, parent_id=task.id, emit=ctx.emit):
-                    return await handler()
-            if owner is not None and DelegationTasks.child_id() is None and not run_owned(owner):
-                # A run of the application that bound the owner.
-                conversation_id = ctx.conversation_id or ctx.run_id or ''
-                with owner.publishing(conversation_id=conversation_id, parent_id=None, emit=ctx.emit):
-                    return await handler()
-            # Any other run, including one that a tool starts, gets an owner of its own.
-            return await self._run_owned(ctx, handler)
-        finally:
-            self._created.pop(ctx.run_id or '', None)
+        owner = DelegationTasks.current()
+        if ctx.in_durable_context:
+            self._require_durable_support(ctx, owner)
+        task = owner.delegation_of(ctx.run_id) if owner is not None else None
+        if self.task_control is None or self._delegation_off:
+            return await self._run_plain(ctx, handler, owner, task)
+        self._require_single(ctx)
+        if owner is not None and task is not None:
+            with owner.publishing(conversation_id=task.conversation_id, parent_id=task.id, emit=ctx.emit):
+                return await handler()
+        if owner is not None and DelegationTasks.child_id() is None and not run_owned(owner):
+            # A run of the application that bound the owner.
+            conversation_id = ctx.conversation_id or ctx.run_id or ''
+            with owner.publishing(conversation_id=conversation_id, parent_id=None, emit=ctx.emit):
+                return await handler()
+        # Any other run, including one that a tool starts, gets an owner of its own.
+        return await self._run_owned(ctx, handler)
 
     def _require_durable_support(self, ctx: RunContext[AgentDepsT], owner: DelegationTasks | None) -> None:
         if self.forward_deferred_calls:
@@ -875,9 +862,12 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         if toolset is None:
             return None
         counted = self._counted_toolset
-        if counted is None or counted.delegates is not toolset or counted.counts is not self._calls:
+        if counted is None or counted.delegates is not toolset:
             counted = self._counted_toolset = CountedDelegations(
-                toolset, delegates=toolset, counts=self._calls, refuse_in_workflow=self._refuse_in_workflow
+                toolset,
+                delegates=toolset,
+                run_delegations=self._run_delegations,
+                refuse_in_workflow=self._refuse_in_workflow,
             )
         return counted
 
@@ -899,7 +889,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             id=self.id,
             task_control=self.task_control,
             dynamic_agents=self.dynamic_agents,
-            created=self._created,
+            _run_delegations=self._run_delegations,
             workspace_resolver=self.workspace_resolver,
             forward_deferred_calls=self.forward_deferred_calls,
             deferred_state_store=self._deferred_state_store,

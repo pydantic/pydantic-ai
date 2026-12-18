@@ -67,9 +67,11 @@ from pydantic_ai_harness.sub_agents import (
     SubAgentToolset,
     TaskControl,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.sub_agents._sent import sent_texts
 
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
+from ...durable_exec.test_durable_unit_side_effects import JournalDurability
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
 from ..conftest import CountingModel, openai_imports_successful, openai_without_token_counting
 
@@ -1342,6 +1344,91 @@ steer: decide\
         assert len(returns) == 2
         assert 'W' in returns
         assert any("Delegate budget for 'worker' is exhausted" in r for r in returns)
+
+    async def test_max_calls_counts_each_run_on_its_own_when_runs_share_a_run_id(self) -> None:
+        """Two runs given the same `run_id`, such as a client-supplied AG-UI `runId`, each get the delegate's whole budget.
+
+        Each delegation waits until the other run's has started, so both runs are in flight when they charge it.
+        """
+        started: list[str] = []
+        both_started = asyncio.Event()
+
+        async def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            started.append('W')
+            if len(started) == 2:
+                both_started.set()
+            await both_started.wait()
+            return ModelResponse(parts=[TextPart('W')])
+
+        capability = SubAgents(agents=[SubAgent(Agent(FunctionModel(worker_fn), name='worker'), max_calls=1)])
+
+        async def run() -> list[str]:
+            parent: Agent[object, str] = Agent(_delegate_then_finish('worker'), capabilities=[capability])
+            return _delegate_returns(await parent.run('go', run_id='ticket-42'))
+
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            first, second = await asyncio.gather(run(), run())
+        assert first == second == ['W']
+
+    @pytest.mark.parametrize('engine', ['inline', 'unit'])
+    async def test_max_calls_holds_for_parallel_delegations_and_on_replay_under_durable_execution(
+        self, engine: Literal['inline', 'unit']
+    ) -> None:
+        """Parallel delegations past `max_calls` are steered under a durable engine too, and again on a replay.
+
+        The second run replays the first run's journal, so the parent's model responses come from it, not the model.
+        `inline` runs function tools in the journal's own code, as DBOS does: the replay runs `delegate_task` again,
+        and the worker with it, against the replayed run's own count. `unit` runs each tool call in a durable unit of
+        its own, as Temporal does, whose recorded result the replay reuses instead of running the call.
+
+        Not a VCR test: the parent and worker models are scripted, and what's under test is the journal replay.
+        """
+        parent_steps: list[int] = []
+        worker_runs: list[str] = []
+        journal: dict[tuple[str, int], object] = {}
+
+        class InlineJournalDurability(JournalDurability):
+            engine_spec = replace(JournalDurability.engine_spec, wrapped_toolset_kinds=frozenset())
+
+        def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            worker_runs.append('W')
+            return ModelResponse(parts=[TextPart('W')])
+
+        def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            parent_steps.append(len(messages))
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 't'}, tool_call_id='a'),
+                        ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 't'}, tool_call_id='b'),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('all done')])
+
+        def build() -> Agent[None, str]:
+            worker = Agent(FunctionModel(worker_fn), name='worker')
+            durability = InlineJournalDurability(journal) if engine == 'inline' else JournalDurability(journal)
+            return Agent(
+                FunctionModel(parent_fn),
+                name='durable',
+                deps_type=type(None),
+                capabilities=[SubAgents[None](agents=[SubAgent(worker, max_calls=1)]), durability],
+            )
+
+        expected = [
+            "Delegate budget for 'worker' is exhausted for this run (1 call(s)). Synthesize from existing evidence "
+            "and choose the next action; do not delegate to 'worker' again.",
+            'W',
+        ]
+        first = await build().run('go')
+        assert sorted(_delegate_returns(first)) == expected
+        assert (parent_steps, worker_runs) == ([1, 3], ['W'])
+
+        replayed = await build().run('go')
+        assert sorted(_delegate_returns(replayed)) == expected
+        assert replayed.output == first.output == 'all done'
+        # The replay takes the parent's steps from the journal; only an inline tool call runs the worker again.
+        assert (parent_steps, worker_runs) == ([1, 3], ['W', 'W'] if engine == 'inline' else ['W'])
 
     async def test_max_calls_is_charged_under_a_tool_prefix(self) -> None:
         worker = Agent(TestModel(custom_output_text='W'), name='worker')
