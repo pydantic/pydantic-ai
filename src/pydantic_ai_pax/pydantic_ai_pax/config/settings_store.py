@@ -246,7 +246,7 @@ class SettingsStore:
         """Each saved setting this build rejects on its own, with the reason, to name it when `load` fails."""
         invalid: dict[str, str] = {}
         with self._connect() as connection:
-            rows = connection.execute('SELECT key, value_json FROM settings').fetchall()
+            rows = connection.execute('SELECT key, value_json FROM settings ORDER BY key').fetchall()
         for key, value_json in rows:
             if key not in SETTING_FIELDS:
                 continue

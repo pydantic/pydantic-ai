@@ -578,7 +578,7 @@ def _launch(
         _relaunch(args, relaunch, launched=launched, launch_folder=launch_folder)
     except (ValueError, TypeError, ImportError, AttributeError, LookupError, OSError) as exc:
         _report_kept_worktree(worktree)
-        _launch_error(parser, exc, store)
+        _launch_error(parser, exc, store=store)
     except KeyboardInterrupt:
         if _interrupt_fails(args):
             raise SystemExit(130) from None
@@ -668,7 +668,7 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
         gc.enable()
 
 
-def _launch_error(parser: argparse.ArgumentParser, exc: Exception, store: 'SettingsStore | None') -> NoReturn:
+def _launch_error(parser: argparse.ArgumentParser, exc: Exception, *, store: 'SettingsStore | None') -> NoReturn:
     """Exit for `exc`, naming each saved setting that stops Pax from starting and the command that clears it."""
     from pydantic import ValidationError
 
