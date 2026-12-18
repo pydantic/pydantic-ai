@@ -27,7 +27,7 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, on_event
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, Toolset, on_event
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -2751,8 +2751,9 @@ class TestTaskControlTelemetry:
         assert isinstance(attributes['pydantic_ai.sub_agents.task_id'], str)
         assert attributes['pydantic_ai.capability.namespace'] == 'sub_agents'
 
-    async def test_a_directly_registered_toolset_records_its_decisions(self) -> None:
-        """Without `SubAgents`, no capability owns the toolset, so it records for a stand-in in the same namespace."""
+    @pytest.mark.parametrize('through_toolset_capability', [False, True])
+    async def test_a_directly_registered_toolset_records_its_decisions(self, through_toolset_capability: bool) -> None:
+        """Without `SubAgents`, the toolset records for a stand-in in the same namespace, also through `Toolset(...)`."""
         toolset = SubAgentToolset[object](
             agents={'researcher': researcher(), 'limited': researcher(max_calls=0)},
             forward_usage=True,
@@ -2773,7 +2774,8 @@ class TestTaskControlTelemetry:
                 call('delegate_task', agent_name='researcher', task='Find x.', background=True),
                 text('Bye.'),
             ),
-            toolsets=[toolset],
+            capabilities=[Toolset[object](toolset)] if through_toolset_capability else [],
+            toolsets=[] if through_toolset_capability else [toolset],
         )
         settings, exporter = traced(False)
         parent.instrument = settings
