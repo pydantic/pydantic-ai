@@ -476,7 +476,8 @@ commands are refused, since a command can read any file, and
 [`refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] is `True`, so tools that run
 commands, such as the harness `Shell`, are left out. For the same reason the harness `CapabilityCreation`
 and `DynamicOutput`, and Pax's IPython code mode, which run model-written Python on this machine, raise
-`UserError`. With a sandbox wrapper such as the harness
+`UserError`, and Pax's Monty code mode doesn't mount the working directory. With a sandbox wrapper such as
+the harness
 [`BubblewrappedWorkspace`](harness/bubblewrap-sandbox.md), put the policy outside the sandbox, so its checks
 apply to the sandboxed file methods: `HideSecrets(BubblewrappedWorkspace(LocalWorkspace('.')))` with the
 capability below.

@@ -101,10 +101,17 @@ class RootedWrites(WrapperWorkspace):
 
     async def run(self, command, **kwargs):
         raise WorkspaceReadOnlyError('commands bypass file policy')
+
+    @property
+    def refuses_commands(self) -> bool:
+        return True
 ```
 
 - `run()` bypasses file-method policies, and so do shell and grep tools built on it, unless the wrapper
-  refuses or rewrites commands too. A `run()` override takes and forwards `cwd`.
+  refuses or rewrites commands too. A `run()` override takes and forwards `cwd`. A wrapper whose `run()`
+  refuses also overrides [`refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] to return
+  `True`, so tools that run commands, such as the harness `Shell`, are left out instead of failing on every
+  call.
 - A wrapper that overrides `read_bytes`, `write_bytes`, `make_dir`, `remove` or `resolve` gets
   [`move`][pydantic_ai.workspaces.Workspace.move] and [`copy`][pydantic_ai.workspaces.Workspace.copy] built
   from its own file methods, so `RootedWrites` also checks every path a move or copy writes, creates or

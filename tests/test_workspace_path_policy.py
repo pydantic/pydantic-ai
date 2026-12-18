@@ -121,6 +121,13 @@ async def test_only_allowed_files_are_seen(root: Path) -> None:
         await workspace.stat('src/missing.md')
     with pytest.raises(FileNotFoundError):
         await workspace.stat('src/pkg/missing.py')
+    # Listing a file or a missing path is refused alike outside `allowed`, so it doesn't tell which exist.
+    with pytest.raises(PermissionError, match='does not match any allowed pattern'):
+        await workspace.list_dir('src/notes.txt')
+    with pytest.raises(PermissionError, match='does not match any allowed pattern'):
+        await workspace.list_dir('src/missing.md')
+    with pytest.raises(NotADirectoryError):
+        await workspace.list_dir('src/pkg/app.py')
     with pytest.raises(PermissionError, match='does not match any allowed pattern'):
         await workspace.write_bytes('src/notes.md', b'x')
     with pytest.raises(PermissionError, match='does not match any allowed pattern'):

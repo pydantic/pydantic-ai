@@ -130,9 +130,15 @@ class PathPolicyWorkspace(WrapperWorkspace):
         with self._span('list_dir', content={'file.path': resolved}):
             locations = await self._locations(resolved)
             self._check(locations, is_dir=True)
+            try:
+                entries = await self.wrapped.list_dir(resolved)
+            except (FileNotFoundError, NotADirectoryError):
+                # As in `stat`: a refusal, not which error, for a file the policy would refuse.
+                self._check(locations)
+                raise
             return [
                 entry
-                for entry in await self.wrapped.list_dir(resolved)
+                for entry in entries
                 if all(
                     self._patterns.denied_by(child) is None if entry.is_dir else self._patterns.readable(child)
                     for child in (_child(location, entry.name) for location in locations)

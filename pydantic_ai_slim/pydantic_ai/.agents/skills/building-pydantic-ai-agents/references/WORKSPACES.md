@@ -43,7 +43,8 @@ as `LocalWorkspace` does. For a single run, pass `workspace=WindowsWorkspaceBack
 Without an attached workspace, operations raise `WorkspaceUnavailableError`; a capability that needs one checks
 `ctx.workspace.attached` in `before_run` and raises a `UserError` naming what to attach. `Workspace` offers the same run
 and file methods for every backend; `WrapperWorkspace` is the base for policy wrappers (override
-operations, delegate the rest to `self.wrapped`), `ReadOnlyWorkspace` blocks commands and changes,
+operations, delegate the rest to `self.wrapped`; one whose `run` refuses also overrides `refuses_commands` to return
+`True`), `ReadOnlyWorkspace` blocks commands and changes,
 and `workspace.read_only` lets a tool provider leave write tools out (`workspace.refuses_commands`: command
 tools). `PathPolicyWorkspace(ws, denied_patterns=[...], allowed_patterns=[...], read_only_patterns=[...])` applies
 `FileSystem`'s globs (relative to the working directory, checked as written and as resolved) to every file
