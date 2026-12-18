@@ -3516,6 +3516,7 @@ class TestInheritedInDurableUnits:
         return SubAgentToolset[object](
             agents={'worker': SubAgent(worker)},
             forward_usage=False,
+            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',
