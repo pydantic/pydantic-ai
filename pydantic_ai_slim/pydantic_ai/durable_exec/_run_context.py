@@ -31,6 +31,7 @@ from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspac
 from ._toolset import (
     CompactionRequestGuard,
     DispatchSnapshots,
+    UnitCapabilityState,
     compaction_request_not_supported_message,
     validation_context_from_agent,
 )
@@ -125,7 +126,10 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # unchanged; `__init__` wraps what arrives, `None` included, in a fresh holder.
 # `_run_span` and `_tool_call_span` are carried only in a traced run, and `None` is what an untraced run
 # has: a payload without them, also from a worker that predates them, opens its spans as before.
+# `_enclosing_runs` holds live contexts and is never carried: a run started inside a unit is started in the
+# unit's context, and the unit's own requests are asked about by the run's capabilities alone.
 _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
+    ('_enclosing_runs', ()),
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),
@@ -133,6 +137,7 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('trace_include_content', False),
     ('_run_span', None),
     ('_tool_call_span', None),
+    ('_tool_refusal', None),
     ('_permission_layers', None),
 )
 
@@ -251,6 +256,14 @@ class DurableRunContext(RunContext[AgentDepsT]):
         """Mark a framework-attached field as readable after deserialization."""
         instance_fields = object.__getattribute__(self, '__dataclass_fields__')
         instance_fields[name] = RunContext.__dataclass_fields__[name]
+
+    @property
+    def attributed_capability_id(self) -> str | None:
+        """Not supported inside a durable unit: reading it raises a `UserError`."""
+        raise UserError(
+            f'`attributed_capability_id` is not supported on {self.__class__.__name__!r} inside a durable unit. '
+            'Read it outside the unit, such as in a capability hook.'
+        )
 
     @property
     def _model_call_args(self) -> dict[str, Any]:
@@ -400,12 +413,19 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
+        # The serialized `tool_access='copy'` capability state, which the unit works on a copy of. Left out when there
+        # is none, so payloads of runs that don't use it are unchanged.
+        if (run_state := ctx._run_state) is not None and (capability_state := run_state.snapshot()):
+            serialized['_capability_state'] = capability_state
         # Carried only in a traced run, so an untraced run's payload doesn't change: span creation in the unit reads
         # them, and nothing else may, as their ids differ on every attempt and replay.
         if (run_span := ctx.instrumentation.run_span) is not None:
             serialized['_run_span'] = run_span
         if (tool_call_span := ctx.instrumentation.tool_call_span) is not None:
             serialized['_tool_call_span'] = tool_call_span
+        # New dispatches on legacy runs can reach a worker that saw none of the preceding calls.
+        if (refusal := ctx._tool_refusal) is not None:
+            serialized['_tool_refusal'] = refusal
         # Only when the harness set a managed layer for this call, so every other payload is unchanged.
         if (layers := permission_layers(ctx)) is not None:
             serialized['_permission_layers'] = layers
@@ -442,7 +462,8 @@ class DurableRunContext(RunContext[AgentDepsT]):
         model stream inside the unit. The workspace is rebuilt from its serialized
         [`WorkspaceRef`][pydantic_ai.workspaces.WorkspaceRef], and `pending_messages` and `_compaction_requests` get
         guards so `ctx.enqueue()` and `ctx.request_compaction()` raise the shared explanations worded with
-        `engine_spec`'s nouns.
+        `engine_spec`'s nouns. A [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] declared with
+        `tool_access='copy'` reads a copy of the value serialized at dispatch, and any other raises the same way.
         `ctx.validation_context` is rebuilt from the agent's `validation_context` setting the first
         time it's read.
         """
@@ -461,6 +482,15 @@ class DurableRunContext(RunContext[AgentDepsT]):
         ctx.__dict__['_compaction_requests'] = CompactionRequestGuard(
             compaction_request_not_supported_message(engine_spec.durable_unit_noun, engine_spec.durable_container_noun)
         )
+        # Capability state stays in the container's memory: the unit works on copies of the `tool_access='copy'`
+        # state serialized at dispatch, and reading any other state explains why it can't, rather than the field
+        # guard's advice to carry the field.
+        ctx.__dict__['_run_state'] = UnitCapabilityState(
+            ctx.__dict__.pop('_capability_state', None) or {},
+            engine_spec.durable_unit_noun,
+            engine_spec.durable_container_noun,
+        )
+        ctx._expose_field('_run_state')
         return ctx
 
 

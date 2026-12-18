@@ -48,7 +48,13 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness._workspace_provider import check_provider, check_timeout, command_argv, stop_shielded
+from pydantic_ai_harness._workspace_provider import (
+    check_provider,
+    check_timeout,
+    command_argv,
+    lifecycle_span,
+    stop_shielded,
+)
 from pydantic_ai_harness.computer_use import Display, SupportsDisplay
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
 from pydantic_ai_harness.computer_use._x11 import DISPLAY, start_display_script, x11_display
@@ -358,25 +364,26 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
         """Create or start the container once, however many first operations race, and return the working directory."""
         async with self._lock:
             if self._resolved_working_dir is None:
-                if self._ref is None:
-                    await self._create()
-                else:
-                    await self._start()
-                # Created here rather than by `docker run --workdir`, which Podman refuses for a missing directory.
-                if self._working_dir is None:
-                    result = await self._exec(['sh', '-c', 'pwd -P'], env={}, timeout=None, workdir=None)
-                else:
-                    script = 'mkdir -p "$1" && cd "$1" && pwd -P'
-                    result = await self._exec(
-                        ['sh', '-c', script, 'sh', self._working_dir], env={}, timeout=None, workdir='/'
-                    )
-                printed = result.stdout.removesuffix('\n')
-                if result.exit_code != 0 or not posixpath.isabs(printed):
-                    raise WorkspaceError(
-                        f'could not create or enter the working directory of Docker workspace {self._name}: '
-                        f'exit code {result.exit_code}: {result.stderr.strip() or result.stdout!r}'
-                    )
-                self._resolved_working_dir = printed
+                with lifecycle_span(self, PROVIDER, attach=self._ref is not None):
+                    if self._ref is None:
+                        await self._create()
+                    else:
+                        await self._start()
+                    # Created here rather than by `docker run --workdir`, which Podman refuses for a missing directory.
+                    if self._working_dir is None:
+                        result = await self._exec(['sh', '-c', 'pwd -P'], env={}, timeout=None, workdir=None)
+                    else:
+                        script = 'mkdir -p "$1" && cd "$1" && pwd -P'
+                        result = await self._exec(
+                            ['sh', '-c', script, 'sh', self._working_dir], env={}, timeout=None, workdir='/'
+                        )
+                    printed = result.stdout.removesuffix('\n')
+                    if result.exit_code != 0 or not posixpath.isabs(printed):
+                        raise WorkspaceError(
+                            f'could not create or enter the working directory of Docker workspace {self._name}: '
+                            f'exit code {result.exit_code}: {result.stderr.strip() or result.stdout!r}'
+                        )
+                    self._resolved_working_dir = printed
             return self._resolved_working_dir
 
     @property

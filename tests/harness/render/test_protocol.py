@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
+from typing import ClassVar
 
 import pytest
 from pydantic import TypeAdapter
 from render.workflows import Workflows
 
 from pydantic_ai import Agent, ModelRetry, RunContext
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -525,6 +526,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_in_flight',  # live registry holding the run's in-flight tasks
         '_durable_operations',  # workflow-side callables; worker dispatch is pre-registered
         '_run_capabilities_by_id',  # live per-run capability instances are recovered from the worker's agent
+        '_activated_capabilities',  # live capability instances `on_activate` ran for, tracked workflow-side only
         '_capability_resolutions',  # what binding and `for_run` replaced, read only by the run span in the host
         'workspace',  # live facade; only its ref crosses, as `workspace_ref`
         '_run_held_toolsets',  # a child task may run in another process, so it enters its own toolsets
@@ -532,6 +534,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_dispatched_tool_name',  # names a tool in the live `tool_manager`, which a child task doesn't have
         '_dispatched_capability',  # the live capability that owned that tool
         '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
+        '_enclosing_runs',  # live contexts of the runs this one was started in; a run in a child task starts afresh
         '_tool_call',  # read only where the run dispatches the call, as `args_as_sent`
     }
     carried_only_when_set = {
@@ -540,10 +543,16 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
         '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
         '_permission_layers',  # set only when a tool call carries a managed permission layer; defaults to empty
+        '_tool_refusal',  # set only for a call the run refused but must still dispatch; defaults to `None`
+    }
+    carried_via_derived_key = {
+        # Carried as `_capability_state`, the `tool_access='copy'` values a child task starts from, and only when
+        # there are any; other state stays workflow-side and is refused inside a child task.
+        '_run_state': '_capability_state',
     }
     carried: set[str] = set()
     runtime = RenderWorkflows[None](Workflows())
-    agent = Agent(TestModel(), name='context-coverage', deps_type=type(None), capabilities=[runtime])
+    agent = Agent(TestModel(), name='context-coverage', deps_type=type(None), capabilities=[runtime, _NotesReadFirst()])
 
     @agent.tool_plain
     async def noop() -> str:
@@ -553,8 +562,24 @@ async def test_run_context_serialization_is_exhaustive() -> None:
     assert 'checked' in await run_agent_in_task(agent, runtime, context)
 
     assert carried & intentionally_unserialized == set()
-    uncategorized = set(RunContext.__dataclass_fields__) - carried - intentionally_unserialized - carried_only_when_set
+    assert set(carried_via_derived_key.values()) <= carried
+    uncategorized = (
+        set(RunContext.__dataclass_fields__)
+        - carried
+        - intentionally_unserialized
+        - carried_only_when_set
+        - set(carried_via_derived_key)
+    )
     assert uncategorized == set()
+
+
+class _NotesReadFirst(AbstractCapability[None]):
+    """Holds `tool_access='copy'` state, read before the first tool call so the run has a value to carry."""
+
+    lines: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], tool_access='copy')
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        self.lines(ctx)
 
 
 async def test_a_child_task_tool_reads_the_runs_user_id() -> None:

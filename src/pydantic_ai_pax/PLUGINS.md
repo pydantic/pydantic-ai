@@ -273,10 +273,14 @@ Where a server is configured only caps its `authority`, and never raises it. You
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
 field means `"operator"`. A server from a project file is capped at what
 [folder trust](docs/reference.md#folder-trust) gives that folder's files: `"none"`
-in an untrusted or undecided folder, `"operator"` in a trusted one. Outside a Git
-repository, a file Pax finds in a folder above the session's is also capped at that
-folder's own decision, so trusting a subfolder doesn't extend to it. Omitted, it has
-as much as that allows. Accepting a file with `/mcp trust accept` lets its servers
+in an untrusted or undecided folder, `"operator"` in a trusted one. For `.mcp.json` and
+`.pax/mcp_servers.json` (including the `.clai` fallback) from the session folder
+up to the repository root, Pax uses the session
+folder's trust level, even when a `/workspace` conversation runs in a sandbox.
+Outside a Git repository, a file Pax finds in a parent
+folder is also capped by that folder's own trust decision. Trusting a subfolder
+doesn't extend trust to its parents. If you omit `authority`, the server gets the
+maximum its folder allows. Accepting a file with `/mcp trust accept` lets its servers
 run; it doesn't raise the cap. A server that asks for more than its folder allows
 is capped, and Pax prints a line naming the server, the level it asked for and the
 level it got.
@@ -1387,6 +1391,26 @@ file. Reloading a disabled plugin is rejected; enable it first. Drop-in entry
 modules are compiled from current source. Installed modules use `importlib.reload`,
 which can retain globals removed from source; initialize plugin state explicitly.
 
+A plugin loaded before a conversation's first request, at startup or by `/plugins enable` before you
+have sent anything, is part of the instructions every request carries. One that loads once the
+conversation has begun (`/plugins enable`, `/plugins reload`, `load_plugin`, or another live
+session's change) is bound as an [on-demand
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `plugin_<name>`, that Pax
+loads from code on the next prompt: its instructions are appended to the conversation. On
+`--resume`, Pax restores the group from the saved load or, even before the next prompt, from the
+conversation's plugin modes in the same settings database. If a plugin was enabled elsewhere while
+this conversation was closed, Pax has no record of its load here. Resuming can then add its
+instructions to the standing prompt and change the cached prefix. The same applies to a fork whose
+history ends before the load. Reloading it appends what changed; disabling it appends a withdrawal
+note, which doesn't remove the earlier text from the history. Only a capability that contributes
+instructions alone joins the group; one returned as a function, deferred itself, with tools,
+declaring a class authority below operator, or overriding any hook stays bound as before, since a
+group member's hooks apply only while the group is loaded. An instance lowered via `with_authority`
+can join, but its instructions still arrive as framed data. Unloading or reloading a plugin loaded
+before the conversation began still changes the instructions. With `--agent`, an agent that has no
+on-demand capability gains the `load_capability` tool when the first such group is bound, which
+moves the prefix once.
+
 `/reload` refreshes Pax code, not Harness or core. After changing those packages,
 restart with the same launch options and `--resume` to continue the saved session.
 Keep the worktree if asked to remove it. Exit removes a clean `--worktree` checkout with no
@@ -1434,7 +1458,7 @@ settings using the former import paths are redirected to the new modules.
 |---|---|---|---|
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": false, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions; `pax`'s own agent turns on `sub_agents` |
-| `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
+| `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{"questions": true, "question_timeout_seconds": null}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
@@ -1929,14 +1953,20 @@ it. See [Keyboard setup](docs/reference.md#keyboard-setup).
 Drag over the question, its header, or an option, or double- or triple-click one, to
 select text; releasing copies it to the clipboard without choosing an answer. Transcript
 text remains selectable too.
-`/plugins disable ask_user` takes the tool away, and a session without a terminal, such as
-`pax --web` or piped output, never gets it. While the [`web` plugin](#web-this-session-in-your-browser)
-is loaded, it asks the questions instead, in the browser and this picker at once.
+`/plugins disable ask_user` takes the tool away and the approval picker with it, and a session
+without a terminal, such as `pax --web` or piped output, never gets the tool. Settings: `questions`
+(default `true`; `false` keeps the approval picker but offers no `ask_user_question`, for a session
+nobody watches) and `question_timeout_seconds` (default empty, wait for an answer; harness
+`AskUser.timeout`, per `ask_user_question` call, which never applies to approvals). They apply to
+this picker only: while the [`web` plugin](#web-this-session-in-your-browser) is loaded, it asks the
+questions instead, in the browser and this picker at once, and its own `ask_user` setting decides
+whether the model may ask.
 
 The same picker asks about the calls [`/permissions`](docs/reference.md#permissions) holds: the plugin also binds
 `runtime/permissions.py`'s `approval_handler`, an `ApprovalHandler` (a core `HandleDeferredToolCalls`) whose handler
-is harness `approval_ask`, which puts each held call to the answerer as a question with `Approve`, `Approve for this
-session`, and `Deny`; a typed answer denies the call with it as the reason. The held command is printed in full above the
+uses harness `ask_permissions` to put each held call to the answerer as a question with `Approve`, `Approve for this
+session`, and `Deny`. A typed answer denies the call with that reason. For `auto` reviews, the session remembers
+commands you deny in this conversation, even after compaction. The held command is printed in full above the
 picker first, since the picker cuts its question to the rows it has (`TerminalAnswerer.ask_approval`); a
 replacement approver should show it in full too. A replacement for this plugin that should answer approvals binds
 `approval_handler` with its own approver; without one, held calls are denied. With `input.questions=composer`,
@@ -3098,7 +3128,7 @@ each page the model sees, declare `KeenableSearch` under the same id, which take
 the built-in's place:
 
 ```text
-/plugins add web_search pydantic_ai_harness.keenable:KeenableSearch '{"max_results": 10}'
+/plugins add web_search pydantic_ai_harness.keenable:KeenableSearch '{"num_results": 10}'
 ```
 
 That declaration is not deferred: its tools are in every request.
@@ -3455,6 +3485,11 @@ How to write a plugin, everything it can declare, and how to test it: see
 [Writing Pax plugins](docs/writing-plugins.md). Defining a plugin class checks it: a `scope`
 other than `'session'` or `'process'` raises `ValueError`, and a `Plugin[...]` settings argument
 that is not a pydantic `BaseModel` raises `TypeError`. Every moment's event but `TurnStart` is frozen.
+For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus each batched
+follow-up) and `on_turn_end` fires once with `TurnEnd.text` set to the accepted entries joined by
+`\n`; any extra entry whose `TurnStart` fired but that does not join the batch (cancelled, failed,
+blank, overridden, or edited/removed while hooks awaited) gets a matching
+`TurnEnd(outcome='cancelled')` and, if still queued, runs on its own turn later.
 
 ## OpenAI- and Anthropic-compatible servers
 
