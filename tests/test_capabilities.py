@@ -5261,3 +5261,109 @@ async def test_a_result_hook_rejecting_an_answer_raises_raw_from_handle_call_whe
     result = await agent.run('go')
 
     assert result.output == f'raw {type(error).__name__}: {error}'
+
+
+async def test_attributed_capability_id_names_the_capability_whose_hook_or_tool_is_running() -> None:
+    """A capability's hooks and tools see their own run id, also for a capability the run named; other code sees `None`.
+
+    Not a VCR test: which capability the context names is in-process run state, which a recorded provider
+    exchange can't show.
+    """
+    seen: dict[str, str | None] = {}
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool
+    def probe_tool(ctx: RunContext[None]) -> str:
+        seen['tool'] = ctx.attributed_capability_id
+        return 'ok'
+
+    @dataclass
+    class Probe(AbstractCapability[None]):
+        id: str | None = 'probe'
+
+        def get_toolset(self) -> FunctionToolset[None] | None:
+            return toolset if self.id == 'probe' else None
+
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            seen.setdefault(f'hook:{self.id}', ctx.attributed_capability_id)
+            [run_id] = [run_id for run_id, capability in ctx.capabilities.items() if capability is self]
+            seen.setdefault(f'registered:{self.id}', run_id)
+            return request_context
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('probe_tool', {}), ToolCallPart('agent_tool', {}, tool_call_id='agent')]
+            )
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[Probe(), Probe(id=None)])
+
+    @agent.tool
+    def agent_tool(ctx: RunContext[None]) -> str:
+        seen['agent_tool'] = ctx.attributed_capability_id
+        return 'ok'
+
+    await agent.run('go')
+
+    assert seen['hook:probe'] == 'probe'
+    assert seen['tool'] == 'probe'
+    assert seen['agent_tool'] is None
+    # A capability without an `id` sees the run id it was registered under.
+    assert seen['hook:None'] == seen['registered:None'] != 'probe'
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert ctx.attributed_capability_id is None
+    # A capability the run hasn't registered, as in a unit test, gives its own `id`, or `None` without one.
+    assert ctx.attributed_to(Probe(id='direct')).attributed_capability_id == 'direct'
+    assert ctx.attributed_to(Probe(id=None)).attributed_capability_id is None
+
+
+async def test_attributed_capability_id_in_instructions_and_for_run() -> None:
+    """Instructions see the capability's run id, and `for_run` its own `id` or `None`.
+
+    Not a VCR test: which capability the context names is in-process run state, which a recorded provider
+    exchange can't show.
+    """
+    seen: dict[str, str | None] = {}
+
+    @dataclass
+    class Probe(AbstractCapability[None]):
+        id: str | None = 'probe'
+
+        async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+            seen.setdefault(f'for_run:{self.id}', ctx.attributed_capability_id)
+            return self
+
+        def get_instructions(self) -> AgentInstructions[None]:
+            def instructions(ctx: RunContext[None]) -> str:
+                seen.setdefault(f'instructions:{self.id}', ctx.attributed_capability_id)
+                return 'probe'
+
+            return instructions
+
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if self.id is None:
+                [run_id] = [run_id for run_id, capability in ctx.capabilities.items() if capability is self]
+                seen.setdefault('registered:None', run_id)
+            return request_context
+
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[Probe(), Probe(id=None)],
+    )
+    await agent.run('go')
+
+    # In `for_run`, before the run assigns ids, a capability without an `id` gives `None`.
+    unnamed = seen.pop('registered:None')
+    assert seen == {
+        'for_run:probe': 'probe',
+        'for_run:None': None,
+        'instructions:probe': 'probe',
+        'instructions:None': unnamed,
+    }
+    assert unnamed not in (None, 'probe')

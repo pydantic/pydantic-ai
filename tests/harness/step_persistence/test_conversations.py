@@ -26,6 +26,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.media import MediaStore
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -542,6 +543,17 @@ def test_windows_probe_rejects_relative_system_root(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(sys, 'platform', 'win32')
     with pytest.raises(ValueError, match='absolute Windows path'):
         ensure_inactive(ConversationSummary(workspace='/a', outcome='running', owner_pid=123))
+
+
+def test_the_old_session_store_names_are_deprecated_aliases() -> None:
+    with pytest.warns(HarnessDeprecationWarning, match='renamed to `.*conversations.SqliteSessionStore`'):
+        alias = conversations_module.SqliteConversationStore
+    assert alias is SqliteSessionStore
+    with pytest.warns(HarnessDeprecationWarning, match='renamed to `.*conversations.SessionConflict`'):
+        conflict = conversations_module.ConversationConflict
+    assert conflict is SessionConflict
+    with pytest.raises(AttributeError, match='no attribute'):
+        conversations_module.Unknown
 
 
 async def test_only_remembered_writes_keep_their_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
