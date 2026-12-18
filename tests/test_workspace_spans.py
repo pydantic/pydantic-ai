@@ -708,15 +708,19 @@ async def test_a_failed_step_is_an_error_with_its_message_only_with_content(
 
     await agent.run('go', workspace=workspace)
 
-    step = next(span for span in exporter.get_finished_spans() if span.name == 'example setup')
-    assert span_tree(exporter)[1] == (
-        'example setup',
-        'workspace run',
-        {'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceUnavailableError'},
-    )
-    assert step.status.status_code.name == 'ERROR'
-    exported = str([step.status.description, *(event.attributes for event in step.events)])
-    assert ('/home/secret' in exported) is include_content
+    error_type = {'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceUnavailableError'}
+    assert [
+        (name, parent, {k: v for k, v in attrs.items() if k == 'error.type'})
+        for name, parent, attrs in span_tree(exporter)
+    ] == [
+        ('workspace run', 'execute_tool use', error_type),
+        ('example setup', 'workspace run', error_type),
+    ]
+    for name in ('workspace run', 'example setup'):
+        span = next(span for span in exporter.get_finished_spans() if span.name == name)
+        assert span.status.status_code.name == 'ERROR'
+        exported = str([span.status.description, *(event.attributes for event in span.events)])
+        assert ('/home/secret' in exported) is include_content
 
 
 async def test_a_step_outside_a_call_leaves_the_calls_in_it_traced(tmp_path: Path, instrumented: Instrumented) -> None:
