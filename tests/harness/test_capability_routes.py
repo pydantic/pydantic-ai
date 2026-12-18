@@ -337,5 +337,7 @@ async def test_the_native_route_attributes_the_probes(tmp_path: Path) -> None:
         assert seen.scope == ('request' if name == 'probe:request_scoped' else 'conversation')
         assert seen.source == CapabilitySource('plugin', authority='none')
         # A reminder keeps its instruction voice, rendered with a note that it has no authority; the others are data.
-        expected_frame = ('instruction', None) if name == 'probe:request_scoped' else ('data', 'capability_content')
+        expected_frame = (
+            ('instruction', None) if name == 'probe:request_scoped' else ('data', 'pydantic_ai_capability_content')
+        )
         assert seen.frame == expected_frame
