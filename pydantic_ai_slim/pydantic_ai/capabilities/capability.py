@@ -544,6 +544,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         description: str | None = None,
         render: Callable[[Any], StructuredContent] | None = None,
         on_change: Literal['append', 'rewrite'] = 'append',
+        placement: Literal['before_prompt', 'after_prompt'] = 'before_prompt',
     ) -> StateDecorator[AgentDepsT]:
         """Decorator to register a function that generates the current value of a piece of state the model sees.
 
@@ -587,6 +588,8 @@ class Capability(AbstractCapability[AgentDepsT]):
                 sent as a unified diff of its text rather than as a JSON Patch.
             on_change: How the history keeps a changed value: see
                 [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change].
+            placement: Where in its request a statement is recorded: right before the user's prompt by default, or
+                after it. See [`StatePart.placement`][pydantic_ai.messages.StatePart.placement].
 
         Raises:
             UserError: If the key isn't a valid [`StatePart.key`][pydantic_ai.messages.StatePart.key], or a state
@@ -602,6 +605,7 @@ class Capability(AbstractCapability[AgentDepsT]):
                 description=description,
                 render=render,
                 on_change=on_change,
+                placement=placement,
             )
             return func
 
