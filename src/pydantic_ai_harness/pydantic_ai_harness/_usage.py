@@ -2,18 +2,39 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import TypeVar
 
 from pydantic_ai import RunContext
 from pydantic_ai._usage_reservations import (
+    RequestReservation,
     claimed_request as claimed_request,
     reserved_usage_limits,
 )
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 T = TypeVar('T')
+
+
+@contextmanager
+def reserved_request(ctx: RunContext[object]) -> Generator[None]:
+    """Reserve one request against `ctx.usage` for the block, released on exit, counted or not.
+
+    For a model call a capability makes itself, outside the request step that reserves the pending
+    request: while it runs on a usage of its own (a nested run's copy, a judge's), runs sharing
+    `ctx.usage` see the request in flight and can't send past `request_limit` meanwhile. The caller
+    counts the request in `ctx.usage` with no `await` before the block exits, so no run sees it both
+    reserved and counted. With no usage limits there is nothing to reserve.
+    """
+    reservation = RequestReservation(ctx.usage)
+    if ctx.usage_limits is not None:
+        reservation.reserve(ctx.usage_limits)
+    try:
+        yield
+    finally:
+        reservation.release()
 
 
 def has_request_room(ctx: RunContext[object]) -> bool:

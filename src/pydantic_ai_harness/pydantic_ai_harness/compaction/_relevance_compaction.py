@@ -22,7 +22,6 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
-from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
@@ -44,7 +43,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness._inherited_settings import inherit_run_model_settings
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text, user_prompt_text
-from pydantic_ai_harness._usage import request_step_usage_limits
+from pydantic_ai_harness._usage import request_step_usage_limits, reserved_request
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
 from pydantic_ai_harness.compaction._handler import (
     check_uncounted_usage,
@@ -703,11 +702,9 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             limits.check_before_request(ctx.usage)
         # The set counts as one request of the run, so that one is reserved against the shared usage while the
         # judges run on usages of their own, and released once the set is counted (at settle, with no `await`
-        # between) or known not to be. Runs sharing the usage then can't send past `request_limit` meanwhile.
-        reservation = RequestReservation(ctx.usage)
-        if ctx.usage_limits is not None:
-            reservation.reserve(ctx.usage_limits)
-        try:
+        # between) or known not to be. A judge's further requests, such as retries, are not reserved; they
+        # are counted when the set settles, below.
+        with reserved_request(ctx):
             usage = RunUsage()
             gate = anyio.Semaphore(self.judge_concurrency)
             error: Exception | None = None
@@ -750,8 +747,6 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 raise error
             judged = [judgement for judgement in judgements if judgement is not None]
             return _Judged(judged, settle_nested_usage(ctx, counted))
-        finally:
-            reservation.release()
 
     def _cached_judgements(self, keys: Sequence[str]) -> list[_Judgement | None]:
         """The cached judgement of each step by its key, or `None`, marking each one found as recently used."""

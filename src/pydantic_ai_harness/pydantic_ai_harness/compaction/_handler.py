@@ -445,13 +445,23 @@ class NestedUsage:
         """What the nested run counted."""
         return self.usage - self.baseline
 
-    def following(self, ctx: RunContext[Any], *, uncounted: RequestUsage | None = None) -> NestedUsage:
+    def following(
+        self, ctx: RunContext[Any], *, uncounted: RequestUsage | None = None, already_counted_requests: int = 0
+    ) -> NestedUsage:
         """What the nested run counted, on top of the run's usage, for its next request, such as a summary's next chunk.
 
         Each further request is checked against the run's limits with what the earlier ones spent.
+        *already_counted_requests* is what earlier requests already counted in the run's usage as they completed,
+        such as a chunked summary's finished chunks: the run's usage the next request starts from already has them,
+        so they're taken out of both what it carries over and the baseline its spent is measured from.
         """
         current = nested_usage(ctx, uncounted=uncounted)
-        current.usage.incr(self.spent)
+        spent = self.spent
+        if already_counted_requests:
+            spent = copy.deepcopy(spent)
+            spent.requests -= already_counted_requests
+            current.baseline.requests -= already_counted_requests
+        current.usage.incr(spent)
         return current
 
 
@@ -489,14 +499,18 @@ def check_uncounted_usage(ctx: RunContext[Any], uncounted: RequestUsage) -> None
         raise
 
 
-def settle_nested_usage(ctx: RunContext[Any], nested: NestedUsage) -> RequestUsage:
+def settle_nested_usage(
+    ctx: RunContext[Any], nested: NestedUsage, *, already_counted_requests: int = 0
+) -> RequestUsage:
     """What the nested run counted in *nested*: its requests count in the run's `usage.requests` now.
 
     So `request_limit` keeps bounding summaries and judges. Its tokens and cost are returned, for the handler's
-    `CompactionResult.usage`: core adds those to the run's usage.
+    `CompactionResult.usage`: core adds those to the run's usage. *already_counted_requests* is what the caller
+    already counted in the run's usage as it went, such as a chunked summary's finished chunks, which this
+    settle must not count again.
     """
     spent = nested.spent
-    ctx.usage.requests += spent.requests
+    ctx.usage.requests += spent.requests - already_counted_requests
     return RequestUsage(
         input_tokens=spent.input_tokens,
         cache_write_tokens=spent.cache_write_tokens,
@@ -514,12 +528,14 @@ def settle_nested_usage(ctx: RunContext[Any], nested: NestedUsage) -> RequestUsa
     )
 
 
-def count_failed_nested_usage(ctx: RunContext[Any], nested: NestedUsage) -> None:
+def count_failed_nested_usage(ctx: RunContext[Any], nested: NestedUsage, *, already_counted_requests: int = 0) -> None:
     """Count everything a nested run that failed counted in *nested* in the run's usage, requests included.
 
     A failed nested run leaves no `CompactionResult` to carry its tokens, so they're counted here.
+    *already_counted_requests* is what the caller already counted as it went, which must not count again.
     """
     ctx.usage.incr(nested.spent)
+    ctx.usage.requests -= already_counted_requests
 
 
 def is_smaller(

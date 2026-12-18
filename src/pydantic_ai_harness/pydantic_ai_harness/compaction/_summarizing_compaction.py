@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, ca
 from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from pydantic_ai._capability_loads import is_load_part
 from pydantic_ai._capability_parts import effective_authority
-from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
@@ -56,7 +55,7 @@ from pydantic_ai_harness._inherited_settings import (
     inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
-from pydantic_ai_harness._usage import request_step_usage_limits
+from pydantic_ai_harness._usage import request_step_usage_limits, reserved_request
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
@@ -1144,18 +1143,16 @@ async def _run_reserved_summary_request(
     """Run one summary request on *usage*'s copy, reserved against the shared usage while it runs.
 
     The nested run counts in a deepcopy other runs can't see, so the request is reserved against `ctx.usage`
-    for the run's duration. The limits are taken before the reservation, so the nested run's check doesn't
-    subtract this request's own reservation. The reservation is released in `finally`: with no `await` before
-    the caller counts the request (at settle, or in `count_failed_nested_usage`), so no other run sees it
-    both reserved and counted.
+    for the run's duration, and counted in `ctx.usage.requests` as soon as it completes, with no `await`
+    before the reservation is released: a chunked summary's earlier chunks then stay counted while later
+    ones run, instead of surfacing only at settle. The limits are taken before the reservation, so the
+    nested run's check doesn't subtract this request's own reservation.
     """
     limits = request_step_usage_limits(ctx)
-    reservation = RequestReservation(ctx.usage)
-    if ctx.usage_limits is not None:
-        reservation.reserve(ctx.usage_limits)
-    try:
+    before = usage.usage.requests
+    with reserved_request(ctx):
         with second_model_prompt():
-            return await agent.run(
+            result = await agent.run(
                 prompt,
                 model_settings=run_settings,
                 conversation_id=ctx.conversation_id,
@@ -1163,8 +1160,8 @@ async def _run_reserved_summary_request(
                 usage_limits=limits,
                 event_stream_handler=event_stream_handler,
             )
-    finally:
-        reservation.release()
+        ctx.usage.requests += usage.usage.requests - before
+    return result
 
 
 async def write_summary(
@@ -1247,6 +1244,7 @@ async def write_summary(
     start = 0
     calls = 0
     usage = nested_usage(ctx, uncounted=uncounted_usage)
+    counted_requests = 0
     try:
         while True:
             if requests.needs_more_requests_than(start, summary, max_requests - calls):
@@ -1259,7 +1257,8 @@ async def write_summary(
                 )
             prompt, start = requests.next(start, summary)
             if calls:
-                usage = usage.following(ctx, uncounted=uncounted_usage)
+                usage = usage.following(ctx, uncounted=uncounted_usage, already_counted_requests=counted_requests)
+            before = usage.usage.requests
             result = await _run_reserved_summary_request(
                 agent,
                 prompt,
@@ -1268,14 +1267,17 @@ async def write_summary(
                 run_settings=run_settings,
                 event_stream_handler=summarizer.event_stream_handler,
             )
+            counted_requests += usage.usage.requests - before
             summary = result.output
             calls += 1
             if start == len(messages):
                 break
     except BaseException:
-        count_failed_nested_usage(ctx, usage)
+        count_failed_nested_usage(ctx, usage, already_counted_requests=counted_requests)
         raise
-    return WrittenSummary(summary, datetime.now(UTC), calls, settle_nested_usage(ctx, usage))
+    return WrittenSummary(
+        summary, datetime.now(UTC), calls, settle_nested_usage(ctx, usage, already_counted_requests=counted_requests)
+    )
 
 
 def record_summary_calls(written: WrittenSummary | str) -> None:
