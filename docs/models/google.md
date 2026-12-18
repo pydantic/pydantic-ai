@@ -311,11 +311,11 @@ The typed generation configuration also exposes voice selection, transcription a
 
 ### Interactions mid-conversation system prompts
 
-On Gemini 4 Neon and Gemini 4 Hydrogen on the Gemini API, [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) that comes right before the user's message as a native `system_input` step. The standing system prompt and instructions stay in `system_instruction`, and the step carries the change, with no `<system>` block and no announcement for it, so the prompt cache holds.
+On Gemini 4 Neon, Gemini 4 Hydrogen and `gemini-helium` on the Gemini API, [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) that comes right before the user's message as a native `system_input` step. The standing system prompt and instructions stay in `system_instruction`, and the step carries the change, with no `<system>` block and no announcement for it, so the prompt cache holds.
 
 A system prompt that comes next to a tool result goes out as a `<system>` block with the usual announcement and notes, and applies from the next model call. This is decided by the model's [`supports_system_prompts_before_user_turn`][pydantic_ai.profiles.ModelProfile.supports_system_prompts_before_user_turn] profile flag, so you don't need to do anything. On Google Cloud the flag is off, because nothing verifies the step there, so every mid-conversation system prompt goes out as a `<system>` block.
 
-Measured 2026-12-04 on gemini-4-hydrogen and gemini-4-neon (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and on steering after a tool result; sending native steps keeps the prompt cache.
+Measured 2026-12-04 on gemini-4-hydrogen and gemini-4-neon (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and on steering after a tool result; sending native steps keeps the prompt cache. `gemini-helium` is enabled because the API accepts the `system_input` step (200, `completed`, verified live 2026-12-18), not because of that steering measurement, which covers only hydrogen and neon.
 
 ### Interactions file inputs and outputs
 
@@ -622,7 +622,10 @@ levels with [`GoogleModelProfile.google_thinking_levels`][pydantic_ai.profiles.g
 `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-4-neon` support the `low`, `medium` and `high`
 levels, so `thinking=False` and `'minimal'` resolve to `low`. `gemini-4-hydrogen` and `gemini-4-neon` also support
 `xhigh`, their deepest reasoning, which `thinking='xhigh'` and `'max'` select; on models without it, they resolve to
-`high`. `google-genai` earlier than 3.3 doesn't list `XHIGH` in its `ThinkingLevel` enum, so the SDK warns
+`high`. `gemini-helium` supports every level from `minimal` to `xhigh`, so `thinking=False` and `'minimal'` send
+`minimal` and `thinking='xhigh'` and `'max'` send `xhigh`.
+
+`google-genai` earlier than 3.3 doesn't list `XHIGH` in its `ThinkingLevel` enum, so the SDK warns
 `XHIGH is not a valid ThinkingLevel` and sends the level anyway.
 
 On Google Cloud, `gemini-4-argon` rejects a `thinking_budget` in `google_thinking_config` with a 400 error: use
