@@ -890,6 +890,15 @@ async def test_a_key_of_a_capability_the_agent_no_longer_has_is_not_restated_aft
     assert not any('cart' in text for text in received.texts(1))
 
 
+def test_state_without_a_capability_has_no_owner_in_telemetry():
+    state = StatePart(key='page', content='checkout', source=UserSource())
+    settings = InstrumentationSettings(include_content=False)
+    messages = settings.messages_to_otel_messages([ModelRequest(parts=[state])])
+    assert messages == [
+        {'role': 'user', 'parts': [{'type': 'text', 'capability_kind': state.kind, 'state_statement': 'baseline'}]}
+    ]
+
+
 async def test_an_enqueued_key_of_a_capability_the_agent_still_has_stays_live():
     @dataclass
     class Reads(AbstractCapability[Any]):
