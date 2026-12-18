@@ -379,7 +379,7 @@ _GEMINI_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {'image/heic', 'image/heif
 """Images Gemini reads, as checked live on the Gemini API and Vertex AI (2026-11-04).
 
 HEIF is documented at https://ai.google.dev/gemini-api/docs/image-understanding. TIFF is left out because the probe
-recorded it only on Google's own APIs: `GoogleProvider` adds it for Gemini 3 on the Gemini API, and
+recorded it only on Google's own APIs: `GoogleProvider` adds it for Gemini 3 and `gemini-helium` on the Gemini API, and
 `_with_google_cloud_media_types` for Vertex AI. Gateways that reuse this profile keep it out.
 """
 
