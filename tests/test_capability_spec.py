@@ -1986,6 +1986,7 @@ def test_model_json_schema_with_capabilities():
                         'google-cloud:gemini-nano-banana-2.1',
                         'google-cloud:gemini-nano-banana-3',
                         'google-decisions:gemini-decision-1',
+                        'google-decisions:gemini-decision-2',
                         'google-interactions:gemini-3-pro-image',
                         'google-interactions:gemini-3.1-flash-image',
                         'google-interactions:gemini-3.1-flash-lite',

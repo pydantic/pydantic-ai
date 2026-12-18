@@ -19,7 +19,7 @@ from openai import AsyncOpenAI
 from pydantic_core import to_jsonable_python
 from rich.console import Console
 
-from pydantic_ai import Agent, BinaryContent, DeferredToolRequests, DeferredToolResults, RunContext, Tool, ToolDenied
+from pydantic_ai import Agent, BinaryContent, DeferredToolRequests, DeferredToolResults, RunContext, Tool
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
@@ -450,12 +450,19 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
     assert ran == [COMMAND] and [held.subject for held in asked] == [COMMAND]
     assert result.output == f'Tool said: ran {COMMAND}'
 
-    other = DeferredToolRequests(approvals=[ToolCallPart('other', {}, tool_call_id='x')])
     [_, unanswered, _] = session_permissions(lambda: 'auto')
-    results = await unanswered.handle_deferred_tool_calls(None, requests=other)  # pyright: ignore[reportArgumentType]
-    assert results is not None and list(results.approvals) == ['x']
-    denial = results.approvals['x']
-    assert isinstance(denial, ToolDenied) and denial.message == DEFAULT_MESSAGE
+
+    def call_other(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returned = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if returned:
+            return ModelResponse(parts=[TextPart(str(returned[0].content))])
+        return ModelResponse(parts=[ToolCallPart('other', {})])
+
+    def other() -> str:
+        raise AssertionError('a held call nobody answered ran')  # pragma: no cover
+
+    backstopped = Agent(FunctionModel(call_other), tools=[Tool(other, requires_approval=True)])
+    assert (await backstopped.run('go', capabilities=[unanswered])).output == DEFAULT_MESSAGE
     assert await unanswered.handle_deferred_tool_calls(None, requests=DeferredToolRequests()) is None  # pyright: ignore[reportArgumentType]
 
 
