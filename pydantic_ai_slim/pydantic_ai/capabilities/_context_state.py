@@ -7,7 +7,12 @@ from typing import Any, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
 from pydantic_ai import _utils
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import Authority, StatePart, StructuredContent
+from pydantic_ai.messages import (
+    Authority,
+    StatePart,
+    StructuredContent,
+    _check_state_key,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from .abstract import AbstractCapability, _state_context, _StateSource  # pyright: ignore[reportPrivateUsage]
@@ -165,9 +170,11 @@ def add_state_function(
 ) -> None:
     """Add the state capability that `@agent.state` or `@capability.state` builds from `func` to `states`.
 
-    It's added under `key`, or the function's name, and a `UserError` is raised if a function already states that key.
+    It's added under `key`, or the function's name. A `UserError` is raised if that isn't a valid key, or if a function
+    already states it.
     """
     key = key if key is not None else func.__name__
+    _check_state_key(key)
     if key in states:
         raise UserError(
             f'A state function for the key {key!r} is already registered: give one of them another `key=`, '

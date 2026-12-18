@@ -3245,6 +3245,22 @@ def test_agent_state_requires_an_authority_and_a_key_once():
         capability.state(authority='user')(basket)
 
 
+def test_a_state_decorator_refuses_an_invalid_key_when_it_registers():
+    """A bad key fails where the decorator is applied, not on the first model request."""
+    agent = Agent('test', deps_type=Deps)
+    with pytest.raises(UserError, match=r"`StatePart.key` must be .*got 'my cart'"):
+
+        @agent.state(authority='user', key='my cart')
+        def cart() -> str:  # pragma: no cover
+            return 'milk'
+
+    with pytest.raises(UserError, match=r"`StatePart.key` must be .*got 'préférence'"):
+
+        @Capability[Deps]().state(authority='user')
+        def préférence() -> str:  # pragma: no cover
+            return 'tea'
+
+
 async def test_agent_state_survives_a_capability_override():
     received = Received()
     agent = Agent(recording_model(received), capabilities=[Capability(id='extra')])

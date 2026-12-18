@@ -182,6 +182,7 @@ from ._state_parts import (
     StateStatement,
     capability_statements,
     drop_state_a_hook_ended,
+    may_hold_state,
     record_enqueued_state,
     record_state,
     record_state_after_compaction,
@@ -5027,6 +5028,33 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if isinstance(outcome, _messages.ModelResponse) and outcome.state == 'suspended':
             await _cancel_interrupted_job(request_context, outcome)
 
+    def _record_step_state(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+    ) -> None:
+        """Record this step's statements on its request, and note which statements history held before it."""
+        history = ctx.state.message_history
+        # An agent that states nothing, with no statement in its history, has nothing to record: skip the history passes.
+        if not any(self._step_state) and not may_hold_state(history):
+            self._step_state_records = self._step_earlier_state_records = frozenset[str]()
+            return
+        recorded = record_state(
+            history,
+            history,
+            _history_recording_targets(ctx, history),
+            *self._step_state,
+            owners=_state_owners(ctx, run_context),
+        )
+        self._step_state_records = frozenset(part.record_id for part in recorded)
+        self._step_earlier_state_records = frozenset(
+            part.record_id
+            for message in history[:-1]
+            if isinstance(message, _messages.ModelRequest)
+            for part in message.parts
+            if isinstance(part, _messages.StatePart)
+        )
+
     async def _prepare_request(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
@@ -5108,22 +5136,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self._step_state = await _get_state(ctx, run_context)
         # Recorded before the `before_model_request` hooks, like the content enqueued for this request, so a hook sees
         # every statement it's sent and can redact or remove it: what a hook leaves out isn't stated again after it.
-        history = ctx.state.message_history
-        recorded = record_state(
-            history,
-            history,
-            _history_recording_targets(ctx, history),
-            *self._step_state,
-            owners=_state_owners(ctx, run_context),
-        )
-        self._step_state_records = frozenset(part.record_id for part in recorded)
-        self._step_earlier_state_records = frozenset(
-            part.record_id
-            for message in history[:-1]
-            if isinstance(message, _messages.ModelRequest)
-            for part in message.parts
-            if isinstance(part, _messages.StatePart)
-        )
+        self._record_step_state(ctx, run_context)
         self._native_tool_factories = []
         self._step_loaded_parts = [part for parts in self._resolved_loaded_parts.values() for part in parts]
         model_request_parameters = await _prepare_request_parameters(

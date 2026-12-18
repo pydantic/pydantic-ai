@@ -6306,6 +6306,15 @@ _STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}')
 """What a [`StatePart.key`][pydantic_ai.messages.StatePart.key] may be: it's written into the frame as an attribute."""
 
 
+def _check_state_key(key: str) -> None:
+    """Raise a `UserError` unless `key` is a valid [`StatePart.key`][pydantic_ai.messages.StatePart.key]."""
+    if not _STATE_KEY.fullmatch(key):
+        raise UserError(
+            f'`StatePart.key` must be 1 to 128 letters, digits and `_.:/-` characters, starting with a letter, digit '
+            f'or `_`, like `ui_state`, `mcp.server.tool` or `repo_context/src/AGENTS.md`; got {key!r}.'
+        )
+
+
 @dataclass(repr=False, kw_only=True)
 class _StateContentPart(CapabilityPart, _register=False):
     """The `content` of a [`StatePart`][pydantic_ai.messages.StatePart], which a registered kind can't declare itself."""
@@ -6484,11 +6493,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
             self.source = content._source  # pyright: ignore[reportPrivateUsage]
         super().__post_init__()
         # Empty until it's recorded, on a part a `get_state()` mapping gives its key; `ctx.enqueue` refuses it.
-        if self.key and not _STATE_KEY.fullmatch(self.key):
-            raise UserError(
-                f'`StatePart.key` must be 1 to 128 letters, digits and `_.:/-` characters, starting with a letter, digit '
-                f'or `_`, like `ui_state`, `mcp.server.tool` or `repo_context/src/AGENTS.md`; got {self.key!r}.'
-            )
+        if self.key:
+            _check_state_key(self.key)
         if self.withdrawn and self.content != '':
             raise UserError(f"A withdrawal of the state {self.key!r} has no value: its `content` must be `''`.")
 

@@ -589,7 +589,8 @@ class Capability(AbstractCapability[AgentDepsT]):
                 [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change].
 
         Raises:
-            UserError: If a state function for the same key is already registered on this capability.
+            UserError: If the key isn't a valid [`StatePart.key`][pydantic_ai.messages.StatePart.key], or a state
+                function for the same key is already registered on this capability.
         """
 
         def decorator(func: StateFuncT) -> StateFuncT:
