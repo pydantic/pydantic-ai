@@ -40,7 +40,9 @@ from pydantic_ai_pax.config import (
     PluginSettings,
     Settings,
     features,
+    resolve_settings,
     settings_store,
+    validation_reason,
 )
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.input_bindings import InputBindings
@@ -2969,10 +2971,7 @@ def test_saved_read_only_choice_survives_the_read_only_default(
 
 
 def test_validation_reason_names_settings_by_key_and_keeps_other_locations() -> None:
-    from pydantic import BaseModel, ValidationError, model_validator
-
-    from pydantic_ai_pax.config import resolve_settings, validation_reason
-
+    """Not a VCR test: settings validation and error formatting make no model request."""
     with pytest.raises(ValidationError) as limit:
         resolve_settings({'run.request_limit': 0})
     assert validation_reason(limit.value) == 'run.request_limit: Input should be greater than 0'

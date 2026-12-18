@@ -1119,7 +1119,10 @@ def test_pax_project_file_wins_over_legacy_clai_fallback(tmp_path: Path) -> None
     ],
 )
 def test_project_file_errors_name_the_entry_as_written(tmp_path: Path, contents: JsonValue, reason: str) -> None:
-    """A rejected value is named by the key in the file, with no pydantic report around it."""
+    """A rejected value is named by the key in the file, with no pydantic report around it.
+
+    Not a VCR test: the project file is parsed locally, with no model request.
+    """
     (tmp_path / '.git').mkdir()
     (tmp_path / PROJECT_FILE).parent.mkdir()
     (tmp_path / PROJECT_FILE).write_text(json.dumps(contents))

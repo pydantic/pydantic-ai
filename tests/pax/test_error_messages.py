@@ -159,7 +159,10 @@ def test_missing_key_advice_for_providers_without_core_hint_and_other_user_error
     gateway = UserError(
         'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable or pass it via `gateway_provider(..., api_key=...)`.'
     )
-    assert '`PYDANTIC_AI_GATEWAY_API_KEY`' in error_message(gateway)
+    assert error_message(gateway) == (
+        'No API key for this model. Save one with /keys or set `PYDANTIC_AI_GATEWAY_API_KEY`, or use /login or '
+        '/model add for another provider.'
+    )
     assert error_message(UserError('Unknown model: nope')) == 'Unknown model: nope'
 
 

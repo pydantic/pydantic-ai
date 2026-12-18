@@ -43,35 +43,23 @@ def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseExcept
     return f'{message} ({detail})'
 
 
+# Core's missing-key advice is for code, such as `OpenAIProvider(api_key=...)`; in Pax a key is saved with `/keys`.
+# Providers word it alike whether or not they add core's hint about the keyless test model.
 _MISSING_KEY = re.compile(r'Set the `(\w+)` environment variable or pass it via `\w+\([^`]*api_key=\.\.\.\)`')
-
-
-def _missing_key_message(error: BaseException) -> str | None:
-    """Pax's advice when a provider has no API key, or `None` for any other error.
-
-    Core's message is advice for code, such as `OpenAIProvider(api_key=...)`; in Pax a key is saved with `/keys`.
-    Providers word it alike whether or not they add core's hint about the keyless test model.
-    """
-    from pydantic_ai.exceptions import UserError
-
-    found = isinstance(error, UserError) and _MISSING_KEY.search(str(error))
-    if not found:
-        return None
-    return (
-        f'No API key for this model. Save one with /keys or set `{found[1]}`, or use /login or /model add for '
-        'another provider.'
-    )
 
 
 def _advice(chain: list[BaseException]) -> str | None:
     """Pax's own advice for the first error in `chain` it has advice for, or `None`."""
-    from pydantic_ai.exceptions import ModelRateLimitError
+    from pydantic_ai.exceptions import ModelRateLimitError, UserError
     from pydantic_ai.providers.openai_codex import CredentialsRefreshError
     from pydantic_ai_pax.models.retry_after import retry_after_message
 
     for current in chain:
-        if (advice := _missing_key_message(current)) is not None:
-            return advice
+        if isinstance(current, UserError) and (found := _MISSING_KEY.search(str(current))):
+            return (
+                f'No API key for this model. Save one with /keys or set `{found[1]}`, or use /login or /model add '
+                'for another provider.'
+            )
         if isinstance(current, ModelRateLimitError) and (veto := retry_after_message(error=current)) is not None:
             return veto
         if isinstance(current, CredentialsRefreshError):
