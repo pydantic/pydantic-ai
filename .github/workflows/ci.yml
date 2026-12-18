@@ -2524,6 +2524,7 @@ jobs:
       # request event. It calls `setup-uv` itself, without the local action's retry.
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           python-version: "3.14"
           enable-cache: ${{ github.event_name != 'pull_request' }}
           cache-suffix: harness-localstack
@@ -3171,6 +3172,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           enable-cache: false
 
       # The committed bundle lags a web UI change until `pax-web-bundle.yml` lands its rebuild, so
@@ -3275,6 +3277,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           enable-cache: false
 
       - id: engine

@@ -122,6 +122,8 @@ class RootedWrites(WrapperWorkspace):
 - The check and the write are separate calls, so a symlink swapped in between is not caught. Use a sandbox
   for untrusted commands, not path checks.
 - `ctx.workspace.backend` reaches the provider's own API and bypasses every wrapper, `read_only` included.
+- In an instrumented run, a call to an operation the wrapper overrides is one
+  [workspace span](logfire.md#workspace-spans), and the calls the override makes add none.
 
 ## Marking who wrote the files {#workspace-authority}
 
