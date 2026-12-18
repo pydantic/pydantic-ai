@@ -238,7 +238,12 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
         for part in message.parts
         if isinstance(part, UserPromptPart | SystemPromptPart) and NOTE in str(part.content)
     ]
-    assert received == [('user-prompt', f'<capability_instructions>{NOTE}</capability_instructions>')]
+    assert received == [
+        (
+            'user-prompt',
+            f'<pyai:data kind="pydantic_ai.capability_instructions" capability="mcp_repo">{NOTE}</pyai:data>',
+        )
+    ]
 
 
 @pytest.mark.parametrize('trusted', [True, False], ids=['trusted', 'untrusted'])
