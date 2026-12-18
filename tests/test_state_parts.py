@@ -3773,10 +3773,11 @@ async def test_operator_state_takes_the_route_of_an_instruction_change_on_gemini
     parameters, messages = prepare_for(model, second.all_messages())
     _, steps = await model._map_messages(messages, parameters)  # pyright: ignore[reportPrivateUsage]
     dumped: list[dict[str, Any]] = json.loads(json.dumps(steps, default=str))
+    empty_content: list[dict[str, str]] = []
     texts = [
         (str(step['type']), str(content['text']))
         for step in dumped
-        for content in step.get('content') or []
+        for content in step.get('content') or empty_content
         if 'text' in content
     ]
     [(state_step, state_text)] = [(kind, text) for kind, text in texts if 'context_diff id="state:account"' in text]
