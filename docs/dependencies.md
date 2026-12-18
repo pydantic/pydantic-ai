@@ -110,9 +110,9 @@ Dependency fields can also be referenced in instructions and descriptions via [t
 
 [Instructions functions](agent.md#instructions), [function tools](tools.md) and [output validators](output.md#output-validator-functions) are all run in the async context of an agent run.
 
-If these functions are synchronous, defined with `def` rather than `async def`, Pydantic AI calls them with
-[`run_in_executor`][asyncio.loop.run_in_executor] in a thread pool. Prefer `async` functions when dependencies
-perform I/O, although synchronous dependencies also work.
+If these functions are synchronous, defined with `def` rather than `async def`, Pydantic AI runs them in worker threads using
+[`anyio.to_thread.run_sync`][anyio.to_thread.run_sync] by default. To use a custom thread pool, configure
+[`UseThreadExecutor`](capabilities/thread-executor.md). Prefer `async` functions when dependencies perform I/O, although synchronous dependencies also work.
 
 !!! note "`run` vs. `run_sync` and Asynchronous vs. Synchronous dependencies"
     Whether you use synchronous or asynchronous dependencies is completely independent of whether you use `run` or `run_sync` — `run_sync` is just a wrapper around `run` and agents are always run in an async context.
