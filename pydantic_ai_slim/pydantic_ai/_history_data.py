@@ -347,6 +347,8 @@ def _clamped_to_opening(groups: Sequence[_Group], opening: range, tag: DataTag |
     The newest are kept as `_filled_suffix` keeps them, so a long tool result that doesn't fit whole is kept cut from
     its start. When everything after the opening fits, the newest groups before it, from earlier runs, fill what is
     left the same way, after an elision. With no opening, or when the opening is the newest, it's the `'tail'` cut.
+    When earlier runs come before the opening and none of them fit, an elision leads, so the reader isn't shown the
+    opening as the start of the conversation.
     """
     elements = [group.text for group in groups]
     if _joined_len(elements) <= max_chars:
@@ -358,13 +360,19 @@ def _clamped_to_opening(groups: Sequence[_Group], opening: range, tag: DataTag |
     budget = max_chars - len(elision) - 1
     pinned, later = elements[opening.start : opening.stop], elements[opening.stop :]
     room = budget - _joined_len(pinned) - 1
-    tail = _filled_suffix(groups[opening.stop :], room)
+    if _filled_suffix(groups[opening.stop :], room) == later:
+        before = _filled_suffix(groups[: opening.start], room - _joined_len(later) - 1)
+        return '\n'.join([_elision(tag, 'tail'), *before, *pinned, *later])
+    lead = _earlier(tag, opening)
+    tail = _filled_suffix(groups[opening.stop :], room - _joined_len(lead) - len(lead))
     if not tail:
         return _opening_cut(groups, opening, tag, max_chars)
-    if tail != later:
-        return '\n'.join([*pinned, elision, *tail])
-    before = _filled_suffix(groups[: opening.start], room - _joined_len(later) - 1)
-    return '\n'.join([_elision(tag, 'tail'), *before, *pinned, *later])
+    return '\n'.join([*lead, *pinned, elision, *tail])
+
+
+def _earlier(tag: DataTag | RegisteredTag, opening: range) -> list[str]:
+    """The elision that leads a cut leaving out every earlier run before `opening`, if any came before it."""
+    return [_elision(tag, 'tail')] if opening.start else []
 
 
 def _opening_cut(groups: Sequence[_Group], opening: range, tag: DataTag | RegisteredTag, max_chars: int) -> str:
@@ -372,10 +380,11 @@ def _opening_cut(groups: Sequence[_Group], opening: range, tag: DataTag | Regist
 
     The opening keeps its oldest groups, up to half the budget, or the start of its first element when none fits, and
     the newest groups fill the rest, as `_filled_suffix` keeps them. When not even the start of the opening fits, the
-    newest are kept as `'tail'` keeps them.
+    newest are kept as `'tail'` keeps them. Earlier runs before the opening are left out with an elision ahead of it.
     """
     elision = _elision(tag, 'head_and_tail')
-    budget = max_chars - len(elision) - 1
+    lead = _earlier(tag, opening)
+    budget = max_chars - len(elision) - 1 - _joined_len(lead) - len(lead)
     elements = [group.text for group in groups[opening.start :]]
     head = _prefix(elements[: len(opening)], budget // 2)
     if not head and (start := _alone(groups[opening.start], budget // 2, from_end=False)):
@@ -384,7 +393,7 @@ def _opening_cut(groups: Sequence[_Group], opening: range, tag: DataTag | Regist
         # Not even the start of the opening fits, so the newest are all that is kept.
         return _clamped(groups[opening.start :], _elision(tag, 'tail'), max_chars, keep='tail')
     room = budget - _joined_len(head) - 1
-    return '\n'.join([*head, elision, *_filled_suffix(groups[opening.stop :], room)])
+    return '\n'.join([*lead, *head, elision, *_filled_suffix(groups[opening.stop :], room)])
 
 
 def _marker(elision: str, max_chars: int) -> str:

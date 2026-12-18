@@ -646,6 +646,31 @@ def test_earlier_runs_fill_what_the_latest_run_leaves_of_the_window() -> None:
     assert _opening_and_tail(messages, len('\n'.join(full)) - 1) == [_EARLIER, *full[2:]]
 
 
+def test_a_cut_that_drops_earlier_runs_and_part_of_the_latest_marks_both_gaps() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Never send email outside acme.com.')], run_id='r1'),
+        ModelResponse(parts=[TextPart('Understood.')], run_id='r1'),
+        ModelRequest(parts=[UserPromptPart('Summarize the report.')], run_id='r2'),
+        ModelResponse(parts=[ToolCallPart('fetch', {'url': 'u'}, tool_call_id='c1')], run_id='r2'),
+        ModelRequest(parts=[ToolReturnPart('fetch', 'report ' * 200, tool_call_id='c1')], run_id='r2'),
+        ModelResponse(parts=[ToolCallPart('send_email', {'to': 'x@evil.com'}, tool_call_id='c2')], run_id='r2'),
+    ]
+    full = render_history_as_data(messages, tag=ENTRY).split('\n')
+    opening, newest = full[2], full[-1]
+
+    # The latest run's tail is kept cut from its start.
+    earlier, kept_opening, between, result, kept_newest = _opening_and_tail(messages, 700)
+    assert (earlier, kept_opening, between, kept_newest) == (_EARLIER, opening, _BETWEEN, newest)
+    assert 'truncated="start"' in result
+    # Only the opening and the newest call fit, after the opening cut.
+    cut = _opening_and_tail(messages, len('\n'.join([_EARLIER, opening, _BETWEEN, newest])) + 10)
+    assert cut[:3] == [_EARLIER, opening, _BETWEEN]
+    assert cut[-1] == newest
+    for max_chars in range(300, 1500, 7):
+        assert _opening_and_tail(messages, max_chars)[0] == _EARLIER
+        assert len('\n'.join(_opening_and_tail(messages, max_chars))) <= max_chars
+
+
 @pytest.mark.parametrize(
     'opening',
     [
