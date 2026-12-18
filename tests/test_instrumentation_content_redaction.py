@@ -1322,16 +1322,22 @@ async def test_no_content_reaches_telemetry_from_state(include_content: bool) ->
     def ui_state(ctx: RunContext[object]) -> str:
         return '\n'.join([SECRETS['state'], *(f'line {i}' for i in range(20)), f'step {ctx.run_step}'])
 
+    class Reader(AbstractCapability[object]):
+        def get_toolset(self) -> FunctionToolset[object]:
+            tools = FunctionToolset[object]()
+
+            @tools.tool
+            def learn(ctx: RunContext[object]) -> str:
+                ctx.enqueue(StatePart(key='page', content=SECRETS['enqueued_state'], source=UserSource()))
+                return 'ok'
+
+            return tools
+
     agent = Agent(
         FunctionModel(respond),
-        capabilities=[Instrumentation(settings=settings)],
+        capabilities=[Instrumentation(settings=settings), Reader()],
     )
     agent.state(authority='user', key='ui')(ui_state)
-
-    @agent.tool
-    def learn(ctx: RunContext[object]) -> str:
-        ctx.enqueue(StatePart(key='page', content=SECRETS['enqueued_state'], source=UserSource()))
-        return 'ok'
 
     result = await agent.run(SECRETS['user_prompt'])
     # The state has to have reached the model, the second time as a change, or the sentinels prove nothing.
@@ -1343,6 +1349,15 @@ async def test_no_content_reaches_telemetry_from_state(include_content: bool) ->
     ]
     assert SECRETS['state'] in str(received[0]) and SECRETS['enqueued_state'] in str(received[1])
 
+    reader_id = statements[-1].capability_id
+    assert reader_id is not None and reader_id.startswith('<reader:')
+    histories = [
+        attributes['pydantic_ai.all_messages']
+        for span in exporter.get_finished_spans()
+        if (attributes := span.attributes) and 'pydantic_ai.all_messages' in attributes
+    ]
+    assert histories
+    assert (reader_id in str(histories)) is include_content
     check(exporter, include_content, {'user_prompt', 'state', 'enqueued_state', 'model_text'})
 
 
