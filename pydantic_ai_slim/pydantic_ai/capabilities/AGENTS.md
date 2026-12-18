@@ -113,6 +113,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 - `with_authority()` only lowers. It covers what the capability says mid-conversation and its instructions. It doesn't cover tool names, tool descriptions or tool return values. (#11935, #14457) It's best-effort framing, not a boundary ([`THREAT_MODEL.md`](../../../THREAT_MODEL.md)).
 - Instructions below `'operator'` never join the instructions sent as the system prompt. They are stated in the history as framed data. That framing is best effort: the model still reads the text. The rules for that text belong to [Trust tiers map to channels](../../../agent_docs/message-history-and-caching.md#trust-tiers-map-to-channels-and-nothing-is-ever-promoted). (#14457)
+- The same holds for a deferred capability's catalog entry below `'operator'`: its id and description go out as framed data, not in the catalog, and its description is left out of `ModelRequestParameters.deferred_capabilities`. (#16910)
 
 ### Deferred capabilities, and restarting from any point
 
