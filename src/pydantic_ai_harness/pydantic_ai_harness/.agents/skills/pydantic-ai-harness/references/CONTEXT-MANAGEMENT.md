@@ -168,6 +168,11 @@ the current turn, `SlidingWindowCompaction`'s first user message, and pins. A ta
 can't be reached: the outermost chain then logs a warning and sets `compaction.target_unreached`,
 `compaction.target_tokens` and `compaction.estimate` on its span. The logger is
 `pydantic_ai_harness.compaction._tiered_compaction`.
+Under durable execution, a nested `SummarizingCompaction` computes its cutoff and bounded prompt
+chunks in workflow code and records each summary call as the outermost composite's
+`summarize_strategy` operation (other tiers with durable operations such as `RelevanceCompaction`
+or `ResetCompaction` run as `compact_strategy`), which requires a stable `id=` on the composite
+(and fixed strategy order while workflows are live); cheap strategies stay in workflow code.
 
 ## The individual strategies
 
@@ -311,6 +316,9 @@ when compaction is requested, asks each strategy in turn: the first result wins,
 leaves it to the next, and one raising a `fallback_on` exception falls back; the last one is re-raised
 if all fail. It reports the winning strategy's handler id. `max_tokens`/`max_fraction`/`context_window`/
 `fallback_context_window` and `background_start` raise `TypeError`.
+Under durable execution, a strategy in the chain with durable operations runs as `FallbackCompaction`'s
+`summarize_strategy` (for `SummarizingCompaction`) or `compact_strategy` operation and needs an
+explicit `id=`.
 
 ```python
 from pydantic_ai import Agent

@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from .durable_exec._base import BaseDurabilityCapability
     from .durable_exec._toolset import RunHeldToolset
     from .in_flight import InFlightRegistry
-    from .models import AbstractModel
+    from .models import AbstractModel, Model
     from .realtime import RealtimeModelSettings, RealtimeSession
     from .settings import ModelSettings
     from .tool_manager import ToolManager
@@ -739,6 +739,33 @@ class RunContext(Generic[RunContextAgentDepsT]):
         identifier. The property is read-only; Pydantic AI manages the selection token internally.
         """
         return self._model_id
+
+    def for_model_request(
+        self, *, model: Model, model_settings: ModelSettings | None
+    ) -> RunContext[RunContextAgentDepsT]:
+        """Use a request's model and already-merged effective settings, sharing all other run state.
+
+        If a hook or fallback selects a registered model, a durable worker rebuilds that model by ID
+        instead of using the run's initial model. Otherwise the same underlying model keeps its ID
+        and a different model has none. Register non-default models before using them in a workflow.
+        """
+        from .durable_exec._utils import DurableModel
+        from .models.wrapper import WrapperModel
+
+        if model is self.model and model_settings is self.model_settings:
+            return self
+        candidate = model
+        while isinstance(candidate, WrapperModel):
+            if isinstance(candidate, DurableModel):
+                model_id = candidate._durable_model_id  # pyright: ignore[reportPrivateUsage]
+                break
+            candidate = candidate.wrapped
+        else:
+            original = self.model
+            while isinstance(original, WrapperModel):
+                original = original.wrapped
+            model_id = self.model_id if candidate is original else None
+        return replace(self, model=model, model_settings=model_settings, _model_id=model_id)
 
     @property
     @deprecated(

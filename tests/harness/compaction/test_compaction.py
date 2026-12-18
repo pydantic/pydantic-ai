@@ -38,16 +38,20 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    DurableTraits,
     FileUnderstanding,
     ModelFallback,
     ReinjectSystemPrompt,
     ToolSearch,
     WrapperCapability,
+    durable_operation,
 )
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import (
     ModelAPIError,
+    ModelHTTPError,
     ModelRetry,
+    UserError,
 )
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -244,6 +248,11 @@ def _make_ctx(
             default_factory=dict[str, AbstractCapability[None]]
         )
         enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
+        # No durable engine: every durable operation runs inline.
+        _durable_operations: None = None
+
+        def for_model_request(self, *, model: Model, model_settings: ModelSettings | None) -> _FakeCtx:
+            return dataclasses.replace(self, model=model, model_settings=model_settings)
 
         def enqueue(self, *content: Any) -> None:
             self.enqueued.extend(content)
@@ -953,6 +962,29 @@ class TestFallbackCompaction:
         result = await compacted(fallback, messages)
 
         assert _parts(_kept(result)) == _parts(messages[-1:])
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_exhausted_fallback_preserves_original_error_outside_durable_execution(self):
+        def fail(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            raise ModelHTTPError(503, 'summarizer', 'rejected history')
+
+        agent = Agent(
+            TestModel(),
+            capabilities=[
+                FallbackCompaction(
+                    fallback_chain=[SummarizingCompaction(model=FunctionModel(fail), keep_messages=1)],
+                )
+            ],
+        )
+
+        with pytest.raises(ModelHTTPError) as raised:
+            await agent.run('next', message_history=[_user('first'), _assistant('reply')], compact=True)
+        assert type(raised.value) is ModelHTTPError
+        assert (raised.value.status_code, raised.value.model_name, raised.value.body) == (
+            503,
+            'summarizer',
+            'rejected history',
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3448,6 +3480,70 @@ class TestTieredCompaction:
     def test_validation_empty_tiers(self):
         with pytest.raises(ValueError, match='tiers must not be empty'):
             TieredCompaction(tiers=[], target_tokens=10)
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_two_summarizer_tiers_escalate_cheap_to_strong_on_an_agent(self):
+        """Two tiers sharing `SummarizingCompaction`'s default `id` stay two tiers, and the failing one is skipped."""
+        calls: list[str] = []
+
+        def cheap(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append('cheap')
+            raise ModelAPIError('cheap', 'unavailable')
+
+        def strong(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append('strong')
+            return ModelResponse(parts=[TextPart('strong summary')])
+
+        def main(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append('main')
+            return ModelResponse(parts=[TextPart('done')])
+
+        tiered = TieredCompaction(
+            tiers=[
+                SummarizingCompaction(model=FunctionModel(cheap), keep_messages=1),
+                SummarizingCompaction(model=FunctionModel(strong), keep_messages=1),
+            ],
+            target_tokens=1,
+        )
+        agent = Agent(FunctionModel(main), capabilities=[CompactionThreshold(tokens=1), tiered])
+
+        result = await agent.run('next', message_history=[_user('first'), ModelResponse(parts=[TextPart('reply')])])
+
+        assert calls == ['cheap', 'strong', 'main']
+        assert result.output == 'done'
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_summarizer_tier_runs_beside_a_top_level_summarizer(self):
+        """A top-level `SummarizingCompaction` beside a summarizer tier leaves the tier in place."""
+        calls: list[str] = []
+
+        def summarizer(label: str) -> FunctionModel:
+            def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                calls.append(label)
+                return ModelResponse(parts=[TextPart(f'{label} summary')])
+
+            return FunctionModel(summarize)
+
+        def main(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            calls.append('main')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(main),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                TieredCompaction(
+                    tiers=[ClearToolResults(), SummarizingCompaction(model=summarizer('tier'), keep_messages=1)],
+                    target_tokens=1,
+                ),
+                SummarizingCompaction(model=summarizer('direct')),
+            ],
+        )
+
+        result = await agent.run('next', message_history=[_user('first'), ModelResponse(parts=[TextPart('reply')])])
+
+        assert calls == ['tier', 'main']
+        assert result.output == 'done'
 
     async def test_programming_error_in_a_tier_propagates(self):
         cap = TieredCompaction(tiers=[_FailingTier(RuntimeError('bug'))], target_tokens=1)
@@ -7785,3 +7881,59 @@ async def test_a_reloaded_history_counts_what_a_tool_loop_compaction_replaced():
         if isinstance(message, ModelRequest) and '__pydantic_ai__' in (message.metadata or {})
     ]
     assert max(compactions.count(run_id) for run_id in compactions) >= 2, 'a run compacted twice'
+
+
+class _CheapFallback(FallbackCompaction[object]):
+    pass
+
+
+@pytest.mark.parametrize(
+    'strategy',
+    [
+        TieredCompaction[object](tiers=[ClearToolResults()], target_tokens=1, id='cheap'),
+        FallbackCompaction[object]([ClearToolResults()], id='cheap'),
+        _CheapFallback([ClearToolResults()], id='cheap'),
+        WrapperCapability(FallbackCompaction[object]([ClearToolResults()], id='cheap')),
+    ],
+)
+async def test_per_run_cheap_composite_on_callable_backend(strategy: AbstractCapability[object]) -> None:
+    agent = Agent(TestModel(custom_output_text='done'), name='cheap', capabilities=[SerializedContextDurability()])
+    assert (await agent.run('go', capabilities=[strategy])).output == 'done'
+
+
+class _ExtraFallback(_CheapFallback):
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        assert await self.extra(ctx) == 'extra'
+
+    @durable_operation('extra')
+    async def extra(self, ctx: RunContext[object]) -> str:
+        return 'extra'
+
+
+class _ForwardedFallback(_ExtraFallback):
+    def durable_traits(self) -> DurableTraits:
+        return super().durable_traits()
+
+
+@pytest.mark.parametrize(
+    'strategy',
+    [
+        _ExtraFallback([ClearToolResults()]),
+        _ExtraFallback([ClearToolResults()], id='extra'),
+        _ForwardedFallback([ClearToolResults()], id='forwarded'),
+        FallbackCompaction[object]([_ExtraFallback([ClearToolResults()])], id='outer'),
+    ],
+)
+async def test_per_run_composite_rejects_unbound_operations(strategy: AbstractCapability[object]) -> None:
+    agent = Agent(TestModel(custom_output_text='done'), name='unbound', capabilities=[SerializedContextDurability()])
+    with pytest.raises(UserError, match='did not bind'):
+        await agent.run('go', capabilities=[strategy], compact=True)
+
+
+async def test_registered_extra_operation_is_recorded() -> None:
+    strategy = _ExtraFallback([ClearToolResults()], id='extra')
+    agent = Agent(TestModel(), name='bound', capabilities=[strategy, SerializedContextDurability()])
+    await agent.run('go')
+    durability = SerializedContextDurability.from_agent(agent)
+    assert durability is not None
+    assert 'bound__capability__extra.extra' in [name for name, _ in durability.calls]

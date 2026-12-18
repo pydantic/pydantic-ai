@@ -1029,6 +1029,50 @@ next tier runs. Whatever a tier raises, such as a failed summary on a `'manual'`
 `UsageLimitExceeded` or a programming error, propagates, so a `FallbackCompaction` around the chain
 can fall back. `skip_on` was removed with the `'tier_failed'` skip it selected.
 
+### Nested strategies under durable execution
+
+A tier is not registered on the agent, so a `SummarizingCompaction`, `RelevanceCompaction` or
+`ResetCompaction` tier can't bind its own durable operations. Under durable execution,
+`TieredCompaction` runs a nested `SummarizingCompaction`'s cutoff, chunking, pinning and receipt
+assembly in workflow code and checkpoints only each bounded summary prompt as its own
+`summarize_strategy` durable operation, so neither the retained tail nor raw attachments enter the
+activity payload and a replay reuses the recorded summary without calling the summarizer again. Any
+other tier with durable operations (`RelevanceCompaction`, `ResetCompaction`) runs as
+`compact_strategy`. `FallbackCompaction` does the same for each strategy in its chain. Operations
+are named after the composite's `id`, such as `<agent>__capability__tiers.summarize_strategy` for
+`TieredCompaction(..., id='tiers')`, and take the strategy's position as an argument. A composite
+nested in another runs in workflow code, and its strategies are recorded under the outermost one's
+`id`. Every other strategy, like `ClearToolResults` or `SlidingWindowCompaction(receipts=True)`,
+runs in workflow code and adds no durable unit.
+
+A composite that holds a strategy with durable operations needs a stable `id=` under durable
+execution; without one, the run raises `UserError` before its first request. Keep the `id`, and the
+order of the strategies, fixed while workflows are live. Outside durable execution, and for a
+composite without such a strategy or operations of its own, no `id` is needed.
+
+If you subclass either composite and add your own durable operations, set `operations_need_id=True` in `durable_traits()` and pass a stable `id=` so the engine binds them.
+
+An exception that `fallback_on` handles (on the composite or an outer `FallbackCompaction`) comes
+back from the operation as data -- keeping only the class names, `status_code` and `model_name`,
+with no message or provider response body, since a `ModelHTTPError`'s message includes the body --
+and is restored against the handled classes and `AgentRunError` subclasses rather than arriving as
+the engine's error. A receipt or reset notice a nested strategy writes is attributed to the
+composite, resolved in workflow code, so it works under Temporal too.
+
+> [!WARNING]
+> **Compatibility impact: nested durable strategies need an id.** Earlier releases didn't record a
+> nested summarizer's model call: under Temporal it failed in the workflow sandbox, and on DBOS,
+> Prefect and the Harness engines it ran in workflow code. A new durable run whose `TieredCompaction` or
+> `FallbackCompaction` has no `id` and holds such a strategy raises `UserError` until you pass one.
+> Attach the composite at agent construction with a stable `id=`. Passing it only to
+> `agent.run(capabilities=...)` now raises `UserError` for unbound operations even with an `id`.
+> Replay compatibility does not bypass per-run registration checks. Finish in-flight workflows that pass it per run on the
+> previous version before upgrading workers.
+> For construction-time composites, an older workflow replays its nested strategies inline as it recorded
+> them on Temporal, DBOS, Absurd, AWS Lambda and pgtask. Prefect, Azure Durable Task and Hatchet
+> can't tell such a workflow apart yet, so let in-flight workflows there that compacted through a
+> nested durable strategy finish on the earlier version before upgrading workers.
+
 ## Cache tradeoff (read before using `ClearToolResults`)
 
 Clearing, deduplicating, clamping, and summarizing rewrite message content, invalidating the

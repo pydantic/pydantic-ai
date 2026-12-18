@@ -2488,11 +2488,11 @@ def test_duplicate_operation_names_fail_during_agent_construction() -> None:
     class Duplicate(AbstractCapability[Any]):
         id = 'duplicate'
 
-        @durable_operation(name='same')
+        @durable_operation(name='same', when=lambda _: False)
         async def first(self, ctx: RunContext[Any]) -> None:
             pass
 
-        @durable_operation(name='same')
+        @durable_operation(name='same', when=lambda _: False)
         async def second(self, ctx: RunContext[Any]) -> None:
             pass
 
@@ -4700,3 +4700,31 @@ async def test_override_preserves_agent_for_run_replacements() -> None:
         await agent.run('test')
     assert bodies == ['replacement']
     assert 'keep_method__capability__specialized_for_run.describe' in [name for name, _ in engine.calls]
+
+
+async def test_disabled_operation_on_same_id_replacement_runs_inline() -> None:
+    class Switch(AbstractCapability[Any]):
+        id = 'switch'
+
+        def __init__(self, enabled: bool):
+            self.enabled = enabled
+
+        def is_enabled(self) -> bool:
+            return self.enabled
+
+        @durable_operation('work', when=is_enabled)
+        async def work(self, ctx: RunContext[Any]) -> bool:
+            return self.enabled
+
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            assert not await self.work(ctx)
+
+    agent = Agent(TestModel(), name='switch', capabilities=[Switch(True), RecordingDurability()])
+    await agent.run('go', capabilities=[Switch(False)])
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    assert not any('__capability__' in name for name, _ in durability.calls)
+
+    disabled = Agent(TestModel(), name='disabled', capabilities=[Switch(False), RecordingDurability()])
+    with pytest.raises(UserError, match='did not bind'):
+        await disabled.run('go', capabilities=[Switch(True)])

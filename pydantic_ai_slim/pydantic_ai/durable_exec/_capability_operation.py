@@ -7,7 +7,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, Concatenate, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints, overload
 from weakref import WeakKeyDictionary
 
 from pydantic_ai._enqueue import RecordedSideEffects
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
 ResultT = TypeVar('ResultT')
+CapabilityT = TypeVar('CapabilityT', bound=AbstractCapability[Any])
 P = ParamSpec('P')
 A = TypeVar('A', bound=Awaitable[Any])
 
@@ -471,6 +472,7 @@ class _DurableOperationMarker:
     _: KW_ONLY
     function: Callable[..., Awaitable[Any]]
     base_hook: bool = False
+    when: Callable[[AbstractCapability[Any]], bool] | None = None
 
 
 Marker = _DurableOperationMarker
@@ -547,23 +549,44 @@ def operation_capability(capability: AbstractCapability[Any]) -> AbstractCapabil
         isinstance(capability, WrapperCapability)
         and capability.id is not None
         and capability.wrapped.id == capability.id
-        and not _declares_durable_operations(type(capability))
+        and not _declares_durable_operations(capability)
     ):
         capability = capability.wrapped
     return capability
 
 
-_DECLARES_DURABLE_OPERATIONS: WeakKeyDictionary[type[AbstractCapability[Any]], bool] = WeakKeyDictionary()
-"""Per capability class, whether it declares durable operations: asked on every dispatch through a wrapper."""
+_OPERATION_CHECKS: WeakKeyDictionary[type[AbstractCapability[Any]], tuple[Callable[[Any], bool], ...] | bool] = (
+    WeakKeyDictionary()
+)
 
 
-def _declares_durable_operations(cls: type[AbstractCapability[Any]]) -> bool:
-    """Whether `collect_capability_operations` would find any operation on an instance of `cls`."""
-    declares = _DECLARES_DURABLE_OPERATIONS.get(cls)
-    if declares is None:
-        declares = bool(_overridden_base_hooks(cls)) or next(_marked_members(cls), None) is not None
-        _DECLARES_DURABLE_OPERATIONS[cls] = declares
-    return declares
+def _declares_durable_operations(capability: AbstractCapability[Any]) -> bool:
+    """Cache the predicates by class, never their instance-specific answers."""
+    cls = type(capability)
+    checks = _OPERATION_CHECKS.get(cls)
+    if checks is None:
+        predicates = [marker.when for _, _, marker in _marked_members(cls)]
+        checks = (
+            bool(_overridden_base_hooks(cls))
+            or None in predicates
+            or tuple({id(p): p for p in predicates if p is not None}.values())
+        )
+        _OPERATION_CHECKS[cls] = checks
+    return checks if isinstance(checks, bool) else any(check(capability) for check in checks)
+
+
+def declares_durable_operations(capability: AbstractCapability[Any]) -> bool:
+    """Whether the capability declares durable operations, including through a wrapper sharing its ID."""
+    return _declares_durable_operations(operation_capability(capability))
+
+
+def has_bound_durable_operations(capability: AbstractCapability[Any], ctx: RunContext[Any]) -> bool:
+    """Whether this run dispatches any of the capability's operations as durable units."""
+    return any(
+        durable_operation_dispatch(ctx, capability, name) is not None
+        for capability_id, name in (ctx._durable_operations or {})  # pyright: ignore[reportPrivateUsage]
+        if capability_id == capability.id
+    )
 
 
 def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
@@ -576,7 +599,11 @@ def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
         bound_args = (*partial_function.args, *partial_function.keywords.values())
     capability: AbstractCapability[Any] | None = getattr(target, '__self__', None)
     marker = get_durable_operation_marker(target)
-    if marker is None or not isinstance(capability, AbstractCapability):
+    if (
+        marker is None
+        or not isinstance(capability, AbstractCapability)
+        or (marker.when is not None and not marker.when(capability))
+    ):
         return False
     # As `_call_durable_operation` finds it: an explicit run context argument, else the ambient one.
     ctx: RunContext[Any] | None = get_current_run_context()
@@ -587,7 +614,17 @@ def dispatches_as_durable_operation(function: Callable[..., object]) -> bool:
     return ctx is not None and durable_operation_dispatch(ctx, capability, marker.name) is not None
 
 
-def durable_operation(name: str) -> Callable[[Callable[P, A]], Callable[P, A]]:
+@overload
+def durable_operation(name: str, *, when: None = None) -> Callable[[Callable[P, A]], Callable[P, A]]: ...
+
+
+@overload
+def durable_operation(
+    name: str, *, when: Callable[[CapabilityT], bool]
+) -> Callable[[Callable[Concatenate[CapabilityT, P], A]], Callable[Concatenate[CapabilityT, P], A]]: ...
+
+
+def durable_operation(name: str, *, when: Callable[[Any], bool] | None = None) -> Callable[..., Any]:
     """Declare an async capability method as a durable operation.
 
     The method keeps its original signature. During a run with a durability capability, calls
@@ -611,6 +648,8 @@ def durable_operation(name: str) -> Callable[[Callable[P, A]], Callable[P, A]]:
 
     Args:
         name: The stable operation name. This can be passed positionally or by keyword.
+        when: A synchronous predicate on stable capability configuration. When false the operation
+            is not registered and calls run inline. Do not depend on run state.
 
     Returns:
         The marked method with its parameter and return types preserved.
@@ -638,7 +677,11 @@ def durable_operation(name: str) -> Callable[[Callable[P, A]], Callable[P, A]]:
                 )
                 return target
             raise TypeError('`durable_operation` can only decorate async methods')
-        marker = Marker(name=name, function=cast(Callable[..., Awaitable[Any]], target))
+        marker = Marker(
+            name=name,
+            function=cast(Callable[..., Awaitable[Any]], target),
+            when=when,
+        )
 
         @wraps(target)
         async def decorated(self: AbstractCapability[Any], *args: Any, **kwargs: Any) -> Any:
@@ -664,7 +707,7 @@ async def _call_durable_operation(
         if isinstance(value, RunContext):
             ctx = cast(RunContext[Any], value)
             break
-    if ctx is None:
+    if ctx is None or (marker.when is not None and not marker.when(capability)):
         # Agent runs and durable scopes set the ambient context. Calls outside either scope
         # deliberately pass through to the undecorated method.
         return await target(capability, *args, **kwargs)
@@ -760,15 +803,18 @@ def _marked_methods(
 ) -> dict[str, Callable[..., Awaitable[Any]]]:
     """The methods marked directly, by operation name, rejecting never-durable hooks and names already taken."""
     handlers: dict[str, Callable[..., Awaitable[Any]]] = {}
+    names = set(base_hooks)
     for method_name, member, marker in _marked_members(type(capability)):
         if reason := _NEVER_DURABLE_HOOKS.get(method_name):
             raise UserError(reason)
-        if marker.name in base_hooks or marker.name in handlers:
+        if marker.name in names:
             raise UserError(
                 f'Duplicate durable operation name {marker.name!r} on capability {capability.id!r}. '
                 'Use `@durable_operation(name=...)` or change the hook key.'
             )
-        handlers[marker.name] = cast(Callable[..., Awaitable[Any]], member)
+        names.add(marker.name)
+        if marker.when is None or marker.when(capability):
+            handlers[marker.name] = cast(Callable[..., Awaitable[Any]], member)
     return handlers
 
 

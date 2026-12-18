@@ -22,6 +22,8 @@ if TYPE_CHECKING:
         CapabilityOperationParams,
         ModelRequestContextProjection,
         capability_operation_result_type,
+        declares_durable_operations,
+        has_bound_durable_operations,
     )
     from ._codec import IDENTITY_CODEC, JSON_CODEC, DurabilityCodec
     from ._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable
@@ -100,6 +102,8 @@ __all__ = [
     'BoundDurableOperation',
     'CacheIdentity',
     'CallToolResult',
+    'declares_durable_operations',
+    'has_bound_durable_operations',
     'capability_operation_result_type',
     'CapabilityMethodDeclaration',
     'CapabilityOperationParams',
@@ -166,6 +170,8 @@ _exports = {
     'BoundDurableOperation': ('._operation_backend', 'BoundDurableOperation'),
     'CacheIdentity': ('._operation', 'CacheIdentity'),
     'CallToolResult': ('._toolset', 'CallToolResult'),
+    'declares_durable_operations': ('._capability_operation', 'declares_durable_operations'),
+    'has_bound_durable_operations': ('._capability_operation', 'has_bound_durable_operations'),
     'capability_operation_result_type': ('._capability_operation', 'capability_operation_result_type'),
     'CapabilityMethodDeclaration': ('._capability_operation', 'CapabilityMethodDeclaration'),
     'CapabilityOperationParams': ('._capability_operation', 'CapabilityOperationParams'),

@@ -1,5 +1,9 @@
 # `pydantic_ai.durable_exec`
 
+::: pydantic_ai.durable_exec.declares_durable_operations
+
+::: pydantic_ai.durable_exec.has_bound_durable_operations
+
 ::: pydantic_ai.durable_exec.temporal
 
 ::: pydantic_ai.durable_exec.dbos

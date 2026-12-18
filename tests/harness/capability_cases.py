@@ -1283,6 +1283,9 @@ CASES: dict[str, CapabilityCase] = {
             pgtask=(*ECHO_STEPS.pgtask, LAMBDA_COMPACTED_SIZE_STEP),
         ),
     ),
+    'ComposingCompaction': CapabilityCase(
+        Anonymous('the abstract base of `TieredCompaction` and `FallbackCompaction`; never attached itself')
+    ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
         Anonymous('file-read identification is agent-specific; one per `file_key`'),

@@ -25,6 +25,8 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     SystemPromptPart,
 )
+from pydantic_ai.models import AbstractModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness._usage import leaves_a_turn_after_nested_request
@@ -56,6 +58,11 @@ _spent_earlier: ContextVar[RequestUsage | None] = ContextVar(
 """What earlier steps of the running compaction spent that the run's usage doesn't count yet, such as earlier tiers'."""
 
 
+def current_spent_earlier() -> RequestUsage | None:
+    """The earlier-step usage active in the current context, if any."""
+    return _spent_earlier.get()
+
+
 @contextmanager
 def spent_earlier(usages: Sequence[RequestUsage]) -> Generator[None]:
     """Check the nested runs of the handlers run within it against the run's limits with *usages* counted too.
@@ -69,6 +76,20 @@ def spent_earlier(usages: Sequence[RequestUsage]) -> Generator[None]:
         return
     earlier = _spent_earlier.get()
     token = _spent_earlier.set(sum_usage([*([] if earlier is None else [earlier]), *usages]))
+    try:
+        yield
+    finally:
+        _spent_earlier.reset(token)
+
+
+@contextmanager
+def spent_earlier_only(usage: RequestUsage | None) -> Generator[None]:
+    """Count exactly *usage* as spent earlier within it, as in a durable operation given what workflow code counted.
+
+    An engine that runs the operation in the workflow's own task carries `spent_earlier` in, so adding to it would
+    count the earlier steps twice.
+    """
+    token = _spent_earlier.set(usage)
     try:
         yield
     finally:
@@ -154,16 +175,16 @@ def is_manual(reason: CompactionReason) -> bool:
     return reason == 'manual'
 
 
-def context_for_compaction(ctx: RunContext[AgentDepsT], request: CompactionRequest) -> RunContext[AgentDepsT]:
-    """The run context as it applies to the request being compacted for.
+def unwrap_model(model: AbstractModel) -> AbstractModel:
+    while isinstance(model, WrapperModel):
+        model = model.wrapped
+    return model
 
-    Under `ModelFallback`, or another capability that replaced the request's model, the compacted history is for
-    another model than the run's: a summary written with the request's model uses that one, and its settings.
-    """
+
+def context_for_compaction(ctx: RunContext[AgentDepsT], request: CompactionRequest) -> RunContext[AgentDepsT]:
+    """Use `RunContext.for_model_request` so compaction follows model fallbacks and hook overrides."""
     conversation = request.conversation_request
-    if conversation.model is ctx.model and conversation.settings is ctx.model_settings:
-        return ctx
-    return replace(ctx, model=conversation.model, model_settings=conversation.settings)
+    return ctx.for_model_request(model=conversation.model, model_settings=conversation.settings)
 
 
 def split_standing_prompt(messages: Sequence[ModelMessage]) -> tuple[list[SystemPromptPart], list[ModelMessage]]:
@@ -445,15 +466,6 @@ class NestedUsage:
         """What the nested run counted."""
         return self.usage - self.baseline
 
-    def following(self, ctx: RunContext[Any], *, uncounted: RequestUsage | None = None) -> NestedUsage:
-        """What the nested run counted, on top of the run's usage, for its next request, such as a summary's next chunk.
-
-        Each further request is checked against the run's limits with what the earlier ones spent.
-        """
-        current = nested_usage(ctx, uncounted=uncounted)
-        current.usage.incr(self.spent)
-        return current
-
 
 def nested_usage(ctx: RunContext[Any], *, uncounted: RequestUsage | None = None) -> NestedUsage:
     """Usage for a nested run, such as a summary, to count in, checked against the run's usage limits.
@@ -586,3 +598,13 @@ def sum_usage(usages: Sequence[RequestUsage]) -> RequestUsage:
     for usage in usages:
         total.incr(usage)
     return total
+
+
+@contextmanager
+def untraced() -> Generator[None]:
+    """Suppress nested handlers' compaction spans."""
+    token = _traced.set(True)
+    try:
+        yield
+    finally:
+        _traced.reset(token)
