@@ -392,6 +392,13 @@ class TestLocalSocketPeerNetwork:
             with pytest.raises(UserError, match='positive'):
                 LocalSocketPeerNetwork(group, **kwargs)
 
+    async def test_its_settings_are_reported_and_read_only(self, group: Path) -> None:
+        network = LocalSocketPeerNetwork(group, max_message_bytes=123, timeout=0.25)
+        assert (network.directory, network.max_message_bytes, network.timeout) == (group, 123, 0.25)
+        with pytest.raises(AttributeError):
+            setattr(network, 'timeout', 1.0)
+        assert network.timeout == 0.25
+
     async def test_other_platforms_are_refused(
         self, network: LocalSocketPeerNetwork, monkeypatch: pytest.MonkeyPatch
     ) -> None:
