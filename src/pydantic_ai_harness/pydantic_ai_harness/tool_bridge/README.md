@@ -70,6 +70,8 @@ Tools with `defer_loading=True` are bridged and found with `tool_search`, so [`T
 
 Two `ToolBridge` capabilities on one agent merge into one; the later one's settings win. One bridge per agent is supported: given distinct `id`s, the outer bridge refuses the inner one's reserved tool names with a `UserError`. The bridge sits just inside tool search and outside every other capability that wraps the toolset, whatever order the capabilities are listed in, so wrappers such as `SetToolMetadata` and `PrefixTools` apply to the bridged tools. With [`CodeMode`](../code_mode/) too, Code Mode exposes the three dispatchers as sandbox functions rather than the bridged tools; use Code Mode alone to put many tools behind `run_code`.
 
+With `ToolBridge(defer_loading=True)`, the bridge is an [on-demand capability](https://pydantic.dev/docs/ai/capabilities/on-demand/): until the model loads it, its wrapper is skipped, so the agent's tools are offered and called directly. On the request after the load, they move behind the three dispatchers, which moves the cached prefix once. See [Wrapper toolsets](https://pydantic.dev/docs/ai/capabilities/on-demand/#wrapper-toolsets).
+
 ## Telemetry
 
 `ToolBridge` adds no spans of its own. With instrumentation on, `tool_call` and the bridged tool it runs each get a tool span, since the bridged call goes through the same tool hooks.

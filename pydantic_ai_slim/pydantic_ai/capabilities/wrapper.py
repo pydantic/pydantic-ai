@@ -48,8 +48,6 @@ from .abstract import (
     WrapRunHandler,
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
-    _history_processed,  # pyright: ignore[reportPrivateUsage]
-    _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _ModelRequestHook,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
@@ -352,8 +350,8 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _durable_container_spec(self) -> DurabilityEngineSpec | None:
         return self.wrapped._durable_container_spec()
 
-    def _needs_replay_patch(self, patch_id: str) -> bool:
-        return self.wrapped._needs_replay_patch(patch_id)
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        return self.wrapped._needs_replay_patch(ctx, patch_id)
 
     def durable_traits(self) -> DurableTraits:
         # `safe_at_runtime` covers what the wrapper itself contributes, so a wrapper that is safe overrides this.
@@ -463,6 +461,14 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         return (
             type(self).get_wrapper_toolset is not WrapperCapability.get_wrapper_toolset
             or self.wrapped._can_wrap_toolset
+        )
+
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        # A wrapper of its own may restrict tools, whatever the capability it wraps declares.
+        return (
+            type(self).get_wrapper_toolset is WrapperCapability.get_wrapper_toolset
+            and self.wrapped._wrapper_toolset_only_relocates_tools
         )
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
@@ -607,24 +613,21 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
         return await self.wrapped.process_history(ctx, messages)
 
-    async def _before_model_request_step(
+    async def _process_history_step(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         if type(self).process_history is WrapperCapability.process_history:
-            # The wrapped capabilities' steps run where `before_model_request` delegates to them, so a wrapper that
-            # overrides only `before_model_request` keeps their processing where its `super()` call is.
-            with _history_processing(done=False):
-                return await self.before_model_request(ctx, request_context)
-        # A wrapper that processes the history itself runs its own `process_history`, then `before_model_request`.
-        return await super()._before_model_request_step(ctx, request_context)
+            # The wrapped capability's step runs here, so a wrapper that overrides only `before_model_request`
+            # leaves its history processing where it is.
+            return await self.wrapped._process_history_step(ctx, request_context)
+        # A wrapper that processes the history itself runs its own `process_history`.
+        return await super()._process_history_step(ctx, request_context)
 
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        if type(self).process_history is WrapperCapability.process_history and not _history_processed.get():
-            return await self.wrapped._before_model_request_step(ctx, request_context)
         return await self.wrapped.before_model_request(ctx, request_context)
 
     async def prepare_model_request(
