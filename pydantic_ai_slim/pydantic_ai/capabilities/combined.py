@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
+import anyio
 from pydantic import ValidationError
 from typing_extensions import TypeIs
 
@@ -47,9 +50,11 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
+from pydantic_ai.toolsets._deferred_wrapper import DeferredWrapperToolset, WrappedToolsMarker
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
+from ._deactivation import raise_deactivation_errors, suspends_run
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves, is_innermost, sort_capabilities
 from .abstract import (
@@ -60,8 +65,6 @@ from .abstract import (
     WrapOutputValidateHandler,
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
-    _history_processed,  # pyright: ignore[reportPrivateUsage]
-    _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _process_history_held,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
@@ -380,6 +383,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        # The group's wrapper chains its children's, so it only relocates tools if every child's wrapper does.
+        return type(self).get_wrapper_toolset is CombinedCapability.get_wrapper_toolset and all(
+            c._wrapper_toolset_only_relocates_tools for c in self._dispatch if c._can_wrap_toolset
+        )
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         return any(c.has_wrap_run_event_stream for c in self._dispatch)
 
@@ -501,14 +511,16 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 instructions.extend(capability._collect_instructions())
         return instructions
 
-    def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
+    def _lowered_instruction_sources(
+        self, *, wrappers_relay: bool = True
+    ) -> list[_LoweredInstructionSource[AgentDepsT]]:
         # Each source is judged on its own: `with_authority` lowers a container's children too. A container whose
         # subclass took `get_instructions` over decides what it says instead of its lowered children, whose toolsets'
         # instructions are still stated; below operator authority, what it says is a block of its own.
         children = [
             source
             for capability in self._ordered_instruction_sources()
-            for source in capability._lowered_instruction_sources()
+            for source in capability._lowered_instruction_sources(wrappers_relay=wrappers_relay)
         ]
         if type(self).get_instructions is CombinedCapability.get_instructions:
             sources = children
@@ -674,7 +686,21 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         wrapped = toolset
         any_wrapped = False
         for capability in reversed(self._dispatch):
-            result = capability.get_wrapper_toolset(wrapped)
+            if capability.defer_loading is True and _gates_deferred_wrappers.get():
+                # Unlike a wrapper model, a deferred capability's wrapper keeps applying before it loads: one that
+                # hides or guards the agent's tools must not stop doing so. The gate keeps the tools it adds hidden
+                # until the load, or skips a wrapper that only moves the agent's tools behind its own.
+                marker = WrappedToolsMarker(wrapped)
+                result = capability.get_wrapper_toolset(marker)
+                if result is not None:
+                    result = DeferredWrapperToolset(
+                        result,
+                        capability=capability,
+                        key=marker.key,
+                        skip_until_loaded=capability._wrapper_toolset_only_relocates_tools,
+                    )
+            else:
+                result = capability.get_wrapper_toolset(wrapped)
             if result is not None:
                 wrapped = result
                 any_wrapped = True
@@ -756,6 +782,60 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 await capability.before_run(cap_ctx)
+
+    # --- Activation lifecycle hooks ---
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Activate each active child that isn't yet, in dispatch order, recording it in the run's activation record.
+
+        If a child's `on_activate` raises, the children this call activated before it are deactivated again, so
+        a failed activation leaves nothing of it behind.
+        """
+        await self._activate(ctx)
+
+    async def _activate(self, ctx: RunContext[AgentDepsT]) -> list[AbstractCapability[AgentDepsT]]:
+        """Do what `on_activate` does, returning the children this call activated, in order."""
+        activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+        newly_activated: list[AbstractCapability[AgentDepsT]] = []
+        try:
+            for capability in self._dispatch:
+                if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+                    continue
+                if id(capability) in activated:
+                    # Already active, but a combination it passes `on_activate` straight on to, like a per-step
+                    # `DynamicCapability`'s, can hold a deferred capability loaded since: activate that one now.
+                    if (inner := _activation_combination(capability)) is not None:
+                        newly_activated.extend(await inner._activate(cap_ctx))
+                    continue
+                try:
+                    await capability.on_activate(cap_ctx)
+                except BaseException:
+                    # `on_deactivate` won't run for it, so what it set up for this activation goes now.
+                    _drop_activation_state(capability, ctx)
+                    raise
+                activated[id(capability)] = capability
+                newly_activated.append(capability)
+        except BaseException as error:
+            rollback_errors = await _roll_back_failed_activation(newly_activated, ctx, error)
+            if rollback_errors and isinstance(error, Exception):
+                raise ExceptionGroup(
+                    '`on_activate` failed, and so did rolling back what it had activated', [error, *rollback_errors]
+                ) from None
+            raise
+        return newly_activated
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Deactivate every child the run activated, in reverse order of activation, then raise what failed.
+
+        A failing `on_deactivate` doesn't stop the others: its exception is raised once all of them ran, with
+        several raised together as an `ExceptionGroup`.
+        """
+        activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+        mine = {id(capability) for capability in self._dispatch}
+        errors = await _deactivate_in_order(
+            [capability for key, capability in reversed(activated.items()) if key in mine], ctx
+        )
+        raise_deactivation_errors(errors)
 
     def _prepare_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         for capability in self._dispatch:
@@ -907,34 +987,26 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 messages = await _process_history_held(capability, cap_ctx, messages)
         return messages
 
-    async def _before_model_request_step(
+    async def _process_history_step(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         if type(self).process_history is not CombinedCapability.process_history:
-            # A combination that processes the history itself runs its own `process_history`, then
-            # `before_model_request`.
-            return await super()._before_model_request_step(ctx, request_context)
-        # The children's steps run where `before_model_request` dispatches to them, so a subclass that overrides only
-        # `before_model_request` keeps their processing where its `super()` call is.
-        with _history_processing(done=False):
-            return await self.before_model_request(ctx, request_context)
+            # A combination that processes the history itself runs its own `process_history`.
+            return await super()._process_history_step(ctx, request_context)
+        for capability in self._dispatch:
+            if capability._has_process_history and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
+                request_context = await capability._process_history_step(cap_ctx, request_context)
+        return request_context
 
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        # Unless this combination, or a container around it, already processed the history, each child's
-        # `process_history` runs at its own position in the chain, right before its `before_model_request`.
-        with_processing = (
-            type(self).process_history is CombinedCapability.process_history and not _history_processed.get()
-        )
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 messages = request_context.messages
-                request_context = await _request_hook_held(
-                    'before_model_request', capability, cap_ctx, request_context, with_processing=with_processing
-                )
+                request_context = await _request_hook_held('before_model_request', capability, cap_ctx, request_context)
                 keep_mirroring(messages, request_context)
         return request_context
 
@@ -1570,6 +1642,40 @@ def is_deferred_group(capability: AbstractCapability[Any]) -> TypeIs[CombinedCap
     return isinstance(capability, CombinedCapability) and capability.defer_loading is True
 
 
+_gates_deferred_wrappers: ContextVar[bool] = ContextVar(
+    'pydantic_ai.capabilities.gates_deferred_wrappers', default=True
+)
+"""Whether `CombinedCapability.get_wrapper_toolset` gates a deferred capability's wrapper toolset on its load.
+
+`False` only while building the toolset of a durable run recorded before the gate, or of a realtime session on a model
+that keeps the tools it opened with, see `_gating_deferred_wrappers`.
+"""
+
+
+@contextmanager
+def _gating_deferred_wrappers(gate: bool) -> Generator[None]:
+    """Gate a deferred capability's wrapper toolset on its load, or, with `gate=False`, apply it as is.
+
+    A durable run recorded before the gate offered the tools such a wrapper adds, and applied a wrapper that only
+    relocates the agent's tools, before the capability loaded, so it replays that way.
+    """
+    token = _gates_deferred_wrappers.set(gate)
+    try:
+        yield
+    finally:
+        _gates_deferred_wrappers.reset(token)
+
+
+def _wraps_toolset_while_deferred(capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability`'s tree holds a deferred capability that can wrap the run's toolset, so the gate applies."""
+    if isinstance(capability, WrapperCapability):
+        return _wraps_toolset_while_deferred(capability.wrapped)
+    return isinstance(capability, CombinedCapability) and any(
+        (child.defer_loading is True and child._can_wrap_toolset) or _wraps_toolset_while_deferred(child)  # pyright: ignore[reportPrivateUsage]
+        for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
+    )
+
+
 @dataclass
 class _GroupMember(WrapperCapability[AgentDepsT]):
     """A child of a deferred group, dispatched at its own ordering position.
@@ -1615,6 +1721,97 @@ def _settings_entry(
 
         return attributed_settings
     return cap_settings
+
+
+def _activation_combination(capability: AbstractCapability[AgentDepsT]) -> CombinedCapability[AgentDepsT] | None:
+    """The combination that `capability`'s `on_activate` only passes on to, through wrappers that don't override it.
+
+    Activating that combination again activates only what in it isn't active yet, so it's safe for a recorded one.
+    """
+    while isinstance(capability, WrapperCapability) and type(capability).on_activate is WrapperCapability.on_activate:
+        capability = capability.wrapped
+    return capability if isinstance(capability, CombinedCapability) else None
+
+
+def _dispatch_tree(capability: AbstractCapability[AgentDepsT]) -> Iterator[AbstractCapability[AgentDepsT]]:
+    """`capability` and every capability it dispatches its hooks to, through wrappers and combinations."""
+    yield capability
+    if isinstance(capability, WrapperCapability):
+        yield from _dispatch_tree(capability.wrapped)
+    elif isinstance(capability, CombinedCapability):
+        for child in capability._dispatch:  # pyright: ignore[reportPrivateUsage]
+            yield from _dispatch_tree(child)
+
+
+async def deactivate_departed(ctx: RunContext[AgentDepsT]) -> None:
+    """Deactivate each activated capability the run no longer has, as a per-step `DynamicCapability` drops one.
+
+    In reverse order of activation and shielded from cancellation, each dropped from the run's activation record, so
+    loading it again activates it again. Every one is deactivated, and what their `on_deactivate` raised is raised
+    afterwards, as at the end of the run.
+    """
+    activated = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+    root = ctx.root_capability
+    assert root is not None, 'a run step has its root capability'
+    present = {id(capability) for capability in _dispatch_tree(root)}
+    departed = [capability for key, capability in reversed(activated.items()) if key not in present]
+    errors: list[Exception] = []
+    with anyio.CancelScope(shield=True):
+        errors = await _deactivate_in_order(departed, ctx)
+    raise_deactivation_errors(errors)
+
+
+async def _roll_back_failed_activation(
+    newly_activated: list[AbstractCapability[AgentDepsT]], ctx: RunContext[AgentDepsT], error: BaseException
+) -> list[Exception]:
+    """Deactivate what an activation that raised `error` had activated, returning what their `on_deactivate` raised.
+
+    Also on a cancellation, shielded so the cancellation can't skip it. Not when a durable engine suspends the run,
+    which isn't over: the resumed run deactivates them at its end.
+    """
+    errors: list[Exception] = []
+    if not suspends_run(ctx, error):
+        with anyio.CancelScope(shield=True):
+            errors = await _deactivate_in_order(reversed(newly_activated), ctx)
+    return errors
+
+
+async def _deactivate_in_order(
+    capabilities: Iterable[AbstractCapability[AgentDepsT]], ctx: RunContext[AgentDepsT]
+) -> list[Exception]:
+    """Deactivate `capabilities` in the order given, dropping each from the run's activation record first.
+
+    Returns what their `on_deactivate` raised, rather than raising it, so that none of them is skipped. The error a
+    durable engine suspends the run with is raised at once, unwrapped, as `suspends_run` says.
+    """
+    errors: list[Exception] = []
+    for capability in list(capabilities):
+        # An earlier wrapper may already have deactivated this child through its group.
+        if ctx._activated_capabilities.pop(id(capability), None) is None:  # pyright: ignore[reportPrivateUsage]
+            continue
+        try:
+            await capability.on_deactivate(_ctx_for_cap(capability, ctx))
+        except Exception as error:
+            if suspends_run(ctx, error):
+                raise
+            errors.append(error)
+        finally:
+            # After `on_deactivate`, which can still read it to release what the activation held.
+            _drop_activation_state(capability, ctx)
+    return errors
+
+
+def _drop_activation_state(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> None:
+    """Drop the `'activation'`-scoped `CapabilityState` of `capability`, and of the capabilities it wraps."""
+    run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+    if run_state is None:
+        # A context built outside a run, such as in a hook's unit test, holds no state to drop.
+        return
+    run_state.drop(capability, 'activation')
+    # A wrapper's hooks run the wrapped capability's own methods, which read its state, not the wrapper's.
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+        run_state.drop(capability, 'activation')
 
 
 def _ctx_for_cap(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
@@ -1723,8 +1920,6 @@ async def _request_hook_held(
     capability: AbstractCapability[AgentDepsT],
     cap_ctx: RunContext[AgentDepsT],
     request_context: ModelRequestContext,
-    *,
-    with_processing: bool = False,
 ) -> ModelRequestContext:
     """`capability`'s `before_model_request` or `prepare_model_request`, held to its authority below `'operator'`.
 
@@ -1732,12 +1927,7 @@ async def _request_hook_held(
     its own text, and what it adds to the request's messages is held as if it had enqueued it.
     """
     held = _held_to_ceiling(cap_ctx, hook)
-    if hook == 'prepare_model_request':
-        run_hook = capability.prepare_model_request
-    elif with_processing:
-        run_hook = capability._before_model_request_step  # pyright: ignore[reportPrivateUsage]
-    else:
-        run_hook = capability.before_model_request
+    run_hook = capability.prepare_model_request if hook == 'prepare_model_request' else capability.before_model_request
     if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
         return await run_hook(cap_ctx, request_context)
     snapshot = snapshot_messages(request_context.messages)

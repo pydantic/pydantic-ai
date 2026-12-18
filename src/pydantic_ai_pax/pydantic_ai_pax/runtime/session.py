@@ -8,7 +8,14 @@ import sys
 import threading
 import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    AsyncExitStack,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
@@ -25,6 +32,7 @@ from pydantic_ai import (
     AgentRunResult,
     AgentStreamEvent,
     CompactionRunResult,
+    ModelRequestNode,
     RunContext,
     capture_run_messages,
 )
@@ -34,6 +42,7 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    AgentNode,
     Capability,
     CapabilityOrdering,
     CombinedCapability,
@@ -49,8 +58,10 @@ from pydantic_ai.messages import (
     Authority,
     BinaryContent,
     CompactionReason,
+    EnqueuedMessagesEvent,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     TextPart,
     UserContent,
@@ -65,6 +76,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
+from pydantic_ai_harness.background_tools import BackgroundTools, RunningCalls
 from pydantic_ai_harness.compaction import ClampOversizedMessages
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
@@ -77,6 +89,7 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
+    SavedConversation,
     SessionConflict,
     SqliteSessionStore,
     ensure_inactive,
@@ -274,6 +287,10 @@ class SessionStepStore(SqliteStepStore):
         await _unless_locked('tool effect', super().record_tool_effect(record))
 
 
+_RUNNING_SAVE_ATTEMPTS = 3
+"""How many times a turn tries to save its running head, each waiting out the store's busy timeout, before it fails."""
+
+
 async def _unless_locked(
     kind: Literal['run', 'step event', 'step checkpoint', 'tool effect'], write: Awaitable[None]
 ) -> None:
@@ -340,6 +357,60 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     def get_ordering(self) -> CapabilityOrdering:
         """Outermost, so compaction and every other hook sees the clamped history."""
         return CapabilityOrdering(position='outermost')
+
+
+def _prompt_content(text: str | None, images: Sequence[BinaryContent]) -> str | Sequence[UserContent]:
+    """Build a `UserPromptPart`'s content from resolved text and images, omitting blank text beside images."""
+    if images:
+        return [*([text] if text else []), *images]
+    assert text is not None
+    return text
+
+
+def _combined_prompt(parts: Sequence[UserPromptPart]) -> str | Sequence[UserContent]:
+    """Combine `UserPromptPart` contents for `typed_prompt`, keeping a single part as-is."""
+    if len(parts) == 1:
+        return parts[0].content
+    combined: list[UserContent] = []
+    for part in parts:
+        if isinstance(part.content, str):
+            combined.append(part.content)
+        else:
+            combined.extend(part.content)
+    return combined
+
+
+@dataclass
+class _SplitBatchedPrompt(AbstractCapability[DepsT]):
+    """Split the combined opening `UserPromptPart` back into one part per batched entry.
+
+    Core receives the combined batch as `user_prompt` so `ctx.prompt`, `SelectModel`, `InputGuardrail`,
+    and deferred-result resumption all see every entry; restoring the individual `UserPromptPart`s
+    before the opening `ModelRequestNode` runs preserves each entry's boundary in both the request
+    and persisted history.
+    """
+
+    parts: list[UserPromptPart]
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        return None  # pragma: no cover
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    async def before_node_run(self, ctx: RunContext[DepsT], *, node: 'AgentNode[DepsT]') -> 'AgentNode[DepsT]':
+        if not self.parts or not isinstance(node, ModelRequestNode):
+            return node
+        replacement = tuple(self.parts)
+        self.parts.clear()
+        parts = list(node.request.parts)
+        matching = [index for index, part in enumerate(parts) if isinstance(part, UserPromptPart)]
+        if not matching:  # pragma: no cover
+            return node
+        last = matching[-1]
+        parts[last : last + 1] = replacement
+        return replace(node, request=replace(node.request, parts=parts))
 
 
 @dataclass
@@ -1386,6 +1457,10 @@ class StockAgent(Agent[DepsT, OutputT]):
         )
 
 
+SESSION_CLOSED_TOOL_REASON = 'Tool call was cancelled because the session closed.'
+"""Reason recorded for detached Ctrl+B tool calls still running when a session closes or switches away."""
+
+
 class Session(Generic[DepsT, OutputT]):
     """Run prompts to completion, retaining successful and interrupted turns in memory.
 
@@ -1408,6 +1483,12 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.shell_jobs: ShellJobWatcher | None = None
+        self.running_calls: Callable[[], RunningCalls | None] = lambda: None
+        self.tool_reports: Callable[[], AbstractCapability[object]] = lambda: CombinedCapability([])
+        self.resolve_background_tools: (
+            Callable[[str], AbstractAsyncContextManager[Sequence[ModelRequestPart]]] | None
+        ) = None
+        """Cancel/drain unresolved detached tool calls for the active conversation, committing only after persist."""
         self.peer_input = PeerInput[DepsT]()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
@@ -1522,10 +1603,17 @@ class Session(Generic[DepsT, OutputT]):
         self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
         self._accepting_steering = False
+        self._steering_closed = False
         self._run_context: RunContext[DepsT] | None = None
         self._last_context: RunContext[DepsT] | None = None
         """The running turn's latest context, kept past its stream to find the steering left in its queue."""
         self._pending_steering: list[ModelRequest] = []
+        self._steering_ids: set[str] = set()
+        self._delivered_steering = 0
+        self.on_unread_steering: Callable[[Sequence[str]], bool] | None = None
+        """Called when a turn ends with steering its model never read, with that steering's text; returns whether it was reported."""
+        self.steering_reported = False
+        """Whether `on_unread_steering` reported the last turn's unread steering, so `close()` doesn't list it again."""
         self.unread_steering: list[str] = []
         """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, MontyCellPart]] = []
@@ -1548,6 +1636,11 @@ class Session(Generic[DepsT, OutputT]):
     def running(self) -> bool:
         """Whether a run, resume, or history replacement holds the conversation now."""
         return self._running
+
+    @property
+    def steering_closed(self) -> bool:
+        """Whether the running prompt's run has ended, so steering can no longer reach it."""
+        return self._steering_closed
 
     @property
     def pending_deferred_store(self) -> PendingDeferredStore | None:
@@ -1743,6 +1836,7 @@ class Session(Generic[DepsT, OutputT]):
                     await self._checkpoint.store.delete(conversation_id)
             if conversation_id is not None and (store := self._write_diff_store(conversation_id)) is not None:
                 await to_thread.run_sync(store.delete)
+            await self.flush_background_tools()
             cleared = len(self._messages)
             self._messages = []
             self._checkpoint.reset()
@@ -1785,16 +1879,15 @@ class Session(Generic[DepsT, OutputT]):
         count = len(self._messages) if message_count is None else message_count
         if not (0 <= count <= len(self._messages)):
             raise ValueError(f'Fork point {count} is out of range for {len(self._messages)} messages.')
+        truncated = count < len(self._messages)
         self._running = True
         try:
             if conversation_id is not None:
                 await self._ensure_unused(conversation_id)
             await self._flush_unsaved_turn()
+            await self.flush_background_tools()
             source = self.summary
-            copied = list(self._messages[:count])
-            if self._checkpoint.requests is not None:
-                copied = interrupted_history(copied)
-            truncated = count < len(self._messages)
+            copied = self._fork_messages(count, truncated=truncated)
             title = (
                 source.title
                 if not title_suffix or source.title.endswith(title_suffix)
@@ -1833,6 +1926,10 @@ class Session(Generic[DepsT, OutputT]):
             await self.on_resumed()
         return self.summary
 
+    def _fork_messages(self, count: int, *, truncated: bool) -> list[ModelMessage]:
+        copied = list(self._messages[:count] if truncated else self._messages)
+        return interrupted_history(copied) if self._checkpoint.requests is not None else copied
+
     async def _copy_repl(self, source: str, target: str) -> None:
         """Give the fork `target` its own copy of the `run_code` REPL `source` saved."""
         if self.repl_states is not None:
@@ -1860,6 +1957,16 @@ class Session(Generic[DepsT, OutputT]):
         self._messages = list(messages)
         if self.write_diffs is not None:
             self.write_diffs.retain(self._messages)
+
+    async def flush_background_tools(self, *, reason: str = SESSION_CLOSED_TOOL_REASON) -> bool:
+        """Resolve any running or undelivered detached tool calls and persist their outcomes into history."""
+        if self.resolve_background_tools is None:
+            return False
+        async with self.resolve_background_tools(reason) as parts:
+            if not parts or not self._messages:
+                return False
+            await self._persist_messages([*self._messages, ModelRequest(parts=list(parts))])
+            return True
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:
@@ -2008,6 +2115,17 @@ class Session(Generic[DepsT, OutputT]):
         if self._record_resumed is not None:
             self._record_resumed()
 
+    async def _prepare_restore(self, conversation_id: str, *, allow_other_directory: bool) -> SavedConversation:
+        if self.conversations is None:
+            raise ValueError('Session persistence is not configured')
+        await self._flush_unsaved_turn()
+        saved = await self.conversations.get(conversation_id=conversation_id)
+        if not allow_other_directory:
+            self.check_workspace(saved.summary.workspace)
+        if await self.flush_background_tools() and conversation_id == self.summary.id:
+            saved = await self.conversations.get(conversation_id=conversation_id)
+        return saved
+
     async def _restore(
         self,
         conversation_id: str,
@@ -2027,12 +2145,8 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('Cannot resume during a running conversation')
         self._running = True
         try:
-            if self.conversations is None:
-                raise ValueError('Session persistence is not configured')
-            await self._flush_unsaved_turn()
-            saved = await self.conversations.get(conversation_id=conversation_id)
-            if not allow_other_directory:
-                self.check_workspace(saved.summary.workspace)
+            saved = await self._prepare_restore(conversation_id, allow_other_directory=allow_other_directory)
+            assert self.conversations is not None
             # Forking a fork again for a stale mark would pile up copies.
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
             messages, warning, pending = await self._restore_messages(
@@ -2436,6 +2550,20 @@ class Session(Generic[DepsT, OutputT]):
         with move_on_after(5, shield=True):
             await self._close_retired_models(all_of_them=True)
 
+    def steering_status(self) -> str:
+        """The footer divider's steering label: pending, not delivered after the turn, or delivered this turn.
+
+        Empty when there's none. Delivered means included in history, not acknowledged by the provider. The delivered
+        count stays after the turn ends, until the next prompt starts.
+        """
+        if count := len(self._pending_steering) + len(self._steering_ids):
+            return f'Steering at next checkpoint: {count}'
+        if self.unread_steering and not self.running:
+            return f'Not delivered: {len(self.unread_steering)}. Recall and retry.'
+        if self._delivered_steering:
+            return f'Steering delivered: {self._delivered_steering}'
+        return ''
+
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
         """Deliver input to the active run, or decline when no run is accepting input."""
         if not self._accepting_steering:
@@ -2443,12 +2571,21 @@ class Session(Generic[DepsT, OutputT]):
         # A blank text beside images is left out: some providers reject an empty text block.
         content: Sequence[UserContent] = [*([text] if text or not images else []), *images]
         request = ModelRequest(parts=[UserPromptPart(content if images else text)], metadata={STEERING: True})
-        typed = self.typed_prompt
-        self.typed_prompt = [*([typed] if isinstance(typed, str) else typed or ()), *content]
-        if self._run_context is None:
+        if self._last_context is None:
             self._pending_steering.append(request)
         else:
-            self._run_context.enqueue(request, priority='asap')
+            # The queue belongs to the run, not to an individual node's stream. Core closes it
+            # before after_run hooks, while the prompt can still be waiting for those hooks.
+            try:
+                enqueue_id = self._last_context.enqueue(request, priority='asap')
+            except UserError:
+                self._steering_closed = True
+                return False
+            assert enqueue_id is not None
+            self._steering_ids.add(enqueue_id)
+        # Only steering the run accepted counts as what the user typed for this turn.
+        typed = self.typed_prompt
+        self.typed_prompt = [*([typed] if isinstance(typed, str) else typed or ()), *content]
         return True
 
     async def run_in_monty(self, code: str) -> MontyCell:
@@ -2703,13 +2840,19 @@ class Session(Generic[DepsT, OutputT]):
             self.peer_input.pending.clear()
             logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
         if self.reads_peer_input:
-            # Before the workspace, so a sandbox plugin listed earlier still supplies it.
-            capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
-            if self.shell_jobs is not None:
-                capabilities.append(self.shell_jobs.reports())
-            if self.usage_limits is not None:
-                capabilities.append(_FallbackWrapUp[DepsT]())
+            self._append_prompt_capabilities(capabilities, before_workspace=before_workspace)
         return run_model, override_models or session_models, capabilities, workspace
+
+    def _append_prompt_capabilities(self, capabilities: list[AgentCapability[DepsT]], *, before_workspace: int) -> None:
+        # Before the workspace, so a sandbox plugin listed earlier still supplies it.
+        capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
+        if self.shell_jobs is not None:
+            capabilities.append(self.shell_jobs.reports())
+        if (calls := self.running_calls()) is not None:
+            capabilities.append(BackgroundTools[DepsT](tools=[], model_facing=False, calls=calls, id=None))
+            capabilities.append(self.tool_reports())
+        if self.usage_limits is not None:
+            capabilities.append(_FallbackWrapUp[DepsT]())
 
     def _run_workspace(self, previous: Sequence[ModelMessage], *, added_local: bool) -> Literal['new'] | None:
         """A run's `workspace`: `'new'` when `previous` last worked in a local directory none of its roots are.
@@ -2733,18 +2876,38 @@ class Session(Generic[DepsT, OutputT]):
         if self.summary.revision == 0:
             candidate = replace(candidate, title=_first_title(text))
         accepted: list[ModelMessage] = [*previous, *submitted]
-        self.summary = await self.conversations.save(
-            summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
+        self.summary = await self._save_running_head(
+            await self._with_checkout(replace(candidate, outcome='running')), accepted
         )
         # `accepted` holds every earlier turn, one left unsaved by a locked database included.
         self._unsaved_turn = False
         self._messages = accepted
+
+    async def _save_running_head(
+        self, summary: ConversationSummary, messages: Sequence[ModelMessage]
+    ) -> ConversationSummary:
+        """Save the running head, trying again while other Pax sessions keep `sessions.db` locked past the busy timeout.
+
+        Nothing has run yet, so waiting longer costs only time, while failing leaves the prompt unrun.
+        The head marks the conversation busy, so a turn never runs without it.
+        """
+        assert self.conversations is not None
+        for _ in range(_RUNNING_SAVE_ATTEMPTS - 1):
+            try:
+                return await self.conversations.save(summary=summary, messages=messages)
+            except sqlite3.OperationalError as exc:
+                if not is_lock_error(exc):
+                    raise
+                # Below `WARNING`, so `logging` does not print it over the live display.
+                logging.getLogger(__name__).info('Could not save the running turn yet; trying again: %s', exc)
+        return await self.conversations.save(summary=summary, messages=messages)
 
     async def prompt(
         self,
         text: str | None,
         *,
         images: Sequence[BinaryContent] = (),
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
         model: str | None = None,
         model_settings: AgentModelSettings[DepsT] | None = None,
     ) -> AgentRunResult[OutputT]:
@@ -2760,7 +2923,13 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('A conversation can only run one prompt at a time')
         previous = self._messages
         try:
-            result = await self._prompt(text, images=images, model=model, model_settings=model_settings)
+            result = await self._prompt(
+                text,
+                images=images,
+                extra_prompts=extra_prompts,
+                model=model,
+                model_settings=model_settings,
+            )
         except BaseException:
             with move_on_after(5, shield=True):
                 await self._replaced_since(previous)
@@ -2778,29 +2947,38 @@ class Session(Generic[DepsT, OutputT]):
         text: str | None,
         *,
         images: Sequence[BinaryContent],
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]],
         model: str | None,
         model_settings: AgentModelSettings[DepsT] | None,
     ) -> AgentRunResult[OutputT]:
         # Set synchronously, as `prompt` awaits this at once: an await here would open a window where a second
         # prompt, `clear()` or `fork()` also sees no turn running and starts beside this one.
-        self.typed_prompt = [*([text] if text else []), *images] if images else text
+        primary_parts = (UserPromptPart(_prompt_content(text, images)),) if text is not None or images else ()
+        extra_parts = tuple(
+            UserPromptPart(_prompt_content(extra_text, extra_images)) for extra_text, extra_images in extra_prompts
+        )
+        prompt_parts = (*primary_parts, *extra_parts)
+        content: str | Sequence[UserContent] | None = _combined_prompt(prompt_parts) if prompt_parts else None
+        effective_text = text if text is not None else (extra_prompts[0][0] if extra_prompts else None)
+        self.typed_prompt = content
         self._running = self._in_turn = True
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
-            content: str | Sequence[UserContent] | None = [*([text] if text else []), *images] if images else text
-            submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
+            submitted = [ModelRequest(parts=list(prompt_parts))] if prompt_parts else []
             pending = self._checkpoint.take()
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
             )
+            self._delivered_steering = 0
             self._accepting_steering = True
             with session_context(self.summary.id), self._folder_authority():
                 return await self._execute_prompt_turn(
-                    text,
+                    effective_text,
                     previous=self._messages,
                     submitted=submitted,
                     content=content,
+                    prompt_parts=prompt_parts,
                     model=model,
                     override_active=model is not None,
                     model_settings=model_settings,
@@ -2811,10 +2989,11 @@ class Session(Generic[DepsT, OutputT]):
             # The teardown owner: `_running` clears only here, together with the models settle, so a
             # second prompt cannot enter its models while this turn's stack is still closing. Held
             # steering was already named for close in `_execute_prompt_turn`'s finally.
-            self._accepting_steering = False
+            self._accepting_steering = self._steering_closed = False
             self._checkpoint.end_turn()
             self._run_context = self._last_context = None
             self._pending_steering.clear()
+            self._steering_ids.clear()
             self._running = False
             self.typed_prompt = None
             await self._end_turn_models()
@@ -2828,6 +3007,7 @@ class Session(Generic[DepsT, OutputT]):
         previous: Sequence[ModelMessage],
         submitted: list[ModelRequest],
         content: str | Sequence[UserContent] | None,
+        prompt_parts: tuple[UserPromptPart, ...],
         model: str | None,
         override_active: bool,
         model_settings: AgentModelSettings[DepsT] | None,
@@ -2864,6 +3044,8 @@ class Session(Generic[DepsT, OutputT]):
                     run_model, active_models, capabilities, workspace = await self._bind_prompt(
                         text, previous, model=model, override_active=override_active
                     )
+                    if len(prompt_parts) > 1 and not _would_flatten_group(capabilities):
+                        capabilities.insert(0, _SplitBatchedPrompt[DepsT](list(prompt_parts)))
                     if content is not None and self._monty_notes:
                         # Monty holds what the user's cells did; tell the model before this prompt.
                         capabilities.append(MontyCellNotes(self._take_monty_notes))
@@ -2881,37 +3063,48 @@ class Session(Generic[DepsT, OutputT]):
                         workspace=workspace,
                         deferred_results=deferred_results,
                     )
-                    self._accepting_steering = False
+                    self._close_steering()
                     self._messages = result.all_messages()
                     await self._save_completed_turn()
                     await self._checkpoint.clear()
                     return result
                 except get_cancelled_exc_class() as cancelled:
-                    self._accepting_steering = False
                     # Core captures partial responses and tool results during cleanup.
                     # If cancellation precedes graph startup, retain at least the prompt.
-                    self._messages = messages or [*previous, *submitted]
-                    self._mark_interrupted()
-                    try:
-                        with move_on_after(5, shield=True):
-                            await self._save_turn(outcome='cancelled')
-                    except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
-                        cancelled.add_note(f'Could not save cancelled turn: {exc}')
-                        logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+                    await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted])
                     raise
                 except Exception as exc:
-                    self._accepting_steering = False
-                    self._report_setup_errors(exc)
-                    await self._checkpoint.clear()
-                    if self.conversations is not None:
-                        self._messages = messages or self._messages
-                        self._mark_interrupted()
-                        await self._save_turn(outcome='failed')
+                    await self._save_failed_turn(exc, messages)
                     raise
         finally:
             # Name held steering for close while pending and the last run context are still
             # readable; `prompt`'s teardown clears them after this.
             self.unread_steering = self._unread_steering()
+            self.steering_reported = bool(
+                self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
+            )
+
+    async def _save_cancelled_turn(self, cancelled: BaseException, messages: list[ModelMessage]) -> None:
+        """Save a cancelled turn as `cancelled`, noting on `cancelled` a save failure instead of raising it."""
+        self._close_steering()
+        self._messages = messages
+        self._mark_interrupted()
+        try:
+            with move_on_after(5, shield=True):
+                await self._save_turn(outcome='cancelled')
+        except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
+            cancelled.add_note(f'Could not save cancelled turn: {exc}')
+            logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+
+    async def _save_failed_turn(self, exc: Exception, messages: list[ModelMessage]) -> None:
+        """Report a failed turn's setup errors and save it as `failed` when the session persists conversations."""
+        self._close_steering()
+        self._report_setup_errors(exc)
+        await self._checkpoint.clear()
+        if self.conversations is not None:
+            self._messages = messages or self._messages
+            self._mark_interrupted()
+            await self._save_turn(outcome='failed')
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
         """The bound fallback's reselect token when an override run names part of its selection.
@@ -2991,6 +3184,11 @@ class Session(Generic[DepsT, OutputT]):
         if pending is not None and content is None:
             await self._checkpoint.delete_strict()
 
+    def _close_steering(self) -> None:
+        """Stop taking steering: the run has ended, so input for it waits for the next prompt."""
+        self._accepting_steering = False
+        self._steering_closed = True
+
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
         queued = [message for entry in pending or () for message in entry.messages]
@@ -3022,12 +3220,13 @@ class Session(Generic[DepsT, OutputT]):
         self._accepting_steering = True
         self._run_context = self._last_context = ctx
         for request in self._pending_steering:
-            ctx.enqueue(request, priority='asap')
+            enqueue_id = ctx.enqueue(request, priority='asap')
+            assert enqueue_id is not None
+            self._steering_ids.add(enqueue_id)
         self._pending_steering.clear()
         try:
             await self._stream_events(ctx, events)
         finally:
-            self._accepting_steering = False
             self._run_context = None
 
     async def _stream_events(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
@@ -3055,13 +3254,15 @@ class Session(Generic[DepsT, OutputT]):
         """
         reported: ModelResponse | None = None
         async for event in events:
+            if isinstance(event, EnqueuedMessagesEvent) and event.enqueue_id in self._steering_ids:
+                self._steering_ids.remove(event.enqueue_id)
+                self._delivered_steering += 1
             reported = self._report_new_response(ctx.messages, reported)
             await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
             self._record_write_diff(event)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event
-        self._accepting_steering = False
         self._run_context = None
 
     def _report_new_response(

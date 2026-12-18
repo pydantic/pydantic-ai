@@ -20,7 +20,7 @@ from pydantic_ai import AgentInstructions, SourcedInstruction, _agent_graph
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._utils import Some
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.agent import Agent, AgentInstructions as AgentModuleAgentInstructions
+from pydantic_ai.agent import Agent, AgentInstructions as AgentModuleAgentInstructions, WrapperAgent
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import (
     AgentInstructions as CapabilitiesAgentInstructions,
@@ -59,7 +59,10 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    Authority,
     CapabilityEvent,
+    CapabilitySource,
+    InstructionDeltaPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessage,
@@ -5043,7 +5046,12 @@ async def test_override_capabilities_take_precedence_over_spec_capabilities() ->
 
 
 async def test_override_capabilities_binds_only_the_capabilities_it_adds() -> None:
-    """Capabilities the agent already bound pass through `override(capabilities=...)` without a second `for_agent`."""
+    """Capabilities the agent already bound pass through `override(capabilities=...)` without a second `for_agent`.
+
+    So do an enclosing override's, in a nested override built from `effective_root_capability.capabilities`, which
+    is the innermost override's tree while `root_capability` stays the agent's own. A `WrapperAgent` reports its
+    wrapped agent's tree.
+    """
     bound_for: list[str] = []
 
     @dataclass
@@ -5058,16 +5066,90 @@ async def test_override_capabilities_binds_only_the_capabilities_it_adds() -> No
             return self.label
 
     agent = Agent(TestModel(), capabilities=[Binds(label='configured', id='configured')])
+    wrapper = WrapperAgent(agent)
     assert bound_for == ['configured']
-    configured = agent.root_capability.capabilities
+    root = agent.root_capability
+    assert agent.effective_root_capability is root
+    assert wrapper.effective_root_capability is root
 
-    with agent.override(capabilities=[*configured, Binds(label='added', id='added')]):
+    with agent.override(capabilities=[*root.capabilities, Binds(label='added', id='added')]):
         assert bound_for == ['configured', 'added']
         result = await agent.run('Hello')
+        outer_tree = agent.effective_root_capability
+        assert outer_tree is not root
+        assert agent.root_capability is root
+        assert wrapper.effective_root_capability is outer_tree
 
-    request = result.all_messages()[0]
-    assert isinstance(request, ModelRequest)
-    assert request.instructions == 'configured\n\nadded'
+        with agent.override(capabilities=[*outer_tree.capabilities, Binds(label='nested', id='nested')]):
+            assert bound_for == ['configured', 'added', 'nested']
+            nested_result = await agent.run('Hello')
+            assert agent.effective_root_capability is not outer_tree
+            assert agent.root_capability is root
+            assert wrapper.effective_root_capability is agent.effective_root_capability
+
+        assert agent.effective_root_capability is outer_tree
+
+        # A nested list that adds nothing binds nothing.
+        with agent.override(capabilities=[*agent.effective_root_capability.capabilities]):
+            await agent.run('Hello')
+        assert bound_for == ['configured', 'added', 'nested']
+
+    assert agent.effective_root_capability is root
+    assert wrapper.effective_root_capability is root
+
+    instructions: list[str | None] = []
+    for run_result in (result, nested_result):
+        request = run_result.all_messages()[0]
+        assert isinstance(request, ModelRequest)
+        instructions.append(request.instructions)
+    assert instructions == snapshot(['configured\n\nadded', 'configured\n\nadded\n\nnested'])
+
+
+@pytest.mark.parametrize('authority', ['none', 'user'])
+async def test_nested_override_keeps_an_enclosing_overrides_lowered_capability_lowered(authority: Authority) -> None:
+    """An enclosing override's lowered capability keeps its authority in a nested override built from `effective_root_capability.capabilities`.
+
+    Its instructions stay out of the instruction prefix and are stated in history with the same `CapabilitySource`,
+    while the operator capability beside it keeps its instructions in the prefix.
+    """
+    bound_for: list[str] = []
+
+    @dataclass
+    class Binds(AbstractCapability[object]):
+        label: str = ''
+
+        def for_agent(self, agent: AbstractAgent[object, Any]) -> AbstractCapability[object]:
+            bound_for.append(self.label)
+            return replace(self)
+
+        def get_instructions(self) -> str:
+            return self.label
+
+    agent = Agent(TestModel())
+    outer_capabilities = [
+        Binds(label='Lowered note.', id='lowered').with_authority(authority),
+        Binds(label='Operator note.', id='operator'),
+    ]
+    with agent.override(capabilities=outer_capabilities):
+        result = await agent.run('Hello')
+        nested_capabilities = [*agent.effective_root_capability.capabilities, Binds(label='Nested note.', id='nested')]
+        with agent.override(capabilities=nested_capabilities):
+            nested_result = await agent.run('Hello')
+    assert bound_for == ['Lowered note.', 'Operator note.', 'Nested note.']
+
+    for run_result, expected_instructions in (
+        (result, 'Operator note.'),
+        (nested_result, 'Operator note.\n\nNested note.'),
+    ):
+        requests = [message for message in run_result.all_messages() if isinstance(message, ModelRequest)]
+        assert not any('Lowered note.' in (request.instructions or '') for request in requests)
+        assert [request.instructions for request in requests] == [expected_instructions]
+        assert [
+            (part.content, part.source)
+            for request in requests
+            for part in request.parts
+            if isinstance(part, InstructionDeltaPart)
+        ] == [('Lowered note.', CapabilitySource('lowered', authority=authority))]
 
 
 async def test_an_answer_given_during_the_run_passes_the_tools_result_hooks() -> None:
@@ -5261,3 +5343,109 @@ async def test_a_result_hook_rejecting_an_answer_raises_raw_from_handle_call_whe
     result = await agent.run('go')
 
     assert result.output == f'raw {type(error).__name__}: {error}'
+
+
+async def test_attributed_capability_id_names_the_capability_whose_hook_or_tool_is_running() -> None:
+    """A capability's hooks and tools see their own run id, also for a capability the run named; other code sees `None`.
+
+    Not a VCR test: which capability the context names is in-process run state, which a recorded provider
+    exchange can't show.
+    """
+    seen: dict[str, str | None] = {}
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool
+    def probe_tool(ctx: RunContext[None]) -> str:
+        seen['tool'] = ctx.attributed_capability_id
+        return 'ok'
+
+    @dataclass
+    class Probe(AbstractCapability[None]):
+        id: str | None = 'probe'
+
+        def get_toolset(self) -> FunctionToolset[None] | None:
+            return toolset if self.id == 'probe' else None
+
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            seen.setdefault(f'hook:{self.id}', ctx.attributed_capability_id)
+            [run_id] = [run_id for run_id, capability in ctx.capabilities.items() if capability is self]
+            seen.setdefault(f'registered:{self.id}', run_id)
+            return request_context
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('probe_tool', {}), ToolCallPart('agent_tool', {}, tool_call_id='agent')]
+            )
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[Probe(), Probe(id=None)])
+
+    @agent.tool
+    def agent_tool(ctx: RunContext[None]) -> str:
+        seen['agent_tool'] = ctx.attributed_capability_id
+        return 'ok'
+
+    await agent.run('go')
+
+    assert seen['hook:probe'] == 'probe'
+    assert seen['tool'] == 'probe'
+    assert seen['agent_tool'] is None
+    # A capability without an `id` sees the run id it was registered under.
+    assert seen['hook:None'] == seen['registered:None'] != 'probe'
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert ctx.attributed_capability_id is None
+    # A capability the run hasn't registered, as in a unit test, gives its own `id`, or `None` without one.
+    assert ctx.attributed_to(Probe(id='direct')).attributed_capability_id == 'direct'
+    assert ctx.attributed_to(Probe(id=None)).attributed_capability_id is None
+
+
+async def test_attributed_capability_id_in_instructions_and_for_run() -> None:
+    """Instructions see the capability's run id, and `for_run` its own `id` or `None`.
+
+    Not a VCR test: which capability the context names is in-process run state, which a recorded provider
+    exchange can't show.
+    """
+    seen: dict[str, str | None] = {}
+
+    @dataclass
+    class Probe(AbstractCapability[None]):
+        id: str | None = 'probe'
+
+        async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+            seen.setdefault(f'for_run:{self.id}', ctx.attributed_capability_id)
+            return self
+
+        def get_instructions(self) -> AgentInstructions[None]:
+            def instructions(ctx: RunContext[None]) -> str:
+                seen.setdefault(f'instructions:{self.id}', ctx.attributed_capability_id)
+                return 'probe'
+
+            return instructions
+
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if self.id is None:
+                [run_id] = [run_id for run_id, capability in ctx.capabilities.items() if capability is self]
+                seen.setdefault('registered:None', run_id)
+            return request_context
+
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[Probe(), Probe(id=None)],
+    )
+    await agent.run('go')
+
+    # In `for_run`, before the run assigns ids, a capability without an `id` gives `None`.
+    unnamed = seen.pop('registered:None')
+    assert seen == {
+        'for_run:probe': 'probe',
+        'for_run:None': None,
+        'instructions:probe': 'probe',
+        'instructions:None': unnamed,
+    }
+    assert unnamed not in (None, 'probe')

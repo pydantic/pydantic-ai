@@ -43,6 +43,8 @@ hooks it registers. Built-ins whose behavior the session provides another way, s
 once around the session — a realtime session is a run — with the same close-boundary recovery and
 result-transformation semantics as [`iter()`][pydantic_ai.agent.AbstractAgent.iter].
 
+[`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] fires for each capability once the session's toolsets are entered, and again for a [deferred capability](../capabilities/on-demand.md) the model loads mid-session. [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] fires for every active capability, in reverse order, when the session closes. See [activation hooks](../capabilities/custom.md#activation-hooks).
+
 ## The event stream
 
 `wrap_run_event_stream` wraps the consumer-facing session iterator. It can observe or transform
@@ -250,10 +252,19 @@ as a regular run does, so a regular run continuing the session's history has the
 reconnect sends them again. The same goes for a `defer_loading=True` tool that
 [tool search](tools.md#tools-revealed-mid-session) finds.
 
+Tool updates add tools but don't withdraw any. When you load a deferred [code mode](../harness/code-mode.md)
+or [tool bridge](../harness/tool-bridge.md) capability, its wrapper takes effect and the session advertises
+its tools. The original tools stay advertised, unlike in a regular run, but direct calls to them are
+refused as unknown tools. Use the wrapper's tools instead.
+
 Other models (Gemini Live, Eleven Realtime, and ElevenLabs Agents) keep the tools the session opened
 with, so opening a session there with a `defer_loading=True` capability that contributes tools raises
 [`UserError`][pydantic_ai.exceptions.UserError] before connecting, since accepting it would silently
-provide less than requested. A capability the [seeded](history.md#seeding-a-session) history already
+provide less than requested. There, a `defer_loading=True` capability that wraps the toolset (as
+[code mode](../harness/code-mode.md) does) applies its wrapper from the start, without the
+[gate](../capabilities/on-demand.md#wrapper-toolsets) a regular run puts on it: the tools it adds are
+offered before the load, and code mode moves the agent's tools behind `run_code` when the session opens.
+A capability the [seeded](history.md#seeding-a-session) history already
 loaded is exempt on every model: its tools are sent when the session opens. No model turns on a native
 tool mid-session, so a `defer_loading=True` capability that contributes native tools raises
 everywhere.
