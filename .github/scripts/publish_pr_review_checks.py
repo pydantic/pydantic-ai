@@ -36,7 +36,7 @@ WRITE_PERMISSIONS = frozenset({'admin', 'write'})
 Severity = Literal['critical', 'high', 'medium']
 BLOCKING: frozenset[Severity] = frozenset({'critical', 'high'})
 CommitStatus = Literal['pending', 'success', 'failure']
-# The check that labels the pull request with the areas it touches. Its result never decides the status.
+# The check that labels the pull request with the areas it materially affects. Its result never decides the status.
 LABELER = 'area-labeler'
 EVIDENCE_LIMIT = 300
 # A check's coverage line in the review body; model text the PR can steer, so it cannot be allowed to fill the body.
@@ -54,7 +54,7 @@ class ReviewFinding(BaseModel):
 
 
 class AreaClaim(BaseModel):
-    """One review area the labeler says the pull request touches. The id is model output, so the publisher validates it."""
+    """One review area the labeler says the pull request materially affects. The id is model output, so the publisher validates it."""
 
     # Not length-checked either: every check's answer carries this field, and one odd id must not invalidate a
     # security check's answer. Ids outside the table are dropped (`run_pr_review_check` and `valid_claims`).
