@@ -4622,10 +4622,10 @@ class TestMCPBridge:
         )
         assert ran == []
 
-    async def test_a_rule_for_every_tool_applies_to_the_gate_call_and_the_servers_tool(self) -> None:
-        """The gate call is a tool call too, so a rule matching every tool asks about it and then about the server's tool.
+    async def test_a_rule_for_every_tool_asks_once_about_the_servers_tool(self) -> None:
+        """A rule matching every tool matches the gate call too, but the handler is asked once, about the server's tool.
 
-        Both calls carry the gate call's `tool_call_id`.
+        The request carries the gate call's `tool_call_id`, and the approval covers that call only.
         """
         fastmcp = pytest.importorskip('fastmcp')
         from pydantic_ai.capabilities import MCP
@@ -4655,4 +4655,4 @@ class TestMCPBridge:
         result = await agent.run('go')
 
         assert result.output == '3'
-        assert asked == [('call_mcp_46b42b42_tool', 'call0'), ('add', 'call0')]
+        assert asked == [('add', 'call0')]
