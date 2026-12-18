@@ -3040,7 +3040,13 @@ async def test_server_message_history_plain_continuation_does_not_warn_for_alrea
         result = await _run(adapter, stored)
 
     assert conversation_view(requests[0]) == snapshot(
-        ['user-prompt: what time is it?', 'call server-call', 'return server-call: noon', 'user-prompt: thanks!']
+        [
+            'user-prompt: what time is it?',
+            'call server-call',
+            'return server-call: noon',
+            'user-prompt: thanks!',
+            'user-prompt: <system>The following tool(s) are no longer available: `get_time`</system>',
+        ]
     )
     assert conversation_view(result.all_messages()) == snapshot(
         [
@@ -3091,6 +3097,7 @@ async def test_server_message_history_mixed_server_and_frontend_continuation_doe
             'call front-1',
             'return srv-1: server value',
             'return front-1: a.txt',
+            'user-prompt: <system>The following tool(s) are no longer available: `lookup`, `pick_file`</system>',
         ]
     )
 

@@ -8819,8 +8819,9 @@ async def test_capability_tool_called_without_any_load_is_refused() -> None:
 
     assert executed == []
     assert capability.hook_log == []
-    # Its toolset isn't listed until the capability loads, so the tool is unknown, not merely unavailable.
-    assert refusals and 'Unknown tool name' in refusals[0]
+    # Its toolset isn't listed until the capability loads. The history's reveal says the model was given the tool, so
+    # the run records it as withdrawn and refuses the call as such.
+    assert refusals == ["Tool 'issue_refund' is no longer available, so it wasn't run."]
 
 
 async def test_searchable_corpus_survives_discovery_and_compaction() -> None:

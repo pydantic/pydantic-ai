@@ -4190,6 +4190,11 @@ class _PreparedToolsRecord:
     )
     """Names by contributing toolset, only for a group with stored definitions and multiple toolsets."""
 
+    private: Annotated[list[str], pydantic.Field(exclude_if=lambda private: not private)] = field(
+        default_factory=lambda: []
+    )
+    """The names of the tools whose `ui_visibility` is `'private'`, so a UI adapter leaves them out of what it sends a client even after the unload, when no definition says so. Left out of the serialized record while empty; empty with `definitions`, which say so themselves."""
+
     hash: str
     """A hash of the definitions the model was last given, which the rebuilt ones are checked against."""
 

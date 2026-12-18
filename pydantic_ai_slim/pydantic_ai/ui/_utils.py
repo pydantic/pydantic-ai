@@ -302,10 +302,12 @@ def record_tool_ui_visibility(
 def record_unloaded_tool_ui_visibilities(
     visibility_by_tool_name: dict[str, ToolUIVisibility], part: CapabilityLoadDeltaPart
 ) -> None:
-    """Record the `ui_visibility` an unload's record keeps for its tools: stored definitions, or a `prepare_tools` change."""
+    """Record the `ui_visibility` an unload's record keeps for its tools: stored definitions, its private tools, or a `prepare_tools` change."""
     record = part._prepared_tools  # pyright: ignore[reportPrivateUsage]
     if record is None:
         return
+    for name in record.private:
+        record_tool_ui_visibility(visibility_by_tool_name, name, 'private')
     for definition in record.definitions:
         name = definition.get('name')
         if isinstance(name, str):

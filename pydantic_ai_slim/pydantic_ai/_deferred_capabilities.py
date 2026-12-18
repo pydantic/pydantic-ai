@@ -430,6 +430,7 @@ def prepared_tools_record(
     return _PreparedToolsRecord(
         changed=changed,
         hidden=[name for name in raw_by_name if name not in kept],
+        private=[tool_def.name for tool_def in prepared if tool_def.ui_visibility == 'private'],
         hash=_tool_defs_hash(prepared),
     )
 

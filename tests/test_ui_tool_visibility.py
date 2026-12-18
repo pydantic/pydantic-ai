@@ -1952,7 +1952,9 @@ async def continue_client_held(protocol: ProtocolName, agent: Agent[None, Any], 
 @pytest.mark.moves_cache_prefix(reason='the run reveals tools mid-run and then withdraws them')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_private_tool_availability_round_trips_through_a_client_held_history(protocol: ProtocolName):
-    """A `'private'` tool's reveal and removal stay out of everything the client is sent; a public tool's go out.
+    """A `'private'` tool's reveal stays out of everything the client is sent; a public tool's goes out.
+
+    No removal goes out for either: it's the server's record.
 
     The server-held history keeps both records. A client holding the history sends back neither for the private tool,
     so the model, continuing from it, never sees that tool arrive, and has the same tools it has from the server's copy.
@@ -1964,12 +1966,13 @@ async def test_private_tool_availability_round_trips_through_a_client_held_histo
     assert availability_records(run.messages) == [(['secret', 'gadget'], []), ([], ['gadget', 'secret'])]
     assert 'secret' not in run.wire
     assert SECRET not in run.wire
+    # Only the reveal goes out: a removal is the server's record, which the adapters never send.
     streamed = [event for event in run.tool_events() if 'gadget' in json.dumps(event)]
-    assert len(streamed) == 2
+    assert len(streamed) == 1
     dumped = dump(protocol, run.messages)
     assert 'secret' not in dumped
     assert SECRET not in dumped
-    assert dumped.count('gadget') == 2
+    assert dumped.count('gadget') == 1
 
     from_client = await continue_client_held(protocol, agent, run.messages)
     assert 'secret' not in from_client.wire
@@ -2002,7 +2005,7 @@ async def test_stream_leaves_out_a_private_tool_no_call_has_stamped(protocol: Pr
 
     assert availability_records(run.messages) == [(['secret', 'gadget'], []), ([], ['gadget', 'secret'])]
     assert 'secret' not in run.wire
-    assert len([event for event in run.tool_events() if 'gadget' in json.dumps(event)]) == 2
+    assert len([event for event in run.tool_events() if 'gadget' in json.dumps(event)]) == 1
 
 
 @pytest.mark.moves_cache_prefix(reason='the run loads a capability and then unloads it')
