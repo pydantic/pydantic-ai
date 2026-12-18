@@ -214,22 +214,24 @@ def redacted_setup(include_content: bool = False) -> tuple[InstrumentationSettin
     return InstrumentationSettings(include_content=include_content, tracer_provider=provider), exporter
 
 
-# The Windows CI job runs a fixed file list that excludes this module, so the `windows` param only runs
-# on a Windows machine; the `local` param keeps this file covered on Linux CI.
-windows_only = pytest.mark.skipif(os.name != 'nt', reason='`WindowsWorkspaceBackend` only runs on Windows')
 posix_only = pytest.mark.skipif(os.name != 'posix', reason='`LocalWorkspaceBackend` only supports POSIX platforms')
 
 
 @pytest.mark.parametrize(
     'workspace_provider, workspace_type',
     [
-        pytest.param('windows', WindowsWorkspace, marks=windows_only),
+        pytest.param('windows', WindowsWorkspace),
         pytest.param('local', LocalWorkspace, marks=posix_only),
     ],
 )
 async def test_workspace_identity_is_recorded_without_content(
-    workspace_provider: str, workspace_type: type[WindowsWorkspace] | type[LocalWorkspace], tmp_path: Path
+    workspace_provider: str,
+    workspace_type: type[WindowsWorkspace] | type[LocalWorkspace],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if workspace_provider == 'windows':
+        monkeypatch.setattr('pydantic_ai.workspaces.windows._on_windows', lambda: True)
     settings, exporter = redacted_setup(include_content=False)
     workspace = workspace_type(tmp_path)
     agent = Agent(TestModel(), capabilities=[workspace, Instrumentation(settings=settings)])
