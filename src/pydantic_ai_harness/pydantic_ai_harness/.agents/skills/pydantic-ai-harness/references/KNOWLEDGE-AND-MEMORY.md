@@ -26,15 +26,15 @@ relative `directory`), `FileSystem` on the agent and `inject_memory=True` (the d
 (`unless_tool_kind=READ_FILE_KIND`, fixed for the run) and an instruction block named `directory`
 (`on_change='append'`, present and empty from the first request until a file reader is on the run; its text
 counts against `max_tokens`) gives the scope's directory, e.g. `.agent-memory/main/`. The guidance names no reader, so it stays static. By default a bounded excerpt of `MEMORY.md` plus the list
-of other files is recorded in message history as a delimited user-role `<memory>` part, with the
-user's prompt on a run's first request, and only when memory changed since the latest snapshot in
+of other files is recorded in message history as a delimited user-role part in a `<pyai:data kind="memory.snapshot">` frame,
+with the user's prompt on a run's first request, and only when memory changed since the latest snapshot in
 history (after the latest compaction boundary). History stays append-only: earlier snapshots are kept,
 a later one for the same memory supersedes them, and a
 change made during a run (including `write_memory`) reaches the model with the next user prompt,
 not after tool results (the exception: re-enqueuing the run's own snapshot when compaction drops
 it mid tool loop; harness strategies keep it as pinned content, provider-native compaction drops it). It is only added before the model's first response in a run, so a deferred `Memory`
 loaded mid-run waits for the next prompt. Snapshots are `MemorySnapshotPart`s (a `DataCapabilityPart` from
-`pydantic_ai_harness.memory`, `<memory>` frame, `scope_hash` and `memory_id` fields); find them by type. List
+`pydantic_ai_harness.memory`, `<pyai:data kind="memory.snapshot">` frame, `scope_hash` and `memory_id` fields); find them by type. List
 compaction before `Memory`.
 
 ```python
