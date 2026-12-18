@@ -199,6 +199,8 @@ class MarkdownRenderer(Renderer):
         super().render(event)
 
     def _format_inline(self, text: str) -> str:
+        # Code shows joiners and marks as escapes, as a command does, so copied code has no hidden characters.
+        text = CODE_SPAN_RE.sub(lambda code: terminal_text(code[0]), text)
         # Each pattern's matches are disjoint, so marking them is linear in the line length.
         taken = bytearray(len(text))
         for pattern in (CODE_SPAN_RE, IMAGE_RE, LINK_RE):
@@ -386,15 +388,17 @@ class MarkdownPipeline:
             if self.preview:
                 self._show_code_rule()
         elif isinstance(event, CodeBlockLineEvent):
-            self._code_lines.append(event.line)
-            self._code_chars += len(event.line) + 1
+            # Code shows joiners and marks as escapes, as a command does, so copied code has no hidden characters.
+            line = terminal_text(event.line)
+            self._code_lines.append(line)
+            self._code_chars += len(line) + 1
             if self._code_chars > _MAX_CODE_CHARS:
                 self._write_code()
             elif self.preview:
                 if not self._code_shown:
                     self._show_code_rule()
                 # Lexed alone, a line inside a multiline string may be off until the fence lexes the block.
-                self._rendered.write(self._code(event.line))
+                self._rendered.write(self._code(line))
         elif self._continued_fence and not self._code_lines:
             # Steering immediately before the closing fence has no code left to display.
             self._continued_fence = False

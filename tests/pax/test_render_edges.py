@@ -368,6 +368,27 @@ _HOSTILE = '\u202eevil\u202c \u2066x\u2069 \x07'
 _HOSTILE_ESCAPED = '\\x202eevil\\x202c \\x2066x\\x2069 \\x07'
 
 
+@pytest.mark.parametrize('path', ['streamed answer', 'replayed answer'])
+async def test_code_in_an_answer_still_escapes_joiners_and_direction_marks(path: str) -> None:
+    """A mark hidden in a command the user may copy stays visible in fenced and inline code; prose around it keeps it.
+
+    Not a VCR test: rendering text is local and sends no model request.
+    """
+    text = 'Run `rm\u200f -r` or:\n\n```bash\nrm -rf ./build\u200f/cache\n```\n\nthen say \u200eשלום\n'
+    if path == 'streamed answer':
+        output = io.StringIO()
+        renderer = StreamRenderer(Console(file=output, width=200), stop_loading=lambda: None)
+        await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart(text)))
+        await renderer.finish()
+        shown = Text.from_ansi(output.getvalue()).plain
+    else:
+        shown = Text.from_ansi(render_markdown(source=text, width=200, thinking=False, colors=None)).plain
+    assert 'rm\\x200f -r' in shown
+    assert './build\\x200f/cache' in shown
+    assert '\u200eשלום' in shown
+    assert '\u200f' not in shown
+
+
 @pytest.mark.parametrize('path', ['streamed answer', 'replayed answer', 'echoed prompt'])
 async def test_prose_keeps_joiners_and_direction_marks_but_escapes_overrides(path: str) -> None:
     """Not a VCR test: rendering text is local and sends no model request."""
