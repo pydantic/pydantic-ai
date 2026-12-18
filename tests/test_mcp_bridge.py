@@ -271,7 +271,10 @@ async def test_every_adapter_sends_the_catalog_on_the_user_channel(case: MapperC
         ('add', '{"a": 1,', '`args_json` is not valid JSON: Expecting property name enclosed in double quotes'),
         ('add', '[1, 2]', '`args_json` must encode a JSON object.'),
         pytest.param(
-            'add', '{"a":' + '[' * 10000 + '0' + ']' * 10000 + '}', '`args_json` is nested too deeply.', id='deep'
+            'add',
+            '{"a":' + '[' * 10000 + '0' + ']' * 10000 + '}',
+            '`args_json` is nested more than 64 levels deep.',
+            id='deep',
         ),
     ],
 )
