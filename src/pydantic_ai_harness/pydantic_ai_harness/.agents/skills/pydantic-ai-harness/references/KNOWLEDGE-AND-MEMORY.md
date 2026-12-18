@@ -270,8 +270,8 @@ the project API key from `LOGFIRE_API_KEY` (it needs `project:read_otlp`, plus `
 write token can't query; the key must belong to the project the agent sends to), the service name, and the deployment
 environment (runs with no environment when none is configured; `environment=[...]` changes it, `[]` searches nothing;
 an environment set only via `OTEL_RESOURCE_ATTRIBUTES` isn't seen, so set it in `configure()`). Or pass `client` (an
-`AsyncLogfireQueryClient` with a read token) and `service_name`. By default only the searching agent's own runs are
-searched (by `name`, `'agent'` if unnamed); `agents='all'` or a list of names widens it (list old names after a
+`AsyncLogfireQueryClient` with a read token) and `service_name`. By default agents share runs under the same
+`name` (`'agent'` if unnamed); `agents='all'` or a list of names widens it (list old names after a
 rename). `conversation_ids` (an allowlist; empty searches nothing) narrows further; the model never chooses the scope.
 If the run isn't traced or `include_content=False`, the result starts with a note that it isn't being recorded. A
 custom source can scope itself per run the same way by implementing an async `RunScopedHistorySource.for_run(ctx)`. A Logfire

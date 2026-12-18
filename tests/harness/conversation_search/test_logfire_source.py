@@ -577,10 +577,8 @@ class TestLogfireHistorySource:
         await LogfireHistorySource(client, service_name='svc').list_runs()
         assert 'AND FALSE' in client.calls[1][0]
 
-    @pytest.mark.parametrize('conversation_id', ["x\\' OR 1=1) --\n", 'c1\\', 'c1\n', 'c1\x00'])
-    async def test_a_conversation_id_it_cannot_quote_matches_nothing_without_a_query(
-        self, conversation_id: str
-    ) -> None:
+    @pytest.mark.parametrize('conversation_id', ['', "x\\' OR 1=1) --\n", 'c1\\', 'c1\n', 'c1\x00'])
+    async def test_invalid_conversation_id_matches_nothing_without_a_query(self, conversation_id: str) -> None:
         client = FakeClient([_run(RUN, 'c1', [_user('alpha')])])
         source = LogfireHistorySource(client, service_name='svc', agents='all')
         assert (

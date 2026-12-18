@@ -314,7 +314,7 @@ class LogfireHistorySource:
     agent sends to.
 
     Scope is fixed by the application, never by the model: every query is restricted to the service, by default to the
-    instance's environment and to the searching agent's own runs, and to `conversation_ids` when given. To recall
+    instance's environment and the searching agent's name, and to `conversation_ids` when given. To recall
     earlier conversations ("what did we decide last week"), use `ConversationSearch(..., scope='all')`, with
     `conversation_ids` as the allowlist when users must not see each other's conversations; `scope='conversation'`
     only searches the calling run's own conversation.
@@ -361,9 +361,9 @@ class LogfireHistorySource:
                 the Logfire instance's environment; when it has none, only runs recorded without an environment. With
                 a `client` and no `logfire_instance`, defaults to the environment `logfire.configure()` set, and when
                 there is none, every environment is searched: pass `environment` when that project holds several.
-            agents: Whose runs are searched, by `gen_ai.agent.name`. `'self'` (the default) searches the searching
-                agent's own runs, under its `name` (`'agent'` when it has none, as its traces record it), so two agents
-                in one service don't read each other's runs. `'all'` searches every agent in the service; a list of
+            agents: Whose runs are searched, by `gen_ai.agent.name`. `'self'` (the default) searches runs recorded
+                under the calling agent's `name` (`'agent'` when unnamed). Agents with the same name share history.
+                `'all'` searches every agent in the service; a list of
                 names searches those agents, such as an agent's current and former name after a rename. An agent's
                 name is often inferred from the variable it is assigned to, so renaming that variable also hides
                 its earlier runs. The searching agent is only known inside a search, so with `'self'` the
@@ -441,7 +441,7 @@ class LogfireHistorySource:
         return [f"attributes->>'gen_ai.agent.name' IN ({', '.join(map(_literal, names))})"]
 
     async def for_run(self, ctx: RunContext[Any]) -> RunScope:
-        """Narrow the source to the searching run: its agent's own runs, unless `agents` says otherwise.
+        """Narrow the source to the searching run: runs under its agent's name, unless `agents` says otherwise.
 
         When the run isn't traced, or its traces leave out message content, the tool result says so: what this run
         says won't be found by later searches.
@@ -514,7 +514,10 @@ class LogfireHistorySource:
     ) -> list[HistoryMatch]:
         """Return up to `limit` BM25-ranked matches for `query` from the conversations holding the most of its words."""
         terms = list(dict.fromkeys(tokenize(query)))
-        if not terms or not _valid_run_id(run_id) or not _quotable(conversation_id or ''):
+        # Spans without a conversation id record it as '', which must never select those runs.
+        if conversation_id is not None and (not conversation_id or not _quotable(conversation_id)):
+            return []
+        if not terms or not _valid_run_id(run_id):
             return []
         text = "lower(attributes->>'pydantic_ai.all_messages')"
         # Words under 3 characters ("we", "a") and the trace format's own words ("user", "text") match nearly every
