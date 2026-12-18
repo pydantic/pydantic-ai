@@ -461,7 +461,7 @@ def _launch(
     served = _web_handoff(_pop_env(_RELAUNCH_WEB, _LEGACY_RELAUNCH_WEB))
     moved_to = _pop_env(_RELAUNCH_WORKSPACE, _LEGACY_RELAUNCH_WORKSPACE)
     handed_only = _pop_env(_RELAUNCH_ONLY, _LEGACY_RELAUNCH_ONLY)
-    worktree = launched = launch_folder = None
+    worktree = launched = launch_folder = store = None
     resumable: list[tuple[str, Path]] = []
     try:
         store = SettingsStore(args.database, typed_paths=args.database_as_typed)
@@ -578,6 +578,8 @@ def _launch(
         _relaunch(args, relaunch, launched=launched, launch_folder=launch_folder)
     except (ValueError, TypeError, ImportError, AttributeError, LookupError, OSError) as exc:
         _report_kept_worktree(worktree)
+        if store is not None and _is_validation_error(exc) and (invalid := store.invalid()):
+            parser.exit(2, ''.join(_invalid_setting_line(parser.prog, key, why) for key, why in invalid.items()))
         parser.error(str(exc))
     except KeyboardInterrupt:
         if _interrupt_fails(args):
@@ -666,6 +668,17 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
     finally:
         gc.freeze()
         gc.enable()
+
+
+def _is_validation_error(exc: BaseException) -> bool:
+    from pydantic import ValidationError
+
+    return isinstance(exc, ValidationError)
+
+
+def _invalid_setting_line(prog: str, key: str, reason: str) -> str:
+    """Name a saved setting that stops Pax from starting, and the command that clears it."""
+    return f'{prog}: saved setting {key} is invalid: {reason.rstrip(".")}. Run `{prog} config reset {key}` to fix it.\n'
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:

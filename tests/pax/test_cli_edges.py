@@ -111,12 +111,13 @@ def test_first_model_window_lookup_runs_off_the_event_loop(
 
 
 @pytest.mark.parametrize('args', [[], ['config', 'show']])
-def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
+def test_cli_names_each_rejected_saved_setting_and_recovers_without_losing_others(
     tmp_path: Path, run_cli: CliRunner, args: list[str]
 ) -> None:
     path = tmp_path / 'config.db'
     saved = {
         'display.theme': '"light"',
+        'run.request_limit': '0',
         'future.setting': '{"enabled":true}',
         'display.thinking': 'false',
         'model': '"test"',
@@ -127,13 +128,20 @@ def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
         connection.executemany('INSERT INTO settings VALUES (?, ?)', saved.items())
     result = run_cli('--database', str(path), *args, cwd=tmp_path)
     assert result.returncode == 2, result.stderr
-    assert 'Unknown theme: light' in result.stderr
+    lines = result.stderr.splitlines()
+    assert lines[0].startswith('pax: saved setting display.theme is invalid: Unknown theme: light. Choose from: ')
+    assert lines[0].endswith('Run `pax config reset display.theme` to fix it.')
+    assert lines[1:] == [
+        'pax: saved setting run.request_limit is invalid: Input should be greater than 0. '
+        'Run `pax config reset run.request_limit` to fix it.'
+    ]
     with closing(sqlite3.connect(path)) as connection:
         assert dict(connection.execute('SELECT key, value_json FROM settings')) == saved
-    for command in (['config', 'reset', 'display.theme'], args):
+    # `run.request_limit` is otherwise changed only from a session, which cannot start while its value is rejected.
+    for command in (['config', 'reset', 'display.theme'], ['config', 'reset', 'run.request_limit'], args):
         result = run_cli('--database', str(path), *command)
         assert result.returncode == 0, result.stderr
-    del saved['display.theme']
+    del saved['display.theme'], saved['run.request_limit']
     store = SettingsStore(path)
     assert store.overrides() == {'display.thinking': False, 'model': 'test'}
     assert not store.load().thinking

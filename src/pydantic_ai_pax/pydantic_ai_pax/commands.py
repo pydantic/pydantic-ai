@@ -426,6 +426,9 @@ def refuse_widening(store: SettingsStore, args: list[str]) -> None:
         case ['set', key, raw] if key in SETTING_FIELDS:
             value = parse_setting_text(key, raw)
             resolve_settings({key: value})
+        case ['reset', key] if key in store.invalid():
+            # A saved value this build rejects never applies, and Pax may not start to reach `/config`; clear it here.
+            return
         case ['reset', key] if key in SETTING_FIELDS:
             value = Settings().model_dump()[SETTING_FIELDS[key]]
         case _:
