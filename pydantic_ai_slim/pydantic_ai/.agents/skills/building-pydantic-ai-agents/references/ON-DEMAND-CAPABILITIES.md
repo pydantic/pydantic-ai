@@ -45,7 +45,9 @@ A genuine search records a query chosen by the model and the matches it received
 as `tool_addition` or `additional_tools`, which would recast discovery as application-driven
 control. Use those provider-native control items only for `ToolAvailabilityDeltaPart`. Where the
 target has no availability-change primitive and the schema is already visible, announce
-`The following tool(s) are now available: {names}`. Synthesize a complete local search exchange only
+`The following tool(s) are now available: {names}`, naming only identifier-shaped tool names
+(`[A-Za-z0-9_-]{1,64}`) and counting any others instead (`{count} more tool(s) are now available`).
+Synthesize a complete local search exchange only
 when its result must reveal a schema that is actually withheld; the tool must not remain locked
 behind `defer_loading`.
 
