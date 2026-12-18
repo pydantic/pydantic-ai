@@ -698,6 +698,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         pending = [index for index, judgement in enumerate(judgements) if judgement is None]
         if not pending:
             return _Judged([judgement for judgement in judgements if judgement is not None])
+        # Checked against the limit less the requests core reserved, as the summary's nested run is, so the error names
+        # the limit this request is held to; the reservation below checks the full limit.
         if (limits := request_step_usage_limits(ctx)) is not None:
             limits.check_before_request(ctx.usage)
         # The set counts as one request of the run, so that one is reserved against the shared usage while the

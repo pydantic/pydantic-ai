@@ -522,3 +522,50 @@ async def test_chunks_are_not_counted_early_without_a_request_limit() -> None:
     assert len(summarizer.seen) > 1
     assert summarizer.seen == [0] * len(summarizer.seen)
     assert usage.requests == len(summarizer.seen)
+
+
+async def test_each_chunk_is_counted_once_as_it_completes_with_a_request_limit() -> None:
+    """With a `request_limit`, each finished chunk is in `usage.requests` while the next runs, and settle doesn't count it again."""
+    usage = RunUsage()
+    summarizer = _RecordingSummarizer(usage)
+    model = TestModel()
+    ctx = RunContext[None](deps=None, model=model, usage=usage, usage_limits=UsageLimits(request_limit=100))
+    request = CompactionRequest(
+        reason='manual',
+        messages=_turns(12),
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
+    )
+
+    await _compaction(summarizer).compact_history(ctx, request)
+
+    assert len(summarizer.seen) > 1
+    assert summarizer.seen == list(range(len(summarizer.seen)))
+    assert usage.requests == len(summarizer.seen)
+
+
+class _FailingSecondSummarizer(_RecordingSummarizer):
+    """A recording summarizer whose second request fails."""
+
+    def _summarize(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if self.seen:
+            raise RuntimeError('summarizer down')
+        return super()._summarize(messages, info)
+
+
+async def test_a_failed_chunk_does_not_count_the_earlier_chunks_twice() -> None:
+    """The chunk that completed before the failure is counted once, as it completed; the failure doesn't count it again."""
+    usage = RunUsage()
+    summarizer = _FailingSecondSummarizer(usage)
+    model = TestModel()
+    ctx = RunContext[None](deps=None, model=model, usage=usage, usage_limits=UsageLimits(request_limit=100))
+    request = CompactionRequest(
+        reason='manual',
+        messages=_turns(12),
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
+    )
+
+    with pytest.raises(RuntimeError, match='summarizer down'):
+        await _compaction(summarizer).compact_history(ctx, request)
+
+    assert summarizer.seen == [0]
+    assert usage.requests == 1
