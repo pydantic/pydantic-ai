@@ -4,7 +4,7 @@ Capabilities are the composable home for cross-cutting agent behavior. Read this
 
 When adding a capability, changing what one contributes (tools, tool hooks, instructions, parts it enqueues, a workspace), or reviewing a PR that does, read [Capability Conformance](../../../agent_docs/capability-conformance.md), the checklist every capability passes. For where hooks sit in the run loop, see [Agent Loop, Run and Output](../../../agent_docs/agent-loop.md); for anything that writes or renders history, [Message History & Prompt Caching](../../../agent_docs/message-history-and-caching.md), which also owns what capability state means; for replay, [durable_exec/AGENTS.md](../durable_exec/AGENTS.md).
 
-last checked: 2026-12-11 @ 33b2ad6609eb30038200d10bf73c7ff384955d59
+last checked: 2026-12-18 @ ef56eb867adec3911e8531b0e97a177f462e1520
 
 ## Guidelines
 
@@ -85,6 +85,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 ### Precedence, and agent level against run level
 
 - What the user states for a run beats what a capability contributes: `run(model=...)` beats `get_model()`, and `run(model_settings=...)` is merged after the capabilities' settings. An active `Agent.override(model=...)` beats an explicit run model too, and skips capability selection. (#6333; `test_run_model_arg_beats_capability_model` and `test_override_model_beats_capability_model` in `tests/test_capability_native_or_local.py`)
+- Same-id capabilities passed together to one run combine within that layer before the run is compared with the agent. (#16888)
 - Capabilities passed to a run join the agent's. One with the same `id` as an agent capability replaces it whole and is never merged with it, so a narrower run-level restriction isn't widened. Replacing isn't combining: the run's capability keeps its own authority, whatever the agent's was lowered to. (#7248) The one exception is a run-level capability whose `is_bundled_default()` is `True`, such as `Coder`'s bundled `Skills`: an agent-level namesake that isn't a bundled default keeps its place and the bundled one is dropped. `_without_bundled_defaults` settles it in `_bind_run_capabilities`, before `for_run`, so it doesn't see what a capability function or a `DynamicCapability` returns. Within one layer, `Skills.combine` likewise drops bundled sources when an explicit one is present. (#16281)
 - `Agent.override(capabilities=...)` replaces the whole set. Items taken unchanged from the agent aren't bound again; new ones are, and keep their authority. (#12551)
 - Within one layer, same-`id` capabilities of one class are resolved as [Guidelines](#guidelines) describes: merged, or refused when the class declares no default `id`. The run's own are merged before `for_run`, as the agent's are at construction. One `id` on two classes is always refused. (#7248, #16888)
@@ -94,6 +95,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 ### Lifecycle
 
+- `ctx.attributed_capability_id` names the capability the current work is attributed to, not necessarily the one that owns a tool. Application code can have no attribution. See `test_attributed_capability_id_names_the_capability_whose_hook_or_tool_is_running` in `tests/test_capabilities.py`. (#18169)
 - `for_agent()` returns a bound copy and `for_run()` returns a per-run copy or `self`. Neither mutates `self`: one instance serves concurrent runs. (#4640, #6333)
 - Model and workspace selection run before `for_run()`, so it can use `ctx.workspace`, and one that changes the selected workspace is refused. A workspace that only exists on what `for_run()` returns is asked for afterwards, and only when nothing else supplied one. (#10528)
 - A copy from `for_agent()` or `for_run()` keeps the authority of the capability it came from. (#11935)
@@ -111,7 +113,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 
 ### Authority
 
-- `with_authority()` only lowers. It covers what the capability says mid-conversation and its instructions. It doesn't cover tool names, tool descriptions or tool return values. (#11935, #14457) It's best-effort framing, not a boundary ([`THREAT_MODEL.md`](../../../THREAT_MODEL.md)).
+- `with_authority()` only lowers. On a wrapper or combined capability it lowers the whole subtree, keeping any lower child at its own level. See `test_a_wrapper_lowered_with_authority_keeps_a_lower_child_lower` in `tests/test_capability_parts.py`. (#17213) The ceiling covers instructions, enqueued content and what a hook writes back into history. Tool definitions and the content a tool sends alongside its result are distinct: the latter is framed at the capability's ceiling. (#14327, #18376, #14444) (#11935, #14457) It's best-effort framing, not a boundary ([`THREAT_MODEL.md`](../../../THREAT_MODEL.md)).
 - Instructions below `'operator'` never join the instructions sent as the system prompt. They are stated in the history as framed data. That framing is best effort: the model still reads the text. The rules for that text belong to [Trust tiers map to channels](../../../agent_docs/message-history-and-caching.md#trust-tiers-map-to-channels-and-nothing-is-ever-promoted). (#14457)
 
 ### Deferred capabilities, and restarting from any point
@@ -120,7 +122,7 @@ The public description is [Composition and middleware semantics](../../../docs/c
 - A compaction that removes a load records it again, and states the capability's instructions on that same request, whether it runs as a capability, in the provider, or inside a model request. (#11394, #16752, #17171) One made inside a model request restores loads only for responses a run produced: a history rebuilt without `run_id`, as a UI adapter does, resets them. (#17171)
 - A call to a capability-owned tool is refused until its capability is loaded, and a call to a deferred tool until it has been revealed. (#7271) A deferred capability's own tools aren't listed before the load, so a call to one is refused as an unknown tool, with a hint to call `load_capability` first. (#15346) #16731 tracks ways a deferred capability's tools reach the model before the load, so don't rely on deferral to keep a tool from a run: use the toolset's filtering or approval.
 - The catalog lists every deferred capability whether or not it's loaded, so loading one doesn't move the cached prefix. (#11103, #15774)
-- Before the load, a deferred capability's toolsets aren't entered and its tools aren't offered (one that lists without entering, like a `FunctionToolset`, is still listed each step for its tool kinds), so a server that is down can't fail a run that never loads it. At the load, a failure entering or listing them is a failed load the model reads, not a failed run. (#15346)
+- Before the load, a deferred capability's toolsets aren't entered and its tools aren't offered (one that lists without entering, like a `FunctionToolset`, is still listed each step for its tool kinds), so a server that is down can't fail a run that never loads it. At the load, a failure entering or listing them is a failed load the model reads, not a failed run. (#15346, #15792)
 - Before the load, a deferred capability's `prepare_tools` runs only over a tool listed outside the capability that claims it through `capability_id`, and its other hooks don't run. Its own tools first reach the model at the load, already prepared. (#16829, #15346)
 - A deferred group loads as one. A deferred capability inside another, a deferred one without an explicit `id`, and a deferred one that supplies the workspace are refused. (#10321)
 - A per-step factory may return only deferred capabilities. One it stops returning is unloaded with an appended record, never by rewriting earlier messages, and has to be loaded again if it comes back. The factory has to give the same answer for the same run context, since durable engines run it again. (#13342)
