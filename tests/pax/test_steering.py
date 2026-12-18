@@ -317,9 +317,11 @@ async def test_steering_reaches_running_agent_and_is_cleared() -> None:
         tasks.start_soon(session.prompt, 'start')
         await started.wait()
         assert session.steer('change direction')
+        assert session.typed_prompt == ['start', 'change direction'], 'the reviewer sees what the user steered with'
         assert session.steer('image direction', images=[BinaryContent(data=b'image', media_type='image/png')])
         assert session.steer('', images=[image])
         release.set()
+    assert session.typed_prompt is None
     prompts = [
         part.content
         for message in session.messages
@@ -908,6 +910,7 @@ async def test_turn_drains_accepted_steering_before_finishing(
         text: str | None,
         *,
         images: Sequence[BinaryContent] = (),
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
         model: str | None = None,
         model_settings: ModelSettings | None = None,
     ) -> AgentRunResult[str]:
