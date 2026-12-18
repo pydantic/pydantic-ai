@@ -58,6 +58,7 @@ from pydantic_ai.messages import (
     Authority,
     BinaryContent,
     CompactionReason,
+    EnqueuedMessagesEvent,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -1602,10 +1603,17 @@ class Session(Generic[DepsT, OutputT]):
         self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
         self._accepting_steering = False
+        self._steering_closed = False
         self._run_context: RunContext[DepsT] | None = None
         self._last_context: RunContext[DepsT] | None = None
         """The running turn's latest context, kept past its stream to find the steering left in its queue."""
         self._pending_steering: list[ModelRequest] = []
+        self._steering_ids: set[str] = set()
+        self._delivered_steering = 0
+        self.on_unread_steering: Callable[[Sequence[str]], bool] | None = None
+        """Called when a turn ends with steering its model never read, with that steering's text; returns whether it was reported."""
+        self.steering_reported = False
+        """Whether `on_unread_steering` reported the last turn's unread steering, so `close()` doesn't list it again."""
         self.unread_steering: list[str] = []
         """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, MontyCellPart]] = []
@@ -1628,6 +1636,11 @@ class Session(Generic[DepsT, OutputT]):
     def running(self) -> bool:
         """Whether a run, resume, or history replacement holds the conversation now."""
         return self._running
+
+    @property
+    def steering_closed(self) -> bool:
+        """Whether the running prompt's run has ended, so steering can no longer reach it."""
+        return self._steering_closed
 
     @property
     def pending_deferred_store(self) -> PendingDeferredStore | None:
@@ -2537,6 +2550,20 @@ class Session(Generic[DepsT, OutputT]):
         with move_on_after(5, shield=True):
             await self._close_retired_models(all_of_them=True)
 
+    def steering_status(self) -> str:
+        """The footer divider's steering label: pending, not delivered after the turn, or delivered this turn.
+
+        Empty when there's none. Delivered means included in history, not acknowledged by the provider. The delivered
+        count stays after the turn ends, until the next prompt starts.
+        """
+        if count := len(self._pending_steering) + len(self._steering_ids):
+            return f'Steering at next checkpoint: {count}'
+        if self.unread_steering and not self.running:
+            return f'Not delivered: {len(self.unread_steering)}. Recall and retry.'
+        if self._delivered_steering:
+            return f'Steering delivered: {self._delivered_steering}'
+        return ''
+
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
         """Deliver input to the active run, or decline when no run is accepting input."""
         if not self._accepting_steering:
@@ -2544,12 +2571,21 @@ class Session(Generic[DepsT, OutputT]):
         # A blank text beside images is left out: some providers reject an empty text block.
         content: Sequence[UserContent] = [*([text] if text or not images else []), *images]
         request = ModelRequest(parts=[UserPromptPart(content if images else text)], metadata={STEERING: True})
-        typed = self.typed_prompt
-        self.typed_prompt = [*([typed] if isinstance(typed, str) else typed or ()), *content]
-        if self._run_context is None:
+        if self._last_context is None:
             self._pending_steering.append(request)
         else:
-            self._run_context.enqueue(request, priority='asap')
+            # The queue belongs to the run, not to an individual node's stream. Core closes it
+            # before after_run hooks, while the prompt can still be waiting for those hooks.
+            try:
+                enqueue_id = self._last_context.enqueue(request, priority='asap')
+            except UserError:
+                self._steering_closed = True
+                return False
+            assert enqueue_id is not None
+            self._steering_ids.add(enqueue_id)
+        # Only steering the run accepted counts as what the user typed for this turn.
+        typed = self.typed_prompt
+        self.typed_prompt = [*([typed] if isinstance(typed, str) else typed or ()), *content]
         return True
 
     async def run_in_monty(self, code: str) -> MontyCell:
@@ -2934,6 +2970,7 @@ class Session(Generic[DepsT, OutputT]):
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
             )
+            self._delivered_steering = 0
             self._accepting_steering = True
             with session_context(self.summary.id), self._folder_authority():
                 return await self._execute_prompt_turn(
@@ -2952,10 +2989,11 @@ class Session(Generic[DepsT, OutputT]):
             # The teardown owner: `_running` clears only here, together with the models settle, so a
             # second prompt cannot enter its models while this turn's stack is still closing. Held
             # steering was already named for close in `_execute_prompt_turn`'s finally.
-            self._accepting_steering = False
+            self._accepting_steering = self._steering_closed = False
             self._checkpoint.end_turn()
             self._run_context = self._last_context = None
             self._pending_steering.clear()
+            self._steering_ids.clear()
             self._running = False
             self.typed_prompt = None
             await self._end_turn_models()
@@ -3025,37 +3063,48 @@ class Session(Generic[DepsT, OutputT]):
                         workspace=workspace,
                         deferred_results=deferred_results,
                     )
-                    self._accepting_steering = False
+                    self._close_steering()
                     self._messages = result.all_messages()
                     await self._save_completed_turn()
                     await self._checkpoint.clear()
                     return result
                 except get_cancelled_exc_class() as cancelled:
-                    self._accepting_steering = False
                     # Core captures partial responses and tool results during cleanup.
                     # If cancellation precedes graph startup, retain at least the prompt.
-                    self._messages = messages or [*previous, *submitted]
-                    self._mark_interrupted()
-                    try:
-                        with move_on_after(5, shield=True):
-                            await self._save_turn(outcome='cancelled')
-                    except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
-                        cancelled.add_note(f'Could not save cancelled turn: {exc}')
-                        logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+                    await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted])
                     raise
                 except Exception as exc:
-                    self._accepting_steering = False
-                    self._report_setup_errors(exc)
-                    await self._checkpoint.clear()
-                    if self.conversations is not None:
-                        self._messages = messages or self._messages
-                        self._mark_interrupted()
-                        await self._save_turn(outcome='failed')
+                    await self._save_failed_turn(exc, messages)
                     raise
         finally:
             # Name held steering for close while pending and the last run context are still
             # readable; `prompt`'s teardown clears them after this.
             self.unread_steering = self._unread_steering()
+            self.steering_reported = bool(
+                self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
+            )
+
+    async def _save_cancelled_turn(self, cancelled: BaseException, messages: list[ModelMessage]) -> None:
+        """Save a cancelled turn as `cancelled`, noting on `cancelled` a save failure instead of raising it."""
+        self._close_steering()
+        self._messages = messages
+        self._mark_interrupted()
+        try:
+            with move_on_after(5, shield=True):
+                await self._save_turn(outcome='cancelled')
+        except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
+            cancelled.add_note(f'Could not save cancelled turn: {exc}')
+            logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+
+    async def _save_failed_turn(self, exc: Exception, messages: list[ModelMessage]) -> None:
+        """Report a failed turn's setup errors and save it as `failed` when the session persists conversations."""
+        self._close_steering()
+        self._report_setup_errors(exc)
+        await self._checkpoint.clear()
+        if self.conversations is not None:
+            self._messages = messages or self._messages
+            self._mark_interrupted()
+            await self._save_turn(outcome='failed')
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
         """The bound fallback's reselect token when an override run names part of its selection.
@@ -3135,6 +3184,11 @@ class Session(Generic[DepsT, OutputT]):
         if pending is not None and content is None:
             await self._checkpoint.delete_strict()
 
+    def _close_steering(self) -> None:
+        """Stop taking steering: the run has ended, so input for it waits for the next prompt."""
+        self._accepting_steering = False
+        self._steering_closed = True
+
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
         queued = [message for entry in pending or () for message in entry.messages]
@@ -3166,12 +3220,13 @@ class Session(Generic[DepsT, OutputT]):
         self._accepting_steering = True
         self._run_context = self._last_context = ctx
         for request in self._pending_steering:
-            ctx.enqueue(request, priority='asap')
+            enqueue_id = ctx.enqueue(request, priority='asap')
+            assert enqueue_id is not None
+            self._steering_ids.add(enqueue_id)
         self._pending_steering.clear()
         try:
             await self._stream_events(ctx, events)
         finally:
-            self._accepting_steering = False
             self._run_context = None
 
     async def _stream_events(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
@@ -3199,13 +3254,15 @@ class Session(Generic[DepsT, OutputT]):
         """
         reported: ModelResponse | None = None
         async for event in events:
+            if isinstance(event, EnqueuedMessagesEvent) and event.enqueue_id in self._steering_ids:
+                self._steering_ids.remove(event.enqueue_id)
+                self._delivered_steering += 1
             reported = self._report_new_response(ctx.messages, reported)
             await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
             self._record_write_diff(event)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event
-        self._accepting_steering = False
         self._run_context = None
 
     def _report_new_response(
