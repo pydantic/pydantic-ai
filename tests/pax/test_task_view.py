@@ -700,7 +700,7 @@ async def test_tasks_command_stop_and_open_tasks_for_backgrounded_tool(tmp_path:
         assert after_stop.outcome == 'completed', after_stop.error
         assert shell.tasks.waiting(cid) is False
         last_req_str = str(seen_requests[-1])
-        assert '<tool_result tool_name="slow_tool"' in last_req_str
+        assert '<pyai:data kind="background_tools.tool_result" tool_name="slow_tool"' in last_req_str
         assert 'outcome="failed"' in last_req_str
         assert 'cancelled' in last_req_str
         cancelled_parts = [p for p in bg_result_parts(shell.session.messages) if p.tool_call_id == rec1.call_id]

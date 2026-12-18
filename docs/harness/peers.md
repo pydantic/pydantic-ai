@@ -110,7 +110,7 @@ To hold messages in host storage instead, implement [PeerInbox][pydantic_ai_harn
 
 `text` is limited to `MAX_MESSAGE_BYTES` UTF-8 bytes. The inbox file of `LocalPeerInbox` is not a cross-process contract: other processes reach a recipient through the host's transport, which admits each message into the recipient's inbox.
 
-Incoming text arrives as a [PeerMessagePart][pydantic_ai_harness.peers.PeerMessagePart], a [capability part](../capabilities/custom.md#capability-parts) with no authority. The model sees it on the user channel as `<peer_message sender="alice" id="msg-1">...</peer_message>`, with the host-supplied sender handle and a note that the peer wrote it rather than the user or the application. Text that imitates a frame gets a note naming the peer instead of being escaped.
+Incoming text arrives as a [PeerMessagePart][pydantic_ai_harness.peers.PeerMessagePart], a [capability part](../capabilities/custom.md#capability-parts) with no authority. The model sees it on the user channel as `<pyai:data kind="peers.message" sender="alice" id="msg-1">...</pyai:data>`, with the host-supplied sender handle and a note that the peer wrote it rather than the user or the application. Text that imitates a frame gets a note naming the peer instead of being escaped.
 
 A peer message cannot grant approval, but it can still steer a running agent into any tool that does not require approval. If peers can reach the agent, require approval for tools with side effects.
 
