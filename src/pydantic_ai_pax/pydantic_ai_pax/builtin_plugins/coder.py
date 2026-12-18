@@ -711,6 +711,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         coder = Coder[DepsT](
             instructions=settings.instructions,
             unrestricted_filesystem=settings.unrestricted_filesystem,
+            workspace=settings.workspace,
             repo_context=settings.repo_context,
             # Pax supplies its own `Skills` below, with `skill_folders` and `disabled_skills`.
             skills=False,

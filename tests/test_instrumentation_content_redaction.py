@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -99,6 +99,13 @@ from pydantic_ai.output import PromptedOutput
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.realtime.codec import InputTranscript, OutputTranscript, ResponseDone, ToolCall
 from pydantic_ai.tools import Tool, ToolDefinition
+from pydantic_ai.workspaces import (
+    CommandResult,
+    LocalWorkspaceBackend,
+    Workspace,
+    WorkspaceCommand,
+    WrapperWorkspace,
+)
 
 from .conftest import try_import
 from .manifests import assert_classified
@@ -169,6 +176,10 @@ SECRETS = {
     'tool_return_metadata': 'SENTINEL-metadata-note',
     'nested_tool_return': 'SENTINEL-nested-tool-return',
     'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
+    'workspace_path': 'SENTINEL-workspace-path',
+    'workspace_command': 'SENTINEL-workspace-command',
+    'workspace_shell_command': 'SENTINEL-workspace-shell-command',
+    'workspace_env': 'SENTINEL-workspace-env',
 }
 
 
@@ -215,6 +226,49 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
     assert attributes is not None
     assert attributes['pydantic_ai.workspace.provider'] == 'local'
     assert attributes['pydantic_ai.workspace.id'] == str(tmp_path)
+
+
+class _EnvInArgvWorkspace(WrapperWorkspace):
+    """Passes a command's `env` on in its argv, as `BubblewrapWorkspace` does with `--setenv NAME VALUE`."""
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
+        if isinstance(command, str):
+            return await self.wrapped.run(command, shell=shell, env=env, timeout=timeout, cwd=cwd)
+        variables = [f'{name}={value}' for name, value in (env or {}).items()]
+        return await self.wrapped.run(['env', *variables, *command], timeout=timeout, cwd=cwd)
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_workspace_calls(tmp_path: Path, include_content: bool) -> None:
+    """The file path and the command of a call on the run's workspace, as the tool gave them, argv or shell string.
+
+    A command's `env` is never recorded, even where a wrapper passes it on in the argv it runs.
+    """
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(TestModel(call_tools=['use_workspace']), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool
+    async def use_workspace(ctx: RunContext[object]) -> str:
+        await ctx.workspace.write_text(SECRETS['workspace_path'], 'data')
+        result = await ctx.workspace.run(
+            ['true', SECRETS['workspace_command']], env={'TOKEN': SECRETS['workspace_env']}
+        )
+        assert result.exit_code == 0
+        result = await ctx.workspace.run(f'true {SECRETS["workspace_shell_command"]}', shell=True)
+        assert result.exit_code == 0
+        return 'done'
+
+    await agent.run('go', workspace=_EnvInArgvWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    check(exporter, include_content, {'workspace_path', 'workspace_command', 'workspace_shell_command'})
 
 
 async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:
