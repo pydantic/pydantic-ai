@@ -5688,9 +5688,8 @@ async def test_wrapper_delegating_instructions_preserves_application_attribution
     seen: list[tuple[str, str | None]] = []
 
     class AppTools(FunctionToolset[None]):
-        async def get_instructions(self, ctx: RunContext[None]) -> str:
+        async def get_instructions(self, ctx: RunContext[None]) -> None:
             seen.append(('application', ctx.attributed_capability_id))
-            return 'Be brief.'
 
     class Wrapper(WrapperToolset[None]):
         async def get_instructions(self, ctx: RunContext[None]) -> None:
