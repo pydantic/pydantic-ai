@@ -156,7 +156,7 @@ AREAS: tuple[Area, ...] = (
             'Instrumentation, usage and cost: OpenTelemetry spans and attributes, content controls, usage '
             'accounting, cost and price calculation, and Logfire integration.'
         ),
-        doc='agent_docs/instrumentation.md',
+        doc='none yet',
         floor=_floor(
             rf'{_SLIM}(_instrumentation|_otel_messages|usage|_usage_attribution|_gateway_cost|_genai_prices|prices)\.py'
             rf'|{_SLIM}capabilities/instrumentation\.py'
