@@ -193,6 +193,8 @@ file the operator doesn't control can't take the place of a skill the operator
 configured. Two clashing skills that are both at `'operator'`, or both below it,
 are settled by `duplicate_names` as usual.
 
+A library you lower yourself, such as `Skills('vendor').with_authority('none')`, keeps its skills loadable with `load_capability`, but their names and descriptions are left out of the catalog too: they reach the model as [framed data](../capabilities/custom.md#lowered-instructions) at the library's authority, like the instructions of a skill it loads.
+
 ## Skills from the user's files
 
 A skill whose `SKILL.md` is at `'user'` authority, such as one in the user's own
