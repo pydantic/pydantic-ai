@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 
 from ..exceptions import UserError
@@ -27,7 +28,8 @@ class PathPolicyWorkspace(WrapperWorkspace):
     checked as its absolute path with `/` separators, keeping its leading `/` or drive, so only a pattern that
     starts with `**/` or `*` can match it: `**/.env` covers `/etc/app/.env`, but `src/**` doesn't cover
     `/src/x.py`. So `allowed_patterns` like `**/*.py` also allow `/opt/tool/x.py`, while `src/**` keeps
-    reads inside the working directory's `src`.
+    reads inside the working directory's `src`. An absolute pattern, such as `/secrets` or `C:/data`, raises
+    `UserError`, as it would never match inside the working directory.
 
     - `denied_patterns`: listing leaves out entries whose names match,
       [`exists`][pydantic_ai.workspaces.Workspace.exists] says `False`, and every other file method raises
@@ -64,10 +66,10 @@ class PathPolicyWorkspace(WrapperWorkspace):
             allowed=tuple(allowed_patterns), denied=tuple(denied_patterns), read_only=tuple(read_only_patterns)
         )
         for pattern in (*self._patterns.denied, *self._patterns.allowed, *self._patterns.read_only):
-            if not pattern or pattern.startswith('~'):
+            if not pattern or re.match(r'~|[/\\]|[A-Za-z]:', pattern):
                 raise UserError(
-                    f'Path patterns are globs relative to the working directory, so they cannot be empty or start '
-                    f'with `~`: got {pattern!r}.'
+                    f'Path patterns are globs relative to the working directory, so they cannot be empty, absolute, '
+                    f'or start with `~`: got {pattern!r}. Use `**/` to match outside the working directory.'
                 )
 
     def durable_policy(self) -> tuple[object, ...]:
@@ -168,9 +170,7 @@ class PathPolicyWorkspace(WrapperWorkspace):
         source, destination = await self.resolve(src), await self.resolve(dst)
         source_locations, destination_locations = await self._locations(source), await self._locations(destination)
         await self.stat(source)
-        # A link to a directory is moved or copied as a link, but a backend without its own copy reads through it.
-        # Checked as a file, `allowed` applies to the link and to where it leads.
-        source_is_dir = await self._is_real_dir(source)
+        source_is_dir = await self._is_dir(source)
         self._check(source_locations, write=write_source, is_dir=source_is_dir)
         self._check(destination_locations, write=True, is_dir=source_is_dir)
         if source_is_dir:
@@ -183,16 +183,16 @@ class PathPolicyWorkspace(WrapperWorkspace):
                 self._check([_child(location, suffix) for location in destination_locations], write=True, is_dir=is_dir)
         return source, destination
 
-    async def _is_real_dir(self, resolved: str) -> bool:
-        """Whether `resolved` is a directory itself, not a link to one (removing a link removes only the link)."""
+    async def _is_dir(self, resolved: str) -> bool:
+        """Whether `resolved` is a directory or a link to one.
+
+        A link to a directory is walked too: telling it apart takes comparing spellings, which a case-insensitive
+        or Windows filesystem can make differ for the same directory, and walking a link only checks more.
+        """
         try:
-            if not (await self.wrapped.stat(resolved)).is_dir:
-                return False
+            return (await self.wrapped.stat(resolved)).is_dir
         except OSError:
             return False
-        paths = self.paths
-        parent = await self.wrapped.realpath(paths.dirname(resolved))
-        return await self.wrapped.realpath(resolved) == paths.join(parent, paths.basename(resolved))
 
     def _check(self, locations: Sequence[str], *, write: bool = False, is_dir: bool = False) -> None:
         """Raise unless the patterns permit this access to each spelling of a path.
@@ -228,7 +228,7 @@ class PathPolicyWorkspace(WrapperWorkspace):
         top or below it, is listed but not followed, as removing, moving or copying the tree treats them as links.
         Reads the wrapped workspace, so paths this policy hides are included.
         """
-        if not await self._is_real_dir(directory):
+        if not await self._is_dir(directory):
             return []
         paths = self.paths
         real_root = await self.wrapped.realpath(await self.working_dir())
@@ -241,7 +241,7 @@ class PathPolicyWorkspace(WrapperWorkspace):
                 child = paths.join(current, entry.name)
                 real_child = await self.wrapped.realpath(child)
                 found.append((suffix, entry.is_dir, self._relative(real_child, real_root)))
-                if entry.is_dir and real_child == paths.join(real_current, entry.name):
+                if entry.is_dir and paths.normcase(real_child) == paths.normcase(paths.join(real_current, entry.name)):
                     pending.append((child, real_child, f'{suffix}/'))
         return found
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,7 @@ import pytest
 from pydantic_ai import UserError
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
+    FileEntry,
     LocalWorkspaceBackend,
     PathPolicyWorkspace,
     ReadOnlyWorkspace,
@@ -261,10 +264,10 @@ def test_patterns_are_part_of_the_durable_policy(root: Path) -> None:
     )
 
 
-@pytest.mark.parametrize('pattern', ['', '~/.ssh'])
+@pytest.mark.parametrize('pattern', ['', '~/.ssh', '/secrets', '\\\\server\\share', 'C:/data'])
 @posix_only
-def test_an_empty_or_home_relative_pattern_is_refused(root: Path, pattern: str) -> None:
-    with pytest.raises(UserError, match='cannot be empty or start with `~`'):
+def test_an_empty_absolute_or_home_relative_pattern_is_refused(root: Path, pattern: str) -> None:
+    with pytest.raises(UserError, match='cannot be empty, absolute, or start with `~`'):
         _policy(root, denied_patterns=(pattern,))
 
 
@@ -285,3 +288,23 @@ async def test_windows_paths_are_matched_with_forward_slashes_and_any_case() -> 
     with pytest.raises(WorkspaceReadOnlyError, match=r"'VENDOR/lib\.txt' is read-only"):
         await workspace.write_bytes('VENDOR\\lib.txt', b'x')
     assert (await workspace.stat('src\\notes.txt')).name == 'notes.txt'
+
+
+class _OnDiskSpelling(FakeWindowsBackend):
+    """`realpath` gives the on-disk spelling, as Windows does: `C:\\project\\CONFIG` is `C:\\project\\config`."""
+
+    async def realpath(self, path: str) -> str:
+        return ntpath.normpath(path).lower()
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        assert ntpath.normcase(path) == 'c:\\project\\config'
+        return [FileEntry(name='secrets.yaml', path=ntpath.join(path, 'secrets.yaml'), is_dir=False, size=None)]
+
+
+async def test_a_directory_spelled_in_another_case_is_still_walked() -> None:
+    workspace = PathPolicyWorkspace(Workspace(_OnDiskSpelling()), denied_patterns=('config/secrets.yaml',))
+
+    with pytest.raises(PermissionError, match=r"'CONFIG/secrets\.yaml' is denied"):
+        await workspace.remove('CONFIG')
+    with pytest.raises(PermissionError, match=r"'CONFIG/secrets\.yaml' is denied"):
+        await workspace.copy('CONFIG', 'out')

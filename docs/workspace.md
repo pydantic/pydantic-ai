@@ -463,7 +463,8 @@ Pass it to a run with `agent.run(..., workspace=workspace)`, as the
   checked against them, so the way to an allowed file stays listable, but making or removing one is. A path
   outside the working directory is matched as its absolute path, with its leading `/` or drive, so only
   patterns starting with `**/` or `*` reach it: `**/*.py` also allows Python files elsewhere, while
-  `src/**/*.py` doesn't allow `/src/x.py`.
+  `src/**/*.py` doesn't allow `/src/x.py`. A pattern can't be absolute or start with `~`: `/secrets` raises
+  `UserError`, as it would never match inside the working directory.
 - `read_only_patterns` paths can be read, but changing them raises
   [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 
