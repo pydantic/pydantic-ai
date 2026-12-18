@@ -1,0 +1,96 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.groq.com/openai/v1/audio/transcriptions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "385"
+      content-type:
+      - multipart/form-data; boundary=1477ddd76fe80f5d10f530815acb5b06
+      host:
+      - api.groq.com
+    body:
+      type: text
+      content: "--1477ddd76fe80f5d10f530815acb5b06\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-large-v3-turbo\r\n--1477ddd76fe80f5d10f530815acb5b06\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n--1477ddd76fe80f5d10f530815acb5b06\r\nContent-Disposition: form-data; name=\"url\"\r\n\r\nhttps://cdn.openai.com/API/docs/audio/alloy.wav\r\n--1477ddd76fe80f5d10f530815acb5b06--\r\n"
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=86400
+      cache-control:
+      - private, max-age=0, no-store, no-cache, must-revalidate
+      content-type:
+      - application/json
+      strict-transport-security:
+      - max-age=15552000
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        task: transcribe
+        language: English
+        duration: 6.96
+        text: " The sun rises in the east and sets in the west. This simple fact has been observed by humans for thousands of years."
+        segments:
+        - id: 0
+          seek: 0
+          start: 0
+          end: 2.58
+          text: " The sun rises in the east and sets in the west."
+          tokens:
+          - 50365
+          - 440
+          - 3295
+          - 21373
+          - 294
+          - 264
+          - 10648
+          - 293
+          - 6352
+          - 294
+          - 264
+          - 7009
+          - 13
+          - 50494
+          temperature: 0
+          avg_logprob: -0.18809281
+          compression_ratio: 1.2580645
+          no_speech_prob: 0
+        - id: 1
+          seek: 0
+          start: 3.06
+          end: 6.48
+          text: " This simple fact has been observed by humans for thousands of years."
+          tokens:
+          - 50518
+          - 639
+          - 2199
+          - 1186
+          - 575
+          - 668
+          - 13095
+          - 538
+          - 6255
+          - 337
+          - 5383
+          - 295
+          - 924
+          - 13
+          - 50689
+          temperature: 0
+          avg_logprob: -0.18809281
+          compression_ratio: 1.2580645
+          no_speech_prob: 0
+        x_groq:
+          id: req_01m9ybz8w9esc9cvyp41rwjn54
+  recorded_at: 2026-12-16T02:47:44.080319+00:00

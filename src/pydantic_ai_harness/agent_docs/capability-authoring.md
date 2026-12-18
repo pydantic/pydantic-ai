@@ -333,6 +333,19 @@ each area in
 [Capability Conformance](../../../agent_docs/capability-conformance.md) says
 what else the entry must pass.
 
+### Decide From The Record, Not The Text
+
+When a capability treats text differently by who wrote it, it decides from the
+record: `effective_authority(part)` for a part, or the `WorkspaceSource` it
+built with `WorkspaceSource.from_workspace` when it read a file. It never reads
+`.authority` off another object's source, and never looks for a frame tag such
+as `<pyai:...>` or `<system>` in text: the text, or a lower-authority author,
+can shape both. `tests/test_capability_decides_from_the_record.py` finds those
+sites in core's `capabilities/`, the Harness and Pax's `builtin_plugins/`; a new
+one fails until it is listed in `DECISION_SITES` with the reason it is safe.
+[Capability Conformance](../../../agent_docs/capability-conformance.md) has the
+full rules, under "Voice and authority".
+
 ## Telemetry
 
 Decide what a capability emits to OpenTelemetry while designing it, not after
