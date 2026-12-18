@@ -246,19 +246,15 @@ def resolve_json_pointer(schema: JsonSchema, ref: str, *, as_written: bool = Fal
     return node if isinstance(node, dict) else None
 
 
-def definition_name(ref: str) -> str:
-    """The `$defs` name a `$ref` like `#/$defs/Model` points at, with its `~1` and `~0` escapes decoded."""
-    return _unescape_json_pointer_token(ref.removeprefix('#/$defs/'))
-
-
 def definition_key(ref: str, names: Container[str]) -> str:
     """The name in `names` that a `$ref` like `#/$defs/Model` points at.
 
-    The name as written, as `definition_name()` reads it, if `names` has it. Otherwise the name with its `%XX` escapes
-    decoded, if `names` has that. Otherwise the name as written, which names the `$ref` in the error for a dangling one.
+    The name as written (its `~1` and `~0` escapes decoded), if `names` has it. Otherwise the name with its `%XX`
+    escapes decoded, if `names` has that. Otherwise the name as written, which names the `$ref` in the error for a
+    dangling one.
     """
-    name = definition_name(ref)
     token = ref.removeprefix('#/$defs/')
+    name = _unescape_json_pointer_token(token)
     if name in names or token == ref or '/' in token:
         # As written: a name that exists, a `$ref` that is not into `$defs`, or a pointer past the name.
         return name

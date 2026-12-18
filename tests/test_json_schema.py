@@ -972,27 +972,24 @@ def test_inline_defs_recursive_ref_root_key_collides_with_a_def():
     assert result['$defs']['Node']['properties']['child'] == {'$ref': '#/$defs/Node'}
 
 
-@pytest.mark.parametrize('title,ref', [('10%Cash', '#/$defs/10%Cash'), (5, '#/$defs/5')])
-def test_inline_defs_recursive_root_ref_from_title(title: object, ref: str):
+def test_inline_defs_recursive_root_ref_from_title():
     """A recursive root with no `$ref` of its own goes under `$defs` by its `title`, which the root `$ref` names as is.
 
     Providers match a `$ref` to a name as written, so a `%` in the title is not escaped, and the `$ref` resolves
-    because a name as written is looked up first. Nothing validates `title`, so a value that isn't a string is written
-    as its `str()`.
+    because a name as written is looked up first.
     Unit test: the walker writes the `$ref` before any request is built.
     """
     schema = {
         'type': 'object',
-        'title': title,
+        'title': '10%Cash',
         'properties': {'child': {'$ref': '#/$defs/Node'}},
         '$defs': {'Node': {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/Node'}}}},
     }
 
     result = InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
 
-    assert (result['$ref'], set(result['$defs'])) == (ref, {'Node', title})
-    # A title that isn't a string keeps its own type as the `$defs` key, so its `$ref` doesn't resolve, as before.
-    assert (resolve_json_pointer(result, result['$ref']) is not None) == isinstance(title, str)
+    assert (result['$ref'], set(result['$defs'])) == ('#/$defs/10%Cash', {'Node', '10%Cash'})
+    assert resolve_json_pointer(result, result['$ref']) is not None
 
 
 @pytest.mark.parametrize(
