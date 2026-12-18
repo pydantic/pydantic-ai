@@ -3371,8 +3371,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         Args:
             authority: The [authority][pydantic_ai.messages.Authority] the state is stated with: `'user'` for
                 anything the user wrote or controls, such as their name or a UI's state, `'none'` for state a server or
-                tool reported, and `'operator'` only for state your own code decides, which goes out as a `<system>`
-                block in the user turn with system authority. Required: who the state comes from is the one thing the
+                tool reported, and `'operator'` only for state your own code decides, sent like an instruction change:
+                a mid-conversation system message where supported, otherwise a `<system>` block in the user turn. Required: who the state comes from is the one thing the
                 framework can't tell.
             key: The key the state is stated under, shown to the model. Defaults to the function's name.
             description: What the value is, such as `'The items in the user's cart.'`, which the model is told in

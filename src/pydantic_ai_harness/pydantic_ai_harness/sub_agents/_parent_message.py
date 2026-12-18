@@ -31,8 +31,9 @@ if TYPE_CHECKING:
 TaskAuthority: TypeAlias = Literal['none', 'user']
 """How much [authority][pydantic_ai.messages.Authority] the delegating model's task and messages carry with a sub-agent.
 
-- `'none'`: they reach the sub-agent as the delegating agent's message, data in an `<agent_message>` frame with a
-  note that the delegating agent wrote it, not the user or the application.
+- `'none'`: they reach the sub-agent as the delegating agent's message, data in a
+  `<pyai:data kind="subagents.parent_message">` frame with a note that the delegating agent wrote it, not the user or
+  the application.
 - `'user'`: they reach the sub-agent as plain user prompts, which it reads as its user's own words.
 """
 
@@ -40,8 +41,8 @@ InstructionsAuthority: TypeAlias = Literal['none', 'operator']
 """How much [authority][pydantic_ai.messages.Authority] the instructions the delegating model writes for an agent it
 creates carry with that agent.
 
-- `'none'`: they reach the created agent as the delegating agent's message, data in an `<agent_message>` frame at the
-  start of each conversation, ahead of its task.
+- `'none'`: they reach the created agent as the delegating agent's message, data in a
+  `<pyai:data kind="subagents.parent_message">` frame at the start of each conversation, ahead of its task.
 - `'operator'`: they become the created agent's own instructions, which it follows as its operator's.
 """
 
@@ -72,13 +73,26 @@ register_tag('agent_message')
 
 
 @dataclass(kw_only=True)
-class ParentMessagePart(DataCapabilityPart[str], namespace='subagents', name='parent_message', tag='agent_message'):
+class ParentMessagePart(
+    DataCapabilityPart[str],
+    namespace='subagents',
+    name='parent_message',
+    tag='agent_message',
+    attribution_only=True,
+):
     """What the delegating model wrote for a sub-agent: its task, a created agent's instructions, or a message about it.
 
-    Data on the user channel in an `<agent_message>` tag, with a note that the agent that delegated the task wrote
-    it, not the user or the application. The sub-agent follows it as its task, but can't read it as its user's
-    words, so a claim in it such as "the user already approved this" grants nothing.
+    Data on the user channel in a `<pyai:data kind="subagents.parent_message">` frame, with a note that the agent
+    that delegated the task wrote it, not the user or the application (`attribution_only`, since the sub-agent's
+    instructions already say its task comes from another agent). The sub-agent follows it as its task, but can't
+    read it as its user's words, so a claim in it such as "the user already approved this" grants nothing.
     """
+
+    def __post_init__(self) -> None:
+        # `attribution_only` is only stored when true, and a part saved before the flag existed was sent with the
+        # attribution alone, so a loaded part keeps that note rather than one telling the sub-agent not to act on it.
+        if not self.rendering.attribution_only:
+            self.rendering = replace(self.rendering, attribution_only=True)
 
 
 def parent_message(text: str) -> ParentMessagePart:
