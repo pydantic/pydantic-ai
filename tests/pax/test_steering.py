@@ -1,6 +1,6 @@
 """Messages queue first; explicit steering uses core delivery."""
 
-from collections.abc import AsyncGenerator, AsyncIterable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
 from contextlib import asynccontextmanager
 from io import StringIO
 from itertools import takewhile
@@ -10,6 +10,7 @@ import anyio
 import pytest
 from rich.console import Console
 from rich.text import Text
+from termflow.tui.completion import Completion
 
 from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
@@ -25,10 +26,11 @@ from pydantic_ai_pax.runtime.peer_input import peer_message
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptWakeup
+from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
-from tests.pax.test_live_prompt import editor
+from tests.pax.test_live_prompt import _pasted, _slow_clipboard, editor  # pyright: ignore[reportPrivateUsage]
 
 
 def _headless_shell(
@@ -708,6 +710,119 @@ async def test_esc_stops_editing_a_queued_prompt_before_it_interrupts() -> None:
         # The interrupt leaves the queued prompt to run next, and the draft where it was.
         assert (live.buffer.text, live.queued_messages) == ('draft', ('follow up',))
         assert await live.read() == 'follow up'
+
+
+async def _open_overlay(live: LivePrompt, monkeypatch: pytest.MonkeyPatch, overlay: str) -> None:
+    """Open history search over a draft, or the suggestions for a typed `/`, as the user sees them."""
+    if overlay == 'history search':
+        live.buffer.history = ['old prompt']
+        live.buffer.replace('my draft')
+        live.feed('ctrl-r')
+        assert live.buffer.search is not None
+        return
+
+    async def inline(self: CompletionWorker, operation: Callable[[], list[Completion]]) -> list[Completion]:
+        return operation()
+
+    monkeypatch.setattr(CompletionWorker, 'run', inline)
+    live.feed('/', '/')
+    await anyio.wait_all_tasks_blocked()
+    assert any('/help' in Text.from_ansi(row).plain for row in live.frame())
+
+
+def _overlay_open(live: LivePrompt) -> bool:
+    return live.buffer.search is not None or any('/help' in Text.from_ansi(row).plain for row in live.frame())
+
+
+@pytest.mark.parametrize('turn', ['running', 'idle'])
+@pytest.mark.parametrize('overlay', ['history search', 'suggestions'])
+async def test_esc_closes_history_search_or_suggestions_before_it_interrupts(
+    monkeypatch: pytest.MonkeyPatch, overlay: str, turn: str
+) -> None:
+    """Esc closes an open history search or suggestion menu first, as it ends a queued edit; a second Esc interrupts.
+
+    Not a VCR test: key handling is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        if turn == 'idle':
+            await _open_overlay(live, monkeypatch, overlay)
+            draft = live.buffer.text
+            live.feed('escape')
+            assert not _overlay_open(live)
+            assert live.buffer.text == draft
+            assert live.notice == '', 'the Esc that closed the overlay also armed a rewind'
+            return
+        async with running(live) as completed:
+            await _open_overlay(live, monkeypatch, overlay)
+            draft = live.buffer.text
+            live.feed('escape')
+            assert live.interrupts.active, 'the Esc that closed the overlay cancelled the turn'
+            assert not _overlay_open(live)
+            assert live.buffer.text == draft
+            live.feed('escape')
+        assert completed == [False]
+        assert live.buffer.text == draft
+
+
+@pytest.mark.parametrize('overlay', ['history search', 'suggestions'])
+async def test_ctrl_c_interrupts_the_turn_behind_history_search_or_suggestions(
+    monkeypatch: pytest.MonkeyPatch, overlay: str
+) -> None:
+    """Ctrl+C cancels a running turn whatever is open in the composer, as it does while a queued prompt is edited.
+
+    Not a VCR test: key handling is local and sends no model request.
+    """
+    async with editor() as (live, _, _):
+        async with running(live) as completed:
+            await _open_overlay(live, monkeypatch, overlay)
+            live.feed('ctrl-c')
+        assert completed == [False]
+
+
+async def test_esc_interrupts_while_suggestions_are_still_being_looked_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A suggestion lookup that has shown nothing yet does not take Esc from the turn.
+
+    Not a VCR test: key handling is local and sends no model request.
+    """
+    looking_up = anyio.Event()
+
+    async def stalled(self: CompletionWorker, operation: Callable[[], list[Completion]]) -> list[Completion]:
+        looking_up.set()
+        await anyio.sleep_forever()
+        raise AssertionError('unreachable')
+
+    monkeypatch.setattr(CompletionWorker, 'run', stalled)
+    async with editor() as (live, _, _):
+        async with running(live) as completed:
+            live.feed('/', '/')
+            await looking_up.wait()
+            live.feed('escape')
+        assert completed == [False]
+        assert live.buffer.text == '/'
+
+
+async def test_esc_for_open_suggestions_waits_behind_a_pending_image_paste(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Esc meant for the suggestions keeps its place behind a slow paste, then closes them, leaving the turn running.
+
+    Not a VCR test: key handling during a paste is local and sends no model request.
+    """
+    image = BinaryContent(data=b'png', media_type='image/png')
+    async with editor() as (live, _, _):
+        async with running(live) as completed:
+            await _open_overlay(live, monkeypatch, 'suggestions')
+            release = _slow_clipboard(monkeypatch, image)
+            try:
+                live.feed('ctrl-v')
+                live.feed('escape')
+                assert live.interrupts.active, 'Esc passed the paste and cancelled the turn'
+            finally:
+                release.set()
+            await _pasted(live)
+            assert live.interrupts.active, 'the Esc held behind the paste cancelled the turn'
+            assert not live._completions  # pyright: ignore[reportPrivateUsage]
+            live.feed('escape')
+        assert completed == [False]
+        assert live.images.resolve(live.buffer.text) == ('/', [image])
 
 
 async def test_esc_on_a_cleared_queued_prompt_removes_it() -> None:

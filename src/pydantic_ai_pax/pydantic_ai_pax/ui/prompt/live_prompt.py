@@ -521,10 +521,14 @@ class LivePrompt:
                 self.feed(key, data)
         self.paint()
 
-    def _interrupts_turn(self) -> bool:
-        """Whether Ctrl+C or Esc now cancels the running turn, with no edit or open overlay to take the key first."""
+    def _interrupts_turn(self, key: str) -> bool:
+        """Whether `key` (Ctrl+C or Esc) now cancels the running turn, with no edit or open overlay to take it first.
+
+        History search and shown suggestions take only Esc; Ctrl+C cancels the turn behind them.
+        """
         return (
             self.interrupts.active
+            and not (key == 'escape' and (self.buffer.search is not None or self._completions))
             and self._editing is None
             and self.calibration.test is None
             and not self.delivery.active
@@ -538,7 +542,7 @@ class LivePrompt:
         if (
             self._pasted_keys is None
             or key in TRANSCRIPT_KEYS
-            or (key in ('ctrl-c', 'escape') and self._interrupts_turn())
+            or (key in ('ctrl-c', 'escape') and self._interrupts_turn(key))
         ):
             return False
         self._pasted_keys.append((key, data))
@@ -747,16 +751,19 @@ class LivePrompt:
         return 'Showing command output.' if self.output.toggle_details() else 'Hiding command output.'
 
     def escape(self) -> None:
-        """Stop editing a queued prompt, then cancel or dismiss; only consecutive idle presses request a rewind."""
+        """Stop editing a queued prompt or close search or suggestions, then cancel; consecutive idle presses rewind."""
         previous, self._last_escape = self._last_escape, None
         if self._editing is not None:
             self.stop_editing()
-        elif self.interrupts.active:
-            cancelled = self.interrupts.cancel(exit_on_repeat=False)
-            telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)
         elif self.buffer.search is not None:
             self.search('escape')
-        elif self._completions or self._completion_pending:
+        elif self._completions:
+            self.dismiss_completions()
+        elif self.interrupts.active:
+            # A lookup that has shown nothing yet does not take Esc from the turn.
+            cancelled = self.interrupts.cancel(exit_on_repeat=False)
+            telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)
+        elif self._completion_pending:
             self.dismiss_completions()
         elif not self._submissions:
             now = self.clock()

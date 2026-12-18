@@ -2093,7 +2093,8 @@ the order you queued them. While you edit a queued message, the first Esc stops
 editing instead of interrupting. Ctrl+C interrupts and ends the edit as Esc does:
 the message goes back to its place unchanged, since only Enter saves an edit, or is
 removed if you cleared it. Up finds your edit in history, and the draft you had
-before pressing Up comes back.
+before pressing Up comes back. Likewise, with history search or suggestions open,
+the first Esc closes them and the second interrupts; Ctrl+C interrupts at once.
 Tool cleanup finishes before the next queued message starts. Esc does not request
 exit, even when pressed repeatedly. Arrow keys and Alt+key shortcuts keep their
 editing behavior. The active full-screen interface retains control of Esc rather
