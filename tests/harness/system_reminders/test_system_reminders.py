@@ -1352,6 +1352,20 @@ class TestLLMReminder:
             f'{user}'
         )
 
+    async def test_recent_window_keeps_only_the_last_occurrence_of_a_reused_prompt(self) -> None:
+        store: dict[str, str] = {}
+        prompt = UserPromptPart('check again')
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[prompt]),
+            ModelResponse(parts=[TextPart('checking')]),
+            ModelRequest(parts=[prompt]),
+        ]
+        reminder = LLMReminder(interval=1, model=_capture_model(store), max_context_messages=1)
+        await reminder(_ctx(messages=messages))
+        assert store['prompt'].split('Recent activity:\n')[1] == (
+            '<reminder_message role="user" step="1" authority="user">check again</reminder_message>'
+        )
+
     async def test_truncates_recent(self) -> None:
         store: dict[str, str] = {}
         parts = [ModelRequest(parts=[UserPromptPart('goal')])]

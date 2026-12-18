@@ -35,6 +35,7 @@ from .messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UploadedFile,
     UserContent,
     UserPromptPart,
     UserSource,
@@ -483,7 +484,7 @@ def _cut_entity_safe(body: str, kept: str) -> str:
     return kept
 
 
-_File = ImageUrl | AudioUrl | DocumentUrl | VideoUrl | BinaryContent
+_File = ImageUrl | AudioUrl | DocumentUrl | VideoUrl | BinaryContent | UploadedFile
 
 
 def _files(part: UserPromptPart) -> list[_File]:
@@ -494,7 +495,7 @@ def _files(part: UserPromptPart) -> list[_File]:
 
 
 def _file_kind(item: _File) -> str:
-    """What `item` is, as the reader is told: `image`, `audio`, `video` or `document`."""
+    """Name the attachment without exposing provider IDs or guessing the type of an upload."""
     if isinstance(item, BinaryContent):
         return 'image' if item.is_image else 'audio' if item.is_audio else 'video' if item.is_video else 'document'
     return item.kind.removesuffix('-url')
@@ -505,6 +506,11 @@ def _file_descriptions(messages: Sequence[ModelMessage]) -> dict[str, str]:
     if not any(_files(part) for message in messages for part in message.parts if isinstance(part, UserPromptPart)):
         return {}
     return recorded_file_descriptions(messages)
+
+
+def _file_description(item: _File, descriptions: Mapping[str, str]) -> str | None:
+    """Provider uploads have no FileUnderstanding identity."""
+    return None if isinstance(item, UploadedFile) else descriptions.get(file_identity(item))
 
 
 def _file_elements(
@@ -527,7 +533,7 @@ def _file_elements(
             part_max_chars,
         )
         for item in _files(part)
-        if (description := descriptions.get(file_identity(item))) is not None
+        if (description := _file_description(item, descriptions)) is not None
     ]
 
 
@@ -549,7 +555,7 @@ def _describe(
     plain: dict[str, str | None] = {}
     match part:
         case UserPromptPart() if (text := _text(part.content)) or _files(part):
-            omitted = [_file_kind(item) for item in _files(part) if file_identity(item) not in descriptions]
+            omitted = [_file_kind(item) for item in _files(part) if _file_description(item, descriptions) is None]
             base: dict[str, str | None] = {'authority': effective_authority(part)}
             return 'user', text, {**base, 'omitted': ', '.join(omitted)} if omitted else base
         case SpeechPart() if part.transcript:

@@ -42,6 +42,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolResultSource,
     ToolReturnPart,
+    UploadedFile,
     UserPromptPart,
     UserSource,
 )
@@ -486,6 +487,18 @@ def test_a_lowered_instruction_delta_is_data_and_nobodys_words() -> None:
     rendered = render_history_as_data(messages, tag=ENTRY, include_system=True)
 
     assert rendered.startswith('<history_entry role="data" step="0" authority="none">')
+
+
+def test_uploaded_files_are_marked_omitted_even_without_prompt_text() -> None:
+    upload = UploadedFile(file_id='file-opaque', provider_name='openai')
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart([upload])]),
+        ModelRequest(parts=[UserPromptPart(['look', upload])]),
+    ]
+    assert render_history_as_data(messages, tag=ENTRY) == (
+        '<history_entry role="user" step="0" authority="user" omitted="uploaded-file"></history_entry>\n'
+        '<history_entry role="user" step="0" authority="user" omitted="uploaded-file">look</history_entry>'
+    )
 
 
 def test_a_file_the_reader_is_not_shown_is_named_in_the_prompts_omitted_attribute() -> None:

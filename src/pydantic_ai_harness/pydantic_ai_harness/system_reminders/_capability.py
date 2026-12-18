@@ -9,7 +9,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from itertools import takewhile
+from itertools import count, takewhile
 from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeGuard
 
 from pydantic_ai import Agent
@@ -31,7 +31,6 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
-    ModelResponsePart,
     ModelSource,
     OperatorSource,
     OperatorText,
@@ -990,19 +989,19 @@ def _opening_compaction(window: Sequence[ModelMessage]) -> CompactionPart | None
 
 def _recent_texts(messages: Sequence[ModelMessage], max_messages: int) -> str:
     """The recent user and assistant texts, each in an element with its role, as `render_history_as_data` renders them."""
-    parts: list[ModelRequestPart | ModelResponsePart] = []
-    for message in messages:
-        for part in message.parts:
-            if isinstance(part, UserPromptPart) and not _is_reminder_data(part) and user_prompt_text(part):
-                parts.append(part)
-            elif isinstance(part, TextPart) and part.content:
-                parts.append(part)
-            elif is_parent_message(part) and part.content:
-                parts.append(part)
-    recent = parts[-max_messages:]
-    kept_ids = {id(part) for part in recent}
+    # The renderer calls include once per part in order. A reused part can occur on both sides of the cut.
+    parts = (part for message in messages for part in message.parts)
+    eligible = [
+        index
+        for index, part in enumerate(parts)
+        if (isinstance(part, UserPromptPart) and not _is_reminder_data(part) and user_prompt_text(part))
+        or (isinstance(part, TextPart) and part.content)
+        or (is_parent_message(part) and part.content)
+    ]
+    recent = set(eligible[-max_messages:])
+    positions = count()
     return render_relabeled_history_as_data(
-        messages, tag=_MESSAGE, include=lambda part: id(part) in kept_ids, describe=describe_harness_data
+        messages, tag=_MESSAGE, include=lambda _: next(positions) in recent, describe=describe_harness_data
     )
 
 
