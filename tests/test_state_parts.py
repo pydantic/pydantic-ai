@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any, ClassVar, Literal, Self, assert_type, cast
+from typing import Any, ClassVar, Literal, Self, assert_type
 
 import pytest
 from pydantic import BaseModel, field_serializer
@@ -35,6 +35,8 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
     CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
     DynamicCapability,
     ModelFallback,
     ProcessHistory,
@@ -72,6 +74,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
@@ -917,8 +920,6 @@ async def test_an_enqueued_key_of_a_capability_the_agent_still_has_stays_live():
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_live_key_with_no_producer_survives_a_hook_compaction_in_the_same_request():
-    from pydantic_ai.capabilities import CompactionRequest, CompactionResult
-
     @dataclass
     class CompactOnce(AbstractCapability[Any]):
         """Requests a compaction on the first step, and summarizes all but the latest exchange."""
@@ -1430,8 +1431,6 @@ class InventoryPart(StatePart, namespace='shop', tag='inventory'):
 
 
 async def test_custom_state_change_from_manual_history_survives_reload():
-    from pydantic_ai.models.instrumented import InstrumentationSettings
-
     def stock(quantity: int) -> InventoryPart:
         return InventoryPart(
             key='stock',
@@ -2621,8 +2620,6 @@ async def test_a_hook_that_redacts_only_the_content_of_a_changed_statement_gets_
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_redaction_holds_through_a_hook_compaction():
-    from pydantic_ai.capabilities import CompactionRequest, CompactionResult
-
     @dataclass
     class CompactToTheLatestExchange(AbstractCapability[Any]):
         async def before_model_request(
@@ -2689,8 +2686,6 @@ async def test_a_hook_that_redacts_an_enqueued_statement_in_the_request_has_the_
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_redaction_of_an_earlier_statement_holds_through_a_compaction_with_a_request_only_reminder():
-    from pydantic_ai.capabilities import CompactionRequest, CompactionResult
-
     @dataclass
     class RedactEarlierAndRemind(AbstractCapability[Any]):
         """Redacts the statements before the request being sent, and ends the request with a reminder it alone holds."""
@@ -2730,7 +2725,6 @@ async def test_a_redaction_of_an_earlier_statement_holds_through_a_compaction_wi
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_redaction_of_an_earlier_statement_holds_through_a_compaction_that_keeps_the_request_as_it_is():
     """The request being sent is the history's own, and the model is restated the value as the hook left it."""
-    from pydantic_ai.capabilities import CompactionRequest, CompactionResult
 
     @dataclass
     class RedactEarlierAndCompact(AbstractCapability[Any]):
@@ -3641,7 +3635,7 @@ async def test_merged_state_calls_each_getter_only_after_the_ones_before_it():
         return {'key': 'second'}
 
     # In order, later keys winning, and sync while every getter is.
-    assert await cast(Any, merged_state([second, first, second])) == {'key': 'second'}
+    assert await await_maybe(merged_state([second, first, second])) == {'key': 'second'}
     assert merged_state([first, lambda: {'other': 2}]) == {'key': 'first', 'other': 2}
 
 
