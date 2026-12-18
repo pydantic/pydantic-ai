@@ -586,7 +586,7 @@ async def test_shared_prefix_approval_is_bound_to_server(resume_id: str):
     results = _results_adapter.validate_json(_results_adapter.dump_json(requests.build_results(approve_all=True)))
     fresh = make_agent(resume_id)
     if resume_id == 'two':
-        with pytest.raises(UserError, match='Approval does not match'):
+        with pytest.raises(UserError, match='The approval was built for a different MCP call'):
             await fresh.run(message_history=history, deferred_tool_results=results)
         assert executed == []
     else:
@@ -647,7 +647,7 @@ async def test_bridge_approval_cannot_transfer(change: str):
             args['args_json'] = '{"a":10,"b":2}'
         history[-1] = replace(response, parts=[replace(call, args=args)])
     fresh, _ = bridged_run(PrepareTools(mark_add_as_needing_approval), resuming=True)
-    with pytest.raises(UserError, match='Approval does not match'):
+    with pytest.raises(UserError, match='The approval was built for a different MCP call'):
         await fresh.run(
             message_history=history,
             deferred_tool_results=_results_adapter.validate_json(_results_adapter.dump_json(results)),
@@ -906,7 +906,7 @@ async def test_a_bound_approval_cannot_override_the_arguments():
     pending = await agent.run('hi', output_type=[str, DeferredToolRequests])
     assert isinstance(pending.output, DeferredToolRequests)
     results = pending.output.build_results(approvals={'call': ToolApproved(override_args={'a': 10, 'b': 2})})
-    with pytest.raises(UserError, match='Approval does not match'):
+    with pytest.raises(UserError, match="`override_args` isn't supported"):
         await agent.run(message_history=pending.all_messages(), deferred_tool_results=results)
 
 

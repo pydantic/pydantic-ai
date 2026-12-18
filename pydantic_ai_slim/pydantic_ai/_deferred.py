@@ -26,7 +26,12 @@ from .exceptions import ModelRetry, ToolFailed, UserError
 # TODO(v3): remove `RetryPromptPart`
 from .messages import RetryPromptPart, ToolCallPart, ToolReturn  # pyright: ignore[reportDeprecated]
 
-BRIDGE_APPROVAL = 'pydantic_ai.mcp_invocation'
+MCP_INVOCATION_KEY = 'pydantic_ai.mcp_invocation'
+"""`DeferredToolRequests.metadata` key binding an approval to the MCP bridge call it was asked about."""
+MCP_BRIDGE_KEY = 'pydantic_ai.mcp_bridge'
+"""`DeferredToolRequests.metadata` key naming the bridge tool a bridged MCP call was made through."""
+MCP_SERVER_KEY = 'pydantic_ai.mcp_server'
+"""`DeferredToolRequests.metadata` key naming the MCP server a bridged call reaches."""
 
 DeferredToolKind: TypeAlias = Literal['approval', 'question', 'external']
 """What a deferred tool call waits for.
@@ -150,8 +155,8 @@ class DeferredToolRequests:
 
         result_metadata = dict(metadata or {})
         for call_id in approvals:
-            if binding := self.metadata.get(call_id, {}).get(BRIDGE_APPROVAL):
-                result_metadata[call_id] = {**result_metadata.get(call_id, {}), BRIDGE_APPROVAL: binding}
+            if binding := self.metadata.get(call_id, {}).get(MCP_INVOCATION_KEY):
+                result_metadata[call_id] = {**result_metadata.get(call_id, {}), MCP_INVOCATION_KEY: binding}
         return DeferredToolResults(
             approvals=approvals, calls=calls, metadata=result_metadata, answered_by=answered_by or {}
         )

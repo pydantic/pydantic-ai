@@ -31,7 +31,7 @@ from pydantic_graph import GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
 
 from . import _output, exceptions, messages as _messages, result
-from ._deferred import BRIDGE_APPROVAL, jsonable_validated_args
+from ._deferred import MCP_BRIDGE_KEY, MCP_INVOCATION_KEY, MCP_SERVER_KEY, jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import run_queue, within_ceiling
 from ._tool_status import (
@@ -1287,9 +1287,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             if approval:
                 metadata[call.tool_call_id] = {
                     **metadata.get(call.tool_call_id, {}),
-                    BRIDGE_APPROVAL: binding,
-                    'pydantic_ai.mcp_bridge': call.tool_name,
-                    'pydantic_ai.mcp_server': bridge.bridge.server,
+                    MCP_INVOCATION_KEY: binding,
+                    MCP_BRIDGE_KEY: call.tool_name,
+                    MCP_SERVER_KEY: bridge.bridge.server,
                 }
             projected, server_args = project_bridge_call(
                 call,
@@ -1320,14 +1320,18 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         Shared by the upfront function-call validation and the inline deferred-resolution path.
         """
         binding = self._bridge_binding(call)
-        supplied = (metadata or {}).get(BRIDGE_APPROVAL)
+        supplied = (metadata or {}).get(MCP_INVOCATION_KEY)
         # An approval built from the request carries its binding, which must match: it can't move to a changed call
         # or another server. One built by ID alone is the application's, as it is for any tool.
-        if (supplied is not None and supplied != binding) or (
-            binding is not None and approved.override_args is not None
-        ):
+        if supplied is not None and supplied != binding:
             raise exceptions.UserError(
-                'Approval does not match this MCP invocation. Use the original requests.build_results().'
+                'The approval was built for a different MCP call: the call in the history, or the server it reaches, '
+                'changed since the request was built.'
+            )
+        if binding is not None and approved.override_args is not None:
+            raise exceptions.UserError(
+                "`override_args` isn't supported for a call to an MCP server lowered to `'none'` authority: "
+                'approve or deny the call as the model made it.'
             )
         validate_call = call
         if approved.override_args is not None:
