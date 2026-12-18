@@ -64,6 +64,8 @@ class SmartSearch(AbstractCapability[AgentDepsT]):
     cannot run commands, and a run without a workspace fails at its start.
     """
 
+    telemetry_namespace = 'smart_search'
+
     model: Model | KnownModelName | str
     """The model that judges each snippet's relevance: any Pydantic AI model or model name.
 

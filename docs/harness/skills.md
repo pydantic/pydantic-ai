@@ -185,6 +185,8 @@ in the tool's result; the run warns about skips only once, at its start.
 
 Each skill takes the level of its own file, [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of], in the workspace its library is read from. So with a run workspace at `authority='none'`, `Skills('skills', workspace=LocalWorkspaceBackend('/app'))` keeps its skills in the catalog, while `Skills('skills')`, read from the run's workspace, offers its skills through `list_skills`; and a `path_authority` entry such as `{'skills/vendored': 'none'}` moves just those skills.
 
+A library you lower yourself, such as `Skills('vendor').with_authority('none')`, keeps its skills loadable with `load_capability`, but their names and descriptions are left out of the catalog too: they reach the model as [framed data](../capabilities/custom.md#lowered-instructions) at the library's authority, like the instructions of a skill it loads.
+
 ## Choose which skills to expose
 
 By default, all discovered skills are included. Use `include` or `exclude` to
@@ -559,7 +561,7 @@ Two `Skills` on one agent combine into one catalog.
 
 `Skills` emits no spans of its own, apart from the scan decision below. It reads skill libraries through the run's workspace at the start of a run, and the model's `load_capability` and file reads are ordinary tool calls in core's tool spans.
 
-With an `ArtifactScanner`, each flagged skill adds a zero-duration `artifact_scan flagged` span with `artifact_scan.artifact='skill'` and an action of `skipped` or `withheld` (see [Artifact Scanning](artifact-scanning.md)); the matched text is recorded only when instrumentation includes content. A skill that is skipped or flagged is also reported once at the start of the run as a `UserWarning`.
+With an `ArtifactScanner`, each flagged skill adds a zero-duration `artifact_scan flagged` span with `pydantic_ai.skills.artifact_scan.*` attributes (see [Artifact Scanning](artifact-scanning.md)), plus `pydantic_ai.capability.id` and `pydantic_ai.capability.namespace` (`skills`). A skill the scan keeps out of the run is recorded with the action `skipped` when the run reads its libraries, which is before the run's `invoke_agent` span opens, so the record sits outside that span. A bundled file withheld from `read_skill_file` is recorded with `withheld`. The matched text is recorded only when the run captures content. A skill that is skipped or flagged is also reported once at the start of the run as a `UserWarning`.
 
 ## Further reading
 
