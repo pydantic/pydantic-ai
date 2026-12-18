@@ -18,7 +18,7 @@ flowchart TB
     model(["model"])
     tools["Planning()<br/>write_plan, add_task,<br/>update_task_status"]:::capability
     store[("PlanStore<br/>in memory, SQLite,<br/>Postgres or Redis")]:::external
-    reminder["&lt;plan_reminder&gt;<br/>the whole plan<br/>as a checklist"]:::capability
+    reminder["&lt;pyai:data kind=&quot;planning.plan_reminder&quot;&gt;<br/>the whole plan<br/>as a checklist"]:::capability
     model -->|"tool call"| tools
     tools <-->|"reads, writes"| store
     tools -->|"after each change"| reminder
@@ -34,7 +34,7 @@ Long agentic runs drift: the model loses track of what it set out to do and what
 
 ## The solution
 
-Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask`, and `set_dependency`) appends the full plan as a checklist in a `<plan_reminder>` tag to its tool result. Because the plan is model-written text, it stays on the tool-result channel rather than in system voice, and tags in step text are escaped so they cannot close the frame or speak as the system. A fixed note in `Planning`'s instructions tells the model that the latest plan in the conversation is its current one, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
+Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask`, and `set_dependency`) appends the full plan as a checklist in a `<pyai:data kind="planning.plan_reminder">` frame to its tool result. Because the plan is model-written text, it stays on the tool-result channel rather than in system voice, and tags in step text are escaped so they cannot close the frame or speak as the system. A fixed note in `Planning`'s instructions tells the model that the latest plan in the conversation is its current one, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
 
 In a normal tool loop, the latest plan is already in the conversation and `Planning` adds nothing to the request. The cached prefix holds turn over turn, and on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) earlier reasoning stays valid.
 

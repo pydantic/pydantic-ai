@@ -31,6 +31,7 @@ from pydantic_ai import (
     ToolReturn,
     capture_run_messages,
 )
+from pydantic_ai._capability_parts import render_capability_part
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, LocalWorkspace, ToolSearch
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -90,6 +91,7 @@ from pydantic_ai_harness.memory import (
     MetadataMemoryStore,
     SqliteMemoryStore,
 )
+from pydantic_ai_harness.memory._toolset import snapshot_content_budget
 from pydantic_ai_harness.planning import InMemoryPlanStore, PlanItem, Planning
 from pydantic_ai_harness.system_reminders import LLMReminder, SystemReminders
 from tests._inline_snapshot import snapshot
@@ -1508,6 +1510,23 @@ class TestSearchMemory:
 
 
 class TestInjection:
+    def test_snapshot_budget_counts_the_frame_as_core_renders_it(self) -> None:
+        """The budget deducts the frame overhead core renders for this kind, so the two cannot drift apart."""
+        probe = MemorySnapshotPart(
+            content='x\nx', source=ModelSource('agent in an earlier run'), scope_hash='scope', memory_id='memory'
+        )
+        rendered = render_capability_part(probe)
+        [body] = [
+            part.content
+            if isinstance(part.content, str)
+            else ''.join(item.content for item in part.content if isinstance(item, TextContent))
+            for part in rendered.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        frame_overhead = len(body) - len('x\nx')
+        assert snapshot_content_budget(100, 'guidance') == 400 - len('guidance') - frame_overhead
+        assert snapshot_content_budget(100, None) == 400 - frame_overhead
+
     async def test_heading_is_omitted_by_default(self) -> None:
         store = InMemoryMemoryStore()
         await _seed(store, 'main/MEMORY.md', '- a durable fact')
