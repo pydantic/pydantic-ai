@@ -1512,7 +1512,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             return None
         tool = tool_manager.tools.get(RUN_CODE_TOOL_NAME)
         if tool is None:
-            return None  # pragma: no cover - `CodeMode` always contributes `run_code`
+            # Only a caller outside `CodeMode`'s own hooks gets here, such as a capability on an agent without it.
+            return None
         return tool.toolset if isinstance(tool.toolset, cls) else None
 
     async def _functions_revealed_by(self, ctx: RunContext[AgentDepsT], names: Sequence[str]) -> dict[str, str]:

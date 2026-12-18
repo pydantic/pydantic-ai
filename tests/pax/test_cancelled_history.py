@@ -1,5 +1,6 @@
 """Interrupted requests remain available to the next clarification."""
 
+import asyncio
 import signal
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -9,10 +10,13 @@ from unittest.mock import patch
 
 import anyio
 import pytest
+from dirty_equals import IsStr
+from inline_snapshot import snapshot
+from pydantic_core import to_json
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelRequestContext, PartDeltaEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, NativeCompaction
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelHTTPError, ModelRetry
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -23,14 +27,18 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness.code_mode import RunCodeCallPart
+from pydantic_ai_harness.code_mode import CodeMode, RunCodeCallPart
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.runtime.session import ClampOversizedParts
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.code_mode.test_eager import prior_run_code_calls, run_code_return_content, stream_json_args
 
 
 @pytest.mark.parametrize('stage', ['before_run', 'before_model', 'stream'])
@@ -239,3 +247,198 @@ async def test_compact_beside_a_sole_group_adds_no_clamp(tmp_path: Path) -> None
 
     assert compact.call_args is not None
     assert compact.call_args.kwargs['capabilities'] == [group]
+
+
+class _AnsweredBy(AbstractCapability[None]):
+    """Mark each response as from `provider`, as a real OpenAI or Anthropic model would."""
+
+    def __init__(self, provider: str) -> None:
+        self.provider = provider
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        response.provider_name = self.provider
+        return response
+
+
+@pytest.mark.usefixtures('small_limit')
+@pytest.mark.parametrize('provider', ['openai', 'openai-codex', 'anthropic'])
+async def test_oversized_new_tool_call_is_refused_before_it_runs(provider: str) -> None:
+    """Not a VCR test: an oversized call would make an unwieldy cassette; `responses` records every replayed call's size.
+
+    Pax refuses only an OpenAI or Codex call; Anthropic's runs as sent.
+    """
+    limit = LIMIT
+    reported = LIMIT * 3 + 1
+    ran: list[int] = []
+    replayed: list[int] = []
+    wrapper = len('{"code":""}')
+
+    # A plain tool, not Code Mode's `run_code`, so the eager check finds no Code Mode in the run.
+    async def shell(code: str) -> str:
+        ran.append(len(code))
+        return 'done'
+
+    async def responses(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        replayed.extend(
+            len(part.args_as_json_str())
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolCallPart)
+        )
+        calls = sum(isinstance(part, ToolCallPart) for message in messages for part in message.parts)
+        if calls < 2:
+            size = reported if calls == 0 else limit
+            arguments = to_json({'code': 'x' * (size - wrapper)}).decode()
+            assert len(arguments) == size
+            yield {0: DeltaToolCall(name='shell', json_args=arguments, tool_call_id=f'call_{calls + 1}')}
+        else:
+            yield 'continuing'
+
+    agent = Agent(
+        FunctionModel(stream_function=responses),
+        deps_type=type(None),
+        tools=[shell],
+        capabilities=[_AnsweredBy(provider)],
+    )
+    session = Session(agent, deps=None)
+
+    result = await session.prompt('run it')
+
+    assert result.output == 'continuing'
+    retried = [
+        (part.tool_call_id, part.content)
+        for message in session.messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+    ]
+    # Either way, an oversized call is replayed clamped and the one at the limit in full.
+    assert replayed == snapshot([4067, 4067, 10000])
+    if provider == 'anthropic':
+        assert (ran, retried) == ([reported - wrapper, limit - wrapper], [])
+        return
+    assert ran == [limit - wrapper]
+    assert retried == snapshot(
+        [
+            (
+                'call_1',
+                'Tool call call_1 was not run: its arguments are 30,001 characters, over the 10,000-character limit. Split the work into smaller calls, each under the limit.',
+            )
+        ]
+    )
+
+
+async def test_an_oversized_call_from_run_code_still_runs() -> None:
+    """Not a VCR test: a call made inside `run_code` is in no model response, so no recorded exchange carries it."""
+    clamp = ClampOversizedParts[None](max_part_chars=10)
+    args = {'content': 'x' * 20}
+    sent = ToolCallPart('write_file', args, tool_call_id='call_1')
+    nested = ToolCallPart('write_file', args, tool_call_id='call_1')
+    ctx = RunContext(
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        messages=[ModelResponse(parts=[sent], provider_name='openai')],
+    )
+    tool_def = ToolDefinition(name='write_file')
+
+    assert await clamp.before_tool_validate(ctx, call=nested, tool_def=tool_def, args=args) == args
+    token_limited = ClampOversizedParts[None](max_part_chars=None, max_part_tokens=5)
+    assert await token_limited.before_tool_validate(ctx, call=sent, tool_def=tool_def, args=args) == args
+    with pytest.raises(ModelRetry, match='over the 10-character limit'):
+        await clamp.before_tool_validate(ctx, call=sent, tool_def=tool_def, args=args)
+
+
+_REFUSED_AT_200 = r'Tool call .* was not run: its arguments are 5\d\d characters, over the 200-character limit\. .*'
+
+
+@pytest.mark.parametrize('eager', [True, False])
+async def test_an_oversized_run_code_call_is_refused_unless_eager_code_mode_started_it(eager: bool) -> None:
+    """Not a VCR test: the stream must pause until eager code mode starts the first statement."""
+    calls: list[str] = []
+    search_started = asyncio.Event()
+
+    async def search(query: str) -> str:
+        calls.append(query)
+        search_started.set()
+        return query
+
+    # The second statement closes the first, so eager code mode runs it before the long comment streams.
+    code = f'value = await search(query="alpha")\nresult = value\n# {"x" * 500}\nresult'
+
+    async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if prior_run_code_calls(messages):
+            yield 'done'
+            return
+        chunks = stream_json_args(code, chunk_size=16)
+        yield {1: DeltaToolCall(name='run_code')}
+        for chunk in chunks[:-1]:
+            yield {1: DeltaToolCall(json_args=chunk)}
+        # A hang guard, not a timing assertion: the first statement is closed by now and must start running.
+        await asyncio.wait_for(search_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        yield {1: DeltaToolCall(json_args=chunks[-1])}
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # Without eager code mode the run does not stream, so the model answers in one piece.
+        if prior_run_code_calls(messages):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
+
+    clamp = ClampOversizedParts[None](max_part_chars=200, keep_head_chars=20, keep_tail_chars=20)
+    agent: Agent[None, str] = Agent(
+        FunctionModel(respond, stream_function=stream_code),
+        deps_type=type(None),
+        capabilities=[CodeMode(eager=eager), clamp, _AnsweredBy('openai')],
+    )
+    agent.tool_plain(search)
+
+    result = await agent.run('go')
+
+    messages = result.all_messages()
+    sent = next(
+        part
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart) and part.tool_name == 'run_code'
+    )
+    # Either way the history keeps a clamped copy, which the provider accepts.
+    assert len(sent.args_as_json_str()) < 200
+    if eager:
+        assert (calls, run_code_return_content(messages)) == (['alpha'], 'alpha')
+    else:
+        assert calls == []
+        assert run_code_return_content(messages) == IsStr(regex=_REFUSED_AT_200)
+
+
+async def test_an_oversized_run_code_call_eager_code_mode_has_not_started_is_refused() -> None:
+    """Not a VCR test: eager code mode only sees a streamed call, which `FunctionModel` builds chunk by chunk."""
+    calls: list[str] = []
+
+    async def search(query: str) -> str:
+        calls.append(query)  # pragma: no cover - the refused call never runs
+        return query  # pragma: no cover - the refused call never runs
+
+    # One statement, so nothing is closed until the stream ends and eager code mode never starts it.
+    code = f'await search(query="{"x" * 500}")'
+
+    async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if prior_run_code_calls(messages):
+            yield 'done'
+            return
+        yield {1: DeltaToolCall(name='run_code')}
+        for chunk in stream_json_args(code, chunk_size=16):
+            yield {1: DeltaToolCall(json_args=chunk)}
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(stream_function=stream_code),
+        deps_type=type(None),
+        capabilities=[CodeMode(eager=True), ClampOversizedParts[None](max_part_chars=200), _AnsweredBy('openai')],
+    )
+    agent.tool_plain(search)
+
+    result = await agent.run('go')
+
+    assert calls == []
+    assert run_code_return_content(result.all_messages()) == IsStr(regex=_REFUSED_AT_200)
