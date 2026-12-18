@@ -5419,12 +5419,15 @@ def _lower_authority(a: Authority, b: Authority) -> Authority:
     return a if _AUTHORITY_RANK[a] <= _AUTHORITY_RANK[b] else b
 
 
-async def _workspace_authority(workspace: Workspace, path: str) -> Authority:
+async def _workspace_authority(workspace: Workspace, path: str, configured_roots: Sequence[str] = ()) -> Authority:
     """The [authority][pydantic_ai.messages.Authority] of the file at `path` in `workspace`.
 
     That's [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of], asked when the file is read, so
     the level stays with the text.
     """
+    if configured_roots:
+        return await workspace.authority_of(path, configured_roots=configured_roots)
+    # Passed only when set, so an `authority_of` override written before `configured_roots` keeps working.
     return await workspace.authority_of(path)
 
 
@@ -5507,7 +5510,9 @@ class WorkspaceSource:
     """Who wrote content from this source, for the lookalike note."""
 
     @classmethod
-    async def from_workspace(cls, workspace: Workspace, path: str, *, label: str | None = None) -> WorkspaceSource:
+    async def from_workspace(
+        cls, workspace: Workspace, path: str, *, label: str | None = None, configured_roots: Sequence[str] = ()
+    ) -> WorkspaceSource:
         """The source for content read from `path` in `workspace`, with the authority of that file.
 
         That's [`workspace.authority_of(path)`][pydantic_ai.workspaces.Workspace.authority_of]: `'operator'` unless an
@@ -5518,11 +5523,13 @@ class WorkspaceSource:
             path: The path the content was read from. The authority always comes from this path.
             label: The path to show the model instead of `path`, such as a file name without the private directory
                 it lives in. It only changes what the model sees, never the authority.
+            configured_roots: Directories the operator named in code, as for
+                [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of].
         """
         source = cls.__new__(cls)
         # Frozen, and with no generated `__init__`, so the fields are set the way a frozen dataclass sets them.
         object.__setattr__(source, 'path', path if label is None else label)
-        object.__setattr__(source, 'authority', await _workspace_authority(workspace, path))
+        object.__setattr__(source, 'authority', await _workspace_authority(workspace, path, configured_roots))
         object.__setattr__(source, 'source_kind', 'workspace')
         return source
 

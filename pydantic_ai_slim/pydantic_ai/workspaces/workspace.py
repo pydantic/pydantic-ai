@@ -10,7 +10,8 @@ import uuid
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from typing import Literal, Protocol, cast
+from dataclasses import dataclass
+from typing import Literal, Protocol, cast, overload
 
 import anyio
 from opentelemetry.trace import INVALID_SPAN, Span
@@ -21,9 +22,16 @@ from pydantic_ai._media_types import media_type_for_file_name
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai._telemetry import open_core_span
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import Authority, BinaryContent
+from pydantic_ai.messages import Authority, BinaryContent, WorkspaceSource
 
-from ._authority_paths import AuthorityLayer, is_within, layer_authority, lowest_authority, merge_path_authority
+from ._authority_paths import (
+    AUTHORITY_RANK,
+    AuthorityLayer,
+    is_within,
+    layer_authority,
+    lowest_authority,
+    merge_path_authority,
+)
 from .protocol import (
     CommandResult,
     FileEntry,
@@ -48,7 +56,32 @@ from .unavailable import UnavailableWorkspace
 # checks (a `run`'s `stat` of its `cwd`, a `move`'s `realpath`s), add no spans of their own.
 _IN_TRACED_CALL: ContextVar[bool] = ContextVar('_IN_TRACED_CALL', default=False)
 
-__all__ = ('Workspace', 'WorkspacePaths', 'WrapperWorkspace', 'lowest_authority_under')
+__all__ = ('LoadedText', 'RefusedText', 'Workspace', 'WorkspacePaths', 'WrapperWorkspace', 'lowest_authority_under')
+
+
+@dataclass(frozen=True, kw_only=True)
+class LoadedText:
+    """A file [`Workspace.load_text`][pydantic_ai.workspaces.Workspace.load_text] read, with its authority attached."""
+
+    text: str
+    """The file's text."""
+
+    source: WorkspaceSource
+    """Where the text came from and its authority: pass it as the source of a capability part holding the text."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class RefusedText:
+    """A file [`Workspace.load_text`][pydantic_ai.workspaces.Workspace.load_text] didn't read: its authority is below what the caller needs."""
+
+    path: str
+    """The path that was refused."""
+
+    authority: Authority
+    """The file's authority in the workspace."""
+
+    reason: str
+    """Why it was refused, for a warning or error the operator reads. It names `path`, not the `label` the model sees."""
 
 
 class WorkspacePaths(Protocol):
@@ -476,13 +509,23 @@ class Workspace(WorkspaceBackend):
                 resolved.append((real_key, lowest_authority((key_level, cap))))
         return merge_path_authority(resolved)
 
-    async def authority_of(self, path: str) -> Authority:
+    async def authority_of(self, path: str, *, configured_roots: Sequence[str] = ()) -> Authority:
         """The [authority][pydantic_ai.messages.Authority] of the file at `path`, so a capability knows how to send its text.
 
         A file in the working directory has [`authority`][pydantic_ai.workspaces.Workspace.authority], unless a
         wrapper's `path_authority` sets another level for a directory or file containing it: the longest matching
         path wins, and with several wrappers, the lowest of their levels. A path outside the working directory that no
         wrapper's `path_authority` contains is outside the workspace, so its level is `'none'`.
+
+        `configured_roots` are directories the operator named in code, such as a skills library or a folder of agent
+        definitions, which may be outside the working directory. A path in one counts as in the workspace: it gets the
+        level of the `path_authority` entry covering it, if any, and otherwise `authority`. A configured root never
+        raises a level, so a lowered workspace lowers it too:
+
+        ```python {test="skip - needs a workspace with these files" lint="skip"}
+        await workspace.authority_of('/srv/skills/review/SKILL.md')  # 'none': outside the working directory
+        await workspace.authority_of('/srv/skills/review/SKILL.md', configured_roots=['/srv/skills'])  # 'operator'
+        ```
 
         The path is resolved like file methods resolve it, and the level is the lower of where it's written and
         where it leads: a symlink in the workspace takes the lower of its own level and its target's, so a link
@@ -494,15 +537,90 @@ class Workspace(WorkspaceBackend):
         The answer reflects the filesystem now: call it when reading the file, and keep the level with the text,
         rather than asking again when the text is sent.
         """
+        if isinstance(configured_roots, str):
+            raise UserError(
+                f'`configured_roots` takes a sequence of directories, not one string: got {configured_roots!r}.'
+            )
+        if home_relative := [root for root in configured_roots if root.startswith('~')]:
+            raise UserError(
+                f'`configured_roots` are workspace paths, so `~` is not expanded: got {home_relative[0]!r}. '
+                'Pass an absolute path.'
+            )
         root = await self.working_dir()
-        layers = await self._resolved_authority_layers(root)
+        # Naming the roots at `'operator'` in an outermost layer puts them in the workspace without raising any level.
+        extra: list[AuthorityLayer] = (
+            [('operator', dict.fromkeys(configured_roots, 'operator'))] if configured_roots else []
+        )
+        layers = await self._resolved_authority_layers(root, extra)
         written = await self.resolve(path)
         target = await self.realpath(written)
         return await self._authority_at(written, target, root, layers)
 
-    async def _resolved_authority_layers(self, root: str) -> list[AuthorityLayer]:
+    @overload
+    async def load_text(
+        self,
+        path: str,
+        *,
+        require: Literal['none'] = 'none',
+        configured_roots: Sequence[str] = (),
+        label: str | None = None,
+        encoding: str = 'utf-8',
+    ) -> LoadedText: ...
+
+    @overload
+    async def load_text(
+        self,
+        path: str,
+        *,
+        require: Authority,
+        configured_roots: Sequence[str] = (),
+        label: str | None = None,
+        encoding: str = 'utf-8',
+    ) -> LoadedText | RefusedText: ...
+
+    async def load_text(
+        self,
+        path: str,
+        *,
+        require: Authority = 'none',
+        configured_roots: Sequence[str] = (),
+        label: str | None = None,
+        encoding: str = 'utf-8',
+    ) -> LoadedText | RefusedText:
+        """Read the text file at `path` with its [authority][pydantic_ai.workspaces.Workspace.authority_of] attached, or refuse it.
+
+        Use it for anything a capability loads from a workspace, so the text never carries more authority than its
+        file. Configuration that only works at the operator's authority, such as a definition that becomes
+        instructions or code the agent imports, passes `require='operator'`: a file below that comes back as a
+        [`RefusedText`][pydantic_ai.workspaces.RefusedText] with a `reason` to show, unread.
+
+        Args:
+            path: The file to read.
+            require: The lowest authority the caller accepts. The default, `'none'`, never refuses.
+            configured_roots: Directories the operator named in code, as for
+                [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of].
+            label: The path to show the model instead of `path`, as for
+                [`WorkspaceSource.from_workspace`][pydantic_ai.messages.WorkspaceSource.from_workspace].
+            encoding: The text encoding; undecodable bytes raise `UnicodeDecodeError`.
+
+        Raises:
+            WorkspaceError: Resolving the file's authority failed, for example because the workspace is unavailable
+                or timed out. This raises rather than refusing, so a run doesn't go on without its configuration.
+            OSError: Resolving the authority or reading an accepted file failed. A refused file isn't read, so
+                `FileNotFoundError` only comes from a file that was accepted.
+        """
+        source = await WorkspaceSource.from_workspace(self, path, label=label, configured_roots=configured_roots)
+        if AUTHORITY_RANK[source.authority] < AUTHORITY_RANK[require]:
+            return RefusedText(
+                path=path,
+                authority=source.authority,
+                reason=f"{path!r} has '{source.authority}' authority in the workspace, below the '{require}' it needs.",
+            )
+        return LoadedText(text=await self.read_text(path, encoding=encoding), source=source)
+
+    async def _resolved_authority_layers(self, root: str, extra: Sequence[AuthorityLayer] = ()) -> list[AuthorityLayer]:
         layers: list[AuthorityLayer] = []
-        for level, path_authority in self._authority_layers():
+        for level, path_authority in [*self._authority_layers(), *extra]:
             layers.append((level, await self._resolve_path_authority(path_authority, level, root)))
         return layers
 
