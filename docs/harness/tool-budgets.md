@@ -76,7 +76,7 @@ The checks run in `wrap_tool_execute`, in workflow code, under [durable executio
 
 ## Telemetry
 
-Each refusal emits a zero-duration `tool call refused` span through `ctx.tracer`, with `tool_budgets.reason` and `tool_budgets.tool_name`. It's a no-op unless the agent is [instrumented](../logfire.md). Calls that run emit nothing beyond core's tool span.
+Each refusal emits a zero-duration `tool call refused` span, with `pydantic_ai.tool_budgets.reason` (`per_tool`, `total` or `repeat`), `gen_ai.tool.name` and `gen_ai.tool.call.id`. It's a no-op unless the agent is [instrumented](../logfire.md). Calls that run emit nothing beyond core's tool span.
 
 ## Composition
 

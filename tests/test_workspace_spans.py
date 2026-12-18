@@ -22,8 +22,10 @@ from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
+    SupportsCommands,
     UnavailableWorkspace,
     Workspace,
+    WorkspaceBackend,
     WorkspaceCommand,
     WorkspaceReadOnlyError,
     WorkspaceUnavailableError,
@@ -76,7 +78,8 @@ def file_agent(capabilities: Sequence[AbstractCapability[object]] = ()) -> Agent
     @agent.tool
     async def use_files(ctx: RunContext[object]) -> str:
         await ctx.workspace.make_dir('docs')
-        await ctx.workspace.write_text('docs/notes.txt', 'hello')
+        # A buffer that isn't `bytes` is sized too, as callers pass one and backends accept it.
+        await ctx.workspace.write_bytes('docs/notes.txt', bytearray(b'hello'))  # pyright: ignore[reportArgumentType]
         text = await ctx.workspace.read_text('docs/notes.txt')
         await ctx.workspace.stat('docs/notes.txt')
         await ctx.workspace.copy('docs/notes.txt', 'docs/copy.txt')
@@ -157,6 +160,44 @@ async def test_a_ref_made_by_the_call_is_recorded(instrumented: Instrumented) ->
     ] == snapshot(
         [('workspace exists', {'pydantic_ai.workspace.provider': 'fake', 'pydantic_ai.workspace.id': 'fake-lazy'})]
     )
+
+
+class _NoRefBackend(WorkspaceBackend, SupportsCommands):
+    """A backend with no ref, as one with no environment of its own to name."""
+
+    @property
+    def ref(self) -> None:
+        return None
+
+    async def working_dir(self) -> str:
+        raise NotImplementedError
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        return CommandResult(exit_code=0, stdout='', stderr='')
+
+
+async def test_a_workspace_with_no_ref_names_none(instrumented: Instrumented) -> None:
+    instrumentation, exporter = instrumented(False)
+    agent = Agent(TestModel(call_tools=['go']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def go(ctx: RunContext[object]) -> int:
+        return (await ctx.workspace.run(['true'])).exit_code
+
+    await agent.run('go', workspace=_NoRefBackend())
+
+    assert [
+        (span.name, dict(span.attributes or {}))
+        for span in exporter.get_finished_spans()
+        if span.name.startswith('workspace ')
+    ] == snapshot([('workspace run', {'process.exit.code': 0})])
 
 
 async def test_an_unavailable_workspace_records_nothing(instrumented: Instrumented) -> None:
@@ -275,7 +316,8 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
     async def use(ctx: RunContext[object]) -> str:
         assert ctx.workspace is workspace
         await workspace.run(['true'])
-        await workspace.run(iter(['true']))  # pyright: ignore[reportArgumentType]
+        # `false`, so a command the span used up, which runs bare `nice` and exits 0, fails the test.
+        await workspace.run(iter(['false']))  # pyright: ignore[reportArgumentType]
         await workspace.exists('status')
         return (await workspace.read_bytes()).decode()
 
@@ -284,7 +326,7 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
     assert workspace_spans(exporter, tmp_path) == snapshot(
         [
             {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('true',), 'process.exit.code': 0},
-            {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 0},
+            {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 1},
             {'name': 'workspace exists', 'status': 'UNSET'},
             {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 2, 'file.path': '<root>/status'},
         ]

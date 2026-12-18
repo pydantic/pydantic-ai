@@ -151,7 +151,7 @@ def _record_result(
     span: Span, result: object, operation: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]
 ) -> None:
     """Record what a call that succeeded did: the size of the file it read or wrote, or the command's exit code."""
-    if operation == 'write_bytes' and isinstance(data := _argument(args, kwargs, 1, 'data'), bytes):
+    if operation == 'write_bytes' and isinstance(data := _argument(args, kwargs, 1, 'data'), (bytes, bytearray)):
         span.set_attribute('file.size', len(data))
     elif isinstance(result, CommandResult):
         span.set_attribute('process.exit.code', result.exit_code)
