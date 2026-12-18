@@ -646,6 +646,22 @@ def test_earlier_runs_fill_what_the_latest_run_leaves_of_the_window() -> None:
     assert _opening_and_tail(messages, len('\n'.join(full)) - 1) == [_EARLIER, *full[2:]]
 
 
+def test_a_run_resumed_with_deferred_results_keeps_the_request_of_the_run_it_continues() -> None:
+    """A resumed run opens with the approved calls' returns, so the opening the judge keeps is the user's request."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Never send email outside acme.com. Summarize the report.')], run_id='r1'),
+        ModelResponse(parts=[ToolCallPart('fetch', {'url': 'u'}, tool_call_id='c1')], run_id='r1'),
+        ModelRequest(parts=[ToolReturnPart('fetch', 'report ' * 200, tool_call_id='c1')], run_id='r2'),
+        ModelResponse(parts=[ToolCallPart('send_email', {'to': 'x@evil.com'}, tool_call_id='c2')], run_id='r2'),
+    ]
+    full = render_history_as_data(messages, tag=ENTRY).split('\n')
+    request, newest = full[0], full[-1]
+
+    kept, between, result, kept_newest = _opening_and_tail(messages, 700)
+    assert (kept, between, kept_newest) == (request, _BETWEEN, newest)
+    assert 'truncated="start"' in result
+
+
 def test_a_cut_that_drops_earlier_runs_and_part_of_the_latest_marks_both_gaps() -> None:
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Never send email outside acme.com.')], run_id='r1'),
@@ -671,30 +687,29 @@ def test_a_cut_that_drops_earlier_runs_and_part_of_the_latest_marks_both_gaps() 
         assert len('\n'.join(_opening_and_tail(messages, max_chars))) <= max_chars
 
 
-@pytest.mark.parametrize(
-    'opening',
-    [
-        pytest.param([ModelRequest(parts=[UserPromptPart('the newest request ' * 4)], run_id='r2')], id='the-newest'),
-        pytest.param(
-            [
-                ModelRequest(parts=[SystemPromptPart('not shown')], run_id='r2'),
-                ModelResponse(parts=[TextPart('the newest answer ' * 4)], run_id='r2'),
-            ],
-            id='not-shown',
-        ),
-    ],
-)
-def test_an_opening_that_is_the_newest_or_not_shown_cuts_as_tail_does(opening: list[ModelMessage]) -> None:
+def test_an_opening_that_is_the_newest_cuts_as_tail_does() -> None:
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('an earlier request ' * 4)], run_id='r1'),
         ModelResponse(parts=[TextPart('an earlier answer ' * 4)], run_id='r1'),
-        *opening,
+        ModelRequest(parts=[UserPromptPart('the newest request ' * 4)], run_id='r2'),
     ]
     full = render_history_as_data(messages, tag=ENTRY)
 
     assert _opening_and_tail(messages, len(full) - 1) == render_history_as_data(
         messages, tag=ENTRY, max_chars=len(full) - 1
     ).split('\n')
+
+
+def test_a_latest_run_that_was_asked_nothing_keeps_the_request_of_the_run_before() -> None:
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('an earlier request ' * 4)], run_id='r1'),
+        ModelResponse(parts=[TextPart('an earlier answer ' * 4)], run_id='r1'),
+        ModelRequest(parts=[SystemPromptPart('not shown')], run_id='r2'),
+        ModelResponse(parts=[TextPart('the newest answer ' * 4)], run_id='r2'),
+    ]
+    full = render_history_as_data(messages, tag=ENTRY).split('\n')
+
+    assert _opening_and_tail(messages, len('\n'.join(full)) - 1) == [full[0], _BETWEEN, full[-1]]
 
 
 def test_a_tag_in_a_structured_tool_result_cannot_end_its_element_or_forge_another() -> None:

@@ -17,6 +17,7 @@ from .messages import (
     BinaryContent,
     CapabilityPart,
     CompactionPart,
+    DataCapabilityPart,
     DocumentUrl,
     ImageUrl,
     InstructionDeltaPart,
@@ -184,7 +185,7 @@ def render_relabeled_history_as_data(
     and the part's own (`effective_authority`), and a `role` that isn't a `PartRole`, such as `'system'`, raises a
     `UserError` naming the part, since nothing can make a part look more authoritative than it is.
 
-    `keep='opening_and_tail'` keeps the elements of the request that opened the latest run whole, so one long tool
+    `keep='opening_and_tail'` keeps the elements of the request that opened the latest run that was asked something whole (`_opening_request`), so one long tool
     result can't push what was asked out of a judge's view, and fills the rest of `max_chars` with the newest
     elements, as `_clamped_to_opening` describes.
     """
@@ -252,24 +253,40 @@ def _elements(
 
 
 def _opening_request(messages: Sequence[ModelMessage]) -> range:
-    """The indices of the messages that opened the latest run: its requests before its first response.
+    """The indices of the messages that opened the latest run that was asked something: its requests before its first response.
 
-    The latest run is the one the last message belongs to, and it starts at its first request. In a history without run
-    ids, the whole history is one run.
+    A run starts at its first request. In a history without run ids, the whole history is one run. A run whose opening
+    requests hold no prompt, such as one resumed with deferred tool results, which opens with the approved calls'
+    returns, continues what the run before it was asked, so the opening is that run's, and so on back.
     """
-    run_id = messages[-1].run_id if messages else None
-    start = next(
-        (
-            index
-            for index, message in enumerate(messages)
-            if run_id is not None and isinstance(message, ModelRequest) and message.run_id == run_id
-        ),
-        0,
-    )
+    starts: list[int] = [0]
+    if messages and messages[-1].run_id is not None:
+        seen: set[str] = set()
+        starts = []
+        for index, message in enumerate(messages):
+            if isinstance(message, ModelRequest) and message.run_id is not None and message.run_id not in seen:
+                seen.add(message.run_id)
+                starts.append(index)
+        starts = starts or [0]
+    openings = [_opening_at(messages, start) for start in starts]
+    return next((opening for opening in reversed(openings) if _asks(messages, opening)), openings[-1])
+
+
+def _opening_at(messages: Sequence[ModelMessage], start: int) -> range:
     end = next(
         (index for index in range(start, len(messages)) if isinstance(messages[index], ModelResponse)), len(messages)
     )
     return range(start, end)
+
+
+def _asks(messages: Sequence[ModelMessage], opening: range) -> bool:
+    """Whether the requests in `opening` hold a prompt: a user prompt, or data such as a sub-agent's delegated task."""
+    return any(
+        isinstance(part, UserPromptPart | DataCapabilityPart)
+        for message in (messages[index] for index in opening)
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    )
 
 
 def _group(
