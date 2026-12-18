@@ -500,6 +500,8 @@ def test_a_launch_uses_the_same_merge(run_cli: CliRunner, request: pytest.Fixtur
     refused = run_cli('acp', '--request-limit', '4')
     assert launched == [('a:b', 9), ('x:y', 9)]
     assert refused.returncode != 0 and '--request-limit' in refused.stderr
+    invalid = run_cli('acp', '--request-limit', '0')
+    assert invalid.returncode != 0 and 'locked by your organization' in invalid.stderr, 'the lock, not the value'
 
 
 def test_launch_settings_keep_the_agent_model_unset(store: SettingsStore) -> None:

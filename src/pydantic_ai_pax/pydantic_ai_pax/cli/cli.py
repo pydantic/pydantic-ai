@@ -958,6 +958,9 @@ def _settings_for(
     layer (its `locked` keys); a launch flag naming a locked key raises. With `agent`, launched with `--agent`:
     code mode off. With `agent_model`, no model: the agent's own one is used.
     """
+    from pydantic import ValidationError
+
+    from pydantic_ai_pax.config import resolve_settings, validation_reason
     from pydantic_ai_pax.config.managed import LaunchSettings, load_managed_settings
 
     flags: dict[str, JsonValue] = {}
@@ -965,26 +968,19 @@ def _settings_for(
         flags['model'] = model
     if request_limit is not None:
         flags['run.request_limit'] = request_limit
-    _check_flags(flags)
+    managed = load_managed_settings()
+    try:
+        # A locked key is left to `LaunchSettings`, whose refusal says the organization locked it.
+        resolve_settings({key: value for key, value in flags.items() if managed is None or key not in managed.locked})
+    except ValidationError as exc:
+        raise ValueError(validation_reason(exc)) from None
     return LaunchSettings(
         store=store,
         flags=flags,
         implied={'run.code_mode': False, 'run.speculative_code_mode': False} if agent else {},
-        managed=load_managed_settings(),
+        managed=managed,
         agent_model=agent_model,
     )
-
-
-def _check_flags(flags: dict[str, JsonValue]) -> None:
-    """Name a launch flag's rejected value and why, rather than pydantic's report on the whole settings model."""
-    from pydantic import ValidationError
-
-    from pydantic_ai_pax.config import resolve_settings, validation_reason
-
-    try:
-        resolve_settings(flags)
-    except ValidationError as exc:
-        raise ValueError(validation_reason(exc)) from None
 
 
 def _enter_worktree(*, name: str, headless: bool, store: 'SettingsStore') -> 'Worktree':
