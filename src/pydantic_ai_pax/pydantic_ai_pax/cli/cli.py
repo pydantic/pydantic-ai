@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
+from typing import TYPE_CHECKING, Literal, NoReturn, TypeAlias, get_args
 
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.ui.rendering.splash import Splash
@@ -596,10 +596,7 @@ def _launch(
         _relaunch(args, relaunch, launched=launched, launch_folder=launch_folder)
     except (ValueError, TypeError, ImportError, AttributeError, LookupError, OSError) as exc:
         _report_kept_worktree(worktree)
-        if (invalid := _invalid_values(exc)) is not None:
-            # The value was wrong, not how Pax was called, so the usage block would only bury the reason.
-            parser.exit(2, f'{parser.prog}: error: {invalid}\n')
-        parser.error(str(exc))
+        _launch_error(parser, exc)
     except KeyboardInterrupt:
         if _interrupt_fails(args):
             raise SystemExit(130) from None
@@ -689,13 +686,16 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
         gc.enable()
 
 
-def _invalid_values(exc: BaseException) -> str | None:
+def _launch_error(parser: argparse.ArgumentParser, exc: Exception) -> NoReturn:
+    """Exit for `exc`; a settings value it rejects is named without the usage block, since the call itself was fine."""
     from pydantic import ValidationError
 
     from pydantic_ai_pax.config import Settings, validation_reason
 
     # Only Pax's own settings: a plugin's settings error keeps the model title that names the plugin.
-    return validation_reason(exc) if isinstance(exc, ValidationError) and exc.title == Settings.__name__ else None
+    if isinstance(exc, ValidationError) and exc.title == Settings.__name__:
+        parser.exit(2, f'{parser.prog}: error: {validation_reason(exc)}\n')
+    parser.error(str(exc))
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:

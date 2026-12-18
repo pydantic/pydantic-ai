@@ -61,16 +61,34 @@ def _missing_key_message(error: BaseException) -> str | None:
     )
 
 
+def _advice(chain: list[BaseException]) -> str | None:
+    """Pax's own advice for the first error in `chain` it has advice for, or `None`."""
+    from pydantic_ai.exceptions import ModelRateLimitError
+    from pydantic_ai.providers.openai_codex import CredentialsRefreshError
+    from pydantic_ai_pax.models.retry_after import retry_after_message
+
+    for current in chain:
+        if (advice := _missing_key_message(current)) is not None:
+            return advice
+        if isinstance(current, ModelRateLimitError) and (veto := retry_after_message(error=current)) is not None:
+            return veto
+        if isinstance(current, CredentialsRefreshError):
+            return (
+                # The error does not say which account failed, so point to every way back in.
+                'Could not refresh your Codex login. Sign in again with /login openai-codex, or press Enter on '
+                'the account in /accounts, then retry your message.'
+            )
+    return None
+
+
 def error_message(error: BaseException) -> str:
     """Explain Codex refresh failures and Pax's rate-limit veto, including wrapped errors.
 
     A fallback chain or `PROVIDER@*` that failed on every model lists why each one failed, in order. A connection
     error names its model, transport phase and innermost transport cause.
     """
-    from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError, ModelRateLimitError
+    from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError
     from pydantic_ai.models._transport_errors import redact_echoed_header_value
-    from pydantic_ai.providers.openai_codex import CredentialsRefreshError
-    from pydantic_ai_pax.models.retry_after import retry_after_message
 
     if isinstance(error, BaseExceptionGroup):
         group = cast('BaseExceptionGroup[BaseException]', error)
@@ -85,17 +103,8 @@ def error_message(error: BaseException) -> str:
         seen.add(id(current))
         chain.append(current)
         current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
-    for current in chain:
-        if (advice := _missing_key_message(current)) is not None:
-            return advice
-        if isinstance(current, ModelRateLimitError) and (veto := retry_after_message(error=current)) is not None:
-            return veto
-        if isinstance(current, CredentialsRefreshError):
-            return (
-                # The error does not say which account failed, so point to every way back in.
-                'Could not refresh your Codex login. Sign in again with /login openai-codex, or press Enter on '
-                'the account in /accounts, then retry your message.'
-            )
+    if (advice := _advice(chain)) is not None:
+        return advice
     if isinstance(error, ModelConnectionError) and not isinstance(error, ModelHTTPError):
         return _connection_message(error=error, chain=chain)
     message = str(error)
