@@ -2218,18 +2218,31 @@ async def test_google_image_generation_transport_error(
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
-@pytest.mark.parametrize('error_kind', ['transport', 'refresh'])
-async def test_google_image_generation_credential_refresh_error_is_wrapped(error_kind: str):
-    """A failed credential refresh raises `ModelConnectionError`, not google-auth's own error (#17379).
+@pytest.mark.parametrize(
+    ('error_kind', 'expected'),
+    [
+        pytest.param('transport', ModelConnectionError, id='transport'),
+        pytest.param('refresh-retryable', ModelConnectionError, id='refresh-retryable'),
+        pytest.param('refresh', ModelAuthenticationError, id='refresh'),
+    ],
+)
+async def test_google_image_generation_credential_refresh_error_is_wrapped(
+    error_kind: str, expected: type[ModelConnectionError | ModelAuthenticationError]
+):
+    """A failed credential refresh raises a `ModelAPIError`, not google-auth's own error (#17379).
 
-    The error is built in the test, not at collection, so the module collects without `google-auth`.
-    `google.genai` refreshes credentials before sending, so no request is made and there is nothing to record.
+    A transport failure or a retryable `RefreshError` is a `ModelConnectionError`; a permanent
+    `RefreshError` is a `ModelAuthenticationError`. The error is built in the test, not at collection,
+    so the module collects without `google-auth`. `google.genai` refreshes credentials before sending,
+    so no request is made and there is nothing to record.
     """
-    refresh_error: GoogleAuthTransportError | GoogleAuthRefreshError = (
-        GoogleAuthTransportError('token endpoint unreachable')
-        if error_kind == 'transport'
-        else GoogleAuthRefreshError('missing token file')
-    )
+    refresh_error: GoogleAuthTransportError | GoogleAuthRefreshError
+    if error_kind == 'transport':
+        refresh_error = GoogleAuthTransportError('token endpoint unreachable')
+    elif error_kind == 'refresh-retryable':
+        refresh_error = GoogleAuthRefreshError('token endpoint unreachable', retryable=True)
+    else:
+        refresh_error = GoogleAuthRefreshError('missing token file')
 
     class FailingCredentials(GoogleCredentials):
         def refresh(self, request: object) -> None:
@@ -2245,10 +2258,10 @@ async def test_google_image_generation_credential_refresh_error_is_wrapped(error
     provider = GoogleCloudProvider(credentials=credentials, project='test-project', location='us-central1')
     model = GoogleImageGenerationModel('gemini-2.5-flash-image', provider=provider)
 
-    with pytest.raises(ModelConnectionError) as exc_info:
+    with pytest.raises(ModelAPIError) as exc_info:
         await model.generate('tiny robot')
 
-    assert type(exc_info.value) is ModelConnectionError
+    assert type(exc_info.value) is expected
     assert exc_info.value.message == f'Failed to retrieve Google credentials (`{type(refresh_error).__name__}`)'
     assert exc_info.value.__cause__ is refresh_error
 

@@ -35,6 +35,16 @@ You can authenticate using [application default credentials](https://cloud.googl
 
 Whichever way you authenticate, you'll need to have the Vertex AI API (now branded as Google Cloud AI) enabled in your Google Cloud account.
 
+When Pydantic AI refreshes expired Google credentials for a request and the refresh fails, the request raises a
+[`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] subclass instead of google-auth's own error, so a configured
+[fallback model](overview.md#fallback-model) takes over by default. A transport failure reaching the token endpoint, or a
+refresh failure google-auth marks retryable, raises [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError]:
+waiting may fix it, so transient-error retries apply. Any other refresh failure — a revoked or expired refresh token, a
+missing token file, a credential executable that exits non-zero — is permanent and raises
+[`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError], which transient-error retries do not retry.
+Either way the message is fixed and names only the google-auth error type: the original error is its `__cause__`, not
+part of the message, since it can hold the token endpoint's response data.
+
 ### Application Default Credentials
 
 If you've set up [application default credentials](https://cloud.google.com/docs/authentication/set-up-adc-local-dev-environment), for example by running `gcloud auth application-default login` with the [`gcloud` CLI](https://cloud.google.com/sdk/gcloud), or you're running on Google Cloud, you can use the `GoogleCloudProvider` by name:
