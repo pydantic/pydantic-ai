@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, Self, cast
+from typing import Any, ClassVar, Literal, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -71,6 +71,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai._instrumentation import include_content_ctx
 from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context, set_permission_layers
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -79,6 +80,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
     Capability,
+    CapabilityState,
     CompactionRequest,
     CompactionResult,
     DynamicCapability,
@@ -798,6 +800,113 @@ async def test_prefect_durability_submit_output_needs_the_tool_in_flow_code(wher
     else:
         with pytest.raises(UserError, match='cannot be called from a tool that runs as a durable step or task'):
             await run_durable_agent()
+
+
+class _CopyCalls(AbstractCapability[None]):
+    """A tool counts its calls in `tool_access='copy'` state, from inside its task."""
+
+    counts: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], tool_access='copy')
+
+
+async def test_prefect_durability_copy_capability_state_survives_cached_tool_tasks() -> None:
+    """Each tool task gets the value the flow holds, and its change comes back in its result, cached ones included.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
+    counter = _CopyCalls()
+    tool_runs: list[int] = []
+
+    async def count_call(ctx: RunContext[None]) -> int:
+        counts = counter.counts(ctx)
+        counts.append('call')
+        tool_runs.append(len(counts))
+        return len(counts)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if len(returns) < 2:
+            return ModelResponse(parts=[ToolCallPart('count_call', {}, tool_call_id=f'call-{len(returns)}')])
+        return ModelResponse(parts=[TextPart(f'counted {returns[-1].content}')])
+
+    agent = Agent(
+        FunctionModel(model),
+        name='prefect_durability_copy_state',
+        deps_type=type(None),
+        tools=[count_call],
+        # Cached by input alone, so a second flow run replays each tool task's result.
+        capabilities=[counter, PrefectDurability(tool_task_config=TaskConfig(cache_policy=PrefectAgentInputs()))],
+    )
+    prompt = f'Count {uuid.uuid4()}'
+
+    @flow(name='test_prefect_durability_copy_state')
+    async def run_durable_agent() -> str:
+        return (await agent.run(prompt)).output
+
+    # The second task started from the change the first one recorded.
+    assert await run_durable_agent() == 'counted 2'
+    assert tool_runs == [1, 2]
+    # A second flow run with the same inputs gets each task's result from the cache, change included.
+    assert await run_durable_agent() == 'counted 2'
+    assert tool_runs == [1, 2]
+
+
+async def test_prefect_durability_a_tool_call_made_inside_a_task_records_its_state_change_in_that_task() -> None:
+    """A tool task's call through the run's tool manager records its change in that task's result.
+
+    So a flow run that takes the outer task from the cache, without running it or the nested call, has the change. The
+    nested call starts from the outer task's own change, so the two don't conflict on the first run either.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
+    counter = _CopyCalls()
+    inner_runs: list[str] = []
+
+    async def outer(ctx: RunContext[None]) -> str:
+        counter.counts(ctx).append('outer')
+        assert ctx.tool_manager is not None
+        await ctx.tool_manager.handle_call(ToolCallPart('inner', {}, tool_call_id='nested'))
+        return 'outer done'
+
+    async def inner(ctx: RunContext[None]) -> str:
+        inner_runs.append('inner')
+        counter.counts(ctx).append('inner')
+        return 'inner done'
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('outer', {}, tool_call_id='call-outer')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    class _Reports(AbstractCapability[None]):
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+            reports.append(list(counter.counts(ctx)))
+            return result
+
+    reports: list[list[str]] = []
+    agent = Agent(
+        FunctionModel(model),
+        name='prefect_durability_nested_copy_state',
+        deps_type=type(None),
+        tools=[outer, inner],
+        capabilities=[
+            counter,
+            _Reports(),
+            PrefectDurability(tool_task_config=TaskConfig(cache_policy=PrefectAgentInputs())),
+        ],
+    )
+    prompt = f'Nest {uuid.uuid4()}'
+
+    @flow(name='test_prefect_durability_nested_copy_state')
+    async def run_durable_agent() -> str:
+        return (await agent.run(prompt)).output
+
+    assert await run_durable_agent() == 'done'
+    assert reports == [['outer', 'inner']]
+    assert inner_runs == ['inner']
+    # The second flow run takes the outer task's result from the cache, the nested call's change included.
+    assert await run_durable_agent() == 'done'
+    assert reports == [['outer', 'inner']] * 2
+    assert inner_runs == ['inner']
 
 
 @pytest.mark.parametrize(
@@ -3953,6 +4062,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_in_flight',  # runtime-only in-flight work registry; carries no run inputs and must not fork the cache key
         '_durable_operations',  # runtime callables are derived from the static agent and do not vary cache identity
         '_run_capabilities_by_id',  # live instances are represented by their projected capability state instead
+        '_activated_capabilities',  # live capability instances `on_activate` ran for, tracked workflow-side; not run inputs
         '_capability_resolutions',  # live capability instances for the run span's record; no effect on a task result
         '_output_submitter',  # live view of the run's graph state; carries no inputs and must not fork the cache key
         # Toolsets the run holds entered, built from `deps`, which is projected: they carry no
@@ -3965,6 +4075,9 @@ def test_cache_key_run_context_projection_is_exhaustive():
         # which are never part of a task's inputs.
         '_enclosing_runs',
         '_tool_call',  # the call's args as sent; the validated args the tool task gets are hashed already
+        # Set only on a run replaying along a path recorded before a replay patch, which Prefect never takes: its
+        # `_patched` always answers `True`, so a refused call is refused in flow code and never reaches a task.
+        '_tool_refusal',
         # Span ids for parenting and linking spans; they differ on every attempt, so in the key every retry would miss
         # the cache and run the task's work again.
         '_run_span',
@@ -3972,6 +4085,9 @@ def test_cache_key_run_context_projection_is_exhaustive():
     }
     projected_via_derived_key = {
         'workspace',  # projected as `workspace_id`, known without connecting a deferred workspace
+        # Projected as `_capability_state`, the serialized `tool_access='copy'` values a tool task starts from, and
+        # only when there are any.
+        '_run_state',
     }
     projected_only_when_set = {
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
@@ -3993,6 +4109,8 @@ def test_cache_key_run_context_projection_is_exhaustive():
     )
     # A context that doesn't set them hashes as it did before they were projected.
     assert projected.isdisjoint(projected_only_when_set | projected_via_derived_key)
+    # Nor does the key `_run_state` is projected as, when there's no copied state.
+    assert '_capability_state' not in projected
 
     # Each field set to its own value, so a projection that reads, transforms or drops the wrong one shows here.
     populated = RunContext(
@@ -4023,6 +4141,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
             discovered_tool_names=frozenset({'anchored-tool'}), loaded_capability_ids=frozenset({'anchored-cap'})
         ),
         _tool_name_path=('prefix_',),
+        _run_state=_run_state_with_notes(['noted']),
         user_id='u-1',
     )
     assert projected_cache_inputs({'ctx': populated}) == snapshot(
@@ -4069,10 +4188,46 @@ def test_cache_key_run_context_projection_is_exhaustive():
                 'workspace': {'provider': 'fake', 'id': 'ws'},
                 '_tool_name_path': ('prefix_',),
                 'deadline': datetime(2030, 1, 1, tzinfo=UTC),
+                '_capability_state': {'_Notes.lines': ['noted']},
                 'user_id': 'u-1',
             }
         }
     )
+
+
+class _Notes(AbstractCapability[None]):
+    lines: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], tool_access='copy')
+
+
+def _run_state_with_notes(lines: list[str]) -> CapabilityStateValues:
+    run_state = CapabilityStateValues()
+    run_state.set(_Notes(), _Notes.lines, lines)
+    return run_state
+
+
+class _Seen(AbstractCapability[None]):
+    ids: ClassVar[CapabilityState[set[int]]] = CapabilityState(set[int], tool_access='copy')
+
+
+def test_cache_key_capability_state_ignores_set_order():
+    """A set in copied capability state is keyed by its items, not the order it iterates them in.
+
+    That order depends on how the set was built, and for strings on `PYTHONHASHSEED`, so a flow retried on another
+    worker would otherwise miss the cache. Two ints that land in the same hash slot iterate in insertion order, which
+    shows the same thing in one process.
+
+    A unit test: the cache-key projection never reaches a provider, so no recorded exchange shows it.
+    """
+    first, second = {1, 9}, {9, 1}
+    assert first == second and list(first) != list(second)
+
+    def projected(ids: set[int]) -> object:
+        run_state = CapabilityStateValues()
+        run_state.set(_Seen(), _Seen.ids, ids)
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), _run_state=run_state)
+        return projected_cache_inputs({'ctx': ctx})['ctx']['_capability_state']
+
+    assert projected(first) == projected(second) == snapshot({'_Seen.ids': [1, 9]})
 
 
 async def test_repeated_run_hits_cache():
@@ -7909,3 +8064,167 @@ async def test_prefect_agent_first_event_timeout_paused_after_first_event(monkey
         return await paused_first_event_prefect_agent.run('hello')
 
     assert (await run_agent()).output == 'partial answer'
+
+
+_activation_hook_calls: list[str] = []
+_activation_executions: list[str] = []
+
+
+class _ActivationOperations(AbstractCapability[None]):
+    """A capability whose activation hooks each run a durable operation, so a retry shows where they fire."""
+
+    def __init__(self, capability_id: str, *, defer_loading: bool = False) -> None:
+        self.id = capability_id
+        self.label = capability_id
+        self.defer_loading = defer_loading
+        if defer_loading:
+            self.description = 'Loaded by the model.'
+
+    @durable_operation('set_up')
+    async def set_up(self, ctx: RunContext[None]) -> str:
+        _activation_executions.append(f'{self.id}: set_up')
+        return self.label
+
+    @durable_operation('tear_down')
+    async def tear_down(self, ctx: RunContext[None]) -> str:
+        _activation_executions.append(f'{self.id}: tear_down')
+        return self.label
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        _activation_hook_calls.append(f'{self.id}: activate')
+        await self.set_up(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        _activation_hook_calls.append(f'{self.id}: deactivate')
+        await self.tear_down(ctx)
+
+
+def _activation_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _activation_executions.append('model request')
+    if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_the_flow_retries() -> None:
+    """`on_activate` runs at the run's first request and at the model's load, `on_deactivate` at the end, decided from history.
+
+    A retried flow replays its recorded tasks, so its hooks fire at the same points: their operations take the recorded
+    results and don't run again. Not a VCR test: it pins the tasks Prefect records and replays; the model is a
+    `FunctionModel`.
+    """
+    _activation_hook_calls.clear()
+    _activation_executions.clear()
+
+    def before_model_request(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        # Flow code, so it runs on both attempts, unlike the model request task the retry takes from the cache.
+        _activation_hook_calls.append('model request')
+        return request_context
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(_activation_model_fn),
+        name='prefect_activation_agent',
+        deps_type=type(None),
+        capabilities=[
+            _ActivationOperations('audit'),
+            _ActivationOperations('ledger', defer_loading=True),
+            Hooks[None](before_model_request=before_model_request),
+            PrefectDurability(),
+        ],
+    )
+    attempts = 0
+
+    @flow(retries=1, name='test_prefect_durability_activation_hooks_retry')
+    async def run_flow() -> str:
+        nonlocal attempts
+        attempts += 1
+        result = await agent.run('hi')
+        if attempts == 1:
+            raise RuntimeError('retried')
+        return result.output
+
+    assert await run_flow() == 'done'
+
+    assert attempts == 2
+    # Both attempts, in the same order: the retry fires the hooks at the same points.
+    assert _activation_hook_calls == snapshot(
+        [
+            'audit: activate',
+            'model request',
+            'ledger: activate',
+            'model request',
+            'ledger: deactivate',
+            'audit: deactivate',
+            'audit: activate',
+            'model request',
+            'ledger: activate',
+            'model request',
+            'ledger: deactivate',
+            'audit: deactivate',
+        ]
+    )
+    assert _activation_executions == snapshot(
+        ['audit: set_up', 'model request', 'ledger: set_up', 'model request', 'ledger: tear_down', 'audit: tear_down']
+    )
+
+
+@pytest.mark.moves_cache_prefix(reason='a loaded capability that leaves mid-run takes its tools out of the request')
+async def test_prefect_per_step_drop_deactivates_at_the_same_step_when_the_flow_retries_after_it() -> None:
+    """A capability a per-step factory drops is deactivated once per execution, at the step that drops it.
+
+    The flow fails after the drop, in the tool call of the step that dropped the capability. Its retry takes the
+    recorded tasks from the cache and runs the hooks again, in flow code, at the same steps. Not a VCR test: it pins
+    the tasks Prefect records and replays; the model is a `FunctionModel`.
+    """
+    hook_calls: list[str] = []
+
+    @dataclass
+    class Dropped(AbstractCapability[None]):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            hook_calls.append(f'activate at step {ctx.run_step}')
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            hook_calls.append(f'deactivate at step {ctx.run_step}')
+
+    dropped = Dropped(id='ledger', description='Loaded by the model.', defer_loading=True)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+        if len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('checkpoint', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(model_fn),
+        name='prefect_per_step_drop_agent',
+        deps_type=type(None),
+        capabilities=[
+            DynamicCapability(lambda ctx: dropped if ctx.run_step <= 1 else None, per_run_step=True, id='per_step'),
+            PrefectDurability(),
+        ],
+    )
+    attempts = 0
+
+    @agent.tool_plain
+    def checkpoint() -> str:
+        if attempts == 1:
+            raise RuntimeError('crashed after the drop')
+        return 'saved'
+
+    executions: list[list[str]] = []
+
+    @flow(retries=1, name='test_prefect_per_step_drop_retry')
+    async def run_flow() -> str:
+        nonlocal attempts
+        attempts += 1
+        hook_calls.clear()
+        try:
+            return (await agent.run('hi')).output
+        finally:
+            executions.append(list(hook_calls))
+
+    assert await run_flow() == 'done'
+
+    assert attempts == 2
+    assert executions == [['activate at step 1', 'deactivate at step 2']] * 2

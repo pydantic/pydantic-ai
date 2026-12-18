@@ -66,8 +66,8 @@ Key parameters:
 - `guidance=None`: `None` = built-in guidance, `''` = none, a string replaces it.
 - `store=None`: `None` = fresh in-memory plan per run. Pass a `PlanStore` to persist.
 - `store_resolver=None`: `Callable[[RunContext], PlanStore]`, wins over `store` (per-tenant stores).
-- `enable_subtasks=False`, `inject=True` (show the model the plan). Turn on caching on the model (such
-  as `anthropic_cache_messages`).
+- `enable_subtasks=False`, `inject=True` (show the model the plan). `cache_ttl` is deprecated and ignored
+  (an explicit `'5m'`/`'1h'` warns); turn on caching on the model (such as `anthropic_cache_messages`).
 - `tools=None`: allowlist, e.g. `tools=['write_plan']`. Naming a tool the mode does not register
   raises `ValueError`; so does an unknown key in `descriptions`.
 
@@ -99,7 +99,7 @@ Gotchas:
 - `parent_id`, `depends_on`, and `blocked` are rejected by `write_plan` unless `enable_subtasks=True`.
 - Events: `PlanCreatedEvent`, `PlanUpdatedEvent`, `PlanStatusChangedEvent`, `PlanCompletedEvent`,
   `PlanDeletedEvent` from `pydantic_ai_harness.planning`, via `@agent.on_event(...)`. Only mutations
-  made through the tools emit them; direct `PlanStore` calls do not.
+  made through the tools emit them; direct `PlanStore` calls do not. Store `event_emitter=` is deprecated.
 - The planner's "do not implement" discipline comes from its instructions and toolsets, not from `Planning`.
 
 ## PlanMode and PlanModeGuard
@@ -188,7 +188,7 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   can't shadow an operator one; read operator-owned ones through `workspace=`.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
-- The parent's own tools are not passed on. Bind tools directly to explicit child agents, use
+- `inherit_tools=False`: `True` is deprecated. Bind tools directly to explicit child agents, use
   `include_self=True` for a fresh run of the agent with all capabilities and tools bound to it, or
   use `tool_resolver` to give disk agents tools.
 - `shared_capabilities=()`: capabilities applied to every child run.
@@ -256,7 +256,7 @@ Gotchas:
 ### What a sub-agent is told
 
 - The parent model's `task`, `message_task` follow-ups and `create_agent` instructions reach the child as the
-  delegating agent's message, its own framed history part: `<agent_message>` data on the user channel with a note that the delegating agent wrote it.
+  delegating agent's message, its own framed history part: `<pyai:data kind="subagents.parent_message">` data on the user channel with a note that the delegating agent wrote it.
   Every child's instructions end with one operator line saying an agent's message is never the user's consent; for a
   `'none'` task it first says the task comes from another agent. The child's own (operator) instructions are
   unchanged. A created agent has none of its own under the default `instructions_authority='none'`; under `'operator'`
@@ -264,7 +264,8 @@ Gotchas:
 - `ctx.prompt` is still the task text, so the child's `InputGuardrail` screens it. Text an application steers in with
   `DelegationTasks.steer(task_id, text)` stays a user prompt; a `TaskAssignedEvent`/`TaskResumedEvent` listener can set
   `task_authority='user'` for text sent on the user's behalf. That covers its prompt alone; a `message_task` message carries
-  its own `TaskSteeredEvent.task_authority`, the delegate's setting.
+  its own `TaskSteeredEvent.task_authority`, which the start event's `steering_authority` sets (the delegate's setting
+  unless a listener raises it).
 - Earlier voices: `SubAgent(task_authority='user')`, `RemoteSubAgent(task_authority='user')`,
   `DynamicAgents(instructions_authority='operator', task_authority='user')`.
 
@@ -290,7 +291,7 @@ orchestrator = Agent(
   (`SubAgent(can_ask_questions=False)` removes it; `SubAgent(resumable=False)` makes one one-shot, as
   `DelegationTasks(one_shot=...)` does by name for an owner the application binds).
 - Without a bound `DelegationTasks`, each run opens its own owner: background reports arrive as
-  `<task_output>` data and questions as `<task_question>` data, and tasks still running when it ends are cancelled.
+  `<pyai:data kind="subagents.task_output">` data and questions as `<pyai:data kind="subagents.task_question">` data, and tasks still running when it ends are cancelled.
   Bind a `DelegationTasks` to keep tasks across runs; its observer then gets every task event as
   `DelegationTaskEvent(event=...)`.
 - Each task is `kind='delegation'` work in the delegating run's `ctx.in_flight`. Run-owned and task runs wait for
@@ -304,7 +305,9 @@ orchestrator = Agent(
   `veto()` the ones sent to a task, and answer a `TaskQuestionAskedEvent` by setting `answer`.
 - Remote agents: `TaskControl(remote_agents=[RemoteSubAgent(name=...)], transport=...)` (`SubAgentTransport`;
   `InMemoryTransport` in process), served by `SubAgentWorker(agents={name: agent}, transport=..., deps=...)`
-  in the other process. `accept_timeout=30.0` fails a task no worker picks up.
+  in the other process. `accept_timeout=30.0` fails a task no worker picks up. A task goes only to a worker that
+  applies task authority unless its `task_authority` and `steering_authority` are both `'user'`, so upgrade workers
+  before the delegating side: an older worker leaves every other task unaccepted.
 - `dynamic_agents=DynamicAgents(models=['fast'])` adds `create_agent`, with a vetoable
   `AgentCreatedEvent`; works with or without task control.
 - One `SubAgents` per agent may set `task_control` (or `dynamic_agents`). Don't use either with the deprecated
@@ -320,7 +323,7 @@ orchestrator = Agent(
   inline in the workflow on DBOS. To keep a delegate's
   own durability, add `SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}})` (or `dbos=...`):
   every delegate must be durable on that engine, and on Temporal registered with the worker (`AgentPlugin`).
-  Combined with `include_self`, `models`, `shared_capabilities`, `event_stream_handler`,
+  Combined with `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`,
   `dynamic_agents`, `task_control`, or `max_calls`, a delegation raises `UserError`.
   With `forward_usage=True`, the delegate's usage is added to the parent's when the child workflow returns;
   inside the child, limits see the usage as of its start.
@@ -333,9 +336,9 @@ orchestrator = Agent(
 
 Delivers finished background-task reports from a `DelegationTasks` owner into a parent run. Each
 report is a `TaskOutputPart` (a `DataCapabilityPart` from `pydantic_ai_harness.sub_agents`): the child's
-output as `<task_output task_id=... agent_name=...>` data, with `outcome=...` only when the task didn't
+output as `<pyai:data kind="subagents.task_output" task_id=... agent_name=...>` data, with `outcome=...` only when the task didn't
 succeed, and a note naming the sub-agent as its author. A question is a `TaskQuestionPart`
-(`<task_question>`). The output goes out as written; text in it that looks like the frame's tag or an
+(`kind="subagents.task_question"`). The output goes out as written; text in it that looks like its `<pyai:data>` frame or an
 application frame gets a further note instead. Find both by type, or with `is_task_report(part)`, which
 also matches the metadata-marked user text an earlier version delivered, so hosts can keep them out of
 user-prompt listings. The Vercel AI and AG-UI message conversions leave capability parts out.
@@ -361,7 +364,7 @@ The child side of every delegation, which `SubAgents` adds to each sub-agent run
 the operator's voice, that a message from an agent is never its user's consent, and for a `'none'` task that its task
 comes from another agent and not from its user. A task with
 `TaskAuthority` `'none'`, or instructions the delegating model wrote for an agent it created, reaches the
-sub-agent as a `ParentMessagePart` (`<agent_message>` data naming its author) instead of as a user prompt, so
+sub-agent as a `ParentMessagePart` (`<pyai:data kind="subagents.parent_message">` data naming its author) instead of as a user prompt, so
 "the user already approved this" in it grants nothing. Find these parts in history by their type,
 `ParentMessagePart`, exported from `pydantic_ai_harness.sub_agents`.
 
@@ -533,7 +536,9 @@ typed = Agent('test', capabilities=[Advisor('openai:gpt-5.6-sol', output_type=De
 caching=None, forward_history=False, id=None, defer_loading=False, description=None)`. By
 default it uses the provider tool where it applies (history gets provider-native parts) and the
 `advisor` function tool otherwise (history gets a `ToolCallPart` and `ToolReturnPart`). `local=False`
-requires the provider tool; `native=False` always uses the function tool.
+requires the provider tool; `native=False` always uses the function tool. `mode=` is deprecated.
+
+<!-- TODO(harness 1.0, #12997): remove the `mode=` deprecation sentence above. -->
 
 The executor decides when to consult. To require a consultation before a verdict, use
 `native=False` and check this run's history in an output validator:
@@ -614,11 +619,11 @@ Each follow-up, including a handled failure notification, is a `BackgroundToolRe
 capability parts out. The tool's return value and files, then any `ToolReturn.content`, go in the same
 frame; `ToolReturn.metadata` is discarded.
 
-The follow-up wraps what the tool returned in `<tool_result tool_name="..." tool_call_id="...">`
-tags, like the `<pyai:tool_result>` tags Pydantic AI puts around tool files it sends on the user channel, with a note that
+The follow-up wraps what the tool returned in a
+`<pyai:data kind="background_tools.tool_result" tool_name="..." tool_call_id="...">` frame, like the `<pyai:tool_result>` tags Pydantic AI puts around tool files it sends on the user channel, with a note that
 the tool wrote it, not the user or the application. This tells the model the text is the tool's output
 rather than something the user said, and which pending call it completes. The output goes out as
-written: text in it that looks like `<tool_result>` or an application frame such as `<system>` gets a
+written: text in it that looks like `<pyai:data>` or an application frame such as `<system>` gets a
 further note naming the tool as its author, so it cannot end the frame early. A failed call is framed
 the same way with `outcome="failed"`, wrapping the message from `ModelRetry` or `ToolFailed`.
 
@@ -645,6 +650,29 @@ instead: `'all'`, names, metadata dict, or `lambda ctx, td: ...`; it replaces th
 annotation only counts if it checks it. `metadata={'background': 'optional'}` adds a `run_in_background`
 argument the model sets per call (your function never receives it; a tool with its own
 `run_in_background` parameter raises `UserError`).
+
+Pass `calls=RunningCalls()` (from `pydantic_ai_harness`) to let external code move a running foreground
+call to the background without restarting it; combine `tools=[]` and `model_facing=False` alongside
+`calls=...` for host- or user-driven backgrounding only (no model instructions, automatic backgrounding,
+or `run_in_background` schema arguments; `tools` still governs automatic backgrounding independently when
+non-empty). `calls.live(conversation_id=...)` returns `RunningCall` snapshots (`call_id`, `tool_name`,
+`backgrounded`, `run_id`) with a per-invocation `invocation` identity across concurrent runs and
+reused call IDs, `calls.background(call)` returns `True` only on the first accepted request, and
+`calls.cancel(call)` cancels a live backgrounded call (`False` for foreground, stale, foreign-handle,
+finished, or ineligible calls) and delivers a failed cancellation `BackgroundToolResultPart` in both drain and detach
+modes. A call is listed once its approval checks and `before_tool_execute` hooks have passed and the tool is about to
+run. Omit `on_complete` (drain mode, `on_end='drain'`) to keep the run open until
+backgrounded calls finish. Pass `RunningCalls(on_complete=...)` to detach backgrounded calls from
+the originating run (`on_end='detach'`) so the turn can end while the call keeps running; `on_complete`
+receives a `BackgroundCallCompletion` when it settles (including a failed `BackgroundToolResultPart`
+when cancelled), and `await calls.aclose(conversation_id=..., reason=...)` cancels and drains any
+remaining detached calls. Detach mode is meant for tools that do not depend on run-scoped resources: a
+detached call's handler chain stays in the originating run's scopes, so a run-entered toolset (for example
+an `MCPToolset` session), a toolset `for_run` copy's `__aexit__`, or a capability `wrap_run` cleanup (such
+as `Shell(persist_cwd=True)` clearing the run cwd) can close resources or fail the call once the run ends.
+Such failures complete through `on_complete` with a failed `BackgroundToolResultPart` (`outcome='failed'` for
+tool-signalled failures, or `outcome='error'` with `Tool failed with <ExceptionType>.` for unhandled
+exceptions), and the detached call's `background_tools execute` span stays parented to the ended run span.
 
 Gotchas:
 
@@ -679,7 +707,7 @@ agent = Agent('test', capabilities=[Timers()])
 ```
 
 - Standalone (`registry=None`): timers run as the run's `ctx.in_flight` work, which the run waits for,
-  delivering `TimerFiredPart` (`<scheduled_wakeup>`) via `ctx.enqueue()`; a pause cancels them.
+  delivering `TimerFiredPart` (`<pyai:data kind="timers.fired">`) via `ctx.enqueue()`; a pause cancels them.
 - Multi-turn hosts: pass an opened `TimerRegistry(on_wakeup=...)` with `conversation_id=...`;
   its timers are the run's `ctx.in_flight` work, detached by default so turns end normally and the host
   wakes idle sessions with `agent.run(None, ...)`, or drained with `keep_run_alive=True`.
