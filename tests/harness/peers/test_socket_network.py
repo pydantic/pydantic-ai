@@ -192,7 +192,7 @@ class TestLocalSocketPeerNetwork:
         ]
         (part,) = parts
         assert read_peer_message(part) is not None and part.sender == 'alice'
-        assert seen and 'peer_message' in seen[0]
+        assert seen and '<pyai:data kind="peers.message"' in seen[0]
 
     async def test_a_peer_without_an_inbox_refuses_messages(self, network: LocalSocketPeerNetwork) -> None:
         async with network.join(handle='send-only'), network.join(handle='alice') as alice:
