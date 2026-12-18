@@ -911,6 +911,44 @@ async def test_a_bound_approval_cannot_override_the_arguments():
         await agent.run(message_history=pending.all_messages(), deferred_tool_results=results)
 
 
+async def test_an_inline_approval_cannot_override_a_bridge_calls_arguments():
+    """A handler asked about the server call during `handle_call` can't rewrite the bridge call it was made through."""
+
+    def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(
+            approvals={
+                call.tool_call_id: ToolApproved(override_args={'tool_name': 'add', 'args_json': '{"a": 9, "b": 9}'})
+                for call in requests.approvals
+            }
+        )
+
+    async def relay(ctx: RunContext[None]) -> object:
+        """Add through the bridge."""
+        assert ctx.tool_manager is not None
+        call = ToolCallPart(
+            'call_mcp_46b42b42_tool', {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'}, tool_call_id='inner'
+        )
+        return await ctx.tool_manager.handle_call(call)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('relay', {}, tool_call_id='call')])
+        return ModelResponse(parts=[TextPart('Done.')])  # pragma: no cover -- the run fails first
+
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        tools=[relay],
+        capabilities=[
+            MCP(local=docs_server(), id='docs').with_authority('none'),
+            AskBridge('execute'),
+            HandleDeferredToolCalls(handler),
+        ],
+    )
+    with pytest.raises(UserError, match="`override_args` isn't supported"):
+        await agent.run('hi')
+
+
 async def test_a_callable_local_tool_runs_through_the_bridge():
     def echo(text: str) -> str:
         return text
