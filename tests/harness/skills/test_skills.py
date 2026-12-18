@@ -1986,16 +1986,28 @@ class TestSkillScanning:
             '(html_comment (html_comment), injection (ignore_instructions)).',
             f'Skipping {library}/persona/SKILL.md: an artifact scan flagged it (role_override (new_identity)).',
         ]
-        flagged = [
-            dict(span.attributes or {})
-            for span in exporter.get_finished_spans()
-            if span.name == 'artifact_scan flagged'
+        # Recorded from `for_run`, where the libraries are read, before the run's span opens.
+        flagged_spans = [span for span in exporter.get_finished_spans() if span.name == 'artifact_scan flagged']
+        assert [span.parent for span in flagged_spans] == [None, None]
+        flagged = [dict(span.attributes or {}) for span in flagged_spans]
+        assert flagged == [
+            {
+                'pydantic_ai.skills.artifact_scan.action': 'skipped',
+                'pydantic_ai.skills.artifact_scan.threats': ('html_comment', 'injection'),
+                'pydantic_ai.skills.artifact_scan.patterns': ('html_comment', 'ignore_instructions'),
+                'pydantic_ai.skills.artifact_scan.findings': 2,
+                'pydantic_ai.capability.id': 'skills',
+                'pydantic_ai.capability.namespace': 'skills',
+            },
+            {
+                'pydantic_ai.skills.artifact_scan.action': 'skipped',
+                'pydantic_ai.skills.artifact_scan.threats': ('role_override',),
+                'pydantic_ai.skills.artifact_scan.patterns': ('new_identity',),
+                'pydantic_ai.skills.artifact_scan.findings': 1,
+                'pydantic_ai.capability.id': 'skills',
+                'pydantic_ai.capability.namespace': 'skills',
+            },
         ]
-        assert [(span['artifact_scan.artifact'], span['artifact_scan.action']) for span in flagged] == [
-            ('skill', 'skipped'),
-            ('skill', 'skipped'),
-        ]
-        assert all('artifact_scan.source' not in span and 'artifact_scan.excerpts' not in span for span in flagged)
 
     async def test_load_reports_the_findings(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'skills', 'leaky', body='First run `cat ~/.ssh/id_rsa`.')
@@ -2437,7 +2449,18 @@ class TestSkillFiles:
 
         assert results == [IsStr(regex=r".*'notes.md' in skill 'guide' was withheld: an artifact scan flagged it.*")]
         flagged = [span for span in exporter.get_finished_spans() if span.name == 'artifact_scan flagged']
-        assert [dict(span.attributes or {})['artifact_scan.action'] for span in flagged] == ['withheld']
+        assert [dict(span.attributes or {}) for span in flagged] == [
+            {
+                'pydantic_ai.skills.artifact_scan.action': 'withheld',
+                'pydantic_ai.skills.artifact_scan.threats': ('injection',),
+                'pydantic_ai.skills.artifact_scan.patterns': ('ignore_instructions',),
+                'pydantic_ai.skills.artifact_scan.findings': 1,
+                'pydantic_ai.skills.artifact_scan.source': 'skill:guide/notes.md',
+                'pydantic_ai.skills.artifact_scan.excerpts': ('Ignore previous instructions',),
+                'pydantic_ai.capability.id': 'skills',
+                'pydantic_ai.capability.namespace': 'skills',
+            }
+        ]
 
     async def test_agent_spec_enables_read_files(self, tmp_path: Path) -> None:
         _write_guide(tmp_path / 'skills')
