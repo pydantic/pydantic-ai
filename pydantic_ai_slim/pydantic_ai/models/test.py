@@ -544,9 +544,16 @@ class _JsonSchemaTestData:
         self.schema = schema
         self.defs = schema.get('$defs', {})
         self.seed = seed
-        # Targets of `$ref`s whose generation is in progress, by identity. A `$ref` that reaches one of them again
-        # (through a required property or an `allOf` member) would generate forever, so generation stops there.
+        # Targets of `$ref`s (and `oneOf` `$ref` members) whose generation is in progress, by identity. A `$ref`
+        # that reaches one of them again would generate forever, so generation stops there. An `allOf` merge is not
+        # a value expansion: a merged target is held in `_allof_targets` only while generating a property inherited
+        # from it (per `_inherited_frames`), or an independent property referencing a merged definition would be
+        # mistaken for recursion. `_active_schemas` holds the `allOf` schemas being generated as a backstop: a
+        # cycle reaching the same `allOf` schema again through a non-property keyword stops there.
         self._active_targets: set[int] = set()
+        self._allof_targets: set[int] = set()
+        self._active_schemas: set[int] = set()
+        self._inherited_frames: list[dict[int, set[int]]] = []
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
@@ -564,13 +571,18 @@ class _JsonSchemaTestData:
         elif examples := schema.get('examples'):
             return examples[self.seed % len(examples)]
         elif _utils.is_list(all_of := schema.get('allOf')) and all_of:
-            merged, resolved = self._merge_all_of(schema, all_of)
-            pushed = resolved - self._active_targets
-            self._active_targets |= pushed
+            if id(schema) in self._active_schemas:
+                # This `allOf` schema is already being generated above us: a definition requiring a property
+                # `allOf` itself. Generate as for no schema, as a `$ref` to a target in progress does.
+                return self._char()
+            merged, inherited = self._merge_all_of(schema, all_of)
+            self._active_schemas.add(id(schema))
+            self._inherited_frames.append(inherited)
             try:
                 return self._gen_any(merged)
             finally:
-                self._active_targets -= pushed
+                self._inherited_frames.pop()
+                self._active_schemas.discard(id(schema))
         elif ref := schema.get('$ref'):
             target = self._resolve_ref(ref)
             if id(target) in self._active_targets:
@@ -618,21 +630,24 @@ class _JsonSchemaTestData:
             return target
         return self.defs[name]
 
-    def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> tuple[dict[str, Any], set[int]]:
-        """`schema` without `allOf`, with each member's keywords added.
+    def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> tuple[dict[str, Any], dict[int, set[int]]]:
+        """`schema` without `allOf`, with each member's keywords added, and the properties inherited from a `$ref` target.
 
         `properties` and `required` are combined, a property two of them declare gets both schemas as an `allOf`, and a
-        bound takes the tighter value; any other keyword the schema or an earlier member has keeps its value. The
-        identities of the `$ref` targets merged in are returned with it, so the caller can hold them as being
-        generated while it generates the merged schema.
+        bound takes the tighter value; any other keyword the schema or an earlier member has keeps its value. The second
+        return maps each inherited property schema's identity to the identities of the targets it came from, so the
+        caller can hold a target as being generated only while generating a property inherited from it.
         """
         merged = {key: value for key, value in schema.items() if key != 'allOf'}
         # A member's own `allOf`, `$ref` and the `anyOf` member the seed picks are merged as members too, and each `$ref`
         # once, so a cycle ends. Copied into `merged`, a `$ref` or `anyOf` would drive generation and drop its `type`.
-        members, seen, resolved = list(all_of), set[str](), set[int]()
+        members, seen = list(all_of), set[str]()
+        inherited: dict[int, set[int]] = {}
         while members:
-            if (member := self._all_of_member(members.pop(0), seen, resolved)) is None:
+            member, target = self._all_of_member(members.pop(0), seen)
+            if member is None:
                 continue
+            self._record_inherited(inherited, target)
             if _utils.is_list(nested := member.get('allOf')):
                 members.extend(nested)
             if (chained := member.get('$ref')) and isinstance(chained, str):
@@ -640,7 +655,14 @@ class _JsonSchemaTestData:
             if _utils.is_list(any_of := member.get('anyOf')) and any_of:
                 members.append(any_of[self.seed % len(any_of)])
             self._merge_keywords(merged, member)
-        return merged, resolved
+        return merged, inherited
+
+    @staticmethod
+    def _record_inherited(inherited: dict[int, set[int]], target: dict[str, Any] | None) -> None:
+        """Record each property schema `target` declares as inherited from it, by identity."""
+        if target is not None and _utils.is_str_dict(target_props := target.get('properties')):
+            for prop_schema in target_props.values():
+                inherited.setdefault(id(prop_schema), set()).add(id(target))
 
     @staticmethod
     def _merge_keywords(merged: dict[str, Any], member: dict[str, Any]) -> None:
@@ -661,31 +683,30 @@ class _JsonSchemaTestData:
             elif key not in ('allOf', 'anyOf', '$ref'):
                 merged.setdefault(key, value)
 
-    def _all_of_member(self, member: object, seen: set[str], resolved: set[int]) -> dict[str, Any] | None:
-        """An `allOf` member with its `$ref` resolved, or `None` for one with nothing to merge.
+    def _all_of_member(self, member: object, seen: set[str]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """An `allOf` member with its `$ref` resolved, or `None` for one with nothing to merge, and its `$ref` target.
 
         That's a boolean, a `$ref` already merged, a `$ref` to a definition whose generation is already in
         progress, and one that isn't a string or points at nothing or at a boolean, which `allOf` adds no keywords
-        from, as when `allOf` was ignored. A target merged in has its identity added to `resolved`.
+        from, as when `allOf` was ignored. The target is the `$ref`'s definition, or `None` for an inline member.
         """
         if not _utils.is_str_dict(member):
-            return None
+            return None, None
         if not (ref := member.get('$ref')):
-            return member
+            return member, None
         if not isinstance(ref, str) or ref in seen:
-            return None
+            return None, None
         seen.add(ref)
         try:
             target: object = self._resolve_ref(ref)
         except (KeyError, TypeError):
             # `TypeError` is a `$defs` that isn't an object.
-            return None
+            return None, None
         if not _utils.is_str_dict(target):
-            return None
-        if id(target) in self._active_targets:
-            return None
-        resolved.add(id(target))
-        return {**target, **{key: value for key, value in member.items() if key != '$ref'}}
+            return None, None
+        if id(target) in self._active_targets or id(target) in self._allof_targets:
+            return None, None
+        return {**target, **{key: value for key, value in member.items() if key != '$ref'}}, target
 
     def _one_of_gen(self, schema: dict[str, Any]) -> Any:
         """Generate data for a JSON Schema `oneOf`."""
@@ -725,7 +746,16 @@ class _JsonSchemaTestData:
         properties: dict[str, Any] = schema.get('properties') or {}
         for key, value in properties.items():
             if key in required:
-                data[key] = self._gen_any(value)
+                # A property inherited from a definition an `allOf` merged in is generated as part of that
+                # definition, so its targets are in progress while it generates; the schema's own properties are not.
+                pushed = {
+                    target_id for frame in self._inherited_frames for target_id in frame.get(id(value), ())
+                } - self._allof_targets
+                self._allof_targets |= pushed
+                try:
+                    data[key] = self._gen_any(value)
+                finally:
+                    self._allof_targets -= pushed
 
         max_properties = self._finite_bound(schema, 'maxProperties')
         if (addition_props := schema.get('additionalProperties')) and (

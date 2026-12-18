@@ -824,6 +824,55 @@ def test_json_schema_test_data_self_referencing_all_of_terminates(ref: str) -> N
     assert _JsonSchemaTestData(schema).generate() == {'v': {'p': 'a'}}
 
 
+def test_json_schema_test_data_all_of_reuse_is_not_recursion() -> None:
+    """A definition merged by a root `allOf` still generates for an independent property referencing it.
+
+    Merging a definition's keywords into the root is not generating that definition as a value, so a property
+    whose `$ref` (or own `allOf`) points at the same definition generates it once, as generation did before
+    the cycle bound.
+    """
+    schema = {
+        'type': 'object',
+        'allOf': [{'$ref': '#/$defs/Base'}],
+        'properties': {
+            'child': {'$ref': '#/$defs/Base'},
+            'other': {'allOf': [{'$ref': '#/$defs/Base'}]},
+        },
+        'required': ['child', 'other'],
+        '$defs': {
+            'Base': {
+                'type': 'object',
+                'properties': {'id': {'type': 'integer'}},
+                'required': ['id'],
+            }
+        },
+    }
+
+    assert _JsonSchemaTestData(schema).generate() == {'id': 0, 'child': {'id': 0}, 'other': {'id': 0}}
+
+
+def test_json_schema_test_data_all_of_cycle_through_items_terminates() -> None:
+    """A definition whose `items` are `allOf` itself generates a value instead of recursing forever.
+
+    The cycle reaches the same `items` schema again through a non-property keyword, which no inherited
+    property tracks, so generation stops where it would re-enter that schema.
+    """
+    schema = {
+        'type': 'object',
+        'properties': {'v': {'allOf': [{'$ref': '#/$defs/A'}]}},
+        'required': ['v'],
+        '$defs': {
+            'A': {
+                'type': 'array',
+                'items': {'allOf': [{'$ref': '#/$defs/A'}]},
+                'minItems': 1,
+            }
+        },
+    }
+
+    assert _JsonSchemaTestData(schema).generate() == {'v': [['a']]}
+
+
 def test_json_schema_test_data_nested_all_of_in_referenced_definition() -> None:
     """An `allOf` member that is a `$ref` to a definition with its own `allOf` merges the nested members too."""
     schema = {

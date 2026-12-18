@@ -199,6 +199,20 @@ def percent_decode_json_pointer_token(token: str) -> str:
         return _unescape_json_pointer_token(token)
 
 
+def _array_index(token: str, length: int) -> int | None:
+    """The index `token` names in an array of `length`, if it is a canonical RFC 6901 array index.
+
+    Canonical means ASCII digits with no leading zero, as `str(index)` writes it. Testing membership in
+    `map(str, range(length))` instead would build or scan a string per element; a `$ref` into a large array
+    resolves in time independent of the array. The length check runs before `int()` so a token of thousands
+    of digits names nothing instead of hitting `int()`'s conversion limit.
+    """
+    if not token.isascii() or not token.isdigit() or len(token) > len(str(length)):
+        return None
+    index = int(token)
+    return index if index < length and str(index) == token else None
+
+
 def _json_pointer_path(ref: str) -> str:
     """The dotted path an error names for a local JSON pointer, with its `~1` and `~0` escapes decoded."""
     return '.'.join(_unescape_json_pointer_token(token) for token in ref.split('/')[1:])
@@ -220,11 +234,13 @@ def resolve_json_pointer(schema: JsonSchema, ref: str, *, as_written: bool = Fal
                 token = percent_decode_json_pointer_token(raw_token)
             node = node.get(token)
         elif isinstance(node, list) and (
-            token in (indices := list(map(str, range(len(node)))))
-            or (not as_written and (token := percent_decode_json_pointer_token(raw_token)) in indices)
+            (index := _array_index(token, len(node))) is not None
+            or (
+                not as_written
+                and (index := _array_index(percent_decode_json_pointer_token(raw_token), len(node))) is not None
+            )
         ):
-            # An RFC 6901 array index is written in canonical decimal: ASCII digits, no leading zero.
-            node = node[int(token)]
+            node = node[index]
         else:
             node = None
     return node if isinstance(node, dict) else None
