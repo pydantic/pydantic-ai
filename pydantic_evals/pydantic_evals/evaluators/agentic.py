@@ -4,14 +4,16 @@ These evaluators compare the tool-call trajectory captured in OpenTelemetry
 spans against expectations. They are deterministic and require no LLM calls,
 so they are cheap to run and produce the same score for the same trace.
 
-All of the evaluators in this module ([`ToolCorrectness`][pydantic_evals.evaluators.ToolCorrectness],
+The evaluators in this module ([`ToolCorrectness`][pydantic_evals.evaluators.ToolCorrectness],
 [`TrajectoryMatch`][pydantic_evals.evaluators.TrajectoryMatch],
 [`ArgumentCorrectness`][pydantic_evals.evaluators.ArgumentCorrectness],
-[`MaxToolCalls`][pydantic_evals.evaluators.MaxToolCalls], and
-[`MaxModelRequests`][pydantic_evals.evaluators.MaxModelRequests]) read from
+[`MaxToolCalls`][pydantic_evals.evaluators.MaxToolCalls]) read from
 `ctx.span_tree` and gracefully degrade to a failing
 [`EvaluationReason`][pydantic_evals.evaluators.EvaluationReason] if spans were
 not captured (e.g. Logfire isn't configured).
+[`MaxModelRequests`][pydantic_evals.evaluators.MaxModelRequests] is the exception: when the
+`requests` metric is available in `ctx.metrics`, it evaluates that metric alone
+and does not need the span tree.
 
 !!! note "Locally-executed tools only"
     These evaluators only see tools whose execution produces a local span
@@ -87,6 +89,8 @@ _TOOL_DEFERRAL_NAME_ATTR = 'pydantic_ai.tool.deferral.name'
 # `_task_run.extract_span_tree_metrics` uses to count the `requests` metric
 _GEN_AI_REQUEST_MODEL_ATTR = 'gen_ai.request.model'
 _GEN_AI_OPERATION_NAME_ATTR = 'gen_ai.operation.name'
+# every instrumentation version sets this `gen_ai.operation.name` on the agent run span
+_INVOKE_AGENT_OPERATION = 'invoke_agent'
 
 
 @dataclass(frozen=True)
@@ -180,6 +184,22 @@ def _count_model_requests(span_tree: SpanTree) -> int:
 
 
 _NO_SPAN_TREE_REASON = 'No span tree available — ensure logfire/instrumentation is configured.'
+_NO_AGENT_SPAN_REASON = 'No agent run span in the span tree — ensure the agent is instrumented.'
+
+
+def _agent_span_tree_error(ctx: EvaluatorContext[object, object, object]) -> str | None:
+    """Return the failure reason when `ctx` has no span tree that observed an agent run, else `None`.
+
+    A span tree with no agent run span means the agent was not instrumented, so an empty tool-call or
+    model-request count is a missing observation rather than a measured zero.
+    """
+    try:
+        span_tree = ctx.span_tree
+    except SpanTreeRecordingError:
+        return _NO_SPAN_TREE_REASON
+    if not span_tree.any({'has_attributes': {_GEN_AI_OPERATION_NAME_ATTR: _INVOKE_AGENT_OPERATION}}):
+        return _NO_AGENT_SPAN_REASON
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -220,10 +240,9 @@ class ToolCorrectness(Evaluator[object, object, object]):
         return self.evaluation_name if isinstance(self.evaluation_name, str) else self.get_serialization_name()
 
     def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
-        try:
-            span_tree = ctx.span_tree
-        except SpanTreeRecordingError:
-            return EvaluationReason(value=False, reason=_NO_SPAN_TREE_REASON)
+        if (error := _agent_span_tree_error(ctx)) is not None:
+            return EvaluationReason(value=False, reason=error)
+        span_tree = ctx.span_tree
 
         actual = Counter(call.name for call in _extract_tool_calls(span_tree, include_failed=self.include_failed))
         expected = Counter(self.expected_tools)
@@ -322,10 +341,9 @@ class TrajectoryMatch(Evaluator[object, object, object]):
         return self.evaluation_name if isinstance(self.evaluation_name, str) else self.get_serialization_name()
 
     def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
-        try:
-            span_tree = ctx.span_tree
-        except SpanTreeRecordingError:
-            return EvaluationReason(value=0.0, reason=_NO_SPAN_TREE_REASON)
+        if (error := _agent_span_tree_error(ctx)) is not None:
+            return EvaluationReason(value=0.0, reason=error)
+        span_tree = ctx.span_tree
 
         actual = [call.name for call in _extract_tool_calls(span_tree, include_failed=self.include_failed)]
         expected = list(self.expected_trajectory)
@@ -454,16 +472,20 @@ class ArgumentCorrectness(Evaluator[object, object, object]):
 
         try:
             actual_args = json.loads(selected.arguments)
-        except json.JSONDecodeError as e:
+        except (ValueError, RecursionError) as e:  # also integers past the digit limit, and deeply nested JSON
             return EvaluationReason(
                 value=False,
                 reason=f'Tool {self.tool_name!r} arguments could not be parsed as JSON: {e}',
             )
 
         if not isinstance(actual_args, dict):
+            try:
+                args_repr = repr(actual_args)
+            except RecursionError:  # from Python 3.14, `json.loads` can parse deeper than `repr` can print
+                args_repr = 'a JSON array nested too deeply to display'
             return EvaluationReason(
                 value=False,
-                reason=f'Tool {self.tool_name!r} arguments are not a JSON object: {actual_args!r}',
+                reason=f'Tool {self.tool_name!r} arguments are not a JSON object: {args_repr}',
             )
 
         diffs = _diff_arguments(cast(dict[str, Any], actual_args), self.expected_arguments, self.match_mode)
@@ -530,10 +552,9 @@ class MaxToolCalls(Evaluator[object, object, object]):
         return self.evaluation_name if isinstance(self.evaluation_name, str) else self.get_serialization_name()
 
     def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
-        try:
-            span_tree = ctx.span_tree
-        except SpanTreeRecordingError:
-            return EvaluationReason(value=False, reason=_NO_SPAN_TREE_REASON)
+        if (error := _agent_span_tree_error(ctx)) is not None:
+            return EvaluationReason(value=False, reason=error)
+        span_tree = ctx.span_tree
 
         tool_count = _count_tool_calls(span_tree, include_failed=self.include_failed)
         return EvaluationReason(
@@ -549,6 +570,10 @@ class MaxModelRequests(Evaluator[object, object, object]):
     Prefers the `requests` value from `ctx.metrics` when available, otherwise
     counts LLM request spans in the span tree directly (both use the same
     criteria, so the two sources agree whenever both are populated).
+    The metrics-first path also works when no span tree was captured, e.g. when
+    the task records requests with `increment_eval_metric('requests', ...)`
+    without instrumentation: the metric alone decides the verdict, so this
+    evaluator (unlike the others in this module) does not require the span tree.
 
     Args:
         max_requests: Maximum allowed model requests.
@@ -564,16 +589,14 @@ class MaxModelRequests(Evaluator[object, object, object]):
         return self.evaluation_name if isinstance(self.evaluation_name, str) else self.get_serialization_name()
 
     def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
-        try:
-            span_tree = ctx.span_tree
-        except SpanTreeRecordingError:
-            return EvaluationReason(value=False, reason=_NO_SPAN_TREE_REASON)
-
         metric = ctx.metrics.get('requests')
         if isinstance(metric, int | float):
             request_count = int(metric)
             source = "ctx.metrics['requests']"
         else:
+            if (error := _agent_span_tree_error(ctx)) is not None:
+                return EvaluationReason(value=False, reason=error)
+            span_tree = ctx.span_tree
             request_count = _count_model_requests(span_tree)
             source = 'span tree'
         return EvaluationReason(

@@ -7,21 +7,32 @@ state for the pending message queue, not part of the wire-serializable message h
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, SupportsIndex, TypeAlias
+from collections.abc import Callable, Generator, Iterable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, TypeAlias, TypeGuard, TypeVar, cast
 
+from pydantic import Discriminator, Field
+
+from ._appended_messages import append_to_history
 from ._capability_parts import operator_voice_lookalike
 from ._framing import resembles_frame
-from ._utils import fill_run_metadata
+from ._utils import fill_run_metadata, is_str_dict
 from ._uuid import uuid7
-from .exceptions import UserError
+from .exceptions import ModelRetry, UserError
 from .messages import (
+    _TOOL_KINDS,  # pyright: ignore[reportPrivateUsage]
     Authority,
+    BinaryContent,
+    CapabilityEvent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
     CompactionPart,
+    CustomEvent,
+    DataCapabilityPart,
     EnqueuedMessagesEvent,
     InstructionBaselinePart,
     InstructionDeltaPart,
@@ -62,6 +73,17 @@ PendingMessagePriority: TypeAlias = Literal['asap', 'when_idle']
     more request.
 - `'when_idle'`: Delivered only when the agent would otherwise terminate, after
     any `'asap'` messages. Doesn't interrupt in-flight work.
+"""
+
+PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
+"""Where a pending message lands when it's delivered into the request being prepared.
+
+- `'append'`: after what the history already holds: as its own messages, or, for content enqueued during a tool
+    call, right after that call's [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart].
+- `'before_prompt'`: inside the request being sent, right before its
+    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], so context the model should read first comes before the
+    user's question. When that request holds no user prompt, it lands as `'append'` would put it. Only for
+    [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] kinds.
 """
 
 QueueChangeMethod: TypeAlias = Literal['dequeue', 'set_enqueue_priority']
@@ -224,9 +246,10 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
     An allowlist, so a part type added later is refused until it's decided how it reads below the application's voice: a
     capability part is lowered when it's stamped, a system prompt becomes an instruction at `ceiling`, user text at
     `'none'` becomes data, retry feedback becomes the capability's own text (user text at `'user'`, data at `'none'`),
-    and a plain tool return is tool output whatever its sender. Anything else is refused, such as the framework's
-    records of the run's own state, which the model reads in the application's voice, a summary standing in for earlier
-    history, a typed tool return the framework acts on, and speech below `'user'`.
+    and a plain tool return is tool output whatever its sender (as are the fields of a typed one a hook received that
+    its kind declares no shape for, which `hold_added_messages` lets through). Anything else is refused, such as the
+    framework's records of the run's own state, which the model reads in the application's voice, a summary standing in
+    for earlier history, a typed tool return the framework acts on, and speech below `'user'`.
     """
     if ceiling == 'operator':
         return part
@@ -259,7 +282,7 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
             return part
         case SpeechPart() if ceiling == 'user':
             return part
-        case ToolReturnPart() if type(part) is ToolReturnPart:
+        case ToolReturnPart() if type(part) is ToolReturnPart and not _is_legacy_discovery(part):
             return part
         case _:
             raise UserError(
@@ -323,6 +346,13 @@ class PendingMessage:
     [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] emitted when the messages
     are delivered, and returned by [`enqueue`][pydantic_ai.tools.RunContext.enqueue]."""
 
+    placement: PendingMessagePlacement = 'append'
+    """Where these messages land in the request they're delivered into:
+
+    - `'append'`: after what the history already holds.
+    - `'before_prompt'`: right before the user prompt in the request being sent, when it holds one.
+    """
+
     _tool_call: tuple[str, int] | None = field(default=None, repr=False, compare=False)
     """The `tool_call_id` and run step of the tool call whose result this content goes next to, if any.
 
@@ -338,6 +368,7 @@ class PendingMessage:
         cls,
         *content: EnqueueContent,
         priority: PendingMessagePriority = 'asap',
+        placement: PendingMessagePlacement = 'append',
         _tool_call: tuple[str, int] | None = None,
     ) -> PendingMessage | None:
         """Build a `PendingMessage` from `enqueue` arguments, or `None` when there's nothing to send.
@@ -349,7 +380,8 @@ class PendingMessage:
         Raises:
             UserError: If the assembled messages don't end in a
                 [`ModelRequest`][pydantic_ai.messages.ModelRequest] — e.g. a lone `ModelResponse` —
-                since the agent needs a request to respond to.
+                since the agent needs a request to respond to, or if content placed `'before_prompt'`
+                is anything but data capability parts.
         """
         messages = _build_enqueue_messages(content)
         if not messages:
@@ -359,9 +391,35 @@ class PendingMessage:
                 'Enqueued content must end with a `ModelRequest` (or user content / `ModelRequestPart` '
                 'items that form one), so the agent has a request to respond to.'
             )
-        if priority != 'asap' or any(isinstance(item, ModelRequest | ModelResponse) for item in content):
+        complete_messages = any(isinstance(item, ModelRequest | ModelResponse) for item in content)
+        if placement == 'before_prompt':
+            _check_before_prompt(messages, complete_messages=complete_messages)
+        if priority != 'asap' or complete_messages:
             _tool_call = None
-        return cls(messages=messages, priority=priority, _tool_call=_tool_call)
+        return cls(messages=messages, priority=priority, placement=placement, _tool_call=_tool_call)
+
+
+def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages: bool) -> None:
+    """Raise unless `messages` is content that can go before the user's prompt: data capability parts.
+
+    Instructions and system prompts are left out: on a model with sealed system blocks, a request's own system
+    prompts are sent after the user's words on purpose (`_system_prompts_after_user_words`), so they stay with
+    `'append'`. So is plain user content, which ahead of the user's own prompt would read as the user speaking.
+    """
+    if complete_messages:
+        raise UserError(
+            "`placement='before_prompt'` puts the content inside the request being sent, so enqueue "
+            '`DataCapabilityPart`s, not a complete `ModelRequest` or `ModelResponse`.'
+        )
+    for message in messages:
+        assert isinstance(message, ModelRequest)  # Parts and user content always build one request.
+        for part in message.parts:
+            if not isinstance(part, DataCapabilityPart):
+                raise UserError(
+                    "`placement='before_prompt'` is for data the model reads before the user's question: a "
+                    f'`DataCapabilityPart` kind, not `{type(part).__name__}`. Instructions, system prompts and '
+                    "user content keep the default `placement='append'`."
+                )
 
 
 CapabilityLoadRecord: TypeAlias = CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart
@@ -381,11 +439,15 @@ class PendingMessageQueue(list[PendingMessage]):
         self._capability_loads: list[CapabilityLoadRecord] = list(capability_loads)
         self._closed = False
         self._lock = threading.Lock()
-        # The request tool-call content was last put into, as `(request it replaced first, current copy)`, and
-        # the last part put next to each call's return in it, so a later delivery in the same step puts that
-        # call's content after it.
+        self._on_append: list[Callable[[], None]] = []
+        # The request content was last put into, as `(request it replaced first, current copy)`, and the last part
+        # put next to each call's return and before the prompt in it, so a later delivery in the same step puts its
+        # content after those.
         self._spliced_request: tuple[ModelRequest, ModelRequest] | None = None
         self._last_delivered_for_call: dict[str, ModelRequestPart] = {}
+        self._last_delivered_before_prompt: ModelRequestPart | None = None
+        # The `(run step, call position)` of content a durable run queued for a tool call, by `enqueue_id`.
+        self._call_order: dict[str, tuple[int, int]] = {}
 
     def __reduce_ex__(
         self, protocol: SupportsIndex
@@ -397,6 +459,47 @@ class PendingMessageQueue(list[PendingMessage]):
             if self._closed:
                 raise UserError('`enqueue` is not available because the agent run has ended.')
             super().append(pending)
+            listeners = list(self._on_append)
+        for listener in listeners:
+            listener()
+
+    @contextmanager
+    def watch_append(self, callback: Callable[[], None]) -> Generator[None]:
+        """Call `callback` whenever a message is appended while this context is open."""
+        with self._lock:
+            self._on_append.append(callback)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._on_append.remove(callback)
+
+    def append_in_call_order(self, pending: PendingMessage, call_order: tuple[int, int]) -> None:
+        """Queue content a durable run queued for a tool call, in call order among the step's other calls' content.
+
+        The content is what the call's durable unit carried, or what was enqueued for the call from the run's own
+        context, such as by an `after_tool_execute` hook. Parallel tool calls' units complete in an order a replay
+        doesn't reproduce, so the content goes before the first content already queued for a later call of the same
+        step, which `call_order` (the run step and the call's position in its model response) identifies, and so
+        before anything queued after that content. Content for the same call keeps the order it was queued in, which
+        doesn't depend on timing: the unit's carried content, then what a hook enqueued once the unit completed.
+        Other queued content keeps its place.
+        """
+        with self._lock:
+            if self._closed:
+                raise UserError('`enqueue` is not available because the agent run has ended.')
+            index = next(
+                (
+                    index
+                    for index, queued in enumerate(self)
+                    if (earlier := self._call_order.get(queued.enqueue_id)) is not None
+                    and earlier[0] == call_order[0]
+                    and earlier[1] > call_order[1]
+                ),
+                len(self),
+            )
+            super().insert(index, pending)
+            self._call_order[pending.enqueue_id] = call_order
 
     def pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
         with self._lock:
@@ -472,10 +575,20 @@ class PendingMessageQueue(list[PendingMessage]):
             self._closed = True
 
     def request_in_history(self, request: ModelRequest) -> ModelRequest:
-        """The copy in history of `request`, if tool-call content was put into it, else `request` itself."""
+        """The copy in history of `request`, if enqueued content was put into it, else `request` itself."""
         if self._spliced_request is not None and self._spliced_request[0] is request:
             return self._spliced_request[1]
         return request
+
+    def release_when_idle(self) -> None:
+        """Deliver the queued `'when_idle'` content with the next request, as the run would otherwise have ended.
+
+        Used when a validated output is refused because content was pending (see `end_strategy`): that content then
+        reaches the model before it gives its output again, whatever its priority. Content keeps its queue order.
+        """
+        with self._lock:
+            for pending in self:
+                pending.priority = 'asap'
 
     def _pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
         selected = [pending for pending in self if pending.priority == priority]
@@ -501,13 +614,130 @@ def set_pending_priority(messages: list[PendingMessage], enqueue_id: str, priori
     return False
 
 
+@dataclass
+class UnitSideEffects:
+    """What code inside a durable unit enqueued and emitted, carried in the unit's recorded result.
+
+    A durable unit's recorded result is replayed on recovery (DBOS), cache hit (Prefect), or across the
+    activity boundary (Temporal) without re-running its code. So messages can't reach the run while the unit
+    runs: they're recorded here, and the container queues them when it gets the result, on the first run and on
+    every replay alike. Events are recorded too, and the container emits them when it gets the result, except
+    those of a body that ran in the container's process, which delivered them live (see `execution_id`).
+    """
+
+    enqueued: list[PendingMessage] = field(default_factory=list[PendingMessage])
+    """Messages from `ctx.enqueue()`, in the order they were enqueued."""
+
+    emitted: list[Annotated[CustomEvent | CapabilityEvent, Discriminator('event_kind')]] = field(
+        default_factory=list[CustomEvent | CapabilityEvent]
+    )
+    """Events from `ctx.emit()`, in the order they were emitted."""
+
+    events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True
+    """Whether `emit` checked each event against its emitter and stamped its capability inside the unit.
+
+    A unit whose context was rebuilt outside the run can't, so the container does it when it emits them.
+    """
+
+    execution_id: str = field(default_factory=lambda: str(uuid7()), compare=False)
+    """The execution of the unit's body that recorded these.
+
+    A body that runs in the container's own process delivers its events live, as outside durable execution, and
+    the container skips emitting them again for the execution it saw run (see `unit_bodies_run_here`). A replayed
+    result names an execution that didn't run here, so its events are emitted from the recording.
+    """
+
+    def __bool__(self) -> bool:
+        return bool(self.enqueued or self.emitted)
+
+
+RecordedSideEffects: TypeAlias = Annotated[UnitSideEffects | None, Field(exclude_if=lambda effects: effects is None)]
+"""What a durable unit's body enqueued and emitted, as a field of its recorded result.
+
+Left out of the payload when there are none, so such results journal as they did before the field existed,
+and payloads recorded before it existed load as having none.
+"""
+
+
+@dataclass
+class _UnitRecording:
+    effects: UnitSideEffects
+    open: bool = True
+
+
+_UNIT_RECORDING: ContextVar[_UnitRecording | None] = ContextVar('pydantic_ai.unit_recording', default=None)
+
+
+@contextmanager
+def recording_unit_side_effects() -> Generator[UnitSideEffects]:
+    """Record what the durable unit body running inside this scope enqueues and emits, for its recorded result.
+
+    The recording closes when the body returns. A task the body started without awaiting it keeps a copy of
+    this scope, but what it enqueues or emits later can't reach a result that's already recorded, so it's
+    refused as in a unit that doesn't carry side effects rather than silently dropped.
+    """
+    recording = _UnitRecording(UnitSideEffects())
+    # Restored with `set` rather than `reset`: a Temporal workflow torn down while the body is suspended, such as
+    # a cancelled tool-call child workflow, closes the body's coroutine (`GeneratorExit`) in a different `Context`,
+    # where `ContextVar.reset` raises `ValueError: ... created in a different Context`.
+    previous = _UNIT_RECORDING.get()
+    _UNIT_RECORDING.set(recording)
+    try:
+        yield recording.effects
+    finally:
+        recording.open = False
+        _UNIT_RECORDING.set(previous)
+
+
+def recorded_unit_side_effects() -> UnitSideEffects | None:
+    """The side effects the durable unit running now records in its result, or `None` outside such a unit."""
+    recording = _UNIT_RECORDING.get()
+    return recording.effects if recording is not None and recording.open else None
+
+
+_UNIT_BODIES_RUN_HERE: ContextVar[set[str] | None] = ContextVar('pydantic_ai.unit_bodies_run_here', default=None)
+
+
+@contextmanager
+def unit_bodies_run_here() -> Generator[set[str]]:
+    """Collect, around a call to a durable unit, the executions of its body that ran in this process and context.
+
+    Only a body the engine runs where it can see this scope, such as a DBOS step or a Prefect task, adds itself;
+    a replayed result, a cache hit, or a body that runs on another worker, like a Temporal activity, doesn't.
+    """
+    run_here: set[str] = set()
+    token = _UNIT_BODIES_RUN_HERE.set(run_here)
+    try:
+        yield run_here
+    finally:
+        _UNIT_BODIES_RUN_HERE.reset(token)
+
+
+def delivers_unit_events_live() -> bool:
+    """Whether the durable unit body running now runs where its container waits, so it delivers its events live.
+
+    When it does, the body's execution is marked as run here, so the container doesn't emit its recorded events
+    again. Otherwise the events are only recorded, and the container emits them when it gets the result.
+    """
+    effects = recorded_unit_side_effects()
+    run_here = _UNIT_BODIES_RUN_HERE.get()
+    if effects is None or run_here is None:
+        return False
+    run_here.add(effects.execution_id)
+    return True
+
+
 class EnqueueGuard(list[PendingMessage]):
-    """Replaces `ctx.pending_messages` inside a durable unit, where enqueueing can't be supported.
+    """Replaces `ctx.pending_messages` inside a durable unit, where the run's queue can't be reached.
 
     A durable unit's recorded output is replayed on recovery (DBOS), cache hit (Prefect), or
-    across the activity boundary (Temporal) without re-running the code, so messages enqueued
-    inside it would be silently dropped; enqueueing raises an explanatory `UserError` instead.
-    `RunContext.dequeue` and `RunContext.set_enqueue_priority` raise `change_error` for the same reason.
+    across the activity boundary (Temporal) without re-running the code. A unit whose result
+    carries its side effects records an enqueued message in its
+    [`UnitSideEffects`][pydantic_ai._enqueue.UnitSideEffects], so the container queues it on
+    every replay. In any other unit the message would be silently dropped, so enqueueing raises
+    an explanatory `UserError` instead. `RunContext.dequeue` and `RunContext.set_enqueue_priority`
+    raise `change_error`, since the change would be lost on replay, and `RunContext.in_flight` raises
+    `in_flight_error`.
     """
 
     def __init__(self, unit_noun: str, container_noun: str):
@@ -517,18 +747,29 @@ class EnqueueGuard(list[PendingMessage]):
         self._container_noun = container_noun
 
     def append(self, pending: PendingMessage) -> None:
-        raise self._error('enqueue', 'the enqueued messages would be dropped', 'Enqueue messages')
+        if (effects := recorded_unit_side_effects()) is None:
+            raise self._error('`ctx.enqueue()`', 'the enqueued messages would be dropped', 'Enqueue messages')
+        effects.enqueued.append(pending)
 
     def change_error(self, method: QueueChangeMethod) -> UserError:
         """The error for `ctx.<method>()`, a change to a queued message, inside the durable unit."""
-        return self._error(method, 'the change to the queued message would be lost', 'Change queued messages')
-
-    def _error(self, method: str, consequence: str, advice: str) -> UserError:
-        return UserError(
-            f'`ctx.{method}()` is not supported inside a durable {self._unit_noun}: the durable runtime replays '
-            f"the {self._unit_noun}'s recorded result without re-running your code, so {consequence}. "
-            f'{advice} from {self._container_noun}-level code instead.'
+        return self._error(
+            f'`ctx.{method}()`', 'the change to the queued message would be lost', 'Change queued messages'
         )
+
+    def in_flight_error(self) -> UserError:
+        """The error for `ctx.in_flight` inside the durable unit."""
+        # No advice to move it to workflow-level code: some engines, like AWS Lambda, refuse it there too.
+        return self._error('`ctx.in_flight`', 'work it started or registered would be lost')
+
+    def _error(self, usage: str, consequence: str, advice: str | None = None) -> UserError:
+        message = (
+            f'{usage} is not supported inside a durable {self._unit_noun}: the durable runtime replays '
+            f"the {self._unit_noun}'s recorded result without re-running your code, so {consequence}."
+        )
+        if advice is not None:
+            message += f' {advice} from {self._container_noun}-level code instead.'
+        return UserError(message)
 
 
 def stamped_messages(
@@ -571,6 +812,22 @@ def _splice_anchor(target: ModelRequest, tool_call_id: str, queue: PendingMessag
     return next(part for part in target.parts if isinstance(part, ToolReturnPart) and part.tool_call_id == tool_call_id)
 
 
+def _before_prompt_index(target: ModelRequest, original: ModelRequest, queue: PendingMessageQueue) -> int | None:
+    """The index in `target` that content placed before the prompt goes at, or `None` when `target` holds no prompt.
+
+    The prompt is the first [`UserPromptPart`][pydantic_ai.messages.UserPromptPart] the request held before this
+    step's deliveries into it (`original`), so user text a tool enqueued next to its result never counts as one.
+    Content goes right after what an earlier delivery in this step put before the prompt, so deliveries keep their
+    order, as long as something still follows it, or else right before the prompt.
+    """
+    delivered = queue._last_delivered_before_prompt  # pyright: ignore[reportPrivateUsage]
+    for index, part in enumerate(target.parts):
+        if part is delivered and index + 1 < len(target.parts):
+            return index + 1
+    prompt = next((part for part in original.parts if isinstance(part, UserPromptPart)), None)
+    return next((index for index, part in enumerate(target.parts) if part is prompt), None)
+
+
 def resumes_suspended_response(request_context: ModelRequestContext) -> bool:
     """Whether the request re-sends a history ending in a suspended response, to resume it.
 
@@ -583,85 +840,465 @@ def resumes_suspended_response(request_context: ModelRequestContext) -> bool:
 def deliver_asap_messages(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
     """Deliver the queued `'asap'` messages into the request being prepared.
 
-    Content tied to a tool call (see `PendingMessage._tool_call`) goes into the request that carries that call's [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart],
-    right after it, when that request ends the history: several deliveries for the same call keep their
-    enqueue order, whatever other calls' content arrives in between. Everything else is appended as its own
-    messages, and so is anything drained after it, so content never lands ahead of what was enqueued first.
-    Either way it lands in both `request_context.messages` (so the model sees it this step) and `ctx.messages`
-    (so it persists in the agent's message history). The request the content went into is replaced by a copy,
-    which `PendingMessageQueue.request_in_history` finds.
+    Content placed `'before_prompt'` goes into the request being sent, which ends the history, right before its
+    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], when it holds one. Content tied to a tool call (see
+    `PendingMessage._tool_call`) goes into that request when it carries that call's
+    [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart], right after it. Several deliveries to the same place keep
+    their enqueue order, whatever other content arrives in between. Everything else is appended as its own
+    messages, and so is tool-call content drained after it, so that content never lands ahead of what was enqueued
+    first. Either way it lands in both `request_context.messages` (so the model sees it this step) and `ctx.messages`
+    (so it persists in the agent's message history). The request the content went into is replaced by a copy, which
+    `PendingMessageQueue.request_in_history` finds.
 
     One [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] is emitted per drained
     [`enqueue`][pydantic_ai.tools.RunContext.enqueue] call, in the order the content lands in history,
     describing it exactly as delivered. A UI adapter streams them in that order and its client loads them
     back in that order, so the client's history renders like the server's.
     """
-    drained = run_queue(ctx).pop_priority('asap')
+    queue = run_queue(ctx)
+    drained = queue.pop_priority('asap')
     if not drained:
         return request_context
 
-    # Only the request about to be sent, so content arriving later (say, from a task the tool started)
-    # never rewrites history the model has already seen. It's replaced rather than mutated, since
-    # instrumentation caches each message's serialized form, so it must be in both lists to be found again.
-    target = ctx.messages[-1] if ctx.messages else None
+    target = _delivery_target(ctx, request_context, queue)
     answered_calls: set[str] = set()
-    if isinstance(target, ModelRequest) and any(message is target for message in request_context.messages):
-        answered_calls = {part.tool_call_id for part in target.parts if isinstance(part, ToolReturnPart)}
+    prompt_index: int | None = None
+    if target is not None:
+        answered_calls = {part.tool_call_id for part in target[0].parts if isinstance(part, ToolReturnPart)}
+        prompt_index = _before_prompt_index(*target, queue)
 
+    before_prompt, spliced, appended = _split_drained(ctx, drained, answered_calls, prompt_index)
+
+    events: list[EnqueuedMessagesEvent] = []
+    if before_prompt or spliced:
+        assert target is not None
+        events = _deliver_into_request(ctx, request_context, *target, prompt_index, before_prompt, spliced)
+    for enqueue_id, messages in appended:
+        request_context.messages = [*request_context.messages, *messages]
+        append_to_history(ctx, *messages)
+        events.append(EnqueuedMessagesEvent(enqueue_id=enqueue_id, messages=tuple(messages)))
+    for event in events:
+        ctx._emit_event(event)  # pyright: ignore[reportPrivateUsage]
+    return request_context
+
+
+def _split_drained(
+    ctx: RunContext[Any], drained: list[PendingMessage], answered_calls: set[str], prompt_index: int | None
+) -> tuple[
+    list[tuple[str, ModelRequest]], dict[str, list[tuple[str, ModelRequest]]], list[tuple[str, list[ModelMessage]]]
+]:
+    """Split `drained` into content placed before the prompt, content spliced after its call's return, and the rest."""
+    before_prompt: list[tuple[str, ModelRequest]] = []
     spliced: dict[str, list[tuple[str, ModelRequest]]] = {}
     appended: list[tuple[str, list[ModelMessage]]] = []
     for pending in drained:
         messages = stamped_messages(pending, fallback_run_id=ctx.run_id, fallback_conversation_id=ctx.conversation_id)
         tool_call = pending._tool_call  # pyright: ignore[reportPrivateUsage]
-        if (
-            tool_call is not None
+        # `from_content` only places content made of parts, which is one request, into another request.
+        request = messages[0] if len(messages) == 1 and isinstance(messages[0], ModelRequest) else None
+        if request is not None and pending.placement == 'before_prompt' and prompt_index is not None:
+            before_prompt.append((pending.enqueue_id, request))
+        elif (
+            request is not None
+            and tool_call is not None
             and tool_call[0] in answered_calls
-            # The calls `target` answers ran in the step before this one, so an older call reused the id.
+            # The calls the target answers ran in the step before this one, so an older call reused the id.
             and tool_call[1] >= ctx.run_step - 1
             # Content that came after something added as its own message stays after it.
             and not appended
-            # `from_content` only keeps the call for content made of parts, which is one request.
-            and len(messages) == 1
-            and isinstance(request := messages[0], ModelRequest)
         ):
             spliced.setdefault(tool_call[0], []).append((pending.enqueue_id, request))
         else:
             appended.append((pending.enqueue_id, messages))
+    return before_prompt, spliced, appended
 
+
+def _delivery_target(
+    ctx: RunContext[Any], request_context: ModelRequestContext, queue: PendingMessageQueue
+) -> tuple[ModelRequest, ModelRequest] | None:
+    """The request content can go into, and that request as it was before this step's first delivery into it.
+
+    Only the request about to be sent, so content arriving later (say, from a task the tool started) never rewrites
+    history the model has already seen. It's replaced rather than mutated, since instrumentation caches each
+    message's serialized form, so it must be in both lists to be found again. `None` when the history doesn't end
+    in that request.
+    """
+    target = ctx.messages[-1] if ctx.messages else None
+    if not isinstance(target, ModelRequest) or not any(message is target for message in request_context.messages):
+        return None
+    previous = queue._spliced_request  # pyright: ignore[reportPrivateUsage]
+    if previous is not None and previous[1] is target:
+        return target, previous[0]
+    # A new request: what earlier deliveries put into the previous one no longer anchors anything.
+    queue._last_delivered_for_call.clear()  # pyright: ignore[reportPrivateUsage]
+    queue._last_delivered_before_prompt = None  # pyright: ignore[reportPrivateUsage]
+    return target, target
+
+
+def _deliver_into_request(
+    ctx: RunContext[Any],
+    request_context: ModelRequestContext,
+    target: ModelRequest,
+    original: ModelRequest,
+    prompt_index: int | None,
+    before_prompt: list[tuple[str, ModelRequest]],
+    spliced: dict[str, list[tuple[str, ModelRequest]]],
+) -> list[EnqueuedMessagesEvent]:
+    """Put content into `target`, the request being sent, replacing it with a copy in both message lists.
+
+    `original` is the request as it was before this step's first delivery into it. Returns an event per delivery,
+    in the order the content sits in the copy.
+    """
+    queue = run_queue(ctx)
+    # Each call's content goes after its return, or after what an earlier delivery in this step put there.
+    anchors = {id(_splice_anchor(target, call_id, queue)): call_id for call_id in spliced}
     events: list[EnqueuedMessagesEvent] = []
-    if spliced:
-        assert isinstance(target, ModelRequest)
-        queue = run_queue(ctx)
-        previous = queue._spliced_request  # pyright: ignore[reportPrivateUsage]
-        if previous is not None and previous[1] is target:
-            original = previous[0]
-        else:
-            original = target
-            queue._last_delivered_for_call.clear()  # pyright: ignore[reportPrivateUsage]
-        # Each call's content goes after its return, or after what an earlier delivery in this step put there.
-        anchors = {id(_splice_anchor(target, call_id, queue)): call_id for call_id in spliced}
-        parts: list[ModelRequestPart] = []
-        for part in target.parts:
-            parts.append(part)
-            call_id = anchors.get(id(part))
-            if call_id is None:
-                continue
-            for enqueue_id, request in spliced.pop(call_id, ()):
-                parts.extend(request.parts)
-                queue._last_delivered_for_call[call_id] = request.parts[-1]  # pyright: ignore[reportPrivateUsage]
-                events.append(
-                    EnqueuedMessagesEvent(enqueue_id=enqueue_id, messages=(request,), parts=tuple(request.parts))
-                )
-        spliced_target = replace(target, parts=parts)
-        queue._spliced_request = (original, spliced_target)  # pyright: ignore[reportPrivateUsage]
-        ctx.messages[-1] = spliced_target
-        request_context.messages = [
-            spliced_target if message is target else message for message in request_context.messages
-        ]
-    for enqueue_id, messages in appended:
-        request_context.messages = [*request_context.messages, *messages]
-        ctx.messages.extend(messages)
-        events.append(EnqueuedMessagesEvent(enqueue_id=enqueue_id, messages=tuple(messages)))
-    for event in events:
-        ctx._emit_event(event)  # pyright: ignore[reportPrivateUsage]
-    return request_context
+    parts: list[ModelRequestPart] = []
+    for index, part in enumerate(target.parts):
+        if index == prompt_index and before_prompt:
+            queue._last_delivered_before_prompt = _put_deliveries(parts, events, before_prompt)  # pyright: ignore[reportPrivateUsage]
+        parts.append(part)
+        if (call_id := anchors.get(id(part))) is not None:
+            queue._last_delivered_for_call[call_id] = _put_deliveries(parts, events, spliced.pop(call_id))  # pyright: ignore[reportPrivateUsage]
+    replaced = replace(target, parts=parts)
+    queue._spliced_request = (original, replaced)  # pyright: ignore[reportPrivateUsage]
+    ctx.messages[-1] = replaced
+    ctx._appended_messages.replace(target, replaced)  # pyright: ignore[reportPrivateUsage]
+    request_context.messages = [replaced if message is target else message for message in request_context.messages]
+    return events
+
+
+def hold_feedback(error: ModelRetry, held: tuple[str, Authority]) -> None:
+    """Mark retry feedback a capability below `'operator'` wrote, so it reaches the model with that authority.
+
+    Only for one it raised or changed: one that hands on an inner capability's unchanged keeps that one's mark.
+    """
+    error._pydantic_ai_held_to = held  # pyright: ignore[reportPrivateUsage]
+
+
+@dataclass
+class MessagesSnapshot:
+    """What the messages a hook received said before it ran, for `hold_added_messages`.
+
+    Copies, not the messages themselves, which the hook can change.
+    """
+
+    # The messages and parts received, kept alive so their `id`s stay theirs.
+    received: list[object]
+    # By the `id` of each message and request part received, what it said, to tell one the hook edited in place.
+    said: dict[int, object]
+    # What each response and request part received said, by `_fingerprint`, to tell a new one from a copy.
+    copies: dict[object, list[object]]
+    # The `instructions` of the requests received.
+    instructions: set[str | None]
+    # By the `id` of each request received, what its request-scoped system prompts said: one belongs to its own request.
+    request_scoped: dict[int, list[object]] = field(default_factory=dict[int, list[object]])
+    # The typed tool returns received, by their type and `tool_call_id`, to find what one said when a hook rebuilt it.
+    typed_returns: dict[tuple[type, str], list[ToolReturnPart[Any, Any]]] = field(
+        default_factory=dict[tuple[type, str], list[ToolReturnPart[Any, Any]]]
+    )
+
+
+def snapshot_messages(messages: Sequence[ModelMessage]) -> MessagesSnapshot:
+    """What `messages` say before a hook runs, for `hold_added_messages`."""
+    snapshot = MessagesSnapshot(received=[], said={}, copies={}, instructions=set())
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            _snapshot_item(snapshot, message, copy_said(message))
+            continue
+        snapshot.received.append(message)
+        snapshot.said[id(message)] = _request_shape(message)
+        snapshot.instructions.add(message.instructions)
+        for part in message.parts:
+            _snapshot_request_part(snapshot, message, part)
+    return snapshot
+
+
+def _snapshot_request_part(snapshot: MessagesSnapshot, request: ModelRequest, part: ModelRequestPart) -> None:
+    """Record what request part `part` of `request` says before a hook runs."""
+    if _is_legacy_discovery(part):
+        # The framework reads which tools were discovered from its metadata, so an edit to that has to show too.
+        _snapshot_item(snapshot, part, replace(copy_said(part), metadata=deepcopy(part.metadata)))
+    else:
+        # A plain tool return is tool output whoever edits it, and can hold any object. A typed one is copied: the
+        # framework acts on it, so `within_ceiling` refuses an edited one.
+        _snapshot_item(snapshot, part, part if type(part) is ToolReturnPart else _copy_typed(_meant(part)))
+    if _is_request_scoped(part):
+        snapshot.request_scoped.setdefault(id(request), []).append(copy_said(part))
+
+
+def _meant(part: ModelRequestPart) -> ModelRequestPart:
+    """The part a legacy `RetryPromptPart` always meant, which a durable engine's codec loads it as; others as they are.
+
+    Copying the deprecated part itself would warn.
+    """
+    # TODO(v3): remove along with `RetryPromptPart`.
+    return _translate_legacy_retry_part(part) if isinstance(part, RetryPromptPart) else part  # pyright: ignore[reportDeprecated]
+
+
+T = TypeVar('T')
+
+
+def copy_said(item: T) -> T:
+    """A deep copy of what `item` tells the model, sharing every `metadata` in it, which the model doesn't read.
+
+    Application metadata can hold any object: one whose copy doesn't equal it would make an unchanged item look
+    edited, and one that can't be copied would fail a hook that changed nothing.
+    """
+    memo: dict[int, Any] = {}
+    _share_metadata(item, memo)
+    return deepcopy(item, memo)
+
+
+def _copy_typed(part: ModelRequestPart) -> ModelRequestPart:
+    """`copy_said(part)`, with a copy of its `metadata` too if its tool kind declares a shape for it.
+
+    The framework acts on that metadata, such as the `confirmed` a provider adapter sends an acknowledgement for, so an
+    edit to it in place has to show against the copy.
+    """
+    said = copy_said(part)
+    if isinstance(part, ToolReturnPart) and _declares_metadata(part):
+        said = replace(said, metadata=deepcopy(part.metadata))
+    return said
+
+
+def _is_typed_return(value: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
+    """Whether `value` is a typed tool return: a subclass of `ToolReturnPart` a tool kind registered, not the plain class."""
+    return type(value) is not ToolReturnPart and isinstance(value, ToolReturnPart)
+
+
+def _declares_metadata(part: ToolReturnPart[Any, Any]) -> bool:
+    kind = _TOOL_KINDS.get(part.tool_kind) if part.tool_kind is not None else None
+    return kind is not None and kind.metadata is not None
+
+
+def _share_metadata(value: object, memo: dict[int, Any]) -> None:
+    if isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            _share_metadata(item, memo)
+    elif is_dataclass(value) and not isinstance(value, type):
+        for f in fields(value):
+            child = getattr(value, f.name, None)
+            if f.name == 'metadata':
+                memo[id(child)] = child
+            else:
+                _share_metadata(child, memo)
+
+
+def says_the_same(a: object, b: object) -> bool:
+    """Whether `a` and `b` tell the model the same, comparing every field but `metadata`, which the model doesn't read.
+
+    A durable hook's return comes back through its engine rebuilt, with application metadata that needn't equal the
+    original, such as a tuple that comes back a list, so a hook that changed nothing still compares the same.
+    """
+    if isinstance(a, BinaryContent) and isinstance(b, BinaryContent):
+        # The codec narrows binary content to the class its media type implies, which tells the model nothing new.
+        return all(says_the_same(getattr(a, f.name), getattr(b, f.name)) for f in fields(BinaryContent) if f.compare)
+    if is_dataclass(a) and not isinstance(a, type):
+        return type(a) is type(b) and all(
+            says_the_same(getattr(a, f.name), getattr(b, f.name))
+            for f in fields(a)
+            if f.compare and f.name != 'metadata'
+        )
+    if isinstance(a, list | tuple) and isinstance(b, list | tuple):
+        first, second = cast(Sequence[object], a), cast(Sequence[object], b)
+        return len(first) == len(second) and all(says_the_same(x, y) for x, y in zip(first, second))
+    if isinstance(a, dict) and isinstance(b, dict):
+        first_map, second_map = cast(dict[object, object], a), cast(dict[object, object], b)
+        return first_map.keys() == second_map.keys() and all(
+            says_the_same(value, second_map[key]) for key, value in first_map.items()
+        )
+    return _same_scalar(cast(object, a), b)
+
+
+def _same_scalar(a: object, b: object) -> bool:
+    """Whether `a` equals `b`, a boolean being only itself: `1 == True` in Python, but a tool that tells `true` from `1`."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    return a == b
+
+
+def _snapshot_item(snapshot: MessagesSnapshot, item: ModelResponse | ModelRequestPart, said: object) -> None:
+    snapshot.received.append(item)
+    snapshot.said[id(item)] = said
+    snapshot.copies.setdefault(_fingerprint(said), []).append(said)
+    if _is_typed_return(said):
+        snapshot.typed_returns.setdefault((type(said), said.tool_call_id), []).append(said)
+
+
+def _fingerprint(item: object) -> object:
+    """A key that items which `says_the_same` share, so a new item is only compared with received ones that match it.
+
+    It holds everything `says_the_same` compares, so a bucket holds items that say the same, not only ones sharing a
+    timestamp: many similar items don't make a lookup scan them all.
+    """
+    if is_dataclass(item) and not isinstance(item, type):
+        # The codec narrows binary content to the class its media type implies, which `says_the_same` ignores.
+        kind = BinaryContent if isinstance(item, BinaryContent) else type(item)
+        return kind, tuple(
+            _fingerprint(getattr(item, f.name)) for f in fields(item) if f.compare and f.name != 'metadata'
+        )
+    if isinstance(item, list | tuple):
+        return tuple(_fingerprint(value) for value in cast(Sequence[object], item))
+    if isinstance(item, dict):
+        return frozenset((key, _fingerprint(value)) for key, value in cast(dict[object, object], item).items())
+    return _fingerprint_scalar(item)
+
+
+def _fingerprint_scalar(item: object) -> object:
+    """`_fingerprint` of a value with no parts: itself, a boolean only itself as `says_the_same` has it."""
+    try:
+        hash(item)
+    except TypeError:
+        return type(item)
+    return (bool, item) if isinstance(item, bool) else item
+
+
+def hold_added_messages(
+    messages: Sequence[ModelMessage], snapshot: MessagesSnapshot, capability_id: str, ceiling: Authority
+) -> None:
+    """Hold what a capability below operator authority added to `messages` in a hook to its ceiling, in place.
+
+    A part or response counts as added when it's a new one equal to none the hook received, or one it received and
+    changed in place, so a hook that copies the history or only removes from it adds nothing. Each added request part
+    is held as `ctx.enqueue` holds it, and an added or changed `ModelResponse`, or `instructions` no request it
+    received had, raises `UserError`. A typed tool return it received that only has new `content` or `metadata` its kind
+    declares no shape for isn't held: that's tool output whoever writes it, as a plain `ToolReturnPart`'s is. Held in
+    place, so the history the deprecated mirroring already appended them to is held too.
+    """
+    added = _Added(snapshot)
+    for message in messages:
+        if added(message):
+            # Only the message itself: a copy of one the hook received keeps that one's parts and instructions, which
+            # it didn't add, and `_hold_added_parts` holds the parts it did add.
+            if isinstance(message, ModelResponse):
+                _response_within_ceiling(message, capability_id, ceiling)
+            elif message.instructions not in snapshot.instructions:
+                _request_within_ceiling(replace(message, parts=[]), capability_id, ceiling)
+        if isinstance(message, ModelRequest):
+            _hold_added_parts(message, added, capability_id, ceiling)
+
+
+def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
+    """Whether `part` is a plain tool return in the legacy shape the tool execution gate reads discovered tools from.
+
+    That's a `search_tools` return whose `metadata` holds `discovered_tools`: unlike other tool output, the framework acts
+    on it, so a capability below operator authority can neither add one nor change one it received.
+    """
+    from pydantic_ai.toolsets._tool_search import _SEARCH_TOOLS_NAME  # pyright: ignore[reportPrivateUsage]
+
+    return (
+        type(part) is ToolReturnPart
+        and part.tool_name == _SEARCH_TOOLS_NAME
+        and is_str_dict(part.metadata)
+        and 'discovered_tools' in part.metadata
+    )
+
+
+def _is_request_scoped(part: object) -> bool:
+    return isinstance(part, SystemPromptPart) and part.scope == 'request'
+
+
+def _hold_added_parts(request: ModelRequest, added: _Added, capability_id: str, ceiling: Authority) -> None:
+    """Hold the parts a hook added to `request`, giving it new `parts` only when one was held.
+
+    The requests are usually the run's own history objects, so one the hook added nothing to keeps its list.
+    """
+    parts = [
+        held_part(part, capability_id, ceiling)
+        if added(part, request) and not added.only_changed_plain_fields(part)
+        else part
+        for part in request.parts
+    ]
+    if any(new is not old for new, old in zip(parts, request.parts)):
+        request.parts = parts
+
+
+def _request_shape(message: ModelRequest) -> tuple[str | None, list[int]]:
+    """A request's instructions and which parts it has, which an edit in place to the request itself changes."""
+    return message.instructions, [id(part) for part in message.parts]
+
+
+_NOT_RECEIVED = object()
+
+
+class _Added:
+    """Whether a message or part is one a hook added: a new one equal to none it received, or one it changed.
+
+    A new request always counts, as what it can add itself is `instructions`, which `hold_added_messages` checks
+    against those received; its parts are checked one by one.
+    """
+
+    def __init__(self, snapshot: MessagesSnapshot):
+        self._snapshot = snapshot
+
+    def __call__(self, item: ModelMessage | ModelRequestPart, request: ModelRequest | None = None) -> bool:
+        said = self._snapshot.said.get(id(item), _NOT_RECEIVED)
+        if isinstance(item, ModelRequest):
+            return said is _NOT_RECEIVED or _request_shape(item) != said
+        if not isinstance(item, ModelResponse):
+            item = _meant(item)
+        if said is _NOT_RECEIVED:
+            if _is_request_scoped(item):
+                # An answered request-scoped prompt is dropped from its own request, so a copy in another is a new one.
+                copies = self._snapshot.request_scoped.get(id(request), ()) if request is not None else ()
+            else:
+                copies = self._snapshot.copies.get(_fingerprint(item), ())
+            if not any(says_the_same(item, old) for old in copies):
+                return True
+            return self._changed_declared_metadata(item)
+        return not says_the_same(item, said) or self._changed_declared_metadata(item)
+
+    def _changed_declared_metadata(self, item: ModelMessage | ModelRequestPart) -> bool:
+        """Whether `item` is a typed tool return the hook received whose `metadata`, which its kind declares, changed.
+
+        `says_the_same` ignores metadata, which a durable engine rebuilds without it equaling the original; a shape the
+        framework acts on is plain data, so it is compared here.
+        """
+        legacy = _is_legacy_discovery(item)
+        if not legacy and (not _is_typed_return(item) or not _declares_metadata(item)):
+            return False
+        original = self._received_original(item)
+        return original is not None and item.metadata != original.metadata
+
+    def only_changed_plain_fields(self, part: ModelRequestPart) -> bool:
+        """Whether `part` is a typed tool return the hook received that only changed fields its kind declares no shape for.
+
+        Those are `content` if the kind declares no content shape and `metadata` if it declares no metadata shape: the
+        framework doesn't act on them, so they're tool output whoever writes them, as a plain `ToolReturnPart`'s are. A
+        hook that changed the type or any other field, or one the kind does declare a shape for, isn't covered.
+        """
+        if not isinstance(part, ToolReturnPart) or type(part) is ToolReturnPart or part.tool_kind is None:
+            return False
+        kind = _TOOL_KINDS.get(part.tool_kind)
+        original = self._received_original(part)
+        if kind is None or original is None:
+            return False
+        if kind.metadata is not None and part.metadata != original.metadata:
+            return False
+        rebuilt = replace(part, content=original.content) if kind.content is None else part
+        return says_the_same(rebuilt, original)
+
+    def _received_original(self, part: ToolReturnPart[Any, Any]) -> ToolReturnPart[Any, Any] | None:
+        """What `part`, a typed tool return, said when the hook received it: itself edited in place, or its rebuild."""
+        said = self._snapshot.said.get(id(part), _NOT_RECEIVED)
+        if _is_typed_return(said) or _is_legacy_discovery(said):
+            return said
+        olds = self._snapshot.typed_returns.get((type(part), part.tool_call_id))
+        return olds[0] if olds else None
+
+
+def held_part(part: ModelRequestPart, capability_id: str, ceiling: Authority) -> ModelRequestPart:
+    """`part` as `ctx.enqueue` sends it for a capability at `ceiling`: within the ceiling, and attributed to the capability."""
+    held = within_ceiling(part, capability_id, ceiling)
+    return _stamped(held, capability_id, ceiling) if isinstance(held, CapabilityPart) else held
+
+
+def _put_deliveries(
+    parts: list[ModelRequestPart], events: list[EnqueuedMessagesEvent], deliveries: list[tuple[str, ModelRequest]]
+) -> ModelRequestPart:
+    """Add each delivery's parts to `parts` and its event to `events`, returning the last part added."""
+    for enqueue_id, request in deliveries:
+        parts.extend(request.parts)
+        events.append(EnqueuedMessagesEvent(enqueue_id=enqueue_id, messages=(request,), parts=tuple(request.parts)))
+    return parts[-1]

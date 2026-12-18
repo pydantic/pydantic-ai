@@ -27,7 +27,7 @@ import warnings
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeGuard, assert_never, cast
 
@@ -44,8 +44,10 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._warn import positional_args_deprecated, warn_deferred_control
 from pydantic_ai_harness.guardrails._shared import (
     GuardOutcome,
+    GuardrailDirection,
     RecordedVerdict,
     evaluate_all,
     record_verdict,
@@ -64,8 +66,8 @@ _DEFAULT_ARGS_BLOCK_MESSAGE = 'Tool call blocked by tool guardrail.'
 _DEFAULT_RESULT_BLOCK_MESSAGE = 'Tool result blocked by tool guardrail.'
 _DEFAULT_RETRY_MESSAGE = 'Tool call rejected by tool guardrail.'
 
-_ARGS_DIRECTION = 'tool args'
-_RESULT_DIRECTION = 'tool result'
+_ARGS_DIRECTION: GuardrailDirection = 'tool args'
+_RESULT_DIRECTION: GuardrailDirection = 'tool result'
 
 # What `_screen_result` returns for `allow`: the tool's own result or failure goes to the model.
 _UNCHANGED = object()
@@ -167,6 +169,7 @@ structured result arrives as the object the tool produced.
 """
 
 
+@positional_args_deprecated('guard', 'result_guard', 'tools', 'hidden')
 @dataclass
 class ToolGuardrail(AbstractCapability[AgentDepsT]):
     """Validate tool arguments before execution and tool results after it.
@@ -226,9 +229,12 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
     truncates or offloads it.
     """
 
+    telemetry_namespace = 'guardrail'
+
     guard: ToolGuardrailFunc[AgentDepsT] | None = None
     """Callable that decides what to do with a tool call before it executes."""
 
+    _: KW_ONLY
     result_guard: ToolResultGuardrailFunc[AgentDepsT] | None = None
     """Callable that decides what to do with a tool result before the model sees it."""
 
@@ -277,6 +283,7 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
         tool would stay visible with no error. `tools='delete_all'` fails the
         other way, matching any tool whose name is a substring of it.
         """
+        warn_deferred_control('ToolGuardrail', self.defer_loading)
         for field_name, value in (('tools', self.tools), ('hidden', self.hidden)):
             if isinstance(value, str):
                 raise UserError(
@@ -381,7 +388,13 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
                 return args
             case 'block':
                 message = verdict.message or _DEFAULT_ARGS_BLOCK_MESSAGE
-                trace_block(ctx, direction=_ARGS_DIRECTION, message=message, tool_name=call.tool_name)
+                trace_block(
+                    ctx,
+                    direction=_ARGS_DIRECTION,
+                    guard=self.guard,
+                    message=message,
+                    tool_name=call.tool_name,
+                )
                 raise SkipToolExecution(message)
             case 'retry':
                 raise _verdict_retry(verdict.message or _DEFAULT_RETRY_MESSAGE)
@@ -395,6 +408,7 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
                 trace_approval(
                     ctx,
                     direction=_ARGS_DIRECTION,
+                    guard=self.guard,
                     tool_name=call.tool_name,
                     tool_call_id=call.tool_call_id,
                     args=args,
@@ -407,12 +421,7 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
                         '(a mapping).'
                     )
                 replacement = dict(verdict.replacement)
-                trace_redaction(
-                    ctx,
-                    direction=_ARGS_DIRECTION,
-                    replacement=replacement,
-                    tool_name=call.tool_name,
-                )
+                trace_redaction(ctx, direction=_ARGS_DIRECTION, replacement=replacement, tool_name=call.tool_name)
                 return replacement
             case _:  # pragma: no cover - assert_never exhaustiveness guard
                 assert_never(verdict.action)
@@ -583,7 +592,13 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
                 return _UNCHANGED
             case 'block':
                 message = verdict.message or _DEFAULT_RESULT_BLOCK_MESSAGE
-                trace_block(ctx, direction=_RESULT_DIRECTION, message=message, tool_name=call.tool_name)
+                trace_block(
+                    ctx,
+                    direction=_RESULT_DIRECTION,
+                    guard=self.result_guard,
+                    message=message,
+                    tool_name=call.tool_name,
+                )
                 return message
             case 'replace':
                 trace_redaction(

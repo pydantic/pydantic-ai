@@ -10,11 +10,14 @@ from typing import Literal, assert_never, overload
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelContextWindowExceededError,
+    ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
-    UnexpectedModelBehavior,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
 
 from .. import _model_errors, usage
+from .._file_input import file_input_feature
 from .._run_context import RunContext
 from .._utils import (
     PeekableAsyncStream as _PeekableAsyncStream,
@@ -201,7 +204,7 @@ class CohereModel(Model[AsyncClientV2]):
     _unsupported_file_inputs = frozenset({'image', 'document', 'audio', 'video'})
 
     unsupported_settings = frozenset(
-        {'extra_body', 'extra_headers', 'logit_bias', 'parallel_tool_calls', 'service_tier', 'timeout'}
+        {'citations', 'extra_body', 'extra_headers', 'logit_bias', 'parallel_tool_calls', 'service_tier', 'timeout'}
     )
 
     _model_name: CohereModelName = field(repr=False)
@@ -290,7 +293,7 @@ class CohereModel(Model[AsyncClientV2]):
             with _map_api_errors(self.model_name):
                 first_event = await peekable_response.peek()
             if isinstance(first_event, _Unset):
-                raise UnexpectedModelBehavior('Streamed response ended without content or tool calls')
+                raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
             yield CohereStreamedResponse(
                 model_request_parameters=model_request_parameters,
                 _model_name=self._model_name,
@@ -458,7 +461,7 @@ class CohereModel(Model[AsyncClientV2]):
         for message in messages:
             match message:
                 case ModelRequest():
-                    cohere_messages.extend(self._map_user_message(message))
+                    cohere_messages.extend(self._map_user_message(message, model_name=self.model_name))
                 case ModelResponse():
                     if (message_param := self._map_model_response(message)) is not None:
                         cohere_messages.append(message_param)
@@ -547,15 +550,19 @@ class CohereModel(Model[AsyncClientV2]):
         )
 
     @classmethod
-    def _map_user_message(cls, message: ModelRequest) -> Iterable[ChatMessageV2]:
+    def _map_user_message(cls, message: ModelRequest, *, model_name: str) -> Iterable[ChatMessageV2]:
         for part in _sendable_request_parts(message.parts):
             if isinstance(part, SystemPromptPart):
                 yield SystemChatMessageV2(role='system', content=part.content)
             elif isinstance(part, UserPromptPart):
-                yield cls._map_user_prompt(part)
+                yield cls._map_user_prompt(part, model_name=model_name)
             elif isinstance(part, ToolReturnPart):
                 if part.files:
-                    raise NotImplementedError('Files are not supported in Cohere tool returns')
+                    raise _FeatureUnsupportedNotImplementedError(
+                        model_name,
+                        file_input_feature(part.files[0]),
+                        'Files are not supported in Cohere tool returns',
+                    )
                 yield ToolChatMessageV2(
                     role='tool',
                     tool_call_id=_guard_tool_call_id(t=part),
@@ -572,7 +579,7 @@ class CohereModel(Model[AsyncClientV2]):
                 assert_never(part)
 
     @staticmethod
-    def _map_user_prompt(part: UserPromptPart) -> UserChatMessageV2:
+    def _map_user_prompt(part: UserPromptPart, *, model_name: str) -> UserChatMessageV2:
         if isinstance(part.content, str):
             return UserChatMessageV2(role='user', content=part.content)
         cohere_content: list[CohereContent] = []
@@ -582,7 +589,9 @@ class CohereModel(Model[AsyncClientV2]):
             elif isinstance(c, CachePoint):
                 continue
             else:
-                raise RuntimeError('Cohere does not yet support multi-modal inputs.')
+                raise ModelFeatureUnsupportedError(
+                    model_name, file_input_feature(c), 'Cohere does not yet support multi-modal inputs.'
+                )
         return UserChatMessageV2(role='user', content=cohere_content)
 
 

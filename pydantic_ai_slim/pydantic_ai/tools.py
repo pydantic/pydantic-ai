@@ -2,6 +2,7 @@ from __future__ import annotations as _annotations
 
 import inspect
 import warnings
+import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -38,14 +39,17 @@ from ._deferred import (
     ToolApproved as ToolApproved,
     ToolDenied as ToolDenied,
 )
-from ._json_schema import UseEnumMemberDocstrings
+from ._json_schema import UseAsRubric, UseEnumMemberDocstrings, require_rubric_scale
 from ._run_context import AgentDepsT, RunContext
+from ._run_durability import RunDurability
+from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
-from .exceptions import UserError
+from .exceptions import EnumDocstringsUnavailableWarning, UserError
 from .function_signature import FunctionSignature
 from .messages import (
     ToolPartKind,
     ToolReturn,
+    ToolUIVisibility as ToolUIVisibility,
     _tool_kind_id,  # pyright: ignore[reportPrivateUsage]
 )
 from .native_tools import AbstractNativeTool
@@ -55,6 +59,9 @@ __all__ = (
     'ArgsValidatorFunc',
     'DocstringFormat',
     'RunContext',
+    'RunDurability',
+    'RunInstrumentation',
+    'SpanReference',
     'SystemPromptFunc',
     'ToolFuncContext',
     'ToolFuncPlain',
@@ -70,6 +77,7 @@ __all__ = (
     'Tool',
     'ObjectJsonSchema',
     'ToolDefinition',
+    'ToolUIVisibility',
     'DeferredToolRequests',
     'DeferredToolResults',
     'ToolApproved',
@@ -119,6 +127,8 @@ ArgsValidatorFunc: TypeAlias = (
 
 The validator receives the same typed parameters as the tool function,
 with [`RunContext`][pydantic_ai.tools.RunContext] as the first argument for dependency access.
+For a function tool with positional-only or `*args` parameters, the validator can mirror them: it is called
+the way the tool function is, unless it also accepts the arguments by keyword (for example through `**kwargs`).
 
 Raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the model to correct the arguments and try
 again, or [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] to report a terminal failure the model should
@@ -294,6 +304,63 @@ DocstringFormat: TypeAlias = Literal['google', 'numpy', 'sphinx', 'auto']
 
 A = TypeVar('A')
 
+_warned_enum_source_unavailable: weakref.WeakSet[type[Enum]] = weakref.WeakSet()
+
+
+def _warn_enum_source_unavailable(enum_cls: type[Enum]) -> None:
+    """Say once per enum that it opted into its member docstrings, but they could not be read."""
+    if enum_cls in _warned_enum_source_unavailable:
+        return
+    _warned_enum_source_unavailable.add(enum_cls)
+    warnings.warn(
+        f'`{enum_cls.__qualname__}` mixes in `UseEnumMemberDocstrings`, but its source could not be read, so its '
+        'members are described to the model by their values alone. Define it with a `class` statement in a notebook '
+        'cell or in a module whose `.py` source is installed (not only its bytecode), or describe the options with '
+        '`Choices`.',
+        EnumDocstringsUnavailableWarning,
+    )
+
+
+def _bound_rubric_levels(enum_cls: type[Enum], json_schema: JsonSchemaValue) -> None:
+    """Make the lowest and highest level of a `UseAsRubric` enum its `minimum` and `maximum`.
+
+    Plain JSON Schema bounds say the levels lie on one scale, where a custom keyword would be rejected by a
+    provider's strict mode.
+    """
+    levels = json_schema.get('enum', ())
+    if not levels or not all(isinstance(level, int) and not isinstance(level, bool) for level in levels):
+        raise UserError(
+            f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, so its members have to be whole numbers, '
+            f'one per level, but its values are {list(levels)!r}.'
+        )
+    # An alias member repeats its level in the schema's `enum`, so the scale is checked on the distinct levels.
+    require_rubric_scale(sorted(set(levels)), f'`{enum_cls.__qualname__}`', pick_one='a plain `IntEnum`')
+    json_schema['minimum'] = min(levels)
+    json_schema['maximum'] = max(levels)
+
+
+def _require_rubric_descriptions(enum_cls: type[Enum], declared: dict[str, str] | None) -> None:
+    """Refuse a `UseAsRubric` enum with a level whose docstring is missing or cannot be read.
+
+    Refused here rather than by a decision model, so that the bounds only ever mark levels that are all described: a
+    bounded whole-number set without descriptions is how a plain bounded choice is often written by hand, and a
+    decision model has to keep asking it as one.
+    """
+    if declared is None:
+        raise UserError(
+            f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, but the source its level docstrings are read from is '
+            'not available, and every level of a rubric has to say what it means. Define it with a `class` statement '
+            'in a notebook cell or in a module whose `.py` source is installed, or build the levels with `Rubric()`.'
+        )
+    # An alias's docstring describes the member it is an alias of, as in `GenerateToolJsonSchema.enum_schema`.
+    # A blank docstring says nothing about its level, so it counts as missing.
+    described = {member.name for name, member in enum_cls.__members__.items() if declared.get(name, '').strip()}
+    if undescribed := [member.name for member in enum_cls if member.name not in described]:
+        raise UserError(
+            f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, but {undescribed!r} have no docstring, and every '
+            'level of a rubric has to say what it means. Write a docstring under each member.'
+        )
+
 
 class GenerateToolJsonSchema(GenerateJsonSchema):
     def enum_schema(self, schema: core_schema.EnumSchema) -> JsonSchemaValue:
@@ -311,12 +378,19 @@ class GenerateToolJsonSchema(GenerateJsonSchema):
         enum_cls: type[Enum] = schema['cls']
         if not issubclass(enum_cls, UseEnumMemberDocstrings):
             return json_schema
+        if issubclass(enum_cls, UseAsRubric):
+            _bound_rubric_levels(enum_cls, json_schema)
         # A docstring is read under the name it was declared under, but an alias (`urgent = 'high'` beside
         # `high = 'high'`) is the same member, so the schema only ever names the canonical one. Resolve the
         # declared names through `__members__` so an alias's docstring describes the option it was written
         # for; `setdefault` keeps the canonical name's own docstring when both have one, since `__members__`
         # lists a member before its aliases.
         declared = _utils.enum_member_docstrings(enum_cls)
+        if issubclass(enum_cls, UseAsRubric):
+            _require_rubric_descriptions(enum_cls, declared)
+        if declared is None:
+            _warn_enum_source_unavailable(enum_cls)
+            return json_schema
         docstrings: dict[str, str] = {}
         for name, member in enum_cls.__members__.items():
             if (docstring := declared.get(name)) is not None:
@@ -376,8 +450,10 @@ class Tool(Generic[ToolAgentDepsT]):
     requires_approval: bool
     metadata: dict[str, Any] | None
     tool_kind: ToolPartKind | None
+    annotations: ToolAnnotations | None
     timeout: float | None
     durable: bool | None
+    ui_visibility: ToolUIVisibility | None
     defer_loading: bool
     include_return_schema: bool | None
     function_schema: _function_schema.FunctionSchema
@@ -410,8 +486,10 @@ class Tool(Generic[ToolAgentDepsT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
+        ui_visibility: ToolUIVisibility | None = None,
         defer_loading: bool = False,
         include_return_schema: bool | None = None,
         function_schema: _function_schema.FunctionSchema | None = None,
@@ -471,7 +549,7 @@ class Tool(Generic[ToolAgentDepsT]):
                 Defaults to `'auto'`, such that the format is inferred from the structure of the docstring.
             require_parameter_descriptions: If True, raise an error if a parameter description is missing. Defaults to False.
             schema_generator: The JSON schema generator class to use. Defaults to `GenerateToolJsonSchema`.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info. Defaults to False.
@@ -481,11 +559,16 @@ class Tool(Generic[ToolAgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
                 outside its durable unit, in workflow code, and `True` keeps the engine's default placement.
                 Defaults to `None`, the engine's default placement.
+            ui_visibility: What a [UI adapter](../ui/overview.md#tool-visibility) sends a client for this tool's calls
+                and returns: `'public'`, `'redacted'` or `'private'`.
+                Defaults to `None`, the adapter's `default_ui_visibility`.
             defer_loading: Whether to hide this tool until it's revealed by tool search, `load_capability`,
                 or another tool's `ToolReturn.tools`. Defaults to False.
                 See [Tool Search](../tools-advanced.md#tool-search) for more info.
@@ -517,8 +600,10 @@ class Tool(Generic[ToolAgentDepsT]):
         self.requires_approval = requires_approval
         self.metadata = metadata
         self.tool_kind = _tool_kind_id(tool_kind)
+        self.annotations = annotations
         self.timeout = timeout
         self.durable = durable
+        self.ui_visibility = ui_visibility
         self.defer_loading = defer_loading
         self.include_return_schema = include_return_schema
 
@@ -593,8 +678,10 @@ class Tool(Generic[ToolAgentDepsT]):
             sequential=self.sequential and not (without_toolset and self._sequential_from_toolset),
             metadata=self.metadata,
             tool_kind=self.tool_kind,
+            annotations=self.annotations,
             timeout=self.timeout,
             durable=self.durable,
+            ui_visibility=self.ui_visibility,
             defer_loading=self.defer_loading and not (without_toolset and self._defer_loading_from_toolset),
             kind='unapproved' if self.requires_approval else 'function',
             return_schema=self.function_schema.return_schema,
@@ -719,6 +806,62 @@ class KindedToolDecorator(Protocol[_DecoratorDepsT, _KindArgsT_co, _KindContentT
 
 
 @dataclass(repr=False, kw_only=True)
+class ToolAnnotations:
+    """Hints describing how a tool behaves, mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running` and `model_facing`.
+
+    They state the tool author's intent so that capabilities (permission safelists, mutation tracking,
+    staleness/checkpointing) can reason about how a tool behaves without pattern-matching tool
+    names. A capability may act on an annotation that's set, since it was set on purpose; one left `None`
+    means nothing and never changes behavior. They are not part of the tool schema a model receives; a
+    realtime session acts on [`long_running`][pydantic_ai.tools.ToolAnnotations.long_running] per
+    provider. Annotations on tools from an MCP server are what that server declares, so only act on them
+    for servers you trust.
+
+    The default for every hint is `None`, meaning "unknown/unspecified", which is distinct from an
+    explicit `True` or `False`.
+    """
+
+    read_only: bool | None = None
+    """If `True`, the tool does not modify its environment (MCP `readOnlyHint`)."""
+
+    destructive: bool | None = None
+    """If `True`, the tool may perform destructive updates; if `False`, it performs only additive updates (MCP `destructiveHint`).
+
+    Only meaningful when `read_only` is not `True`.
+    """
+
+    idempotent: bool | None = None
+    """If `True`, calling the tool repeatedly with the same arguments has no additional effect (MCP `idempotentHint`).
+
+    Only meaningful when `read_only` is not `True`.
+    """
+
+    open_world: bool | None = None
+    """If `True`, the tool may interact with an "open world" of external entities; if `False`, its domain of interaction is closed (MCP `openWorldHint`).
+
+    For example, a web search tool's world is open, whereas a memory tool's is not.
+    """
+
+    long_running: bool | None = None
+    """If `True`, the tool typically takes seconds or more to complete; if `False`, it returns quickly.
+
+    Consumers such as realtime sessions, durable execution engines, and UIs may act on it when it's set. MCP has
+    no equivalent hint, so it's never set on tools loaded from an MCP server.
+    """
+
+    model_facing: bool | None = None
+    """If `True`, the tool exists to give the model something it has to receive itself (tool definitions, instructions, a screenshot to look at).
+
+    The tool then only does its job when the model calls it and sees the result directly, so consumers that run
+    tools on the model's behalf, such as code that calls tools, should leave it to the model. Pydantic AI sets it on
+    the `search_tools` and `load_capability` tools. MCP has no equivalent hint, so it's never set on tools loaded
+    from an MCP server.
+    """
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(repr=False, kw_only=True)
 class ToolDefinition:
     """Definition of a tool passed to a model.
 
@@ -752,9 +895,9 @@ class ToolDefinition:
     `strict=False` keeps the whole request on `AUTO` (Gemini's mode is request-wide, not per-tool).
     When `None` (the default), the value is inferred per provider: OpenAI enables strict mode when the
     `parameters_json_schema` is strict-compatible; Google defaults to `VALIDATED` on supported models
-    (Gemini 2.5+); Anthropic and Bedrock leave it off unless you explicitly set `strict=True`.
+    (Gemini 2.5+); Anthropic, Bedrock and Mistral leave it off unless you explicitly set `strict=True`.
 
-    Note: this is currently supported by OpenAI, Anthropic, Google, and Bedrock models. See
+    Note: this is currently supported by OpenAI, Anthropic, Google, Mistral, and Bedrock models. See
     [Strict Mode](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#strict-mode) for the full per-provider table.
     """
 
@@ -782,7 +925,17 @@ class ToolDefinition:
     metadata: dict[str, Any] | None = None
     """Tool metadata that can be set by the toolset this tool came from. It is not sent to the model, but can be used for filtering and tool behavior customization.
 
-    For MCP tools, this contains the `meta` and `annotations` fields from the tool definition, as well as a `task` flag indicating whether the toolset will use task-augmented execution for the tool.
+    For MCP tools, this contains the `meta` and `annotations` fields from the tool definition, as well as a `task` flag indicating whether the toolset will use task-augmented execution for the tool. The typed form of an MCP tool's annotations is [`annotations`][pydantic_ai.tools.ToolDefinition.annotations]; the raw `annotations` entry here is kept as the server sent it.
+    """
+
+    annotations: ToolAnnotations | None = None
+    """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing how this tool behaves (read-only, destructive, idempotent, open-world, long-running, model-facing).
+
+    They are not part of the tool schema a model receives; a realtime session acts on
+    [`long_running`][pydantic_ai.tools.ToolAnnotations.long_running] per provider. They let capabilities
+    reason about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP
+    `ToolAnnotations` or from the `annotations` argument on `@agent.tool` / `Tool(...)`. Defaults to `None`
+    (unknown).
     """
 
     timeout: float | None = None
@@ -802,6 +955,28 @@ class ToolDefinition:
     earlier `durable=False`, but not an opt-out in the engine's own per-tool config, such as Temporal's
     `tool_activity_config`. An engine's own metadata key, such as `metadata={'temporal': ...}`, wins when it's set
     on the tool.
+
+    Not sent to the model.
+    """
+
+    ui_visibility: ToolUIVisibility | None = None
+    """What a [UI adapter](../ui/overview.md#tool-visibility) sends a client for this tool's calls and returns.
+
+    - `'public'`: the call and the result, in full.
+    - `'redacted'`: the call, with its arguments, and a placeholder instead of the result.
+    - `'private'`: neither the call nor the result.
+
+    `None` (the default) means the adapter's `default_ui_visibility`, which is `'public'` unless you set it.
+    The value is stamped on the call and return parts when the model calls the tool, and the adapters read the
+    stamp, so a conversation reloaded from history is sent the way it was streamed. The stored history always
+    keeps the full return.
+
+    An `'external'` tool is always `'public'`, since its result comes from the client, as is an output tool, whose
+    arguments are the run's answer. An `'unapproved'` tool set to `'private'` is shown as `'redacted'`, so the user
+    can see the call they're asked to approve; so is a `'private'` tool that defers its call at runtime.
+
+    It covers the call and its return value. Content sent with [`ToolReturn.content`][pydantic_ai.messages.ToolReturn]
+    is a separate user message, which `dump_messages` sends to the client as one.
 
     Not sent to the model.
     """

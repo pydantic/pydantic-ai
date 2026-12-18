@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "Additive: adds `gpt-image-2.5-flare` to `LatestOpenAIImageModelNames` for IDE autocompletion.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/10268"
+}

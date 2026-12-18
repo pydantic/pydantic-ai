@@ -10,6 +10,7 @@ durable sleep waits it, suspending the task, and the step runs again under the s
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.durable_exec import (
@@ -19,7 +20,7 @@ from pydantic_ai.durable_exec import (
     model_error_retry_after,
 )
 
-__all__ = ('MINIMUM_RETRY_AFTER_CAP', 'MODEL_OPERATION_IDS', 'step_waiting_retry_after')
+__all__ = ('MINIMUM_RETRY_AFTER_CAP', 'MODEL_OPERATION_IDS', 'step_waiting_retry_after', 'waits_before_attempt')
 
 MODEL_OPERATION_IDS = (ModelRequestId, ModelCompactMessagesId, ModelCancelSuspendedResponseId)
 """The operations that send a model request, whose error can ask to wait before the request is sent again."""
@@ -29,11 +30,23 @@ MINIMUM_RETRY_AFTER_CAP = 60.0
 
 _WAIT_KEY = '__pydantic_ai_harness_retry_after__'
 
+_waits_before_attempt: ContextVar[int] = ContextVar('_pydantic_ai_harness_waits_before_attempt', default=0)
+"""How many waits the model step has made before the run of its body now going, `0` outside a step that waited."""
+
 Step = Callable[[str, Callable[[], Awaitable[object]]], Awaitable[object]]
 """Runs a body as a named step, returning its journaled result on a replay."""
 
 Sleep = Callable[[str, float], Awaitable[None]]
 """Sleeps durably under a name for a number of seconds, suspending the task until then."""
+
+
+def waits_before_attempt() -> int:
+    """How many `retry_after` waits the model step now running made before this run of its body.
+
+    An engine adds it to the task's own attempt for `execution_attempt()`, so the number goes on growing across the
+    runs a wait splits a step into, which the engine's attempt count doesn't see.
+    """
+    return _waits_before_attempt.get()
 
 
 async def step_waiting_retry_after(
@@ -53,6 +66,7 @@ async def step_waiting_retry_after(
     waits = 0
 
     async def attempt() -> object:
+        token = _waits_before_attempt.set(waits)
         try:
             return await body()
         except Exception as error:
@@ -61,6 +75,8 @@ async def step_waiting_retry_after(
             if (delay := model_error_retry_after(error, maximum=maximum)) is None:
                 raise
             return {_WAIT_KEY: delay}
+        finally:
+            _waits_before_attempt.reset(token)
 
     while True:
         result = await step(name, attempt)

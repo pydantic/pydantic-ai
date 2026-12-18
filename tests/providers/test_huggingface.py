@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import re
+from typing import Literal
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
@@ -150,21 +151,26 @@ def test_huggingface_provider_base_url():
     assert provider.base_url == 'test-model'
 
 
-def test_huggingface_provider_base_url_from_provider_name():
-    mock_client = Mock(spec=AsyncInferenceClient)
-    mock_client.model = None
-    mock_client.provider = 'together'
-    provider = HuggingFaceProvider(hf_client=mock_client, api_key='test-api-key')
-    assert provider.base_url == 'https://router.huggingface.co/together'
+@pytest.mark.parametrize(
+    ('provider_name', 'base_url'),
+    [
+        pytest.param(None, 'https://router.huggingface.co', id='default'),
+        pytest.param('auto', 'https://router.huggingface.co', id='auto'),
+        pytest.param('together', 'https://router.huggingface.co/together', id='named'),
+    ],
+)
+def test_huggingface_provider_base_url_from_the_routed_provider(
+    provider_name: Literal['auto', 'together'] | None, base_url: str
+):
+    """The default route and `'auto'` report the router's own endpoint; a named provider reports its router path.
 
-
-def test_huggingface_provider_base_url_fallback():
-    mock_client = Mock(spec=AsyncInferenceClient)
-    mock_client.model = None
-    mock_client.provider = None
-    provider = HuggingFaceProvider(hf_client=mock_client, api_key='test-api-key')
-    with pytest.raises(UserError, match='Unable to determine base URL'):
-        provider.base_url
+    A unit test, because it pins the mapping for each routing mode without sending a request.
+    """
+    provider = HuggingFaceProvider(
+        hf_client=AsyncInferenceClient(provider=provider_name, api_key='test-api-key'),
+        api_key='test-api-key',
+    )
+    assert provider.base_url == base_url
 
 
 def test_huggingface_model_profile_without_base_url():

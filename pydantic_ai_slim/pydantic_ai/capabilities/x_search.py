@@ -11,11 +11,12 @@ from pydantic_ai._utils import replace_no_init
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
-from pydantic_ai.native_tools import XSearchTool
+from pydantic_ai.native_tools import AbstractNativeTool, XSearchTool
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
 from ._deprecated_fallback_model import check_deprecated_fallback_model
+from ._native_restrictions import NativeRestriction
 from .native_or_local import NativeOrLocalTool
 
 if TYPE_CHECKING:
@@ -53,14 +54,16 @@ class XSearch(NativeOrLocalTool[AgentDepsT]):
     """If provided, only posts from these X handles will be included (max 20).
 
     Honored by the native X search tool, whether used directly on an xAI model or via the
-    `fallback_subagent_model` subagent.
+    `fallback_subagent_model` subagent. A tool passed as `native` has to set the same value,
+    with or without a `fallback_subagent_model`.
     """
 
     excluded_x_handles: list[str] | None
     """If provided, posts from these X handles will be excluded (max 20).
 
     Honored by the native X search tool, whether used directly on an xAI model or via the
-    `fallback_subagent_model` subagent.
+    `fallback_subagent_model` subagent. A tool passed as `native` has to set the same value,
+    with or without a `fallback_subagent_model`.
     """
 
     from_date: datetime | None
@@ -229,6 +232,15 @@ class XSearch(NativeOrLocalTool[AgentDepsT]):
         if self.fallback_subagent_model is not None:
             return False
         return self.allowed_x_handles is not None or self.excluded_x_handles is not None
+
+    def _native_restrictions(
+        self, native: AbstractNativeTool | None
+    ) -> dict[str, tuple[NativeRestriction, NativeRestriction]]:
+        tool = native if isinstance(native, XSearchTool) else XSearchTool()
+        return {
+            'allowed_x_handles': (self.allowed_x_handles, tool.allowed_x_handles),
+            'excluded_x_handles': (self.excluded_x_handles, tool.excluded_x_handles),
+        }
 
     def _resolved_native(self) -> XSearchNativeTool[AgentDepsT]:
         """Get the XSearchTool for the fallback, with capability-level overrides applied."""

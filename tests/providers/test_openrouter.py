@@ -250,7 +250,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
                 'openrouter_max_cache_points': None,
             },
         ),
-        # Unsupported downstream provider: no cache support at all.
+        # OpenAI before GPT-5.6: no cache support at all.
         (
             'openai/gpt-5-mini',
             {
@@ -259,6 +259,17 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
                 'openrouter_supports_tool_cache': False,
                 'openrouter_supports_dynamic_instruction_cache': False,
                 'openrouter_max_cache_points': None,
+            },
+        ),
+        # OpenAI GPT-5.6 and newer: `cache_control` only, which OpenRouter turns into a `prompt_cache_breakpoint`.
+        (
+            'openai/gpt-5.6-sol',
+            {
+                'openrouter_supports_cache_control': True,
+                'openrouter_supports_cache_ttl': False,
+                'openrouter_supports_tool_cache': False,
+                'openrouter_supports_dynamic_instruction_cache': False,
+                'openrouter_max_cache_points': 4,
             },
         ),
         # `~provider` latest-alias models resolve to the same downstream cache capabilities.
@@ -285,7 +296,7 @@ def test_openrouter_provider_model_profile(mocker: MockerFixture):
     ],
 )
 def test_openrouter_model_profile_cache_capabilities(model_name: str, expected_flags: dict[str, object]) -> None:
-    """Cache capability flags are derived from the downstream provider, not model-name matching."""
+    """Cache capability flags come from the downstream provider and, for OpenAI routes, the upstream model profile's `openai_supports_prompt_cache_breakpoints`."""
     provider = OpenRouterProvider(api_key='api-key')
     profile = provider.model_profile(model_name)
     assert profile is not None
@@ -557,3 +568,21 @@ def test_openrouter_optional_reasoning_routes_are_not_always_on(model_name: str)
     profile = OpenRouterProvider.model_profile(model_name)
     assert profile is not None
     assert profile.get('thinking_always_enabled', False) is False
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'supports_json_schema_output'),
+    [
+        ('moonshotai/kimi-k3', True),
+        ('moonshotai/kimi-k3.1-pro', True),
+        ('moonshotai/kimi-k2.6', False),
+    ],
+)
+def test_openrouter_kimi_json_schema_output(model_name: str, supports_json_schema_output: bool):
+    """Only the recorded Kimi K3 routes take `NativeOutput`; `test_openrouter_kimi_native_output` records them.
+
+    A unit test because the flag-off side is a pre-request guard, which no recording reaches.
+    """
+    profile = OpenRouterProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('supports_json_schema_output', False) is supports_json_schema_output

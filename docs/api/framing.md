@@ -10,3 +10,4 @@
             - register_tag
             - DataTag
             - RegisteredTag
+            - second_model_prompt

@@ -22,7 +22,9 @@ from pydantic import TypeAdapter, ValidationError
 from ... import ExternalToolset, ToolDefinition
 from ..._mcp_apps import get_mcp_app_tool_result
 from ..._utils import is_str_dict
+from ...computer_use import COMPUTER_KIND
 from ...conversation_store import ConversationEntry, ConversationStore
+from ...exceptions import UserError
 from ...messages import (
     ERROR_OUTCOMES,
     AudioUrl,
@@ -40,6 +42,7 @@ from ...messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponsePart,
     ModelSettingsDeltaPart,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -56,6 +59,7 @@ from ...messages import (
     ToolPartKind,
     ToolReturnContent,
     ToolReturnPart,
+    ToolUIVisibility,
     UploadedFile,
     UserContent,
     UserPromptPart,
@@ -74,6 +78,7 @@ from ...tools import (
 from ...toolsets import AbstractToolset
 from .._adapter import (
     DEFAULT_ALLOWED_CONTENT_TYPES,
+    answered_tool_call_ids,
     capability_load_delta_from_payload,
     capability_load_delta_payload,
     compaction_part_from_payload,
@@ -89,7 +94,17 @@ from .._adapter import (
     tool_availability_delta_payload,
     warn_dropped_tool_results,
 )
-from .._utils import MCP_APPS_UI_TYPE, client_error_text, get_ui_message_id, mcp_app_ui_payload, set_ui_message_id
+from .._event_stream import DEFAULT_KEEPALIVE_INTERVAL
+from .._utils import (
+    MCP_APPS_UI_TYPE,
+    client_error_text,
+    client_file_error,
+    client_view,
+    get_ui_message_id,
+    load_provider_details,
+    mcp_app_ui_payload,
+    set_ui_message_id,
+)
 
 try:
     from ag_ui.core import (
@@ -133,17 +148,22 @@ try:
         REASONING_VERSION,
         TOOL_AVAILABILITY_DELTA_ACTIVITY_TYPE,
         UPLOADED_FILE_ACTIVITY_TYPE,
+        PartProviderMetadata,
         dump_tool_return_content,
         parse_ag_ui_version,
         parse_builtin_tool_call_id,
         parse_encrypted_outcome,
         parse_encrypted_retry_feedback,
         parse_encrypted_structured_content,
+        parse_encrypted_text_provider_metadata,
+        parse_encrypted_tool_call_provider_metadata,
         parse_encrypted_tool_kind,
         parse_encrypted_tool_retry,
+        part_provider_metadata,
         rehydrate_tool_return_content,
         retry_feedback_encrypted_value_kwargs,
         structured_content_encrypted_value_kwargs,
+        text_provider_encrypted_value_kwargs,
         thinking_encrypted_metadata,
         tool_kind_encrypted_value_kwargs,
         warn_encrypted_value_not_persisted,
@@ -281,7 +301,11 @@ def _binary_input_to_user_content(
             constructor = media_type_constructors.get(part.mime_type.split('/', 1)[0], DocumentUrl)
             return constructor(url=part.url, media_type=part.mime_type)
     if part.data:
-        return BinaryContent(data=b64decode(part.data), media_type=part.mime_type)
+        try:
+            data = b64decode(part.data)
+        except ValueError as e:
+            raise client_file_error(f'`BinaryInputContent` data must be base64-encoded: {e}', part.data) from e
+        return BinaryContent.narrow_type(BinaryContent(data=data, media_type=part.mime_type))
     raise ValueError('BinaryInputContent must have either a `url` or `data` field.')
 
 
@@ -463,12 +487,14 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         preserve_file_data: bool = False,
         manage_system_prompt: Literal['server', 'client'] = 'server',
         manage_message_history: Literal['client', 'server'] = 'client',
+        default_ui_visibility: ToolUIVisibility = 'public',
         conversation_store: ConversationStore | None = None,
         conversation_scope: str | None = None,
         allowed_file_url_schemes: frozenset[str] = frozenset({'http', 'https'}),
         allowed_file_url_force_download: frozenset[ForceDownloadMode] = frozenset(),
         allow_uploaded_files: bool = False,
         allowed_content_types: frozenset[str] | None = DEFAULT_ALLOWED_CONTENT_TYPES,
+        keepalive_interval: float | None = DEFAULT_KEEPALIVE_INTERVAL,
         include_usage: bool = False,
         **kwargs: Any,
     ) -> AGUIAdapter[AgentDepsT, OutputDataT]:
@@ -480,12 +506,14 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             preserve_file_data=preserve_file_data,
             manage_system_prompt=manage_system_prompt,
             manage_message_history=manage_message_history,
+            default_ui_visibility=default_ui_visibility,
             conversation_store=conversation_store,
             conversation_scope=conversation_scope,
             allowed_file_url_schemes=allowed_file_url_schemes,
             allowed_file_url_force_download=allowed_file_url_force_download,
             allow_uploaded_files=allow_uploaded_files,
             allowed_content_types=allowed_content_types,
+            keepalive_interval=keepalive_interval,
             include_usage=include_usage,
             **kwargs,
         )
@@ -510,17 +538,19 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         A `ToolMessage` carries no tool name, so it only loads after the `AssistantMessage` that made the
         call, which a client sending only its new messages leaves out. The stored history's pending call
         stands in for it, so nothing the client sends decides which call it answers. A result for a call
-        that isn't pending is dropped with a warning, as `manage_message_history='server'` drops it anyway.
+        that isn't pending is dropped with a warning, as `manage_message_history='server'` drops it anyway. The
+        exception is a call of the stored history's last response that the history already answers: a plain
+        continuation echoes the stored history back and so resends that result, which drops without a warning.
         """
         messages = self.run_input.messages
         orphaned = _orphaned_tool_call_ids(messages)
         if not orphaned:
             return self.messages
         pending = [call for call in pending_tool_calls(message_history) if call.tool_call_id in orphaned]
-        if dropped := len(orphaned) - len(pending):
+        pending_ids = {call.tool_call_id for call in pending}
+        if dropped := len(orphaned - pending_ids - answered_tool_call_ids(message_history)):
             warn_dropped_tool_results(dropped, stacklevel=5)
-        answered = {call.tool_call_id for call in pending}
-        dropped_ids = orphaned - answered
+        dropped_ids = orphaned - pending_ids
         kept = [m for m in messages if not isinstance(m, ToolMessage) or m.tool_call_id not in dropped_ids]
         if pending:
             calls = [
@@ -571,8 +601,13 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         The full mapping, including which payloads raise instead of denying, is documented under
         [Tool approval (interrupts)](../../ui/ag-ui.md#tool-approval-interrupts).
 
-        Raises `UserError` for a payload that fails validation, and for a `ResumeEntry.interrupt_id`
-        that carries no recognizable prefix. Both are resolved inside the run stream (see
+        An `interrupt_id` that appears more than once is accepted when every entry maps to the same
+        approval, so a client that repeats an answer still resumes the run.
+
+        Raises `UserError` for a payload that fails validation, for a `ResumeEntry.interrupt_id`
+        that carries no recognizable prefix, and for an `interrupt_id` whose entries map to
+        different approvals, since no single answer can be taken from them. All three are resolved
+        inside the run stream (see
         [`run_stream_native`][pydantic_ai.ui.UIAdapter.run_stream_native]), so they reach the client
         as a `RunErrorEvent` rather than escaping the streaming response.
 
@@ -584,9 +619,15 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         resume: list[ResumeEntry] | None = getattr(self.run_input, 'resume', None)
         if not resume:
             return None
-        approvals: dict[str, DeferredToolApprovalResult | bool] = {
-            interrupt_id_to_tool_call_id(entry.interrupt_id): resume_entry_to_approval(entry) for entry in resume
-        }
+        approvals: dict[str, DeferredToolApprovalResult | bool] = {}
+        for entry in resume:
+            tool_call_id = interrupt_id_to_tool_call_id(entry.interrupt_id)
+            approval = resume_entry_to_approval(entry)
+            if approvals.setdefault(tool_call_id, approval) != approval:
+                raise UserError(
+                    f'ResumeEntry.interrupt_id {entry.interrupt_id!r} appears more than once in `resume` with '
+                    'different answers; each interrupt takes one answer.'
+                )
         return DeferredToolResults(approvals=approvals)
 
     @classmethod
@@ -600,6 +641,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             use_encrypted_value=parse_ag_ui_version(DEFAULT_AG_UI_VERSION) >= ENCRYPTED_VALUE_VERSION,
             preserve_file_data=preserve_file_data,
         )
+        chat_message_target: ModelMessage | None = None
         for msg in messages:
             checkpoint = builder.checkpoint()
             match msg:
@@ -637,11 +679,20 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             # message or the previous one extended, and some AG-UI messages add no parts at all, so ask the
             # builder rather than assume the tail. An AG-UI message lands in a request or a response, never
             # both (an `ActivityMessage` can be either), so whichever lookup answers is the one.
+            # An `ActivityMessage` never replaces the id a chat message kept on the same message, the rule
+            # `dump_messages` follows when it puts the id back.
             target = builder.last_modified(checkpoint, of_type=ModelRequest) or builder.last_modified(
                 checkpoint, of_type=ModelResponse
             )
-            if target is not None:
-                set_ui_message_id(target, msg.id)
+            if target is None or (isinstance(msg, ActivityMessage) and target is chat_message_target):
+                continue
+            set_ui_message_id(target, msg.id)
+            if not isinstance(msg, ActivityMessage):
+                chat_message_target = target
+
+        for message in builder.messages:
+            if isinstance(message, ModelResponse):
+                message.parts = _native_returns_before_function_calls(message.parts)
 
         # Parts above are built as base `ToolCallPart`/`ToolReturnPart`/`NativeTool*Part` carrying a
         # `tool_kind` claim; promote them to their typed subclasses in one best-effort pass.
@@ -743,13 +794,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
                 case ThinkingPart():
                     _dump_thinking_part(part, context)
                 case ToolCallPart():
-                    context.tool_calls_list.append(
-                        ToolCall(
-                            id=part.tool_call_id,
-                            function=FunctionCall(name=part.tool_name, arguments=part.args_as_json_str()),
-                            **tool_kind_encrypted_value_kwargs(part.tool_kind, supported=context.use_encrypted_value),
-                        )
-                    )
+                    _dump_tool_call_part(part, context)
                 case NativeToolCallPart():
                     _dump_native_tool_call_part(part, context)
                 case NativeToolReturnPart():
@@ -774,8 +819,13 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         *,
         ag_ui_version: str = DEFAULT_AG_UI_VERSION,
         preserve_file_data: bool = False,
+        default_ui_visibility: ToolUIVisibility = 'public',
     ) -> list[Message]:
-        """Transform Pydantic AI messages into AG-UI messages.
+        """Transform Pydantic AI messages into AG-UI messages, as the client is to be sent them.
+
+        A tool's calls and returns are dumped by their `ui_visibility` stamp: neither for a `'private'` tool, and a
+        `'redacted'` tool's calls with a placeholder instead of each result. See
+        [Tool visibility](../../ui/overview.md#tool-visibility).
 
         Note: The round-trip `dump_messages` -> `load_messages` is not fully lossless:
 
@@ -783,13 +833,31 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
           no trusted message-level carrier for framework or provider state; general client-controlled
           metadata must not be restored as server-side state. The one thing `load_messages` keeps in
           the reserved `__pydantic_ai__` namespace is the AG-UI message id, which comes back on the
-          last message dumped from each `ModelMessage`.
+          last chat message dumped from each `ModelMessage`. An activity message dumped beside a chat
+          message never takes it; a message that dumps to activity messages alone puts it on the last of them.
         - A response's [`canonical_system`][pydantic_ai.messages.ModelResponse.canonical_system] comes back,
           with its `provider_name`, only from a part that carries the response's `provider_name`: a
-          `ThinkingPart`, a `CompactionPart`, or a `FilePart` with `preserve_file_data=True`. Its other
-          provider fields, such as `provider_url`, are lost.
-        - `TextPart.id`, `.provider_name`, `.provider_details`, `.citations` are lost.
-        - `ToolCallPart.id`, `.provider_name`, `.provider_details` are lost.
+          `ThinkingPart`, a `CompactionPart`, a `FilePart` with `preserve_file_data=True`, or, from
+          `ag_ui_version='0.1.11'`, a `TextPart` or `ToolCallPart`. Its other provider fields, such as
+          `provider_url`, are lost.
+        - `TextPart.id` and `.citations` are lost, and so are `.provider_name` and `.provider_details`
+          when `ag_ui_version < '0.1.11'`. From 0.1.11 those two ride the `AssistantMessage`'s
+          `encrypted_value`, so Gemini's thought signatures come back. Only the `provider_details` that
+          [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] keeps for a client-held history ride
+          along; the rest, such as a text's citations, are lost.
+        - Text parts dumped into one `AssistantMessage` reload as one `TextPart`. It keeps the
+          `.provider_name` and `.provider_details` the parts that have either agree on, and none when
+          they differ. Parts that have neither don't count, nor does a part with no kept key beside one
+          that has some, so the merged text can carry fields that only some of its parts had.
+        - The `.provider_name` and `.provider_details` of an empty `TextPart` beside tool calls are lost,
+          and so is the part: a load only decorates the parts it builds without the carrier, so a signed
+          empty text that Gemini put beside a function call isn't restored. The function call's own
+          signature is.
+        - `ToolCallPart.id` is lost, and so are `.provider_name` and `.provider_details` when
+          `ag_ui_version < '0.1.11'`. From 0.1.11 those two ride the `ToolCall`'s `encrypted_value`,
+          except on a computer call, which reloads without them and goes back as a plain call, since
+          its provider's own call is replayed from them and a flagged Gemini call needs the result's
+          `metadata`, which is lost.
         - `ToolCallPart.args` and `NativeToolCallPart.args` that don't parse as a JSON object are
           rewritten to `'{"INVALID_JSON":"<raw args>"}'` (see
           [`args_as_json_str`][pydantic_ai.messages.BaseToolCallPart.args_as_json_str]), so the raw
@@ -802,12 +870,12 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         - `NativeToolReturnPart.provider_details` is lost.
         - `tool_kind` is lost when `ag_ui_version < '0.1.11'` (before its `encrypted_value` carrier
           existed), so typed tool parts reload as their base classes.
-        - A failed, denied or interrupted (native) tool return keeps its `tool_kind`, but reloads as a
+        - A failed, denied, interrupted or skipped (native) tool return keeps its `tool_kind`, but reloads as a
           plain `ToolReturnPart` / `NativeToolReturnPart`: only successful returns are promoted to typed parts.
         - A non-`'success'` `outcome` on a (native) tool return survives via the `encrypted_value`
           carrier from 0.1.11 (`ToolMessage` has no outcome slot). Below that, `'failed'` survives
           via `ToolMessage.error`, `'denied'` and `'retried'` reload as `'failed'`, and
-          `'interrupted'` reloads as `'success'`.
+          `'interrupted'` and `'skipped'` reload as `'success'`.
         - `RetryFeedbackPart` dumps as a message in the voice the model is shown it in — a
           `UserMessage` for a `'validation_error'` or `'model_retry'`, a `SystemMessage` for
           `'no_output'` feedback in the framework's own words — with the part
@@ -825,8 +893,9 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
           instead. Provider adapters emit compaction parts outside call/return pairs, so this only
           affects hand-constructed histories.
         - `CachePoint` and `UploadedFile` content items are dropped (unless `preserve_file_data=True`).
-        - `FileUrl.force_download` is dropped when `ag_ui_version < '0.1.15'` (before typed
-          multimodal content gained a metadata carrier) on an installed `ag-ui-protocol < 1.0`.
+        - `FileUrl.force_download` and a custom `identifier` on a `FileUrl` or `BinaryContent` are dropped
+          when `ag_ui_version < '0.1.15'` (before typed multimodal content gained a metadata carrier) on an
+          installed `ag-ui-protocol < 1.0`; the file then reloads with its computed identifier.
         - `ThinkingPart` is dropped when `ag_ui_version='0.1.10'`.
         - `FilePart` is silently dropped unless `preserve_file_data=True`.
         - `UploadedFile` in a multi-item `UserPromptPart` is split into a separate activity message
@@ -848,10 +917,15 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             ag_ui_version: AG-UI protocol version controlling `ThinkingPart` emission.
             preserve_file_data: Whether to include `FilePart` and `UploadedFile` items as `ActivityMessage`s.
                 (Multimodal tool-return files always ride inline in `ToolMessage.content` and are unaffected.)
+            default_ui_visibility: What the client is sent for a tool part with no `ui_visibility` stamp, as
+                [`UIAdapter.default_ui_visibility`][pydantic_ai.ui.UIAdapter.default_ui_visibility]. A stamped
+                part is dumped by its stamp, so this only reaches history without stamps, such as one from an
+                earlier version or a run that didn't set a default.
 
         Returns:
             A list of AG-UI Message objects.
         """
+        messages = client_view(messages, default_ui_visibility)
         result: list[Message] = []
 
         if parse_ag_ui_version(ag_ui_version) < ENCRYPTED_VALUE_VERSION and any(
@@ -885,10 +959,16 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
             else:
                 assert_never(msg)
             # `load_messages` kept the id of the last AG-UI message merged into `msg`, so it goes back on the
-            # last AG-UI message dumped from it. The others keep their fresh ids: several tool results in one
-            # request become several `ToolMessage`s, and those need distinct ids.
+            # last chat message dumped from it. The others keep their fresh ids: several tool results in one
+            # request become several `ToolMessage`s, and those need distinct ids. An `ActivityMessage` is
+            # skipped: it carries a framework record the run added after the client's message, such as the
+            # settings change behind a user prompt, and `@ag-ui/client` never sends it back, so the id has
+            # to stay on the message the client will resend for a regenerate or edit to find the stored turn
+            # (https://github.com/pydantic/pydantic-ai/issues/12691). A message that dumps to activities
+            # alone keeps the id on the last of them.
             if dumped and (ui_message_id := get_ui_message_id(msg)) is not None:
-                dumped[-1].id = ui_message_id
+                target = next((m for m in reversed(dumped) if not isinstance(m, ActivityMessage)), dumped[-1])
+                target.id = ui_message_id
             result.extend(dumped)
 
         return result
@@ -945,12 +1025,28 @@ def _load_assistant_message(assistant_msg: AssistantMessage, context: _LoadMessa
     # An empty answer only marks a response boundary, so content that follows it in the same
     # response replaces it rather than joining it.
     last = builder.messages[-1] if builder.messages else None
-    if (content or tool_calls_list) and isinstance(last, ModelResponse) and last.parts == [TextPart(content='')]:
+    if (
+        (content or tool_calls_list)
+        and isinstance(last, ModelResponse)
+        and len(last.parts) == 1
+        and isinstance(last.parts[0], TextPart)
+        and last.parts[0].content == ''
+    ):
         builder.messages.pop()
+    provider = parse_encrypted_text_provider_metadata(
+        assistant_msg.encrypted_value if context.use_encrypted_value else None
+    )
     # An empty answer still keeps its place as a response, so the request after it doesn't
     # merge into the one before it.
     if content or (content == '' and not tool_calls_list):
-        builder.add(TextPart(content=content))
+        builder.add(
+            TextPart(
+                content=content,
+                provider_name=provider.get('provider_name'),
+                provider_details=provider.get('provider_details'),
+            )
+        )
+        restore_canonical_system(builder, provider.get('provider_name'), provider.get('canonical_system'))
     if tool_calls_list:
         for tool_call in tool_calls_list:
             _load_tool_call(tool_call, context)
@@ -981,14 +1077,24 @@ def _load_tool_call(tool_call: ToolCall, context: _LoadMessagesContext) -> None:
             )
         )
     else:
+        # A computer call never takes provider fields, as `_dump_tool_call_part` leaves them off, so a client that
+        # adds them can't bring back the request that exemption avoids.
+        provider: PartProviderMetadata = (
+            parse_encrypted_tool_call_provider_metadata(tool_call.encrypted_value)
+            if context.use_encrypted_value and tool_kind != COMPUTER_KIND.id
+            else {}
+        )
         context.builder.add(
             ToolCallPart(
                 tool_name=tool_name,
                 tool_call_id=tool_call_id,
                 args=tool_call.function.arguments,
                 tool_kind=tool_kind,
+                provider_name=provider.get('provider_name'),
+                provider_details=provider.get('provider_details'),
             )
         )
+        restore_canonical_system(context.builder, provider.get('provider_name'), provider.get('canonical_system'))
 
 
 def _load_tool_message(tool_msg: ToolMessage, context: _LoadMessagesContext) -> None:
@@ -1014,7 +1120,7 @@ def _load_tool_message(tool_msg: ToolMessage, context: _LoadMessagesContext) -> 
     # serializes to the provider.
     encrypted_tool_kind = parse_encrypted_tool_kind(tool_msg.encrypted_value) if context.use_encrypted_value else None
     tool_kind = encrypted_tool_kind or context.tool_kinds.get(tool_call_id)
-    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] = 'success'
+    outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried', 'skipped'] = 'success'
     encrypted_outcome = parse_encrypted_outcome(tool_msg.encrypted_value) if context.use_encrypted_value else None
     retry = None
     if encrypted_outcome is not None:
@@ -1054,6 +1160,27 @@ def _load_tool_message(tool_msg: ToolMessage, context: _LoadMessagesContext) -> 
         )
 
 
+def _native_returns_before_function_calls(parts: Sequence[ModelResponsePart]) -> list[ModelResponsePart]:
+    """`parts` with each `NativeToolReturnPart` moved ahead of the function `ToolCallPart`s directly before it.
+
+    An `AssistantMessage` lists all of a response's tool calls before the `ToolMessage`s that answer
+    them, so a native tool return otherwise loads after a function call that followed its native call.
+    A function call ends the model's turn, and Anthropic rejects a server tool result after a `tool_use`.
+    """
+    ordered: list[ModelResponsePart] = []
+    function_calls: list[ModelResponsePart] = []
+    for part in parts:
+        if isinstance(part, ToolCallPart):
+            function_calls.append(part)
+        else:
+            if not isinstance(part, NativeToolReturnPart):
+                ordered.extend(function_calls)
+                function_calls.clear()
+            ordered.append(part)
+    ordered.extend(function_calls)
+    return ordered
+
+
 def _tool_return_content_from_parts(parts: list[UserContent]) -> ToolReturnContent:
     if len(parts) == 1 and isinstance(parts[0], str):
         return rehydrate_tool_return_content(parts[0])
@@ -1067,7 +1194,7 @@ def _load_reasoning_message(reasoning_msg: ReasoningMessage, builder: MessagesBu
         metadata: dict[str, Any] = json.loads(reasoning_msg.encrypted_value) if reasoning_msg.encrypted_value else {}
         if not isinstance(metadata, dict):
             metadata = {}
-    except (json.JSONDecodeError, RecursionError):  # `RecursionError` on deeply nested JSON
+    except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
         metadata = {}
     builder.add(
         ThinkingPart(
@@ -1075,7 +1202,7 @@ def _load_reasoning_message(reasoning_msg: ReasoningMessage, builder: MessagesBu
             id=metadata.get('id'),
             signature=metadata.get('signature'),
             provider_name=metadata.get('provider_name'),
-            provider_details=metadata.get('provider_details'),
+            provider_details=load_provider_details(metadata.get('provider_details')),
         )
     )
     restore_canonical_system(builder, metadata.get('provider_name'), metadata.get('canonical_system'))
@@ -1107,8 +1234,13 @@ def _load_file_activity(activity_msg: ActivityMessage, builder: MessagesBuilder)
     activity_content = activity_msg.content
     url = activity_content.get('url', '')
     if not url:
-        raise ValueError(f'ActivityMessage with activity_type={FILE_ACTIVITY_TYPE!r} must have a non-empty url.')
-    binary_content = BinaryContent.from_data_uri(url)
+        raise client_file_error(
+            f'`ActivityMessage` with activity_type={FILE_ACTIVITY_TYPE!r} must have a non-empty url.', url
+        )
+    try:
+        binary_content = BinaryContent.from_data_uri(url)
+    except ValueError as e:
+        raise client_file_error(str(e), url) from e
     vendor_metadata = activity_content.get('vendor_metadata')
     # `vendor_metadata` is client-supplied and typed `Any`; assignment on the
     # (non-`validate_assignment`) `BinaryContent` dataclass bypasses validation,
@@ -1120,7 +1252,7 @@ def _load_file_activity(activity_msg: ActivityMessage, builder: MessagesBuilder)
             content=binary_content,
             id=activity_content.get('id'),
             provider_name=activity_content.get('provider_name'),
-            provider_details=activity_content.get('provider_details'),
+            provider_details=load_provider_details(activity_content.get('provider_details')),
         )
     )
     restore_canonical_system(builder, activity_content.get('provider_name'), activity_content.get('canonical_system'))
@@ -1317,6 +1449,8 @@ class _DumpResponseContext:
     builtin_returns: dict[str, NativeToolReturnPart]
     result: list[Message] = field(default_factory=list[Message])
     text_content: list[str] = field(default_factory=list[str])
+    text_providers: list[PartProviderMetadata] = field(default_factory=list[PartProviderMetadata])
+    """The provider fields of each `TextPart` in `text_content` that has any."""
     tool_calls_list: list[ToolCall] = field(default_factory=list[ToolCall])
     tool_messages: list[ToolMessage] = field(default_factory=list[ToolMessage])
 
@@ -1324,15 +1458,30 @@ class _DumpResponseContext:
 def _flush_assistant_content(context: _DumpResponseContext) -> None:
     if not context.text_content and not context.tool_calls_list:
         return
+    # The message's text reloads as one `TextPart`, so it keeps provider fields only when every part that has any
+    # agrees on them. Combining different ones would send one part's data as another's: a `'commentary'` phase on a
+    # final answer, or two Gemini signatures merged into one, which Google says not to do (see
+    # `_thought_signature_details` in `models/google.py`). Parts without fields don't count, so a signature Gemini
+    # put on the last part of a text still comes back. Google also says not to merge a signed part with an unsigned
+    # one; the text reloads as one part anyway, and keeping the signature is the chosen trade-off.
+    # A part left with no kept key doesn't count beside one that has some, as a part without provider fields doesn't.
+    providers = [provider for provider in context.text_providers if 'provider_details' in provider] or (
+        context.text_providers
+    )
+    text_provider: PartProviderMetadata = (
+        providers[0] if providers and all(provider == providers[0] for provider in providers) else {}
+    )
     context.result.append(
         AssistantMessage(
             id=_new_message_id(),
             content='\n'.join(context.text_content) if context.text_content else None,
             tool_calls=context.tool_calls_list if context.tool_calls_list else None,
+            **text_provider_encrypted_value_kwargs(text_provider, supported=context.use_encrypted_value),
         )
     )
     context.result.extend(context.tool_messages)
     context.text_content = []
+    context.text_providers = []
     context.tool_calls_list = []
     context.tool_messages = []
 
@@ -1345,6 +1494,12 @@ def _dump_text_part(part: TextPart, index: int, context: _DumpResponseContext) -
         context.text_content[-1] += part.content
     else:
         context.text_content.append(part.content)
+    if provider := part_provider_metadata(
+        part,
+        canonical_system=part_canonical_system(context.msg, part.provider_name),
+        as_client_held=True,
+    ):
+        context.text_providers.append(provider)
 
 
 def _dump_thinking_part(part: ThinkingPart, context: _DumpResponseContext) -> None:
@@ -1361,6 +1516,31 @@ def _dump_thinking_part(part: ThinkingPart, context: _DumpResponseContext) -> No
             id=_new_message_id(),
             content=part.content,
             encrypted_value=json.dumps(encrypted) if encrypted else None,
+        )
+    )
+
+
+def _dump_tool_call_part(part: ToolCallPart, context: _DumpResponseContext) -> None:
+    # A model sends a computer call back as the item or block its provider issued when `provider_details` hold it,
+    # and Gemini's reply to a flagged call needs the result's `metadata`, which AG-UI doesn't carry. A load only
+    # decorates the parts it builds without the carrier, so a computer call reloads without these fields and goes
+    # back as the plain call and result it would without them.
+    provider: PartProviderMetadata = (
+        {}
+        if part.tool_kind == COMPUTER_KIND.id
+        else part_provider_metadata(
+            part,
+            canonical_system=part_canonical_system(context.msg, part.provider_name),
+            as_client_held=True,
+        )
+    )
+    context.tool_calls_list.append(
+        ToolCall(
+            id=part.tool_call_id,
+            function=FunctionCall(name=part.tool_name, arguments=part.args_as_json_str()),
+            **tool_kind_encrypted_value_kwargs(
+                part.tool_kind, supported=context.use_encrypted_value, provider=provider
+            ),
         )
     )
 

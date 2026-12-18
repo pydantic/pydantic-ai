@@ -6,6 +6,25 @@ Have an agent review and revise its answer before the run ends. Use it where a s
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Refine Output: review and revise the answer before the run ends
+    accDescr: When the run would end with an output, RefineOutput appends a review instruction, a ReviewRoundPart, and the model gives the complete answer again, revised, with its tools available. This repeats for each of the rounds, and the last answer is the run's output. Runs that pause for deferred tools, wait on a pending model response, have an output that came from no model request, or use run_stream end without a review.
+    model(["model"])
+    answer["answer"]
+    refine["RefineOutput(rounds=1)<br/>appends a review<br/>instruction"]:::capability
+    output["run output<br/>the last answer"]
+    skipped["deferred tools, pending<br/>response, no model request,<br/>run_stream: no review"]:::blocked
+    model --> answer
+    answer -->|"rounds left"| refine
+    refine -->|"review and answer again"| model
+    answer -->|"no rounds left"| output
+    answer -.-x skipped
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Usage
 
 uv:
