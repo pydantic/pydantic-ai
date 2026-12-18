@@ -95,9 +95,9 @@ ROLE_SITES: dict[Site, str] = {
         '`model_request_parameters.instruction_parts`, the same prefix the request already sends, which holds only '
         "'operator' instructions, since a capability's instructions below 'operator' go into history as framed data"
     ),
-    (CORE + 'models/__init__.py', '_tool_change_announcements', SYSTEM_PART): (
-        'KNOWN: #15747: the announcement names removed and newly available tools in system voice and only framing '
-        'tags are kept out of a name, so a tool name that reads as an instruction is restated there verbatim'
+    (CORE + 'models/__init__.py', '_tool_change_announcement', SYSTEM_PART): (
+        'the announcement of removed and newly available tools, in system voice; a name with a framing tag is left '
+        "out, and unless the request's own tools vouch for the names, so is any name that isn't a plain tool name"
     ),
     (CORE + 'models/__init__.py', '_request_parts_without_load_deltas', SYSTEM_PART): (
         "the framework's fixed note for an unload from application code (`capability_unload_notes`): fixed wording "
