@@ -259,11 +259,12 @@ class _SessionIPythonToolset(WrapperToolset[AgentDepsT]):
                 'code mode with `/set run.code_mode false`.'
             )
         _require_full_permissions(ctx, permissions=self.permissions, permission_mode=self.permission_mode)
-        if ctx.workspace.read_only:
+        # The kernel can do anything a command can, so a workspace that refuses commands refuses it too.
+        if ctx.workspace.refuses_commands:
             raise UserError(
                 'IPython code mode (`run.code_mode_backend = "ipython"`) cannot be used with a read-only '
-                'workspace. Switch back with `/set run.code_mode_backend monty` or turn off code mode with '
-                '`/set run.code_mode false`.'
+                'workspace or a `PathPolicyWorkspace` with patterns. Switch back with '
+                '`/set run.code_mode_backend monty` or turn off code mode with `/set run.code_mode false`.'
             )
         cwd = None if isinstance(ctx.workspace.backend, UnavailableWorkspace) else await ctx.workspace.working_dir()
         shared = (
