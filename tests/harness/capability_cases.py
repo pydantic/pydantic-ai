@@ -977,10 +977,12 @@ CASES: dict[str, CapabilityCase] = {
             _check_sub_agents,
         ),
         calls=CALLS['SubAgents'],
-        # Under DBOS the delegation runs inline in the workflow, so recovery sends the helper's request again: its
-        # cell in DBOS's support table is `broken`, matching exactly that repeat (#16919).
         durable_steps=DurableSteps(
             temporal=('toolset__sub_agents__call_tool',),
+            dbos=(
+                'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
+                'capability__sub_agents.delegate',
+            ),
             prefect=('Call Tool: delegate_task',),
             aws_lambda=('function_toolset__sub_agents.call_tool:delegate_task',),
             absurd=('function_toolset__sub_agents.call_tool:delegate_task',),
@@ -1265,6 +1267,16 @@ CASES: dict[str, CapabilityCase] = {
     '_StandaloneSubAgents': CapabilityCase(
         Anonymous(
             'the hookless stand-in a directly registered `SubAgentToolset` records its spans for; never configured'
+        )
+    ),
+    '_StandaloneCDPBrowser': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `CDPBrowserToolset` records its drive span for; never configured'
+        )
+    ),
+    '_StandaloneSmartSearch': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `SmartSearchToolset` records its span for; never configured'
         )
     ),
     '_CompleteSummary': CapabilityCase(
