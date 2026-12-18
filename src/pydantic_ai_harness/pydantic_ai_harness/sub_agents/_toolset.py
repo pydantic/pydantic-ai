@@ -28,6 +28,7 @@ from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -162,6 +163,10 @@ SELF_AGENT_NAME = 'self'
 
 DEFAULT_MAX_DEPTH = 3
 """Default `SubAgents.max_depth`: the top-level run, its delegates, and theirs."""
+
+PLAIN_DELEGATION_PATCH = 'pydantic_ai_harness.sub_agents.plain_delegation_in_unit'
+"""The replay patch that runs a plain delegation in a durable unit of its own on an engine that runs function tools
+in workflow code, so recovering the run reuses its result instead of sending the delegate's requests again."""
 
 _PARTIAL_OUTPUT_TAG = register_tag('partial_output')
 
@@ -824,6 +829,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         deferred_state_store: DeferredStateStore | None = None,
         _record_delegation: RecordDelegation | None = None,
         _charged_by_capability: bool = False,
+        _plain_delegation_gated: bool = False,
     ) -> None:
         super().__init__(id=id)
         if dynamic_agents is not None and created is None:
@@ -875,6 +881,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # `SubAgents` counts in its per-run instance instead, with `CountedDelegations`, and passes no `call_counts`.
         # The delegate tool then marks a call that never started in its result, which that wrapper refunds and unwraps.
         self._charged_by_capability = _charged_by_capability
+        # Set by `SubAgents` from the same check that declares `PLAIN_DELEGATION_PATCH`, so the two never disagree.
+        self._plain_delegation_gated = _plain_delegation_gated
         # A delegation to the running agent runs the child on the same durable agent, so with `include_self`,
         # `delegate_task` runs outside a durable unit, in the workflow, where the child's model requests and tools
         # become units of their own. Inside a unit, the child would have no parent run's model (`ctx.model` is
@@ -1269,6 +1277,16 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """Run the delegation in a durable unit of its own if it gets one, else return `None`."""
         record = self._record_delegation
         if record is None or not ctx.in_durable_context or self._is_self(agent_name):
+            return None
+        if self._plain_delegation_gated and (
+            # A plain delegation runs inside the tool call's own durable unit or child workflow, except on an engine
+            # that runs function tools in workflow code, where a run recorded before the patch keeps running it there.
+            isinstance(ctx, DurableRunContext)
+            or not ctx.durability.runs_function_tools_inline
+            # A delegate bound to a durability capability of its own records its steps there, in workflow code.
+            or ((sub_agent := self._agents.get(agent_name)) is not None and _bound_to_durability(sub_agent.agent))
+            or not await replay_patched(ctx, PLAIN_DELEGATION_PATCH)
+        ):
             return None
         created = self._created.get(ctx.run_id or '', {}).get(agent_name)
         spec = created[0] if created else None
@@ -2436,6 +2454,11 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
         cost_limit=cost,
         count_tokens_before_request=parent.count_tokens_before_request or child.count_tokens_before_request,
     )
+
+
+def _bound_to_durability(agent: AbstractAgent[Any, Any]) -> bool:
+    """Whether `agent` has a durability capability of its own."""
+    return BaseDurabilityCapability.from_agent(agent) is not None
 
 
 def _runs_child_workflows(agent: AbstractAgent[Any, Any]) -> bool:
