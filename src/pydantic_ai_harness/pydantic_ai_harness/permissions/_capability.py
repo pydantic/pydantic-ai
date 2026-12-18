@@ -997,16 +997,23 @@ def _nests_tool_return(result: object) -> bool:
 
 
 def _remembered_in(messages: Sequence[ModelMessage], remembered: _Remembered, tool_name: str) -> bool:
-    for message in messages:
-        for part in message.parts:
-            if isinstance(part, ToolReturnPart) and part.tool_name == tool_name and is_str_dict(part.metadata):
-                try:
-                    namespace = part.metadata.get(_PYDANTIC_AI_METADATA_KEY)
-                    if _RememberedMetadata.model_validate(namespace).permissions == remembered:
-                        return True
-                except ValidationError:
-                    continue
-    return False
+    return any(_remembered_by(part, tool_name) == remembered for message in messages for part in message.parts)
+
+
+def _remembered_by(part: object, tool_name: str) -> _Remembered | None:
+    """The approval a `tool_name` return remembers, read only from the plain data `Permissions` writes.
+
+    That is the shape the registration above holds to a capability's ceiling.
+    """
+    if not (isinstance(part, ToolReturnPart) and part.tool_name == tool_name and is_str_dict(part.metadata)):
+        return None
+    namespace = part.metadata.get(_PYDANTIC_AI_METADATA_KEY)
+    if not is_str_dict(namespace):
+        return None
+    try:
+        return _RememberedMetadata.model_validate(namespace).permissions
+    except ValidationError:
+        return None
 
 
 def person_only_request(metadata: object) -> bool:
