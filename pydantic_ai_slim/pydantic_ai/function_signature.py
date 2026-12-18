@@ -301,8 +301,8 @@ class FunctionParam:
     description: str | None = None
     kind: Literal['param', 'variadic'] = 'param'
     """Whether this entry is a named schema property (`'param'`) or the schema's top-level
-    `additionalProperties` (`'variadic'`). For `'variadic'`, `type` is the type of each extra value,
-    `default` is ignored, and its key in `FunctionSignature.params` is its Python `name` rather than a
+    `additionalProperties` (`'variadic'`). For `'variadic'`, `type` is the type of each extra value
+    and its key in `FunctionSignature.params` is its Python `name` rather than a
     schema property name. Code walking `params` distinguishes the two by this `kind`."""
 
     def __str__(self) -> str:
@@ -743,19 +743,21 @@ def _build_params_from_schema(
         return {**required_params, **optional_params}
 
     # True and {} both normalize to {} here, which the walker renders as _ANY.
-    # A type's name is its identity in `referenced_types`, and a `$ref` finds its def by name. The extra values are
-    # walked from a path whose type name starts no name taken so far, so a type generated for them is never taken
-    # for one a named property generated. The digits added outnumber those that follow the prefix in any taken name.
-    prefix = _path_to_typename(tool_name, 'additionalProperties')
-    tails = [name[len(prefix) :] for name in (*referenced_types, *defs) if name.startswith(prefix)]
-    digits = max((len(tail) - len(tail.lstrip('0123456789')) for tail in tails), default=-1) + 1
-    kwargs_type = _schema_to_type_expr(
-        _normalize_schema_node(additional_properties),
-        defs,
-        referenced_types,
-        tool_name,
-        'additionalProperties' + '2' * digits,
-    )
+    # `patternProperties` assigns its own schema to the keys it matches, so no single type fits every extra value.
+    if 'patternProperties' in schema:
+        kwargs_type: TypeExpr = _ANY
+    else:
+        # A type's name is its identity in `referenced_types`, and a `$ref` finds its def by name. The extra values
+        # are walked from a path whose type name starts no name taken so far, so a type generated for them is never
+        # taken for one a named property generated. The new path has one more `2` than the longest run of leading
+        # digits after the prefix in any taken name, so it cannot prefix any taken name.
+        path = 'additionalProperties'
+        prefix = _path_to_typename(tool_name, path)
+        tails = [name[len(prefix) :] for name in (*referenced_types, *defs) if name.startswith(prefix)]
+        digits = max((len(tail) - len(tail.lstrip('0123456789')) for tail in tails), default=-1) + 1
+        kwargs_type = _schema_to_type_expr(
+            _normalize_schema_node(additional_properties), defs, referenced_types, tool_name, path + '2' * digits
+        )
 
     taken_names = {param.name for params in (required_params, optional_params) for param in params.values()}
     kwargs_name = 'kwargs'

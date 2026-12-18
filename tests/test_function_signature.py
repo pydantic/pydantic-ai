@@ -2496,7 +2496,9 @@ Event = TypedDict('Event', {
         pytest.param(None, 'def search(*, a: str | None = None) -> Any:', id='absent'),
     ],
 )
-def test_from_schema_top_level_additional_properties(additional_properties: Any, expected: str) -> None:
+def test_from_schema_top_level_additional_properties(
+    additional_properties: bool | dict[str, Any] | None, expected: str
+) -> None:
     schema: dict[str, Any] = {'type': 'object', 'properties': {'a': {'type': 'string'}}}
     if additional_properties is not None:
         schema['additionalProperties'] = additional_properties
@@ -2546,7 +2548,9 @@ def search(*, kwargs: str | None = None, kwargs_: int | None = None, **kwargs__:
         pytest.param({'type': 'integer'}, 'def search(**kwargs: int) -> Any:', id='typed'),
     ],
 )
-def test_from_schema_top_level_additional_properties_variadic_only(additional_properties: Any, expected: str) -> None:
+def test_from_schema_top_level_additional_properties_variadic_only(
+    additional_properties: bool | dict[str, Any] | None, expected: str
+) -> None:
     schema: dict[str, Any] = {'type': 'object', 'additionalProperties': additional_properties}
     signature = FunctionSignature.from_schema(name='search', parameters_schema=schema)
     rendered = signature.render('...', name='search')
