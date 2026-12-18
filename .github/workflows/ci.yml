@@ -2136,12 +2136,12 @@ jobs:
 
   # `WindowsWorkspaceBackend` and the PowerShell side of the harness's file and shell tools run only on
   # Windows, and every other test job runs on Linux. Their coverage joins the rest in the `coverage` job.
+  # It also runs the one test that reads a real Windows ACL, which a change to Pax alone must not skip.
   test-windows-workspace:
-    name: test Windows workspace
+    name: test Windows workspace and Pax managed settings
     needs: classify
     if: >-
-      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
-      && needs.classify.outputs.reuse != 'true'
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -2170,7 +2170,7 @@ jobs:
       - run: uv sync --only-dev
 
       - name: run tests
-        run: uv run --package pydantic-ai-pax coverage run -m pytest tests/test_windows_workspace.py tests/harness/coder/test_windows.py
+        run: uv run --package pydantic-ai-pax coverage run -m pytest tests/test_windows_workspace.py tests/harness/coder/test_windows.py tests/pax/test_managed_settings.py::test_the_windows_api_reads_the_owner_and_entries_of_a_real_file tests/pax/test_managed_settings.py::test_a_junction_to_the_managed_folder_is_not_locked_down
 
       # The remote-sandbox fakes run commands as POSIX processes on the host, so their suites must skip here.
       - name: run sandbox backend tests
@@ -2524,6 +2524,7 @@ jobs:
       # request event. It calls `setup-uv` itself, without the local action's retry.
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           python-version: "3.14"
           enable-cache: ${{ github.event_name != 'pull_request' }}
           cache-suffix: harness-localstack
@@ -3107,7 +3108,7 @@ jobs:
               && needs.classify.outputs.docs_changed != 'true'
               && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
               || needs.classify.outputs.clai2_only == 'true'
-              && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-windows-workspace,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || needs.classify.outputs.harness_only == 'true'
               && needs.classify.outputs.docs_changed == 'true'
               && 'content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
@@ -3171,6 +3172,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           enable-cache: false
 
       # The committed bundle lags a web UI change until `pax-web-bundle.yml` lands its rebuild, so
@@ -3275,6 +3277,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           enable-cache: false
 
       - id: engine

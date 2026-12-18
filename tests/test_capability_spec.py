@@ -1262,7 +1262,7 @@ def test_spec_provider_names() -> None:
     all_classes: set[type[Provider[Any]]] = set()
     # The embedding and voice providers are left out on purpose, since a spec's model is a chat model; their modules
     # aren't imported, as their SDKs take seconds to import.
-    non_chat_modules = {'elevenlabs', 'sentence_transformers', 'voyageai'}
+    non_chat_modules = {'deepgram', 'elevenlabs', 'sentence_transformers', 'voyageai'}
     for module_info in pkgutil.iter_modules(pydantic_ai.providers.__path__):
         if module_info.name.startswith('_') or module_info.name in non_chat_modules:
             continue
@@ -1986,6 +1986,7 @@ def test_model_json_schema_with_capabilities():
                         'google-cloud:gemini-nano-banana-2.1',
                         'google-cloud:gemini-nano-banana-3',
                         'google-decisions:gemini-decision-1',
+                        'google-decisions:gemini-decision-2',
                         'google-interactions:gemini-3-pro-image',
                         'google-interactions:gemini-3.1-flash-image',
                         'google-interactions:gemini-3.1-flash-lite',
