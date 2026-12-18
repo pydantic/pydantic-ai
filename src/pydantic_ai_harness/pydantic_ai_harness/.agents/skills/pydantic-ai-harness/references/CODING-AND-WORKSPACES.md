@@ -256,6 +256,7 @@ downscaled first, in its own format; the header adds a `Shown downscaled from Wx
 and keeps the file's own size and hash; one over 25 megapixels at its decoding scale is described as too
 large. It needs Pillow (the `coder` extra); setting `max_image_side` without it raises `ImportError`. A
 file over 64 MiB is described by its size instead of read: find the lines with `search_files` or `grep`.
+`edit_file` refuses such a file, and an `expected_hash` for one is refused.
 
 `read_file` has the tool kind `READ_FILE_KIND` (`file_system.read_file`). `ToolOutputLimits`'
 `read_tool_result` and `grep_tool_result`, `Memory`'s `read_memory` and `RepoContext`'s inventory tool step aside for it when
