@@ -29,6 +29,8 @@ from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
+from pydantic_ai_pax.ui.rendering.rendering import render_markdown
+from pydantic_ai_pax.ui.rendering.tool_output import one_line
 from tests.conftest import no_leaked_tasks
 
 
@@ -358,3 +360,34 @@ async def test_echo_prompt_preserves_list_numbering(surface_output: bool, thinki
         assert rendered.count('3. third') == 1
         assert rendered.index('1. first') < rendered.index('> before second') < rendered.index('2. second')
         assert rendered.index('2. second') < rendered.index('> before third') < rendered.index('3. third')
+
+
+# Joined emoji, Persian with a non-joiner, and Hebrew and Arabic with direction marks show as written. The bidi
+# override and isolate that could reorder a span, and a real control, stay escaped.
+_JOINED = '👨\u200d👩\u200d👧 می\u200cخواهم \u200eשלום\u200f! \u061cمرحبا'
+_HOSTILE = '\u202eevil\u202c \u2066x\u2069 \x07'
+_HOSTILE_ESCAPED = '\\x202eevil\\x202c \\x2066x\\x2069 \\x07'
+
+
+@pytest.mark.parametrize('path', ['streamed answer', 'replayed answer', 'echoed prompt'])
+async def test_prose_keeps_joiners_and_direction_marks_but_escapes_overrides(path: str) -> None:
+    """Not a VCR test: rendering text is local and sends no model request."""
+    output = io.StringIO()
+    renderer = StreamRenderer(Console(file=output, width=200), stop_loading=lambda: None)
+    text = f'{_JOINED} {_HOSTILE}'
+    if path == 'streamed answer':
+        await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart(text)))
+        await renderer.finish()
+        shown = output.getvalue()
+    elif path == 'replayed answer':
+        shown = render_markdown(source=text, width=200, thinking=False, colors=None)
+    else:
+        await renderer.echo_prompt(text)
+        await renderer.finish()
+        shown = output.getvalue()
+    assert f'{_JOINED} {_HOSTILE_ESCAPED}' in shown
+
+
+def test_tool_arguments_still_escape_joiners_and_direction_marks() -> None:
+    """Outside prose, such as a tool's argument row, invisible characters stay visible as escapes."""
+    assert one_line('a\u200cb\u200fc') == 'a\\x200cb\\x200fc'

@@ -59,6 +59,7 @@ from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_stream_event
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
+    PROSE,
     ColorSystemName,
     ToolOutput,
     color_system,
@@ -80,7 +81,9 @@ def prompt_line(text: str) -> Text:
     """
     background = theme.prompt_background()
     on = '' if background is None else f' on {background}'
-    return Text.assemble((PROMPT_MARKER, theme.color(theme.ACCENT) + on), (terminal_text(text), 'bold' + on))
+    return Text.assemble(
+        (PROMPT_MARKER, theme.color(theme.ACCENT) + on), (terminal_text(text, keep=PROSE), 'bold' + on)
+    )
 
 
 def peer_message_row(part: PeerMessagePart) -> Group:
@@ -453,7 +456,7 @@ def render_markdown(
     system would change what the main console emits afterwards.
     """
     output = io.StringIO()
-    source = terminal_text(source)
+    source = terminal_text(source, keep=PROSE)
     console = Console(file=io.StringIO(), force_terminal=True, color_system=colors, width=width)
     if thinking and source:
         output.write(thinking_heading(console))
@@ -749,7 +752,7 @@ class StreamRenderer:
         return PartWriter(output, tick_interval=0.012, catch_up_seconds=self.smooth_seconds, min_chars_per_tick=1)
 
     def _feed(self, content: str) -> None:
-        content = terminal_text(content)
+        content = terminal_text(content, keep=PROSE)
         if content and not self._heading_printed:
             # Only a part that shows something ends the group; reasoning can arrive with no text.
             self._close_group()
