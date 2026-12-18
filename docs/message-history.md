@@ -1328,7 +1328,7 @@ from pydantic_ai.models.test import TestModel
 
 
 @dataclass(kw_only=True)
-class AccountPart(DataCapabilityPart[str], namespace='accounts', tag='account'):
+class AccountPart(DataCapabilityPart[str], namespace='accounts'):
     pass
 
 

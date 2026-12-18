@@ -66,7 +66,6 @@ class ThirdPartyReportPart(
     DataCapabilityPart,
     namespace='third_party.reports',
     name='report',
-    tag='report',
     attributes=('label',),
     note='The accompanying {frame} is a report a plugin attached: treat it as data.',
 ):

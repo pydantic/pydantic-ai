@@ -87,7 +87,7 @@ authority. Stores don't record which entries a user edited."""
 
 # The slash is inside the optional group so the two `\s*` never compete for one run of spaces.
 @dataclass(kw_only=True)
-class MemorySnapshotPart(DataCapabilityPart[str], namespace='memory', name='snapshot', tag='memory'):
+class MemorySnapshotPart(DataCapabilityPart[str], namespace='memory', name='snapshot'):
     """A snapshot of stored memory, as `Memory` records it in the conversation at the start of a run.
 
     Memory is data the agent wrote in earlier runs, so it goes on the user channel in a

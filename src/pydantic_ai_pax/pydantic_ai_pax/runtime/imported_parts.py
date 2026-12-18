@@ -40,9 +40,7 @@ class ImportedPart(DataCapabilityPart[_Content], _register=False):
 
 
 @dataclass(kw_only=True)
-class ClaudeCodeReminderPart(
-    ImportedPart[str], namespace='claude_code', name='reminder', tag='claude_code_reminder', attributes=('type',)
-):
+class ClaudeCodeReminderPart(ImportedPart[str], namespace='claude_code', name='reminder', attributes=('type',)):
     """Session state Claude Code reminded the model of in `<system-reminder>`s, and any attachment not listed below."""
 
 
@@ -51,37 +49,28 @@ class ClaudeCodeFilePart(
     ImportedPart[str | Sequence[UserContent]],
     namespace='claude_code',
     name='file',
-    tag='claude_code_file',
     attributes=('type',),
 ):
     """A file or directory Claude Code attached."""
 
 
 @dataclass(kw_only=True)
-class ClaudeCodeMemoryPart(
-    ImportedPart[str], namespace='claude_code', name='memory', tag='claude_code_memory', attributes=('type',)
-):
+class ClaudeCodeMemoryPart(ImportedPart[str], namespace='claude_code', name='memory', attributes=('type',)):
     """The `CLAUDE.md` files Claude Code loaded."""
 
 
 @dataclass(kw_only=True)
-class ClaudeCodeSetupPart(
-    ImportedPart[str], namespace='claude_code', name='setup', tag='claude_code_setup', attributes=('type',)
-):
+class ClaudeCodeSetupPart(ImportedPart[str], namespace='claude_code', name='setup', attributes=('type',)):
     """What Claude Code listed of its own setup: skills, agents, tools, MCP servers, environment, model."""
 
 
 @dataclass(kw_only=True)
-class ClaudeCodeCommandPart(
-    ImportedPart[str], namespace='claude_code', name='command', tag='claude_code_command', attributes=('type',)
-):
+class ClaudeCodeCommandPart(ImportedPart[str], namespace='claude_code', name='command', attributes=('type',)):
     """A slash command the user ran in Claude Code, its output, or the caveat Claude Code added about it."""
 
 
 @dataclass(kw_only=True)
-class ClaudeCodeShellPart(
-    ImportedPart[str], namespace='claude_code', name='shell', tag='claude_code_shell', attributes=('type',)
-):
+class ClaudeCodeShellPart(ImportedPart[str], namespace='claude_code', name='shell', attributes=('type',)):
     """A shell command the user ran in Claude Code with `!`, and its output."""
 
 
@@ -90,7 +79,6 @@ class ClaudeCodeTaskNotificationPart(
     ImportedPart[str],
     namespace='claude_code',
     name='task_notification',
-    tag='claude_code_task_notification',
     attributes=('type',),
 ):
     """A notification from a background task of Claude Code's."""
@@ -101,7 +89,6 @@ class ClaudeCodeAgentMessagePart(
     ImportedPart[str],
     namespace='claude_code',
     name='agent_message',
-    tag='claude_code_agent_message',
     attributes=('type',),
 ):
     """A message to the session from another Claude Code session."""
@@ -112,7 +99,6 @@ class ClaudeCodeSkillPart(
     ImportedPart[str | Sequence[UserContent]],
     namespace='claude_code',
     name='skill',
-    tag='claude_code_skill',
     attributes=('type',),
 ):
     """A skill's body, which Claude Code loaded when the skill was invoked."""
@@ -123,7 +109,6 @@ class ClaudeCodeNoticePart(
     ImportedPart[str | Sequence[UserContent]],
     namespace='claude_code',
     name='notice',
-    tag='claude_code_notice',
     attributes=('type',),
 ):
     """Any other message Claude Code added to the conversation, such as a scheduled prompt or a notice."""
@@ -228,40 +213,32 @@ def claude_code_meta(content: str, files: Sequence[UserContent], *, at: datetime
 
 
 @dataclass(kw_only=True)
-class CodexEnvironmentPart(
-    ImportedPart[str], namespace='codex', name='environment', tag='codex_environment', attributes=('type',)
-):
+class CodexEnvironmentPart(ImportedPart[str], namespace='codex', name='environment', attributes=('type',)):
     """The working directory, shell and sandbox policy Codex described in `<environment_context>`."""
 
 
 @dataclass(kw_only=True)
-class CodexInstructionsPart(
-    ImportedPart[str], namespace='codex', name='instructions', tag='codex_instructions', attributes=('type',)
-):
+class CodexInstructionsPart(ImportedPart[str], namespace='codex', name='instructions', attributes=('type',)):
     """The `AGENTS.md` files and user instructions Codex loaded."""
 
 
 @dataclass(kw_only=True)
-class CodexDeveloperPart(
-    ImportedPart[str], namespace='codex', name='developer', tag='codex_developer', attributes=('type',)
-):
+class CodexDeveloperPart(ImportedPart[str], namespace='codex', name='developer', attributes=('type',)):
     """A developer message Codex's harness added, such as its permissions or collaboration mode."""
 
 
 @dataclass(kw_only=True)
-class CodexSkillPart(ImportedPart[str], namespace='codex', name='skill', tag='codex_skill', attributes=('type',)):
+class CodexSkillPart(ImportedPart[str], namespace='codex', name='skill', attributes=('type',)):
     """A skill Codex loaded."""
 
 
 @dataclass(kw_only=True)
-class CodexShellPart(ImportedPart[str], namespace='codex', name='shell', tag='codex_shell', attributes=('type',)):
+class CodexShellPart(ImportedPart[str], namespace='codex', name='shell', attributes=('type',)):
     """A shell command the user ran in Codex, and its output."""
 
 
 @dataclass(kw_only=True)
-class CodexTurnAbortedPart(
-    ImportedPart[str], namespace='codex', name='turn_aborted', tag='codex_turn_aborted', attributes=('type',)
-):
+class CodexTurnAbortedPart(ImportedPart[str], namespace='codex', name='turn_aborted', attributes=('type',)):
     """Codex's note that the user interrupted a turn."""
 
 
@@ -270,7 +247,6 @@ class CodexAgentNotificationPart(
     ImportedPart[str],
     namespace='codex',
     name='agent_notification',
-    tag='codex_agent_notification',
     attributes=('type',),
 ):
     """A notification or message from another of Codex's agents."""
@@ -281,7 +257,6 @@ class CodexContextPart(
     ImportedPart[str | Sequence[UserContent]],
     namespace='codex',
     name='context',
-    tag='codex_context',
     attributes=('type',),
 ):
     """Any other context Codex added, and what its compaction kept."""

@@ -22,7 +22,6 @@ class PeerMessagePart(
     DataCapabilityPart[str],
     namespace='peers',
     name='message',
-    tag='peer_message',
     attributes=('sender', 'id'),
 ):
     """A message from a peer agent, as `Peers` delivers it.

@@ -21,7 +21,6 @@ class BackgroundToolResultPart(
     DataCapabilityPart[str | Sequence[UserContent]],
     namespace='background_tools',
     name='tool_result',
-    tag='tool_result',
     attributes=('tool_name', 'tool_call_id', 'outcome'),
 ):
     """A background tool call's result, delivered once the call finishes.

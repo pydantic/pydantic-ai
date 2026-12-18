@@ -77,7 +77,6 @@ class ParentMessagePart(
     DataCapabilityPart[str],
     namespace='subagents',
     name='parent_message',
-    tag='agent_message',
     attribution_only=True,
 ):
     """What the delegating model wrote for a sub-agent: its task, a created agent's instructions, or a message about it.

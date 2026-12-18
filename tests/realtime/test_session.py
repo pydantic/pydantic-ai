@@ -9165,9 +9165,7 @@ def test_realtime_pending_messages_join_text_and_tag_system_prompts() -> None:
 
 
 @dataclass(kw_only=True)
-class _LiveReportPart(
-    DataCapabilityPart[str | StructuredContent], namespace='test_realtime', name='report', tag='report'
-):
+class _LiveReportPart(DataCapabilityPart[str | StructuredContent], namespace='test_realtime', name='report'):
     pass
 
 

@@ -117,7 +117,6 @@ __all__ = ('SandboxCommandPart', 'SandboxPlugin', 'SandboxSettings')
 class SandboxCommandPart(
     DataCapabilityPart[str],
     namespace='pax',
-    tag='pax_command',
     note='The accompanying {frame} names a Pax command the user ran, not a message to answer.',
 ):
     """`/workspace PROVIDER` or `/computer-use on|off`, saved where it changed the conversation's sandbox."""

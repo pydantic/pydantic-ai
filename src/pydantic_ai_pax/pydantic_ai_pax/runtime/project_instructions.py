@@ -23,7 +23,6 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 class ProjectInstructionsPart(
     DataCapabilityPart[str],
     namespace='pax',
-    tag='project_instructions',
     attributes=('path',),
     note=(
         "This repository's project settings file sets the instructions in the accompanying {frame}. "

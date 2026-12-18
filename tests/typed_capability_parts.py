@@ -25,12 +25,12 @@ from pydantic_ai.workspaces import Workspace
 
 
 @dataclass(kw_only=True)
-class NotePart(DataCapabilityPart, namespace='typed', tag='note'):
+class NotePart(DataCapabilityPart, namespace='typed'):
     pass
 
 
 @dataclass(kw_only=True)
-class TextNotePart(DataCapabilityPart[str], namespace='typed', tag='text_note'):
+class TextNotePart(DataCapabilityPart[str], namespace='typed'):
     pass
 
 

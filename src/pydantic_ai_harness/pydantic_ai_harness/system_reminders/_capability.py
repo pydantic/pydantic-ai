@@ -113,7 +113,6 @@ class GeneratedReminderPart(
     DataCapabilityPart[str],
     namespace='system_reminders',
     name='generated_reminder',
-    tag='generated_reminder',
     attributes=('model',),
     note=_GENERATED_REMINDER_NOTE,
 ):

@@ -1296,7 +1296,7 @@ class _RedactedNudgePart(InstructionCapabilityPart, namespace='test_redaction', 
 
 
 @dataclass(kw_only=True)
-class _RedactedPagePart(DataCapabilityPart, namespace='test_redaction', name='page', tag='fetched_page'):
+class _RedactedPagePart(DataCapabilityPart, namespace='test_redaction', name='page'):
     pass
 
 

@@ -47,7 +47,6 @@ class TimerFiredPart(
     DataCapabilityPart[str],
     namespace='timers',
     name='fired',
-    tag='scheduled_wakeup',
     attributes=('timer_id', 'fire_count', 'schedule'),
     attribution_only=True,
 ):
