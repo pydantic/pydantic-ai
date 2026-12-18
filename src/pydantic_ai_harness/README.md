@@ -383,6 +383,7 @@ Bounding what the agent may do, and keeping it on-instructions.
 | [Refine Output](pydantic_ai_harness/refine_output/) | Harness | Send the agent back to review and revise its output before the run ends |
 | [Require Verification](pydantic_ai_harness/require_verification/) | Harness | Send the agent back to run its checks when it tries to finish after editing code without a passing check since its last edit |
 | [Wrap Up At Limits](pydantic_ai_harness/wrap_up_at_limits/) | Harness | End the run with a final answer, not `UsageLimitExceeded`, when a usage limit or timeout would stop it |
+| [Output Cutoff Recovery](pydantic_ai_harness/output_cutoff_recovery/) | Harness | Answer or retry a response the output token limit cut off before it had usable output |
 
 ### Self-extension
 
