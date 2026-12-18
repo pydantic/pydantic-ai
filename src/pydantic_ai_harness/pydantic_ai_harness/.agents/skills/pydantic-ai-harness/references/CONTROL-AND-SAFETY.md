@@ -752,6 +752,8 @@ print(agent.run_sync('Set up storage').output)
 `question_message` (nobody is available to answer, not "the user declined"),
 so the run finishes instead of pausing on `DeferredToolRequests`. Any other deferred call
 stays deferred for its own handler.
+Every call it denies or answers gets `answered_by='deny_unanswered'` on its `ToolReturnPart`,
+so its results can be told apart in history from ones a person or another handler gave.
 
 Pairs with `AskUser` for unattended runs, where deferred calls exist for a caller who
 answers them in a second run and nobody ever does. `message` and `question_message` change
