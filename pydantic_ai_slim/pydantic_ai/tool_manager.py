@@ -835,7 +835,7 @@ class ToolManager(Generic[AgentDepsT]):
             from .toolsets._definition_gate import gate_group_of  # the gate builds tool managers
 
             if (group := gate_group_of(tool)) is not None:
-                group.parse_call(args_dict)
+                group.validated_call(args_dict, ctx)
 
         if tool.args_validator_func is not None:
             try:

@@ -1291,9 +1291,15 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                     'pydantic_ai.gate_tool': call.tool_name,
                     'pydantic_ai.gate_namespace': group.namespace,
                 }
-            validated[call.tool_call_id] = deepcopy(
-                self.tool_manager.deferred_inner_args.get(call.tool_call_id, arguments)
-            )
+            # What the gated tool validated, or, when the gate call itself was deferred before the tool ran, the
+            # arguments validated against the tool's schema.
+            inner_args = self.tool_manager.deferred_inner_args.get(call.tool_call_id)
+            if inner_args is None:
+                assert self.tool_manager.ctx is not None
+                inner_args = jsonable_validated_args(
+                    group.validated_call(call.args_as_dict(), self.tool_manager.ctx)[1]
+                )
+            validated[call.tool_call_id] = deepcopy(inner_args)
             return dataclasses.replace(call, tool_name=name, args=arguments)
 
         return dataclasses.replace(
