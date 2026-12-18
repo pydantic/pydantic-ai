@@ -574,7 +574,7 @@ async def _run_lifecycle_hooks(
         raise
 
     # Propagate context vars set by wrap_run/before_run to the caller's task.
-    # The caller's block is not a step of the run: runs it starts are not enclosed by this one (see `current_enclosing_runs`).
+    # The caller's block is not a step of the run: runs it starts are not enclosed by it (see `current_enclosing_runs`).
     context_tokens = _set_context_vars([*handoff.wrap_context, (CALLER_BLOCK_RUN_VAR, run_ctx)])
     if restore_context_on is not None:
         restore_context_on.callback(_reset_context_vars, context_tokens)

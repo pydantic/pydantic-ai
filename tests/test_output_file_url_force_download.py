@@ -1,4 +1,4 @@
-"""A `FileUrl` the model writes into an output value has its `force_download` reset, as in a function tool's arguments."""
+"""A `FileUrl` the model writes into an output value has its `force_download` reset, as in a tool's arguments."""
 
 from __future__ import annotations
 

@@ -367,3 +367,32 @@ async def test_a_run_started_by_a_hook_of_the_run_is_still_asked_about_by_it_aft
             pass
     assert reviews == ['approved']
     assert reviewer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'reviewer'}}]
+
+
+@dataclass
+class ReviewsOnDeactivate(AbstractCapability[Any]):
+    """Has `reviewer` review the conversation as the run ends, from `on_deactivate`."""
+
+    reviewer: Agent[None, str]
+    reviews: list[str]
+
+    async def on_deactivate(self, ctx: RunContext[Any]) -> None:
+        self.reviews.append((await self.reviewer.run('review this')).output)
+
+
+async def test_a_run_started_as_the_run_ends_is_still_asked_about_by_it() -> None:
+    """The run's own teardown is a step of the run, as its other hooks are, though it runs with the run's own context."""
+    reviewer_sent: list[ModelSettings | None] = []
+    reviews: list[str] = []
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='outer'),
+        deps_type=str,
+        capabilities=[
+            TenantCredentials(),
+            ReviewsOnDeactivate(_settings_recording_agent('reviewer', reviewer_sent), reviews),
+        ],
+    )
+
+    await agent.run('go', deps='acme')
+    assert reviews == ['approved']
+    assert reviewer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'reviewer'}}]

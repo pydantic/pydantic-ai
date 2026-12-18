@@ -47,7 +47,7 @@ agent = Agent(ClaudeAgentModel('{{ anthropic:medium.name }}', provider=provider)
 `cwd` is where the Claude Code process runs, and the working directory it tells the model about (see [what Claude Code adds](#what-claude-code-adds-to-the-request)). It isn't your agent's workspace: Claude Code's own tools are turned off, so your agent's tools run in your Pydantic AI process, as with any other model, and capabilities that work with files, such as [`FileSystem`](../harness/filesystem.md) and [`Shell`](../harness/shell.md), use the directory you give them.
 
 !!! warning "Use Claude Code 2.1.248 or later"
-    Older versions of Claude Code may ignore the setting that keeps the text they're sent verbatim (unverified: it is honored by the bundled version we tested). With one of them as `cli_path`, or found on `PATH` when the SDK bundles none, an `@path` mention in a prompt or tool result puts that local file's contents in the request, and a leading `/command` runs a slash command. Claude Code only logs a warning.
+    Older versions of Claude Code may ignore the setting that keeps the text they're sent verbatim. With one of them as `cli_path`, or found on `PATH` when the SDK bundles none, an `@path` mention in a prompt or tool result may put that local file's contents in the request, and a leading `/command` may run a slash command. Claude Code only logs a warning.
 
 ## How it works
 

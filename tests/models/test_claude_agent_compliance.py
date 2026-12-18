@@ -176,7 +176,7 @@ async def test_only_the_opt_in_brings_the_users_own_mcp_servers():
 
 
 def test_claude_code_is_the_sdk_process_for_the_users_own_executable():
-    """Outside tests, the SDK starts the `claude` executable it bundles (else the first on `PATH`), or the one the user names, as is."""
+    """Outside tests, the SDK starts the `claude` it bundles (else one on `PATH`), or the one the user names."""
     assert ClaudeAgentProvider()._sessions.transport_factory is None  # pyright: ignore[reportPrivateUsage]
     assert ClaudeAgentProvider(cli_path='/opt/claude/bin/claude')._sessions.options.cli_path == '/opt/claude/bin/claude'  # pyright: ignore[reportPrivateUsage]
 

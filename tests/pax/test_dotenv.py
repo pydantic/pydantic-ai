@@ -28,10 +28,14 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_pax import app
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.cli.config_env import LAUNCHER_ONLY_ENV_PREFIXES
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.dotenv_loading import (
+    _IGNORED_BECAUSE,  # pyright: ignore[reportPrivateUsage]
+    IGNORED_VARIABLES,
+    TELEMETRY_PREFIXES,
     load_launch_dotenv,
     loading_after_trust,
     loads_after_trust,
@@ -710,7 +714,7 @@ def test_pending_variables_match_what_dotenv_would_load(tmp_path: Path, monkeypa
     )
 
 
-@pytest.mark.parametrize('separator', ['\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', ' ', ' '])
+@pytest.mark.parametrize('separator', ['\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029'])
 def test_pending_variables_break_lines_where_dotenv_does(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str
 ) -> None:
@@ -1374,3 +1378,9 @@ main()
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'loaded before import'
+
+
+def test_each_ignored_variable_has_its_own_reason_and_telemetry_prefixes_match_pax_acp() -> None:
+    """A variable added to `IGNORED_VARIABLES` needs its notice, and `pax acp` blocks every telemetry prefix too."""
+    assert set(IGNORED_VARIABLES) == set(_IGNORED_BECAUSE)
+    assert set(TELEMETRY_PREFIXES) <= set(LAUNCHER_ONLY_ENV_PREFIXES)

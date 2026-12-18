@@ -552,7 +552,7 @@ def _schema_validator(
 
 
 def resetting_file_url_force_download(validator: SchemaValidator) -> SchemaValidator:
-    """`validator`, validating with `_validating_tool_args` set, so a `FileUrl` the model chose has its `force_download` reset."""
+    """`validator`, validating with `_validating_tool_args` set, so a `FileUrl` the model chose is reset."""
     # `_ToolArgsValidator` is only compatible with `SchemaValidatorProt`, its `validate_python` and `validate_json`,
     # which are all that tool validation calls.
     return cast(SchemaValidator, _ToolArgsValidator(validator))
@@ -560,7 +560,7 @@ def resetting_file_url_force_download(validator: SchemaValidator) -> SchemaValid
 
 @dataclass(frozen=True)
 class _ToolArgsValidator:
-    """A validator for what the model chose, such as a tool's arguments, which validates with `_validating_tool_args` set.
+    """A validator for what the model chose, such as a tool's arguments, validating with `_validating_tool_args` set.
 
     So each `FileUrl` in the arguments, which the model chose, has its `force_download` reset. A `ContextVar` set
     around the call rather than a schema of our own: a model or dataclass in the arguments validates with the

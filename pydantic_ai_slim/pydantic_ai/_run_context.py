@@ -2226,7 +2226,11 @@ def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextV
             # The run's own values: mark the step as this run's, for scopes nested in it and for keeping its values.
             run_values.applied = True
             applied += [(RUN_STEP_VALUES_VAR, run_values), (_APPLIED_STEP_VALUES, run_values)]
-    values = [*applied, (_CURRENT_RUN_CONTEXT, run_context)] if run_context is not None else applied
+    values = (
+        [*applied, (_CURRENT_RUN_CONTEXT, run_context), (CALLER_BLOCK_RUN_VAR, None)]
+        if run_context is not None
+        else applied
+    )
     entered = [(var, _value_before(var), var.set(value)) for var, value in values]
     try:
         yield

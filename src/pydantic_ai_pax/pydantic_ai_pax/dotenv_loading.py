@@ -8,8 +8,8 @@ and `app._decide_trust` right after you answer Yes at a trust question about the
 says it is not loaded.
 
 A `.env` never changes where Pax keeps its own files, which browser it launches, or where it sends telemetry, so the
-variables that set them (`IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`) are read from your environment only, and the trust decision is read
-before any `.env` loads.
+variables that set them (`IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`) are read from your environment only, and the
+trust decision is read before any `.env` loads.
 
 Import-light, as the entry point cannot wait for the agent and UI dependencies.
 """
@@ -44,7 +44,7 @@ _IGNORED_BECAUSE = {
 """Why each of `IGNORED_VARIABLES` is ignored, for the notice that says so."""
 
 TELEMETRY_PREFIXES = ('LOGFIRE_', 'OTEL_EXPORTER_')
-"""Prefixes of the variables that set where, and with what credential, Pax exports telemetry: a `.env` cannot set them."""
+"""Prefixes of the variables that set where Pax exports telemetry, and with what token: a `.env` cannot set them."""
 
 _TELEMETRY_BECAUSE = 'a `.env` cannot pick where Pax sends telemetry'
 
