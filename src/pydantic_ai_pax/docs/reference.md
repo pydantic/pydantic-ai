@@ -1773,7 +1773,7 @@ questions, not unrelated full-screen menus or the browser's shortcuts.
 ```text
 Follow-up: Add tests for the change
 Command: /usage
-─ Working ⠋ 12s · Esc to interrupt ─────────────
+─ Working ⠋ 12s ────────────────────────────────
 /
 /resume Browse or restore a saved session; claude or codex imports theirs
 /set Change settings; no arguments opens menu
@@ -1791,7 +1791,9 @@ paste to reveal it for editing; recalled history shows the full text.
 While a turn or command runs, the rule above the draft shows how long it has run
 and that Esc interrupts it; with a draft or a queued message it also shows the
 queue and steer keys, which keep their place first on a narrow terminal. While you
-edit a queued message, it shows the keys that finish the edit instead.
+edit a queued message, it shows the keys that finish the edit instead. While history
+search or suggestions are open, as above, it leaves out the Esc hint, because Esc
+closes them first.
 A turn that finishes ends with a muted `Done in 12s` row; an interrupted one with
 `Interrupted. Type what to do instead.`
 Each submitted prompt is echoed into the transcript after a `>` marker in the theme's
