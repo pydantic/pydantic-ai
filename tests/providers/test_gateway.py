@@ -29,7 +29,6 @@ from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, Instrumentation
 from pydantic_ai.models import ModelRequestContext, infer_model, infer_model_profile
 from pydantic_ai.providers import infer_provider_class
-from pydantic_ai.providers._gateway_doubleword import DoublewordGatewayProvider
 from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.usage import UsageLimits
 
@@ -47,6 +46,7 @@ with try_import() as imports_successful:
     from pydantic_ai.models.groq import GroqModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.providers import Provider
+    from pydantic_ai.providers._gateway_doubleword import DoublewordGatewayProvider
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.gateway import (
