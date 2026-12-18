@@ -6384,12 +6384,12 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         **kwargs: Any,
     ) -> None:
         if note is not None:
-            raise TypeError(
+            raise UserError(
                 f'`StatePart` subclass {cls.__qualname__} declares a `note`: pass `description=`, what the value is, '
                 "such as `description='The step of the checkout the user is on.'`, and the framework writes the note."
             )
         if attributes is not None:
-            raise TypeError(
+            raise UserError(
                 f'`StatePart` subclass {cls.__qualname__} declares `attributes`, which a statement of state has no '
                 f'room for: its frame carries the `key` alone, so a changed attribute would never be recorded. '
                 f'Put the value in `content`, or in the `key`.'

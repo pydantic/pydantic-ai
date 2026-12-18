@@ -1668,7 +1668,7 @@ Field values.
     assert part.rendering.tag == 'checkout_step'
     assert part.description == 'The step of the checkout the user is on.'
     assert CheckoutStep(key='step', content='payment', description='Own.').description == 'Own.'
-    with pytest.raises(TypeError, match='pass `description=`'):
+    with pytest.raises(UserError, match='pass `description=`'):
 
         class Noted(StatePart, namespace='shop', note='The accompanying {frame} is a note.'):  # pyright: ignore[reportUnusedClass]
             pass
@@ -1996,7 +1996,7 @@ async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_
 
 def test_a_state_part_subclass_cannot_declare_attributes():
     """A statement's frame carries the `key` alone, so a subclass can't add attributes a change would never record."""
-    with pytest.raises(TypeError, match='declares `attributes`'):
+    with pytest.raises(UserError, match='declares `attributes`'):
 
         @dataclass(kw_only=True)
         class RevisedPart(StatePart, namespace='shop', name='revised', tag='revised_state', attributes=('revision',)):
