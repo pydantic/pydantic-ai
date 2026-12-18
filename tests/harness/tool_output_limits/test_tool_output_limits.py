@@ -125,7 +125,7 @@ def _make_ctx(
         # the history, which the integration tests cover by compacting it away mid-run.
         run_step: int = 0
         # The run's capability state, which the hook keeps its spill names in, taken from a hand-built `RunContext`.
-        _run_state: Any = dataclasses.field(default_factory=_fresh_capability_state)
+        _run_state: object = dataclasses.field(default_factory=_fresh_capability_state)
         instrumentation: _UntracedInstrumentation = dataclasses.field(default_factory=_UntracedInstrumentation)
 
         def tool_name_for_kind(self, kind: object) -> str | None:
@@ -137,7 +137,7 @@ def _make_ctx(
     return ctx
 
 
-def _fresh_capability_state() -> Any:
+def _fresh_capability_state() -> object:
     """The capability state store of a hand-built `RunContext`, for a fake context to carry."""
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
     return ctx._run_state  # pyright: ignore[reportPrivateUsage]
