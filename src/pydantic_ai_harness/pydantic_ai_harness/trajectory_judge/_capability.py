@@ -572,6 +572,11 @@ def _judge_note_part(part: ModelRequestPart, steering_refs: set[str], vouched: s
     `vouched` the ones whose first such feedback part already claimed the judge note: only that first part is
     eligible, so a part enqueued later copying the `ref`, or a repeat after the genuine one, gets no judge note.
     """
+    if isinstance(part, JudgeFeedbackPart):
+        # A typed part already carries the judge note or its lowered one, and it claims its `ref` either way: a
+        # later unknown part copying that `ref` in this request is a repeat, not the judge's feedback.
+        vouched.add(part.ref)
+        return part
     if isinstance(part, UnknownCapabilityPart) and part.kind == 'trajectory_judge.feedback':
         ref = (part.data or {}).get('ref')
         eligible = False
