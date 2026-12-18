@@ -155,11 +155,13 @@ def test_cli_names_each_rejected_saved_setting_and_how_to_clear_it(
     result = run_cli('--database', str(path), *args, cwd=tmp_path)
     assert result.returncode == 2, result.stderr
     lines = result.stderr.splitlines()
+    # The reset names this `--database`, so it clears the setting that stopped this launch.
+    reset = f'pax --database {path.resolve()} config reset'
     assert lines[0].startswith('pax: saved setting display.theme is invalid: Unknown theme: light. Choose from: ')
-    assert lines[0].endswith('Run `pax config reset display.theme` to fix it.')
+    assert lines[0].endswith(f'Run `{reset} display.theme` to fix it.')
     assert lines[1:] == [
         'pax: saved setting run.request_limit is invalid: Input should be greater than 0. '
-        'Run `pax config reset run.request_limit` to fix it.'
+        f'Run `{reset} run.request_limit` to fix it.'
     ]
     # `run.request_limit` is otherwise changed only from a session, which cannot start while its value is rejected.
     for command in (['config', 'reset', 'display.theme'], ['config', 'reset', 'run.request_limit'], args):

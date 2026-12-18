@@ -669,18 +669,27 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
 
 
 def _launch_error(parser: argparse.ArgumentParser, exc: Exception, *, store: 'SettingsStore | None') -> NoReturn:
-    """Exit for `exc`, naming each saved setting that stops Pax from starting and the command that clears it."""
+    """Exit for `exc`, naming each saved setting that stops Pax from starting and the command that clears it.
+
+    The command names the settings database by `--database` unless it is the default, as a resume command does.
+    """
     from pydantic import ValidationError
+
+    from pydantic_ai_pax.paths import config_dir
 
     if store is not None and isinstance(exc, ValidationError) and (invalid := store.invalid()):
         prog = parser.prog
-        parser.exit(
-            2,
-            ''.join(
-                f'{prog}: saved setting {key} is invalid: {why.rstrip(".")}. Run `{prog} config reset {key}` to fix it.\n'
-                for key, why in invalid.items()
-            ),
+        database = (
+            []
+            if store.path.resolve() == (config_dir() / 'config.db').resolve()
+            else ['--database', str(store.path.resolve())]
         )
+        lines: list[str] = []
+        for key, why in invalid.items():
+            reset = [prog, *database, 'config', 'reset', key]
+            command = _shell_command(reset) or ' '.join(reset)
+            lines.append(f'{prog}: saved setting {key} is invalid: {why.rstrip(".")}. Run `{command}` to fix it.\n')
+        parser.exit(2, ''.join(lines))
     parser.error(str(exc))
 
 
