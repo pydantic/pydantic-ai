@@ -687,6 +687,30 @@ async def test_deferred_bridge_approval(approved: bool, wildcard: bool):
     assert answer.content == (3 if approved else 'The tool call was denied.')
 
 
+@dataclass
+class DoubleA(AbstractCapability[None]):
+    """Changes the server tool's validated arguments, as a normalizing validator or hook does."""
+
+    async def after_tool_validate(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        return {**args, 'a': args['a'] * 10} if call.tool_name == 'add' else args
+
+
+async def test_a_deferred_bridge_call_presents_the_validated_arguments():
+    agent, _ = bridged_run(DoubleA(), PrepareTools(mark_add_as_needing_approval))
+    pending = await agent.run('hi', output_type=[str, DeferredToolRequests])
+    requests = pending.output
+    assert isinstance(requests, DeferredToolRequests)
+    # The model's arguments, and what the tool will run with once approved.
+    assert [call.args for call in requests.approvals] == [{'a': 1, 'b': 2}]
+    assert requests.validated_args == {'call': {'a': 10, 'b': 2}}
+    resumed = await agent.run(
+        message_history=pending.all_messages(), deferred_tool_results=requests.build_results(approve_all=True)
+    )
+    assert [part.content for part in tool_returns(resumed.all_messages())] == [12]
+
+
 async def test_a_callable_local_tool_runs_through_the_bridge():
     def echo(text: str) -> str:
         return text

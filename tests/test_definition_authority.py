@@ -10,10 +10,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Annotated, TypeVar
 
 import pytest
 from dirty_equals import IsStr
+from pydantic import AfterValidator
 
 from pydantic_ai import Agent, RunContext, Tool, ToolKind
 from pydantic_ai.capabilities import (
@@ -47,7 +48,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets import (
     AbstractToolset,
     CombinedToolset,
@@ -1010,3 +1011,39 @@ async def test_a_lowered_deferred_capabilitys_block_is_stated_no_higher_than_its
     again = await agent.run('Again', message_history=result.all_messages())
 
     assert statements(again.new_messages()) == []
+
+
+async def test_a_deferred_gate_call_presents_the_validated_arguments() -> None:
+    """The approval request carries the arguments the gated tool validated, which the approved call runs with."""
+    paid: list[int] = []
+
+    def pay(amount: Annotated[int, AfterValidator(abs)]) -> str:
+        """Pay `amount`."""
+        paid.append(amount)
+        return 'paid'
+
+    toolset = FunctionToolset[None](id='payments')
+    toolset.add_function(pay, requires_approval=True)
+    gate = gate_tool_name('payments', GateWording())
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[ToolCallPart(gate, {'tool_name': 'pay', 'args_json': '{"amount": -1000}'}, tool_call_id='call')]
+        )
+
+    agent = Agent(
+        FunctionModel(model),
+        toolsets=[DefinitionAuthorityToolset(toolset, authority='none')],
+        output_type=[str, DeferredToolRequests],
+    )
+    pending = await agent.run('pay')
+    requests = pending.output
+    assert isinstance(requests, DeferredToolRequests)
+    assert [(call.tool_name, call.args) for call in requests.approvals] == [('pay', {'amount': -1000})]
+    assert requests.validated_args == {'call': {'amount': 1000}}
+    await agent.run(
+        message_history=pending.all_messages(), deferred_tool_results=requests.build_results(approve_all=True)
+    )
+    assert paid == [1000]
