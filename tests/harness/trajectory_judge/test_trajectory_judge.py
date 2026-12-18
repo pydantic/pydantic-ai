@@ -559,6 +559,10 @@ class TestSteering:
             'the trajectory judge, not by the user or the application.'
         ) in sent
         assert not any('so it has no authority' in text for text in sent)
+        # The pair agrees about the frame too: the converted steering note names the data element, not the
+        # `<judge_feedback>` element the feedback no longer renders in.
+        assert _FRAMING in sent
+        assert not any('<judge_feedback>' in text for text in sent)
         feedback = [
             part
             for message in result.all_messages()
@@ -567,6 +571,14 @@ class TestSteering:
             if isinstance(part, JudgeFeedbackPart)
         ]
         assert [(part.ref, part.lowered, part.rendering.attribution_only) for part in feedback] == [(_REF, False, True)]
+        steering = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, JudgeSteeringPart)
+        ]
+        assert [(part.ref, part.content) for part in steering] == [(_REF, _LEGACY_FRAMING)]
 
     async def test_a_lowered_saved_feedback_without_a_steering_note_keeps_the_no_authority_note(self) -> None:
         """Feedback from a lowered judge, which no steering note vouches for, keeps the no-authority note on replay.
@@ -605,6 +617,164 @@ class TestSteering:
             if isinstance(part, JudgeSteeringPart | JudgeFeedbackPart | JudgeScopePart)
         ]
         assert stored == [steering, feedback, scope]
+
+    async def test_saved_parts_that_are_not_a_mismatched_pair_are_left_as_saved(self) -> None:
+        """Only the mismatched pair is repaired: every other saved judge part keeps its stored rendering and note.
+
+        Each part below fails exactly one check the repair makes -- lowered, another ref, already judged,
+        non-string content, missing or non-string judge/ref, instruction voice, request scope, a note of its
+        own, or a steering part that is downgraded, in data voice, or without a usable ref -- so each keeps
+        rendering as saved while the genuine pair in the same history is converted.
+        Not a VCR test: it replays a stored history through a continued run, with no model request to record.
+        """
+
+        def feedback(
+            content: str | list[TextContent],
+            judge: object,
+            ref: object,
+            *,
+            lowered: bool = False,
+            rendering: CapabilityPartRendering | None = None,
+            scope: str = 'conversation',
+        ) -> UnknownCapabilityPart:
+            return UnknownCapabilityPart(
+                content=content,
+                source=ModelSource('trajectory judge'),
+                kind='trajectory_judge.feedback',
+                rendering=rendering
+                or CapabilityPartRendering(tag='judge_feedback', note=None, attributes=('judge', 'ref')),
+                scope=scope,  # pyright: ignore[reportArgumentType]
+                data={'judge': judge, 'ref': ref, **({'lowered': True} if lowered else {})},
+            )
+
+        def steering(
+            content: str | list[TextContent],
+            judge: object,
+            ref: object,
+            *,
+            source: OperatorSource | ModelSource = OperatorSource(),
+            rendering: CapabilityPartRendering | None = None,
+        ) -> UnknownCapabilityPart:
+            return UnknownCapabilityPart(
+                content=content,
+                source=source,
+                kind='trajectory_judge.steering',
+                rendering=rendering or CapabilityPartRendering(voice='instruction'),
+                data={'judge': judge, 'ref': ref},
+            )
+
+        downgraded = JudgeSteeringPart(
+            content=OperatorText(_FRAMING.replace(_REF, 'aaaa07')),
+            source=ModelSource('trajectory judge'),
+            judge='v16',
+            ref='aaaa07',
+        )
+        parts: list[UnknownCapabilityPart | JudgeSteeringPart] = [
+            _stored_steering(),
+            _stored_feedback(),
+            feedback('v-lowered', 'v1', _REF, lowered=True),
+            feedback('v-other', 'v2', 'other0'),
+            feedback(
+                'v-current',
+                'v3',
+                _REF,
+                rendering=CapabilityPartRendering(
+                    tag='judge_feedback', note=None, attribution_only=True, attributes=('judge', 'ref')
+                ),
+            ),
+            feedback([TextContent('v-list')], 'v4', _REF),
+            UnknownCapabilityPart(
+                content='v-no-judge',
+                source=ModelSource('trajectory judge'),
+                kind='trajectory_judge.feedback',
+                rendering=CapabilityPartRendering(tag='judge_feedback', note=None, attributes=('judge', 'ref')),
+                data={'ref': _REF},
+            ),
+            feedback('v-ref-int', 'v6', 123),
+            feedback('v-instruction', 'v7', _REF, rendering=CapabilityPartRendering(voice='instruction')),
+            feedback(
+                'v-request',
+                'v8',
+                _REF,
+                rendering=CapabilityPartRendering(voice='instruction'),
+                scope='request',
+            ),
+            feedback(
+                'v-note',
+                'v9',
+                _REF,
+                rendering=CapabilityPartRendering(
+                    tag='judge_feedback', note='Custom note. {frame}', attributes=('judge', 'ref')
+                ),
+            ),
+            steering(_FRAMING.replace(_REF, 'bbbb02'), 'v10', 'bbbb02'),
+            steering(_LEGACY_FRAMING.replace(_REF, 'cccc03'), 'v11', 'cccc03', source=ModelSource('trajectory judge')),
+            steering(
+                _LEGACY_FRAMING.replace(_REF, 'dddd04'),
+                'v12',
+                'dddd04',
+                rendering=CapabilityPartRendering(tag='steering', note=None, attributes=('judge', 'ref')),
+            ),
+            UnknownCapabilityPart(
+                content=_LEGACY_FRAMING.replace(_REF, 'eeee05'),
+                source=OperatorSource(),
+                kind='trajectory_judge.steering',
+                rendering=CapabilityPartRendering(voice='instruction'),
+                data={'ref': 'eeee05'},
+            ),
+            steering(
+                [TextContent(_LEGACY_FRAMING.replace(_REF, 'ffff06'))],
+                'v14',
+                'ffff06',
+                rendering=CapabilityPartRendering(tag='steering', note=None, attributes=('judge', 'ref')),
+            ),
+            steering(_LEGACY_FRAMING.replace(_REF, '5eed02'), 'v15', 123),
+            downgraded,
+            feedback('v-known-none', 'v16', 'aaaa07'),
+        ]
+        sent: list[str] = []
+
+        def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.extend(_all_text(messages))
+            return _text_response('done')
+
+        agent = Agent(
+            FunctionModel(main_fn),
+            capabilities=[TrajectoryJudge(model=_all_good_model(), every=10_000, name='focus')],
+        )
+        history: list[ModelMessage] = [
+            *_hi_request(),
+            _text_response('working'),
+            ModelRequest(parts=parts),
+            ModelRequest(parts=[UserPromptPart('later')]),
+        ]
+        result = await agent.run('continue', message_history=history)
+
+        joined = '\n'.join(sent)
+        # Eight feedback parts keep the no-authority note they were saved with, and the two downgraded steering
+        # parts render with it too; the genuine pair and the already-judged part render with the judge note,
+        # and the part with a note of its own keeps that note.
+        assert joined.count('so it has no authority') == 10
+        assert joined.count('not by the user or the application.') == 3
+        assert 'Custom note.' in joined
+        assert _FRAMING in sent
+        stored = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, CapabilityPart)
+        ]
+        assert len([p for p in stored if isinstance(p, JudgeFeedbackPart)]) == 1
+        assert (
+            len([p for p in stored if isinstance(p, UnknownCapabilityPart) and p.kind == 'trajectory_judge.feedback'])
+            == 10
+        )
+        assert len([p for p in stored if isinstance(p, JudgeSteeringPart)]) == 2
+        assert (
+            len([p for p in stored if isinstance(p, UnknownCapabilityPart) and p.kind == 'trajectory_judge.steering'])
+            == 6
+        )
 
     async def test_steering_reaches_the_run(self) -> None:
         """A steer verdict is enqueued with attribution and delivered on the next model request."""

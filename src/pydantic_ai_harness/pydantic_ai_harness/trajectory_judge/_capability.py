@@ -544,50 +544,100 @@ def _steering_parts(
 
 
 def _steering_refs(messages: Sequence[ModelMessage]) -> set[str]:
-    """The `ref`s the history's steering parts name, from the typed part or an unknown part's stored fields."""
+    """The `ref`s the history's operator steering parts name, from the typed part or an unknown part's stored fields.
+
+    Only a steering part at `'operator'` authority in the application's voice vouches for its feedback: a
+    downgraded one renders as data saying it has no authority, so it must not lend the judge note to anything.
+    """
     refs: set[str] = set()
     for message in messages:
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
-            if isinstance(part, JudgeSteeringPart):
-                refs.add(part.ref)
-            elif isinstance(part, UnknownCapabilityPart) and part.kind == 'trajectory_judge.steering':
-                if isinstance(ref := (part.data or {}).get('ref'), str):
-                    refs.add(ref)
+            if (ref := _steering_ref(part)) is not None:
+                refs.add(ref)
     return refs
 
 
+def _steering_ref(part: ModelRequestPart) -> str | None:
+    """The `ref` `part` names as an operator steering part, or `None` when it doesn't vouch for any feedback."""
+    if isinstance(part, JudgeSteeringPart):
+        return part.ref if part.source.authority == 'operator' else None
+    if isinstance(part, UnknownCapabilityPart) and part.kind == 'trajectory_judge.steering':
+        if (
+            part.source.authority == 'operator'
+            and part.rendering.voice == 'instruction'
+            and isinstance(ref := (part.data or {}).get('ref'), str)
+        ):
+            return ref
+    return None
+
+
 def _judge_note_part(part: ModelRequestPart, steering_refs: set[str]) -> ModelRequestPart:
-    """`part` rendering with the judge note when it is saved operator feedback whose steering note is present."""
-    if isinstance(part, JudgeFeedbackPart):
-        if not part.lowered and not part.rendering.attribution_only and part.ref in steering_refs:
-            return replace(part, rendering=replace(part.rendering, attribution_only=True))
+    """`part` as its typed judge part when it is a saved pair loaded as an unknown part, else `part` unchanged."""
+    if isinstance(part, UnknownCapabilityPart) and part.kind == 'trajectory_judge.feedback':
+        return _stored_feedback_part(part, steering_refs)
+    if isinstance(part, UnknownCapabilityPart) and part.kind == 'trajectory_judge.steering':
+        return _stored_steering_part(part)
+    return part
+
+
+def _stored_feedback_part(part: UnknownCapabilityPart, steering_refs: set[str]) -> ModelRequestPart:
+    """The typed feedback for a saved part whose steering note is present, or the part unchanged when it isn't one.
+
+    Typed loads need no repair here: `JudgeFeedbackPart.__post_init__` already gives a legacy part the judge note.
+    Every check below is a stored fact a genuine operator steer satisfies; failing any one leaves the part as
+    saved, so a lowered or hand-built part keeps the note its stored rendering gives it.
+    """
+    data = part.data or {}
+    if part.rendering.attribution_only or data.get('lowered') is True:
         return part
-    if not isinstance(part, UnknownCapabilityPart) or part.kind != 'trajectory_judge.feedback':
+    if part.scope != 'conversation' or part.rendering.voice != 'data' or part.rendering.note is not None:
+        return part
+    if not isinstance(part.content, str):
+        return part
+    judge, ref = data.get('judge'), data.get('ref')
+    if not isinstance(judge, str) or not isinstance(ref, str) or ref not in steering_refs:
+        return part
+    return JudgeFeedbackPart(
+        content=part.content,
+        source=part.source,
+        scope=part.scope,
+        capability_id=part.capability_id,
+        metadata=part.metadata,
+        timestamp=part.timestamp,
+        record_id=part.record_id,
+        judge=judge,
+        ref=ref,
+    )
+
+
+def _stored_steering_part(part: UnknownCapabilityPart) -> ModelRequestPart:
+    """The typed steering part for a saved note still naming the pre-frame element, or the part unchanged.
+
+    A typed `JudgeSteeringPart` sends today's note for such a saved content; an unknown part sends it as stored,
+    naming an element the feedback no longer renders in, so the pair disagrees about the frame. Only the legacy
+    operator note in the application's voice is converted; any other saved note is sent as stored.
+    """
+    if not isinstance(part.content, str) or _LEGACY_FEEDBACK_ELEMENT not in part.content:
+        return part
+    if part.rendering.voice != 'instruction' or part.source.authority != 'operator':
         return part
     data = part.data or {}
     judge, ref = data.get('judge'), data.get('ref')
-    if (
-        isinstance(judge, str)
-        and isinstance(ref, str)
-        and ref in steering_refs
-        and data.get('lowered') is not True
-        and not part.rendering.attribution_only
-        and isinstance(part.content, str)
-    ):
-        return JudgeFeedbackPart(
-            content=part.content,
-            source=part.source,
-            scope=part.scope,
-            capability_id=part.capability_id,
-            metadata=part.metadata,
-            timestamp=part.timestamp,
-            record_id=part.record_id,
-            judge=judge,
-            ref=ref,
-        )
-    return part
+    if not isinstance(judge, str) or not isinstance(ref, str):
+        return part
+    return JudgeSteeringPart(
+        content=OperatorText(part.content),
+        source=part.source,
+        scope=part.scope,
+        capability_id=part.capability_id,
+        metadata=part.metadata,
+        timestamp=part.timestamp,
+        record_id=part.record_id,
+        judge=judge,
+        ref=ref,
+    )
 
 
 def _with_judge_note(messages: list[ModelMessage]) -> list[ModelMessage]:
