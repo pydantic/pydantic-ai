@@ -68,7 +68,7 @@ from pydantic_ai_harness._monty_exec import (
     unbounded_replay_engine,
     worker_failure,
 )
-from pydantic_ai_harness._monty_turns import MontyFailure
+from pydantic_ai_harness._monty_turns import MontyFailure, exceeded_sandbox_limit
 from pydantic_ai_harness._sub_agent_output import (
     ServingModelRecorder,
     cancel_pending_output,
@@ -749,6 +749,49 @@ def _completed_workflow_result(
     return _workflow_result(completed_output, printed)
 
 
+WorkflowErrorKind = Literal['type_check', 'syntax', 'runtime', 'resource_limit', 'crashed', 'disconnected', 'panic']
+"""What ended a failed `run_workflow` script, as recorded in `pydantic_ai.dynamic_workflow.error_kind`."""
+
+
+class _StandaloneDynamicWorkflow(AbstractCapability[Any]):
+    """Stands in as the capability a `DynamicWorkflowToolset` call records for when no capability owns it."""
+
+    telemetry_namespace = 'dynamic_workflow'
+
+
+_STANDALONE_DYNAMIC_WORKFLOW = _StandaloneDynamicWorkflow()
+
+
+def _recording_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
+    """`ctx` attributed to a stand-in in this toolset's namespace, so `ctx.instrumentation` accepts its keys.
+
+    Always the stand-in, not the capability that owns the call: a `DynamicWorkflowToolset` can be registered directly in
+    `Agent(toolsets=[...])` with no owner, or returned from any capability's `get_toolset()`, whose namespace
+    isn't this one. The toolset only annotates the tool call span, which records no capability.
+    """
+    return ctx._attributed_to(_STANDALONE_DYNAMIC_WORKFLOW)  # pyright: ignore[reportPrivateUsage]
+
+
+def _failure_attributes(failure: MontyFailure) -> dict[str, str]:
+    """What ended the script, and the sandbox limit that stopped it, as `execute_tool` span attributes."""
+    kind: WorkflowErrorKind
+    match failure.kind:
+        case 'typing':
+            kind = 'type_check'
+        case 'runtime':
+            if (limit := exceeded_sandbox_limit(failure)) is not None:
+                return {
+                    'pydantic_ai.dynamic_workflow.error_kind': 'resource_limit',
+                    'pydantic_ai.dynamic_workflow.limit': limit,
+                }
+            kind = 'runtime'
+        case 'syntax' | 'crashed' | 'disconnected' | 'panic':
+            kind = failure.kind
+        case 'other' | 'not_stored':  # pragma: no cover - re-raised, or never from a script's own session
+            raise AssertionError(f'unexpected workflow failure: {failure.kind}')
+    return {'pydantic_ai.dynamic_workflow.error_kind': kind}
+
+
 def _dispatched_call(
     agent_name: str, kwargs: Mapping[str, object], *, allow_output_schema: bool
 ) -> tuple[str, type[JsonSchemaValue] | None]:
@@ -1261,6 +1304,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
     ) -> Any:
         _refuse_unbounded_scripts()
         code = tool_args['code']
+        failure_attributes: dict[str, str] = {}
         budget_exhausted = False
         schema_attempts_exhausted = False
         completed_dispatches: list[_CompletedDispatch] = []
@@ -1323,6 +1367,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                     # An interruption such as cancellation, or a host error such as a call scheduler's `flush` or
                     # the Lambda bridge's `flush`: the caller handles it, and its text never reaches the model.
                     raise
+                failure_attributes = _failure_attributes(failure)
                 outcome = _failure_outcome(
                     failure,
                     capture,
@@ -1335,8 +1380,13 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                     raise outcome from exc
                 return outcome
         finally:
-            _in_workflow.reset(in_workflow_token)
-            await monty.aclose()
+            try:
+                _in_workflow.reset(in_workflow_token)
+                await monty.aclose()
+            finally:
+                _recording_ctx(ctx).instrumentation.annotate_tool_call(
+                    {'pydantic_ai.dynamic_workflow.budget_exhausted': budget_exhausted, **failure_attributes}
+                )
 
         # Monty lets workflow code catch host exceptions. Exhausting the budget or schema-attempt
         # cap remains terminal even if the script catches that error and otherwise finishes normally.

@@ -407,6 +407,9 @@ class EagerCodeModeToolset(CodeModeToolset[AgentDepsT]):
         if tool_args.get('restart', False):
             await self.execution.discard(call)
             if call.execution.run_ending_error is not None:
+                # No failure is stored alongside a run-ending error, so this records only the budget. Otherwise
+                # the restarted run records its own outcome, and a discarded statement's failure is moot.
+                call.execution.record_outcome(ctx)
                 raise call.execution.run_ending_error
             async with self.execution.feed_lock:
                 return await super().call_tool(name, tool_args, ctx, tool)
@@ -414,25 +417,33 @@ class EagerCodeModeToolset(CodeModeToolset[AgentDepsT]):
         lines = code.split('\n')
         if '\n'.join(lines[: call.fed_line_count]) != call.fed_prefix:
             await self._restart_session(
-                call, 'The submitted code no longer matches the prefix eager execution already ran'
+                call, ctx, 'The submitted code no longer matches the prefix eager execution already ran'
             )
 
         if not await self.execution.drain(call):
-            await self._restart_session(call, 'Eager execution of the submitted code was cancelled before it finished')
-        if call.error is not None:
-            raise call.error
-
-        tail = '\n'.join(lines[call.fed_line_count :])
-        async with self.execution.feed_lock:
-            result = await self._execute_code(tail, ctx, run_code_tool, call.execution)
+            await self._restart_session(
+                call, ctx, 'Eager execution of the submitted code was cancelled before it finished'
+            )
+        try:
+            if call.error is not None:
+                raise call.error
+            tail = '\n'.join(lines[call.fed_line_count :])
+            async with self.execution.feed_lock:
+                result = await self._execute_code(tail, ctx, run_code_tool, call.execution)
+        finally:
+            # A statement fed while the call streamed failed outside this span, so record it here.
+            call.execution.record_outcome(ctx)
         return await self._complete(ctx, call.execution, result)
 
-    async def _restart_session(self, call: StreamedCodeCall, reason: str) -> NoReturn:
+    async def _restart_session(self, call: StreamedCodeCall, ctx: RunContext[AgentDepsT], reason: str) -> NoReturn:
         """Throw away a partially run program's session and ask the model to send it again."""
         await self.execution.discard(call)
         run_state = self._run_state
         assert run_state is not None, '`CodeModeToolset` must be entered before calling `run_code`'
         await run_state.reset()
+        # The streamed code was discarded, so a statement of it that failed early is not this call's outcome.
+        call.execution.failure = None
+        call.execution.record_outcome(ctx)
         if call.execution.run_ending_error is not None:
             raise call.execution.run_ending_error
         raise ModelRetry(f'{reason}, so the session was restarted. Send the snippet again.')

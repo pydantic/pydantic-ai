@@ -138,6 +138,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'code_mode'
+
     tools: ToolSelector[AgentDepsT] = field(default='all')
     """Which wrapped tools should be sandboxed inside `run_code`.
 
