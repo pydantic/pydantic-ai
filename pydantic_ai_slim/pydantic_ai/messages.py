@@ -6455,15 +6455,6 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     itself would mislead the model or leak something.
     """
 
-    placement: Literal['before_prompt', 'after_prompt'] = 'before_prompt'
-    """Where in its request the statement is recorded, when the request has a user prompt.
-
-    `'before_prompt'` records it after the request's instructions and right before the user's prompt, so the model
-    reads what's current before the question it answers. `'after_prompt'` records it after the prompt. A request without
-    a user prompt, such as one carrying tool results, gets it at its end either way. Where it's recorded is where it
-    stays in history, so either one leaves the prompt cache alone.
-    """
-
     withdrawn: bool = False
     """Whether this statement withdraws the key: the model is told that its earlier values no longer apply.
 
