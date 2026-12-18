@@ -193,8 +193,9 @@ Without a `description`, the catalog line is `Tools from the NAME MCP server.`, 
 it stays the same when the server connects or fails: the catalog is part of the
 agent's instructions, so it never carries the server's own instructions or title.
 Write a `description`: the agent decides whether to load the server from it.
-A server below `"operator"` authority is listed as `Tools from the NAME MCP server.`
-instead, whatever its `description` (see below). `/mcp tools NAME` lists the tools either way.
+A server below `"operator"` authority is not in the catalog: its entry goes out as a block
+of framed data at the server's authority, reading `Tools from the NAME MCP server.` whatever
+its `description` (see below). `/mcp tools NAME` lists the tools either way.
 
 Set `"defer_loading": false` (or switch off **On demand** in the form) to keep a
 server eager when most prompts use it: loading it costs the agent an extra step.
@@ -264,8 +265,9 @@ Every server accepts `authority`: `"operator"`, `"user"` or `"none"`, how much
 authority what the server adds mid-conversation, such as its instructions, has with
 the model. Below `"operator"`, Pax lowers the server's capability with
 `with_authority`, so that content reaches the model as data rather than in your
-instructions. An on-demand server below `"operator"` is listed in the catalog as
-`Tools from the NAME MCP server.`, not by its `description` or its own instructions.
+instructions. An on-demand server below `"operator"` is left out of the catalog: its entry goes out as
+framed data at its authority, reading `Tools from the NAME MCP server.` rather than its
+`description` or its own instructions, and the model still loads it by its id.
 An unrecognized value is an error. At `"user"`, its tool names and descriptions
 still reach the model as the server wrote them. At `"none"`, the server's tool
 names and descriptions don't reach the model as tool definitions either: it gets

@@ -331,7 +331,8 @@ class MCPServers:
                         capability_id=capability_id(entry.name), attach=partial(self._attach, entry)
                     ),
                     id=capability_id(entry.name),
-                    # Below `'operator'` the catalog would state the repository's or server's own text as the application's.
+                    # Below `'operator'` the loader already keeps the entry out of the catalog; the generic text also keeps the
+                    # repository's or server's own words out of the framed data block it goes out as.
                     description=self.description(entry)
                     if authority == 'operator'
                     else f'Tools from the {entry.name} MCP server.',
