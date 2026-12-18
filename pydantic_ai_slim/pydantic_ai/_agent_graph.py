@@ -138,7 +138,7 @@ from ._context_size import (
     unmark_compacted_size,
 )
 from ._conversation_marks import stored_boundary
-from ._conversation_step import conversation_requests, record_replaced_requests
+from ._conversation_step import conversation_requests, record_requests
 from ._deferred_capabilities import (
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
     parse_loaded_capabilities,
@@ -5893,7 +5893,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         position = _part_position(committed, result.part)
         _mark_kept_responses(committed, position.message_index)
         # So `RunContext.conversation_step`, which is derived from the history, carries on past the compaction.
-        record_replaced_requests(committed[position.message_index], history, committed)
+        record_requests(history, committed, position.message_index)
         compaction.size = await _compacted_size(
             run_context,
             committed,

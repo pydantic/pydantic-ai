@@ -677,7 +677,7 @@ async def test_prefect_agent_compact_history_compacts_in_its_flow(blockbuster_en
     assert result.all_messages() == [
         ModelRequest(
             parts=[CompactionPart(content='a summary')],
-            metadata={'__pydantic_ai__': {'compaction_replaced_requests': 1}},
+            metadata={'__pydantic_ai__': {'compaction_conversation_requests': 1}},
         )
     ]
 

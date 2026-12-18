@@ -257,7 +257,7 @@ async def test_tool_requests_compaction_of_the_next_request():
     # The response it kept measured the history before the compaction, which the summary's request records.
     assert result.all_messages()[0] == ModelRequest(
         parts=[CompactionPart(content='summarize for primary')],
-        metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
+        metadata={'__pydantic_ai__': {'compaction_kept_responses': 1, 'compaction_conversation_requests': 0}},
     )
     # The compaction is billed, but it isn't a request step.
     assert result.usage.requests == 3
@@ -1286,7 +1286,7 @@ async def test_resumed_request_stays_out_of_new_messages():
     assert (record.messages_before, record.messages_after) == (3, 2)
     summary, resumed, response = result.all_messages()
     assert summary == ModelRequest(
-        parts=[CompactionPart(content='summary')], metadata={'__pydantic_ai__': {'compaction_replaced_requests': 1}}
+        parts=[CompactionPart(content='summary')], metadata={'__pydantic_ai__': {'compaction_conversation_requests': 1}}
     )
     assert isinstance(resumed, ModelRequest) and resumed.parts == history[2].parts
     assert isinstance(response, ModelResponse)
@@ -1300,7 +1300,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
         [
             ModelRequest(
                 parts=[CompactionPart(content='summary')],
-                metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
+                metadata={'__pydantic_ai__': {'compaction_kept_responses': 1, 'compaction_conversation_requests': 0}},
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_1')],
@@ -1356,7 +1356,7 @@ RESUMED_RUN_COMPACTION_NEW_MESSAGES: dict[int, list[ModelMessage]] = {
         [
             ModelRequest(
                 parts=[CompactionPart(content='summary')],
-                metadata={'__pydantic_ai__': {'compaction_kept_responses': 1, 'compaction_replaced_requests': 1}},
+                metadata={'__pydantic_ai__': {'compaction_kept_responses': 1, 'compaction_conversation_requests': 1}},
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='my_tool', args={}, tool_call_id='call_2')],

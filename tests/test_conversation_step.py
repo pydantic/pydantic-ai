@@ -12,6 +12,8 @@ import pytest
 
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.conversation import Conversation
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.messages import (
     CompactionPart,
@@ -201,6 +203,35 @@ async def test_conversation_step_carries_on_past_a_compaction():
     restarted: list[tuple[str, int, int]] = []
     await make_agent(restarted).run('Lyon', message_history=compacted)
     assert restarted[0] == ('instructions', 1, 5)
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_conversation_step_through_a_store_matches_the_compacted_history():
+    """A stored conversation keeps the messages a compaction replaced, next to the compacted ones.
+
+    The run continued from what the store loads counts the steps the run continued from the compacted history does.
+    """
+    plain: list[tuple[str, int, int]] = []
+    agent = make_agent(plain)
+    compaction = KeepLatestTurn()
+    first = await agent.run('Paris', capabilities=[compaction])
+    second = await agent.run('Rome', message_history=first.all_messages(), capabilities=[compaction])
+    plain.clear()
+    await agent.run('Lyon', message_history=second.all_messages())
+
+    store = InMemoryConversationStore()
+    stored: list[tuple[str, int, int]] = []
+    agent = make_agent(stored)
+    compaction = KeepLatestTurn()
+    await store.save(
+        await agent.run('Paris', conversation=Conversation(conversation_id='c'), capabilities=[compaction])
+    )
+    await store.save(await agent.run('Rome', conversation=await store.load('c'), capabilities=[compaction]))
+    assert compaction.compactions == 1
+    stored.clear()
+    await agent.run('Lyon', conversation=await store.load('c'))
+
+    assert stored == plain == snapshot([('instructions', 1, 5), ('Lyon', 1, 5), ('instructions', 2, 6)])
 
 
 @dataclass

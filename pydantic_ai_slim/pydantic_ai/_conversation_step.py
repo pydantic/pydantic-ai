@@ -4,8 +4,10 @@ It's derived from the message history alone, so a run continued or restarted fro
 history counts what the original run counted at that point. Each `ModelResponse` is one model request: a request
 retried within a step leaves one response, and consecutive requests merged in the history leave the responses alone.
 A response that holds only a compaction, like the one a provider's compaction call returns, stands in for the history
-it replaced rather than answering a request, so it isn't counted. A compaction records how many requests it replaced
-on the message holding its part, so the count carries on past it.
+it replaced rather than answering a request, so it isn't counted. A compaction records on the message holding its part
+how many requests the conversation had made up to that message, so the count carries on past it. The record is the
+count itself, not how many requests the compaction removed, so a history that keeps the replaced messages before the
+compacted ones, as a `ConversationStore` does, counts the same.
 """
 
 from __future__ import annotations
@@ -20,28 +22,35 @@ from .messages import (
     ModelResponse,
 )
 
-__all__ = ('conversation_requests', 'record_replaced_requests')
+__all__ = ('conversation_requests', 'record_requests')
 
-# Internal, not public API: on the message holding a compaction's part, how many more model requests the history the
-# compaction replaced showed than the compacted history does.
-_REPLACED_REQUESTS_KEY = 'compaction_replaced_requests'
+# Internal, not public API: on the message holding a compaction's part, how many model requests the conversation had
+# made up to and including that message.
+_REQUESTS_KEY = 'compaction_conversation_requests'
 
 
 def conversation_requests(messages: Sequence[ModelMessage]) -> int:
-    """The number of model requests `messages` shows: its responses, plus the requests its compactions replaced."""
-    return sum(_is_answer(message) + _replaced_requests(message) for message in messages)
+    """The number of model requests `messages` shows: the latest compaction's record, plus the responses after it."""
+    count = 0
+    for message in messages:
+        recorded = _recorded_requests(message)
+        count = count + _is_answer(message) if recorded is None else recorded
+    return count
 
 
-def record_replaced_requests(
-    holder: ModelMessage, replaced: Sequence[ModelMessage], compacted: Sequence[ModelMessage]
-) -> None:
-    """Record on the message holding a compaction's part the model requests `compacted` no longer shows of `replaced`."""
-    if missing := conversation_requests(replaced) - conversation_requests(compacted):
-        metadata = holder.metadata or {}
-        metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_REPLACED_REQUESTS_KEY] = (
-            _replaced_requests(holder) + missing
-        )
-        holder.metadata = metadata
+def record_requests(replaced: Sequence[ModelMessage], compacted: Sequence[ModelMessage], holder_index: int) -> None:
+    """Record on the message holding a compaction's part the model requests made up to it.
+
+    That's the requests `replaced` shows, less the responses `compacted` keeps after the holder. A history that made
+    no requests yet needs no record: counting its responses already gives 0.
+    """
+    if not (requests := conversation_requests(replaced)):
+        return
+    kept_after = sum(_is_answer(message) for message in compacted[holder_index + 1 :])
+    holder = compacted[holder_index]
+    metadata = holder.metadata or {}
+    metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_REQUESTS_KEY] = requests - kept_after
+    holder.metadata = metadata
 
 
 def _is_answer(message: ModelMessage) -> bool:
@@ -51,8 +60,8 @@ def _is_answer(message: ModelMessage) -> bool:
     return not message.parts or not all(isinstance(part, CompactionPart) for part in message.parts)
 
 
-def _replaced_requests(message: ModelMessage) -> int:
+def _recorded_requests(message: ModelMessage) -> int | None:
     namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-    if _utils.is_str_dict(namespace) and isinstance(replaced := namespace.get(_REPLACED_REQUESTS_KEY), int):
-        return replaced
-    return 0
+    if _utils.is_str_dict(namespace) and isinstance(recorded := namespace.get(_REQUESTS_KEY), int):
+        return recorded
+    return None

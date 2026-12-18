@@ -275,7 +275,7 @@ async def test_result_has_the_compacted_messages_records_and_usage():
     summary = ModelRequest(
         parts=[CompactionPart(content='summary, about the database')],
         # The response it summarized, so `RunContext.conversation_step` carries on past it.
-        metadata={'__pydantic_ai__': {'compaction_replaced_requests': 1}},
+        metadata={'__pydantic_ai__': {'compaction_conversation_requests': 1}},
     )
     assert result.all_messages() == [summary, given[-1]]
     assert result.new_messages() == [summary]
@@ -441,7 +441,7 @@ async def test_a_run_started_by_a_handler_is_a_regular_run():
     assert result.all_messages() == [
         ModelRequest(
             parts=[CompactionPart(content='a summary')],
-            metadata={'__pydantic_ai__': {'compaction_replaced_requests': 2}},
+            metadata={'__pydantic_ai__': {'compaction_conversation_requests': 2}},
         )
     ]
     assert result.compactions[0].kept_from == 1
@@ -624,7 +624,7 @@ async def test_a_handler_that_doesnt_return_the_added_request_itself(result_shap
         assert result.all_messages() == [
             ModelRequest(
                 parts=[CompactionPart(content='summary')],
-                metadata={'__pydantic_ai__': {'compaction_replaced_requests': 1}},
+                metadata={'__pydantic_ai__': {'compaction_conversation_requests': 1}},
             ),
             given[-1],
         ]
@@ -635,7 +635,7 @@ async def test_a_handler_that_doesnt_return_the_added_request_itself(result_shap
         assert result.all_messages() == [
             ModelRequest(
                 parts=[CompactionPart(content='summary')],
-                metadata={'__pydantic_ai__': {'compaction_replaced_requests': 2}},
+                metadata={'__pydantic_ai__': {'compaction_conversation_requests': 2}},
             )
         ]
         assert (record.messages_after, record.kept_from) == (1, 1)
