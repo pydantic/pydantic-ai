@@ -1509,7 +1509,7 @@ class Session(Generic[DepsT, OutputT]):
         self._identity: ProjectIdentity | None = None
         """The Git checkout `workspace` is in, read once, when a session is first saved here."""
         self.on_change: Callable[[ConversationChanged], Awaitable[None]] | None = None
-        """Told when `conversation_id` or `title` changes; the shell fires it to plugins."""
+        """Told after explicit conversation operations and title changes; the shell fires it to plugins."""
         self.on_delete: Callable[[ConversationDeleted], Awaitable[None]] | None = None
         """Told when a conversation is deleted or an explicit unused ID is claimed; the shell fires it to plugins."""
         self.claim: Callable[[str], AbstractContextManager[None]] = lambda conversation_id: nullcontext()

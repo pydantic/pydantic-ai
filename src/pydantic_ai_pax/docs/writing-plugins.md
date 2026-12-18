@@ -1249,8 +1249,8 @@ status row still name the selected one, and `/compact` and session naming (witho
 `sessions.naming_model`) run on it. It isn't entered: `async with` it around requests you send,
 so its client closes after them, unless `model` is `None`: the agent's own model may be in use by a
 run or task, so never enter that one. `conversation_id` is the ID `--resume` restores it by, and
-`title` its saved title (`None` until the first prompt is saved); `on_conversation_changed` says
-when either changes. `await resume(conversation_id)` switches to a saved conversation and
+`title` its saved title (`None` until the first prompt is saved); `on_conversation_changed` reports
+title changes and explicit lifecycle operations. `await resume(conversation_id)` switches to a saved conversation and
 shows its history, as `/resume ID` does, returning the notice to show: it only restores
 history, never runs the model or replays a tool. Call it between turns, for example from
 `on_session_start`; it raises `RuntimeError` during a run, `LookupError` for an unknown ID,
