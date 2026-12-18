@@ -32,6 +32,7 @@ from pydantic_ai._instrumentation import DEFAULT_INSTRUMENTATION_VERSION
 from . import _utils, messages as _messages
 from ._appended_messages import AppendedMessages
 from ._cancel import current_run_clock
+from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
 from ._enqueue import (
@@ -62,7 +63,6 @@ _DurableOperationDispatch = Callable[
 
 if TYPE_CHECKING:
     from ._cancel import RunCancellation
-    from ._capability_state import CapabilityStateValues
     from .agent import Agent
     from .capabilities.abstract import AbstractCapability
     from .durable_exec._base import BaseDurabilityCapability
@@ -1354,8 +1354,6 @@ class RunContext(Generic[RunContextAgentDepsT]):
         [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] share its state. This doesn't run
         activation or teardown hooks. An agent run already supplies its own state.
         """
-        from ._capability_state import CapabilityStateValues
-
         if self._run_state is not None:
             raise UserError('This context already has capability state. Use a hand-built `RunContext` instead.')
         return replace(self, _run_state=CapabilityStateValues())
