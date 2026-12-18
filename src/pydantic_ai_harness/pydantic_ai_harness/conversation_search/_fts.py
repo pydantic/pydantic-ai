@@ -944,12 +944,13 @@ class _SqliteSearchIndex:
         """
         records = self.records
         records.fresh_words.clear()
-        with self._connect() as conn:
-            with _transaction(conn, 'BEGIN'):
-                snapshots = records.items(conn, run_id, full=False)
-                record = _rebuild(snapshots, records.materializer(conn, full=False))
-                rows = [item.keys.row for item in record]
-                held = _held_elsewhere(conn, rows, run_id)
+        # One read transaction, so the words are read from the snapshots the record was built from,
+        # even when another process prunes their messages meanwhile.
+        with self._connect() as conn, _transaction(conn, 'BEGIN'):
+            snapshots = records.items(conn, run_id, full=False)
+            record = _rebuild(snapshots, records.materializer(conn, full=False))
+            rows = [item.keys.row for item in record]
+            held = _held_elsewhere(conn, rows, run_id)
             # A document held elsewhere is not dropped by replacing this run's rows; a format change renders all again.
             words = self._document_words(conn, record, rows, set(self._rendered) if rerender else held)
         records.fresh_words.clear()
