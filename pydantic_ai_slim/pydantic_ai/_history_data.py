@@ -450,8 +450,8 @@ def _alone(group: _Group, max_chars: int, *, from_end: bool, min_text: int = 1) 
     Its `omitted` names the files it doesn't show, so a prompt never reads as all the user sent, and a description is
     never kept without its prompt. `''` when a cut leaves room for fewer than `min_text` characters of its text.
     """
-    if len(group.elements) > 1 and len(group.alone) <= max_chars:
-        # Only a group with descriptions has a shorter part to keep whole; any other is here because it didn't fit.
+    if len(group.alone) <= max_chars:
+        # Even a single element can fit once the elision marker is left out.
         return group.alone
     return _truncated(group.alone, max_chars, from_end=from_end, min_text=min_text)
 

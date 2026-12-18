@@ -464,7 +464,7 @@ def test_a_budget_with_no_room_for_a_part_still_says_history_was_left_out() -> N
     marker = '<history_entry role="elided" note="earlier conversation left out"></history_entry>'
 
     tail = render_history_as_data(messages, tag=ENTRY, max_chars=len(marker) + 5)
-    head = render_history_as_data(messages, tag=ENTRY, max_chars=len(marker) + 5, keep='head')
+    head = render_history_as_data(messages, tag=ENTRY, max_chars=len(marker), keep='head')
 
     assert tail == marker
     assert head == marker.replace('earlier', 'later')
@@ -487,6 +487,16 @@ def test_a_lowered_instruction_delta_is_data_and_nobodys_words() -> None:
     rendered = render_history_as_data(messages, tag=ENTRY, include_system=True)
 
     assert rendered.startswith('<history_entry role="data" step="0" authority="none">')
+
+
+def test_tail_keeps_an_upload_only_prompt_that_fits_without_the_elision_marker() -> None:
+    upload = UploadedFile(file_id='file-opaque', provider_name='openai')
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('earlier')]),
+        ModelRequest(parts=[UserPromptPart([upload])]),
+    ]
+    expected = '<history_entry role="user" step="0" authority="user" omitted="uploaded-file"></history_entry>'
+    assert render_history_as_data(messages, tag=ENTRY, keep='tail', max_chars=len(expected)) == expected
 
 
 def test_uploaded_files_are_marked_omitted_even_without_prompt_text() -> None:
