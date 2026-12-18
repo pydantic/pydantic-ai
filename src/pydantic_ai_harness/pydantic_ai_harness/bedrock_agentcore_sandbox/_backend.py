@@ -169,9 +169,11 @@ def _pydantic_ai_workspace(encoded):
 
     def read(path, offset, size):
         with open_regular(path) as file:
+            # The size the file has now, so a read that started without one can stop there.
+            total = os.fstat(file.fileno()).st_size
             file.seek(offset)
             data = file.read(size)
-        return {'data': base64.b64encode(data).decode(), 'eof': len(data) < size}
+        return {'data': base64.b64encode(data).decode(), 'eof': len(data) < size, 'size': total}
 
     def write(path, data, append):
         parent = os.path.dirname(path)
@@ -287,6 +289,7 @@ class _Reply(TypedDict):
 class _Chunk(TypedDict):
     data: str
     eof: bool
+    size: int
 
 
 class _Finished(TypedDict):
@@ -570,6 +573,11 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
             ) from error
 
     async def _read(self, path: str, limit: int | None = None) -> bytes:
+        """At most `limit` bytes of `path`; without one, the size the file had at the first chunk bounds the read.
+
+        That bound comes with the first chunk rather than from a `stat` before it, so a small file is one call, and a
+        file growing meanwhile still can't make the read run on.
+        """
         chunks: list[bytes] = []
         offset = 0
         while True:
@@ -579,9 +587,13 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
             # The kernel is shared with the agent's code: refuse a reply that overshoots or stalls the read.
             if len(data) > size or (size and not data and not chunk['eof']):
                 raise WorkspaceError(f'AgentCore returned {len(data)} bytes for a {size}-byte read of {path!r}.')
+            if limit is None:
+                limit = chunk['size']
+            # A file that grew between the kernel sizing it and reading it gives back more than that size.
+            data = data[: max(limit - offset, 0)]
             chunks.append(data)
             offset += len(data)
-            if chunk['eof'] or offset == limit:
+            if chunk['eof'] or offset >= limit:
                 return b''.join(chunks)
 
     async def working_dir(self) -> str:
@@ -599,8 +611,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         return self._resolved_working_dir
 
     async def read_bytes(self, path: str) -> bytes:
-        # The size bounds the read, so a file growing meanwhile can't make it run on.
-        return await self._read(path, (await self.stat(path)).size)
+        return await self._read(path)
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         # An empty file is still one write, which creates it.

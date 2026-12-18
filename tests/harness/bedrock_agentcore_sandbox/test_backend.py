@@ -367,7 +367,7 @@ async def test_files_and_output_travel_in_chunks(
     assert fake_agentcore.calls.count('executeCode') == 4
     fake_agentcore.calls.clear()
     assert await backend.read_bytes(path) == b'0123456789'
-    assert fake_agentcore.calls == ['executeCode'] * 4  # A stat, then three 4-byte reads.
+    assert fake_agentcore.calls == ['executeCode'] * 3  # Three 4-byte reads, with no `stat` before them.
     fake_agentcore.calls.clear()
     assert (await backend.run(['cat', path])).stdout == '0123456789'
     # Past the 4-byte inline limit, so the output is read back in chunks too.
@@ -395,6 +395,39 @@ async def test_a_read_stops_at_the_size_the_file_had(
     assert await backend.read_bytes(str(path)) == b'0123456789more'
 
 
+@pytest.mark.parametrize(
+    ('content', 'calls'), [(b'0123', 1), (b'01234567', 2), (b'', 1)], ids=['small', 'whole-chunks', 'empty']
+)
+async def test_a_read_takes_one_call_per_chunk(
+    fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch, content: bytes, calls: int
+) -> None:
+    # The size comes back with the first chunk, so no `stat` precedes it, and a file ending on a chunk boundary
+    # needs no further call to find its end.
+    monkeypatch.setattr('pydantic_ai_harness.bedrock_agentcore_sandbox._backend._READ_CHUNK_BYTES', 4)
+    backend = BedrockAgentCoreSandboxBackend()
+    path = fake_agentcore.home / 'note'
+    path.write_bytes(content)
+    fake_agentcore.calls.clear()
+    assert await backend.read_bytes(str(path)) == content
+    assert fake_agentcore.calls == ['executeCode'] * calls
+
+
+async def test_a_read_stops_at_the_size_the_kernel_reported(
+    fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # What a file growing between the kernel sizing it and reading it looks like.
+    backend = BedrockAgentCoreSandboxBackend()
+    path = fake_agentcore.home / 'growing.log'
+    path.write_bytes(b'0123')
+
+    async def grown(adapter: TypeAdapter[object], operation: str, **arguments: JsonValue) -> object:
+        assert operation == 'read'
+        return {'data': base64.b64encode(b'0123more').decode(), 'eof': True, 'size': 4}
+
+    monkeypatch.setattr(backend, '_code', grown)
+    assert await backend.read_bytes(str(path)) == b'0123'
+
+
 @pytest.mark.parametrize(('data', 'eof'), [(b'01234', False), (b'', False)], ids=['oversized', 'stalled'])
 async def test_a_read_reply_that_breaks_the_request_is_refused(
     fake_agentcore: FakeAgentCore, monkeypatch: pytest.MonkeyPatch, data: bytes, eof: bool
@@ -406,7 +439,7 @@ async def test_a_read_reply_that_breaks_the_request_is_refused(
 
     async def forged(adapter: TypeAdapter[object], operation: str, **arguments: JsonValue) -> object:
         if operation == 'read':
-            return {'data': base64.b64encode(data).decode(), 'eof': eof}
+            return {'data': base64.b64encode(data).decode(), 'eof': eof, 'size': 10}
         return await code(adapter, operation, **arguments)
 
     code = backend._code  # pyright: ignore[reportPrivateUsage]
