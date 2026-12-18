@@ -1347,6 +1347,19 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # consumer to drain the buffered event and dispatch it a second time.
         await dispatch_event_immediate(self, event)
 
+    def with_capability_state(self) -> RunContext[RunContextAgentDepsT]:
+        """Return a copy of a hand-built context with fresh capability state for testing hooks.
+
+        Reuse the returned context across calls that belong to one test run. Copies made with
+        [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] share its state. This doesn't run
+        activation or teardown hooks. An agent run already supplies its own state.
+        """
+        from ._capability_state import CapabilityStateValues
+
+        if self._run_state is not None:
+            raise UserError('This context already has capability state. Use a hand-built `RunContext` instead.')
+        return replace(self, _run_state=CapabilityStateValues())
+
     def attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
         """A copy of this context that acts as `capability`'s own, as the context its hooks receive during a run does.
 

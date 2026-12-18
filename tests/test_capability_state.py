@@ -472,11 +472,16 @@ async def test_a_per_step_capability_copied_again_on_the_next_step_carries_run_s
     )
 
 
-async def test_reading_state_outside_a_run_raises() -> None:
+def test_hand_built_context_shares_state_only_with_its_copies() -> None:
     counter = CallCounter()
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-
-    with pytest.raises(UserError, match=r'`CallCounter.counts` is only available during an agent run: read it'):
+    first = ctx.with_capability_state()
+    counter.counts(first.attributed_to(counter)).calls += 1
+    assert counter.counts(first).calls == 1
+    assert counter.counts(ctx.with_capability_state()).calls == 0
+    with pytest.raises(UserError, match='already has capability state'):
+        first.with_capability_state()
+    with pytest.raises(UserError, match=r'`CallCounter.counts` requires capability state.*with_capability_state'):
         counter.counts(ctx)
 
 
@@ -503,7 +508,7 @@ async def test_for_run_outside_a_run_needs_no_state() -> None:
     capability = CombinedCapability[None]([Copying(), CallCounter()])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
 
-    with pytest.raises(UserError, match=r'`Copying.requests` is only available during an agent run'):
+    with pytest.raises(UserError, match=r'`Copying.requests` requires capability state'):
         await capability.for_run(ctx)
     assert await CombinedCapability[None]([CallCounter()]).for_run(ctx) is not None
 

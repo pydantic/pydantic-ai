@@ -1915,15 +1915,15 @@ print(requests_per_run)
 #> [1, 1]
 ```
 
-The first read in a run creates the value by calling the factory you passed, here the `Counts` class, with no arguments, so it's always there and typed as the factory's return type. Each run gets its own value, so two runs of the agent never share one, whether one after the other or at the same time.
+The first read in a run creates the value by calling the factory you passed, here the `Counts` class, with no arguments, so it's always there and typed as the factory's return type. Return a fresh object for each run so concurrent runs don't share it. To change state, mutate that object in place. There's no setter: use `self.counts(ctx).requests += 1` rather than `CapabilityState(int)`. Reassigning a local variable doesn't replace the stored value.
 
 - **Declared as a `ClassVar`.** State isn't configuration: as a `ClassVar` it's never a dataclass or Pydantic field, so it's not a constructor parameter or part of an [agent spec](../agent-spec.md). Declaring it without `ClassVar` raises a [`UserError`][pydantic_ai.exceptions.UserError]. The attribute name is yours to choose, and a capability can declare several.
 - **Scope.** By default the value lasts until the run ends, through [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run] and the end of [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run]. With `scope='activation'`, it lasts until the capability is [deactivated](#activation-hooks): it's dropped once [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] returns, so that hook can still read it to release what the activation held, and activating the capability again starts from a fresh value. Keep limits, and anything else that must not reset when the model unloads and reloads an [on-demand capability](on-demand.md), at the default `'run'` scope. A `'conversation'` scope is [planned](https://github.com/pydantic/pydantic-ai/issues/17858).
 - **Setup.** The factory takes no arguments. State that needs the run context or I/O to set up is filled in from [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate].
 - **Copies.** A run's copy of the capability from [`for_run`](#per-run-configuration) and the instance it was made from read the same value, so a toolset the capability built before the run reaches the run's state too. If you register one instance twice and `for_run` returns a copy for each, reading its state through the original instance raises a [`UserError`][pydantic_ai.exceptions.UserError] while both copies are live, as there's no telling which one it means; each copy still reads its own state from its hooks. When a [per-step function](on-demand.md#per-step) stops returning a capability and later returns it again, or returns it in a new wrapper on the next step, `for_run` makes a new copy, which keeps the `'run'`-scoped values of the copy it replaces. The replaced copy's `on_deactivate` still reads its own activation's values, and the new copy's activation starts fresh.
-- **Durable execution.** See [State tools change](#state-tools-change).
+- **Durable execution.** See [Tool access and durable execution](#tool-access-and-durable-execution).
 
-### State tools change
+### Tool access and durable execution
 
 Capability hooks run in the run's own code, which under [durable execution](../durable_execution/overview.md) is the durable container: a Temporal workflow, a DBOS workflow or a Prefect flow. That's where the value lives, and every engine rebuilds it on recovery by running the hooks that change it again. So state that only hooks read and change, like `RequestCounter`'s above, works the same under every engine as it does without one, apart from the hooks of [a tool call a tool makes itself](#nested-tool-calls).
 
@@ -2144,6 +2144,8 @@ In `run_stream()`, values set by an async `before_model_request` hook are availa
 
 Test custom capabilities the same way you [test agents](../testing.md) — using [`TestModel`][pydantic_ai.models.test.TestModel] or [`FunctionModel`][pydantic_ai.models.function.FunctionModel]. Create an agent with your capability and assert on the run result, messages, or any observable side effects of your hooks.
 
+If your hook reads `CapabilityState`, give a hand-built context a fresh store with [`ctx.with_capability_state()`][pydantic_ai.tools.RunContext.with_capability_state]. Reuse the returned context for calls in the same test run. Attribution alone doesn't create a store. To test activation and teardown, run the agent instead.
+
 To unit-test a hook by calling it directly, build a `RunContext` and pass it through [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] first. During a run, each hook receives a context that acts as its capability's own. A bare `RunContext` acts as application code, so [`ctx.instrumentation`](#tracing) raises a `UserError` on it:
 
 ```python {title="test_capability_hook.py"}
@@ -2177,7 +2179,8 @@ class RecordToolCalls(AbstractCapability[Any]):
 
 async def main():
     capability = RecordToolCalls()
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).attributed_to(capability)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
+    ctx = ctx.attributed_to(capability)
     args = await capability.before_tool_execute(
         ctx,
         call=ToolCallPart('lookup', {'query': 'q'}),
