@@ -8,7 +8,6 @@ from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import ModelRequestNode
@@ -117,6 +116,8 @@ PlanApprover = Callable[[PlanApprovalRequest], Awaitable[PlanApprovalDecision]]
 @dataclass
 class PlanModeGuard(AbstractCapability[AgentDepsT]):
     """Filter write, shell, IPython, and non-read-only delegation tools, state plan-mode guidance, and expose `exit_plan_mode`."""
+
+    telemetry_namespace = 'plan_mode'
 
     active: bool | Callable[[RunContext[AgentDepsT]], bool] = True
     """Whether plan mode is active, or a function reading that state on each request and tool call."""
@@ -495,11 +496,10 @@ def _trace(
     decision: Literal['deny', 'approve'],
     action: _PlanAction,
 ) -> None:
-    """Record the plan-mode decision on the open `execute_tool` span."""
-    span = get_current_span()
-    if isinstance(ctx.tracer, NoOpTracer) or not span.is_recording():
-        return
-    span.set_attributes({'plan_mode.decision': decision, 'plan_mode.action': action})
+    """Record the plan-mode decision on the call's `execute_tool` span."""
+    ctx.instrumentation.annotate_tool_call(
+        {'pydantic_ai.plan_mode.decision': decision, 'pydantic_ai.plan_mode.action': action}
+    )
 
 
 def plan_mode_guards(capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> tuple[PlanModeGuard[AgentDepsT], ...]:
