@@ -2747,3 +2747,34 @@ def test_from_schema_top_level_additional_properties_named_params_unchanged(sche
         ]
 
     assert named_params(with_extra) == named_params(without_extra)
+
+
+def test_from_schema_top_level_additional_properties_with_pattern_properties_renders_any() -> None:
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'a': {'type': 'string'}},
+        'patternProperties': {'^x_': {'type': 'integer'}},
+        'additionalProperties': {'type': 'string'},
+    }
+    signature = FunctionSignature.from_schema(name='search', parameters_schema=schema)
+    rendered = signature.render('...', name='search')
+    assert rendered == snapshot("""\
+def search(*, a: str | None = None, **kwargs: Any) -> Any:
+    ...\
+""")
+    ast.parse(rendered)
+
+
+def test_from_schema_top_level_additional_properties_recursive_ref_renders_without_looping() -> None:
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'additionalProperties': {'$ref': '#/$defs/J'},
+        '$defs': {'J': {'anyOf': [{'$ref': '#/$defs/J'}, {'type': 'string'}]}},
+    }
+    signature = FunctionSignature.from_schema(name='search', parameters_schema=schema)
+    rendered = signature.render('...', name='search')
+    assert rendered == snapshot("""\
+def search(**kwargs: Any | str) -> Any:
+    ...\
+""")
+    ast.parse(rendered)
