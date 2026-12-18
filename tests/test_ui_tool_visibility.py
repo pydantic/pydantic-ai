@@ -7,6 +7,7 @@ returns, which no provider response changes, so there is nothing for a cassette 
 from __future__ import annotations
 
 import json
+import pickle
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -40,6 +41,7 @@ from pydantic_ai.messages import (
     ToolReturn,
     ToolReturnPart,
     UserPromptPart,
+    _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
     sanitize_messages,
 )
 from pydantic_ai.models import ModelRequestContext
@@ -2046,3 +2048,13 @@ async def test_private_tool_of_an_unloaded_capability_stays_out_of_the_client_pa
     assert availability_records(run.messages) == [(['refund_status'], []), ([], ['refund_status'])]
     assert 'refund_status' not in run.wire
     assert 'refund_status' not in dump(protocol, run.messages)
+
+
+def test_an_unload_record_pickled_before_it_had_private_tools_unpickles():
+    """A record DBOS or Prefect pickled before `private` existed comes back with none, not an `AttributeError`."""
+    record = _PreparedToolsRecord(hidden=['spent'], hash='abc')
+    state = {name: value for name, value in record.__dict__.items() if name != 'private'}
+    restored = _PreparedToolsRecord.__new__(_PreparedToolsRecord)
+    restored.__setstate__(state)
+    assert restored == record
+    assert pickle.loads(pickle.dumps(record)) == record

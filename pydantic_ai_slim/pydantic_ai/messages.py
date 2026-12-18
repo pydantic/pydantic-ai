@@ -4199,6 +4199,7 @@ class _PreparedToolsRecord:
     """A hash of the definitions the model was last given, which the rebuilt ones are checked against."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
+    __setstate__ = _utils.dataclass_setstate
 
 
 @dataclass(repr=False, kw_only=True)
