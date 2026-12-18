@@ -689,11 +689,15 @@ class LivePrompt:
         return self.busy_delivery()
 
     def _steers_on_send(self, text: str) -> bool:
-        """Whether Send hands this new draft to the active run's next checkpoint rather than queueing it."""
+        """Whether Send hands this new draft to the active run's next checkpoint rather than queueing it.
+
+        Never while a question or approval waits: Send then answers it or queues a follow-up, as its hint says.
+        """
         return (
             self.busy_delivery() == 'next-checkpoint'
             and self.interrupts.active
             and self._editing is None
+            and self.questions.menu is None
             and can_steer(expand_bare_command(text))
         )
 
@@ -881,7 +885,7 @@ class LivePrompt:
         ):
             return
         text = self.buffer.text.strip()
-        if not keep_position and text and self._steers_on_send(text):
+        if not follow_up and not keep_position and text and self._steers_on_send(text):
             self._steer_or_queue(text)
             return
         # The prompt being edited is out of the queue: each outcome below returns it or leaves it out.

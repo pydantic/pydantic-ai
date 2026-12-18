@@ -1175,14 +1175,46 @@ async def test_checkpoint_delivery_and_remembered_answer_never_approve_waiting_t
                         live.submit('/help')
                     live.feed('paste', 'Approve')
                     live.feed('enter')
-                    assert steered == ['Approve'] and not responses
+                    # With an approval waiting, Send queues a follow-up, as its hint says, rather than steering.
+                    assert steered == [] and not responses
                     assert not live.questions.focused
-                    assert live.queued_messages == (('/help',) if older_entries else ())
+                    assert live.queued_messages == (('/help', 'Approve') if older_entries else ('Approve',))
                     live.feed('f2')
                     await anyio.lowlevel.checkpoint()
                     live.feed('ctrl-c')
                 assert not decision(responses[0]).approved
                 live.feed('escape')
+
+
+@pytest.mark.parametrize('route', ['choice', 'remembered'])
+async def test_a_follow_up_while_a_question_waits_in_a_turn_is_queued_not_steered(route: str) -> None:
+    """With a question waiting during a turn, the `q` choice and a remembered follow-up queue the draft (#18334)."""
+    async with editor() as (live, _, _):
+        live.busy_delivery = lambda: 'next-checkpoint'
+        live.steer = steered = Steered()
+        if route == 'remembered':
+            live.questions.preference = lambda: 'follow-up'
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with running(live):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(ask)
+                await anyio.wait_all_tasks_blocked()
+                live.feed('paste', 'next step')
+                live.feed('enter')
+                if route == 'choice':
+                    await anyio.lowlevel.checkpoint()
+                    live.feed('q')
+                assert steered == [] and live.queued_messages == ('next step',)
+                assert live.questions.menu is not None and responses == []
+                live.feed('f2')
+                await anyio.lowlevel.checkpoint()
+                live.feed('ctrl-c')
+            assert responses[0].cancelled
+            live.feed('escape')
 
 
 @pytest.mark.parametrize('key', ['enter', 'alt-enter'])
