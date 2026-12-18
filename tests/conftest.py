@@ -1162,6 +1162,12 @@ def no_instrumentation_by_default():
 
 
 @pytest.fixture(autouse=True)
+def no_version_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn the version check off during tests so pytest runs never hit info.pydantic.dev or write user cache."""
+    monkeypatch.setenv('PYDANTIC_AI_NO_VERSION_CHECK', '1')
+
+
+@pytest.fixture(autouse=True)
 def fresh_cache_mark_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prompt-cache marks are kept process-wide per conversation; tests that reuse a fixed conversation
     id (or pin the clock) must not see each other's."""

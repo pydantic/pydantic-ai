@@ -9,6 +9,7 @@ on:
 
 env:
   COLUMNS: 150
+  PYDANTIC_AI_NO_VERSION_CHECK: "1"
   UV_PYTHON: 3.12
   UV_FROZEN: "1"
 
