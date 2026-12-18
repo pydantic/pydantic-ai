@@ -549,7 +549,8 @@ class _JsonSchemaTestData:
         # a value expansion: a merged target is held in `_allof_targets` only while generating a property inherited
         # from it (per `_inherited_frames`), or an independent property referencing a merged definition would be
         # mistaken for recursion. `_active_schemas` holds the `allOf` schemas being generated as a backstop: a
-        # cycle reaching the same `allOf` schema again through a non-property keyword stops there.
+        # cycle reaching the same `allOf` schema again through a non-property keyword stops there. What generation
+        # should produce at a cycle is open: https://github.com/pydantic/pydantic-ai/issues/18683
         self._active_targets: set[int] = set()
         self._allof_targets: set[int] = set()
         self._active_schemas: set[int] = set()
