@@ -764,6 +764,8 @@ async def _doubleword_request_body(model_name: str, thinking: ThinkingLevel | No
         ('deepseek-ai/DeepSeek-V4.1-Flash', 'high', {'reasoning_effort': 'high'}),
         ('deepseek-ai/DeepSeek-V4.1-Flash', 'xhigh', {'reasoning_effort': 'xhigh'}),
         ('deepseek-ai/DeepSeek-V4.1-Flash', 'max', {'reasoning_effort': 'max'}),
+        # R1 always reasons, so `thinking=False` sends its lowest accepted effort, not `'none'`.
+        ('deepseek-ai/DeepSeek-R1', False, {'reasoning_effort': 'minimal'}),
         # Qwen and GLM have no thinking control in the family profiles, so nothing is sent.
         ('Qwen/Qwen3-30B-A3B', False, {}),
         ('zai-org/GLM-5.3', 'high', {}),

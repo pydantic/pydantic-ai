@@ -5,7 +5,7 @@ from __future__ import annotations as _annotations
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles._family import vendor_family_model_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
-from pydantic_ai.profiles.openai import OpenAIModelProfile
+from pydantic_ai.profiles.openai import OpenAIModelProfile, OpenAIReasoningEffort
 
 from .openai import OpenAIProvider
 
@@ -35,10 +35,18 @@ def doubleword_model_profile(model_name: str) -> ModelProfile:
     )
     if not profile.get('supports_thinking'):
         return profile
+    # Doubleword documents `none` plus `minimal` through `max`, and may reject `none` on
+    # reasoning-only models, so an always-on model gets the efforts without it: `thinking=False`
+    # then sends its lowest accepted effort instead of a `'none'` it cannot represent.
+    efforts: frozenset[OpenAIReasoningEffort] = frozenset(
+        {'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}
+        if profile.get('thinking_always_enabled')
+        else {'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}
+    )
     return merge_profile(
         profile,
         OpenAIModelProfile(
             openai_chat_supports_max_reasoning_effort=True,
-            openai_chat_thinking_false_body={'reasoning_effort': 'none'},
+            openai_reasoning_efforts=efforts,
         ),
     )
