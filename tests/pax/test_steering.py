@@ -910,6 +910,7 @@ async def test_turn_drains_accepted_steering_before_finishing(
         text: str | None,
         *,
         images: Sequence[BinaryContent] = (),
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
         model: str | None = None,
         model_settings: ModelSettings | None = None,
     ) -> AgentRunResult[str]:
