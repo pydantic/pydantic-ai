@@ -1118,3 +1118,20 @@ async def main(user_id: str):
 ```
 
 The tools are bound to the `user_id`, `session_id` or `run_id` you pass: give the authenticated ID of the user the run serves. Pass `only=[...]` to keep a subset of the tools by name. See Loom's [Pydantic AI guide](https://loom.clickhouse.com/docs/features/integrations/frameworks#pydantic-ai) for the other options.
+
+### Grades.com {#grades-tools}
+
+[`pydantic-ai-grades`](https://pypi.org/project/pydantic-ai-grades/) wraps the [Grades.com](https://www.grades.com) Reviews API as `GradesToolset`, a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] subclass with five tools for the customer reviews of a business, from Google and other review sites: `list_businesses`, `search_reviews` and `review_summary` read reviews and rating totals, `draft_reply` returns a suggested reply without posting it, and `send_review_request` emails one customer a request for a review.
+
+You will need to install the `pydantic-ai-grades` package and set your Grades.com API key in the `GRADES_API_KEY` environment variable (create one at <https://my.grades.com/connect>), or pass `api_key=` to the constructor.
+
+```python {test="skip - needs pydantic-ai-grades and a Grades.com API key, which the docs tests do not provide" typecheck="skip - pydantic-ai-grades is not installed in the test environment"}
+from pydantic_ai import Agent
+from pydantic_ai_grades import GradesToolset
+
+toolset = GradesToolset()
+
+agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+```
+
+`send_review_request` sends a real email: pass `read_only=True` to keep only the three read tools, or `send_requires_approval=True` to make it a [deferred tool](deferred-tools.md#human-in-the-loop-tool-approval) that waits for approval.
