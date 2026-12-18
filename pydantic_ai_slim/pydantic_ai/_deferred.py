@@ -26,7 +26,12 @@ from .exceptions import ModelRetry, ToolFailed, UserError
 # TODO(v3): remove `RetryPromptPart`
 from .messages import RetryPromptPart, ToolCallPart, ToolReturn  # pyright: ignore[reportDeprecated]
 
-GATED_APPROVAL = 'pydantic_ai.gated_invocation'
+GATED_INVOCATION_KEY = 'pydantic_ai.gated_invocation'
+"""`DeferredToolRequests.metadata` key binding an approval to the gate tool call it was asked about."""
+GATE_TOOL_KEY = 'pydantic_ai.gate_tool'
+"""`DeferredToolRequests.metadata` key naming the gate tool a gated call was made through."""
+GATE_NAMESPACE_KEY = 'pydantic_ai.gate_namespace'
+"""`DeferredToolRequests.metadata` key naming the capability or toolset a gated call reaches."""
 
 DeferredToolKind: TypeAlias = Literal['approval', 'question', 'external']
 """What a deferred tool call waits for.
@@ -150,8 +155,8 @@ class DeferredToolRequests:
 
         result_metadata = dict(metadata or {})
         for call_id in approvals:
-            if binding := self.metadata.get(call_id, {}).get(GATED_APPROVAL):
-                result_metadata[call_id] = {**result_metadata.get(call_id, {}), GATED_APPROVAL: binding}
+            if binding := self.metadata.get(call_id, {}).get(GATED_INVOCATION_KEY):
+                result_metadata[call_id] = {**result_metadata.get(call_id, {}), GATED_INVOCATION_KEY: binding}
         return DeferredToolResults(
             approvals=approvals, calls=calls, metadata=result_metadata, answered_by=answered_by or {}
         )
