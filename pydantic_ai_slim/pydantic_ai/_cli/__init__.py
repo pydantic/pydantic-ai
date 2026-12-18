@@ -113,7 +113,7 @@ def load_agent(agent_path: str) -> Agent[Any, Any] | None:
         Agent instance or None if loading fails.
     """
     path = Path(agent_path)
-    if path.suffix in ('.yaml', '.yml', '.json'):  # pragma: no cover
+    if path.suffix in ('.yaml', '.yml', '.json'):
         if not path.is_file():
             return None
         return Agent.from_file(path)

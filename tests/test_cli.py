@@ -272,6 +272,10 @@ def test_agent_flag_bad_module_variable_path(capfd: CaptureFixture[str], mocker:
     assert cli(['--agent', 'bad[/foo]', 'hello']) == 1
     assert capfd.readouterr().out.splitlines() == snapshot(['Error: Could not load agent from bad[/foo]'])
 
+    # A spec file path that does not exist fails the same friendly way.
+    assert cli(['--agent', 'missing.json', 'hello']) == 1
+    assert 'Could not load agent from missing.json' in capfd.readouterr().out
+
 
 @pytest.fixture
 def patient_mcp_config_start(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -805,16 +809,18 @@ async def test_run_chat_unknown_slash_command_with_markup_prints_literally_and_c
 
     with create_pipe_input() as inp:
         inp.send_text('/hello [/foo]bar[/foo]\n')
+        inp.send_text('hello\n')
         inp.send_text('/exit\n')
         session = PromptSession[Any](input=inp, output=DummyOutput())
         mocker.patch('pydantic_ai._cli.PromptSession', return_value=session)
 
         output = StringIO()
         console = Console(file=output, force_terminal=False, width=80)
-        agent = Agent(TestModel(custom_output_text='unused'))
+        agent = Agent(TestModel(custom_output_text='answer after unknown command'))
         assert await run_chat(False, agent, console, 'monokai', 'clai', config_dir=tmp_path) == 0
 
     rendered = output.getvalue()
+    assert 'answer after unknown command' in rendered
     # The REPL replaces spaces in the typed command with `-`, so `/hello [/foo]bar[/foo]`
     # arrives as `/hello-[/foo]bar[/foo]`; the markup must still print literally.
     assert '/hello-[/foo]bar[/foo]' in rendered
