@@ -95,6 +95,23 @@ def _folder_path(folder: str | Path) -> str:
     return workspace_path(folder) if isinstance(folder, Path) else folder
 
 
+def _without_user_definitions(definitions: list[DiskDefinition]) -> list[DiskDefinition]:
+    """The definitions a realtime session can offer, leaving out the user-level ones with a warning.
+
+    A session never calls `before_model_request`, which lists those, so the model would have no way to name them.
+    Earlier releases left them out the same way.
+    """
+    user = [d.name for d in definitions if d.source is not None]
+    if user:
+        warnings.warn(
+            f'`SubAgents` left out the user-level agent definitions {user!r}: realtime sessions never call '
+            '`before_model_request`, which lists them in the conversation. Define them in code, or at '
+            "`'operator'` authority, to delegate to them from a session.",
+            stacklevel=3,
+        )
+    return [d for d in definitions if d.source is None]
+
+
 def _option_line(key: str, option: ModelOption) -> str:
     """One model-menu line for the prompt listing: the key, its model, its hint."""
     label = f'- {key} ({model_label(option.model)})'
@@ -695,6 +712,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                 '`SubAgents(workspace=...)` to read the folders from a workspace the operator or the user controls.',
                 stacklevel=2,
             )
+        if ctx.realtime:
+            definitions = _without_user_definitions(definitions)
         if not definitions:
             return
         # An operator definition wins a name clash over a user one, whatever folder each is in, so a file the user
@@ -718,20 +737,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             key=lambda part: part.agent_name,
         )
         self._run_toolset = self._make_toolset()
-        if ctx.realtime:
-            self._warn_realtime_listings(self._user_listings)
-
-    def _warn_realtime_listings(self, listings: KeptParts[SubAgentListingPart]) -> None:
-        # Realtime checks hooks before disk discovery. Warn now unless a subclass override already warned.
-        if listings.parts and 'before_model_request' not in self._realtime_uncalled_hooks():
-            warnings.warn(
-                '`SubAgents` cannot add user-level listings to the conversation because realtime sessions '
-                'never call `before_model_request`.',
-                stacklevel=2,
-            )
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
-        # The session still warns up front for hooks overridden by subclasses.
+        # `before_run` leaves user-level definitions out of a session, so only a subclass's own hooks need a warning.
         return self._realtime_uncalled_hooks_overriding(SubAgents)
 
     async def before_model_request(

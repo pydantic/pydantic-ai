@@ -173,7 +173,8 @@ rather than as your instructions:
 
 - `list_skills` returns those skills' names and descriptions, with any
   `when_to_use` text.
-- `load_skill` returns one skill's instructions.
+- `load_skill` returns one skill's instructions (for a skill at `'user'`, see
+  [Skills from the user's files](#skills-from-the-users-files)).
 
 With `read_files=True`, `read_skill_file` also reads the files of a skill
 `list_skills` lists, without loading it first. Each of these costs a tool call

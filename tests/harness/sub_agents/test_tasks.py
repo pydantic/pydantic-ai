@@ -573,6 +573,7 @@ class _OneReplyConnection(InferredConnection):
 class _OneReplyModel(RealtimeModel):
     def __init__(self, connection: _OneReplyConnection) -> None:
         self.connection = connection
+        self.parameters: ModelRequestParameters | None = None
 
     @property
     def model_name(self) -> str:
@@ -594,6 +595,7 @@ class _OneReplyModel(RealtimeModel):
         model_settings: RealtimeModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> AsyncGenerator[RealtimeConnection]:
+        self.parameters = model_request_parameters
         yield self.connection
 
 
@@ -626,10 +628,17 @@ async def test_realtime_warns_for_user_listings(tmp_path: Path) -> None:
     agent = Agent(
         capabilities=[Skills('skills', workspace=workspace), SubAgents(agent_folders=['agents'], workspace=workspace)]
     )
+    model = _OneReplyModel(_OneReplyConnection())
     with pytest.warns(UserWarning, match='before_model_request') as warnings:
-        async with agent.realtime(_OneReplyModel(_OneReplyConnection())).session():
+        async with agent.realtime(model).session():
             pass
     assert {str(w.message).split('`')[1] for w in warnings} == {'Skills', 'SubAgents'}
+    # The session leaves the user's agent out rather than point the model at a listing it never sends.
+    assert model.parameters is not None
+    instructions = '\n'.join(part.content for part in model.parameters.instruction_parts or [])
+    assert 'list_skills' in instructions
+    assert 'helper' not in instructions and 'sub_agents.listing' not in instructions
+    assert 'helper' not in str([tool.parameters_json_schema for tool in model.parameters.function_tools])
 
 
 async def test_report_reaches_a_realtime_session_and_keeps_its_part() -> None:
