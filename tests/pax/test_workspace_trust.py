@@ -798,7 +798,7 @@ async def test_a_project_file_cannot_trust_its_repository(repository: Path, tmp_
     project = load_project_settings(repository, store=store)
     assert project.unknown == ('hasTrustDialogAccepted', 'trust', 'trusted', 'workspace_trust')
     assert not WorkspaceTrust.saved(store, repository).decided
-    with pytest.raises(ValueError, match='Unknown setting'):
+    with pytest.raises(ValueError, match=r'^Unknown setting: workspace_trust$'):
         config_command(store, ['set', 'workspace_trust', 'true'])
 
 

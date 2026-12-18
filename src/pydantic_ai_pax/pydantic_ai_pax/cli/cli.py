@@ -216,12 +216,6 @@ def _sessions_database(parser: argparse.ArgumentParser, settings: Path | None) -
     return database
 
 
-def _request_limit(value: str) -> int:
-    if not value.isdigit() or not int(value):
-        raise argparse.ArgumentTypeError('N is a whole number above 0')
-    return int(value)
-
-
 def _days(value: str) -> int:
     if not value.isdigit() or int(value) > 36500:
         raise argparse.ArgumentTypeError('DAYS is a whole number of days, from 0 to 36500')
@@ -384,7 +378,7 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument(
         '--request-limit',
-        type=_request_limit,
+        type=int,
         metavar='N',
         help='Most model requests one prompt may make (run.request_limit)',
     )
@@ -971,6 +965,7 @@ def _settings_for(
         flags['model'] = model
     if request_limit is not None:
         flags['run.request_limit'] = request_limit
+    _check_flags(flags)
     return LaunchSettings(
         store=store,
         flags=flags,
@@ -978,6 +973,18 @@ def _settings_for(
         managed=load_managed_settings(),
         agent_model=agent_model,
     )
+
+
+def _check_flags(flags: dict[str, JsonValue]) -> None:
+    """Name a launch flag's rejected value and why, rather than pydantic's report on the whole settings model."""
+    from pydantic import ValidationError
+
+    from pydantic_ai_pax.config import resolve_settings, validation_reason
+
+    try:
+        resolve_settings(flags)
+    except ValidationError as exc:
+        raise ValueError(validation_reason(exc)) from None
 
 
 def _enter_worktree(*, name: str, headless: bool, store: 'SettingsStore') -> 'Worktree':

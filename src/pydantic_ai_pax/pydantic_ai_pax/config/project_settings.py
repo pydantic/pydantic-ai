@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TypeVar
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
@@ -31,6 +32,7 @@ PROJECT_FILES = (PROJECT_FILE, _LEGACY_PROJECT_FILE)
 _FILE: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _PLUGINS: TypeAdapter[list[PluginSettings]] = TypeAdapter(list[PluginSettings])
 _HOOKS: TypeAdapter[HookTable] = TypeAdapter(HookTable)
+_T = TypeVar('_T')
 SAFE_PROJECT_KEYS = frozenset(key for key in SETTING_FIELDS if key.startswith('display.'))
 """Keys a project file sets at once: how Pax shows things, which cannot change what the agent may do or is told.
 
@@ -204,6 +206,14 @@ def opened_project(
     return directory or launched_in, project
 
 
+def _section(adapter: TypeAdapter[_T], key: str, value: JsonValue) -> _T:
+    """The project file's `key` section, or an error that names the entry under `key` it rejects."""
+    try:
+        return adapter.validate_python(value)
+    except ValidationError as exc:
+        raise ValueError(validation_reason(exc, within=key, setting_keys=False)) from None
+
+
 def load_project_settings(workspace: Path, *, store: SettingsStore | None = None) -> ProjectSettings:
     """Read and validate the project file for `workspace`.
 
@@ -218,8 +228,8 @@ def load_project_settings(workspace: Path, *, store: SettingsStore | None = None
     managed = load_managed_settings()
     try:
         raw = _FILE.validate_json(path.read_bytes())
-        plugins = _PLUGINS.validate_python(raw.pop('plugins', []))
-        hooks = _HOOKS.validate_python(raw.pop('hooks', {}))
+        plugins = _section(_PLUGINS, 'plugins', raw.pop('plugins', []))
+        hooks = _section(_HOOKS, 'hooks', raw.pop('hooks', {}))
         if any(plugin.id == PROJECT_HOOKS or plugin.factory.partition(':')[0] == HOOKS_FACTORY for plugin in plugins):
             raise ValueError(
                 f'declare hooks with the `hooks` key, not as a plugin ({PROJECT_HOOKS} or {HOOKS_FACTORY})'
@@ -235,7 +245,8 @@ def load_project_settings(workspace: Path, *, store: SettingsStore | None = None
                 'and cannot be set in a project file'
             )
     except (OSError, ValueError) as exc:
-        raise ValueError(f'{path}: {validation_reason(exc) if isinstance(exc, ValidationError) else exc}') from exc
+        reason = validation_reason(exc, setting_keys=False) if isinstance(exc, ValidationError) else exc
+        raise ValueError(f'{path}: {reason}') from exc
     root = path.parent.parent
     project = ProjectSettings(
         path=path,

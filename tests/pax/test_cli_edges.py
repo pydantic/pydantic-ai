@@ -390,7 +390,7 @@ def test_config_errors_name_the_setting_without_pydantic_details(tmp_path: Path,
     assert rejected.stderr.endswith('pax: error: run.request_limit: Input should be greater than 0\n')
     flag = run_cli(*database, '--request-limit', '0', '-m', 'test', '-p', 'hi', cwd=tmp_path)
     assert flag.returncode == 2
-    assert flag.stderr.endswith('pax: error: argument --request-limit: N is a whole number above 0\n')
+    assert flag.stderr.endswith('pax: error: run.request_limit: Input should be greater than 0\n')
     project = tmp_path / 'repo' / '.pax' / 'settings.json'
     project.parent.mkdir(parents=True)
     project.write_text('{bad json')

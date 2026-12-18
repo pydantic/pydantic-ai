@@ -43,7 +43,7 @@ def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseExcept
     return f'{message} ({detail})'
 
 
-_MISSING_KEY = re.compile(r'Set the `(\w+)` environment variable or pass it via `\w+\(api_key=\.\.\.\)`')
+_MISSING_KEY = re.compile(r'Set the `(\w+)` environment variable or pass it via `\w+\([^`]*api_key=\.\.\.\)`')
 
 
 def _missing_key_message(error: BaseException) -> str | None:
