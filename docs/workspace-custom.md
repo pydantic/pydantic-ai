@@ -150,7 +150,7 @@ workspace run                   12.4s
   recorded only when the run records content.
 - The name is recorded even with `include_content=False`, so keep paths, commands and ids out of it. Use the
   same name every time: the wrapper and the step.
-- Workspace calls made in the block add no spans.
+- Inside a call, the workspace calls the block makes add no spans, like the call's other calls.
 - Outside an instrumented run, it records nothing.
 - A backend can use it too, around work of its own inside a call.
 

@@ -690,11 +690,14 @@ async def test_a_wrapper_step_is_a_span_under_the_call(tmp_path: Path, instrumen
     assert exporter.get_finished_spans() == ()
 
 
-async def test_a_failed_step_is_an_error_without_its_message(tmp_path: Path, instrumented: Instrumented) -> None:
-    """The step's error is recorded by type alone without content, on the step and on the call it fails."""
+@pytest.mark.parametrize('include_content', [False, True])
+async def test_a_failed_step_is_an_error_with_its_message_only_with_content(
+    tmp_path: Path, instrumented: Instrumented, include_content: bool
+) -> None:
+    """The step's error is recorded on the step and on the call it fails, with its message only with content on."""
     workspace = _SetsUpOnce(Workspace(LocalWorkspaceBackend(tmp_path)))
     workspace.setup_error = WorkspaceUnavailableError('setup failed reading /home/secret')
-    instrumentation, exporter = instrumented(False)
+    instrumentation, exporter = instrumented(include_content)
     agent = Agent(TestModel(call_tools=['use']), capabilities=[instrumentation])
 
     @agent.tool
@@ -705,13 +708,32 @@ async def test_a_failed_step_is_an_error_without_its_message(tmp_path: Path, ins
 
     await agent.run('go', workspace=workspace)
 
-    error_type = 'pydantic_ai.workspaces.protocol.WorkspaceUnavailableError'
+    step = next(span for span in exporter.get_finished_spans() if span.name == 'example setup')
+    assert span_tree(exporter)[1] == (
+        'example setup',
+        'workspace run',
+        {'error.type': 'pydantic_ai.workspaces.protocol.WorkspaceUnavailableError'},
+    )
+    assert step.status.status_code.name == 'ERROR'
+    exported = str([step.status.description, *(event.attributes for event in step.events)])
+    assert ('/home/secret' in exported) is include_content
+
+
+async def test_a_step_outside_a_call_leaves_the_calls_in_it_traced(tmp_path: Path, instrumented: Instrumented) -> None:
+    """Used in a tool, the step is a plain span on the run, and the calls in it keep their own spans."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['use']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def use(ctx: RunContext[object]) -> int:
+        with workspace_span('example setup'):
+            return (await ctx.workspace.run(['true'])).exit_code
+
+    await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+
     assert span_tree(exporter) == snapshot(
         [
-            ('workspace run', 'execute_tool use', {'error.type': error_type}),
-            ('example setup', 'workspace run', {'error.type': error_type}),
+            ('example setup', 'execute_tool use', {}),
+            ('workspace run', 'example setup', {'process.command_args': ('true',), 'process.exit.code': 0}),
         ]
     )
-    for span in exporter.get_finished_spans():
-        assert span.status.description is None
-        assert '/home/secret' not in str([event.attributes for event in span.events])
