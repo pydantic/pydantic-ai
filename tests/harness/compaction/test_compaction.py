@@ -31,7 +31,6 @@ import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai._context_size import mark_context_input_tokens
-from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -2124,8 +2123,17 @@ class TestCompaction:
     async def test_automatic_summary_declines_when_a_sibling_reservation_fills_the_limit(self):
         usage = RunUsage()
         limits = UsageLimits(request_limit=3)
-        sibling = RequestReservation(usage)
-        sibling.reserve(limits)
+        sibling_in_flight = anyio.Event()
+        release = anyio.Event()
+
+        async def sibling(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sibling_in_flight.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def run_sibling() -> None:
+            await Agent(FunctionModel(sibling)).run('hi', usage=usage, usage_limits=limits)
+
         sent: list[str] = []
 
         def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -2141,16 +2149,20 @@ class TestCompaction:
             capabilities=[SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1)],
         )
 
-        try:
-            await agent.run(
-                'go',
-                compact={'reason': 'threshold'},
-                message_history=[_user('a'), _assistant('b'), _user('c'), _assistant('d')],
-                usage=usage,
-                usage_limits=limits,
-            )
-        finally:
-            sibling.release()
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_sibling)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await sibling_in_flight.wait()
+                await agent.run(
+                    'go',
+                    compact={'reason': 'threshold'},
+                    message_history=[_user('a'), _assistant('b'), _user('c'), _assistant('d')],
+                    usage=usage,
+                    usage_limits=limits,
+                )
+            finally:
+                release.set()
 
         assert sent == ['parent']
 

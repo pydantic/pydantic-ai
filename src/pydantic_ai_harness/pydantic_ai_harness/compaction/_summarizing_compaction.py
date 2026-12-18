@@ -1146,7 +1146,7 @@ async def _run_reserved_summary_request(
     for the run's duration. With a `request_limit` set it is also counted in `ctx.usage.requests` as soon as
     it completes, with no `await` before the reservation is released, and returned as the second value: a
     chunked summary's earlier chunks then stay counted while later ones run, instead of surfacing only at
-    settle. Without a `request_limit` nothing can be exceeded, so it is counted only at settle, as before.
+    settle. Without a `request_limit` nothing can be exceeded, so it is counted only at settle.
     The limits are taken before the reservation, so the nested run's check doesn't subtract this request's
     own reservation.
     """

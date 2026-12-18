@@ -12,7 +12,6 @@ import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext
-from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -397,25 +396,37 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
     async def test_declines_when_a_sibling_reservation_fills_the_limit(self):
         usage = RunUsage()
         limits = UsageLimits(request_limit=3)
-        sibling = RequestReservation(usage)
-        sibling.reserve(limits)
+        sibling_in_flight = anyio.Event()
+        release = anyio.Event()
+
+        async def sibling(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sibling_in_flight.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def run_sibling() -> None:
+            await Agent(FunctionModel(sibling)).run('hi', usage=usage, usage_limits=limits)
+
         recorder = Recorder()
         summarize = Summarize()
         agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), summarize])
 
-        try:
-            result = await agent.run(
-                'next',
-                message_history=history(),
-                compact={'reason': 'threshold'},
-                usage=usage,
-                usage_limits=limits,
-            )
-        finally:
-            sibling.release()
-
-        assert recorder.compactions == []
-        assert [record.handler for record in result.compactions] == ['summarize']
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_sibling)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await sibling_in_flight.wait()
+                result = await agent.run(
+                    'next',
+                    message_history=history(),
+                    compact={'reason': 'threshold'},
+                    usage=usage,
+                    usage_limits=limits,
+                )
+                assert recorder.compactions == []
+                assert [record.handler for record in result.compactions] == ['summarize']
+            finally:
+                release.set()
 
     async def test_manual_is_stopped_by_the_request_limit(self):
         recorder = Recorder()

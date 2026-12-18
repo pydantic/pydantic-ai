@@ -14,7 +14,6 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ModelRequestContext
-from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.durable_exec._capability_operation import capability_operation_result_type
 from pydantic_ai.exceptions import (
@@ -919,8 +918,17 @@ Say more.
     async def test_automatic_judging_declines_when_a_sibling_reservation_fills_the_limit(self) -> None:
         usage = RunUsage()
         limits = UsageLimits(request_limit=3)
-        sibling = RequestReservation(usage)
-        sibling.reserve(limits)
+        sibling_in_flight = anyio.Event()
+        release = anyio.Event()
+
+        async def sibling(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sibling_in_flight.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def run_sibling() -> None:
+            await Agent(FunctionModel(sibling)).run('hi', usage=usage, usage_limits=limits)
+
         sent: list[str] = []
 
         def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -938,16 +946,20 @@ Say more.
             capabilities=[RelevanceCompaction(FunctionModel(judge), keep_tokens=1)],
         )
 
-        try:
-            await agent.run(
-                'next please',
-                compact={'reason': 'threshold'},
-                message_history=_history('KEEP a ', 'GIST b ')[:-1],
-                usage=usage,
-                usage_limits=limits,
-            )
-        finally:
-            sibling.release()
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_sibling)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await sibling_in_flight.wait()
+                await agent.run(
+                    'next please',
+                    compact={'reason': 'threshold'},
+                    message_history=_history('KEEP a ', 'GIST b ')[:-1],
+                    usage=usage,
+                    usage_limits=limits,
+                )
+            finally:
+                release.set()
 
         assert sent == ['parent']
 

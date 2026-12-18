@@ -506,7 +506,7 @@ class _RecordingSummarizer(_Summarizer):
 
 
 async def test_chunks_are_not_counted_early_without_a_request_limit() -> None:
-    """With no `request_limit`, finished chunks count in `usage.requests` only at settle, as before."""
+    """With no `request_limit`, finished chunks count in `usage.requests` only at settle."""
     usage = RunUsage()
     summarizer = _RecordingSummarizer(usage)
     model = TestModel()
