@@ -670,7 +670,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if len(text) > COMMAND_LIMIT:
             return ()
         rule = matching_rule(self._protected_rules, text, posix=posix)
-        return None if rule is None else rule.command
+        return None if rule is None else rule.command or ()
 
     def _mode_asks(
         self,
