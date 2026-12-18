@@ -211,7 +211,11 @@ class PermissionRequest:
     """
 
     protected_command: str | None = None
-    """The one of `protected_commands` this command matched, as given; `None` for any other call."""
+    """The one of `protected_commands` this command matched, as given; `None` for any other call.
+
+    Also `None` for a command too long to check, which counts as protected whatever it runs. When several entries
+    match, this is only one of them.
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
