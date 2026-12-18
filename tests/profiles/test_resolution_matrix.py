@@ -1427,6 +1427,7 @@ def test_gateway_gpt_oss_inline_defs():
             'supports_cache': False,
             'supported_cache_retentions': (),
             'supports_audio_file_input': False,
+            'openai_responses_supports_audio_input': False,
             'openai_responses_supports_max_reasoning_effort': False,
             'openai_chat_supports_allowed_tools': True,
             'openai_responses_rejects_cut_off_reasoning': True,
@@ -1436,6 +1437,7 @@ def test_gateway_gpt_oss_inline_defs():
             'rejects_unpaired_tool_calls': True,
             'may_tokenize_special_tokens_in_content': True,
             'default_framing_announcement': 'always',
+            'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
             'ignore_streamed_leading_whitespace': True,
         }
