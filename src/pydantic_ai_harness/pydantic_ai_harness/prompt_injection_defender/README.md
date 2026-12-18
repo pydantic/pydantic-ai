@@ -147,11 +147,11 @@ zero-duration `prompt_injection flagged` span, with or without `on_detection` an
 `block_high_risk`. It carries:
 
 - `gen_ai.tool.name` and `gen_ai.tool.call.id`
-- `prompt_injection.action`: `blocked` or `reported`
-- `prompt_injection.risk_level`
-- `prompt_injection.detections`: the matched pattern names
-- `prompt_injection.tier2_score`, when semantic detection scored the result
-- `prompt_injection.fields_sanitized`: the result fields that matched, only when
+- `pydantic_ai.prompt_injection.action`: `blocked` or `reported`
+- `pydantic_ai.prompt_injection.risk_level`
+- `pydantic_ai.prompt_injection.detections`: the matched pattern names
+- `pydantic_ai.prompt_injection.tier2_score`, when semantic detection scored the result
+- `pydantic_ai.prompt_injection.fields_sanitized`: the result fields that matched, only when
   the instrumentation includes content
 
 The tool result text is not recorded. Clean results emit no span.

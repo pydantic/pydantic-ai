@@ -321,9 +321,8 @@ def test_workflow_routes_events_and_cancellation_without_relying_on_label_presen
     )
     assert jobs['size-label']['needs'] == 'trust'
     assert jobs['size-label']['if'] == "needs.trust.outputs.trusted == 'true'"
-    for name in ('category-classify', 'durable-exec-label'):
-        assert jobs[name]['needs'] == 'trust'
-        assert jobs[name]['if'] == "needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'"
+    assert jobs['category-classify']['needs'] == 'trust'
+    assert jobs['category-classify']['if'] == "needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'"
     assert workflow['concurrency']['group'] == (
         "pr-bots-${{ github.event.pull_request.number }}${{ github.event.action == 'edited' && '-size' "
         "|| ((github.event.action == 'labeled' "
@@ -372,6 +371,22 @@ def test_reapplication_is_a_new_first_attempt_request(tmp_path: Path):
     assert first.returncode == 0
     assert reapplied.returncode == 0
     assert replayed.returncode == 1
+
+
+def test_review_jobs_print_their_result_for_the_secret_masker() -> None:
+    """The result reaches the log through `env:`, so the runner's masker shows what it matches."""
+    jobs = _workflow()['jobs']
+    for job, source in (
+        ('review', 'steps.review.outputs.structured_output'),
+        ('douwebot-opencode', 'steps.result.outputs.result'),
+    ):
+        step = next(
+            step for step in jobs[job]['steps'] if step.get('name') == 'Print the review result for the secret masker'
+        )
+        assert step['if'] == 'always()'
+        assert step['continue-on-error'] is True
+        assert step['env'] == {'REVIEW_RESULT': '${{ ' + source + ' }}'}
+        assert '${{' not in step['run']
 
 
 def test_workflow_only_publishes_the_successful_review() -> None:
