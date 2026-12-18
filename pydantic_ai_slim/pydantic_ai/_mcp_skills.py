@@ -26,7 +26,7 @@ from . import exceptions, messages
 from .tools import RunContext, ToolDefinition
 
 if TYPE_CHECKING:
-    from fastmcp.skills import Skill, SkillResource
+    from fastmcp.skills import Skill, SkillResource, SkillsClientExtension
 
     from .mcp import MCPToolset
 
@@ -38,7 +38,7 @@ SKILL_TOOL_METADATA_KEY = 'pydantic_ai_mcp_skills'
 _FRONTMATTER = re.compile(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)', re.DOTALL)
 
 
-def skills_client_extensions() -> list[Any]:
+def skills_client_extensions() -> list[SkillsClientExtension]:
     """The client extension that declares Skills support when the client connects.
 
     Raises:
@@ -157,7 +157,10 @@ async def _load_skill_file(
 async def _entry(toolset: MCPToolset[Any], ctx: RunContext[Any], key: str, path: str) -> Skill:
     """The entry to read `path` against: the server's current one for `SKILL.md`, else the one loaded earlier."""
     if path != 'SKILL.md':
-        entry = _held_entry(ctx, key)
+        try:
+            entry = _held_entry(ctx, key)
+        except exceptions.UserError:  # A durable unit, like a Temporal activity, may carry no message history.
+            raise exceptions.ModelRetry("Only a skill's `SKILL.md` can be loaded in this run.") from None
         if entry is None:
             raise exceptions.ModelRetry(f"Load the skill first, with `skill` '{key}' and `path` 'SKILL.md'.")
         return entry

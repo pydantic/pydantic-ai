@@ -13,9 +13,9 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import MCP
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -292,6 +292,27 @@ async def test_skill_md_with_invalid_yaml_is_refused(server: FastMCP, monkeypatc
     assert tool_results(result.all_messages()) == snapshot(
         ['The `SKILL.md` of `pdf-processing` does not match its entry on the server.']
     )
+
+
+async def test_durable_unit_without_history_can_only_load_skill_md(server: FastMCP):
+    """A durable unit's context, like a Temporal activity's, carries no history, so other files get a retry, not a crash."""
+    from pydantic_ai.durable_exec import DurableRunContext
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai.usage import RunUsage
+
+    toolset = MCPToolset(server, include_skills=True)
+    ctx = RunContext[None](
+        deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='call-1', tool_name='load_mcp_skill'
+    )
+    unit_ctx = DurableRunContext.deserialize_run_context(DurableRunContext.serialize_run_context(ctx), deps=None)
+    async with toolset:
+        tool = (await toolset.get_tools(ctx))['load_mcp_skill']
+        loaded = await toolset.call_tool('load_mcp_skill', {'skill': 'pdf-processing'}, unit_ctx, tool)
+        assert loaded.return_value == SKILL_MD
+        with pytest.raises(ModelRetry, match=r"Only a skill's `SKILL\.md` can be loaded in this run\."):
+            await toolset.call_tool(
+                'load_mcp_skill', {'skill': 'pdf-processing', 'path': 'references/FORMS.md'}, unit_ctx, tool
+            )
 
 
 @pytest.mark.parametrize('cache_tools,requests', [(True, 1), (False, 4)])
