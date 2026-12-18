@@ -346,8 +346,8 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
 
         A part saved before the judge note existed carries no marker of the judge's authority in its stored
         rendering, so loading it without its class registered leaves it rendering with the no-authority note next
-        to a steering note telling the model to follow it. The steering part naming its `ref` is the marker: that
-        pairing was minted only for an operator-level judge. A feedback part marked `lowered` is left alone, as
+        to a steering note that sends the model to it as a course correction. The steering part naming its `ref`
+        is the marker: that pairing was minted only for an operator-level judge. A feedback part marked `lowered` is left alone, as
         is every part whose stored rendering already gives it the judge note. The repair goes into both the
         request's messages and the run's history, so a saved history keeps the repaired part.
         """

@@ -885,6 +885,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai_harness.compaction._shared.replace_returns',
             'pydantic_ai_harness.compaction._warn_near_limits.WarnNearLimits._strip_old_warnings',
             'pydantic_ai_harness.experimental.acp._common.committable_history',
+            'pydantic_ai_harness.trajectory_judge._capability._with_judge_note',
         ],
         _PENDING,
     ),
