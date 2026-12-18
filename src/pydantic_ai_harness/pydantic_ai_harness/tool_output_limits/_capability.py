@@ -19,7 +19,7 @@ from pydantic_ai import FunctionToolset, Tool, ToolKind
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.framing import register_tag, second_model_prompt, wrap
+from pydantic_ai.framing import neutralize_tags, register_tag, second_model_prompt
 from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ToolCallPart,
@@ -99,14 +99,16 @@ _DEFAULT_THRESHOLD = 10_000
 """Default band threshold (characters) -- below this, returns pass through untouched."""
 
 _OUTPUT_TAG = register_tag('output')
-"""The frame the oversized output is shown to the summarizer in. Registered, so the output cannot close it."""
+"""The frame the template puts the oversized output in. Registered, so the output cannot close it."""
 
 _DEFAULT_SUMMARY_PROMPT = """\
 The following output from the `{tool_name}` tool is too large to keep in full. Summarize it \
 so the summary carries everything needed to keep working: concrete values, identifiers, \
 errors, and structure. Respond ONLY with the summary, no preamble.
 
-{output}\
+<output>
+{output}
+</output>\
 """
 
 
@@ -264,7 +266,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
 
     summary_prompt: str = _DEFAULT_SUMMARY_PROMPT
     """Prompt template for `Summarize`. Must contain `{tool_name}` and `{output}`, which expands to the output
-    framed in an `<output>` tag with framing tags in it escaped."""
+    with every framing tag in it escaped, so the output cannot close the frame the template puts it in."""
 
     serializer: Serializer | None = None
     """Render a structured (non-string, non-binary) return to the text that is measured,
@@ -807,7 +809,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
 
         action = self._resolve_summarize(action_path)
         model = self._summary_model(ctx, action)
-        prompt = self.summary_prompt.format(tool_name=tool_name, output=wrap(_OUTPUT_TAG, text))
+        prompt = self.summary_prompt.format(tool_name=tool_name, output=neutralize_tags(text))
         agent: Agent[None, str] = Agent(
             model, name='tool_output_limits', instructions='You summarize oversized tool output.'
         )

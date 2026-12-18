@@ -449,8 +449,8 @@ the pending parent request, and is filed under the parent run's `conversation_id
 By default `Summarize` inherits the running agent's model (`ctx.model`). Pass a model id or
 instance to `Summarize(model=...)` to override, or a `summarize` callable to bypass the
 built-in prompt entirely. The `summary_prompt` template on the capability must contain both
-`{tool_name}` and `{output}` placeholders. `{output}` expands to the output framed in an `<output>` tag,
-with framing tags in the output escaped, so the output cannot close the frame.
+`{tool_name}` and `{output}` placeholders. `{output}` expands to the output with framing tags in it escaped,
+so the output cannot close the frame the template puts it in.
 
 With a durable-execution capability attached, spill writes and built-in model summarization are
 journaled capability operations: a replay reuses the recorded handle, fallback, or summary instead

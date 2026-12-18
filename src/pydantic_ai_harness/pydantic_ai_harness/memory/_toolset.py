@@ -107,15 +107,14 @@ def directory_instruction(capability: Memory[AgentDepsT], store: MemoryStore, sc
     return text if budget - len(text) > 0 else None
 
 
-def _snapshot_frame_overhead() -> int:
-    """Characters the snapshot's frame adds around its body: both tags and the line breaks."""
-    open_tag, close_tag = capability_frame_tags(CAPABILITY_DATA_TAG, attrs={'kind': 'memory.snapshot'})
-    return len(open_tag) + len(close_tag) + 2
-
-
 def snapshot_content_budget(max_tokens: int, guidance: str | None) -> int:
-    """Characters left for the injected snapshot once the guidance and its frame are counted."""
-    return max_tokens * 4 - len(guidance or '') - _snapshot_frame_overhead()
+    """Characters left for the injected snapshot once the guidance and its frame are counted.
+
+    The frame's size is measured from core's own tags for this kind, plus the line breaks a multi-line body gets,
+    so the deduction cannot drift from the frame the snapshot renders in.
+    """
+    open_tag, close_tag = capability_frame_tags(CAPABILITY_DATA_TAG, attrs={'kind': 'memory.snapshot'})
+    return max_tokens * 4 - len(guidance or '') - (len(open_tag) + len(close_tag) + 2)
 
 
 def run_workspace_directory(store: MemoryStore, scope: str) -> str | None:

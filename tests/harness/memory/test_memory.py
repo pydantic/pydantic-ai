@@ -31,7 +31,6 @@ from pydantic_ai import (
     ToolReturn,
     capture_run_messages,
 )
-from pydantic_ai._capability_parts import render_capability_part
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, LocalWorkspace, ToolSearch
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -91,7 +90,6 @@ from pydantic_ai_harness.memory import (
     MetadataMemoryStore,
     SqliteMemoryStore,
 )
-from pydantic_ai_harness.memory._toolset import snapshot_content_budget
 from pydantic_ai_harness.planning import InMemoryPlanStore, PlanItem, Planning
 from pydantic_ai_harness.system_reminders import LLMReminder, SystemReminders
 from tests._inline_snapshot import snapshot
@@ -1510,22 +1508,32 @@ class TestSearchMemory:
 
 
 class TestInjection:
-    def test_snapshot_budget_counts_the_frame_as_core_renders_it(self) -> None:
-        """The budget deducts the frame overhead core renders for this kind, so the two cannot drift apart."""
-        probe = MemorySnapshotPart(
-            content='x\nx', source=ModelSource('agent in an earlier run'), scope_hash='scope', memory_id='memory'
-        )
-        rendered = render_capability_part(probe)
-        [body] = [
-            part.content
-            if isinstance(part.content, str)
-            else ''.join(item.content for item in part.content if isinstance(item, TextContent))
-            for part in rendered.parts
-            if isinstance(part, UserPromptPart)
-        ]
-        frame_overhead = len(body) - len('x\nx')
-        assert snapshot_content_budget(100, 'guidance') == 400 - len('guidance') - frame_overhead
-        assert snapshot_content_budget(100, None) == 400 - frame_overhead
+    async def test_snapshot_budget_counts_the_frame_as_core_renders_it(self) -> None:
+        """At exactly the tokens the rendered snapshot fills it fits whole; one token less truncates it.
+
+        The budget deducts the frame overhead core renders for this kind, so the two cannot drift apart: a
+        larger deduction would truncate at the exact fit, a smaller one would still fit one token below it.
+        """
+
+        async def captured_body(max_tokens: int) -> str:
+            store = InMemoryMemoryStore()
+            await _seed(store, 'main/MEMORY.md', '- a fact\n- tailmarker')
+            captured: list[str] = []
+
+            def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                captured.append(_latest_memory_context(messages))
+                return ModelResponse(parts=[TextPart('done')])
+
+            await Agent(
+                FunctionModel(model), capabilities=[Memory(store=store, guidance='', max_tokens=max_tokens)]
+            ).run('go')
+            return captured[0]
+
+        generous = await captured_body(1000)
+        assert len(generous) % 4 == 0  # the seeded content makes the token boundary exact
+        tokens = len(generous) // 4
+        assert await captured_body(tokens) == generous
+        assert 'tailmarker' not in await captured_body(tokens - 1)
 
     async def test_heading_is_omitted_by_default(self) -> None:
         store = InMemoryMemoryStore()
