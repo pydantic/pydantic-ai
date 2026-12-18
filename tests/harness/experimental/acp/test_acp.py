@@ -1780,7 +1780,8 @@ class TestPermission:
         ]
 
     @pytest.mark.moves_cache_prefix(reason='Switching MCP servers between turns changes the bridge tool name.')
-    async def test_remembered_mcp_approval_is_scoped_to_one_server(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('prefix', ['', 'shared'])
+    async def test_remembered_mcp_approval_is_scoped_to_one_server(self, tmp_path: Path, prefix: str) -> None:
         pytest.importorskip('fastmcp')
         from fastmcp import FastMCP
 
@@ -1800,11 +1801,12 @@ class TestPermission:
 
         # CombinedToolset requires unique names before folding, so expose one server per turn.
         servers = {name: server(name) for name in ('one', 'two')}
+        tool_name = 'shared_add' if prefix else 'add'
         bridges: list[str] = []
 
         class SelectedServer(AbstractCapability[None]):
             async def for_run(self, ctx: RunContext[None]) -> Capability[None]:
-                return MCP(local=servers[target], id=target).with_authority('none')
+                return MCP(local=servers[target], id=target, tool_prefix=prefix or False).with_authority('none')
 
         async def stream(
             messages: list[ModelMessage], info: AgentInfo
@@ -1817,7 +1819,7 @@ class TestPermission:
                 yield {
                     0: DeltaToolCall(
                         name=bridge,
-                        json_args=json.dumps({'tool_name': 'add', 'args_json': '{"a":1,"b":2}'}),
+                        json_args=json.dumps({'tool_name': tool_name, 'args_json': '{"a":1,"b":2}'}),
                     )
                 }
 
@@ -1838,9 +1840,10 @@ class TestPermission:
                 )
                 assert result.stop_reason == 'end_turn'
                 assert len(client.permission_requests) == count
-                assert client.permission_requests[-1].title == 'add'
+                assert client.permission_requests[-1].title == tool_name
                 assert client.permission_requests[-1].raw_input == {'a': 1, 'b': 2}
-        assert bridges[0] == bridges[2] != bridges[1]
+        assert bridges[0] == bridges[2]
+        assert (bridges[0] == bridges[1]) is bool(prefix)
         assert executed == ['one', 'one']
 
     async def test_allow_always_skips_the_prompt_on_later_turns(self) -> None:

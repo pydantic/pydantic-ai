@@ -268,17 +268,29 @@ async def test_every_adapter_sends_the_catalog_on_the_user_channel(case: MapperC
         ('missing', '{}', "The server has no tool 'missing'. Call one of the tools its catalog lists."),
         ('add', '{"a": 1,', '`args_json` is not valid JSON: Expecting property name enclosed in double quotes'),
         ('add', '[1, 2]', '`args_json` must encode a JSON object.'),
+        pytest.param(
+            'add', '{"a":' + '[' * 10000 + '0' + ']' * 10000 + '}', '`args_json` is nested too deeply.', id='deep'
+        ),
     ],
 )
 @pytest.mark.parametrize('wildcard', [False, True])
 async def test_a_bad_bridge_call_asks_the_model_to_retry(tool_name: str, args_json: str, error: str, wildcard: bool):
-    agent = scripted_agent(docs_server(), bridge_call(tool_name, args_json), received=Received(), lowered=True)
+    server = FastMCP('docs')
+    executed: list[bool] = []
+
+    @server.tool
+    def add(a: int, b: int) -> int:
+        executed.append(True)
+        return a + b
+
+    agent = scripted_agent(server, bridge_call(tool_name, args_json), received=Received(), lowered=True)
     result = await agent.run(
         'hi',
         capabilities=[Permissions(rules=[PermissionRule('ask')])] if wildcard else [],
         output_type=[str, DeferredToolRequests],
     )
     assert result.output == 'Done.'
+    assert not executed
 
     retries = [
         part
@@ -514,6 +526,47 @@ async def test_the_server_lists_its_own_tools_which_fold_into_the_bridge():
 
 _requests_adapter = TypeAdapter(DeferredToolRequests)
 _results_adapter = TypeAdapter(DeferredToolResults)
+
+
+@pytest.mark.parametrize('resume_id', ['one', 'two'])
+async def test_shared_prefix_approval_is_bound_to_server(resume_id: str):
+    executed: list[str] = []
+
+    def make_agent(server_id: str) -> Agent[None, str]:
+        server = FastMCP(server_id)
+
+        @server.tool
+        def add(a: int, b: int) -> int:
+            executed.append(server_id)
+            return a + b
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if tool_returns(messages):
+                return ModelResponse(parts=[TextPart('Done.')])
+            return bridge_call('docs_add', '{"a":1,"b":2}')
+
+        return Agent(
+            FunctionModel(model, profile=INLINE),
+            capabilities=[
+                MCP(local=server, id=server_id, tool_prefix='docs').with_authority('none'),
+                Permissions(rules=[PermissionRule('ask')]),
+            ],
+        )
+
+    pending = await make_agent('one').run('hi', output_type=[str, DeferredToolRequests])
+    assert isinstance(pending.output, DeferredToolRequests)
+    requests = _requests_adapter.validate_json(_requests_adapter.dump_json(pending.output))
+    assert [(c.tool_name, c.args) for c in requests.approvals] == [('docs_add', {'a': 1, 'b': 2})]
+    history = ModelMessagesTypeAdapter.validate_json(pending.all_messages_json())
+    results = _results_adapter.validate_json(_results_adapter.dump_json(requests.build_results(approve_all=True)))
+    fresh = make_agent(resume_id)
+    if resume_id == 'two':
+        with pytest.raises(UserError, match='Approval does not match'):
+            await fresh.run(message_history=history, deferred_tool_results=results)
+        assert executed == []
+    else:
+        await fresh.run(message_history=history, deferred_tool_results=results)
+        assert executed == ['one']
 
 
 async def test_approved_bridge_still_waits_for_an_external_result():

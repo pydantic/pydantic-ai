@@ -349,6 +349,8 @@ class _BridgeTool(ToolsetTool[AgentDepsT]):
             raise ModelRetry(f'The server has no tool {tool_name!r}. Call one of the tools its catalog lists.')
         try:
             arguments = json.loads(tool_args['args_json'])
+        except RecursionError as e:
+            raise ModelRetry('`args_json` is nested too deeply.') from e
         except ValueError as e:
             raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
         if not is_str_dict(arguments):

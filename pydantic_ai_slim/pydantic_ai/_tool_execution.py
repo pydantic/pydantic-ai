@@ -1253,14 +1253,16 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
     def _bridge_binding(self, call: _messages.ToolCallPart) -> str | None:
         tool = (self.tool_manager.tools or {}).get(call.tool_name)
-        if tool is None or bridge_tool_of(tool) is None:
+        if tool is None or (bridge := bridge_tool_of(tool)) is None:
             return None
         history = self.ctx.state.message_history
         index = last_response_index(history)
         assert index is not None
         response = history[index]
         assert isinstance(response, _messages.ModelResponse)
+        # A shared tool prefix can give distinct servers the same bridge name.
         invocation = (
+            bridge.bridge.server,
             response.run_id,
             response.timestamp.isoformat(),
             call.tool_call_id,
@@ -1287,6 +1289,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                     **metadata.get(call.tool_call_id, {}),
                     BRIDGE_APPROVAL: binding,
                     'pydantic_ai.mcp_bridge': call.tool_name,
+                    'pydantic_ai.mcp_server': bridge.bridge.server,
                 }
             validated[call.tool_call_id] = deepcopy(arguments)
             return dataclasses.replace(call, tool_name=name, args=arguments)
