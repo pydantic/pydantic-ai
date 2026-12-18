@@ -1,31 +1,36 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
+import anyio
 from pydantic import TypeAdapter
 
+from pydantic_ai._capability_activation import activate_capabilities, roll_back_activation
+from pydantic_ai._capability_state import outside_tool_call_scope
 from pydantic_ai._deferred_capabilities import (
     CAPABILITY_LOAD_KIND,
     LoadCapabilityArgs,
     LoadCapabilityCallPart,
     LoadCapabilityReturn,
-    code_unloaded_capability_ids,
+    context_code_unloaded_capability_ids,
 )
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
 from pydantic_ai._run_context import AgentDepsT, RunContext
-from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai._utils import BaseExceptionGroup
+from pydantic_ai.capabilities._deactivation import suspends_run
+from pydantic_ai.capabilities.abstract import durable_container_spec
+from pydantic_ai.exceptions import AgentRunError, ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     InstructionId,
     InstructionPart,
     ModelResponse,
-    ToolAvailabilityDeltaPart,
     ToolReturn,
 )
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
@@ -38,8 +43,11 @@ from pydantic_ai.toolsets.wrapper import WrapperToolset
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 LOAD_CAPABILITY_TOOL_NAME = 'load_capability'
+DEFERRED_TOOLS_PLACEHOLDER_NAME = 'pydantic_ai_deferred_tools'
+"""The wire-only placeholder deferred tool some models declare in runs with a deferred capability."""
 LOAD_CAPABILITY_TOOL_DESCRIPTION = (
     'Load a listed capability whenever it is plausibly relevant to the task.'
     ' Loading makes the capability instructions and any tools it provides available.'
@@ -54,6 +62,14 @@ LOAD_CAPABILITY_UNKNOWN_ID_MESSAGE_TEMPLATE = (
 # Resolving the instructions here as well would run dynamic instructions twice for one request, so the
 # message doesn't depend on whether there are any.
 LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE = 'Capability {capability_id!r} loaded. Its instructions, if any, follow.'
+LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE = (
+    "Couldn't load capability {capability_id!r}: setting up its tools failed ({error}). It stays unloaded: "
+    f'continue without it, or call `{LOAD_CAPABILITY_TOOL_NAME}` for it again to retry.'
+)
+LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE = (
+    "Couldn't load capability {capability_id!r}: setting up its tools failed ({error}). It stays unloaded and "
+    f'`{LOAD_CAPABILITY_TOOL_NAME}` retries are exhausted: continue without it.'
+)
 LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE = (
     f'Capability {{capability_id!r}} is already being loaded by an earlier `{LOAD_CAPABILITY_TOOL_NAME}` call in this '
     f'response; do not call `{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
@@ -82,6 +98,11 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             raise UserError(
                 f"Tool name '{LOAD_CAPABILITY_TOOL_NAME}' is reserved for deferred capability loading. "
                 'Rename your tool to avoid conflicts.'
+            )
+        if DEFERRED_TOOLS_PLACEHOLDER_NAME in all_tools:
+            raise UserError(
+                f"Tool name '{DEFERRED_TOOLS_PLACEHOLDER_NAME}' is reserved for the placeholder some models declare "
+                'in runs with a deferred capability. Rename your tool to avoid conflicts.'
             )
 
         load_tool_def = ToolDefinition(
@@ -160,19 +181,132 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         # they treat as authoritative over user and tool-output pressure. They're never in both places, which
         # made models treat them as tool output again. A realtime session has no channel for those parts, so
         # the instructions still ride the return there.
+        with outside_tool_call_scope():
+            prepared = await self._enter_toolsets(capability, capability_id, ctx)
         message = LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id)
         result: LoadCapabilityReturn = {'message': message}
         if ctx.realtime:
             parts = await resolve_loaded_capability_instructions(capability_id, self, ctx)
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
-        tools = capability_tool_names(ctx.tools, capability_id)
+        tools = capability_tool_names(prepared, capability_id)
         return ToolReturn(return_value=result, tools=tools or None)
+
+    async def _enter_toolsets(
+        self, capability: AbstractCapability[AgentDepsT], capability_id: str, ctx: RunContext[AgentDepsT]
+    ) -> dict[str, ToolDefinition]:
+        """Enter the toolsets `capability` owns, which waited for the load, listing their tools so that setup fails here, and activate it.
+
+        Returns the tools the loaded capability will have after the run's `prepare_tools` filters, which the load is named
+        from: a tool they remove isn't revealed, even by name. That listing, which can reach the network again, is
+        inside the same boundary as the first, so its failure is handled the same way.
+
+        Its `on_activate` hooks run once the toolsets are entered, so they can use them. If any of that fails,
+        whatever was entered exits and the capability stays unloaded, with no `on_deactivate` for it: the model reads
+        why. The failure is a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later
+        load tries again until they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the
+        retries. Where a replay of the durable container could set up the toolsets successfully after this failure, the
+        error propagates instead, so the invocation fails and retries. An error the durable engine raises to suspend the
+        run or fail a diverged replay always propagates, unchanged.
+        """
+        owned = owned_toolsets(self, capability)
+        activated: list[AbstractCapability[AgentDepsT]] = []
+        spec = durable_container_spec(list(ctx.capabilities.values()))
+        engine_errors = (*spec.control_flow_error_types, *spec.nondeterminism_error_types) if spec is not None else ()
+        try:
+            for toolset in owned:
+                await toolset.activate_and_list_tools(ctx)
+            activated = await activate_capabilities(ctx, loading=capability_id)
+            loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
+            return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
+        except BaseException as error:
+            # Also a cancellation, such as a realtime user interrupting the load: nothing of the load stays entered or
+            # activated either way, and the cleanup is shielded so the cancellation can't skip it. Its activation is
+            # kept when a durable engine suspends the run, which isn't over: the resumed run deactivates it at its end.
+            rollback_errors: list[Exception] = []
+            with anyio.CancelScope(shield=True):
+                if not suspends_run(ctx, error):
+                    rollback_errors = await roll_back_activation(ctx, activated)
+                for toolset in owned:
+                    # A failing exit is secondary to the load error, which is chained, and its message can hold
+                    # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
+                    with suppress(Exception):
+                        await toolset.deactivate()
+            # A cancellation, the error a durable engine suspends the container with (an `on_activate` that
+            # waits durably on Absurd or pgtask), or the one it fails a diverged replay with passes through
+            # unchanged: turning it into a failed load would let the task run on past a wait it never recorded.
+            if not isinstance(error, Exception) or isinstance(error, engine_errors):
+                raise
+            if rollback_errors:
+                error = ExceptionGroup(
+                    'Loading the capability failed, and so did rolling back its activation', [error, *rollback_errors]
+                )
+            _raise_load_failure(ctx, capability_id, error, spec)
+
+
+def _raise_load_failure(
+    ctx: RunContext[Any], capability_id: str, error: Exception, spec: DurabilityEngineSpec | None
+) -> NoReturn:
+    """Raise what a failed load of `capability_id` becomes, once nothing of it is left entered or activated."""
+    if _replay_may_not_fail_alike(spec):
+        # Nothing records this failure, so on a replay the setup may succeed where this one failed, and the run
+        # would take the success branch against the recorded failure's response. Failing the invocation retries
+        # it, as a connect failure at run start does. What the engine records is the message, naming the error's
+        # type alone, as for the model: the error's own message can hold a URL with credentials in its query. Our
+        # own errors (a misconfiguration, a limit, a model API error) are raised as they are, so the engine treats
+        # them as it does elsewhere instead of as a failure worth retrying.
+        if isinstance(error, UserError | AgentRunError):
+            raise error
+        raise RuntimeError(
+            LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(capability_id=capability_id, error=_describe_error(error))
+        ) from error
+    if ctx.retry < ctx.max_retries:
+        template, exception = LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE, ModelRetry
+    else:
+        template, exception = LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE, ToolFailed
+    raise exception(template.format(capability_id=capability_id, error=_describe_error(error))) from error
+
+
+def _replay_may_not_fail_alike(spec: DurabilityEngineSpec | None) -> bool:
+    """Whether a replay of the durable container `spec` describes could set up a load's toolsets where this run failed.
+
+    It can when the engine replays container code and either doesn't record a durable unit's failure, so the
+    connecting or listing unit runs again, or enters MCP toolsets in container code, which no unit records.
+    """
+    if spec is None or not spec.replays_orchestrator_code:
+        return False
+    return not spec._records_unit_failures or spec.toolset_lifecycles.get('mcp') == 'enter-always'  # pyright: ignore[reportPrivateUsage]
+
+
+def owned_toolsets(
+    toolset: AbstractToolset[AgentDepsT], capability: AbstractCapability[AgentDepsT]
+) -> list[CapabilityOwnedToolset[AgentDepsT]]:
+    """The `CapabilityOwnedToolset`s in `toolset` that `capability` owns."""
+    owned: list[CapabilityOwnedToolset[AgentDepsT]] = []
+
+    def collect(ts: AbstractToolset[AgentDepsT]) -> None:
+        if isinstance(ts, CapabilityOwnedToolset) and ts.capability is capability:
+            owned.append(ts)
+
+    toolset.apply(collect)
+    return owned
+
+
+def _describe_error(error: BaseException) -> str:
+    """The type of `error`, looking through the exception groups that task groups raise.
+
+    Only the type reaches the model: an error's message can hold a URL with credentials in its query, and the tool
+    return stays in history. The full error is chained onto the `ToolFailed`, for logs and traces.
+    """
+    # An exception group can't be empty, so each level has a first exception to descend to.
+    while isinstance(error, BaseExceptionGroup):
+        error = cast('BaseExceptionGroup[BaseException]', error).exceptions[0]
+    return type(error).__name__
 
 
 def _revoked_capability_ids(ctx: RunContext[Any]) -> set[str]:
     """The capabilities the application unloaded for good in `ctx.messages`, which the model can't load again."""
-    return {id_ for id_, reloadable in code_unloaded_capability_ids(ctx.messages).items() if not reloadable}
+    return {id_ for id_, reloadable in context_code_unloaded_capability_ids(ctx).items() if not reloadable}
 
 
 async def resolve_loaded_capability_instructions(
@@ -207,17 +341,10 @@ async def resolve_capability_block_instructions(
     sourced = capability._collect_instructions() if own else []  # pyright: ignore[reportPrivateUsage]
     parts = await resolve_sourced_instructions(sourced, ctx)
 
-    owned: list[CapabilityOwnedToolset[AgentDepsT]] = []
-
-    def collect(ts: AbstractToolset[AgentDepsT]) -> None:
-        if isinstance(ts, CapabilityOwnedToolset) and ts.capability is capability:
-            owned.append(ts)
-
-    toolset.apply(collect)
-    for ts in owned:
+    for ts in owned_toolsets(toolset, capability):
         # Attributed to the capability, as `CapabilityOwnedToolset.get_instructions` would: what the toolset enqueues
         # while resolving them is held to the capability's authority.
-        parts.extend(await collect_toolset_instructions(ts.wrapped, ctx._attributed_to(capability)))  # pyright: ignore[reportPrivateUsage]
+        parts.extend(await collect_toolset_instructions(ts.live, ctx._attributed_to(capability)))  # pyright: ignore[reportPrivateUsage]
 
     source = CapabilityInstructionSource(block_id)
     return [replace(part, id=InstructionId(source, name=part.name)) for part in parts]
@@ -236,7 +363,8 @@ class _LoadWindow:
     response: ModelResponse | None
     """The response an `after_model_request` hook is handling, whose own `load_capability` calls decide a load."""
     continues_suspended: bool = False
-    """Whether the request being prepared only continues a suspended response, which a revocation can't reach."""
+    """Whether the request being prepared only continues a suspended response, or the response an `after_model_request`
+    hook is handling is suspended, which an unload can't reach."""
 
 
 _load_window: ContextVar[_LoadWindow | None] = ContextVar('_load_window', default=None)
@@ -275,14 +403,13 @@ def load_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunCo
         raise UserError(_part_of_unloaded_group_message(ctx, capability_id))
 
     # Recorded without a `load_capability` call, which the request may have no tool for: a
-    # `CapabilityLoadDeltaPart` naming the capability, then the same `ToolAvailabilityDeltaPart` a
-    # model's load leaves after its return, revealing its tools. The request it's recorded on then states the
-    # capability's instructions, as after a model's load.
+    # `CapabilityLoadDeltaPart` naming the capability. Its toolsets aren't listed until it's active, so the run
+    # adds the `ToolAvailabilityDeltaPart` revealing its tools where the load is applied, as a model's load leaves
+    # one after its return. The request it's recorded on then states the capability's instructions, as after a
+    # model's load.
     records: list[CapabilityLoadRecord] = [
         CapabilityLoadDeltaPart(loaded=[capability_id], tool_call_id=ctx.tool_call_id)
     ]
-    if tools := capability_tool_names(ctx.tools, capability_id):
-        records.append(ToolAvailabilityDeltaPart(tools_added=tools, tool_call_id=ctx.tool_call_id))
     # Delivered with the request being prepared (from `before_model_request`) or the next one; if a tool call's step
     # ends the run instead (a tool call needs approval or is deferred, or output is produced), the load is dropped
     # rather than forcing a request. `False` if an earlier or parallel call already queued it.
@@ -316,13 +443,19 @@ def unload_capability(
         loaded=capability_id in ctx.loaded_capability_ids,
         reloadable=reloadable,
         # As the model was last given them: the capability's `prepare_tools`, which stops running with the unload,
-        # had its say over the step's tools.
-        tool_defs=[ctx.tools[name] for name in capability_tool_names(ctx.tools, capability_id)],
+        # had its say over the step's tools. In the order they were offered in, which the record's hash covers.
+        tool_defs=[tool_def for tool_def in ctx.tools.values() if tool_def.capability_id == capability_id],
     )
 
 
+_ChangeMethod = Literal['load_capability', 'unload_capability']
+"""The `RunContext` method that changes which capabilities are loaded."""
+
+_CHANGE_VERBS: dict[_ChangeMethod, str] = {'load_capability': 'Load', 'unload_capability': 'Unload'}
+
+
 def _place_for_change(
-    capability: str | AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], method: str
+    capability: str | AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], method: _ChangeMethod
 ) -> tuple[_LoadWindow | None, bool, PendingMessageQueue, str]:
     """Where `ctx.<method>()` records its change: the hook window it's in, whether a tool call, the queue, the id.
 
@@ -354,7 +487,7 @@ def _model_loads(
 
 
 def _queue_for_load(
-    ctx: RunContext[AgentDepsT], window: _LoadWindow | None, *, in_tool_call: bool, method: str = 'load_capability'
+    ctx: RunContext[AgentDepsT], window: _LoadWindow | None, *, in_tool_call: bool, method: _ChangeMethod
 ) -> PendingMessageQueue:
     """The run's queue a change from here is recorded on, or a `UserError` where `ctx.<method>()` can't change one."""
     if window is None and not in_tool_call:
@@ -371,7 +504,7 @@ def _queue_for_load(
         raise UserError(
             f'`ctx.{method}()` is not supported inside a durable execution activity, step, or task, '
             'whose recorded result is replayed without re-running your code. '
-            f'{method.split("_")[0].capitalize()} the capability from a tool hook such as `after_tool_execute` instead.'
+            f'{_CHANGE_VERBS[method]} the capability from a tool hook such as `after_tool_execute` instead.'
         )
     if ctx.realtime:
         raise UserError(f'`ctx.{method}()` is not supported in a realtime session.')

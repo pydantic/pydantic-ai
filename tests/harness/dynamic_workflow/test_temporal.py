@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from datetime import timedelta
+from functools import partial
 
 import pytest
 from anyio.from_thread import start_blocking_portal
@@ -81,7 +82,7 @@ def _summarize_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResp
     return ModelResponse(parts=[TextPart(f'summary of {task}')])
 
 
-def _orchestrator_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+def _orchestrator_model(messages: list[ModelMessage], info: AgentInfo, script: str = SCRIPT) -> ModelResponse:
     returns = [
         part
         for message in messages
@@ -90,7 +91,7 @@ def _orchestrator_model(messages: list[ModelMessage], info: AgentInfo) -> ModelR
         if isinstance(part, ToolReturnPart)
     ]
     if not returns:
-        return ModelResponse(parts=[ToolCallPart('run_workflow', {'code': SCRIPT})])
+        return ModelResponse(parts=[ToolCallPart('run_workflow', {'code': script})])
     return ModelResponse(parts=[TextPart(f'done: {returns[0].content}')])
 
 
@@ -117,6 +118,33 @@ remote_orchestrator_agent = Agent(
 )
 
 
+# A sub-agent call, then computation that outlasts the time limit.
+SLOW_SCRIPT = "result = await summarize(task='alpha')\nn = 0\nfor i in range(300_000):\n    n += i\nresult"
+time_limited_orchestrator_agent = Agent(
+    FunctionModel(partial(_orchestrator_model, script=SLOW_SCRIPT)),
+    name='dynamic_workflow_temporal_time_limited_agent',
+    capabilities=[
+        DynamicWorkflow(agents=[summarize_agent], resource_limits={'max_duration_seconds': 0.001}),
+        TemporalDurability(activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+# Sleep budgets sum requested delays, so they stay deterministic and still apply in workflow code.
+SLEEPY_SCRIPT = (
+    "import asyncio\nawait summarize(task='alpha')\ntry:\n    await asyncio.sleep(3600)\n    r = 'slept'\n"
+    "except TimeoutError:\n    r = 'sleep capped'\nr"
+)
+sleep_limited_orchestrator_agent = Agent(
+    FunctionModel(partial(_orchestrator_model, script=SLEEPY_SCRIPT)),
+    name='dynamic_workflow_temporal_sleep_limited_agent',
+    capabilities=[
+        DynamicWorkflow(agents=[summarize_agent], resource_limits={'max_duration_seconds': 1}),
+        TemporalDurability(activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
 @workflow.defn
 class DynamicWorkflowWorkflow:
     @workflow.run
@@ -131,6 +159,66 @@ class RemoteDynamicWorkflowWorkflow:
     async def run(self, prompt: str) -> str:
         result = await remote_orchestrator_agent.run(prompt)
         return str(result.output)
+
+
+@workflow.defn
+class TimeLimitedDynamicWorkflowWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await time_limited_orchestrator_agent.run(prompt)
+        return str(result.output)
+
+
+async def test_dynamic_workflow_time_limit_does_not_apply_in_temporal_workflow(client: Client) -> None:
+    """A time limit in workflow code could fire on the run but not on replay, which Temporal would not notice.
+
+    Temporal matches the next model request activity by type, not input, so the replay would silently
+    continue with the script's result where the run had its time-limit error (#14528).
+    """
+    workflow_id = 'test_dynamic_workflow_temporal_time_limit'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[TimeLimitedDynamicWorkflowWorkflow],
+        plugins=[AgentPlugin(time_limited_orchestrator_agent), AgentPlugin(summarize_agent)],
+        workflow_runner=_workflow_runner(),
+    ):
+        output = await client.execute_workflow(
+            TimeLimitedDynamicWorkflowWorkflow.run, args=['Summarize alpha'], id=workflow_id, task_queue=TASK_QUEUE
+        )
+    assert output == 'done: summary of alpha'
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay_result = await Replayer(
+        workflows=[TimeLimitedDynamicWorkflowWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=_workflow_runner()
+    ).replay_workflow(history)
+    assert replay_result.replay_failure is None
+
+
+@workflow.defn
+class SleepLimitedDynamicWorkflowWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await sleep_limited_orchestrator_agent.run(prompt)
+        return str(result.output)
+
+
+async def test_dynamic_workflow_sleep_budget_applies_in_temporal_workflow(client: Client) -> None:
+    """The configured duration still caps sleeps in workflow code, where the time limit itself is dropped."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[SleepLimitedDynamicWorkflowWorkflow],
+        plugins=[AgentPlugin(sleep_limited_orchestrator_agent), AgentPlugin(summarize_agent)],
+        workflow_runner=_workflow_runner(),
+    ):
+        output = await client.execute_workflow(
+            SleepLimitedDynamicWorkflowWorkflow.run,
+            args=['Summarize alpha'],
+            id='test_dynamic_workflow_temporal_sleep_limit',
+            task_queue=TASK_QUEUE,
+        )
+    assert output == 'done: sleep capped'
 
 
 async def test_dynamic_workflow_runs_in_temporal_workflow(client: Client) -> None:

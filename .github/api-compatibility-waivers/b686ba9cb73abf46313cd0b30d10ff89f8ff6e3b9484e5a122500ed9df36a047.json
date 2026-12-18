@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "The deprecated `tools` aliases (`tool_filter`, `tool_selector`, `expose_inventory_tool`, `expose_tools`, `include_deep_search`) default to `None`, so the capability can tell an omitted alias from one passed at its old default and warn about, or reject, every use (#12986). Calls that leave them out behave as before.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16802"
+}

@@ -324,6 +324,39 @@ async def test_hooks_see_and_shape_loaded_instructions():
     assert sent == snapshot([['capability:deferred_capabilities']])
 
 
+async def test_loaded_changes_in_one_step_are_stated_in_the_order_the_capabilities_were_loaded():
+    """Two capabilities loaded in the reverse of their configured order state a shared change in the load order.
+
+    A cassette can't show the order the statements are appended to one request in, so this run pins it directly.
+    """
+    received = Received()
+
+    def capability(id: str) -> Capability[Counter]:
+        capability = Capability[Counter](id=id, defer_loading=True, description=f'{id}.')
+
+        @capability.instructions
+        def count(ctx: RunContext[Counter]) -> str:
+            return f'The {id} count is {ctx.deps.value}.'
+
+        return capability
+
+    def load(id: str) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': id}, tool_call_id=f'load_{id}')])
+
+    agent = scripted_agent(
+        load('beta'), load('alpha'), BUMP, received=received, capabilities=[capability('alpha'), capability('beta')]
+    )
+    result = await agent.run('Count.', deps=Counter())
+    alpha = InstructionId(CapabilityInstructionSource('alpha'))
+    beta = InstructionId(CapabilityInstructionSource('beta'))
+    assert [(delta.id, delta.content) for delta in deltas(result.all_messages())] == [
+        (beta, 'The beta count is 0.'),
+        (alpha, 'The alpha count is 0.'),
+        (beta, 'The beta count is 1.'),
+        (alpha, 'The alpha count is 1.'),
+    ]
+
+
 async def test_loaded_instructions_are_withdrawn():
     """A loaded capability whose instructions are now empty, or that is no longer configured, is withdrawn."""
     received = Received()

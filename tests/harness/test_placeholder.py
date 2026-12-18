@@ -12,7 +12,20 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness import LLM_API_KEY_ENV_PATTERNS, Coder, FileSystem, Researcher, Shell
+from pydantic_ai_harness import (
+    LLM_API_KEY_ENV_PATTERNS,
+    Coder,
+    FileSystem,
+    Researcher,
+    Shell,
+    artifact_scanning,
+    compaction,
+    file_system,
+    guardrails,
+    permissions,
+    require_verification,
+    shell,
+)
 
 from ..capability_cases import caused_by_missing_dependency
 
@@ -100,6 +113,43 @@ def test_lazy_import_llm_api_key_env_patterns():
 
     assert isinstance(LLM_API_KEY_ENV_PATTERNS, tuple)
     assert 'OPENAI_*' in LLM_API_KEY_ENV_PATTERNS
+
+
+def test_root_exports_guardrail_types_and_constants():
+    for name, module in [
+        ('FILE_SYSTEM_TOOL_NAMES', file_system),
+        ('DEFAULT_ARTIFACT_PATTERNS', artifact_scanning),
+        ('DEFAULT_ASK_COMMANDS', permissions),
+        ('DEFAULT_CONTEXT_WINDOW', compaction),
+        ('DEFAULT_EDIT_COMMANDS', require_verification),
+        ('DEFAULT_VERIFICATION_COMMANDS', require_verification),
+        ('RIPGREP_TOOL_NAMES', file_system),
+        ('RUN_SCOPED_TOOL_NAMES', shell),
+        ('SHELL_TOOL_NAMES', shell),
+        ('StreamGuardrailPart', guardrails),
+        ('ToolBlocked', guardrails),
+        ('ToolCallInfo', guardrails),
+        ('ToolResultInfo', guardrails),
+        ('ToolGuardrailFunc', guardrails),
+        ('ToolResultGuardrailFunc', guardrails),
+    ]:
+        assert name in pydantic_ai_harness.__all__
+        assert getattr(pydantic_ai_harness, name) is getattr(module, name)
+
+
+@pytest.mark.parametrize(
+    'root_name,module_name,name',
+    [
+        ('CDP_BROWSER_DEFAULT_ALLOWED_METHODS', 'cdp_browser', 'DEFAULT_ALLOWED_CDP_METHODS'),
+        ('DEFAULT_ALLOWLIST_REACH', 'cdp_browser', 'DEFAULT_ALLOWLIST_REACH'),
+        ('DEFAULT_RESOLVED_KINDS', 'cdp_browser', 'DEFAULT_RESOLVED_KINDS'),
+        ('FILE_SYSTEM_DEFAULT_TOOL_NAMES', 'file_system', 'DEFAULT_TOOL_NAMES'),
+    ],
+)
+def test_root_exports_subpackage_defaults(root_name: str, module_name: str, name: str):
+    module = importlib.import_module(f'pydantic_ai_harness.{module_name}')
+    assert root_name in pydantic_ai_harness.__all__
+    assert getattr(pydantic_ai_harness, root_name) is getattr(module, name)
 
 
 def test_lazy_import_unknown():

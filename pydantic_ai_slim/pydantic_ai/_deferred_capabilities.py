@@ -2,27 +2,34 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Collection, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Annotated, Literal, NotRequired
+from functools import cache
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired
 
 import pydantic
 from typing_extensions import TypedDict
 
 # Imported late by `messages.py`; avoid imports that would re-enter it.
 from ._framing import neutralize_tags
+from ._utils import is_str_dict
 from .messages import (
     _TYPED_PART_TAGS,  # pyright: ignore[reportPrivateUsage]
     _TYPED_PART_TAGS_BY_TYPE,  # pyright: ignore[reportPrivateUsage]
     CapabilityLoadDeltaPart,
+    ModelRequest,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolKind,
     ToolReturnPart,
+    _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
 )
 
 if TYPE_CHECKING:
+    from ._run_context import RunContext
     from .messages import ModelMessage, ModelRequestPart, ModelResponsePart
     from .tools import ToolDefinition
 
@@ -344,45 +351,269 @@ def code_unloaded_capability_ids(messages: Sequence[ModelMessage]) -> dict[str, 
     return _fold_unloads(post_compaction_window(messages), revoked)
 
 
-def code_unloaded_tool_defs(messages: Sequence[ModelMessage]) -> dict[str, list[ToolDefinition]]:
-    """The tool definitions the model keeps being offered for each capability `code_unloaded_capability_ids` finds.
+@dataclass
+class CodeUnloadedCache:
+    """`code_unloaded_capability_ids` of a `RunContext`'s history, folded once rather than on every read.
 
-    Those its latest unload recorded in [`tool_defs`][pydantic_ai.messages.CapabilityLoadDeltaPart.tool_defs]: the
-    capability's tools as the model was last given them, after the capability's `prepare_tools`, which no longer runs.
+    Read on every refused tool call, every `load_capability` call and every deferred capability's tool preparation,
+    so a step that refuses many calls would otherwise scan the whole history for each. Held by one step's
+    `RunContext` and the copies made from it, and folded again when `messages` is another list, or the same one
+    grown or with a different last message. A hook that replaces an earlier message of the same list in place within
+    the step isn't seen until the next step, whose `RunContext` starts a new cache: history processors hand the step
+    a new list, and an unload record is only ever appended.
+    """
+
+    carried: dict[str, bool] | None = None
+    """What a durable unit's context was given at dispatch in place of `messages`, which it doesn't carry."""
+
+    _key: tuple[int, ...] | None = None
+    _value: dict[str, bool] = field(default_factory=dict[str, bool])
+
+    def get(self, messages: Sequence[ModelMessage]) -> dict[str, bool]:
+        key = (id(messages), len(messages), *((id(messages[-1]), len(messages[-1].parts)) if messages else ()))
+        if key != self._key:
+            self._value, self._key = code_unloaded_capability_ids(messages), key
+        return self._value
+
+
+def context_code_unloaded_capability_ids(ctx: RunContext[Any]) -> dict[str, bool]:
+    """`code_unloaded_capability_ids(ctx.messages)`, folded once per history for the step `ctx` belongs to."""
+    cache = ctx._code_unloaded_cache  # pyright: ignore[reportPrivateUsage]
+    if cache.carried is not None:
+        return cache.carried
+    return cache.get(ctx.messages)
+
+
+def code_unloaded_prepared_tools(messages: Sequence[ModelMessage]) -> dict[str, _PreparedToolsRecord | None]:
+    """What the latest unload of each capability `code_unloaded_capability_ids` finds recorded of its tools.
+
+    That's the internal reconstruction record: what the capability's
+    `prepare_tools`, which no longer runs, last made of them, which `rebuild_prepared_tools` applies. An unload from
+    code names a single capability.
     """
     unloaded = code_unloaded_capability_ids(messages)
     if not unloaded:
         return {}
-    records = [
-        part
+    # The latest unload of each capability is the one in effect.
+    return {
+        capability_id: part._prepared_tools  # pyright: ignore[reportPrivateUsage]
         for message in messages
         for part in message.parts
         if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None
-    ]
-    # The latest unload of each capability is the one in effect.
-    return {
-        capability_id: [tool_def for tool_def in record.tool_defs if tool_def.capability_id == capability_id]
-        for record in records
-        for capability_id in record.unloaded
+        for capability_id in part.unloaded
         if capability_id in unloaded
     }
+
+
+def prepared_tools_record(
+    raw: Sequence[ToolDefinition], prepared: Sequence[ToolDefinition], *, store_definitions: bool = False
+) -> _PreparedToolsRecord | None:
+    """What a capability's `prepare_tools` made of its tools' `raw` definitions to give the model `prepared`.
+
+    `None` if it has no tools. The fields of each tool it changed, the tools it hid, and a hash of `prepared`, which
+    `rebuild_prepared_tools` checks what it rebuilds against. With `store_definitions`, for a toolset that has to be
+    entered to list its tools, `prepared` itself instead of what changed.
+    """
+    if not raw and not prepared:
+        return None
+    if store_definitions:
+        return _PreparedToolsRecord(
+            definitions=[_tool_def_json(tool_def) for tool_def in prepared], hash=_tool_defs_hash(prepared)
+        )
+    raw_by_name = {tool_def.name: _tool_def_json(tool_def) for tool_def in raw}
+    changed: dict[str, dict[str, pydantic.JsonValue]] = {}
+    for tool_def in prepared:
+        before = raw_by_name.get(tool_def.name, {})
+        if fields := {key: value for key, value in _tool_def_json(tool_def).items() if before.get(key) != value}:
+            changed[tool_def.name] = fields
+    kept = {tool_def.name for tool_def in prepared}
+    return _PreparedToolsRecord(
+        changed=changed,
+        hidden=[name for name in raw_by_name if name not in kept],
+        hash=_tool_defs_hash(prepared),
+    )
+
+
+def rebuild_prepared_tools(raw: Sequence[ToolDefinition], record: _PreparedToolsRecord) -> list[ToolDefinition] | None:
+    """The definitions `record` was made from, rebuilt from the tools' `raw` definitions now, or `None` if they differ.
+
+    They differ if the tools changed since, as when a deploy changed one, or if the change the record holds can't
+    express what `prepare_tools` did, as when it reordered them. A record that holds the definitions themselves gives
+    those, with the `metadata` of the tool of the same name in `raw`, if any.
+    """
+    if record.definitions:
+        if (stored := stored_tool_definitions(record)) is None:
+            return None
+        metadata = {tool_def.name: tool_def.metadata for tool_def in raw}
+        return [replace(tool_def, metadata=metadata.get(tool_def.name, tool_def.metadata)) for tool_def in stored]
+    hidden = set(record.hidden)
+    rebuilt = [
+        tool_def if (fields := record.changed.get(tool_def.name)) is None else _with_fields(tool_def, fields)
+        for tool_def in raw
+        if tool_def.name not in hidden
+    ]
+    return rebuilt if _tool_defs_hash(rebuilt) == record.hash else None
+
+
+def stored_tool_definitions(record: _PreparedToolsRecord) -> list[ToolDefinition] | None:
+    """The definitions `record` holds, or `None` if it holds none, or ones that don't hash to its `hash`."""
+    if not record.definitions:
+        return None
+    adapter = _tool_def_adapter()
+    tool_defs = [adapter.validate_python(definition) for definition in record.definitions]
+    return tool_defs if _tool_defs_hash(tool_defs) == record.hash else None
+
+
+@cache
+def _tool_def_adapter() -> pydantic.TypeAdapter[ToolDefinition]:
+    # Imported here: `tools` imports `messages`, which imports this module.
+    from .tools import ToolDefinition
+
+    return pydantic.TypeAdapter(ToolDefinition)
+
+
+def _tool_def_json(tool_def: ToolDefinition) -> dict[str, pydantic.JsonValue]:
+    # `metadata` is server-side and never sent to the model, and needn't be JSON: an engine config object with a
+    # callable, for one. It stays out of the record and its hash, so a metadata-only change keeps the tools.
+    return _tool_def_adapter().dump_python(tool_def, mode='json', exclude={'metadata'})
+
+
+def _with_fields(tool_def: ToolDefinition, fields: dict[str, pydantic.JsonValue]) -> ToolDefinition:
+    rebuilt = _tool_def_adapter().validate_python({**_tool_def_json(tool_def), **fields})
+    # The tool's own metadata objects, not a copy rebuilt from JSON.
+    return replace(rebuilt, metadata=tool_def.metadata)
+
+
+def _tool_defs_hash(tool_defs: Sequence[ToolDefinition]) -> str:
+    dumped = json.dumps([_tool_def_json(tool_def) for tool_def in tool_defs], sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(dumped.encode()).hexdigest()[:16]
+
+
+def without_tool_removals(part: ModelRequestPart) -> ModelRequestPart:
+    """`part` without the tools a `ToolAvailabilityDeltaPart` records as removed, for a part a client supplied.
+
+    Only the server records a removal, as part of an unload it made, and it renders to the model as a system-voice
+    notice naming the tools. The part keeps its reveals.
+    """
+    if isinstance(part, ToolAvailabilityDeltaPart) and part.tools_removed:
+        return replace(part, tools_removed=[])
+    return part
 
 
 def _fold_unloads(messages: Sequence[ModelMessage], unloaded: dict[str, bool]) -> dict[str, bool]:
     """Fold the unloads and loads in `messages` into `unloaded`, as `code_unloaded_capability_ids` does for the history."""
     exchanges = LoadExchanges()
     for message in messages:
+        from_client = _holds_client_loads(message)
         for part in message.parts:
-            ended = exchanges.unloads(part)
-            if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None:
-                unloaded.update(dict.fromkeys(ended, part.reloadable))
-                # A revocation holds even if the load it ended is no longer in these messages (compacted away or
-                # trimmed by a history processor), where `exchanges` never saw the capability loaded.
-                if not part.reloadable:
-                    unloaded.update(dict.fromkeys(part.unloaded, False))
-            for capability_id in exchanges.loads(part):
-                unloaded.pop(capability_id, None)
+            _fold_unload_part(exchanges, part, unloaded, from_client=from_client)
     return unloaded
+
+
+def _fold_unload_part(
+    exchanges: LoadExchanges,
+    part: ModelRequestPart | ModelResponsePart,
+    unloaded: dict[str, bool],
+    *,
+    from_client: bool,
+) -> None:
+    """Fold one part into `unloaded`; a load in a client's history (`from_client`) doesn't end a revocation."""
+    ended = exchanges.unloads(part)
+    if isinstance(part, CapabilityLoadDeltaPart) and part.reloadable is not None:
+        unloaded.update(dict.fromkeys(ended, part.reloadable))
+        # A revocation holds even if the load it ended is no longer in these messages (compacted away or
+        # trimmed by a history processor), where `exchanges` never saw the capability loaded.
+        if not part.reloadable:
+            unloaded.update(dict.fromkeys(part.unloaded, False))
+    for capability_id in exchanges.loads(part):
+        # Only the application ends a revocation, never a load a client's history holds.
+        if not (from_client and unloaded.get(capability_id) is False):
+            unloaded.pop(capability_id, None)
+
+
+def without_client_loads_of_revoked(messages: Sequence[ModelMessage] | None) -> list[ModelMessage] | None:
+    """`messages` without the loads a client's history holds of capabilities the application revoked.
+
+    A revocation, an unload from code with `reloadable=False`, can only be ended by the application. A client's
+    history passed through [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] can still hold a load of the
+    capability, a `CapabilityLoadDeltaPart` or a `load_capability` exchange, so a run drops those before it reads
+    which capabilities are loaded, as the UI adapters already do.
+
+    Returns a list, read from `messages` once, so the run's later reads of its history don't traverse the caller's
+    sequence again.
+    """
+    if messages is None:
+        return None
+    messages = list(messages)
+    if not any(_holds_client_loads(message) for message in messages):
+        return messages
+    revoked = {
+        capability_id for capability_id, reloadable in code_unloaded_capability_ids(messages).items() if not reloadable
+    }
+    if not revoked:
+        return messages
+    return filter_revoked_loads(messages, revoked)
+
+
+def filter_revoked_loads(
+    messages: Sequence[ModelMessage], revoked: set[str], *, client_start: int | None = None
+) -> list[ModelMessage]:
+    """Filter sanitized history, or return just the client suffix for a UI adapter before sanitization.
+
+    Observe calls in order, like `LoadExchanges.observe`. An id can be reused, so each return belongs to the
+    most recent parseable call with that id. A trusted call can disallow a client's return, never the reverse.
+    """
+    blocked: set[str] = set()
+    start = client_start or 0
+    result: list[ModelMessage] = []
+    for index, message in enumerate(messages):
+        client = _holds_client_loads(message) if client_start is None else index >= client_start
+        parts = [kept for part in message.parts if (kept := _without_load_of(part, revoked, blocked, client))]
+        if index < start:
+            continue
+        if not client:
+            result.append(message)
+        elif parts:
+            result.append(replace(message, parts=parts))
+        elif client_start is None and isinstance(message, ModelRequest):
+            # After sanitization, dropping a request could expose an earlier tool call to promptless resume.
+            result.append(replace(message, parts=[CapabilityLoadDeltaPart(loaded=[])]))
+    return result
+
+
+def _without_load_of(
+    part: ModelRequestPart | ModelResponsePart, revoked: set[str], blocked: set[str], client: bool
+) -> ModelRequestPart | ModelResponsePart | None:
+    """Track each call until another takes its id. Duplicate returns must not revive a revoked load."""
+    if isinstance(part, LoadCapabilityCallPart) and (name := part.capability_id) is not None:
+        if name in revoked:
+            blocked.add(part.tool_call_id)
+            return None if client else part
+        blocked.discard(part.tool_call_id)
+    return _filter_client_part(part, revoked, blocked) if client else part
+
+
+def _filter_client_part(
+    part: ModelRequestPart | ModelResponsePart, revoked: set[str], blocked: set[str]
+) -> ModelRequestPart | ModelResponsePart | None:
+    if isinstance(part, LoadCapabilityReturnPart) and part.tool_call_id in blocked:
+        return None
+    if not isinstance(part, CapabilityLoadDeltaPart) or revoked.isdisjoint(part.loaded):
+        return part
+    loaded = [capability_id for capability_id in part.loaded if capability_id not in revoked]
+    return replace(part, loaded=loaded) if loaded or part.unloaded else None
+
+
+def _holds_client_loads(message: ModelMessage) -> bool:
+    """Whether `message` holds loads from a client's history, as `sanitize_messages` marked it."""
+    # Imported here for the reason `parse_loaded_capabilities` does: `messages` imports this module.
+    from .messages import (
+        _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+        _UNSTATED_LOADS_KEY,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    return is_str_dict(namespace) and namespace.get(_UNSTATED_LOADS_KEY) is True
 
 
 _NOTE_CAPABILITY_ID = re.compile(r'[A-Za-z0-9_.:<>/-]{1,128}')

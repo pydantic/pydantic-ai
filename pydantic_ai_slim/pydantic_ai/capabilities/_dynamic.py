@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
@@ -21,8 +21,17 @@ from .abstract import (
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _repeated_id_message,  # pyright: ignore[reportPrivateUsage]
 )
-from .combined import CombinedCapability
+from .combined import CombinedCapability, deactivate_departed
 from .wrapper import WrapperCapability
+
+if TYPE_CHECKING:
+    from pydantic import ValidationError
+
+    from pydantic_ai.exceptions import ModelRetry
+    from pydantic_ai.messages import ToolCallPart
+    from pydantic_ai.tools import ToolDefinition
+
+    from .abstract import RawToolArgs, ValidatedToolArgs, WrapToolExecuteHandler, WrapToolValidateHandler
 
 CapabilityFunc: TypeAlias = Callable[
     [RunContext[AgentDepsT]],
@@ -219,6 +228,9 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
             _check_per_step_capability(resolved)
         # Registered on their own, so they carry the source's authority themselves, as the factory's one capability
         # does through the wrapper that stands in for it once per run.
+        if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
+            # The previous step's copies are gone, so an instance both steps resolved has one live copy again.
+            run_state.retire(self.wrapped)
         self.wrapped = self.source._keep_authority(
             CombinedCapability[AgentDepsT]([resolved] if resolved is not None else [])
         )
@@ -257,6 +269,119 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
             return settings or ModelSettings()
 
         return model_settings
+
+    def _call_wrapped(self) -> AbstractCapability[AgentDepsT]:
+        """The capabilities the tool call being handled runs against: the ones pinned for it, if any, else this step's."""
+        pinned = _pinned_per_step_capabilities.get()
+        return pinned.get(id(self), self.wrapped) if pinned is not None else self.wrapped
+
+    # The tool hooks go to the capabilities pinned for the call (see `pinned_per_step_capabilities`), so a call still
+    # running when a later step swaps them keeps the hooks of the step it started on.
+
+    async def before_tool_validate(
+        self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+    ) -> RawToolArgs:
+        return await self._call_wrapped().before_tool_validate(ctx, call=call, tool_def=tool_def, args=args)
+
+    async def after_tool_validate(
+        self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        return await self._call_wrapped().after_tool_validate(ctx, call=call, tool_def=tool_def, args=args)
+
+    async def wrap_tool_validate(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: RawToolArgs,
+        handler: WrapToolValidateHandler,
+    ) -> ValidatedToolArgs:
+        return await self._call_wrapped().wrap_tool_validate(
+            ctx, call=call, tool_def=tool_def, args=args, handler=handler
+        )
+
+    async def on_tool_validate_error(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: RawToolArgs,
+        error: ValidationError | ModelRetry,
+    ) -> ValidatedToolArgs:
+        return await self._call_wrapped().on_tool_validate_error(
+            ctx, call=call, tool_def=tool_def, args=args, error=error
+        )
+
+    async def before_tool_execute(
+        self, ctx: RunContext[AgentDepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        return await self._call_wrapped().before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        return await self._call_wrapped().after_tool_execute(
+            ctx, call=call, tool_def=tool_def, args=args, result=result
+        )
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        return await self._call_wrapped().wrap_tool_execute(
+            ctx, call=call, tool_def=tool_def, args=args, handler=handler
+        )
+
+    async def on_tool_execute_error(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> Any:
+        return await self._call_wrapped().on_tool_execute_error(
+            ctx, call=call, tool_def=tool_def, args=args, error=error
+        )
+
+
+_pinned_per_step_capabilities: ContextVar[dict[int, AbstractCapability[Any]] | None] = ContextVar(
+    '_pinned_per_step_capabilities', default=None
+)
+
+
+def pinned_per_step_capabilities(capabilities: Iterable[AbstractCapability[Any]]) -> AbstractContextManager[None]:
+    """Pin what each `DynamicCapability(per_run_step=True)` among `capabilities` returned for the current step.
+
+    Taken when a realtime session's tool call starts and entered around its handling, so the call's tool hooks are
+    those of the step it started on, as in a run, whose steps never overlap, even if a later step's refresh swaps
+    the capabilities while it runs.
+    """
+    pinned = {id(cap): cap.wrapped for cap in capabilities if isinstance(cap, PerStepDynamicCapability)}
+    return _pinning(pinned)
+
+
+@contextmanager
+def _pinning(pinned: dict[int, AbstractCapability[Any]]) -> Generator[None]:
+    token = _pinned_per_step_capabilities.set(pinned)
+    try:
+        yield
+    finally:
+        _pinned_per_step_capabilities.reset(token)
 
 
 def _check_per_step_capability(capability: AbstractCapability[Any]) -> None:
@@ -361,6 +486,10 @@ async def refresh_per_step_capabilities(ctx: RunContext[AgentDepsT]) -> None:
         for capability, state in zip(per_step, saved):
             capability._restore(state)  # pyright: ignore[reportPrivateUsage]
         raise
+    if refreshed:
+        # The step no longer has a capability a factory stopped returning: one that was active stops being active here,
+        # before the step's toolsets are prepared without it.
+        await deactivate_departed(ctx)
 
 
 def has_per_step_capabilities(capabilities: Iterable[AbstractCapability[Any]]) -> bool:

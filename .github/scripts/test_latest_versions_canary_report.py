@@ -799,19 +799,37 @@ def test_main_reports_every_run_but_a_skipped_one(tmp_path: Path, root: Path, mo
 
 
 @pytest.mark.parametrize(
-    'legs_reported,signatures',
+    'legs,signatures,note',
     [
-        (True, [f'test step times out or is cancelled on Python {python}' for python in ('3.11', '3.15')]),
-        (False, ['canary run fails with no readable report']),
+        (
+            {'3.11': 'cancelled', '3.15': 'cancelled'},
+            [f'test step times out or is cancelled on Python {python}' for python in ('3.11', '3.15')],
+            None,
+        ),
+        (
+            {'3.15': 'success'},
+            ['canary run fails with no readable report'],
+            '1 of 2 legs left no report; Python 3.15 passed',
+        ),
+        ({}, ['canary run fails with no readable report'], 'no leg left a report'),
+        (
+            {'3.11': 'success', '3.15': 'success'},
+            ['canary run fails with no readable report'],
+            'all 2 legs reported success, though the canary job ended `cancelled`',
+        ),
     ],
 )
 def test_main_files_a_cancelled_canary(
-    tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch, legs_reported: bool, signatures: list[str]
+    tmp_path: Path,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legs: dict[str, str],
+    signatures: list[str],
+    note: str | None,
 ):
     reports = tmp_path / 'reports'
-    if legs_reported:
-        write_leg(reports, '3.11', test='cancelled')
-        write_leg(reports, '3.15', test='cancelled')
+    for python, outcome in legs.items():
+        write_leg(reports, python, test=outcome)
     client = FakeClient()
 
     def fake_client(token: str) -> FakeClient:
@@ -834,3 +852,13 @@ def test_main_files_a_cancelled_canary(
     assert [issue['title'] for issue in client.created] == [
         f'Latest versions canary: {signature}' for signature in signatures
     ]
+    if note is not None:
+        body = str(client.created[0]['body'])
+        assert f'failed on `main`: `{signatures[0]}` ({note}).' in body
+        assert 'No leg reported a failure, so this run does not show a broken dependency.' in body
+        assert 'raise the floor' not in body
+
+        monkeypatch.setenv('GITHUB_RUN_ID', '8')
+        assert report.main() == 0
+        [(_, comment)] = client.posted
+        assert comment.endswith(f'({note}).\n')

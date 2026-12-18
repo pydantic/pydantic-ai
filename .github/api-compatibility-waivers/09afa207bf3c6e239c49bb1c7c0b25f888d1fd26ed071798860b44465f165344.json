@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "`StepPersistence.from_spec` names its parameters instead of taking `(*args, **kwargs)`, so the agent spec schema publishes them (#12986). It ignored positional arguments before, and every keyword it accepted is still accepted.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16801"
+}

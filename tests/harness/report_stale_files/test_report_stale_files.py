@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    WorkspaceSource,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -349,6 +350,27 @@ These files you read or wrote were deleted from the workspace:
         result = await agent.run('go', workspace=backend)
         assert _notices(result.all_messages()) == [[], [], [], [f'{CHANGED}\n- `data.txt`']]
 
+    @pytest.mark.parametrize('outside_kind', ['missing', 'dir'])
+    async def test_file_replaced_by_dangling_or_dir_link_out_of_root_is_dropped(
+        self, tmp_path: Path, outside_kind: str
+    ) -> None:
+        """Out-of-root symlinks to missing paths or directories are dropped without probing target metadata."""
+        project = tmp_path / 'project'
+        project.mkdir()
+        target = project / 'data.txt'
+        target.write_text('one\n')
+        outside = tmp_path / f'outside-{outside_kind}'
+        if outside_kind == 'dir':
+            outside.mkdir()
+
+        def link_out() -> None:
+            target.unlink()
+            target.symlink_to(outside)
+
+        agent = _agent(project, (None, _read('data.txt')), (link_out, _LIST), (None, 'done'))
+        result = await agent.run('go')
+        assert _notices(result.all_messages()) == [[], [], []]
+
     async def test_file_replaced_by_a_link_out_of_the_root_is_not_read(self, tmp_path: Path) -> None:
         """A link the file tools would refuse to follow isn't followed to check the file either."""
         project = tmp_path / 'project'
@@ -362,6 +384,20 @@ These files you read or wrote were deleted from the workspace:
             target.symlink_to(tmp_path / 'outside.txt')
 
         agent = _agent(project, (None, _read('data.txt')), (link_out, _LIST), (None, 'done'))
+        result = await agent.run('go')
+        assert _notices(result.all_messages()) == [[], [], []]
+
+    async def test_tracked_link_replaced_by_regular_file_is_dropped(self, tmp_path: Path) -> None:
+        """A tracked symlink replaced by a regular file no longer resolves to its recorded target and is dropped."""
+        (tmp_path / 'target.txt').write_text('one\n')
+        link = tmp_path / 'link.txt'
+        link.symlink_to(tmp_path / 'target.txt')
+
+        def replace_with_file() -> None:
+            link.unlink()
+            link.write_text('replacement\n')
+
+        agent = _agent(tmp_path, (None, _read('link.txt')), (replace_with_file, _LIST), (None, 'done'))
         result = await agent.run('go')
         assert _notices(result.all_messages()) == [[], [], []]
 
@@ -434,6 +470,7 @@ These files you read or wrote were deleted from the workspace:
             if isinstance(part, StaleFilesPart)
         ]
         assert [(part.source.authority, part.changed, part.deleted) for part in parts] == [('none', ('config.py',), ())]
+        assert [part.source.path for part in parts if isinstance(part.source, WorkspaceSource)] == ['config.py']
 
     async def test_file_the_workspace_fails_to_resolve_after_a_read_is_not_tracked(self, tmp_path: Path) -> None:
         """The read still succeeds; the file just isn't checked until it's read again."""

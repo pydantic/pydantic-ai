@@ -3,6 +3,7 @@
 from pydantic_ai_harness.trajectory_judge._capability import (
     AllGood,
     JudgeFeedbackPart,
+    JudgeScopePart,
     JudgeSteeringPart,
     Steer,
     TrajectoryJudge,
@@ -12,6 +13,7 @@ from pydantic_ai_harness.trajectory_judge._capability import (
 __all__ = [
     'AllGood',
     'JudgeFeedbackPart',
+    'JudgeScopePart',
     'JudgeSteeringPart',
     'Steer',
     'TrajectoryJudge',

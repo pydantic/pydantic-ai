@@ -27,7 +27,7 @@ Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/
 
 | | Vercel AI SDK | Pydantic AI and [Harness SDK](https://pydantic.dev/docs/ai/harness/) |
 |---|---|---|
-| Multi-agent | Yes (Eve) | [Subagents](https://pydantic.dev/docs/ai/harness/subagents/), [delegation](../multi-agent-applications.md), or [`pydantic-graph`](../graph.md) |
+| Multi-agent | Yes (Eve) | [Sub-agents](https://pydantic.dev/docs/ai/harness/subagents/), [delegation](../multi-agent-applications.md), or [`pydantic-graph`](../graph.md) |
 | Planning | Yes (Eve) | [Planning](https://pydantic.dev/docs/ai/harness/planning/) |
 | Skills | Yes (Eve); provider-hosted in the SDK | [Skills](https://pydantic.dev/docs/ai/harness/skills/) |
 | Memory | No | [Memory](https://pydantic.dev/docs/ai/harness/memory/) |

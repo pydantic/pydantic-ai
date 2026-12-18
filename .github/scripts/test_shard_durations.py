@@ -23,7 +23,7 @@ REPO = 'pydantic/pydantic-ai'
 PREFIX = 'test-durations-3.12-all-extras-'
 CREATED_AT = '2026-10-09T12:00:00Z'
 CURRENT_RUN_PATH = f'repos/{REPO}/actions/runs/999'
-HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C{CREATED_AT}&per_page=20'
+HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C{CREATED_AT}&per_page=100'
 BASELINES: list[tuple[str, int]] = [
     ('3.11-all-extras', 4),
     ('3.11-lowest-versions', 2),
@@ -34,6 +34,9 @@ BASELINES: list[tuple[str, int]] = [
     ('3.14-all-extras', 2),
     ('3.14-lowest-versions', 2),
     ('3.15-all-extras', 2),
+    ('3.11-durable-exec-locked', 2),
+    ('3.12-durable-exec-locked', 2),
+    ('3.12-durable-exec-lowest', 2),
 ]
 
 
@@ -123,11 +126,12 @@ def test_batch_fetch_shares_reads_and_preserves_outputs(
     single.mkdir()
     for baseline in BASELINES:
         assert shard_durations.main(_fetch_args(single, [baseline])) == 0
+    zip_count = sum(shards for _, shards in BASELINES)
     single_paths = Counter(api.paths)
-    assert single_paths[CURRENT_RUN_PATH] == single_paths[HISTORY_PATH] == 9
-    assert single_paths[f'repos/{REPO}/actions/runs/200/artifacts?per_page=100'] == 9
-    assert sum(path.endswith('/zip') for path in api.paths) == 20
-    assert len(api.paths) == 47
+    assert single_paths[CURRENT_RUN_PATH] == single_paths[HISTORY_PATH] == len(BASELINES)
+    assert single_paths[f'repos/{REPO}/actions/runs/200/artifacts?per_page=100'] == len(BASELINES)
+    assert sum(path.endswith('/zip') for path in api.paths) == zip_count
+    assert len(api.paths) == 3 * len(BASELINES) + zip_count
 
     api.paths.clear()
     api.rate_limit_paths.clear()
@@ -141,8 +145,8 @@ def test_batch_fetch_shares_reads_and_preserves_outputs(
     batch_paths = Counter(api.paths)
     assert batch_paths[CURRENT_RUN_PATH] == batch_paths[HISTORY_PATH] == 1
     assert batch_paths[f'repos/{REPO}/actions/runs/200/artifacts?per_page=100'] == 1
-    assert sum(path.endswith('/zip') for path in api.paths) == 20
-    assert len(api.paths) == 23
+    assert sum(path.endswith('/zip') for path in api.paths) == zip_count
+    assert len(api.paths) == 3 + zip_count
     assert {path.name for path in batch.iterdir()} == {f'{name}.json' for name, _ in BASELINES}
     for name, shards in BASELINES:
         expected: dict[str, float] = {
@@ -294,7 +298,7 @@ def test_baseline_workflow_invocation_and_dependencies(
     job = jobs['test-durations-baseline']
     assert not job.get('needs')
     assert 'test-durations-baseline' not in jobs['classify'].get('needs', [])
-    for consumer in ['test-all-extras', 'test-lowest-versions']:
+    for consumer in ['test-all-extras', 'test-lowest-versions', 'test-durable-exec']:
         assert jobs[consumer]['needs'] == ['classify', 'test-durations-baseline']
     steps = {step.get('id'): step for step in job['steps']}
     # Capture the shell's actual argv without starting a Python interpreter.
@@ -364,7 +368,7 @@ def test_fetch_merges_shards_of_newest_complete_main_run():
     )
     assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api) == (200, {'a': 1.0, 'b': 2.0})
     assert api.paths[0] == (
-        f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C2026-10-09T12:00:00Z&per_page=20'
+        f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C2026-10-09T12:00:00Z&per_page=100'
     )
 
 
@@ -466,7 +470,7 @@ def test_select_ignores_the_other_shards_modules(
     durations = tmp_path / 'durations.json'
     durations.write_text(json.dumps({'tests/test_slow.py::test': 10.0, 'tests/test_fast.py::test': 1.0}))
 
-    def find_test_modules(root: Path, exclude: Sequence[str]) -> list[str]:
+    def find_test_modules(root: Path, exclude: Sequence[str], path: str) -> list[str]:
         return ['tests/test_fast.py', 'tests/test_slow.py']
 
     monkeypatch.setattr(shard_durations, 'find_test_modules', find_test_modules)
@@ -483,3 +487,10 @@ def test_find_test_modules_lists_this_repo():
     assert 'tests/test_agent.py' in modules
     assert 'tests/conftest.py' not in modules
     assert not any(path.startswith('tests/durable_exec/') for path in modules)
+
+
+def test_find_test_modules_lists_one_directory():
+    root = Path(__file__).parents[2]
+    modules = shard_durations.find_test_modules(root, [], 'tests/durable_exec')
+    assert 'tests/durable_exec/temporal/test_agent.py' in modules
+    assert all(path.startswith('tests/durable_exec/') for path in modules)

@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import tempfile
 import threading
 from collections.abc import AsyncGenerator, Callable, Iterator
@@ -22,7 +21,7 @@ from typing import get_args
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
-from playwright.async_api import Browser, Error, async_playwright
+from playwright.async_api import Browser, BrowserType, Error, async_playwright
 
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai_harness.playwright import (
@@ -34,6 +33,7 @@ from pydantic_ai_harness.playwright import (
     RequestKind,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness._socks_client import PUBLIC_ADDRESS, dial_public_on_loopback
 
 _installed: dict[str, bool] = {}
 
@@ -91,6 +91,10 @@ def server() -> Iterator[_Server]:
                 self.end_headers()
                 return
             self.send_response(200)
+            if url.path == '/reporting':
+                self.send_header('Reporting-Endpoints', f'default="http://127.0.0.1:{state.port}/refused"')
+                self.send_header('NEL', '{"report_to": "default", "max_age": 60, "failure_fraction": 1.0}')
+                self.send_header('Content-Security-Policy', "img-src 'none'; report-to default")
             if url.path in _RULE_HEADERS:
                 self.send_header('Speculation-Rules', _RULE_HEADERS[url.path])
             if url.path in _RULE_FILES:
@@ -137,14 +141,21 @@ async def _browser(
 ) -> AsyncGenerator[PlaywrightBrowserToolset[None]]:
     # `.test` names need a resolver rule inside Chromium, and the session takes no launch arguments,
     # so the rule joins the switches it launches with.
-    launch_args = toolset_module._ENFORCED_POLICY_LAUNCH_ARGS  # pyright: ignore[reportPrivateUsage]
+    launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(
         toolset_module,
-        '_ENFORCED_POLICY_LAUNCH_ARGS',
+        '_ENFORCED_POLICY_ARGS',
         (*launch_args, '--host-resolver-rules=MAP *.test 127.0.0.1'),
     )
+    # Under the default policy Chromium sends `.test` names to the launch proxy, which skips that rule and dials what
+    # the `no_real_dns` stub answers. The proxy's policy check keeps the stub's public address, and only the dial
+    # goes to loopback, as the rule does for the other policies.
+    dialed = dial_public_on_loopback(monkeypatch)
     async with PlaywrightBrowserSession(policy=policy, chromium_sandbox=False) as session:
         yield PlaywrightBrowserToolset[None](session=session)
+    # Chromium took the launch proxy: only the address block launches one, and only the stub's address is dialed.
+    if policy.block_private_addresses:
+        assert dialed and set(dialed) == {PUBLIC_ADDRESS}
 
 
 def _urls(server: _Server, status: int) -> tuple[str, str]:
@@ -219,7 +230,19 @@ async def test_page_scripts_open_no_refused_socket(
 
 
 @pytest.mark.parametrize('action', [pytest.param('prefetch', id='fetched'), pytest.param('prerender', id='rendered')])
-@pytest.mark.parametrize('placement', ['markup', 'script', pytest.param('shadow', id='component'), 'header'])
+@pytest.mark.parametrize(
+    'placement',
+    [
+        'markup',
+        'script',
+        'delayed',
+        'own-matches',
+        'proto-matches',
+        'nodelist-length',
+        pytest.param('shadow', id='component'),
+        'header',
+    ],
+)
 async def test_page_content_loads_no_refused_url(
     action: str, placement: str, policy: EgressPolicy, server: _Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -231,6 +254,16 @@ async def test_page_content_loads_no_refused_url(
     page = {
         'markup': f'<script type="speculationrules">{rules}</script>',
         'script': f'<body><script>{add} document.body.append(s)</script>',
+        'delayed': (
+            "<body><script>const s = document.createElement('script'); document.body.append(s); "
+            f"setTimeout(() => {{ s.type = 'speculationrules'; s.textContent = {json.dumps(rules)}; }}, 50);</script>"
+        ),
+        'own-matches': f'<body><script>{add} s.matches = () => false; document.body.append(s)</script>',
+        'proto-matches': f'<body><script>Element.prototype.matches = () => false; {add} document.body.append(s)</script>',
+        'nodelist-length': (
+            "<body><script>Object.defineProperty(NodeList.prototype, 'length', { get: () => 0 }); "
+            f'{add} document.body.append(s)</script>'
+        ),
         'shadow': f"<body><div id=h></div><script>{add} h.attachShadow({{mode: 'closed'}}).append(s)</script>",
         'header': 'x',
     }[placement]
@@ -293,34 +326,45 @@ async def test_refuse_override_is_guarded(script: str, server: _Server, monkeypa
     assert 'GET /refused' not in server.requests
 
 
+async def _drain_stream(stream: asyncio.StreamReader) -> None:
+    while await stream.read(65_536):
+        pass
+
+
 @asynccontextmanager
 async def _shared_browser(*switches: str) -> AsyncGenerator[tuple[str, Browser]]:
     """A Chromium the session reaches over `cdp_url`, and a second client of it."""
-    profile = tempfile.mkdtemp()
-    async with async_playwright() as driver:
-        process = await asyncio.create_subprocess_exec(
-            driver.chromium.executable_path,
-            '--headless=new',
-            '--no-sandbox',
-            '--remote-debugging-port=0',
-            f'--user-data-dir={profile}',
-            *switches,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        assert process.stderr is not None
-        try:
-            # Chromium names the port it took once it is listening.
-            line = b''
-            while b'DevTools listening on' not in line:
-                line = await asyncio.wait_for(process.stderr.readline(), READINESS_WAIT_TIMEOUT)
-                assert line, 'Chromium exited before it was listening'
-            endpoint = line.split()[-1].decode()
-            yield endpoint, await driver.chromium.connect_over_cdp(endpoint)
-        finally:
-            process.terminate()
-            await process.communicate()
-            shutil.rmtree(profile, ignore_errors=True)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+        async with async_playwright() as driver:
+            process = await asyncio.create_subprocess_exec(
+                driver.chromium.executable_path,
+                '--headless=new',
+                '--no-sandbox',
+                '--remote-debugging-port=0',
+                f'--user-data-dir={profile}',
+                *switches,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            assert process.stderr is not None
+            drain: asyncio.Task[None] | None = None
+            try:
+                # Chromium names the port it took once it is listening.
+                line = b''
+                while b'DevTools listening on' not in line:
+                    line = await asyncio.wait_for(process.stderr.readline(), READINESS_WAIT_TIMEOUT)
+                    assert line, 'Chromium exited before it was listening'
+                endpoint = line.split()[-1].decode()
+                # Keep draining stderr while Chromium runs so >64 KiB of log output cannot fill the pipe and deadlock it.
+                drain = asyncio.create_task(_drain_stream(process.stderr))
+                yield endpoint, await driver.chromium.connect_over_cdp(endpoint)
+            finally:
+                if process.returncode is None:
+                    process.terminate()
+                await process.wait()
+                if drain is not None:
+                    drain.cancel()
+                    await asyncio.gather(drain, return_exceptions=True)
 
 
 async def test_another_contexts_document_is_passed_on_unchanged(server: _Server) -> None:
@@ -359,6 +403,40 @@ async def test_another_context_is_left_alone_while_the_session_starts(server: _S
 
     assert failures == []
     assert 'theirs' not in recorded
+
+
+async def test_a_launched_browser_queues_no_report(server: _Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, _ = _urls(server, 307)
+    launched: list[Browser] = []
+    launch = BrowserType.launch
+
+    async def recording(self: BrowserType, **kwargs: object) -> Browser:
+        launched.append(browser := await launch(self, **kwargs))  # pyright: ignore[reportArgumentType]
+        return browser
+
+    monkeypatch.setattr(BrowserType, 'launch', recording)
+    # Chromium keeps the Reporting API to secure contexts.
+    launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(
+        toolset_module,
+        '_ENFORCED_POLICY_ARGS',
+        (*launch_args, f'--unsafely-treat-insecure-origin-as-secure={origin}'),
+    )
+    reports: list[object] = []
+
+    def added(event: object) -> None:
+        reports.append(event)
+
+    async with _browser(_POLICIES['allowlist'], monkeypatch) as toolset:
+        await toolset.navigate(f'{origin}/reporting?body={quote("<img src=/blocked.png>")}')
+        (page,) = [page for context in launched[0].contexts for page in context.pages if page.url.startswith(origin)]
+        cdp = await page.context.new_cdp_session(page)
+        cdp.on('Network.reportingApiReportAdded', added)
+        await cdp.send('Network.enable')  # pyright: ignore[reportUnknownMemberType]
+        # Enabling replays every report already queued.
+        await cdp.send('Network.enableReportingApi', {'enable': True})  # pyright: ignore[reportUnknownMemberType]
+
+    assert reports == []
 
 
 @pytest.mark.parametrize('attached', [False, True], ids=['launched', 'attached'])

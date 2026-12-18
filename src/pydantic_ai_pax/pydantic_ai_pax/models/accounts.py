@@ -17,14 +17,9 @@ from pydantic_ai_pax.config import AccountSettings
 from pydantic_ai_pax.config.api_keys import forget_connection
 from pydantic_ai_pax.config.credential_store import has_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
+from pydantic_ai_pax.models import CONNECTIONS, DEPRECATED_CONNECTIONS, LOGINS, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, provider_of, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
-
-SUBSCRIPTIONS = ('openai-codex', 'github-copilot')
-"""Sign-ins Pax ships, whose default account is a browser or device login."""
-
-CONNECTIONS = ('openrouter', 'vllm')
-"""Providers whose account is a saved connection; the default one is what `/model add` connects."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -101,14 +96,15 @@ def _environment(row: StoredAccount) -> bool:
     from pydantic_ai_pax.models.key_profiles import key_variables
     from pydantic_ai_pax.models.model_catalog import runnable_providers
 
-    if row.profile is not None or row.provider in (*SUBSCRIPTIONS, *CONNECTIONS):
+    if row.profile is not None or row.provider in (*LOGINS, *CONNECTIONS):
         return False
     return row.provider in runnable_providers() and any(os.environ.get(name) for name in key_variables(row.provider))
 
 
 def _found() -> list[tuple[str, str | None]]:
+    defaults = (*LOGINS, *CONNECTIONS, *hosted.ENDPOINTS)
     found: list[tuple[str, str | None]] = [
-        (provider, None) for provider in (*SUBSCRIPTIONS, *CONNECTIONS) if has_credentials(account=provider)
+        (provider, None) for provider in defaults if has_credentials(account=provider)
     ]
     for name in profile_accounts():
         provider, _, profile = name.rpartition('@')
@@ -195,19 +191,19 @@ class LoginChoice:
     provider: str
     """The model prefix the account runs."""
     kind: str
-    """`subscription`, `connection`, `plugin`, or `api key`; an API-key provider's default is the environment."""
+    """`subscription`, `connection`, `plugin`, or `api key`; a core API-key provider's default is the environment."""
     profiles: bool
     """Whether it can have more than the default account."""
 
     @property
     def has_default(self) -> bool:
         """Whether the account without a profile is one Pax signs in, rather than the environment's key."""
-        return self.kind != 'api key'
+        return self.kind != 'api key' or self.provider in hosted.ENDPOINTS
 
 
 def login_choices(plugins: Mapping[str, PluginLogin]) -> list[LoginChoice]:
     """Sign-ins first, then connections, then providers that take an API key."""
-    choices = [LoginChoice(login=name, provider=name, kind='subscription', profiles=True) for name in SUBSCRIPTIONS]
+    choices = [LoginChoice(login=name, provider=name, kind='subscription', profiles=True) for name in LOGINS]
     for name, plugin in sorted(plugins.items()):
         choices.append(
             LoginChoice(
@@ -217,8 +213,12 @@ def login_choices(plugins: Mapping[str, PluginLogin]) -> list[LoginChoice]:
                 profiles=plugin.profile_handler is not None,
             )
         )
-    choices += [LoginChoice(login=name, provider=name, kind='connection', profiles=True) for name in CONNECTIONS]
-    taken = {choice.provider for choice in choices}
+    choices += [
+        LoginChoice(login=name, provider=name, kind='connection', profiles=True)
+        for name in CONNECTIONS
+        if name not in DEPRECATED_CONNECTIONS
+    ]
+    taken = {choice.provider for choice in choices} | set(DEPRECATED_CONNECTIONS)
     choices += [
         LoginChoice(login=name, provider=name, kind='api key', profiles=True)
         for name in _keyed_providers()

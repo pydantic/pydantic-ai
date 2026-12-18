@@ -430,6 +430,37 @@ async def test_recording_records_clean_close_while_iterating() -> None:
     ]
 
 
+async def test_recording_scrubs_google_cloud_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit test: replay never records, so only this reaches the project scrub on frames and close reasons."""
+    monkeypatch.delenv('GOOGLE_PROJECT', raising=False)
+    monkeypatch.setenv('GOOGLE_CLOUD_PROJECT', 'my-env-project')
+    frame = {
+        'projectId': 'my-env-project',
+        'projectNumber': 111122223333,
+        'projects/my-project-123/locations/us': {'state': 'ready'},
+    }
+    close = Close(1008, 'denied on projects/my-project-123/locations/global')
+    fake_ws = _FakeWebSocket([json.dumps(frame), ConnectionClosedError(close, None)])
+    cassette = RealtimeCassette()
+    recording = RecordingWebSocket(fake_ws, cassette)
+
+    await recording.recv()
+    with pytest.raises(ConnectionClosedError):
+        await recording.recv()
+
+    assert cassette.interactions == [
+        CassetteMessage(
+            direction='received',
+            data={
+                'projectId': 'pydantic-ai',
+                'projectNumber': 123456789012,
+                'projects/pydantic-ai/locations/us': {'state': 'ready'},
+            },
+        ),
+        CassetteClose(code=1008, reason='denied on projects/pydantic-ai/locations/global', ok=False),
+    ]
+
+
 async def test_recording_records_error_close_and_delegates_passthrough() -> None:
     """Unit test: an abnormal disconnect records a non-ok close; `close()` and unknown attrs delegate."""
     fake_ws = _FakeWebSocket([ConnectionClosedError(Close(1011, 'boom'), None)])

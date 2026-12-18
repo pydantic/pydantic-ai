@@ -5,8 +5,10 @@ import importlib.util
 import inspect
 import sys
 from collections.abc import Sequence
+from itertools import count
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
@@ -14,24 +16,32 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost, PluginScope
 
+if TYPE_CHECKING:
+    from pydantic_ai_pax.plugins.keys import KeySlot
+    from pydantic_ai_pax.plugins.sign_in import SignInMethod
+
 _FOLDER_PACKAGE = 'pax_plugins'
+_imports = count()
+
+
+class CapabilitySettingsError(TypeError):
+    """A `module:Capability` declaration's settings don't fit the capability's constructor."""
 
 
 def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleType:
-    """Import a drop-in plugin file or package afresh, under a package private to its folder.
+    """Import a drop-in plugin file or package afresh, under a package of its folder private to this import.
 
-    `source` is the file's bytes when the caller already read them, so the bytes it checked are the ones run.
+    Another session or a reload importing it again gets its own package, leaving this module graph to the
+    plugin built from it until `forget_file`. `source` is the file's bytes when the caller already read them,
+    so the bytes it checked are the ones run.
     """
     root = path.parent.parent if path.name == '__init__.py' else path.parent
-    namespace = f'{_FOLDER_PACKAGE}_{hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16]}'
+    folder = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16]
+    namespace = f'{_FOLDER_PACKAGE}_{folder}_{next(_imports)}'
     qualified = f'{namespace}.{name}'
-    if namespace not in sys.modules:
-        package = ModuleType(namespace)
-        package.__path__ = [str(root)]
-        sys.modules[namespace] = package
-    for cached in list(sys.modules):
-        if cached == qualified or cached.startswith(qualified + '.'):
-            del sys.modules[cached]
+    package = ModuleType(namespace)
+    package.__path__ = [str(root)]
+    sys.modules[namespace] = package
     search = [str(path.parent)] if path.name == '__init__.py' else None
     spec = importlib.util.spec_from_file_location(qualified, path, submodule_search_locations=search)
     if spec is None or spec.loader is None:  # pragma: no cover -- importlib always builds a loader for a .py path.
@@ -42,9 +52,22 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
         code = path.read_bytes() if source is None else source
         exec(compile(code, str(path), 'exec'), module.__dict__)  # Explicitly trusted plugin source.
     except BaseException:
-        sys.modules.pop(qualified, None)
+        forget_file(module)
         raise
     return module
+
+
+def forget_file(module: ModuleType | None) -> None:
+    """Take a module `import_file` made, its package, and every module imported under it out of `sys.modules`.
+
+    Any other module stays.
+    """
+    namespace = '' if module is None else module.__name__.partition('.')[0]
+    if not namespace.startswith(f'{_FOLDER_PACKAGE}_'):
+        return
+    for cached in list(sys.modules):
+        if cached == namespace or cached.startswith(namespace + '.'):
+            del sys.modules[cached]
 
 
 class _CapabilityPlugin(Plugin[NoSettings, DepsT]):
@@ -70,6 +93,12 @@ def scope(module: ModuleType, declaration: PluginSettings) -> PluginScope:
     return target.scope if isinstance(target, type) and issubclass(target, Plugin) else 'session'
 
 
+def credentials(module: ModuleType, declaration: PluginSettings) -> Sequence['KeySlot | SignInMethod']:
+    """The declared `Plugin.credentials`, read without building it; a capability class keeps none."""
+    target = _target(module, declaration)
+    return target.credentials if isinstance(target, type) and issubclass(target, Plugin) else ()
+
+
 def build(module: ModuleType, declaration: PluginSettings, host: PluginHost[DepsT]) -> Plugin[BaseModel, DepsT]:
     """Build the declared `Plugin` class, or wrap a capability class built from the declaration's settings."""
     attr = declaration.factory.partition(':')[2]
@@ -78,13 +107,20 @@ def build(module: ModuleType, declaration: PluginSettings, host: PluginHost[Deps
         plugin_type: type[Plugin[BaseModel, DepsT]] = target  # pyright: ignore[reportUnknownVariableType]
         return plugin_type.from_host(host)
     if isinstance(target, type) and issubclass(target, AbstractCapability):
-        capability: AbstractCapability[DepsT] = target(**declaration.settings)  # pyright: ignore[reportUnknownVariableType]
+        capability_type: type[AbstractCapability[DepsT]] = target  # pyright: ignore[reportUnknownVariableType]
+        try:
+            inspect.signature(capability_type).bind(**declaration.settings)
+        except TypeError as exc:
+            raise CapabilitySettingsError(f'{declaration.factory} does not take these settings: {exc}') from None
+        except ValueError:  # No signature to check against, so the constructor decides.
+            pass
+        capability = capability_type(**declaration.settings)
         return _CapabilityPlugin(host, capability)
     legacy: object = getattr(module, attr or 'activate', None)
     if inspect.isfunction(legacy):
         raise TypeError(
             f'{declaration.factory} is an `activate(host)` function; plugins are now `Plugin` subclasses.'
-            ' See "What a plugin declares" in PLUGINS.md.'
+            ' See "What a plugin declares" in docs/writing-plugins.md.'
         )
     raise TypeError(f'{declaration.factory} is neither a `Plugin` nor a capability class')
 
