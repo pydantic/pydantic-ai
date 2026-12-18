@@ -603,6 +603,14 @@ async def test_realtime_without_user_listings_does_not_warn(tmp_path: Path) -> N
         pass
 
 
+async def test_realtime_empty_agent_folder_does_not_warn(tmp_path: Path) -> None:
+    (tmp_path / 'agents').mkdir()
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user')
+    agent = Agent(capabilities=[SubAgents(agent_folders=['agents'], workspace=workspace)])
+    async with agent.realtime(_OneReplyModel(_OneReplyConnection())).session():
+        pass
+
+
 async def test_realtime_warns_for_user_listings(tmp_path: Path) -> None:
     folder = tmp_path / 'skills' / 'review'
     folder.mkdir(parents=True)
