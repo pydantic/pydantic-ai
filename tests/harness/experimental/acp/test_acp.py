@@ -1805,8 +1805,8 @@ class TestPermission:
         bridges: list[str] = []
 
         class SelectedServer(AbstractCapability[None]):
-            async def for_run(self, ctx: RunContext[None]) -> Capability[None]:
-                return MCP(local=servers[target], id=target, tool_prefix=prefix or False).with_authority('none')
+            async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+                return MCP[None](local=servers[target], id=target, tool_prefix=prefix or False).with_authority('none')
 
         async def stream(
             messages: list[ModelMessage], info: AgentInfo
@@ -1825,9 +1825,10 @@ class TestPermission:
 
         agent = Agent(
             FunctionModel(stream_function=stream),
+            deps_type=type(None),
             capabilities=[
                 SelectedServer(),
-                Permissions(rules=[PermissionRule('ask')]),
+                Permissions[None](rules=[PermissionRule('ask')]),
             ],
         )
         client = FakeClient(decider=lambda _: 'allow_always' if not executed else 'reject_once')

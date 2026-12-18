@@ -26,7 +26,7 @@ from typing_extensions import TypedDict
 
 from .._run_context import AgentDepsT, RunContext
 from .._usage_reservations import ToolCallReservation, reserved_tool_calls
-from .._utils import is_str_dict
+from .._utils import is_str_dict, json_nesting_exceeds
 from ..exceptions import (
     ModelRetry,
     ToolFailed,
@@ -53,6 +53,8 @@ from .wrapper import WrapperToolset
 
 if TYPE_CHECKING:
     from ..capabilities import AbstractCapability
+
+_MAX_ARGS_NESTING: Final = 64
 
 _GATE_ARGS_VALIDATOR: Final = SchemaValidator(
     core_schema.typed_dict_schema(
@@ -148,10 +150,12 @@ class GateGroup(Generic[AgentDepsT]):
             raise ModelRetry(
                 f'The {self.wording.source} has no tool {tool_name!r}. Call one of the tools its catalog lists.'
             )
+        args_json: str = tool_args['args_json']
+        # Arguments nested this deep can't be copied or serialized with the call, on any Python version.
+        if json_nesting_exceeds(args_json, _MAX_ARGS_NESTING):
+            raise ModelRetry(f'`args_json` is nested more than {_MAX_ARGS_NESTING} levels deep.')
         try:
-            arguments = json.loads(tool_args['args_json'])
-        except RecursionError as e:
-            raise ModelRetry('`args_json` is nested too deeply.') from e
+            arguments = json.loads(args_json)
         except ValueError as e:
             raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
         if not is_str_dict(arguments):
