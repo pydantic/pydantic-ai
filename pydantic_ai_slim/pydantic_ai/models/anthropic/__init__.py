@@ -135,6 +135,7 @@ from .._prompt_cache import (
     split_cache_setting,
     split_instruction_cache_points,
 )
+from .._thinking_binding import THINKING_BINDING_BETA as ANTHROPIC_THINKING_BINDING_BETA
 from .._tool_choice import resolve_tool_choice
 
 try:
@@ -230,6 +231,7 @@ try:
         Content as WebFetchToolResultBlockParamContent,
     )
 
+    from .._thinking_binding import AnthropicStaleThinkingBlockWarning
     from . import _batch, _computer
     from ._bedrock_count_tokens import count_tokens_via_bedrock
     from ._betas import extends_max_output
@@ -340,8 +342,6 @@ try:
     from ._streaming import AnthropicEventStream, AnthropicStreamedResponse
     from ._strict_schema_warning import AnthropicLossyStrictSchemaWarning, warn_lossy_strict_tool
     from ._thinking_binding import (
-        ANTHROPIC_THINKING_BINDING_BETA,
-        AnthropicStaleThinkingBlockWarning,
         drop_stale_thinking_blocks,
         is_stale_thinking_block_error,
         mark_history_to_drop_stale_thinking_blocks_for_count_tokens,
