@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -21589,3 +21590,60 @@ async def test_openai_service_tier_fast_and_ultrafast(
     model = OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(api_key=openai_api_key))
     result = await Agent(model).run('Say hi.', model_settings=OpenAIResponsesModelSettings(openai_service_tier=tier))
     assert (result.response.provider_details or {}).get('service_tier') == tier
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('output_format', 'image_data', 'media_type'),
+    [
+        pytest.param('omitted', b'\x89PNG\r\n\x1a\n', 'image/png', id='omitted-png'),
+        pytest.param('omitted', b'\xff\xd8\xff\xe0', 'image/jpeg', id='omitted-jpeg'),
+        pytest.param('null', b'RIFF\x00\x00\x00\x00WEBP', 'image/webp', id='null-webp'),
+        pytest.param('null', b'not a recognized image', 'image/png', id='null-unrecognized'),
+        pytest.param('jpeg', b'\x89PNG\r\n\x1a\n', 'image/jpeg', id='explicit-kept'),
+    ],
+)
+async def test_openai_responses_image_generation_output_format_missing(
+    allow_model_requests: None, stream: bool, output_format: str, image_data: bytes, media_type: str
+):
+    """An omitted or null `output_format` takes the media type from the returned bytes, not `image/None`.
+
+    A mock transport stands in for a cassette because every recorded response carries `output_format`
+    (https://github.com/pydantic/pydantic-ai/issues/18358). An explicit `output_format` stays as sent.
+    """
+    item: dict[str, Any] = {
+        'id': 'ig_1',
+        'type': 'image_generation_call',
+        'status': 'completed',
+        'result': base64.b64encode(image_data).decode(),
+    }
+    if output_format != 'omitted':
+        item['output_format'] = None if output_format == 'null' else output_format
+    completed = {**_failed_response_json(None), 'status': 'completed', 'output': [item]}
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if stream:
+            content = _sse(
+                _CREATED_EVENT,
+                {'type': 'response.output_item.done', 'output_index': 0, 'item': item, 'sequence_number': 1},
+                {'type': 'response.completed', 'response': completed, 'sequence_number': 2},
+            )
+            return httpx2.Response(200, content=content, headers={'content-type': 'text/event-stream'})
+        return httpx2.Response(200, json=completed)
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://api.openai.com/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, output_type=BinaryImage)
+        if stream:
+            async with agent.run_stream('Draw a square') as result:
+                image = await result.get_output()
+        else:
+            image = (await agent.run('Draw a square')).output
+
+    assert image.data == image_data
+    assert image.media_type == media_type

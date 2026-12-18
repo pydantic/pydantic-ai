@@ -13,6 +13,7 @@ from pydantic_core import to_json
 
 from ..._utils import is_str_dict
 from ...exceptions import UserError
+from ...images._media_type import image_media_type_from_bytes
 from ...messages import BinaryImage, FilePart, ModelResponse, NativeToolCallPart, NativeToolReturnPart
 from ...native_tools import (
     CodeExecutionTool,
@@ -338,15 +339,17 @@ def map_image_generation_tool_call(
         result['size'] = size
     if revised_prompt := getattr(item, 'revised_prompt', None):
         result['revised_prompt'] = revised_prompt
-    output_format = getattr(item, 'output_format', 'png')
 
     file_part: FilePart | None = None
     if item.result:
+        image_data = base64.b64decode(item.result)
+        # `output_format` is optional and nullable in the API, so `getattr(item, 'output_format', 'png')` still returns `None`.
+        if output_format := getattr(item, 'output_format', None):
+            media_type = f'image/{output_format}'
+        else:
+            media_type = image_media_type_from_bytes(image_data) or 'image/png'
         file_part = FilePart(
-            content=BinaryImage(
-                data=base64.b64decode(item.result),
-                media_type=f'image/{output_format}',
-            ),
+            content=BinaryImage(data=image_data, media_type=media_type),
             id=item.id,
         )
 
