@@ -14,6 +14,7 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ModelRequestContext
+from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.durable_exec._capability_operation import capability_operation_result_type
 from pydantic_ai.exceptions import (
@@ -914,6 +915,41 @@ Say more.
         await Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))).run(
             'hi', usage=usage, usage_limits=UsageLimits(request_limit=usage.requests + 1)
         )
+
+    async def test_automatic_judging_declines_when_a_sibling_reservation_fills_the_limit(self) -> None:
+        usage = RunUsage()
+        limits = UsageLimits(request_limit=3)
+        sibling = RequestReservation(usage)
+        sibling.reserve(limits)
+        sent: list[str] = []
+
+        def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('judge')  # pragma: no cover
+            return ModelResponse(  # pragma: no cover
+                parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})]
+            )
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('parent')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(parent),
+            capabilities=[RelevanceCompaction(FunctionModel(judge), keep_tokens=1)],
+        )
+
+        try:
+            await agent.run(
+                'next please',
+                compact={'reason': 'threshold'},
+                message_history=_history('KEEP a ', 'GIST b ')[:-1],
+                usage=usage,
+                usage_limits=limits,
+            )
+        finally:
+            sibling.release()
+
+        assert sent == ['parent']
 
     async def test_judges_a_compaction_without_usage_limits(self) -> None:
         """A handler called with a context of its own, rather than in a run, has no limits to check the judge against."""

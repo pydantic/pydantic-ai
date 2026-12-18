@@ -31,6 +31,7 @@ import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai._context_size import mark_context_input_tokens
+from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -2118,6 +2119,69 @@ class TestCompaction:
         await Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))).run(
             'hi', usage=usage, usage_limits=UsageLimits(request_limit=usage.requests + 1)
         )
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_automatic_summary_declines_when_a_sibling_reservation_fills_the_limit(self):
+        usage = RunUsage()
+        limits = UsageLimits(request_limit=3)
+        sibling = RequestReservation(usage)
+        sibling.reserve(limits)
+        sent: list[str] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('summary')  # pragma: no cover
+            return ModelResponse(parts=[TextPart('the summary')])  # pragma: no cover
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('parent')
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(parent),
+            capabilities=[SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1)],
+        )
+
+        try:
+            await agent.run(
+                'go',
+                compact={'reason': 'threshold'},
+                message_history=[_user('a'), _assistant('b'), _user('c'), _assistant('d')],
+                usage=usage,
+                usage_limits=limits,
+            )
+        finally:
+            sibling.release()
+
+        assert sent == ['parent']
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_manual_summary_fails_on_the_limit_instead_of_declining(self):
+        usage = RunUsage()
+        sent: list[str] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('summary')  # pragma: no cover
+            return ModelResponse(parts=[TextPart('the summary')])  # pragma: no cover
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('parent')  # pragma: no cover
+            return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+        agent = Agent(
+            FunctionModel(parent),
+            capabilities=[SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1)],
+        )
+
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 1'):
+            await agent.run(
+                'go',
+                compact=True,
+                message_history=[_user('a'), _assistant('b'), _user('c'), _assistant('d')],
+                usage=usage,
+                usage_limits=UsageLimits(request_limit=1),
+            )
+
+        assert sent == []
 
 
 # ---------------------------------------------------------------------------

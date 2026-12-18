@@ -12,6 +12,7 @@ import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext
+from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -389,6 +390,29 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             compact={'reason': reason},
             usage_limits=UsageLimits(request_limit=2),
         )
+
+        assert recorder.compactions == []
+        assert [record.handler for record in result.compactions] == ['summarize']
+
+    async def test_declines_when_a_sibling_reservation_fills_the_limit(self):
+        usage = RunUsage()
+        limits = UsageLimits(request_limit=3)
+        sibling = RequestReservation(usage)
+        sibling.reserve(limits)
+        recorder = Recorder()
+        summarize = Summarize()
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), summarize])
+
+        try:
+            result = await agent.run(
+                'next',
+                message_history=history(),
+                compact={'reason': 'threshold'},
+                usage=usage,
+                usage_limits=limits,
+            )
+        finally:
+            sibling.release()
 
         assert recorder.compactions == []
         assert [record.handler for record in result.compactions] == ['summarize']
