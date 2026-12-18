@@ -100,5 +100,7 @@ def error_message(error: BaseException) -> str:
     message = str(error)
     if isinstance(error, ModelHTTPError) and isinstance(error.body, str):
         # A raw text body is often a gateway's whole HTML page; a parsed JSON body holds the provider's message.
-        message = message.replace(f'body: {error.body}', f'body: {_shorten(error.body)}', 1)
+        # Redacted whole first: shortening can cut the closing quote an echoed header value is matched by.
+        body = _shorten(redact_echoed_header_value(error.body))
+        message = message.replace(f'body: {error.body}', f'body: {body}', 1)
     return redact_echoed_header_value(message)

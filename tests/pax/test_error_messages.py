@@ -415,3 +415,7 @@ def test_http_error_shortens_a_raw_text_body_but_keeps_a_parsed_one() -> None:
         error_message(ModelHTTPError(400, 'gpt-x', body=parsed))
         == f'status_code: 400, model_name: gpt-x, body: {parsed}'
     )
+    # Redacted before it is shortened, which would cut the closing quote the redaction matches.
+    echoed = f"Illegal header value b'Bearer SI_SECRET_TOKEN_{'A' * 400}'"
+    rendered = error_message(ModelHTTPError(400, 'gpt-x', body=echoed))
+    assert rendered == "status_code: 400, model_name: gpt-x, body: Illegal header value '[redacted]'"
