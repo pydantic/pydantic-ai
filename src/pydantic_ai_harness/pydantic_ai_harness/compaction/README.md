@@ -678,8 +678,10 @@ instance by task and step content, so a later compaction with the same task judg
 `SummarizingCompaction`'s `summarization_capabilities`); the outer agent's capabilities do not run
 on judge requests, and because the judge agent is built once at construction, changing
 `judge_capabilities` afterward has no effect. A compaction's judge requests count as one request
-against a `UsageLimits` request limit, checked before any is sent, plus each further request a judge
-makes, such as a retry, once it's made; their tokens are the compaction's usage, added to run usage
+against a `UsageLimits` request limit, checked before any is sent and reserved against the run's
+`RunUsage` while the judges run, so runs sharing that usage can't send more requests than
+`request_limit` allows, plus each further request a judge makes, such as a retry, once it's made;
+their tokens are the compaction's usage, added to run usage
 and checked against token and cost limits. Like `SummarizingCompaction`, it declines an automatic
 compaction (any reason but `'manual'` or `'context_overflow'`) whose judge or summary request would
 leave no request after the one it precedes under `request_limit`, recording
@@ -1297,7 +1299,9 @@ catch a runaway compaction and request or iteration limiters count compaction ca
 cost are the compaction's `CompactionResult.usage`, which Pydantic AI adds to the run's usage and
 checks against its token and cost limits. The nested summary run inherits the parent usage limits,
 with a finite request limit reduced by one so it can't spend the slot approved for the pending
-parent request. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`), a summary that would leave no request after the one
+parent request. While a summary request is in flight it is reserved against the run's `RunUsage`,
+so runs sharing that usage can't send more requests than `request_limit` allows. On an automatic
+compaction (any reason but `'manual'` or `'context_overflow'`), a summary that would leave no request after the one
 it precedes under `request_limit` isn't written: running out of requests means wrapping up, not
 summarizing. The strategy then leaves the request to the next capability and records
 `compaction.skipped='request_limit'` on a `compact_messages` span. It is filed

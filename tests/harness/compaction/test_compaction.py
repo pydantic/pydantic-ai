@@ -18,6 +18,7 @@ from typing import Annotated, Any
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+import anyio
 import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
@@ -48,6 +49,7 @@ from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelRetry,
+    UsageLimitExceeded,
 )
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -164,6 +166,7 @@ from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import DelegationTask, is_task_report
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsDatetime, legacy_retry_prompt_part, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import SerializedContextDurability
@@ -2062,6 +2065,59 @@ class TestCompaction:
             result = await _handle(comp, ctx, rc)
 
         assert len(result.messages) >= 1
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_reserves_the_summary_request_against_a_shared_request_limit(self):
+        usage = RunUsage()
+        limits = UsageLimits(request_limit=2)
+        sent: list[str] = []
+        summary_in_flight = anyio.Event()
+        release = anyio.Event()
+
+        async def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('summary')
+            summary_in_flight.set()
+            await release.wait()
+            return ModelResponse(parts=[TextPart('the summary')])
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('parent')
+            return ModelResponse(parts=[TextPart('done')])
+
+        def other(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('other')  # pragma: no cover
+            return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+        agent = Agent(
+            FunctionModel(parent),
+            capabilities=[SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1)],
+        )
+
+        async def run_parent() -> None:
+            await agent.run(
+                'go',
+                compact=True,
+                message_history=[_user('a'), _assistant('b'), _user('c'), _assistant('d')],
+                usage=usage,
+                usage_limits=limits,
+            )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_parent)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await summary_in_flight.wait()
+                with pytest.raises(UsageLimitExceeded, match='request_limit of 2'):
+                    await Agent(FunctionModel(other)).run('hi', usage=usage, usage_limits=limits)
+            finally:
+                release.set()
+
+        assert sent == ['summary', 'parent']
+        assert usage.requests == 2
+        # Nothing stays reserved: a run sharing `usage` still gets the request the limit leaves it.
+        await Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))).run(
+            'hi', usage=usage, usage_limits=UsageLimits(request_limit=usage.requests + 1)
+        )
 
 
 # ---------------------------------------------------------------------------

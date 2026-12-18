@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, ca
 from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from pydantic_ai._capability_loads import is_load_part
 from pydantic_ai._capability_parts import effective_authority
+from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
@@ -64,6 +65,7 @@ from pydantic_ai_harness._warn import (
 from pydantic_ai_harness.compaction._context_window import resolve_context_window
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
+    NestedUsage,
     context_for_compaction,
     count_failed_nested_usage,
     declines_for_request_limit,
@@ -113,6 +115,7 @@ from pydantic_ai_harness.compaction._summary import (
 )
 
 if TYPE_CHECKING:
+    from pydantic_ai import Agent, AgentRunResult
     from pydantic_ai.agent.abstract import AgentModelSettings
     from pydantic_ai.messages import AgentStreamEvent, ModelRequestPart, ModelResponsePart, UserContent
     from pydantic_ai.models import AbstractModel, ModelRequestContext
@@ -1129,6 +1132,41 @@ def _scope_summary_settings(
     return _for_model
 
 
+async def _run_reserved_summary_request(
+    agent: Agent[None, str],
+    prompt: str,
+    ctx: RunContext[Any],
+    usage: NestedUsage,
+    *,
+    run_settings: Callable[[RunContext[None]], ModelSettings] | None,
+    event_stream_handler: EventStreamHandler[object] | None,
+) -> AgentRunResult[str]:
+    """Run one summary request on *usage*'s copy, reserved against the shared usage while it runs.
+
+    The nested run counts in a deepcopy other runs can't see, so the request is reserved against `ctx.usage`
+    for the run's duration. The limits are taken before the reservation, so the nested run's check doesn't
+    subtract this request's own reservation. The reservation is released in `finally`: with no `await` before
+    the caller counts the request (at settle, or in `count_failed_nested_usage`), so no other run sees it
+    both reserved and counted.
+    """
+    limits = request_step_usage_limits(ctx)
+    reservation = RequestReservation(ctx.usage)
+    if ctx.usage_limits is not None:
+        reservation.reserve(ctx.usage_limits)
+    try:
+        with second_model_prompt():
+            return await agent.run(
+                prompt,
+                model_settings=run_settings,
+                conversation_id=ctx.conversation_id,
+                usage=usage.usage,
+                usage_limits=limits,
+                event_stream_handler=event_stream_handler,
+            )
+    finally:
+        reservation.release()
+
+
 async def write_summary(
     summarizer: SummarizingCompaction[AgentDepsT],
     messages: list[ModelMessage],
@@ -1222,15 +1260,14 @@ async def write_summary(
             prompt, start = requests.next(start, summary)
             if calls:
                 usage = usage.following(ctx, uncounted=uncounted_usage)
-            with second_model_prompt():
-                result = await agent.run(
-                    prompt,
-                    model_settings=run_settings,
-                    conversation_id=ctx.conversation_id,
-                    usage=usage.usage,
-                    usage_limits=request_step_usage_limits(ctx),
-                    event_stream_handler=summarizer.event_stream_handler,
-                )
+            result = await _run_reserved_summary_request(
+                agent,
+                prompt,
+                ctx,
+                usage,
+                run_settings=run_settings,
+                event_stream_handler=summarizer.event_stream_handler,
+            )
             summary = result.output
             calls += 1
             if start == len(messages):
