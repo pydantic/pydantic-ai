@@ -346,7 +346,7 @@ class _Connection(PeerConnection):
             raise LookupError(f'No peer {recipient!r}.')
         path = self.member.directory / f'{recipient}.sock'
         try:
-            socket_info = path.lstat()
+            socket_info = await run_sync(path.lstat)
         except OSError:
             socket_info = None
         if (
