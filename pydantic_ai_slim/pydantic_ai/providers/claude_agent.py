@@ -66,6 +66,17 @@ class ClaudeAgentProvider(AnthropicProvider):
     def name(self) -> str:
         return 'claude-agent'
 
+    @property
+    def canonical_system(self) -> str:
+        # Claude Code's search results have no encrypted content. The Anthropic API rejects them on replay.
+        return 'claude-agent'
+
+    @property
+    def compatible_systems(self) -> frozenset[str]:
+        # Claude Code can replay Anthropic history, including older Claude Agent responses stamped `anthropic`.
+        # `replay_blocks` turns searches into text and removes citations.
+        return frozenset({'anthropic'})
+
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
         # Claude Code serves the Claude API's models, so their deprecation dates and context windows still apply. The

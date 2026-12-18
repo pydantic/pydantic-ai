@@ -11,17 +11,21 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from inline_snapshot import snapshot
+from pydantic import JsonValue
 
 from pydantic_ai import Agent, NativeToolCallPart, TextPart, ToolCallPart, WebFetchTool, WebSearchTool
 from pydantic_ai.capabilities import NativeTool, WebFetch, WebSearch
 from pydantic_ai.exceptions import ModelHTTPError, UserError
-from pydantic_ai.messages import ModelResponse, NativeToolReturnPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, NativeToolReturnPart, ThinkingPart
+from pydantic_ai.models import ModelRequestParameters
 
 from ..conftest import IsDatetime, try_import
 
 with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings, AnthropicWebToolCaller
     from pydantic_ai.models.claude_agent import ClaudeAgentModel
+    from pydantic_ai.providers._claude_agent_mcp import replay_blocks
+    from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
 
     from .claude_code_fake import FakeClaudeCode, FakeResponse, frame_shape, text, tool_use, web_search_use
@@ -180,6 +184,36 @@ async def test_web_search_is_off_unless_the_request_asks_for_it():
     assert isinstance(response, ModelResponse)
     assert [type(part) for part in response.parts] == [ToolCallPart]
     assert fake.sessions[0].options.allowed_tools == []
+
+
+async def test_anthropic_replays_the_answer_without_claude_codes_search():
+    model, fake = claude_agent(search_call(), FakeResponse([text('It ships often.')]))
+    fake.external_results['WebSearch'] = RESULT
+    result = await Agent(model, capabilities=[WebSearch()]).run('What is the latest release?')
+
+    keyed = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key='test'))
+    _, messages = await keyed._map_message(  # pyright: ignore[reportPrivateUsage]
+        [*result.all_messages(), ModelRequest.user_text_prompt('Really?')],
+        ModelRequestParameters(native_tools=[WebSearchTool()]),
+        {},
+    )
+    assert messages[1]['content'] == [{'type': 'text', 'text': 'It ships often.'}]
+
+
+@pytest.mark.parametrize('provider_name', ['claude-agent', 'anthropic'])
+def test_claude_code_accepts_older_and_api_thinking(provider_name: str):
+    model, _ = claude_agent()
+    thought = ThinkingPart('Search', signature='sig', provider_name=provider_name)
+    response = ModelResponse(parts=[thought], provider_name=provider_name, canonical_system='anthropic')
+    assert model.accepts_stateless_artifacts(response, thought)
+
+
+def test_replay_omits_citations_without_changing_stored_text():
+    cited: dict[str, JsonValue] = {'type': 'text', 'text': 'Answer', 'citations': [{'encrypted_index': 'other'}]}
+    assert list(replay_blocks('assistant', [cited], 'mcp__pydantic_ai__')) == [
+        ('assistant', [{'type': 'text', 'text': 'Answer'}])
+    ]
+    assert cited['citations'] == [{'encrypted_index': 'other'}]
 
 
 async def test_the_search_is_continued_and_replayed():

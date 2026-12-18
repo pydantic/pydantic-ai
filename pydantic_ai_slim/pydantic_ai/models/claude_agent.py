@@ -5,6 +5,7 @@ import warnings
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Literal, cast
 
@@ -42,6 +43,7 @@ try:
         CONVERSATION_HEADER,
         INHERIT_MCP_SERVERS_HEADER,
         KEEP_TRANSCRIPTS_HEADER,
+        PROMPT_CACHE_TTL_MINUTES,
         SERVED_REQUEST_FIELDS,
     )
     from ..providers.claude_agent import ClaudeAgentProvider
@@ -164,6 +166,11 @@ class ClaudeAgentModel(AnthropicModel):
         if provider == 'claude-agent':
             provider = ClaudeAgentProvider()
         super().__init__(model_name, provider=provider, profile=profile, settings=settings)
+
+    @override
+    def resolve_cache_retention(self, model_settings: ModelSettings | None) -> timedelta:
+        """Report the TTL set at Claude Code startup. Request settings don't control its prompt cache."""
+        return timedelta(minutes=PROMPT_CACHE_TTL_MINUTES)
 
     @override
     def _moves_tool_files(self, part: ModelRequestPart) -> bool:

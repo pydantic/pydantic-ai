@@ -14,6 +14,7 @@ import logging
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from pathlib import Path
 
 import anyio
@@ -97,7 +98,8 @@ def test_infer_model():
     model = infer_model('claude-agent:claude-sonnet-5-5')
     assert isinstance(model, ClaudeAgentModel)
     assert model.system == 'claude-agent'
-    assert model.provider is not None and model.provider.canonical_system == 'anthropic'
+    assert model.canonical_system == 'claude-agent'
+    assert model.compatible_systems == frozenset({'anthropic'})
     profile = model.profile
     assert (
         profile.get('supports_cache'),
@@ -228,7 +230,6 @@ async def test_tool_calls_continue_the_same_session():
                 timestamp=IsDatetime(),
                 provider_name='claude-agent',
                 provider_url='https://claude-agent.invalid',
-                canonical_system='anthropic',
                 provider_details={'finish_reason': 'tool_use'},
                 provider_response_id='msg_fake',
                 finish_reason='tool_call',
@@ -259,7 +260,6 @@ async def test_tool_calls_continue_the_same_session():
                 timestamp=IsDatetime(),
                 provider_name='claude-agent',
                 provider_url='https://claude-agent.invalid',
-                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 provider_response_id='msg_fake',
                 finish_reason='stop',
@@ -491,7 +491,6 @@ async def test_native_output_is_the_json_of_claude_codes_structured_output_tool(
                 timestamp=IsDatetime(),
                 provider_name='claude-agent',
                 provider_url='https://claude-agent.invalid',
-                canonical_system='anthropic',
                 provider_response_id='msg_fake',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
@@ -1310,6 +1309,19 @@ async def test_anthropic_settings_claude_code_doesnt_send_are_reported():
     assert [str(w.message).split(' setting')[0] for w in caught] == snapshot(
         ['The `anthropic_metadata`', 'The `anthropic_service_tier`']
     )
+
+
+async def test_cache_retention_matches_claude_code_launch(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv('CLAUDE_CODE_PROMPT_CACHE_TTL', '1h')
+    model, fake = claude_agent(FakeResponse([text('Hi.')]))
+    settings = AnthropicModelSettings(anthropic_cache='1h')
+    await Agent(model, model_settings=settings).run('Hello')
+
+    assert fake.sessions[0].options.env['CLAUDE_CODE_PROMPT_CACHE_TTL'] == '5m'
+    assert model.resolve_cache_retention(None) == timedelta(minutes=5)
+    assert model.resolve_cache_retention({'cache': False}) == timedelta(minutes=5)
+    assert model.resolve_cache_retention({'cache': '1h'}) == timedelta(minutes=5)
+    assert model.resolve_cache_retention(settings) == timedelta(minutes=5)
 
 
 async def test_tuning_settings_are_ignored_silently():
