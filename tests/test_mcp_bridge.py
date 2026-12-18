@@ -880,7 +880,11 @@ async def test_a_server_schema_reference_is_never_fetched(monkeypatch: pytest.Mo
     import urllib.request
 
     fetched: list[object] = []
-    monkeypatch.setattr(urllib.request, 'urlopen', lambda *args, **kwargs: fetched.append(args))  # pyright: ignore[reportUnknownLambdaType]
+
+    def urlopen(*args: object, **kwargs: object) -> None:  # pragma: no cover -- nothing is fetched
+        fetched.append(args)
+
+    monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
 
     def external_ref(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return [
