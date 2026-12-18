@@ -420,7 +420,11 @@ class DeferredCapabilityEntry:
     """The id the capability is loaded by."""
 
     description: str | None = None
-    """What the capability is for, resolved for this step, as the catalog in the instructions states it."""
+    """What the capability is for, resolved for this step, as the catalog in the instructions states it.
+
+    `None` for a capability below `'operator'` authority: its description is text a lower authority wrote, so it's
+    stated as framed data in the history instead of in the catalog, and left out here.
+    """
 
     active: bool = False
     """Whether the capability is active on this step: loaded by the model or from code.
@@ -510,11 +514,13 @@ class ModelRequestParameters:
     """The catalog of [deferred capabilities](../../capabilities/on-demand.md) for this step, in catalog order.
 
     The same resolution the catalog in the instructions is rendered from, so a callable `description` is called
-    once per step. Empty when the run has no deferred capabilities. Never sent to a model as it is: a language
-    model reads the catalog in the instructions and calls the `load_capability` tool, whose schema doesn't depend
-    on what can be loaded, so the cached prompt doesn't either. A model that builds its own request from these
-    parameters, as a [decision model](../../models/decision.md#on-demand-capabilities) does, reads which
-    capabilities it can load from here.
+    once per step. It also lists a capability below `'operator'` authority, which the catalog in the instructions
+    leaves out, with its `description` left out too. Empty when the run has no deferred capabilities. Never sent
+    to a model as it is: a language model reads the catalog in the instructions and calls the `load_capability`
+    tool, whose schema doesn't depend on what can be loaded, so the cached prompt doesn't either. A model that
+    builds its own request from these parameters, as a
+    [decision model](../../models/decision.md#on-demand-capabilities) does, reads which capabilities it can load
+    from here.
 
     Its ids are those in [`deferred_capability_ids`][pydantic_ai.models.ModelRequestParameters.deferred_capability_ids],
     which tool visibility reads. Change both together.
