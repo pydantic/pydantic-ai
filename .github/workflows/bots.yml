@@ -751,6 +751,17 @@ jobs:
 
             It bears repeating that you are the first line of defense against low-quality contributions and maintainer headaches, and you have a big role in ensuring that every contribution to this project meets or exceeds the high standards that the Pydantic brand is known and loved for.
 
+      # Diagnostic for #13711: the runner drops the `result` job output when its secret masker
+      # would change it. Printing the result here makes the masker write `***` over the
+      # matched value, so the log shows what surrounds it. The text goes through `env:`
+      # because the PR under review steers it.
+      - name: Print the review result for the secret masker
+        if: always()
+        continue-on-error: true
+        env:
+          REVIEW_RESULT: ${{ steps.review.outputs.structured_output }}
+        run: printf '%s\n' "$REVIEW_RESULT"
+
       - id: usage-limit
         name: Detect Claude subscription limit
         if: steps.review.outcome == 'failure'
@@ -832,6 +843,13 @@ jobs:
         run: python3 .github/scripts/douwebot_opencode_result.py "$RUNNER_TEMP/douwebot-opencode.ndjson"
         env:
           PYTHONPATH: ${{ runner.temp }}/douwebot-tools/python
+
+      - name: Print the review result for the secret masker
+        if: always()
+        continue-on-error: true
+        env:
+          REVIEW_RESULT: ${{ steps.result.outputs.result }}
+        run: printf '%s\n' "$REVIEW_RESULT"
 
   publish-review:
     name: Publish douwebot review

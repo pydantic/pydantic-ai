@@ -292,6 +292,12 @@ from .toolsets import (
     ToolsetTool,
     WrapperToolset,
 )
+from .transcription import (
+    Transcriber,
+    TranscriptionModel,
+    TranscriptionResult,
+    TranscriptionSettings,
+)
 from .usage import RequestUsage, RunUsage, UsageLimits
 
 __all__: tuple[str, ...] = (
@@ -324,6 +330,11 @@ __all__: tuple[str, ...] = (
     'ImageGenerationSettings',
     'ImageGenerationResult',
     'GeneratedImage',
+    # transcription
+    'Transcriber',
+    'TranscriptionModel',
+    'TranscriptionSettings',
+    'TranscriptionResult',
     # concurrency
     'AbstractConcurrencyLimiter',
     'AnyConcurrencyLimit',
