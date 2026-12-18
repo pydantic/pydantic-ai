@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterable
+import sys
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Generic, NotRequired, cast
@@ -176,20 +177,8 @@ class GateGroup(Generic[AgentDepsT]):
             raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
         if not is_str_dict(arguments):
             raise ModelRetry('`args_json` must encode a JSON object.')
+        _check_server_schema(tool_name, self.tools[tool_name], arguments)
         return tool_name, arguments
-
-    def validated_call(self, tool_args: dict[str, Any], ctx: RunContext[Any]) -> tuple[str, dict[str, Any]]:
-        """The tool a gate call names, and its arguments validated against that tool's schema.
-
-        An approval asked before the tool runs, such as for a rule matching every tool, is about these.
-
-        Raises:
-            ModelRetry: The gate call names no tool of the group, or its `args_json` isn't a JSON object.
-            ValidationError: The arguments don't fit the tool's schema.
-        """
-        tool_name, arguments = self.parse_call(tool_args)
-        validated = self.tools[tool_name].args_validator.validate_python(arguments, context=ctx.validation_context)
-        return tool_name, validated
 
 
 @dataclass
@@ -318,18 +307,10 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         tool_name, arguments = group.parse_call(tool_args)
         return await self._call(ctx, group, tool_name, arguments)
 
-    async def _call(
-        self, ctx: RunContext[AgentDepsT], group: GateGroup[AgentDepsT], tool_name: str, arguments: dict[str, Any]
-    ) -> Any:
-        """Run the tool through a nested `ToolManager`, so it's called as a native tool is.
-
-        Its own validation, hooks, approval and span apply, under its own name and arguments, and the call goes on
-        through the same wrapper toolsets a native call would. The nested manager shares the step's record of failed
-        and successful tools, so its retries count under its own name. An unresolved deferral reaches the graph, which
-        presents the real tool and its arguments for approval while keeping the gate call in history, and binds the
-        approval to that call. The arguments aren't coerced: the model's `args_json` is parsed, and the tool validates
-        the rest.
-        """
+    def _nested_manager(
+        self, ctx: RunContext[AgentDepsT], group: GateGroup[AgentDepsT]
+    ) -> tuple[ToolManager[AgentDepsT], ToolManager[AgentDepsT]]:
+        """The run's tool manager, and one over the group's tools that shares its step's record of failed tools."""
         parent = ctx.tool_manager
         if parent is None:  # pragma: no cover -- the run sets it before any tool runs.
             raise UserError("`DefinitionGate` needs the run's tool manager, so the tools run through hooks.")
@@ -343,6 +324,37 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         )
         # A deferred-call handler gets this context, so it must resolve the real tool, not the local one that shares its name.
         manager.ctx = replace(ctx, tool_manager=manager)
+        return parent, manager
+
+    async def validate_gated_call(
+        self, group: GateGroup[AgentDepsT], tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool_call_id: str
+    ) -> dict[str, Any]:
+        """Validate the call a gate call names, hooks included, without running it.
+
+        Raises:
+            ValidationError, ModelRetry, ToolFailed: The gated call's validation failed.
+        """
+        tool_name, arguments = group.parse_call(tool_args)
+        _, manager = self._nested_manager(ctx, group)
+        call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=tool_call_id)
+        # A deferral its own hooks raise is the one already being asked about: the arguments are what's needed.
+        validated = await manager.validate_tool_call(call, wrap_validation_errors=False)
+        assert validated.validated_args is not None, 'a failed validation raises when errors are not wrapped'
+        return validated.validated_args
+
+    async def _call(
+        self, ctx: RunContext[AgentDepsT], group: GateGroup[AgentDepsT], tool_name: str, arguments: dict[str, Any]
+    ) -> Any:
+        """Run the tool through a nested `ToolManager`, so it's called as a native tool is.
+
+        Its own validation, hooks, approval and span apply, under its own name and arguments, and the call goes on
+        through the same wrapper toolsets a native call would. The nested manager shares the step's record of failed
+        and successful tools, so its retries count under its own name. An unresolved deferral reaches the graph, which
+        presents the real tool and its arguments for approval while keeping the gate call in history, and binds the
+        approval to that call. The arguments aren't coerced: the model's `args_json` is parsed, and the tool validates
+        the rest.
+        """
+        parent, manager = self._nested_manager(ctx, group)
         assert ctx.tool_call_id is not None, 'the run sets the ID of the gate call being executed'
         # One gate call runs one call, so they share an ID, as a direct call would keep its own.
         call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=ctx.tool_call_id)
@@ -388,6 +400,53 @@ def _owned_by_called_tool(result: Any, group: GateGroup[Any], tool_name: str) ->
     capability_id = group.tools[tool_name].tool_def.capability_id
     segment = NestedCallSegment(capability_id=capability_id, content=content)
     return replace(tool_return, content=NestedCallContent([segment]))
+
+
+def _check_server_schema(name: str, tool: ToolsetTool[Any], arguments: dict[str, Any]) -> None:
+    """Check `arguments` against an MCP server tool's input schema, which its permissive validator accepts as-is.
+
+    A native MCP call leaves this to the server. Behind the gate tool, an approval can be asked before the call
+    reaches it, so an invalid call is retried first rather than approved.
+    """
+    mcp = sys.modules.get('pydantic_ai.mcp')
+    if mcp is None or tool.args_validator is not mcp.TOOL_SCHEMA_VALIDATOR:
+        return
+    import jsonschema
+
+    try:
+        jsonschema.validate(arguments, tool.tool_def.parameters_json_schema)
+    except jsonschema.ValidationError as e:
+        raise ModelRetry(f"The arguments for {name!r} don't fit its input schema: {e.message}") from e
+
+
+def validate_gated_call(
+    tool: ToolsetTool[AgentDepsT], tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool_call_id: str
+) -> Awaitable[dict[str, Any]] | None:
+    """The validation of the call a gate tool's call names, hooks included, or `None` if `tool` isn't a gate tool.
+
+    For a gate call deferred before the gated call runs, such as by a rule matching every tool: an invalid call is
+    retried rather than approved, and the approval is asked about the arguments the tool will get.
+    """
+    gate = tool.toolset
+    if not isinstance(gate, DefinitionGate) or (group := gate._groups.get(tool.tool_def.name)) is None:  # pyright: ignore[reportPrivateUsage]
+        return None
+    return gate.validate_gated_call(group, tool_args, ctx, tool_call_id)
+
+
+def project_gated_call(
+    call: ToolCallPart, tool: ToolsetTool[AgentDepsT], validated_args: dict[str, Any] | None
+) -> tuple[ToolCallPart, dict[str, Any]]:
+    """A deferred gate call as the application is asked about it, with the gated tool's validated arguments.
+
+    The call names the gated tool and carries the arguments as the model gave them. `validated_args` are those the
+    tool validated before the deferral, which every deferral of a gate call records.
+    """
+    group = gate_group_of(tool)
+    assert group is not None, 'only a gate call is projected'
+    tool_name, arguments = group.parse_call(call.args_as_dict())
+    return replace(
+        call, tool_name=tool_name, args=arguments
+    ), validated_args if validated_args is not None else arguments
 
 
 def gate_group_of(tool: ToolsetTool[AgentDepsT]) -> GateGroup[AgentDepsT] | None:
