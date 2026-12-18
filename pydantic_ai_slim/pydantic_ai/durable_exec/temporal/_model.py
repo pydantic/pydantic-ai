@@ -14,6 +14,7 @@ from temporalio.workflow import ActivityConfig
 from pydantic_ai import ModelMessage, ModelResponse, _run_user, models
 from pydantic_ai._context_size import mark_context_window
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
+from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.exceptions import UserError
@@ -85,6 +86,14 @@ def _model_registry(model: Model | None, models: Mapping[str, Model] | None) -> 
     return models_by_id
 
 
+async def _sent_model_settings(
+    params: _RequestParams, run_context: RunContext[Any], model: Model
+) -> ModelSettings | None:
+    """The activity's recorded settings, plus what capabilities add with `resolve_model_settings` where it's sent."""
+    recorded = cast(ModelSettings | None, params.model_settings)
+    return merge_request_settings(recorded, await resolve_request_settings(run_context, model))
+
+
 class TemporalModel(WrapperModel):
     def __init__(
         self,
@@ -130,7 +139,7 @@ class TemporalModel(WrapperModel):
                         messages = self._reprepare_messages(params, active_model)
                         response = await active_model.request(
                             messages,
-                            cast(ModelSettings | None, params.model_settings),
+                            await _sent_model_settings(params, run_context, active_model),
                             params.model_request_parameters,
                         )
                         mark_context_window(response, active_model.model_name, active_model.context_window)
@@ -164,7 +173,7 @@ class TemporalModel(WrapperModel):
                         async with open_durable_unit_stream(
                             active_model,
                             messages,
-                            cast(ModelSettings | None, params.model_settings),
+                            await _sent_model_settings(params, run_context, active_model),
                             params.model_request_parameters,
                             run_context,
                         ) as streamed_response:
@@ -237,6 +246,9 @@ class TemporalModel(WrapperModel):
 
     def _with_serving_wrapper(self, wrap: Callable[[Model], Model]) -> Model:
         return reject_serving_wrapper(self, wrap, 'TemporalAgent', 'TemporalDurability')
+
+    def _hands_requests_to_durable_unit(self) -> bool:
+        return workflow.in_workflow()
 
     async def request(
         self,

@@ -24,6 +24,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai_harness._from_spec import use_default_from_spec
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness._workspace import METADATA_DIR
 from pydantic_ai_harness.step_persistence._context import (
     IncrementalSaveHint,
@@ -107,6 +108,7 @@ def _default_store_path(name: str) -> str:
     return legacy if Path(legacy).exists() and not Path(path).exists() else path
 
 
+@positional_args_deprecated('store', 'agent_name', 'run_id', 'parent_run_id', 'metadata', 'capture_frontier')
 @dataclass
 class StepPersistence(AbstractCapability[AgentDepsT]):
     """Append-only step log + continuable snapshots + tool-effect ledger.
@@ -249,8 +251,10 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         non-durability or data written somewhere unexpected.
 
         `directory` and `database` default to `.pydantic-ai-harness/step-persistence`
-        and `.pydantic-ai-harness/step-persistence.db`, which `FileSystem`'s default
-        read-only patterns cover (`Shell` can still write there). A store at the old
+        and `.pydantic-ai-harness/step-persistence.db`, relative to the agent process's
+        current directory on the machine running the agent, not in the workspace. When a
+        local workspace shares that directory, `FileSystem`'s default read-only patterns
+        cover it (`Shell` can still write there). A store at the old
         `.step-persistence` or `.step-persistence.db` default is still used while the
         new one does not exist.
 
