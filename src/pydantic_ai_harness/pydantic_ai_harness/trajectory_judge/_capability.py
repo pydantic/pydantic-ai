@@ -39,6 +39,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
 )
 from pydantic_ai.models import KnownModelName, Model
@@ -338,6 +339,23 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
                 "checkpointed: construct it as `TrajectoryJudge(..., id='...')`."
             )
 
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Give a saved operator judge's feedback its judge note when its steering part is in the history.
+
+        A part saved before the judge note existed carries no marker of the judge's authority in its stored
+        rendering, so loading it without its class registered leaves it rendering with the no-authority note next
+        to a steering note telling the model to follow it. The steering part naming its `ref` is the marker: that
+        pairing was minted only for an operator-level judge. A feedback part marked `lowered` is left alone, as
+        is every part whose stored rendering already gives it the judge note. The repair goes into both the
+        request's messages and the run's history, so a saved history keeps the repaired part.
+        """
+        repaired_history = _with_judge_note(ctx.messages)
+        if repaired_history is not ctx.messages:
+            ctx.messages[:] = repaired_history
+        return replace(request_context, messages=_with_judge_note(request_context.messages))
+
     async def after_model_request(
         self,
         ctx: RunContext[AgentDepsT],
@@ -523,6 +541,73 @@ def _steering_parts(
         feedback,
         JudgeScopePart(content=OperatorText(_JUDGE_FEEDBACK_SCOPE), source=OperatorSource(), judge=judge, ref=ref),
     )
+
+
+def _steering_refs(messages: Sequence[ModelMessage]) -> set[str]:
+    """The `ref`s the history's steering parts name, from the typed part or an unknown part's stored fields."""
+    refs: set[str] = set()
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if isinstance(part, JudgeSteeringPart):
+                refs.add(part.ref)
+            elif isinstance(part, UnknownCapabilityPart) and part.kind == 'trajectory_judge.steering':
+                if isinstance(ref := (part.data or {}).get('ref'), str):
+                    refs.add(ref)
+    return refs
+
+
+def _judge_note_part(part: ModelRequestPart, steering_refs: set[str]) -> ModelRequestPart:
+    """`part` rendering with the judge note when it is saved operator feedback whose steering note is present."""
+    if isinstance(part, JudgeFeedbackPart):
+        if not part.lowered and not part.rendering.attribution_only and part.ref in steering_refs:
+            return replace(part, rendering=replace(part.rendering, attribution_only=True))
+        return part
+    if not isinstance(part, UnknownCapabilityPart) or part.kind != 'trajectory_judge.feedback':
+        return part
+    data = part.data or {}
+    judge, ref = data.get('judge'), data.get('ref')
+    if (
+        isinstance(judge, str)
+        and isinstance(ref, str)
+        and ref in steering_refs
+        and data.get('lowered') is not True
+        and not part.rendering.attribution_only
+        and isinstance(part.content, str)
+    ):
+        return JudgeFeedbackPart(
+            content=part.content,
+            source=part.source,
+            scope=part.scope,
+            capability_id=part.capability_id,
+            metadata=part.metadata,
+            timestamp=part.timestamp,
+            record_id=part.record_id,
+            judge=judge,
+            ref=ref,
+        )
+    return part
+
+
+def _with_judge_note(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """`messages` with mismatched saved judge feedback repaired to render with the judge note, else unchanged."""
+    steering_refs = _steering_refs(messages)
+    if not steering_refs:
+        return messages
+    repaired: list[ModelMessage] = []
+    changed = False
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            repaired.append(message)
+            continue
+        parts = [_judge_note_part(part, steering_refs) for part in message.parts]
+        if parts == list(message.parts):
+            repaired.append(message)
+        else:
+            changed = True
+            repaired.append(replace(message, parts=parts))
+    return repaired if changed else messages
 
 
 def _steering_judge(part: JudgeFeedbackPart | UserPromptPart) -> str | None:
