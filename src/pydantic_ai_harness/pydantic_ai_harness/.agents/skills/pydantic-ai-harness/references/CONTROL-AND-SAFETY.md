@@ -1178,7 +1178,8 @@ agent = Agent('test', retries={'output': 3}, capabilities=[Goal(goal='Migrate th
   `verify` runs as the durable operation `verify` under Temporal, DBOS, and Prefect: a replay reuses
   its result; on Temporal a structured output arrives as JSON data (validate it, don't `isinstance`),
   `ctx.messages` is unavailable, and a verifier exception retries the activity instead of propagating.
-- Emits a `goal.verify` span (`goal.met`; `goal.description`/`goal.gap` with `trace_include_content`).
+- Emits a `goal.verify` span (`pydantic_ai.goal.met`; `pydantic_ai.goal.description`/`pydantic_ai.goal.gap` with
+  `trace_include_content`).
 
 ## RequireVerification
 
