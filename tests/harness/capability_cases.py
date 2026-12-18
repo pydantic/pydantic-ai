@@ -207,7 +207,7 @@ SKILLS_NAME_CLASH_STEP = 'DBOS.patch-pydantic_ai_harness.skills.operator_wins_na
 LAMBDA_COMPACTED_SIZE_STEP = 'pydantic_ai:patch:pydantic_ai:compacted_size'
 """The same marker as AWS Lambda and Absurd record it, as a step."""
 LAMBDA_SKILLS_NAME_CLASH_STEP = 'pydantic_ai:patch:pydantic_ai_harness.skills.operator_wins_name_clash'
-"""`SKILLS_NAME_CLASH_STEP` as AWS Lambda and Absurd record it."""
+"""`SKILLS_NAME_CLASH_STEP` as AWS Lambda, Absurd and pgtask record it."""
 
 
 def _workspace_steps(calls: int) -> tuple[str, ...]:
@@ -514,6 +514,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__skills_lowered.call_tool:load_skill',
             ),
             pgtask=(
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 8,
                 'function_toolset__skills_lowered.call_tool:list_skills',
                 'function_toolset__skills_lowered.call_tool:load_skill',
@@ -1195,6 +1196,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             pgtask=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 9,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
