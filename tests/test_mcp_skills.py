@@ -6,6 +6,7 @@ The tests use an in-process FastMCP server that publishes a skills directory thr
 from __future__ import annotations
 
 import base64
+import hashlib
 import sys
 from pathlib import Path
 from typing import Any
@@ -147,8 +148,10 @@ async def test_reads_outside_the_loaded_skill_are_refused(server: FastMCP):
             {'skill': 'pdf-processing'},
             {'skill': 'csv-tools', 'path': 'references/FORMS.md'},
             {'skill': 'pdf-processing', 'path': 'references/MISSING.md'},
+            {},
+            {'skill': 'pdf-processing', 'path': 3},
         ),
-        toolsets=[MCPToolset(server, include_skills=True, max_retries=3)],
+        toolsets=[MCPToolset(server, include_skills=True, max_retries=5)],
     )
     result = await agent.run('Fill in the form.')
     assert tool_results(result.all_messages()) == snapshot(
@@ -159,6 +162,8 @@ async def test_reads_outside_the_loaded_skill_are_refused(server: FastMCP):
             SKILL_MD,
             "Load the skill first, with `skill` 'csv-tools' and `path` 'SKILL.md'.",
             "The skill `pdf-processing` has no file 'references/MISSING.md'. Its files are: SKILL.md, logo.png, references/FORMS.md.",
+            'Give `skill`, a skill name, and optionally `path`, both as strings.',
+            'Give `skill`, a skill name, and optionally `path`, both as strings.',
         ]
     )
 
@@ -257,6 +262,36 @@ async def test_reads_a_fastmcp_server_does_not_send(
     calls = ({'skill': 'pdf-processing'}, {'skill': 'pdf-processing', 'path': 'logo.png'})
     result = await Agent(calls_then_text(*calls), toolsets=[toolset]).run('Go.')
     assert tool_results(result.all_messages())[1] == expected
+
+
+async def test_skill_md_with_invalid_yaml_is_refused(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
+    """A `SKILL.md` whose frontmatter isn't valid YAML is refused like one that doesn't match its entry.
+
+    A unit-level patch: a FastMCP server never lists such a file, so only other servers send one.
+    """
+    bad = b'---\nname: [\n---\nBody.\n'
+    toolset = MCPToolset(server, include_skills=True)
+    get_skill, read_resource = toolset.client.get_skill, toolset.client.read_resource
+
+    async def get_bad_skill(uri: str) -> Skill:
+        entry = await get_skill(uri)
+        assert isinstance(entry.resources, list)
+        skill_md = entry.resources[0].model_copy(
+            update={'size': len(bad), 'digest': f'sha256:{hashlib.sha256(bad).hexdigest()}'}
+        )
+        return entry.model_copy(update={'resources': [skill_md, *entry.resources[1:]]})
+
+    async def read_bad_skill_md(uri: str) -> list[BlobResourceContents | TextResourceContents]:
+        if uri.endswith('SKILL.md'):
+            return [TextResourceContents(uri=uri, text=bad.decode())]
+        return await read_resource(uri)  # pragma: no cover
+
+    monkeypatch.setattr(toolset.client, 'get_skill', get_bad_skill)
+    monkeypatch.setattr(toolset.client, 'read_resource', read_bad_skill_md)
+    result = await Agent(calls_then_text({'skill': 'pdf-processing'}), toolsets=[toolset]).run('Go.')
+    assert tool_results(result.all_messages()) == snapshot(
+        ['The `SKILL.md` of `pdf-processing` does not match its entry on the server.']
+    )
 
 
 async def test_new_run_reads_files_of_skill_loaded_in_history(server: FastMCP):

@@ -125,8 +125,11 @@ async def load_skill_file(
 async def _load_skill_file(
     toolset: MCPToolset[Any], ctx: RunContext[Any], args: dict[str, Any]
 ) -> str | messages.BinaryContent | messages.ToolReturn:
-    key: str = args['skill']
-    path = posixpath.normpath(args.get('path') or 'SKILL.md')
+    # The schema isn't enforced for this tool, as the server validates arguments only for its own tools.
+    key, path = args.get('skill'), args.get('path')
+    if not isinstance(key, str) or not isinstance(path, str | None):
+        raise exceptions.ModelRetry('Give `skill`, a skill name, and optionally `path`, both as strings.')
+    path = posixpath.normpath(path or 'SKILL.md')
     if path.startswith(('/', '../')) or path in ('.', '..'):
         raise exceptions.ModelRetry(f'`path` must be a file inside the skill, relative to it; got {path!r}.')
 
@@ -230,4 +233,7 @@ def _frontmatter(text: str) -> object:
     import yaml
 
     match = _FRONTMATTER.match(text.removeprefix('\ufeff'))
-    return yaml.safe_load(match.group(1)) if match else None
+    try:
+        return yaml.safe_load(match.group(1)) if match else None
+    except yaml.YAMLError:
+        return None  # Never equal to an entry's frontmatter, which is an object.

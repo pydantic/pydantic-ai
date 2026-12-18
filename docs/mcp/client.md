@@ -469,7 +469,7 @@ Pydantic AI checks each file before returning it:
 
 The server writes the skills, so they reach the model as tool results, not as instructions, and the tool description says they come from the server. These checks confirm a file is the one the server listed, not that following it is safe. A skill's `allowed-tools` field is ignored.
 
-Each toolset with skills adds a tool named `load_mcp_skill`, so give each such server a [`tool_prefix`](#tool-prefixes-to-avoid-naming-conflicts) when an agent uses more than one. Reading files other than `SKILL.md` needs the run's message history, which [Temporal](../harness/temporal.md) activities don't carry, so under Temporal only `SKILL.md` can be loaded.
+Each toolset with skills adds a tool named `load_mcp_skill`, so give each such server a [`tool_prefix`](#tool-prefixes-to-avoid-naming-conflicts) when an agent uses more than one. Reading files other than `SKILL.md` needs the run's message history, which [Temporal](../harness/temporal.md) activities don't carry, so under Temporal only `SKILL.md` can be loaded. The same holds when Harness [Code Mode](../harness/code-mode.md) calls the tool, since it keeps the results of the calls it makes inside its own tool result.
 
 Skills need FastMCP 4.1.2 or later, a server on MCP protocol revision `2026-07-28` or later, and PyYAML, all installed by the `mcp-skills` optional group: `pip install "pydantic-ai-slim[mcp-skills]"`. If you pass your own `fastmcp.Client`, build it with `extensions=[SkillsClientExtension()]` from `fastmcp.skills`. A server that publishes no skills gets no `load_mcp_skill` tool. The [`MCP`](../capabilities/mcp.md) capability takes `include_skills` too.
 
