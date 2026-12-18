@@ -498,6 +498,7 @@ The instructions name the working directory through [`AnnounceWorkingDirectory`]
 many capabilities bring it, and starts a sandbox that isn't running to ask for it. With `defer_loading=True`, the
 working directory is named in the capability's own instructions when the model loads it instead, so the sandbox starts
 at the load rather than at the start of the run (unless an always-on `AnnounceWorkingDirectory` states it already).
+Under durable execution, the workspace is started at the start of the run anyway.
 
 ```python
 from pydantic_ai import Agent
