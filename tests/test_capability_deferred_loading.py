@@ -4559,7 +4559,11 @@ async def test_a_group_lowered_with_authority_states_its_members_instructions_on
         for message in result.all_messages()
         for part in message.parts
         if isinstance(part, InstructionDeltaPart) and isinstance(part.source, CapabilitySource)
-    ] == [('a', authority, 'Note a.'), ('b', authority, 'Note b.')]
+    ] == [
+        *([('w', authority, 'w: d')] if defer_loading else []),
+        ('a', authority, 'Note a.'),
+        ('b', authority, 'Note b.'),
+    ]
 
 
 async def test_deferred_group_holds_back_a_user_member_instructions_until_loaded():

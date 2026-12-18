@@ -1163,7 +1163,7 @@ def _deferred_children() -> CombinedCapability[None]:
 async def test_a_deferred_lowered_wrapper_states_each_child_at_its_ceiling_once_loaded(
     capability: Callable[[], AbstractCapability[None]],
 ):
-    """Nothing is stated before the load; after it, each child is stated at no more than the wrapper's ceiling."""
+    """No child is stated before the load; after it, each child is stated at no more than the wrapper's ceiling."""
     received = Received()
     responses = [ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'}, tool_call_id='load')])]
 
@@ -1175,8 +1175,10 @@ async def test_a_deferred_lowered_wrapper_states_each_child_at_its_ceiling_once_
     agent = Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=[capability()])
     result = await agent.run('Hi')
 
+    catalog_entry = (InstructionId(CapabilityInstructionSource(''), name='deferred_description.w'), 'w: W.', 'user')
     assert statements(received.messages[0]) == []
     assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        catalog_entry,
         (InstructionId(CapabilityInstructionSource('first')), 'First note.', 'user'),
         (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none'),
     ]
