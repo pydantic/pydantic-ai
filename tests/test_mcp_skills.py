@@ -244,7 +244,7 @@ CHANGED = "The skill `pdf-processing` changed on the server. Load it again with 
     ],
 )
 async def test_reads_a_fastmcp_server_does_not_send(
-    server: FastMCP, monkeypatch: pytest.MonkeyPatch, contents: list[Any], expected: Any
+    server: FastMCP, monkeypatch: pytest.MonkeyPatch, contents: list[dict[str, str]], expected: str | BinaryContent
 ):
     """A read answered with no item, bad base64 or other bytes is refused; line-wrapped base64 is accepted.
 
@@ -307,7 +307,7 @@ async def test_new_run_reads_files_of_skill_loaded_in_history(server: FastMCP):
 
 
 async def test_mcp_capability_with_prefix(server: FastMCP):
-    """The `MCP` capability passes `include_skills` on, and a prefixed `load_mcp_skill` still finds the loaded entry."""
+    """The `MCP` capability passes `include_skills` on, a prefixed `load_mcp_skill` still finds the loaded entry, and `allowed_tools` filters the tool like a server tool."""
     capability = MCP(local=server, include_skills=True, tool_prefix='docs')
     agent = Agent(
         calls_then_text(
@@ -319,6 +319,17 @@ async def test_mcp_capability_with_prefix(server: FastMCP):
     )
     result = await agent.run('Fill in the form.')
     assert tool_results(result.all_messages()) == [SKILL_MD, FORMS_MD]
+
+    for allowed_tools, offered in ((['load_mcp_skill'], ['load_mcp_skill']), (['other_tool'], [])):
+        seen: list[str] = []
+
+        def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.extend(tool.name for tool in info.function_tools)
+            return ModelResponse(parts=[TextPart('Done.')])
+
+        allowing = MCP(local=server, include_skills=True, allowed_tools=allowed_tools)
+        await Agent(FunctionModel(record), capabilities=[allowing]).run('Go.')
+        assert seen == offered
 
     from_url = MCP(url='https://example.com/mcp', local=True, include_skills=True)
     toolset = from_url.get_toolset()
@@ -359,7 +370,7 @@ async def test_entries_the_client_does_not_trust(skills_dir: Path):
             return entry.model_copy(update={'frontmatter': type(entry.frontmatter)(frontmatter)})
 
     seen: list[AgentInfo] = []
-    results: list[Any] = []
+    results: list[str] = []
     for get_entry in ('dynamic', 'frontmatter'):
         provider = TamperedProvider(roots=skills_dir, experimental_skills=True)
         provider.get_entry = get_entry
