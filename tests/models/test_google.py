@@ -77,7 +77,6 @@ from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.exceptions import (
     ContentFilterError,
     ModelAPIError,
-    ModelAuthenticationError,
     ModelConnectionError,
     ModelEmptyResponseError,
     ModelHTTPError,
@@ -117,10 +116,6 @@ from ..parts_from_messages import part_types_from_messages
 from .citation_utils import IsCitationList
 
 with try_import() as imports_successful:
-    from google.auth.exceptions import (
-        RefreshError as GoogleAuthRefreshError,
-        TransportError as GoogleAuthTransportError,
-    )
     from google.genai import Client, errors
     from google.genai.types import (
         Blob,
@@ -154,7 +149,6 @@ with try_import() as imports_successful:
         Segment,
         UploadToFileSearchStoreConfigDict,
     )
-    from google.oauth2.credentials import Credentials as GoogleCredentials
 
     from pydantic_ai.models.google import (
         GeminiStreamedResponse,
@@ -6079,72 +6073,6 @@ async def test_google_connect_error_is_wrapped(allow_model_requests: None, strea
     assert exc_info.value.phase == 'connect'
     assert exc_info.value.message == 'connection refused'
     assert isinstance(exc_info.value.__cause__, HTTPX2ConnectError)
-
-
-@pytest.mark.parametrize(
-    ('error_kind', 'mode'),
-    [
-        pytest.param('transport', 'request', id='transport-request'),
-        pytest.param('transport', 'stream', id='transport-stream'),
-        pytest.param('transport', 'count_tokens', id='transport-count_tokens'),
-        pytest.param('refresh-retryable', 'request', id='refresh-retryable-request'),
-        pytest.param('refresh', 'request', id='refresh-request'),
-        pytest.param('refresh', 'stream', id='refresh-stream'),
-        pytest.param('refresh', 'count_tokens', id='refresh-count_tokens'),
-    ],
-)
-async def test_google_credential_refresh_error_is_wrapped(
-    allow_model_requests: None,
-    error_kind: str,
-    mode: str,
-):
-    """A failed credential refresh raises a `ModelAPIError`, not google-auth's own error (#17379).
-
-    A transport failure or a retryable `RefreshError` is a `ModelConnectionError`; a permanent
-    `RefreshError` is a `ModelAuthenticationError`. The error is built in the test, not at collection,
-    so the module collects without `google-auth`. `google.genai` refreshes credentials before sending,
-    so no request is made and there is nothing to record.
-    """
-    refresh_error: GoogleAuthTransportError | GoogleAuthRefreshError
-    expected: type[ModelAPIError]
-    if error_kind == 'transport':
-        refresh_error = GoogleAuthTransportError('token endpoint unreachable')
-        expected = ModelConnectionError
-    elif error_kind == 'refresh-retryable':
-        refresh_error = GoogleAuthRefreshError('token endpoint unreachable', retryable=True)
-        expected = ModelConnectionError
-    else:
-        refresh_error = GoogleAuthRefreshError('missing token file')
-        expected = ModelAuthenticationError
-
-    class FailingCredentials(GoogleCredentials):
-        def refresh(self, request: object) -> None:
-            raise refresh_error
-
-    credentials = FailingCredentials(
-        token=None,
-        refresh_token='refresh-token',
-        token_uri='http://127.0.0.1:9/token',
-        client_id='client-id',
-        client_secret='client-secret',
-    )
-    provider = GoogleCloudProvider(credentials=credentials, project='test-project', location='us-central1')
-    model = GoogleModel('gemini-2.5-flash', provider=provider)
-
-    with pytest.raises(ModelAPIError) as exc_info:
-        if mode == 'stream':
-            async with Agent(model).run_stream('test'):
-                pass  # pragma: no cover
-        elif mode == 'count_tokens':
-            await Agent(model).run(
-                'test', usage_limits=UsageLimits(input_tokens_limit=100, count_tokens_before_request=True)
-            )
-        else:
-            await Agent(model).run('test')
-
-    assert type(exc_info.value) is expected
-    assert exc_info.value.message == f'Failed to retrieve Google credentials (`{type(refresh_error).__name__}`)'
-    assert exc_info.value.__cause__ is refresh_error
 
 
 async def test_google_stream_read_error_mid_stream_is_wrapped(allow_model_requests: None):

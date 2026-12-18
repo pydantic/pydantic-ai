@@ -101,6 +101,7 @@ with try_import() as openai_imports_successful:
 
 with try_import() as google_imports_successful:
     from google.auth.exceptions import (
+        ReauthFailError as GoogleAuthReauthFailError,
         RefreshError as GoogleAuthRefreshError,
         TransportError as GoogleAuthTransportError,
     )
@@ -2224,6 +2225,7 @@ async def test_google_image_generation_transport_error(
         pytest.param('transport', ModelConnectionError, id='transport'),
         pytest.param('refresh-retryable', ModelConnectionError, id='refresh-retryable'),
         pytest.param('refresh', ModelAuthenticationError, id='refresh'),
+        pytest.param('reauth', ModelAuthenticationError, id='reauth'),
     ],
 )
 async def test_google_image_generation_credential_refresh_error_is_wrapped(
@@ -2241,6 +2243,8 @@ async def test_google_image_generation_credential_refresh_error_is_wrapped(
         refresh_error = GoogleAuthTransportError('token endpoint unreachable')
     elif error_kind == 'refresh-retryable':
         refresh_error = GoogleAuthRefreshError('token endpoint unreachable', retryable=True)
+    elif error_kind == 'reauth':
+        refresh_error = GoogleAuthReauthFailError('run `gcloud auth application-default login`')
     else:
         refresh_error = GoogleAuthRefreshError('missing token file')
 

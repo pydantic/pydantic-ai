@@ -269,7 +269,11 @@ class GoogleImageGenerationModel(ImageGenerationModel):
         except (GoogleAuthTransportError, GoogleAuthRefreshError) as e:
             # `google.genai` refreshes credentials before sending, so a failed refresh surfaces as google-auth's
             # own error, not an `APIError` or an httpx transport error (#17379).
-            raise google_credential_error(self.model_name, e) from e
+            raise google_credential_error(
+                self.model_name,
+                e,
+                permanent=isinstance(e, GoogleAuthRefreshError) and not e.retryable,  # pyright: ignore[reportUnknownMemberType]
+            ) from e
 
         return self._map_response(prompt, response)
 

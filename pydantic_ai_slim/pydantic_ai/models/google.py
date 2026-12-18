@@ -482,9 +482,13 @@ def _map_api_error(
         return _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout)
     if isinstance(e, (GoogleAuthTransportError, GoogleAuthRefreshError)):
         # `google.genai` refreshes credentials before sending, so a failed refresh surfaces as google-auth's
-        # own error, not an `APIError` or an httpx transport error. Like Bedrock's credential refresh, it is a
-        # connection failure (#17379).
-        return _model_errors.google_credential_error(model_name, e)
+        # own error, not an `APIError` or an httpx transport error. See `google_credential_error` for the
+        # transient/permanent split (#17379).
+        return _model_errors.google_credential_error(
+            model_name,
+            e,
+            permanent=isinstance(e, GoogleAuthRefreshError) and not e.retryable,  # pyright: ignore[reportUnknownMemberType]
+        )
     if (status_code := e.code) >= 400:
         headers = dict(e.response.headers) if e.response is not None else None  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
         # An error chunk inside a stream comes with the stream's own 200 response; its `code` is the error's status.
