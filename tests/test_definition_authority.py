@@ -1191,7 +1191,9 @@ async def test_lowering_a_per_step_dynamic_capability_gates_the_tools_it_returns
         ['load_capability', DOCS_GATE],
         ['load_capability', DOCS_GATE],
     ]
-    [statement] = statements(result.all_messages())
+    # The lowered capability's catalog entry, stated as data from the start, then its loaded block.
+    entry, statement = statements(result.all_messages())
+    assert entry.id.name is not None and entry.id.name.startswith('deferred_description')
     assert statement.authority == 'none'
     assert json.loads(statement.content or '') == {
         'gate_tool': DOCS_GATE,
