@@ -5165,7 +5165,7 @@ def test_from_schema_strict():
 
 
 def test_from_schema_accepts_tool_options():
-    """Each `Tool.__init__` option `from_schema` accepts lands on the constructed tool.
+    """Each `Tool.__init__` option `from_schema` accepts, besides `strict`, lands on the constructed tool.
 
     Not a VCR test: it pins the attributes `from_schema` forwards, before any provider request.
     """
@@ -5226,7 +5226,7 @@ def test_from_schema_accepts_tool_options():
 
 
 def test_from_schema_signature_matches_init():
-    """`Tool.from_schema` and `Tool.__init__` accept the same options.
+    """`Tool.from_schema` and `Tool.__init__` accept the same options, with the same defaults.
 
     Not a VCR test: it compares the two signatures and makes no provider request.
     """
@@ -5242,6 +5242,11 @@ def test_from_schema_signature_matches_init():
     # from_schema takes the raw schema instead of generating one.
     from_schema_only = {'json_schema'}
     assert from_schema_params == (init_params - generated_schema_only) | from_schema_only
+
+    # `from_schema` requires `name` and `description`, and defaults `takes_ctx` to `False`.
+    for param in sorted((from_schema_params & init_params) - {'name', 'description', 'takes_ctx'}):
+        from_schema_default = inspect.signature(Tool.from_schema).parameters[param].default
+        assert from_schema_default == inspect.signature(Tool.__init__).parameters[param].default, param
 
 
 def test_args_validator_with_prepare():

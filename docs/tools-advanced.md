@@ -187,7 +187,7 @@ print(result.output)
 
 Pydantic AI does not validate tool arguments here; it passes them as keyword arguments.
 
-`Tool.from_schema` also accepts the tool options available on [`Tool`][pydantic_ai.tools.Tool], such as `strict`, `max_retries`, `prepare`, `requires_approval`, `metadata`, `timeout`, `defer_loading`, `tool_kind`, `annotations`, `durable`, `ui_visibility`, and `include_return_schema`. The options that only make sense when the schema is generated from the function itself — `docstring_format`, `require_parameter_descriptions`, and `schema_generator` — are not applicable here.
+`Tool.from_schema` also accepts the tool options available on [`Tool`][pydantic_ai.tools.Tool], such as `strict`, `max_retries`, `prepare`, `requires_approval`, `metadata`, `timeout`, `defer_loading`, `tool_kind`, `annotations`, `durable`, `ui_visibility`, and `include_return_schema`. The options that only make sense when the schema is generated from the function itself — `docstring_format`, `require_parameter_descriptions`, `schema_generator`, and `function_schema` — are not applicable here.
 
 ## Strict Mode {#strict-mode}
 
