@@ -38,8 +38,6 @@ from .._run_context import AgentDepsT, RunContext
 from .._usage_reservations import ToolCallReservation, reserved_tool_calls
 from .._utils import is_str_dict
 from ..exceptions import (
-    ApprovalRequired,
-    CallDeferred,
     ModelRetry,
     ToolFailed,
     ToolFailedError,
@@ -272,9 +270,8 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         Its own validation, hooks, approval and span apply, under its own name, definition and arguments, and the
         call goes through `toolset`, which offered the bridge, so every wrapper toolset handles it too. The
         nested manager shares the step's record of failed and successful tools, so its retries count under its own
-        name. A deferral only a `HandleDeferredToolCalls` handler resolves, which sees the server's tool; with none,
-        the run fails with a `UserError` rather than deferring the bridge tool, whose approval would cover whichever
-        tool the model named. The arguments aren't coerced: the model's `args_json` is parsed, and the tool
+        name. Unresolved deferrals reach the graph, which presents the server call for approval while retaining
+        the bridge in history. The arguments aren't coerced: the model's `args_json` is parsed, and the tool
         validates the rest.
         """
         from ..tool_manager import ToolManager  # the tool manager folds and dispatches bridges
@@ -298,12 +295,9 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         reservation = _reserve_inner_call(ctx, call)
         try:
             with reservation.running(call) if reservation is not None else nullcontext():
-                result = await manager.handle_call(call)
-        except (ApprovalRequired, CallDeferred) as exc:
-            raise UserError(
-                f'Tool {tool_name!r} of the MCP server {self.server!r} needs `{type(exc).__name__}`, and no '
-                '`HandleDeferredToolCalls` handler resolved it. Add a handler, or leave the tool out with `allowed_tools`.'
-            ) from exc
+                result = await manager.handle_call(
+                    call, approved=ctx.tool_call_approved, metadata=ctx.tool_call_metadata
+                )
         except ToolRetryError as exc:
             retry = exc.tool_retry
             assert isinstance(retry, ToolReturnPart), 'a retry of a tool call answers it'

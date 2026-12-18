@@ -1065,7 +1065,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 # A `person_only` call never takes a remembered decision.
                 results.metadata[call.tool_call_id] = approval_metadata('person')
                 await self._update_status(turn, call.tool_call_id, 'in_progress')
-        return results
+        return requests.build_results(approvals=results.approvals, metadata=results.metadata)
 
     async def _update_status(self, turn: _TurnState, tool_call_id: str, status: schema.ToolCallStatus) -> None:
         """Move an announced tool call to `pending` or `in_progress` directly.

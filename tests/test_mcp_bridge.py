@@ -503,10 +503,56 @@ async def test_the_server_lists_its_own_tools_which_fold_into_the_bridge():
     assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_46b42b42_tool']] * 2
 
 
+@pytest.mark.parametrize('change', ['target', 'arguments', 'invocation', 'missing'])
+async def test_bridge_approval_cannot_transfer(change: str):
+    agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval))
+    pending = await agent.run('hi', output_type=[str, DeferredToolRequests])
+    assert isinstance(pending.output, DeferredToolRequests)
+    results = pending.output.build_results(approve_all=True)
+    history = pending.all_messages()
+    response = history[-1]
+    assert isinstance(response, ModelResponse)
+    (call,) = response.tool_calls
+    if change == 'missing':
+        results = DeferredToolResults(approvals={'call': True})
+    elif change == 'invocation':
+        history[-1] = replace(response, run_id='another-run')
+    else:
+        args = dict(call.args_as_dict())
+        if change == 'target':
+            args['tool_name'] = 'other'
+        else:
+            args['args_json'] = '{"a":10,"b":2}'
+        history[-1] = replace(response, parts=[replace(call, args=args)])
+    with pytest.raises(UserError, match='Approval does not match'):
+        await agent.run(message_history=history, deferred_tool_results=results)
+
+
 async def test_an_approval_nothing_resolves_fails_the_run_rather_than_running_the_tool():
     agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval))
-    with pytest.raises(UserError, match="Tool 'add' of the MCP server 'docs' needs `ApprovalRequired`"):
+    with pytest.raises(UserError, match='`DeferredToolRequests` is not among output types'):
         await agent.run('hi')
+
+
+@pytest.mark.parametrize('approved', [True, False])
+@pytest.mark.parametrize('wildcard', [True, False])
+async def test_deferred_bridge_approval(approved: bool, wildcard: bool):
+    agent, _ = bridged_run(
+        Permissions(rules=[PermissionRule('ask')]) if wildcard else PrepareTools(mark_add_as_needing_approval)
+    )
+    pending = await agent.run('hi', output_type=[str, DeferredToolRequests])
+    requests = pending.output
+    assert isinstance(requests, DeferredToolRequests)
+    (call,) = requests.approvals
+    assert (call.tool_name, call.args, call.tool_call_id) == ('add', {'a': 1, 'b': 2}, 'call')
+    assert requests.validated_args == {'call': {'a': 1, 'b': 2}}
+    resumed = await agent.run(
+        message_history=pending.all_messages(),
+        deferred_tool_results=requests.build_results(approvals={'call': approved}),
+    )
+    (answer,) = tool_returns(resumed.all_messages())
+    assert answer.tool_name == 'call_mcp_46b42b42_tool'
+    assert answer.content == (3 if approved else 'The tool call was denied.')
 
 
 async def test_a_callable_local_tool_runs_through_the_bridge():
@@ -1278,7 +1324,7 @@ async def test_a_prepare_tools_hook_deciding_from_the_other_tools_alters_the_ser
 
     agent, received = bridged_run(PrepareTools(describe_add_beside_add_checked))
     agent.tool_plain(add_checked)
-    with pytest.raises(UserError, match="Tool 'add' of the MCP server 'docs' needs `ApprovalRequired`"):
+    with pytest.raises(UserError, match='`DeferredToolRequests` is not among output types'):
         await agent.run('hi')
 
     sent = ' '.join(last_request_texts(received.messages[0]))

@@ -26,6 +26,8 @@ from .exceptions import ModelRetry, ToolFailed, UserError
 # TODO(v3): remove `RetryPromptPart`
 from .messages import RetryPromptPart, ToolCallPart, ToolReturn  # pyright: ignore[reportDeprecated]
 
+BRIDGE_APPROVAL = 'pydantic_ai.mcp_invocation'
+
 DeferredToolKind: TypeAlias = Literal['approval', 'question', 'external']
 """What a deferred tool call waits for.
 
@@ -146,8 +148,12 @@ class DeferredToolRequests:
             for tool_call_id in approval_ids - set(approvals):
                 approvals[tool_call_id] = ToolApproved()
 
+        result_metadata = dict(metadata or {})
+        for call_id in approvals:
+            if binding := self.metadata.get(call_id, {}).get(BRIDGE_APPROVAL):
+                result_metadata[call_id] = {**result_metadata.get(call_id, {}), BRIDGE_APPROVAL: binding}
         return DeferredToolResults(
-            approvals=approvals, calls=calls, metadata=metadata or {}, answered_by=answered_by or {}
+            approvals=approvals, calls=calls, metadata=result_metadata, answered_by=answered_by or {}
         )
 
     def remaining(self, results: DeferredToolResults) -> DeferredToolRequests | None:
