@@ -4958,10 +4958,13 @@ turns compaction dropped or prior decisions from any repository. It searches a f
 the first build can take many minutes, and until it finishes, search covers the
 current conversation and the saved sessions in the same repository (including verified linked and
 removed worktrees) or directory outside Git. A build that is cut short, by quitting for example,
-resumes where it stopped the next time Pax starts. While **Conversation
+resumes where it stopped the next time Pax starts. The index needs a Python whose SQLite has FTS5;
+without it, search keeps covering only this repository's sessions. Deleting a session and
+`pax sessions prune` remove what they delete from the index too. While **Conversation
 search** (`conversation_search`, saved as `session_recall`; on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
-`/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
+`/plugins configure coder` searches sessions held with any model (every saved session once the index
+is built, and the repository's until then), and `false` turns recall off.
 Pax sends every tool, MCP tool, and output tool that leaves `strict` unset with strict mode off,
 whatever the provider, and relies on argument repair and retries instead. A tool that sets `strict`
 keeps it (on Gemini, whose mode is request-wide, only while no tool is non-strict), and a `NativeOutput` schema keeps the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`

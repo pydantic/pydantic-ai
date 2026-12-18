@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,6 +17,7 @@ import anyio
 from anyio import to_thread
 
 from pydantic_ai.capabilities import AgentCapability, Capability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai_harness._history_bm25 import Bm25Params
 from pydantic_ai_harness.conversation_search import (
@@ -71,6 +72,9 @@ _INDEX_RETRY_SECONDS = 60.0
 _INDEX_OVERFETCH = 3
 """How many times `limit` matches to ask the index for when some conversations are filtered out after ranking,
 and how many times more to ask for again while too few of them are allowed."""
+
+_INDEX_FETCH_ROUNDS = 4
+"""Most requests one filtered search makes to the index before returning the allowed matches it has."""
 
 _WARMUP_QUERY = 'index'
 """Any word: a search with `limit=0` only brings the index up to date."""
@@ -423,17 +427,22 @@ _INDEXES: dict[Path, SearchIndex] = {}
 
 
 def search_index(store: object) -> SearchIndex | None:
-    """The search index of Pax's `sessions.db` step store, or `None` for any other store."""
+    """The search index of Pax's `sessions.db` step store, or `None` for any other store or a SQLite without FTS5."""
     if not isinstance(store, SessionStepStore) or store.search_database is None:
         return None
     database = store.search_database.resolve()
     if (index := _INDEXES.get(database)) is None:
-        index = _INDEXES[database] = SearchIndex(database)
+        try:
+            index = SearchIndex(database)
+        except UserError:
+            # This Python's SQLite lacks FTS5, so recall keeps scanning the repository's sessions.
+            return None
+        _INDEXES[database] = index
     return index
 
 
 @contextmanager
-def _build_lock(database: Path) -> Iterator[bool]:
+def _build_lock(database: Path) -> Generator[bool]:
     """Hold the lock file beside `database` without waiting, yielding whether this process got it."""
     if sys.platform == 'win32':  # pragma: no cover -- `fcntl` is POSIX only; Windows builds without the lock.
         yield True
@@ -457,7 +466,7 @@ class IndexedHistorySource:
 
     `allowed` returns the conversations a match may come from, or `None` for any; the index ranks every
     conversation, so matches outside it are dropped after ranking, and the index is asked for more until
-    `limit` allowed matches are found or it has no more.
+    `limit` allowed matches are found, it has no more, or `_INDEX_FETCH_ROUNDS` requests were made.
     """
 
     def __init__(
@@ -496,15 +505,17 @@ class IndexedHistorySource:
                 query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
             )
         fetch = limit * _INDEX_OVERFETCH
-        while True:
+        kept: list[HistoryMatch] = []
+        for _ in range(_INDEX_FETCH_ROUNDS):
             matches = await self._index.source.search(
                 query, conversation_id=conversation_id, run_id=run_id, limit=fetch, context_lines=context_lines
             )
             kept = [match for match in matches if match.conversation_id in allowed]
             # Fewer matches than asked for means the index has no more.
             if len(kept) >= limit or len(matches) < fetch:
-                return kept[:limit]
+                break
             fetch *= _INDEX_OVERFETCH
+        return kept[:limit]
 
 
 async def _scan(

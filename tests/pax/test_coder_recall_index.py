@@ -6,7 +6,7 @@ Not VCR tests: the behavior is local SQLite index upkeep and which saved session
 from __future__ import annotations
 
 import fcntl
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -50,12 +50,17 @@ async def _built(index: SearchIndex) -> None:
 
 
 async def _save(
-    store: SqliteSessionStore, steps: SessionStepStore, conversation_id: str, workspace: Path, **summary: object
+    store: SqliteSessionStore,
+    steps: SessionStepStore,
+    conversation_id: str,
+    workspace: Path,
+    *,
+    model: str | None = None,
 ) -> None:
     messages = _exchange(f'garnet-{conversation_id}', 'ok')
     await store.save(
-        summary=ConversationSummary(id=conversation_id, workspace=str(workspace), **summary), messages=messages
-    )  # pyright: ignore[reportArgumentType]
+        summary=ConversationSummary(id=conversation_id, workspace=str(workspace), model=model), messages=messages
+    )
     await _record_step_run(steps, run_id=f'run-{conversation_id}', conversation_id=conversation_id, messages=messages)
 
 
@@ -111,7 +116,7 @@ async def test_the_index_is_left_to_the_process_holding_its_lock(
     build_lock = coder_recall._build_lock  # pyright: ignore[reportPrivateUsage]
 
     @contextmanager
-    def watched(database: Path) -> Iterator[bool]:
+    def watched(database: Path) -> Generator[bool]:
         with build_lock(database) as held:
             if not held:
                 turned_away.set()
@@ -209,7 +214,7 @@ async def test_coder_builds_the_index_while_the_session_runs(tmp_path: Path) -> 
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await index.wait()
     assert index.ready
-    await plugin.on_session_end(SessionEnd(reason='quit'))
+    await plugin.on_session_end(SessionEnd(reason='exit'))
 
     off = _coder_host(
         workspace=tmp_path,
@@ -250,12 +255,12 @@ async def test_ending_one_session_leaves_the_build_to_the_others(
         await started.wait()
 
     # The second session still uses the index, so the first ending does not cancel the build.
-    await first.on_session_end(SessionEnd(reason='quit'))
+    await first.on_session_end(SessionEnd(reason='exit'))
     release.set()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await index.wait()
     assert index.ready
-    await second.on_session_end(SessionEnd(reason='quit'))
+    await second.on_session_end(SessionEnd(reason='exit'))
 
 
 async def test_the_last_owner_ending_cancels_the_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -300,7 +305,7 @@ async def test_filtered_recall_asks_the_index_for_more_until_enough_are_allowed(
         asked.append(limit)
         return ranked[:limit]
 
-    index.source.search = ranked_search  # pyright: ignore[reportAttributeAccessIssue]
+    index.source.search = ranked_search
     allowed: set[str] = {'shown'}
 
     async def allowed_conversations() -> set[str]:
@@ -321,6 +326,31 @@ async def test_filtered_recall_asks_the_index_for_more_until_enough_are_allowed(
     allowed = {'absent'}
     assert await found(1) == []
     assert asked == [3, 9, 27]
+    # However many disallowed matches rank first, the index is asked at most four times.
+    allowed = {'shown'}
+    ranked = [
+        *(HistoryMatch(messages=[], conversation_id=f'hidden-{n}', run_id=f'run-hidden-{n}') for n in range(200)),
+        HistoryMatch(messages=[], conversation_id='shown', run_id='run-shown'),
+    ]
+    assert await found(1) == []
+    assert asked == [3, 9, 27, 81]
+
+
+async def test_recall_scans_when_sqlite_lacks_fts5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._FTS5_AVAILABLE', False)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    repo = _init_repo(tmp_path / 'repo')
+    await _save(store, steps, 'here', repo)
+    assert search_index(steps) is None
+    assert isinstance(conversation_source(steps), SnapshotHistorySource)
+
+    host = _coder_host(workspace=repo, conversation_id='current', steps=steps, sessions=_StoreCatalog(store))
+    plugin = CoderPlugin[None].from_host(host)
+    await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+    scanned, _ = await _run_search(host=host, query='garnet')
+    assert 'garnet-here' in scanned
+    await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
 async def test_conversation_scope_uses_the_index_once_built(tmp_path: Path) -> None:
