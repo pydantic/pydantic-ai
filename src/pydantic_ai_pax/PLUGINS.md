@@ -273,10 +273,14 @@ Where a server is configured only caps its `authority`, and never raises it. You
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
 field means `"operator"`. A server from a project file is capped at what
 [folder trust](docs/reference.md#folder-trust) gives that folder's files: `"none"`
-in an untrusted or undecided folder, `"operator"` in a trusted one. Outside a Git
-repository, a file Pax finds in a folder above the session's is also capped at that
-folder's own decision, so trusting a subfolder doesn't extend to it. Omitted, it has
-as much as that allows. Accepting a file with `/mcp trust accept` lets its servers
+in an untrusted or undecided folder, `"operator"` in a trusted one. For `.mcp.json` and
+`.pax/mcp_servers.json` (including the `.clai` fallback) from the session folder
+up to the repository root, Pax uses the session
+folder's trust level, even when a `/workspace` conversation runs in a sandbox.
+Outside a Git repository, a file Pax finds in a parent
+folder is also capped by that folder's own trust decision. Trusting a subfolder
+doesn't extend trust to its parents. If you omit `authority`, the server gets the
+maximum its folder allows. Accepting a file with `/mcp trust accept` lets its servers
 run; it doesn't raise the cap. A server that asks for more than its folder allows
 is capped, and Pax prints a line naming the server, the level it asked for and the
 level it got.
