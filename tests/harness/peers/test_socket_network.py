@@ -221,6 +221,14 @@ class TestLocalSocketPeerNetwork:
                 with pytest.raises(LookupError):
                     await alice.send(recipient, 'hi', key='k')
 
+    async def test_a_symlinked_recipient_socket_is_not_followed(
+        self, network: LocalSocketPeerNetwork, group: Path
+    ) -> None:
+        async with network.join(handle='alice') as alice:
+            (group / f'{OTHER_ID}.sock').symlink_to(sockets(group)[0])
+            with pytest.raises(LookupError, match='No peer'):
+                await alice.send(OTHER_ID, 'hi', key='k')
+
     async def test_full_and_oversized_messages_are_refused_like_in_memory(self, group: Path) -> None:
         network = LocalSocketPeerNetwork(group, max_message_bytes=4)
         inbox = LocalPeerInbox(max_pending=1, max_message_bytes=4)
@@ -372,7 +380,7 @@ class TestLocalSocketPeerNetwork:
         async with LocalSocketPeerNetwork(fresh).join(handle='alice'):
             assert stat.S_IMODE(fresh.lstat().st_mode) == 0o700
 
-    @pytest.mark.parametrize('mode', [0o750, 0o705, 0o777])
+    @pytest.mark.parametrize('mode', [0o750, 0o705, 0o777, 0o500, 0o600, 0o100, 0o300])
     async def test_a_directory_others_can_open_is_refused(self, group: Path, mode: int) -> None:
         group.chmod(mode)
         with pytest.raises(UserError, match='0700'):
@@ -450,15 +458,22 @@ class TestStaleRegistrations:
             assert await alice.peers() == []
             assert len(names(group)) == 3 and not any(name.startswith(DEAD_ID) for name in names(group))
 
-    async def test_an_unreadable_record_is_skipped(
-        self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        write_record(group, DEAD_ID)
+    async def test_an_unreadable_record_is_skipped(self, network: LocalSocketPeerNetwork, group: Path) -> None:
+        write_record(group, DEAD_ID, mode=0o000)
+        async with network.join(handle='alice') as alice:
+            assert await alice.peers() == []
 
-        def unreadable(self: Path) -> bytes:
-            raise PermissionError
+    async def test_a_fifo_record_is_skipped(self, network: LocalSocketPeerNetwork, group: Path) -> None:
+        os.mkfifo(group / f'{DEAD_ID}.json', 0o600)
+        bind_stale(group, DEAD_ID)
+        async with network.join(handle='alice') as alice:
+            assert await alice.peers() == []
 
-        monkeypatch.setattr(Path, 'read_bytes', unreadable)
+    async def test_a_huge_record_is_skipped(self, network: LocalSocketPeerNetwork, group: Path) -> None:
+        descriptor = os.open(group / f'{DEAD_ID}.json', os.O_CREAT | os.O_WRONLY, 0o600)
+        os.ftruncate(descriptor, 1 << 40)
+        os.close(descriptor)
+        bind_stale(group, DEAD_ID)
         async with network.join(handle='alice') as alice:
             assert await alice.peers() == []
 
@@ -552,15 +567,29 @@ class TestServer:
             assert await inbox.pending() == []
 
     async def test_a_sender_whose_process_is_gone_is_refused(
-        self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
+        self, network: LocalSocketPeerNetwork, group: Path
     ) -> None:
         write_record(group, DEAD_ID)
-
-        def kill(pid: int, signal: int) -> None:
-            raise ProcessLookupError
-
-        monkeypatch.setattr('pydantic_ai_harness.peers._socket.os.kill', kill)
         # A listening socket that answers nothing valid keeps the listing from removing the registration.
+        async with serve_raw(group, DEAD_ID, b'garbage'), self.member(network, group) as (path, _, bob_id):
+            reply = json.loads(await request(path, send_frame(peer_message(bob_id, DEAD_ID))))
+            assert reply['delivery']['reason'] == 'unknown sender'
+
+    async def test_a_sender_answering_as_another_instance_is_refused(
+        self, network: LocalSocketPeerNetwork, group: Path
+    ) -> None:
+        reply_frame = json.dumps({'op': 'hello_reply', 'instance': 'other', 'info': {'id': DEAD_ID, 'handle': 'x'}})
+        async with (
+            serve_raw(group, DEAD_ID, reply_frame.encode()),
+            self.member(network, group) as (path, inbox, bob_id),
+        ):
+            write_record(group, DEAD_ID, instance='registered')
+            reply = json.loads(await request(path, send_frame(peer_message(bob_id, DEAD_ID))))
+            assert reply['delivery']['reason'] == 'unknown sender'
+            assert await inbox.pending() == []
+
+    async def test_a_sender_with_an_unusable_pid_is_refused(self, network: LocalSocketPeerNetwork, group: Path) -> None:
+        write_record(group, DEAD_ID, pid=2**70)
         async with serve_raw(group, DEAD_ID, b'garbage'), self.member(network, group) as (path, _, bob_id):
             reply = json.loads(await request(path, send_frame(peer_message(bob_id, DEAD_ID))))
             assert reply['delivery']['reason'] == 'unknown sender'

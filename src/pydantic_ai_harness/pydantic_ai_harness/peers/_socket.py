@@ -144,15 +144,28 @@ def peer_uid(connection: socket.socket) -> int | None:
     return uid_value
 
 
+_MAX_RECORD_BYTES = 4_096
+"""Bound on a registration file: join caps handle, workspace and title at 512 bytes in total."""
+
+
 def read_registration(record_path: Path, directory: Path) -> tuple[Record, int, int] | None:
     """A private record, with its inode and its private socket's inode; a record with no socket is removed."""
     try:
-        record_info = record_path.lstat()
+        descriptor = os.open(record_path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+    except OSError:
+        return None
+    try:
+        record_info = os.fstat(descriptor)
         if not stat.S_ISREG(record_info.st_mode) or record_info.st_uid != os.geteuid() or record_info.st_mode & 0o077:
             return None
-        record = RECORD.validate_json(record_path.read_bytes())
+        data = os.read(descriptor, _MAX_RECORD_BYTES + 1)
+        if len(data) > _MAX_RECORD_BYTES:
+            return None
+        record = RECORD.validate_json(data)
     except (OSError, ValidationError):  # A record that vanished or cannot be read is not a member.
         return None
+    finally:
+        os.close(descriptor)
     if not _ID.fullmatch(record.id):
         return None
     socket_path = directory / f'{record.id}.sock'
@@ -195,20 +208,11 @@ async def probe_record(record_path: Path, directory: Path, ping: Ping) -> HelloR
     return reply
 
 
-def live_sender(directory: Path, sender_id: str) -> Record | None:
-    """The registration of a member whose process is running, found without contacting it."""
+async def live_sender(directory: Path, sender_id: str, ping: Ping) -> HelloReply | None:
+    """The live member a registration names, verified by its socket answering as the registered instance."""
     if not _ID.fullmatch(sender_id):
         return None
-    found = read_registration(directory / f'{sender_id}.json', directory)
-    if found is None:
-        return None
-    try:
-        os.kill(found[0].pid, 0)
-    except ProcessLookupError:
-        return None
-    except PermissionError:  # pragma: no cover
-        return None
-    return found[0]
+    return await probe_record(directory / f'{sender_id}.json', directory, ping)
 
 
 def secure_socket(path: Path) -> int:
@@ -223,7 +227,7 @@ def prepare_directory(directory: Path) -> None:
     with suppress(FileExistsError):  # Not a directory: the check below reports it.
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise UserError(f'Peer directory {directory} must be a directory only this user can access (mode 0700).')
 
 
@@ -295,7 +299,7 @@ class _Member:
         if not isinstance(frame, Send):
             return Error(error='unsupported', message='Unsupported request.')
         message = frame.message
-        sender = await run_sync(live_sender, self.directory, message.sender.id)
+        sender = await live_sender(self.directory, message.sender.id, self.transport.ping)
         reason = (
             'not a recipient'
             if message.recipient != self.record.id or self.closed
@@ -314,7 +318,9 @@ class _Member:
                     pending=len(await self.inbox.pending()),
                 )
             )
-        trusted = replace(message, sender=PeerSender(id=sender.id, handle=sender.handle, workspace=sender.workspace))
+        trusted = replace(
+            message, sender=PeerSender(id=sender.info.id, handle=sender.info.handle, workspace=sender.info.workspace)
+        )
         return SendReply(delivery=await self.inbox.receive(trusted))
 
 
@@ -339,6 +345,17 @@ class _Connection(PeerConnection):
         if not _ID.fullmatch(recipient):
             raise LookupError(f'No peer {recipient!r}.')
         path = self.member.directory / f'{recipient}.sock'
+        try:
+            socket_info = path.lstat()
+        except OSError:
+            socket_info = None
+        if (
+            socket_info is None
+            or not stat.S_ISSOCK(socket_info.st_mode)
+            or socket_info.st_uid != os.geteuid()
+            or socket_info.st_mode & 0o077
+        ):
+            raise LookupError(f'No peer {recipient!r}.')
         message = PeerMessage(
             id=uuid5(NAMESPACE_URL, f'{self.member.record.id}/{key}').hex,
             sender=PeerSender(
