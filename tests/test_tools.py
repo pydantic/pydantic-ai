@@ -5165,7 +5165,7 @@ def test_from_schema_strict():
 
 
 def test_from_schema_accepts_tool_options():
-    """Each `Tool.__init__` option `from_schema` accepts, besides `strict`, lands on the constructed tool.
+    """Each `Tool.__init__` option `from_schema` gained, besides `strict`, lands on the constructed tool.
 
     Not a VCR test: it pins the attributes `from_schema` forwards, before any provider request.
     """
