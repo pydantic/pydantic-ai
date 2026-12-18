@@ -762,7 +762,7 @@ class _AttemptBaseline:
             introduced_tool_names=set(parameters.introduced_tool_names),
             deferred_capability_ids=set(parameters.deferred_capability_ids),
             output_tools=[copy_tools(tool) for tool in parameters.output_tools],
-            instruction_parts=_copy_container(parameters.instruction_parts),
+            instruction_parts=_copy_instruction_parts(parameters.instruction_parts),
         )
 
 
@@ -977,6 +977,11 @@ def _copy_container(value: T) -> T:
         # A subclass, or a set, whose items are hashable and so not edited in place: a copy of the same type.
         return cast(T, copy(value))  # pyright: ignore[reportUnknownArgumentType]
     return value
+
+
+def _copy_instruction_parts(parts: list[_messages.InstructionPart] | None) -> list[_messages.InstructionPart] | None:
+    """Copies of `parts`, so a hook editing one in place for an attempt changes neither the recording nor another attempt."""
+    return None if parts is None else [copy(part) for part in parts]
 
 
 @dataclasses.dataclass
@@ -1216,7 +1221,7 @@ class _AttemptCompaction:
         ):
             recording.record_compacted(self.sent)
             request_context.model_request_parameters = replace(
-                parameters, instruction_parts=_copy_container(recording.sent)
+                parameters, instruction_parts=_copy_instruction_parts(recording.sent)
             )
 
     def raise_error(self) -> None:
@@ -5604,7 +5609,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # them in place for one attempt doesn't change the next attempt's.
             request_context.model_request_parameters = withhold_unowned_toolset_ids(
                 replace(
-                    request_context.model_request_parameters, instruction_parts=_copy_container(recording.sent or [])
+                    request_context.model_request_parameters,
+                    instruction_parts=_copy_instruction_parts(recording.sent or []),
                 ),
                 resolved,
             )

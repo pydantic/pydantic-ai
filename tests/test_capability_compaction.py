@@ -2610,6 +2610,29 @@ async def test_a_compacting_request_a_hook_changed_the_instructions_of_stays_in_
     assert baselines(history) == snapshot([(2, ['STATUS=v2'])])
 
 
+async def test_a_compacting_request_keeps_a_prepare_hooks_in_place_redaction_of_its_instructions():
+    """A `prepare_model_request` hook that redacts an instruction part in place redacts it on the compacted request too.
+
+    The hook edits the attempt's own copy of the part, so the compaction sees the change and keeps the hook's parts.
+    """
+    instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def redact(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        for part in request_context.model_request_parameters.instruction_parts or []:
+            if 'STATUS' in part.content:
+                part.content = '[redacted]'
+        return request_context
+
+    await run_status_turns(FunctionModel(respond, model_name='primary'), Hooks[None](prepare_model_request=redact))
+
+    assert len(instructions) == 4
+    assert not any('STATUS' in (text or '') for text in instructions)
+
+
 @dataclass
 class KeepFromLastLoad(AbstractCapability[None]):
     """Summarizes everything before the latest `load_capability` call, keeping the load and what follows it."""
