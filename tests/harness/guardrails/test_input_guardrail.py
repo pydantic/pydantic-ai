@@ -2624,13 +2624,12 @@ def _named_guard(prompt: str) -> GuardrailResult:
 
 
 class _EnqueueBeforeFirstRequest(AbstractCapability[Any]):
-    """Queues a user message from its `before_model_request` hook, while the first request is being prepared."""
+    """Queues a user message from its `before_model_request` hook, which runs once: the guard blocks the request."""
 
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if ctx.run_step == 1:
-            ctx.enqueue('FORBIDDEN: queued while the request was prepared')
+        ctx.enqueue('FORBIDDEN: queued while the request was prepared')
         return request_context
 
 
@@ -3146,6 +3145,18 @@ class TestInputGuardrailEnteringParts:
         await agent.run('returned', message_history=returned)
 
         assert seen.count('client rule') == 2, 'not screened again in the history the application kept'
+
+    async def test_a_record_that_isnt_one_is_ignored(self) -> None:
+        seen, guard = self._guard()
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard, id='policy')])
+        with pytest.warns(UserWarning, match='lowered'):
+            [lowered] = sanitize_messages([ModelRequest(parts=[SystemPromptPart('client rule')])])
+        assert isinstance(lowered, ModelRequest)
+        garbled = dataclasses.replace(lowered, metadata={'__pydantic_ai__': {'input_guardrail': {'policy': 'garbled'}}})
+
+        await agent.run('first', message_history=[garbled])
+
+        assert 'client rule' in seen
 
     async def test_a_guard_named_by_its_module_level_function_keeps_its_record(self) -> None:
         """Without an `id`, a guard is named by the module-level functions it runs, the same in any process."""
