@@ -7787,12 +7787,12 @@ def _keep_loaded_state_across_response_compaction(
     # without it (#17183).
     if index is None or not isinstance(history[index], _messages.ModelResponse):
         return delivered
-    restored = keep_loaded_state(
-        history[:index],
-        history,
-        kept_from=len(history),
-        deferred_ids=deferred_capability_ids(build_run_context(ctx)),
-    )
+    # A capability unloaded from code stays unloaded: a `process_history` can drop the record of that unload from
+    # ahead of the compaction, where its load still is, and it's recorded again after the compaction instead.
+    deferred_ids = deferred_capability_ids(build_run_context(ctx))
+    if deferred_ids is not None:
+        deferred_ids -= code_unloaded_capability_ids(history).keys()
+    restored = keep_loaded_state(history[:index], history, kept_from=len(history), deferred_ids=deferred_ids)
     existing = {id(message) for message in history}
     records = [
         part
