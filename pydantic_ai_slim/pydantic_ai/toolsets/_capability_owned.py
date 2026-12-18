@@ -158,8 +158,8 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
             tool_def.name: ToolsetTool(
                 toolset=self,
                 tool_def=tool_def,
-                # The agent's default, which a refusal of the tool counts against like a refusal of an unknown one.
-                max_retries=1,
+                # The run's tool-retry default, which a refusal of the tool counts against like a refusal of an unknown one.
+                max_retries=ctx.max_retries,
                 args_validator=TOOL_SCHEMA_VALIDATOR,
             )
             for tool_def in tool_defs or ()
