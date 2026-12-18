@@ -1279,7 +1279,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 }
             # What the gated tool validated, or, when the gate call itself was deferred before the tool ran, the
             # arguments validated against the tool's schema.
-            inner_args = self.tool_manager.deferred_inner_args.get(call.tool_call_id)
+            inner_args = self.tool_manager._deferred_inner_args.get(call.tool_call_id)  # pyright: ignore[reportPrivateUsage]
             if inner_args is None:
                 assert self.tool_manager.ctx is not None
                 inner_args = jsonable_validated_args(
@@ -1310,7 +1310,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         """
         binding = self._gate_binding(call)
         supplied = (metadata or {}).get(GATED_APPROVAL)
-        if binding != supplied or (binding is not None and approved.override_args is not None):
+        # An approval built from the request carries its binding, which must match: it can't move to a changed call
+        # or another capability or toolset. One built by ID alone is the application's, as it is for any tool.
+        if (supplied is not None and supplied != binding) or (
+            binding is not None and approved.override_args is not None
+        ):
             raise exceptions.UserError(
                 'Approval does not match this gated tool call. Use the original requests.build_results().'
             )

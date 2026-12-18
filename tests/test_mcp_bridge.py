@@ -290,7 +290,7 @@ async def test_a_bad_bridge_call_asks_the_model_to_retry(tool_name: str, args_js
     executed: list[bool] = []
 
     @server.tool
-    def add(a: int, b: int) -> int:
+    def add(a: int, b: int) -> int:  # pragma: no cover -- a bad call never reaches the server
         executed.append(True)
         return a + b
 
@@ -628,7 +628,16 @@ async def test_approved_bridge_still_waits_for_an_external_result():
     assert [r.content for r in tool_returns(done.all_messages())] == [77]
 
 
-@pytest.mark.parametrize('change', ['target', 'arguments', 'invocation', 'missing'])
+async def test_an_approval_by_id_alone_runs_the_call_as_for_any_tool():
+    agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval))
+    pending = await agent.run('hi', output_type=[str, DeferredToolRequests])
+    resumed = await agent.run(
+        message_history=pending.all_messages(), deferred_tool_results=DeferredToolResults(approvals={'call': True})
+    )
+    assert [part.content for part in tool_returns(resumed.all_messages())] == [3]
+
+
+@pytest.mark.parametrize('change', ['target', 'arguments', 'invocation'])
 async def test_bridge_approval_cannot_transfer(change: str):
     agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval))
     pending = await agent.run('hi', output_type=[str, DeferredToolRequests])
@@ -639,9 +648,7 @@ async def test_bridge_approval_cannot_transfer(change: str):
     response = history[-1]
     assert isinstance(response, ModelResponse)
     (call,) = response.tool_calls
-    if change == 'missing':
-        results = DeferredToolResults(approvals={'call': True})
-    elif change == 'invocation':
+    if change == 'invocation':
         history[-1] = replace(response, run_id='another-run')
     else:
         args = dict(call.args_as_dict())
