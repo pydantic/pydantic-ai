@@ -627,7 +627,7 @@ How a managed child (`task_control`, `forward_usage=True`) is held to the parent
 
 ### Delegates as child workflows
 
-Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal and inline in the parent workflow on DBOS, so a delegate's own durability does nothing. To keep it, run the delegate tool as a child workflow ([Temporal](temporal.md#child-workflows), [DBOS](dbos.md#child-workflows)) with [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata]:
+Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal, where a delegate's own durability does nothing. On DBOS it runs in a `delegate` step, so recovery reuses its result, unless the delegate has its own `DBOSDurability`: then it runs in the parent workflow and records its own steps there. To run a delegate as a workflow of its own, run the delegate tool as a child workflow ([Temporal](temporal.md#child-workflows), [DBOS](dbos.md#child-workflows)) with [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata]:
 
 ```python
 from pydantic_ai import Agent

@@ -19,8 +19,7 @@ from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai.durable_exec._capability_operation import (
     CapabilityMethodDeclaration,
     CapabilityOperationParams,
-    serialized_with_history_processed,
-    split_history_processed,
+    without_history_processed,
 )
 from pydantic_ai.durable_exec._engine_support import without_rejected_computed_fields
 from pydantic_ai.durable_exec._operation import (
@@ -466,18 +465,15 @@ class _CapabilityOperationTransport(_JSONTransport[CapabilityOperationParams, _C
         return (
             _CapabilityOperationWire(
                 arguments=params.arguments,
-                serialized_run_context=serialized_with_history_processed(self._serialize(params.run_context), params),
+                serialized_run_context=self._serialize(params.run_context),
                 model_id=params.model_id,
             ),
             params.run_context.deps,
         )
 
     def from_wire(self, wire: _CapabilityOperationWire, ctx_deps: Any) -> CapabilityOperationParams:
-        serialized_run_context, history_processed = split_history_processed(wire.serialized_run_context)
-        ctx = self._deserialize(serialized_run_context, ctx_deps)
-        return CapabilityOperationParams(
-            ctx, arguments=wire.arguments, model_id=wire.model_id, history_processed=history_processed
-        )
+        ctx = self._deserialize(without_history_processed(wire.serialized_run_context), ctx_deps)
+        return CapabilityOperationParams(ctx, arguments=wire.arguments, model_id=wire.model_id)
 
 
 @dataclass(kw_only=True)

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, Literal, NoReturn, TypeVar
 
 from opentelemetry.trace import Span
+from opentelemetry.util.types import AttributeValue
 from typing_extensions import TypedDict
 
 from pydantic_ai import ModelRetry
@@ -26,7 +27,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness._durable import RetryRequest, raise_retry, retry_as_result
-from pydantic_ai_harness._run_capability import find_run_capability
+from pydantic_ai_harness._run_capability import find_run_capability, recording_ctx
 from pydantic_ai_harness._workspace import in_working_dir, raise_tool_failure
 from pydantic_ai_harness.artifact_scanning._scanner import ArtifactScanResult, record_flagged
 from pydantic_ai_harness.file_system import READ_FILE_KIND
@@ -313,7 +314,7 @@ def scan_memory(
     result = capability.scanner.scan(content, source=f'memory:{name}')
     if not result.flagged:
         return None
-    record_flagged(ctx.tracer, result, artifact='memory', action=action, include_content=ctx.trace_include_content)
+    record_flagged(ctx, capability, result, action=action)
     return result
 
 
@@ -459,10 +460,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
         path = f'{scope}/{name}'
         operation = _operation(ctx, scope, 'write', path, {'content': content, 'file': file, 'old_text': old_text})
         scope_hash = _scope_hash(scope)
-        with ctx.tracer.start_as_current_span(
-            'memory.write', record_exception=False, set_status_on_exception=False
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.write', attributes=_base_attributes(store, scope_hash)
         ) as span:
-            _set_span_base(span, store, scope_hash)
             try:
                 previous_mutation = await store.get_operation(operation)
                 if previous_mutation is not None:
@@ -564,10 +564,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
     async def _read_memory(self, ctx: RunContext[AgentDepsT], file: str) -> str:
         name = normalize_filename(file)
         store, scope = self._resolve_scope(ctx)
-        with ctx.tracer.start_as_current_span(
-            'memory.read', record_exception=False, set_status_on_exception=False
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.read', attributes=_base_attributes(store, _scope_hash(scope))
         ) as span:
-            _set_span_base(span, store, _scope_hash(scope))
             try:
                 memory_file = await store.read(f'{scope}/{name}', max_chars=self._capability.max_memory_size)
                 if memory_file is None:
@@ -605,10 +604,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
         store, scope = self._resolve_scope(ctx)
         path = f'{scope}/{name}'
         operation = _operation(ctx, scope, 'delete', path, {'file': file})
-        with ctx.tracer.start_as_current_span(
-            'memory.delete', record_exception=False, set_status_on_exception=False
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.delete', attributes=_base_attributes(store, _scope_hash(scope))
         ) as span:
-            _set_span_base(span, store, _scope_hash(scope))
             try:
                 previous_mutation = await store.get_operation(operation)
                 if previous_mutation is not None:
@@ -672,10 +670,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
         capability = self._capability
         store, scope = self._resolve_scope(ctx)
         prefix = f'{scope}/'
-        with ctx.tracer.start_as_current_span(
-            'memory.search', record_exception=False, set_status_on_exception=False
+        with recording_ctx(ctx, self._capability).instrumentation.open_span(
+            'memory.search', attributes=_base_attributes(store, _scope_hash(scope))
         ) as span:
-            _set_span_base(span, store, _scope_hash(scope))
             try:
                 if isinstance(store, SearchableMemoryStore):
                     result = await store.search(
@@ -869,18 +866,22 @@ def _scope_hash(scope: str) -> str:
     return hashlib.sha256(scope.encode()).hexdigest()[:16]
 
 
-def _set_span_base(span: Span, store: MemoryStore, scope_hash: str) -> None:
-    if span.is_recording():
-        span.set_attributes({'memory.backend': type(store).__name__, 'memory.scope_hash': scope_hash})
+def _base_attributes(store: MemoryStore, scope_hash: str) -> dict[str, AttributeValue]:
+    return {'pydantic_ai.memory.backend': type(store).__name__, 'pydantic_ai.memory.scope_hash': scope_hash}
 
 
 def _set_span_result(span: Span, outcome: str, **attributes: str | int | bool) -> None:
     if span.is_recording():
         span.set_attributes(
-            {'memory.outcome': outcome, **{f'memory.{key}': value for key, value in attributes.items()}}
+            {
+                'pydantic_ai.memory.outcome': outcome,
+                **{f'pydantic_ai.memory.{key}': value for key, value in attributes.items()},
+            }
         )
 
 
 def _set_span_error(span: Span, exc: Exception) -> None:
     if span.is_recording():
-        span.set_attributes({'memory.outcome': 'error', 'memory.exception_type': type(exc).__name__})
+        span.set_attributes(
+            {'pydantic_ai.memory.outcome': 'error', 'pydantic_ai.memory.exception_type': type(exc).__name__}
+        )
