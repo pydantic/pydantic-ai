@@ -43,6 +43,7 @@ from .messages import (
 
 if TYPE_CHECKING:
     from .tools import DocstringFormat, ObjectJsonSchema
+    from .toolsets.abstract import SchemaValidatorProt
 
 
 __all__ = ('function_schema',)
@@ -55,7 +56,7 @@ class FunctionSchema:
     function: Callable[..., Any]
     name: str
     description: str | None
-    validator: SchemaValidator
+    validator: SchemaValidator | SchemaValidatorProt
     json_schema: ObjectJsonSchema
     takes_ctx: bool
     is_async: bool

@@ -95,6 +95,22 @@ agent = Agent(
 
 Give the capability an `id`, which names it in the note. Lowering it doesn't change the server's tool names and descriptions, which still reach the model as the server wrote them.
 
+## Validating tool arguments
+
+By default, the capability passes the model's arguments for a local tool call to the server as they are, and leaves the server to reject any that don't fit the tool's `inputSchema`. Pass `validate_args=True` to check them against that schema first, so a mismatch is sent back to the model to fix before the server is called:
+
+```python {title="mcp_capability_validate_args.py"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import MCP
+
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[MCP('https://mcp.example.com/api', validate_args=True)],
+)
+```
+
+This applies to the local toolset the capability builds. A pre-built [`MCPToolset`][pydantic_ai.mcp.MCPToolset] you pass as `local=` keeps its own [`validate_args`][pydantic_ai.mcp.MCPToolset.validate_args], and with [native MCP](../native-tools.md#mcp-server-tool) the model provider calls the server, so its arguments aren't checked. See [validating raw-schema tool arguments](../tools-advanced.md#validate-args) for how the check works.
+
 ## Per-user credentials
 
 In an app where each user has their own credentials for the MCP server, one agent serves all of them, so `authorization_token` and `headers` can't be fixed when the capability is created. Pass a function instead: it's called with the [run context][pydantic_ai.tools.RunContext] at the start of each run, so it can read the current user's token from the run's [dependencies](../dependencies.md):

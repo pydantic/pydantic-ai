@@ -305,6 +305,13 @@ async def get_dynamic_tools(toolset: AbstractToolset[AgentDepsT], ctx: RunContex
     async with stepped_toolset_for_unit(toolset, ctx) as run_toolset:
         tools = await run_toolset.get_tools(ctx)
         instructions = await run_toolset.get_instructions(without_tool_name_path(ctx))
+        for name, tool in tools.items():
+            if tool.tool_def.kind == 'external' and tool.args_validator is not TOOL_SCHEMA_VALIDATOR:
+                # An external call never runs in a durable unit, so nothing would run its schema check.
+                raise UserError(
+                    f'Tool {name!r} in dynamic toolset {toolset.id!r} uses `validate_args=True`, which is not '
+                    'supported for external tools under durable execution yet.'
+                )
         return DynamicToolsResult(
             tools={
                 name: DynamicToolInfo(
