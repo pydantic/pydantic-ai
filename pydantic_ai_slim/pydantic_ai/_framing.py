@@ -231,7 +231,9 @@ def register_tag(name: str) -> RegisteredTag:
     Call it once at module level, so that it runs at import time and every process that imports your
     code renders the same text to the same bytes. A tag registered after requests have been sent changes
     how later requests escape text, including history that is re-rendered for each request, so it can
-    change bytes the provider already cached.
+    change bytes the provider already cached. It also changes which lookalike notes capability part bodies in that
+    history get, so a process that renders the same history without importing the extension that registers the tag,
+    such as a durable worker, sends it without those notes.
 
     Registering a name again returns the same tag. Registration is thread-safe, and each new name costs
     one recompile of the shared pattern; matching stays linear in the length of the text.
