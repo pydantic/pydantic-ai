@@ -803,11 +803,12 @@ whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each d
 conversation, and again on a run's first traversal after the file a note inlined changed
 (`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
 prefix stays stable. Notes are workspace-sourced capability parts from `pydantic_ai_harness.repo_context`:
-`ContextFilePathPart` (`<context_file_path>` data) for a pointer, and for contents a kind that follows the
-file's own authority (`Workspace.authority_of`), as the walk-up's does: `ContextFileInstructionPart` (a
-mid-conversation system message holding the walk-up's `<context-file path="...">` block) for a file at
-`'operator'`, else `ContextFilePart` (`<context_file path="...">` data), which a file whose text looks like a
-framework frame also falls back to; find them by type, and their `directory` field. With it on, the
+`ContextFilePathPart` (`<pyai:data kind="repo_context.context_file_path">`) for a pointer, and for contents a
+kind that follows the file's own authority (`Workspace.authority_of`), as the walk-up's does:
+`ContextFileInstructionPart` (a mid-conversation system message holding the walk-up's `<context-file path="...">`
+block) for a file at `'operator'`, else `ContextFilePart` (`<pyai:data kind="repo_context.context_file" path="...">`),
+which a file whose text looks like a framework frame also falls back to; find them by type, and their `directory`
+field. With it on, the
 instructions also gain one static sentence: each instruction file applies to its subtree, the deeper file
 wins, and the user's direct instructions win over all of them.
 `nested_max_chars` (32,000 by default) caps the `'contents'` inlined per conversation, counting the

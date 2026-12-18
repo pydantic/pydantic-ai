@@ -211,7 +211,7 @@ application's voice.
 With nested traversal on, the instructions also tell the model how instruction
 files relate: each applies to its own directory and everything below it, the
 more deeply nested file wins a conflict, and the user's direct instructions win
-over all of them. This doesn't apply to `<context_file>` notes, which are
+over all of them. This doesn't apply to `<pyai:data kind="repo_context.context_file">` notes, which are
 repository data, not instruction files. The statement is static, so it stays in the cached prefix.
 
 `FileSystem` emits these events directly. Hosts with other file tools can emit
@@ -282,7 +282,7 @@ can't speak in the application's voice, so it is sent as a `ContextFilePart`
 too. So is a file below a nested repository's `.git` directory. A file the model
 writes or edits in the run is sent like any other, at its own folder's
 authority. A `'pointer'` note is a `ContextFilePathPart` that sends the file's path in
-a `<context_file_path>` tag, with a note in the application's voice asking the
+a `<pyai:data kind="repo_context.context_file_path">` frame, with a note in the application's voice asking the
 model to read the file if it's relevant (a system message where the model
 supports one mid-conversation, and `<system>`-tagged user text otherwise). Every
 kind of note carries a `WorkspaceSource`: for a workspace the operator doesn't
@@ -302,9 +302,9 @@ file, and of every framing tag Pydantic AI writes (`<system>`, `<pyai:context>`,
 `<pyai:tool_result>` and the rest), is escaped as `&lt;`, and the path is HTML-
 escaped, so a file stays inside its own block.
 
-A `ContextFilePart` sends the file in a `<context_file path="...">` tag, with
+A `ContextFilePart` sends the file in a `<pyai:data kind="repo_context.context_file" path="...">` frame, with
 the path HTML-escaped. The file goes out as written: an opening or closing
-`<context_file>` tag in it, or text that looks like one of Pydantic AI's frames,
+`<pyai:data>` tag in it, or text that looks like one of Pydantic AI's frames,
 such as a `<system>` tag, gets a note saying the file's author wrote it, so a
 file stays inside its own block. Find a note in history by its type.
 
