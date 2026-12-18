@@ -1394,7 +1394,6 @@ async def test_auto_asks_before_a_command_that_changes_paxs_settings(
         pytest.param("eval 'echo x > .git/config'", GIT_PROTECTED, id='eval'),
         pytest.param('echo x > $(echo .git/config)', UNCHECKED, id='command-substitution'),
         pytest.param('echo x > $HOME/.gitconfig', UNCHECKED, id='variable'),
-        pytest.param('echo ' + 'a' * 70_000, UNCHECKED, id='too-long'),
     ],
 )
 async def test_a_held_command_says_what_held_it(
@@ -1414,6 +1413,19 @@ async def test_a_held_command_says_what_held_it(
         [asked] = person.asked
         assert asked.person_only and RAN == []
         assert approval_reason(asked) == reason
+
+
+async def test_a_command_too_long_to_check_says_so(
+    tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command over the length limit is held for a person, who is told it couldn't be checked."""
+    for module in ('_capability', '_rules'):
+        monkeypatch.setattr(f'pydantic_ai_harness.permissions.{module}.COMMAND_LIMIT', 64)
+    (tmp_path / '.pax').mkdir()
+    person = await run(tmp_path, ('run_command', {'command': 'echo ' + 'a' * 70}))
+    [asked] = person.asked
+    assert asked.person_only and RAN == []
+    assert approval_reason(asked) == UNCHECKED
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='`pax sessions` discovers processes on Unix only')
