@@ -607,7 +607,7 @@ def test_claude_code_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     child_id = claude_code_sessions.tasks(path, 'conversation')[1].id
     assert context(note)[1].split("Claude Code's sub-agents")[1] == (
         " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. "
-        'The accompanying `<claude_code_notice>` lists them.'
+        'The accompanying list of imported sub-agents names them.'
     )
     assert context(listing) == (
         'sub_agents',
@@ -789,7 +789,7 @@ def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(
     note, listing = claude_code_sessions.messages(path)[-1].parts[:2]
     assert context(note)[1].split("Claude Code's sub-agents")[1] == (
         " were imported as tasks, by task ID. A report that isn't above, such as one from before a compaction, is its task's output; one that stopped before it reported has none. "
-        'The accompanying `<claude_code_notice>` lists them.'
+        'The accompanying list of imported sub-agents names them.'
     )
     assert context(listing)[1] == '\n'.join(
         [
@@ -1585,7 +1585,7 @@ def test_codex_sub_agents_become_tasks(tmp_path: Path) -> None:
     )
     note, listing = requests[-2:]
     assert context(note)[0] == 'import_end'
-    assert context(note)[1].endswith('before it answered; the accompanying `<codex_context>` lists them.')
+    assert context(note)[1].endswith('before it answered; the accompanying list of imported sub-agents names them.')
     assert (context(listing)[0], isinstance(listing, CodexContextPart)) == ('sub_agents', True)
     assert all(task.id in context(listing)[1] for task in tasks.values())
     assert not any(task.id in context(note)[1] for task in tasks.values())
@@ -2775,11 +2775,11 @@ async def test_resuming_a_session_saved_before_imported_parts_sends_its_context_
         if isinstance(item, TextContent)
     )
     for tag in (
-        '<claude_code_notice type="import_start">',
-        '<claude_code_reminder type="plan_mode">',
-        '<claude_code_task_notification type="queued_command:task-notification">',
-        '<codex_developer type="developer">',
-        '<codex_context type="import_end">',
+        '<pyai:data kind="claude_code.notice" type="import_start">',
+        '<pyai:data kind="claude_code.reminder" type="plan_mode">',
+        '<pyai:data kind="claude_code.task_notification" type="queued_command:task-notification">',
+        '<pyai:data kind="codex.developer" type="developer">',
+        '<pyai:data kind="codex.context" type="import_end">',
     ):
         assert tag in framed_text
     assert all(kept in sent for kept in (typed_before_compaction, old_summary, own))
