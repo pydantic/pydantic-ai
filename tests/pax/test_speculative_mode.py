@@ -49,7 +49,14 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition, ToolSelector
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, PathPolicyWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import (
+    LocalWorkspaceBackend,
+    PathPolicyWorkspace,
+    ReadOnlyWorkspace,
+    Workspace,
+    WorkspaceBackend,
+    WorkspaceRef,
+)
 from pydantic_ai_harness.code_mode import (
     SpeculativeCallClaimedEvent,
     SpeculativeCallEvictedEvent,
@@ -737,8 +744,9 @@ class TestWorkspaceMount:
         assert returned == ['original PermissionError']
         assert secret.read_text() == 'original'
 
-    async def test_a_path_policy_workspace_is_not_mounted(self, tmp_path: Path) -> None:
-        """`pathlib` would skip the policy's checks, so the workspace isn't mounted."""
+    @pytest.mark.parametrize('read_only', [False, True])
+    async def test_a_path_policy_workspace_is_not_mounted(self, tmp_path: Path, read_only: bool) -> None:
+        """`pathlib` would skip the policy's checks, so the workspace isn't mounted, read-only or not."""
         secret = tmp_path.resolve() / '.env'
         secret.write_text('original')
         calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(secret))})])
@@ -756,6 +764,8 @@ class TestWorkspaceMount:
         file_system = FileSystem[object](read_only_patterns=[])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
         workspace = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), denied_patterns=['.env'])
+        if read_only:
+            workspace = ReadOnlyWorkspace(workspace)
         await Agent(streamed(respond), capabilities=[file_system, *sandbox]).run('go', workspace=workspace)
         assert returned == ['FileNotFoundError FileNotFoundError']
         assert secret.read_text() == 'original'
