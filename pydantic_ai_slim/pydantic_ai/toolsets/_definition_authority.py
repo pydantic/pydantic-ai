@@ -32,9 +32,6 @@ class GateWording:
     provenance: str = ''
     """Where the conversation gets the catalog from, after `as data`: ` from the capability that connects to it`."""
 
-    leave_out: str = 'filter the tool out with `prepare_tools`'
-    """How an operator leaves a tool out, for the error of a call nothing resolved: `leave the tool out with allowed_tools`."""
-
     namespace: str | None = None
     """What the gate tool's name is a hash of and the catalog names, in place of the capability's `id`.
 
