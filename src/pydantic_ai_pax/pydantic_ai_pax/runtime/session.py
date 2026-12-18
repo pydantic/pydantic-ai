@@ -8,12 +8,19 @@ import sys
 import threading
 import weakref
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractContextManager, AsyncExitStack, contextmanager, nullcontext, suppress
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    AsyncExitStack,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
@@ -25,6 +32,7 @@ from pydantic_ai import (
     AgentRunResult,
     AgentStreamEvent,
     CompactionRunResult,
+    ModelRequestNode,
     RunContext,
     capture_run_messages,
 )
@@ -34,6 +42,7 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    AgentNode,
     Capability,
     CapabilityOrdering,
     CombinedCapability,
@@ -49,8 +58,10 @@ from pydantic_ai.messages import (
     Authority,
     BinaryContent,
     CompactionReason,
+    EnqueuedMessagesEvent,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     TextPart,
     UserContent,
@@ -65,6 +76,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
+from pydantic_ai_harness.background_tools import BackgroundTools, RunningCalls
 from pydantic_ai_harness.compaction import ClampOversizedMessages
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
@@ -77,6 +89,7 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.step_persistence.conversations import (
     ConversationSummary,
+    SavedConversation,
     SessionConflict,
     SqliteSessionStore,
     ensure_inactive,
@@ -84,6 +97,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTask, DelegationTasks
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
+from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.models.agent_settings import settings_beneath
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
@@ -274,6 +288,10 @@ class SessionStepStore(SqliteStepStore):
         await _unless_locked('tool effect', super().record_tool_effect(record))
 
 
+_RUNNING_SAVE_ATTEMPTS = 3
+"""How many times a turn tries to save its running head, each waiting out the store's busy timeout, before it fails."""
+
+
 async def _unless_locked(
     kind: Literal['run', 'step event', 'step checkpoint', 'tool effect'], write: Awaitable[None]
 ) -> None:
@@ -340,6 +358,60 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     def get_ordering(self) -> CapabilityOrdering:
         """Outermost, so compaction and every other hook sees the clamped history."""
         return CapabilityOrdering(position='outermost')
+
+
+def _prompt_content(text: str | None, images: Sequence[BinaryContent]) -> str | Sequence[UserContent]:
+    """Build a `UserPromptPart`'s content from resolved text and images, omitting blank text beside images."""
+    if images:
+        return [*([text] if text else []), *images]
+    assert text is not None
+    return text
+
+
+def _combined_prompt(parts: Sequence[UserPromptPart]) -> str | Sequence[UserContent]:
+    """Combine `UserPromptPart` contents for `typed_prompt`, keeping a single part as-is."""
+    if len(parts) == 1:
+        return parts[0].content
+    combined: list[UserContent] = []
+    for part in parts:
+        if isinstance(part.content, str):
+            combined.append(part.content)
+        else:
+            combined.extend(part.content)
+    return combined
+
+
+@dataclass
+class _SplitBatchedPrompt(AbstractCapability[DepsT]):
+    """Split the combined opening `UserPromptPart` back into one part per batched entry.
+
+    Core receives the combined batch as `user_prompt` so `ctx.prompt`, `SelectModel`, `InputGuardrail`,
+    and deferred-result resumption all see every entry; restoring the individual `UserPromptPart`s
+    before the opening `ModelRequestNode` runs preserves each entry's boundary in both the request
+    and persisted history.
+    """
+
+    parts: list[UserPromptPart]
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        return None  # pragma: no cover
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    async def before_node_run(self, ctx: RunContext[DepsT], *, node: 'AgentNode[DepsT]') -> 'AgentNode[DepsT]':
+        if not self.parts or not isinstance(node, ModelRequestNode):
+            return node
+        replacement = tuple(self.parts)
+        self.parts.clear()
+        parts = list(node.request.parts)
+        matching = [index for index, part in enumerate(parts) if isinstance(part, UserPromptPart)]
+        if not matching:  # pragma: no cover
+            return node
+        last = matching[-1]
+        parts[last : last + 1] = replacement
+        return replace(node, request=replace(node.request, parts=parts))
 
 
 @dataclass
@@ -985,23 +1057,43 @@ def command_env() -> dict[str, str]:
     return without_api_keys(os.environ)
 
 
-def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> dict[str, Authority] | None:
+def global_files_authority(
+    paths: Sequence[str], *, working_dir: str | Path, roots: Sequence[Path] = ()
+) -> dict[str, Authority] | None:
     """`'operator'` `path_authority` entries for user-global instruction files that do not contain `working_dir`.
 
     Skipping any path that resolves to `working_dir` or one of its ancestors keeps a broad entry such as `~`
-    from elevating an untrusted repository beneath it.
+    from elevating an untrusted repository beneath it, and so does skipping one inside `working_dir` or `roots`
+    (the folders an untrusted folder's trust lowers, see `_trust_roots`) or leading into one, such as a link to a
+    file of the repository, unless `working_dir` is your home folder.
     """
     if not paths:
         return None
     resolved_working_dir = Path(working_dir).resolve()
+    home = Path.home().resolve()
+    others = [root for root in {resolved_working_dir, *roots} if root != home]
     authority: dict[str, Authority] = {}
     for raw in paths:
         expanded = Path(raw).expanduser()
         # Before Python 3.13, resolving a symlink loop raises; skip any path that cannot be resolved.
         with suppress(OSError, RuntimeError):
-            if not resolved_working_dir.is_relative_to(expanded.resolve()):
+            if not resolved_working_dir.is_relative_to(expanded.resolve()) and (
+                resolved_working_dir == home or not _inside_any(str(expanded), others)
+            ):
                 authority[str(expanded)] = 'operator'
     return authority or None
+
+
+def _readings(path: Path) -> list[Path]:
+    """`path` in every way it can be read: as written, with `..` collapsed, and where its links lead."""
+    # The workspace collapses `..` before following links, while `resolve` follows them first: keep both readings.
+    normalized = Path(os.path.normpath(path))
+    readings = [path, normalized]
+    for reading in (path, normalized):
+        # Before Python 3.13, resolving a symlink loop raises; a path that cannot be resolved counts as written.
+        with suppress(OSError, RuntimeError):
+            readings.append(reading.resolve())
+    return readings
 
 
 _MAX_SUBMODULES = 1000
@@ -1072,7 +1164,11 @@ def untrusted_paths_authority(
     """
     if authority == 'none':
         return None
-    root = Path(working_dir).resolve()
+    return _untrusted_entries(extra, Path(working_dir).resolve()) or None
+
+
+def _untrusted_entries(extra: Sequence[str], root: Path) -> dict[str, Authority]:
+    """`untrusted_paths_authority`'s entries for the resolved folder `root`, whatever its own authority."""
 
     def inside(path: str) -> bool:
         return Path(os.path.normpath(root / path)).is_relative_to(root)
@@ -1084,28 +1180,91 @@ def untrusted_paths_authority(
         with suppress(RuntimeError):  # An unknown `~user`.
             if (path := Path(raw).expanduser()).is_absolute() or inside(raw):
                 entries[str(path)] = 'none'
-    return entries or None
+    return entries
 
 
 def workspace_path_authority(
-    global_files: Sequence[str], untrusted: Sequence[str], *, working_dir: str | Path, authority: Authority
+    global_files: Sequence[str],
+    untrusted: Sequence[str],
+    *,
+    working_dir: str | Path,
+    authority: Authority,
+    trust: WorkspaceTrust | None = None,
+    operator_paths: Sequence[str] = (),
 ) -> dict[str, Authority] | None:
-    """Pax's `path_authority` for `working_dir`: `global_files_authority` and `untrusted_paths_authority` together.
+    """Pax's `path_authority` for `working_dir`: `global_files_authority`, `untrusted_paths_authority`, and your own files.
 
-    A user-global file inside an untrusted path loses its grant, which would otherwise win as the longer match.
+    A user-global file inside an untrusted path loses its grant, which would otherwise win as the longer match. With
+    `trust`, your own `operator_paths` keep `'operator'` where it lowers the folder (see `_personal_files_authority`),
+    and only where no `'none'` entry contains them: an untrusted path caps your own files as it caps the folder's, also
+    in an untrusted folder, and a `'none'` entry inside one of them is the longer match. Authority is never raised.
     Reads `.gitmodules` and resolves paths, so call it off the event loop.
     """
-    lowered: dict[str, Authority] = (
-        untrusted_paths_authority(untrusted, working_dir=working_dir, authority=authority) or {}
-    )
     root = Path(working_dir).resolve()
-    caps = [cap for path in lowered if (cap := _resolved(root / path))]
+    # The folders an untrusted folder's trust lowers: neither a global file nor one of yours inside one stays yours.
+    roots = _trust_roots(root, trust) if trust is not None and authority != 'operator' else set[Path]()
+    personal = (
+        _personal_files_authority(operator_paths, workspace=root, roots=roots, authority=authority) if roots else {}
+    )
+    # A folder at `'none'` needs its untrusted paths only to cap your own files, so only with `trust`. Its own
+    # entries count too, not just `untrusted`: one may be a link that leads to your files outside the folder.
+    lowered = _untrusted_entries(untrusted, root) if authority != 'none' or roots else {}
+    # Each untrusted path caps every way the workspace may read it, as each of your own paths is checked every way.
+    caps = [cap for path in lowered for cap in _readings(root / path)]
     granted: dict[str, Authority] = {
         path: level
-        for path, level in (global_files_authority(global_files, working_dir=working_dir) or {}).items()
-        if not ((resolved := _resolved(Path(path))) and any(resolved.is_relative_to(cap) for cap in caps))
+        for path, level in (global_files_authority(global_files, working_dir=working_dir, roots=[*roots]) or {}).items()
+        if not _inside_any(path, caps)
     }
-    return {**granted, **lowered} or None
+    own: dict[str, Authority] = {
+        path: level for path, level in personal.items() if level == 'none' or not _inside_any(path, caps)
+    }
+    return {**granted, **own, **lowered} or None
+
+
+def _trust_roots(workspace: Path, trust: WorkspaceTrust) -> set[Path]:
+    """The folders `trust` gives `workspace`'s authority: the folder, its repository root and trust scope.
+
+    Also the folder the decision was made for (`decided_for`), a parent outside Git whose rejection reaches the folder.
+    A complexity helper for `workspace_path_authority`, its only caller.
+    """
+    decided_for = [trust.decided_for.resolve()] if trust.decided_for else []
+    return {workspace, repository_directories(workspace)[-1], trust.scope.key, *decided_for}
+
+
+def _personal_files_authority(
+    paths: Sequence[str],
+    *,
+    workspace: Path,
+    roots: set[Path],
+    authority: Authority,
+) -> dict[str, Authority]:
+    """`path_authority` that keeps your own files at `'operator'` in a folder whose files have `authority`.
+
+    The longest matching path wins, so `roots` (see `_trust_roots`) are named at `authority` too: a folder cloned
+    inside one of `paths` (a skill repository in `~/.agents/skills`) stays at `authority`, while `paths` beside it
+    keep `'operator'`. Opening your home folder itself leaves your own files in it at `'operator'`. A complexity
+    helper for `workspace_path_authority`, its only caller.
+    """
+    # Your own files are only exempt where they sit apart from the folder, its repository and its trust scope: one inside
+    # any of them, or a link that leads into one, is theirs, since its own rule would otherwise lose to the longer one for
+    # the file. Your home folder is yours, even when it is the repository (a dotfiles checkout) or the scope.
+    home = Path.home().resolve()
+    others = [root for root in roots if root != home]
+    own = [path for path in paths if workspace == home or not _inside_any(path, others)]
+    return {**dict.fromkeys(own, 'operator'), **{str(path): authority for path in roots}}
+
+
+def _inside_any(path: str, caps: Sequence[Path]) -> bool:
+    """Whether `path`, in any way it can be read, is in one of `caps`, whatever its case."""
+    readings = _readings(Path(path).expanduser())  # resolved once, not once per cap
+    # A case-folded overlap counts too, as it may on a case-insensitive filesystem: conservatively, a folder you
+    # rejected is never beaten by a longer spelling of it.
+    return any(
+        reading.is_relative_to(cap) or PurePath(str(reading).casefold()).is_relative_to(str(cap).casefold())
+        for cap in caps
+        for reading in readings
+    )
 
 
 async def enter_run_folder(
@@ -1117,14 +1276,22 @@ async def enter_run_folder(
     trust: WorkspaceTrust | None,
     resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None,
     working_dir: str | Path | None = None,
+    operator_trust: WorkspaceTrust | None = None,
+    operator_paths: Sequence[str] = (),
 ) -> dict[str, Authority] | None:
     """Compute `folder`'s `workspace_path_authority` off the event loop, then `set_folder_authority` with it; return it.
 
-    It is computed in `working_dir`, by default `folder`.
+    It is computed in `working_dir`, by default `folder`, keeping your own `operator_paths` at `'operator'` where
+    `operator_trust` lowers the folder.
     """
     path_authority = await to_thread.run_sync(
         lambda: workspace_path_authority(
-            global_files, untrusted(), working_dir=working_dir or folder, authority=authority
+            global_files,
+            untrusted(),
+            working_dir=working_dir or folder,
+            authority=authority,
+            trust=operator_trust,
+            operator_paths=operator_paths,
         )
     )
     set_folder_authority(folder, authority, path_authority, trust=trust, resolve_trust=resolve_trust)
@@ -1142,10 +1309,11 @@ def local_workspace(
 ) -> AgentCapability[DepsT] | None:
     """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
 
-    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, in what each
-    `ConversationWorkspace.local_wrapper` wraps it in. None is added when a capability loaded up front supplies
-    the workspace of a run continuing `messages`, such as a sandbox. When only a capability function might,
-    or with `defer` a run's own one might, as a `pax acp` session's does, the local one defers to it.
+    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, except the
+    paths `path_authority` gives their own level, in what each `ConversationWorkspace.local_wrapper` wraps it in.
+    None is added when a capability loaded up front supplies the workspace of a run continuing `messages`, such as a
+    sandbox. When only a capability function might, or with `defer` a run's own one might, as a `pax acp` session's
+    does, the local one defers to it.
     """
     if supplies_workspace(configured, include_dynamic=False, messages=messages):
         return None
@@ -1386,6 +1554,10 @@ class StockAgent(Agent[DepsT, OutputT]):
         )
 
 
+SESSION_CLOSED_TOOL_REASON = 'Tool call was cancelled because the session closed.'
+"""Reason recorded for detached Ctrl+B tool calls still running when a session closes or switches away."""
+
+
 class Session(Generic[DepsT, OutputT]):
     """Run prompts to completion, retaining successful and interrupted turns in memory.
 
@@ -1408,6 +1580,12 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.shell_jobs: ShellJobWatcher | None = None
+        self.running_calls: Callable[[], RunningCalls | None] = lambda: None
+        self.tool_reports: Callable[[], AbstractCapability[object]] = lambda: CombinedCapability([])
+        self.resolve_background_tools: (
+            Callable[[str], AbstractAsyncContextManager[Sequence[ModelRequestPart]]] | None
+        ) = None
+        """Cancel/drain unresolved detached tool calls for the active conversation, committing only after persist."""
         self.peer_input = PeerInput[DepsT]()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
@@ -1475,6 +1653,11 @@ class Session(Generic[DepsT, OutputT]):
 
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
         """
+        self.operator_paths: Callable[[], Sequence[str]] = lambda: ()
+        """Your own files that stay at `'operator'` authority when `trust` makes the folder's `'none'`.
+
+        They are your home's skill and agent folders and instruction files: yours whatever folder you work in.
+        """
         self.folder_trust: WorkspaceTrust | None = None
         """The saved trust in `workspace` for what Pax derives from it, such as a `/workspace` copy, when `trust` is `None`."""
         self.untrusted_paths: Callable[[], Sequence[str]] = lambda: ()
@@ -1522,10 +1705,17 @@ class Session(Generic[DepsT, OutputT]):
         self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
         self._accepting_steering = False
+        self._steering_closed = False
         self._run_context: RunContext[DepsT] | None = None
         self._last_context: RunContext[DepsT] | None = None
         """The running turn's latest context, kept past its stream to find the steering left in its queue."""
         self._pending_steering: list[ModelRequest] = []
+        self._steering_ids: set[str] = set()
+        self._delivered_steering = 0
+        self.on_unread_steering: Callable[[Sequence[str]], bool] | None = None
+        """Called when a turn ends with steering its model never read, with that steering's text; returns whether it was reported."""
+        self.steering_reported = False
+        """Whether `on_unread_steering` reported the last turn's unread steering, so `close()` doesn't list it again."""
         self.unread_steering: list[str] = []
         """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
         self._monty_notes: list[tuple[str, MontyCellPart]] = []
@@ -1548,6 +1738,11 @@ class Session(Generic[DepsT, OutputT]):
     def running(self) -> bool:
         """Whether a run, resume, or history replacement holds the conversation now."""
         return self._running
+
+    @property
+    def steering_closed(self) -> bool:
+        """Whether the running prompt's run has ended, so steering can no longer reach it."""
+        return self._steering_closed
 
     @property
     def pending_deferred_store(self) -> PendingDeferredStore | None:
@@ -1743,6 +1938,7 @@ class Session(Generic[DepsT, OutputT]):
                     await self._checkpoint.store.delete(conversation_id)
             if conversation_id is not None and (store := self._write_diff_store(conversation_id)) is not None:
                 await to_thread.run_sync(store.delete)
+            await self.flush_background_tools()
             cleared = len(self._messages)
             self._messages = []
             self._checkpoint.reset()
@@ -1785,16 +1981,15 @@ class Session(Generic[DepsT, OutputT]):
         count = len(self._messages) if message_count is None else message_count
         if not (0 <= count <= len(self._messages)):
             raise ValueError(f'Fork point {count} is out of range for {len(self._messages)} messages.')
+        truncated = count < len(self._messages)
         self._running = True
         try:
             if conversation_id is not None:
                 await self._ensure_unused(conversation_id)
             await self._flush_unsaved_turn()
+            await self.flush_background_tools()
             source = self.summary
-            copied = list(self._messages[:count])
-            if self._checkpoint.requests is not None:
-                copied = interrupted_history(copied)
-            truncated = count < len(self._messages)
+            copied = self._fork_messages(count, truncated=truncated)
             title = (
                 source.title
                 if not title_suffix or source.title.endswith(title_suffix)
@@ -1833,6 +2028,10 @@ class Session(Generic[DepsT, OutputT]):
             await self.on_resumed()
         return self.summary
 
+    def _fork_messages(self, count: int, *, truncated: bool) -> list[ModelMessage]:
+        copied = list(self._messages[:count] if truncated else self._messages)
+        return interrupted_history(copied) if self._checkpoint.requests is not None else copied
+
     async def _copy_repl(self, source: str, target: str) -> None:
         """Give the fork `target` its own copy of the `run_code` REPL `source` saved."""
         if self.repl_states is not None:
@@ -1860,6 +2059,16 @@ class Session(Generic[DepsT, OutputT]):
         self._messages = list(messages)
         if self.write_diffs is not None:
             self.write_diffs.retain(self._messages)
+
+    async def flush_background_tools(self, *, reason: str = SESSION_CLOSED_TOOL_REASON) -> bool:
+        """Resolve any running or undelivered detached tool calls and persist their outcomes into history."""
+        if self.resolve_background_tools is None:
+            return False
+        async with self.resolve_background_tools(reason) as parts:
+            if not parts or not self._messages:
+                return False
+            await self._persist_messages([*self._messages, ModelRequest(parts=list(parts))])
+            return True
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:
@@ -2008,6 +2217,17 @@ class Session(Generic[DepsT, OutputT]):
         if self._record_resumed is not None:
             self._record_resumed()
 
+    async def _prepare_restore(self, conversation_id: str, *, allow_other_directory: bool) -> SavedConversation:
+        if self.conversations is None:
+            raise ValueError('Session persistence is not configured')
+        await self._flush_unsaved_turn()
+        saved = await self.conversations.get(conversation_id=conversation_id)
+        if not allow_other_directory:
+            self.check_workspace(saved.summary.workspace)
+        if await self.flush_background_tools() and conversation_id == self.summary.id:
+            saved = await self.conversations.get(conversation_id=conversation_id)
+        return saved
+
     async def _restore(
         self,
         conversation_id: str,
@@ -2027,12 +2247,8 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('Cannot resume during a running conversation')
         self._running = True
         try:
-            if self.conversations is None:
-                raise ValueError('Session persistence is not configured')
-            await self._flush_unsaved_turn()
-            saved = await self.conversations.get(conversation_id=conversation_id)
-            if not allow_other_directory:
-                self.check_workspace(saved.summary.workspace)
+            saved = await self._prepare_restore(conversation_id, allow_other_directory=allow_other_directory)
+            assert self.conversations is not None
             # Forking a fork again for a stale mark would pile up copies.
             forking = None if stale_fork_mark(saved.summary) else busy_conflict(saved.summary)
             messages, warning, pending = await self._restore_messages(
@@ -2436,6 +2652,20 @@ class Session(Generic[DepsT, OutputT]):
         with move_on_after(5, shield=True):
             await self._close_retired_models(all_of_them=True)
 
+    def steering_status(self) -> str:
+        """The footer divider's steering label: pending, not delivered after the turn, or delivered this turn.
+
+        Empty when there's none. Delivered means included in history, not acknowledged by the provider. The delivered
+        count stays after the turn ends, until the next prompt starts.
+        """
+        if count := len(self._pending_steering) + len(self._steering_ids):
+            return f'Steering at next checkpoint: {count}'
+        if self.unread_steering and not self.running:
+            return f'Not delivered: {len(self.unread_steering)}. Recall and retry.'
+        if self._delivered_steering:
+            return f'Steering delivered: {self._delivered_steering}'
+        return ''
+
     def steer(self, text: str, *, images: Sequence[BinaryContent] = ()) -> bool:
         """Deliver input to the active run, or decline when no run is accepting input."""
         if not self._accepting_steering:
@@ -2443,12 +2673,21 @@ class Session(Generic[DepsT, OutputT]):
         # A blank text beside images is left out: some providers reject an empty text block.
         content: Sequence[UserContent] = [*([text] if text or not images else []), *images]
         request = ModelRequest(parts=[UserPromptPart(content if images else text)], metadata={STEERING: True})
-        typed = self.typed_prompt
-        self.typed_prompt = [*([typed] if isinstance(typed, str) else typed or ()), *content]
-        if self._run_context is None:
+        if self._last_context is None:
             self._pending_steering.append(request)
         else:
-            self._run_context.enqueue(request, priority='asap')
+            # The queue belongs to the run, not to an individual node's stream. Core closes it
+            # before after_run hooks, while the prompt can still be waiting for those hooks.
+            try:
+                enqueue_id = self._last_context.enqueue(request, priority='asap')
+            except UserError:
+                self._steering_closed = True
+                return False
+            assert enqueue_id is not None
+            self._steering_ids.add(enqueue_id)
+        # Only steering the run accepted counts as what the user typed for this turn.
+        typed = self.typed_prompt
+        self.typed_prompt = [*([typed] if isinstance(typed, str) else typed or ()), *content]
         return True
 
     async def run_in_monty(self, code: str) -> MontyCell:
@@ -2609,9 +2848,14 @@ class Session(Generic[DepsT, OutputT]):
                     self.untrusted_paths(),
                     working_dir=working_dir,
                     authority=authority,
+                    trust=self.trust,
+                    operator_paths=self.operator_paths(),
                 )
             )
 
+        # Your own files keep `'operator'` in the run's `LocalWorkspace`s, Pax's and the agent's own, for the folder
+        # `trust` lowers. `set_folder_authority` keeps only the lowered paths, so a `/workspace` copy takes the folder's
+        # `authority` alone.
         untrusted = self.untrusted_paths()
         session_paths = await enter_run_folder(
             self.workspace,
@@ -2620,6 +2864,8 @@ class Session(Generic[DepsT, OutputT]):
             untrusted=lambda: untrusted,
             trust=self.trust or self.folder_trust,
             resolve_trust=self.resolve_trust,
+            operator_trust=self.trust,
+            operator_paths=self.operator_paths(),
         )
         folder = folder_pax_picked(Path(self.workspace), agent_folder=self.agent_folder)
         path_authority = session_paths if folder == Path(self.workspace) else await path_authority_in(folder)
@@ -2703,13 +2949,19 @@ class Session(Generic[DepsT, OutputT]):
             self.peer_input.pending.clear()
             logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
         if self.reads_peer_input:
-            # Before the workspace, so a sandbox plugin listed earlier still supplies it.
-            capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
-            if self.shell_jobs is not None:
-                capabilities.append(self.shell_jobs.reports())
-            if self.usage_limits is not None:
-                capabilities.append(_FallbackWrapUp[DepsT]())
+            self._append_prompt_capabilities(capabilities, before_workspace=before_workspace)
         return run_model, override_models or session_models, capabilities, workspace
+
+    def _append_prompt_capabilities(self, capabilities: list[AgentCapability[DepsT]], *, before_workspace: int) -> None:
+        # Before the workspace, so a sandbox plugin listed earlier still supplies it.
+        capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
+        if self.shell_jobs is not None:
+            capabilities.append(self.shell_jobs.reports())
+        if (calls := self.running_calls()) is not None:
+            capabilities.append(BackgroundTools[DepsT](tools=[], model_facing=False, calls=calls, id=None))
+            capabilities.append(self.tool_reports())
+        if self.usage_limits is not None:
+            capabilities.append(_FallbackWrapUp[DepsT]())
 
     def _run_workspace(self, previous: Sequence[ModelMessage], *, added_local: bool) -> Literal['new'] | None:
         """A run's `workspace`: `'new'` when `previous` last worked in a local directory none of its roots are.
@@ -2733,18 +2985,38 @@ class Session(Generic[DepsT, OutputT]):
         if self.summary.revision == 0:
             candidate = replace(candidate, title=_first_title(text))
         accepted: list[ModelMessage] = [*previous, *submitted]
-        self.summary = await self.conversations.save(
-            summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
+        self.summary = await self._save_running_head(
+            await self._with_checkout(replace(candidate, outcome='running')), accepted
         )
         # `accepted` holds every earlier turn, one left unsaved by a locked database included.
         self._unsaved_turn = False
         self._messages = accepted
+
+    async def _save_running_head(
+        self, summary: ConversationSummary, messages: Sequence[ModelMessage]
+    ) -> ConversationSummary:
+        """Save the running head, trying again while other Pax sessions keep `sessions.db` locked past the busy timeout.
+
+        Nothing has run yet, so waiting longer costs only time, while failing leaves the prompt unrun.
+        The head marks the conversation busy, so a turn never runs without it.
+        """
+        assert self.conversations is not None
+        for _ in range(_RUNNING_SAVE_ATTEMPTS - 1):
+            try:
+                return await self.conversations.save(summary=summary, messages=messages)
+            except sqlite3.OperationalError as exc:
+                if not is_lock_error(exc):
+                    raise
+                # Below `WARNING`, so `logging` does not print it over the live display.
+                logging.getLogger(__name__).info('Could not save the running turn yet; trying again: %s', exc)
+        return await self.conversations.save(summary=summary, messages=messages)
 
     async def prompt(
         self,
         text: str | None,
         *,
         images: Sequence[BinaryContent] = (),
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
         model: str | None = None,
         model_settings: AgentModelSettings[DepsT] | None = None,
     ) -> AgentRunResult[OutputT]:
@@ -2760,7 +3032,13 @@ class Session(Generic[DepsT, OutputT]):
             raise RuntimeError('A conversation can only run one prompt at a time')
         previous = self._messages
         try:
-            result = await self._prompt(text, images=images, model=model, model_settings=model_settings)
+            result = await self._prompt(
+                text,
+                images=images,
+                extra_prompts=extra_prompts,
+                model=model,
+                model_settings=model_settings,
+            )
         except BaseException:
             with move_on_after(5, shield=True):
                 await self._replaced_since(previous)
@@ -2778,29 +3056,38 @@ class Session(Generic[DepsT, OutputT]):
         text: str | None,
         *,
         images: Sequence[BinaryContent],
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]],
         model: str | None,
         model_settings: AgentModelSettings[DepsT] | None,
     ) -> AgentRunResult[OutputT]:
         # Set synchronously, as `prompt` awaits this at once: an await here would open a window where a second
         # prompt, `clear()` or `fork()` also sees no turn running and starts beside this one.
-        self.typed_prompt = [*([text] if text else []), *images] if images else text
+        primary_parts = (UserPromptPart(_prompt_content(text, images)),) if text is not None or images else ()
+        extra_parts = tuple(
+            UserPromptPart(_prompt_content(extra_text, extra_images)) for extra_text, extra_images in extra_prompts
+        )
+        prompt_parts = (*primary_parts, *extra_parts)
+        content: str | Sequence[UserContent] | None = _combined_prompt(prompt_parts) if prompt_parts else None
+        effective_text = text if text is not None else (extra_prompts[0][0] if extra_prompts else None)
+        self.typed_prompt = content
         self._running = self._in_turn = True
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
-            content: str | Sequence[UserContent] | None = [*([text] if text else []), *images] if images else text
-            submitted = [ModelRequest(parts=[UserPromptPart(content)])] if content is not None else []
+            submitted = [ModelRequest(parts=list(prompt_parts))] if prompt_parts else []
             pending = self._checkpoint.take()
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
             )
+            self._delivered_steering = 0
             self._accepting_steering = True
             with session_context(self.summary.id), self._folder_authority():
                 return await self._execute_prompt_turn(
-                    text,
+                    effective_text,
                     previous=self._messages,
                     submitted=submitted,
                     content=content,
+                    prompt_parts=prompt_parts,
                     model=model,
                     override_active=model is not None,
                     model_settings=model_settings,
@@ -2811,10 +3098,11 @@ class Session(Generic[DepsT, OutputT]):
             # The teardown owner: `_running` clears only here, together with the models settle, so a
             # second prompt cannot enter its models while this turn's stack is still closing. Held
             # steering was already named for close in `_execute_prompt_turn`'s finally.
-            self._accepting_steering = False
+            self._accepting_steering = self._steering_closed = False
             self._checkpoint.end_turn()
             self._run_context = self._last_context = None
             self._pending_steering.clear()
+            self._steering_ids.clear()
             self._running = False
             self.typed_prompt = None
             await self._end_turn_models()
@@ -2828,6 +3116,7 @@ class Session(Generic[DepsT, OutputT]):
         previous: Sequence[ModelMessage],
         submitted: list[ModelRequest],
         content: str | Sequence[UserContent] | None,
+        prompt_parts: tuple[UserPromptPart, ...],
         model: str | None,
         override_active: bool,
         model_settings: AgentModelSettings[DepsT] | None,
@@ -2864,6 +3153,8 @@ class Session(Generic[DepsT, OutputT]):
                     run_model, active_models, capabilities, workspace = await self._bind_prompt(
                         text, previous, model=model, override_active=override_active
                     )
+                    if len(prompt_parts) > 1 and not _would_flatten_group(capabilities):
+                        capabilities.insert(0, _SplitBatchedPrompt[DepsT](list(prompt_parts)))
                     if content is not None and self._monty_notes:
                         # Monty holds what the user's cells did; tell the model before this prompt.
                         capabilities.append(MontyCellNotes(self._take_monty_notes))
@@ -2881,37 +3172,48 @@ class Session(Generic[DepsT, OutputT]):
                         workspace=workspace,
                         deferred_results=deferred_results,
                     )
-                    self._accepting_steering = False
+                    self._close_steering()
                     self._messages = result.all_messages()
                     await self._save_completed_turn()
                     await self._checkpoint.clear()
                     return result
                 except get_cancelled_exc_class() as cancelled:
-                    self._accepting_steering = False
                     # Core captures partial responses and tool results during cleanup.
                     # If cancellation precedes graph startup, retain at least the prompt.
-                    self._messages = messages or [*previous, *submitted]
-                    self._mark_interrupted()
-                    try:
-                        with move_on_after(5, shield=True):
-                            await self._save_turn(outcome='cancelled')
-                    except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
-                        cancelled.add_note(f'Could not save cancelled turn: {exc}')
-                        logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+                    await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted])
                     raise
                 except Exception as exc:
-                    self._accepting_steering = False
-                    self._report_setup_errors(exc)
-                    await self._checkpoint.clear()
-                    if self.conversations is not None:
-                        self._messages = messages or self._messages
-                        self._mark_interrupted()
-                        await self._save_turn(outcome='failed')
+                    await self._save_failed_turn(exc, messages)
                     raise
         finally:
             # Name held steering for close while pending and the last run context are still
             # readable; `prompt`'s teardown clears them after this.
             self.unread_steering = self._unread_steering()
+            self.steering_reported = bool(
+                self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
+            )
+
+    async def _save_cancelled_turn(self, cancelled: BaseException, messages: list[ModelMessage]) -> None:
+        """Save a cancelled turn as `cancelled`, noting on `cancelled` a save failure instead of raising it."""
+        self._close_steering()
+        self._messages = messages
+        self._mark_interrupted()
+        try:
+            with move_on_after(5, shield=True):
+                await self._save_turn(outcome='cancelled')
+        except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
+            cancelled.add_note(f'Could not save cancelled turn: {exc}')
+            logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+
+    async def _save_failed_turn(self, exc: Exception, messages: list[ModelMessage]) -> None:
+        """Report a failed turn's setup errors and save it as `failed` when the session persists conversations."""
+        self._close_steering()
+        self._report_setup_errors(exc)
+        await self._checkpoint.clear()
+        if self.conversations is not None:
+            self._messages = messages or self._messages
+            self._mark_interrupted()
+            await self._save_turn(outcome='failed')
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
         """The bound fallback's reselect token when an override run names part of its selection.
@@ -2991,6 +3293,11 @@ class Session(Generic[DepsT, OutputT]):
         if pending is not None and content is None:
             await self._checkpoint.delete_strict()
 
+    def _close_steering(self) -> None:
+        """Stop taking steering: the run has ended, so input for it waits for the next prompt."""
+        self._accepting_steering = False
+        self._steering_closed = True
+
     def _unread_steering(self) -> list[str]:
         pending = self._last_context.pending_messages if self._last_context is not None else None
         queued = [message for entry in pending or () for message in entry.messages]
@@ -3022,12 +3329,13 @@ class Session(Generic[DepsT, OutputT]):
         self._accepting_steering = True
         self._run_context = self._last_context = ctx
         for request in self._pending_steering:
-            ctx.enqueue(request, priority='asap')
+            enqueue_id = ctx.enqueue(request, priority='asap')
+            assert enqueue_id is not None
+            self._steering_ids.add(enqueue_id)
         self._pending_steering.clear()
         try:
             await self._stream_events(ctx, events)
         finally:
-            self._accepting_steering = False
             self._run_context = None
 
     async def _stream_events(self, ctx: RunContext[DepsT], events: AsyncIterable[AgentStreamEvent]) -> None:
@@ -3055,13 +3363,15 @@ class Session(Generic[DepsT, OutputT]):
         """
         reported: ModelResponse | None = None
         async for event in events:
+            if isinstance(event, EnqueuedMessagesEvent) and event.enqueue_id in self._steering_ids:
+                self._steering_ids.remove(event.enqueue_id)
+                self._delivered_steering += 1
             reported = self._report_new_response(ctx.messages, reported)
             await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
             self._record_write_diff(event)
             if self.on_stream_event is not None:
                 await self.on_stream_event(event)
             yield event
-        self._accepting_steering = False
         self._run_context = None
 
     def _report_new_response(

@@ -206,6 +206,15 @@ from pydantic_ai_harness import CodeMode
 CodeMode(tools=lambda ctx, td: td.with_native is None)
 ```
 
+`CodeMode` can itself be an [on-demand
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/), with
+`CodeMode(defer_loading=True)`. Until the model loads it, its wrapper is skipped: the
+agent's tools are offered and called directly, and `run_code` isn't offered. On the request after
+the load, the tools move behind `run_code`, which moves the cached prefix once. A subclass that
+overrides `get_wrapper_toolset` applies its wrapper before the load instead, and so does a realtime
+session on a model that keeps its opening tools. See [Wrapper
+toolsets](https://pydantic.dev/docs/ai/capabilities/on-demand/#wrapper-toolsets).
+
 ### Metadata-based selection
 
 Metadata lets the decision travel with a shared toolset: its author tags tools safe to call from
@@ -310,6 +319,8 @@ CodeMode(
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits:
 it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay.
+`max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a
+warning.
 
 In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd
 or pgtask workflow, or a workflow of a
@@ -646,8 +657,9 @@ namespace, for UIs and other capabilities to follow live:
 - `SpeculativeCallClaimedEvent`, `SpeculativeCallMissedEvent`, `SpeculativeCallEvictedEvent`: once
   the snippet runs.
 
-A payload saved under the earlier `closed_statements` and `sandbox_function` keys still loads into
-`closed_statement_count` and `sandbox_function_name`.
+`closed_statements` and `sandbox_function` are deprecated names of the `closed_statement_count` and
+`sandbox_function_name` fields; they still read, with a warning, and payloads saved under them still
+load.
 
 ### Why isn't a call speculating?
 
@@ -1039,7 +1051,8 @@ def my_os(*, name, args, kwargs, **_):
 CodeMode(os_access=my_os)
 ```
 
-The callback takes keyword arguments and may be `async`.
+The callback takes keyword arguments and may be `async`. The deprecated positional form,
+`my_os(name, args, kwargs)`, works until the next breaking release.
 
 The return value decides the call's fate:
 

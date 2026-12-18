@@ -200,13 +200,16 @@ class SubAgentWorker(Generic[AgentDepsT]):
         """Receive and run tasks for every agent, until cancelled."""
         async with anyio.create_task_group() as group:
             for name, agent in self.agents.items():
-                group.start_soon(self._serve_agent, group, name, agent)
+                # Serving the task authority mailbox is how this worker declares that it applies task authority.
+                for applies_task_authority in (False, True):
+                    mailbox = agent_mailbox(name, applies_task_authority=applies_task_authority)
+                    group.start_soon(self._serve_agent, group, name, agent, mailbox)
 
     async def _serve_agent(
-        self, group: anyio.abc.TaskGroup, name: str, agent: AbstractAgent[AgentDepsT, object]
+        self, group: anyio.abc.TaskGroup, name: str, agent: AbstractAgent[AgentDepsT, object], mailbox: str
     ) -> None:
         while True:
-            start = await self.transport.receive(agent_mailbox(name))
+            start = await self.transport.receive(mailbox)
             if isinstance(start, TaskRequestEvent):
                 group.start_soon(self._run, agent, start)
             else:

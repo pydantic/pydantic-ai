@@ -333,7 +333,7 @@ Anything that isn't meant for the model at all — a Slack channel ID, a locale 
 
 When the agent's events reach you outside the request that serves the frontend, there's no run input to read them off at all — see ["Encoding events without a request"](./overview.md#encoding-events-without-a-request), where [`AGUIEventStream.thread_id`][pydantic_ai.ui.ag_ui.AGUIEventStream.thread_id] and [`run_id`][pydantic_ai.ui.ag_ui.AGUIEventStream.run_id] take over as the source of the identity the protocol requires.
 
-`context`, `forwardedProps` and `parentRunId` are read straight off [`run_input`][pydantic_ai.ui.UIAdapter.run_input] rather than through adapter properties of their own. The adapter's properties — `messages`, `toolset`, `state`, `conversation_id`, `deferred_tool_results` — are the concepts every UI protocol shares and that the adapter itself feeds into the agent run. These three are AG-UI-specific and consumed only by your code, so they stay on the protocol object where their types are the protocol's own.
+`context`, `forwardedProps` and `parentRunId` are read straight off [`run_input`][pydantic_ai.ui.UIAdapter.run_input] rather than through adapter properties of their own. The adapter's properties — `messages`, `toolset`, `state`, `conversation_id`, `deferred_tool_results` — are the concepts every UI protocol shares and that the adapter itself feeds into the agent run. These three are AG-UI-specific and consumed only by your code, so they stay on the protocol object where their types are the protocol's own. The one exception is a `pydanticAiEntryId` key in `forwardedProps`, which the adapter reads as [`conversation_entry_id`][pydantic_ai.ui.UIAdapter.conversation_entry_id] to [reject a turn from a tab the stored conversation has moved on from](./overview.md#keeping-the-history-on-the-server).
 
 ### Tool approval (interrupts)
 
@@ -738,6 +738,12 @@ Managed and developer-operated connections have different setup and support. See
 
 !!! note
     CopilotKit Intelligence reconstructs managed conversation history, but SDK workflow state and interactive callback snapshots use an in-memory store by default. Configure a durable store before promising restart-safe state or interactions; see [Persistence and scaling](https://docs.copilotkit.ai/slack/pydantic-ai/persistence-and-scaling).
+
+## OpenBot
+
+[OpenBot](https://open.bot), by CopilotKit, is an open-source, self-hostable workspace for AI coworkers. It can run the agent you exposed over AG-UI as a Bot, which can then work on a schedule and use the workspace's connected apps and tools under OpenBot's approvals and audit log. To connect it, create a Bot in OpenBot, choose **Bring your own agent** and then **Pydantic AI**, and enter your endpoint as the **Agent address**. OpenBot sends the endpoint one short test run before it saves the Bot.
+
+OpenBot sends the Bot's role and its tool guidance as AG-UI system messages, which the adapter strips by default. Serve the endpoint with [`manage_system_prompt='client'`](#system-prompts-and-instructions) so they reach the model, and keep your agent's own guidance in `instructions`. With `'client'`, anyone who can reach the endpoint can set the system prompt, so accept runs only from OpenBot: put the whole header value, such as `Bearer <token>`, in the Bot's **Key**, which OpenBot sends as the `Authorization` header, and check it in your server. OpenBot's [Pydantic AI setup](https://github.com/CopilotKit/OpenBot/blob/main/docs/agent-frameworks.md#pydantic-ai) has the details.
 
 ## Examples
 
