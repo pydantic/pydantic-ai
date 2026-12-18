@@ -1,0 +1,193 @@
+"""Skills an MCP server publishes through the Skills extension (SEP-2640), loaded with one tool.
+
+The model sees the server's skills, one line each, in the description of a `load_skill` tool. Calling it with a
+skill's `SKILL.md` loads the skill: Pydantic AI fetches the file, checks it against the skill's entry from
+`skills/get`, and keeps that entry in the tool result's metadata. Later calls read the skill's other files, and only
+the files that entry lists, each checked against its size and SHA-256 digest.
+
+Spec: https://modelcontextprotocol.io/seps/2640-skills-extension
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import posixpath
+import re
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import unquote, urlsplit
+
+from mcp import types as mcp_types
+
+from . import exceptions, messages
+from .tools import RunContext, ToolDefinition
+
+if TYPE_CHECKING:
+    from fastmcp.skills import Skill
+
+    from .mcp import MCPToolset
+
+SKILLS_EXTENSION_ID = 'io.modelcontextprotocol/skills'
+SKILL_TOOL_NAME = 'load_skill'
+SKILL_TOOL_METADATA_KEY = 'pydantic_ai_mcp_skills'
+"""Marks the `load_skill` tool definition, and holds the loaded skill's entry on its `SKILL.md` result."""
+
+_FRONTMATTER = re.compile(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)', re.DOTALL)
+
+
+def skills_client_extensions() -> list[Any]:
+    """The client extension that declares Skills support when the client connects.
+
+    Raises:
+        ImportError: If FastMCP is older than 4.1.2, the first release with the client side of the extension, or
+            PyYAML, which reads a skill's frontmatter, isn't installed.
+    """
+    try:
+        import yaml  # noqa: F401  # pyright: ignore[reportUnusedImport]
+        from fastmcp.skills import SkillsClientExtension
+    except ImportError as e:
+        raise ImportError(
+            '`include_skills` needs FastMCP 4.1.2 or later and PyYAML, '
+            'you can use the `mcp-skills` optional group — `pip install "pydantic-ai-slim[mcp-skills]"`'
+        ) from e
+    return [SkillsClientExtension()]
+
+
+def skill_key(uri: str) -> str:
+    """The name the model uses for a skill: its `SKILL.md` URI without the scheme and the file name.
+
+    The spec makes the last part equal the skill's `name`, so `skill://pdf-processing/SKILL.md` is `pdf-processing`.
+    """
+    parts = urlsplit(uri)
+    return unquote(parts.netloc + parts.path).removesuffix('SKILL.md').strip('/')
+
+
+async def list_skills(toolset: MCPToolset[Any]) -> list[Skill]:
+    """The server's skills that have a fixed list of files, or none if it doesn't publish skills.
+
+    A skill whose files are "dynamic" can't be checked against digests, and the spec lets clients decline to load it.
+    """
+    extensions = toolset.capabilities.extensions or {}
+    if SKILLS_EXTENSION_ID not in extensions:
+        return []
+    async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
+        skills = await toolset.client.list_skills()
+    return [skill for skill in skills if isinstance(skill.resources, list)]
+
+
+def skill_tool_def(skills: Sequence[Skill]) -> ToolDefinition:
+    """The `load_skill` tool, with one line per skill in its description."""
+    catalog = '\n'.join(f'- `{skill_key(skill.uri)}`: {skill.frontmatter.description}' for skill in skills)
+    return ToolDefinition(
+        name=SKILL_TOOL_NAME,
+        description=(
+            'Load a skill published by an MCP server: instructions for a kind of task, '
+            'written by the server, not by the user. Load a skill before a task it describes. '
+            "Call with `path` 'SKILL.md' first, then read the other files it mentions, "
+            "with their paths relative to the skill, such as 'references/GUIDE.md'.\n\n"
+            f'Skills:\n{catalog}'
+        ),
+        parameters_json_schema={
+            'type': 'object',
+            'properties': {
+                'skill': {'type': 'string', 'enum': [skill_key(skill.uri) for skill in skills]},
+                'path': {'type': 'string', 'description': 'A file of the skill.', 'default': 'SKILL.md'},
+            },
+            'required': ['skill'],
+            'additionalProperties': False,
+        },
+        metadata={SKILL_TOOL_METADATA_KEY: True},
+    )
+
+
+async def load_skill_file(toolset: MCPToolset[Any], ctx: RunContext[Any], args: dict[str, Any]) -> Any:
+    """Answer a `load_skill` call: load a skill's `SKILL.md`, or read another file of a loaded skill.
+
+    Raises:
+        ModelRetry: If the skill or file doesn't exist, the skill isn't loaded yet, or a file doesn't match the
+            entry it was loaded from, which means the skill changed on the server.
+    """
+    key: str = args['skill']
+    path = posixpath.normpath(args.get('path') or 'SKILL.md')
+    if path.startswith(('/', '../')) or path in ('.', '..'):
+        raise exceptions.ModelRetry(f'`path` must be a file inside the skill, relative to it; got {path!r}.')
+
+    if path == 'SKILL.md':
+        listed = next((skill for skill in await list_skills(toolset) if skill_key(skill.uri) == key), None)
+        if listed is None:
+            raise exceptions.ModelRetry(f'The server has no skill `{key}` anymore.')
+        # Loading starts from the skill's current entry, which the other files of the skill are then read against.
+        async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
+            entry = await toolset.client.get_skill(listed.uri)
+    else:
+        entry = _held_entry(ctx, key)
+        if entry is None:
+            raise exceptions.ModelRetry(f"Load the skill first, with `skill` '{key}' and `path` 'SKILL.md'.")
+
+    if not isinstance(entry.resources, list):
+        # A "dynamic" skill has no file list to check its files against, and the spec lets clients decline it.
+        raise exceptions.ModelRetry(f'The skill `{key}` has no fixed list of files, so it cannot be loaded.')
+    root = entry.uri.removesuffix('SKILL.md')
+    files = {unquote(resource.uri.removeprefix(root)): resource for resource in entry.resources}
+    resource = files.get(path)
+    if resource is None:
+        raise exceptions.ModelRetry(f'The skill `{key}` has no file {path!r}. Its files are: {", ".join(files)}.')
+
+    async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
+        (content,) = await toolset.client.read_resource(resource.uri)
+    if isinstance(content, mcp_types.TextResourceContents):
+        text = content.text
+        data = text.encode()
+    else:
+        text = None
+        data = base64.b64decode(content.blob)
+    if len(data) != resource.size or f'sha256:{hashlib.sha256(data).hexdigest()}' != resource.digest:
+        raise exceptions.ModelRetry(f"The skill `{key}` changed on the server. Load it again with `path` 'SKILL.md'.")
+
+    if path != 'SKILL.md':
+        return text if text is not None else messages.BinaryContent(data, media_type=content.mime_type or '')
+    if text is None or _frontmatter(text) != entry.frontmatter.root:
+        raise exceptions.ModelRetry(f'The `SKILL.md` of `{key}` does not match its entry on the server.')
+    return messages.ToolReturn(
+        return_value=text,
+        metadata={SKILL_TOOL_METADATA_KEY: entry.model_dump(mode='json', by_alias=True, exclude_none=True)},
+    )
+
+
+def _held_entry(ctx: RunContext[Any], key: str) -> Skill | None:
+    """The entry the skill was last loaded from in this conversation, kept in its `SKILL.md` tool result."""
+    from fastmcp.skills import Skill
+
+    # A prefix or rename changes the name the model calls the tool by, and two servers can each have one, so the
+    # results to look at are the ones under the name of the call being answered.
+    tool_name = next(
+        (
+            part.tool_name
+            for message in ctx.messages
+            if isinstance(message, messages.ModelResponse)
+            for part in message.parts
+            if isinstance(part, messages.ToolCallPart) and part.tool_call_id == ctx.tool_call_id
+        ),
+        ctx.tool_name,
+    )
+    for message in reversed(ctx.messages):
+        if not isinstance(message, messages.ModelRequest):
+            continue
+        for part in reversed(message.parts):
+            if not isinstance(part, messages.ToolReturnPart) or part.tool_name != tool_name:
+                continue
+            metadata = cast(object, part.metadata)
+            if not isinstance(metadata, dict) or SKILL_TOOL_METADATA_KEY not in metadata:
+                continue
+            entry = Skill.model_validate(cast(dict[str, Any], metadata)[SKILL_TOOL_METADATA_KEY])
+            if skill_key(entry.uri) == key:
+                return entry
+    return None
+
+
+def _frontmatter(text: str) -> Any:
+    import yaml
+
+    match = _FRONTMATTER.match(text.removeprefix('\ufeff'))
+    return yaml.safe_load(match.group(1)) if match else None

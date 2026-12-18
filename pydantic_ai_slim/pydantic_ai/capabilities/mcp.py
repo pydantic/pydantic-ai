@@ -95,6 +95,16 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
     handled by the model provider.
     """
 
+    include_skills: bool = False
+    """Whether to give the model the skills the server publishes, through a `load_skill` tool.
+
+    Off by default. See [`MCPToolset.include_skills`][pydantic_ai.mcp.MCPToolset.include_skills].
+    With `allowed_tools`, list `'load_skill'` too.
+
+    Applies to the local toolset the capability builds, like `include_instructions`. Native MCP doesn't
+    carry skills.
+    """
+
     _telemetry_url_derived_id: str | None = field(init=False, repr=False, compare=False, default=None)
     """Whether the final configured ID came from the URL (retained by capability merges)."""
 
@@ -113,6 +123,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         tool_prefix: str | bool | None = None,
         description: str | None = None,
         include_instructions: bool = True,
+        include_skills: bool = False,
         defer_loading: bool = False,
     ) -> None:
         if tool_prefix == '':
@@ -172,7 +183,12 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             # Stamp the derived id so this leaf can be used with durable execution too. `self.url` is
             # usually `None` here (the input carries its own connection), so the id comes from an
             # explicit `id=` or a native `MCPServerTool`, matching the `_build_local` URL path.
-            local = MCPToolset(local, include_instructions=include_instructions, id=self._derive_id(self.url))
+            local = MCPToolset(
+                local,
+                include_instructions=include_instructions,
+                include_skills=include_skills,
+                id=self._derive_id(self.url),
+            )
             # Without a URL of its own the capability has no marker to give, so a client or transport the
             # toolset derived its `id` from keeps the toolset's own.
             if self._telemetry_url_derived_id is not None:
@@ -184,6 +200,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         self.tool_prefix = tool_prefix
         self.description = description
         self.include_instructions = include_instructions
+        self.include_skills = include_skills
         self.defer_loading = defer_loading
         self.__post_init__()
 
@@ -331,6 +348,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
                 url,
                 headers=local_headers,
                 include_instructions=self.include_instructions,
+                include_skills=self.include_skills,
                 id=self._derive_id(url),
             )
             if self.id is None and not isinstance(self.native, MCPServerTool):
@@ -374,6 +392,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         tool_prefix: str | bool | None = None,
         description: str | None = None,
         include_instructions: bool = True,
+        include_skills: bool = False,
         defer_loading: bool = False,
     ) -> MCP[AgentDepsT]:
         """Construct an `MCP` capability from spec-serializable args.
@@ -400,6 +419,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             tool_prefix=tool_prefix,
             description=description,
             include_instructions=include_instructions,
+            include_skills=include_skills,
             defer_loading=defer_loading,
         )
 

@@ -447,6 +447,30 @@ The instructions are read each time the toolset connects, which by default is on
 
 A toolset for a server URL that you don't give an `id` takes the URL's hostname as its `id`, as in `toolset:localhost`, with `-` in place of the `:`s of an IPv6 address. Only an `id` you choose is stamped as the `toolset_id` of the server's tool definitions, and [durable execution](../durable_execution/overview.md) doesn't accept a derived one: name the toolset with `id=` there. If two toolsets would take the same hostname, as for two servers on one host, neither keeps it for its instructions, which then rewrite the prefix as plain text, with a warning suggesting a distinct `id=` for each. A stdio or in-process server without an `id` has nothing to key its instructions by either, so pass `id=` to append them.
 
+## Server skills
+
+A server can publish [skills](https://modelcontextprotocol.io/extensions/skills/overview) next to its tools: instructions for a kind of task, in a `SKILL.md` file with other files beside it. Set `include_skills=True` to give them to the model:
+
+```python {title="mcp_server_include_skills.py"}
+from pydantic_ai import Agent
+from pydantic_ai.mcp import MCPToolset
+
+toolset = MCPToolset('http://localhost:8000/mcp', include_skills=True)
+agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+```
+
+The model gets one `load_skill` tool. Its description lists each skill's name and description, so the model knows what's there without loading any of them. Calling it with a skill's name returns that skill's `SKILL.md`, and calling it again with a `path`, such as `references/FORMS.md`, returns another file of the skill. Files are fetched only when the model asks for them.
+
+Each file is checked before the model sees it:
+
+- A file is read only after its skill's `SKILL.md` was loaded, and only if the skill's entry listed it then. The entry is kept in the metadata of the `SKILL.md` tool result, so a later run on the same message history can still read the skill's files.
+- A file's size and SHA-256 digest must match the entry. If the skill changed on the server since it was loaded, the model is asked to load it again.
+- A skill whose files the server lists as `"dynamic"` can't be checked this way, so it isn't offered.
+
+The server writes the skills, so the model receives them as tool results, never as instructions, and the tool description tells the model they come from the server. A skill's `allowed-tools` field is ignored.
+
+Skills need FastMCP 4.1.2 or later, a server on MCP protocol revision `2026-07-28` or later, and PyYAML, all installed by the `mcp-skills` optional group: `pip install "pydantic-ai-slim[mcp-skills]"`. If you pass your own `fastmcp.Client`, build it with `extensions=[SkillsClientExtension()]` from `fastmcp.skills`. A server that publishes no skills gets no `load_skill` tool. The [`MCP`](../capabilities/mcp.md) capability takes `include_skills` too.
+
 ## Tool metadata
 
 MCP tools can include metadata that provides additional information about the tool's characteristics, which can be useful when [filtering tools][pydantic_ai.toolsets.FilteredToolset]. The `meta` and `annotations` fields can be found on the `metadata` dict on the [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] object that's passed to filter functions, and the tool's output schema (if any) is available as the `return_schema` field.

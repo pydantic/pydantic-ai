@@ -95,6 +95,10 @@ agent = Agent(
 
 Give the capability an `id`, which names it in the note. Lowering it doesn't change the server's tool names and descriptions, which still reach the model as the server wrote them.
 
+## Server skills
+
+Pass `include_skills=True` to give the model the [skills the server publishes](../mcp/client.md#server-skills) through a `load_skill` tool. With `allowed_tools`, list `'load_skill'` as well. Like `include_instructions`, this applies to the local toolset the capability builds; native MCP doesn't carry skills.
+
 ## Per-user credentials
 
 In an app where each user has their own credentials for the MCP server, one agent serves all of them, so `authorization_token` and `headers` can't be fixed when the capability is created. Pass a function instead: it's called with the [run context][pydantic_ai.tools.RunContext] at the start of each run, so it can read the current user's token from the run's [dependencies](../dependencies.md):
