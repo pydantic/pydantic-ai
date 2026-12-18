@@ -1180,7 +1180,9 @@ def test_comparing_union_members_keeps_no_more_text_than_the_output_holds(monkey
     monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 64)
     depth = 30
     defs = _doubling_defs('B', depth, lambda ref: ref)
-    defs[f'B{depth}'] = {'type': 'string', 'const': 'a' * 1000}
+    # The text dwarfs the fixed allocations that `tracemalloc` also counts while tracing, such as a lazy import
+    # or another thread's work, so the peak tracks the text the code keeps and not the interpreter's noise.
+    defs[f'B{depth}'] = {'type': 'string', 'const': 'a' * 10_000}
     tracemalloc.start()
     try:
         sig = FunctionSignature.from_schema(
