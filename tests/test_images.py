@@ -100,7 +100,12 @@ with try_import() as openai_imports_successful:
     from pydantic_ai.providers.openai import OpenAIProvider
 
 with try_import() as google_imports_successful:
+    from google.auth.exceptions import (
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
     from google.genai import Client as GoogleClient, errors as google_errors, types as google_types
+    from google.oauth2.credentials import Credentials as GoogleCredentials
 
     import pydantic_ai.images.google as google_images
     from pydantic_ai.images.google import (
@@ -2210,6 +2215,44 @@ async def test_google_image_generation_transport_error(
     assert type(exc_info.value) is expected
     assert exc_info.value.phase == phase
     assert isinstance(exc_info.value.__cause__, transport_error)
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+@pytest.mark.parametrize(
+    'refresh_error',
+    [
+        pytest.param(GoogleAuthTransportError('token endpoint unreachable'), id='transport'),
+        pytest.param(GoogleAuthRefreshError('missing token file'), id='refresh'),
+    ],
+)
+async def test_google_image_generation_credential_refresh_error_is_wrapped(
+    refresh_error: GoogleAuthTransportError | GoogleAuthRefreshError,
+):
+    """A failed credential refresh raises `ModelConnectionError`, not google-auth's own error (#17379).
+
+    `google.genai` refreshes credentials before sending, so no request is made and there is nothing to record.
+    """
+
+    class FailingCredentials(GoogleCredentials):
+        def refresh(self, request: object) -> None:
+            raise refresh_error
+
+    credentials = FailingCredentials(
+        token=None,
+        refresh_token='refresh-token',
+        token_uri='http://127.0.0.1:9/token',
+        client_id='client-id',
+        client_secret='client-secret',
+    )
+    provider = GoogleCloudProvider(credentials=credentials, project='test-project', location='us-central1')
+    model = GoogleImageGenerationModel('gemini-2.5-flash-image', provider=provider)
+
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await model.generate('tiny robot')
+
+    assert type(exc_info.value) is ModelConnectionError
+    assert exc_info.value.message == str(refresh_error)
+    assert exc_info.value.__cause__ is refresh_error
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')

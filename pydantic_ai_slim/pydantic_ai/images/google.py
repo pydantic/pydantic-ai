@@ -29,6 +29,10 @@ from .result import GeneratedImage, ImageGenerationResult
 from .settings import ImageGenerationSettings
 
 try:
+    from google.auth.exceptions import (
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
     from google.genai import Client, errors
     from google.genai.types import (
         BlobDict,
@@ -257,6 +261,10 @@ class GoogleImageGenerationModel(ImageGenerationModel):
             # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
             timeout = isinstance(e, httpx2.TimeoutException)
             raise connection_error(self.model_name, transport_error_message(e), e, timeout=timeout) from e
+        except (GoogleAuthTransportError, GoogleAuthRefreshError) as e:
+            # `google.genai` refreshes credentials before sending, so a failed refresh surfaces as google-auth's
+            # own error, not an `APIError` or an httpx transport error (#17379).
+            raise connection_error(self.model_name, transport_error_message(e), e, timeout=False) from e
 
         return self._map_response(prompt, response)
 

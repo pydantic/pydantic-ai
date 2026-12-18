@@ -116,6 +116,10 @@ from ..parts_from_messages import part_types_from_messages
 from .citation_utils import IsCitationList
 
 with try_import() as imports_successful:
+    from google.auth.exceptions import (
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
     from google.genai import Client, errors
     from google.genai.types import (
         Blob,
@@ -149,6 +153,7 @@ with try_import() as imports_successful:
         Segment,
         UploadToFileSearchStoreConfigDict,
     )
+    from google.oauth2.credentials import Credentials as GoogleCredentials
 
     from pydantic_ai.models.google import (
         GeminiStreamedResponse,
@@ -6073,6 +6078,51 @@ async def test_google_connect_error_is_wrapped(allow_model_requests: None, strea
     assert exc_info.value.phase == 'connect'
     assert exc_info.value.message == 'connection refused'
     assert isinstance(exc_info.value.__cause__, HTTPX2ConnectError)
+
+
+@pytest.mark.parametrize(
+    ('refresh_error', 'stream'),
+    [
+        pytest.param(GoogleAuthTransportError('token endpoint unreachable'), False, id='transport-request'),
+        pytest.param(GoogleAuthTransportError('token endpoint unreachable'), True, id='transport-stream'),
+        pytest.param(GoogleAuthRefreshError('missing token file'), False, id='refresh-request'),
+        pytest.param(GoogleAuthRefreshError('missing token file'), True, id='refresh-stream'),
+    ],
+)
+async def test_google_credential_refresh_error_is_wrapped(
+    allow_model_requests: None,
+    refresh_error: GoogleAuthTransportError | GoogleAuthRefreshError,
+    stream: bool,
+):
+    """A failed credential refresh raises `ModelConnectionError`, not google-auth's own error (#17379).
+
+    `google.genai` refreshes credentials before sending, so no request is made and there is nothing to record.
+    """
+
+    class FailingCredentials(GoogleCredentials):
+        def refresh(self, request: object) -> None:
+            raise refresh_error
+
+    credentials = FailingCredentials(
+        token=None,
+        refresh_token='refresh-token',
+        token_uri='http://127.0.0.1:9/token',
+        client_id='client-id',
+        client_secret='client-secret',
+    )
+    provider = GoogleCloudProvider(credentials=credentials, project='test-project', location='us-central1')
+    model = GoogleModel('gemini-2.5-flash', provider=provider)
+
+    with pytest.raises(ModelAPIError) as exc_info:
+        if stream:
+            async with Agent(model).run_stream('test'):
+                pass  # pragma: no cover
+        else:
+            await Agent(model).run('test')
+
+    assert type(exc_info.value) is ModelConnectionError
+    assert exc_info.value.message == str(refresh_error)
+    assert exc_info.value.__cause__ is refresh_error
 
 
 async def test_google_stream_read_error_mid_stream_is_wrapped(allow_model_requests: None):
