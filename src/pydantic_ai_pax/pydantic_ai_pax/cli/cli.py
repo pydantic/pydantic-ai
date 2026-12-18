@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
+from typing import TYPE_CHECKING, Literal, NoReturn, TypeAlias, get_args
 
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.ui.rendering.splash import Splash
@@ -578,9 +578,7 @@ def _launch(
         _relaunch(args, relaunch, launched=launched, launch_folder=launch_folder)
     except (ValueError, TypeError, ImportError, AttributeError, LookupError, OSError) as exc:
         _report_kept_worktree(worktree)
-        if store is not None and _is_validation_error(exc) and (invalid := store.invalid()):
-            parser.exit(2, ''.join(_invalid_setting_line(parser.prog, key, why) for key, why in invalid.items()))
-        parser.error(str(exc))
+        _launch_error(parser, exc, store)
     except KeyboardInterrupt:
         if _interrupt_fails(args):
             raise SystemExit(130) from None
@@ -670,15 +668,20 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
         gc.enable()
 
 
-def _is_validation_error(exc: BaseException) -> bool:
+def _launch_error(parser: argparse.ArgumentParser, exc: Exception, store: 'SettingsStore | None') -> NoReturn:
+    """Exit for `exc`, naming each saved setting that stops Pax from starting and the command that clears it."""
     from pydantic import ValidationError
 
-    return isinstance(exc, ValidationError)
-
-
-def _invalid_setting_line(prog: str, key: str, reason: str) -> str:
-    """Name a saved setting that stops Pax from starting, and the command that clears it."""
-    return f'{prog}: saved setting {key} is invalid: {reason.rstrip(".")}. Run `{prog} config reset {key}` to fix it.\n'
+    if store is not None and isinstance(exc, ValidationError) and (invalid := store.invalid()):
+        prog = parser.prog
+        parser.exit(
+            2,
+            ''.join(
+                f'{prog}: saved setting {key} is invalid: {why.rstrip(".")}. Run `{prog} config reset {key}` to fix it.\n'
+                for key, why in invalid.items()
+            ),
+        )
+    parser.error(str(exc))
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:
