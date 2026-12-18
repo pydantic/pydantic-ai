@@ -409,7 +409,8 @@ class TestMemorySnapshots:
     async def test_only_the_latest_snapshot_of_each_scope_is_kept(self, handler: str) -> None:
         """An earlier snapshot of a scope is superseded by a later one, an empty one included.
 
-        One before a provider's compaction is no longer seen by the model, nor read by `Memory`, so it isn't carried.
+        The strategy doesn't carry one before a provider's compaction, but core adds the latest of its scope again after
+        that compaction, as for any part that must survive compaction, in a history without `run_id` too (#17183).
         """
         history = [
             _snapshot('from before', scope='before'),
@@ -435,7 +436,7 @@ class TestMemorySnapshots:
             for part in message.parts
             if isinstance(part, MemorySnapshotPart)
         ]
-        assert kept == [('other', 'works on X'), ('s', '')]
+        assert kept == [('other', 'works on X'), ('s', ''), ('before', 'from before')]
 
 
 class TestSummaryUsage:
