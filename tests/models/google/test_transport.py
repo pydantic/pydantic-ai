@@ -410,14 +410,19 @@ def test_neon_thinking_levels_on_every_transport(
 @pytest.mark.parametrize(
     ('make_provider', 'profile', 'expected'),
     [
-        pytest.param(lambda: GoogleProvider(api_key='mock-api-key'), None, ('MINIMAL', 'XHIGH'), id='gemini_api'),
         pytest.param(
-            lambda: GoogleCloudProvider(api_key='mock-api-key'), None, ('MINIMAL', 'XHIGH'), id='google_cloud'
+            lambda: GoogleProvider(api_key='mock-api-key'), None, ('MINIMAL', 'MINIMAL', 'XHIGH'), id='gemini_api'
+        ),
+        pytest.param(
+            lambda: GoogleCloudProvider(api_key='mock-api-key'),
+            None,
+            ('MINIMAL', 'MINIMAL', 'XHIGH'),
+            id='google_cloud',
         ),
         pytest.param(
             lambda: GoogleProvider(api_key='mock-api-key'),
             GoogleModelProfile(google_thinking_levels=frozenset(('LOW', 'MEDIUM', 'HIGH'))),
-            ('LOW', 'HIGH'),
+            ('LOW', 'LOW', 'HIGH'),
             id='gemini_api_user_levels_win',
         ),
     ],
@@ -425,20 +430,25 @@ def test_neon_thinking_levels_on_every_transport(
 def test_helium_thinking_levels_on_every_transport(
     make_provider: Callable[[], Provider[Client]],
     profile: GoogleModelProfile | None,
-    expected: tuple[GoogleThinkingLevel, GoogleThinkingLevel],
+    expected: tuple[GoogleThinkingLevel, GoogleThinkingLevel, GoogleThinkingLevel],
 ) -> None:
     """`gemini-helium` takes every level from `MINIMAL` to `XHIGH` on both transports.
 
-    So `thinking=False` and `'minimal'` send `MINIMAL` (never downgraded to `LOW`) and `'xhigh'` sends `XHIGH`.
+    So `thinking=False` and `'minimal'` send `MINIMAL` (never downgraded to `LOW`) and `'xhigh'` sends `XHIGH`;
+    with user levels of `LOW` to `HIGH`, `'minimal'` snaps to `LOW` like `thinking=False` does.
     Not a VCR test: the level is decided before the request is built, and the level set itself is pinned by
     `tests/profiles/test_google.py::test_model_profile_thinking_levels`.
     """
     m = GoogleModel('gemini-helium', provider=make_provider(), profile=profile)
     sent = [
         m._translate_thinking(GoogleModelSettings(), ModelRequestParameters(thinking=thinking))  # pyright: ignore[reportPrivateUsage]
-        for thinking in (False, 'xhigh')
+        for thinking in (False, 'minimal', 'xhigh')
     ]
-    assert sent == [{'thinking_level': expected[0]}, {'include_thoughts': True, 'thinking_level': expected[1]}]
+    assert sent == [
+        {'thinking_level': expected[0]},
+        {'include_thoughts': True, 'thinking_level': expected[1]},
+        {'include_thoughts': True, 'thinking_level': expected[2]},
+    ]
     if profile is None:
         assert m.profile.get('google_supports_minimal_thinking_level') is True
 
