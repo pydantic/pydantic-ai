@@ -80,98 +80,83 @@ class PathPolicyWorkspace(WrapperWorkspace):
     def refuses_commands(self) -> bool:
         return bool(self._patterns) or super().refuses_commands
 
-    # Each method opens the call's one span around its checks, so the lookups they make add none, and a refusal is
-    # recorded on it.
-
     async def read_bytes(self, path: str) -> bytes:
         resolved = await self.resolve(path)
-        with self._span('read_bytes', content={'file.path': resolved}) as span:
-            self._check(await self._locations(resolved))
-            data = await self.wrapped.read_bytes(resolved)
-            span.set_attribute('file.size', len(data))
-            return data
+        self._check(await self._locations(resolved))
+        return await self.wrapped.read_bytes(resolved)
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         resolved = await self.resolve(path)
-        with self._span('write_bytes', content={'file.path': resolved}) as span:
-            span.set_attribute('file.size', len(data))
-            self._check(await self._locations(resolved), write=True)
-            await self.wrapped.write_bytes(resolved, data)
+        self._check(await self._locations(resolved), write=True)
+        await self.wrapped.write_bytes(resolved, data)
 
     async def stat(self, path: str) -> FileEntry:
         resolved = await self.resolve(path)
-        with self._span('stat', content={'file.path': resolved}):
-            locations = await self._locations(resolved)
-            self._check(locations, is_dir=True)
-            try:
-                entry = await self.wrapped.stat(resolved)
-            except FileNotFoundError:
-                # Answer a missing file the policy would refuse as a refusal, so `stat` doesn't tell which exist.
-                self._check(locations)
-                raise
-            if not entry.is_dir:
-                self._check(locations)
-            return entry
+        locations = await self._locations(resolved)
+        self._check(locations, is_dir=True)
+        try:
+            entry = await self.wrapped.stat(resolved)
+        except FileNotFoundError:
+            # Answer a missing file the policy would refuse as a refusal, so `stat` doesn't tell which exist.
+            self._check(locations)
+            raise
+        if not entry.is_dir:
+            self._check(locations)
+        return entry
 
     async def exists(self, path: str) -> bool:
         resolved = await self.resolve(path)
-        with self._span('exists', content={'file.path': resolved}):
-            locations = await self._locations(resolved)
-            if any(self._patterns.denied_by(location) for location in locations):
-                return False
-            if not await self.wrapped.exists(resolved):
-                return False
-            return (
-                all(self._patterns.readable(location) for location in locations)
-                or (await self.wrapped.stat(resolved)).is_dir
-            )
+        locations = await self._locations(resolved)
+        if any(self._patterns.denied_by(location) for location in locations):
+            return False
+        if not await self.wrapped.exists(resolved):
+            return False
+        return (
+            all(self._patterns.readable(location) for location in locations)
+            or (await self.wrapped.stat(resolved)).is_dir
+        )
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         resolved = await self.resolve(path)
-        with self._span('list_dir', content={'file.path': resolved}):
-            locations = await self._locations(resolved)
-            self._check(locations, is_dir=True)
-            try:
-                entries = await self.wrapped.list_dir(resolved)
-            except (FileNotFoundError, NotADirectoryError):
-                # As in `stat`: a refusal, not which error, for a file the policy would refuse.
-                self._check(locations)
-                raise
-            return [
-                entry
-                for entry in entries
-                if all(
-                    self._patterns.denied_by(child) is None if entry.is_dir else self._patterns.readable(child)
-                    for child in (_child(location, entry.name) for location in locations)
-                )
-            ]
+        locations = await self._locations(resolved)
+        self._check(locations, is_dir=True)
+        try:
+            entries = await self.wrapped.list_dir(resolved)
+        except (FileNotFoundError, NotADirectoryError):
+            # As in `stat`: a refusal, not which error, for a file the policy would refuse.
+            self._check(locations)
+            raise
+        return [
+            entry
+            for entry in entries
+            if all(
+                self._patterns.denied_by(child) is None if entry.is_dir else self._patterns.readable(child)
+                for child in (_child(location, entry.name) for location in locations)
+            )
+        ]
 
     async def make_dir(self, path: str) -> None:
         resolved = await self.resolve(path)
-        with self._span('make_dir', content={'file.path': resolved}):
-            self._check(await self._locations(resolved), write=True)
-            await self.wrapped.make_dir(resolved)
+        self._check(await self._locations(resolved), write=True)
+        await self.wrapped.make_dir(resolved)
 
     async def remove(self, path: str) -> None:
         resolved = await self.resolve(path)
-        with self._span('remove', content={'file.path': resolved}):
-            locations = await self._locations(resolved)
-            self._check(locations, write=True)
-            for suffix, is_dir, targets in await self._tree(resolved):
-                self._check([_child(location, suffix) for location in locations], write=True, is_dir=is_dir)
-                # As for a link removed on its own, where a link under the directory leads is checked too.
-                self._check(targets, write=True, is_dir=is_dir)
-            await self.wrapped.remove(resolved)
+        locations = await self._locations(resolved)
+        self._check(locations, write=True)
+        for suffix, is_dir, targets in await self._tree(resolved):
+            self._check([_child(location, suffix) for location in locations], write=True, is_dir=is_dir)
+            # As for a link removed on its own, where a link under the directory leads is checked too.
+            self._check(targets, write=True, is_dir=is_dir)
+        await self.wrapped.remove(resolved)
 
     async def move(self, src: str, dst: str) -> None:
-        with self._span('move', content={'file.path': await self.resolve(src)}):
-            source, destination = await self._check_transfer_policy(src, dst, write_source=True)
-            await self.wrapped.move(source, destination)
+        source, destination = await self._check_transfer_policy(src, dst, write_source=True)
+        await self.wrapped.move(source, destination)
 
     async def copy(self, src: str, dst: str) -> None:
-        with self._span('copy', content={'file.path': await self.resolve(src)}):
-            source, destination = await self._check_transfer_policy(src, dst, write_source=False)
-            await self.wrapped.copy(source, destination)
+        source, destination = await self._check_transfer_policy(src, dst, write_source=False)
+        await self.wrapped.copy(source, destination)
 
     async def run(
         self,

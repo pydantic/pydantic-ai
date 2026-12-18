@@ -261,7 +261,6 @@ async def test_a_path_policy_adds_no_spans(tmp_path: Path, instrumented: Instrum
             {
                 'name': 'workspace read_bytes',
                 'status': 'ERROR',
-                'file.path': '<root>/.env',
                 'error.type': 'PermissionError',
             },
             {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.path': '<root>/notes.txt', 'file.size': 5},
