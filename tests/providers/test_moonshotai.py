@@ -248,7 +248,9 @@ async def test_moonshotai_thinking_request_fields(
         pytest.param('kimi-k3', None, {}, id='k3'),
         pytest.param('kimi-k3.1-pro', None, {}, id='k3.1-pro'),
         # The drop reads `ModelSettings` keys only, so a value the caller put in `extra_body` is still sent.
-        pytest.param('kimi-k3', {'temperature': 0.5}, {'temperature': 0.5}, id='k3-extra-body'),
+        pytest.param(
+            'kimi-k3', {'temperature': 0.5, 'top_p': 0.5}, {'temperature': 0.5, 'top_p': 0.5}, id='k3-extra-body'
+        ),
         # The declaration is K3-scoped: a non-K3 Moonshot model keeps receiving both.
         pytest.param('kimi-k2.5', None, {'temperature': 0.2, 'top_p': 0.9}, id='k2.5'),
     ],
