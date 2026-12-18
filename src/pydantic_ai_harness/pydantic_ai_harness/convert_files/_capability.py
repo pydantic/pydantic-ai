@@ -62,7 +62,9 @@ class ConvertFiles(AbstractCapability[AgentDepsT]):
     [`ModelProfile`][pydantic_ai.profiles.ModelProfile] of the model serving that attempt leaves out of
     `supported_image_media_types` is converted: to JPEG for a HEIC, HEIF or AVIF photo and to PNG for anything
     else, or to whichever of the two the model reads. The converted image goes out with that request only; the
-    message history keeps the original, so a later model that reads the original type gets it.
+    message history keeps the original, so a later model that reads the original type gets it. Images in capability
+    data that can carry files, like a background tool's result or content from a capability at `'none'` authority,
+    are converted the same way, and stay framed as that capability's data.
 
     A model whose profile lists no image media types reads any image, so nothing is converted for it, and one that
     doesn't read images at all is left to [`FileUnderstanding`][pydantic_ai.capabilities.FileUnderstanding] or the

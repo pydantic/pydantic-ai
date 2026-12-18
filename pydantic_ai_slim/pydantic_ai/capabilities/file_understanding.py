@@ -74,7 +74,9 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
     sees the description in the file's place; files it accepts are sent as they are. With
     [`ModelFallback`][pydantic_ai.capabilities.ModelFallback], each candidate is judged by its own profile, so
     one that reads the file gets it and only one that can't gets the description. Without this capability, a
-    file a tool returned that the model cannot read is replaced by a note saying so instead.
+    file a tool returned that the model cannot read is replaced by a note saying so instead. Files in capability
+    data that can carry them, like a background tool's result or content from a capability at `'none'` authority,
+    are handled the same way, and stay framed as that capability's data.
 
     ```python
     from pydantic_ai import Agent, DocumentUrl
