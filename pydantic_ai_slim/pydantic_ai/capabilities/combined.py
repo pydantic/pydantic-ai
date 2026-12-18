@@ -783,7 +783,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     if (inner := _activation_combination(capability)) is not None:
                         newly_activated.extend(await inner._activate(cap_ctx))
                     continue
-                await capability.on_activate(cap_ctx)
+                try:
+                    await capability.on_activate(cap_ctx)
+                except BaseException:
+                    # `on_deactivate` won't run for it, so what it set up for this activation goes now.
+                    _drop_activation_state(capability, ctx)
+                    raise
                 activated[id(capability)] = capability
                 newly_activated.append(capability)
         except BaseException as error:
@@ -1740,7 +1745,23 @@ async def _deactivate_in_order(
             if suspends_run(ctx, error):
                 raise
             errors.append(error)
+        finally:
+            # After `on_deactivate`, which can still read it to release what the activation held.
+            _drop_activation_state(capability, ctx)
     return errors
+
+
+def _drop_activation_state(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> None:
+    """Drop the `'activation'`-scoped `CapabilityState` of `capability`, and of the capabilities it wraps."""
+    run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+    if run_state is None:
+        # A context built outside a run, such as in a hook's unit test, holds no state to drop.
+        return
+    run_state.drop(capability, 'activation')
+    # A wrapper's hooks run the wrapped capability's own methods, which read its state, not the wrapper's.
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+        run_state.drop(capability, 'activation')
 
 
 def _ctx_for_cap(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
