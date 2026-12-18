@@ -58,6 +58,10 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
         "API client of `FirecrawlSearch` and `KeenableSearch`: the base URL is the developer's, and the caller "
         'routes it with `http_client=`.'
     ),
+    'pydantic_ai_harness/agent37_sandbox/_api.py': (
+        'Agent37 control and exec requests use fixed HTTPS hosts, validated instance ID path segments, and disabled '
+        'redirects. Applications can supply their own client with `http_client=`.'
+    ),
     'pydantic_ai/models/__init__.py': (
         '`create_async_http_client` serves SDKs that still take a legacy `httpx.AsyncClient`: '
         "it is the caller's client to configure."
@@ -73,6 +77,7 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     'pydantic_ai/providers/anthropic.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/cloudflare.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/cohere.py': 'Legacy `httpx` model provider client; caller configures `http_client=`.',
+    'pydantic_ai/providers/deepgram.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/elevenlabs.py': 'Model provider client; the caller supplies `http_client=`.',
     'pydantic_ai/providers/github.py': 'Legacy `httpx` model provider client; caller configures `http_client=`.',
     'pydantic_ai/providers/google.py': 'Model provider client; the caller supplies `http_client=`.',

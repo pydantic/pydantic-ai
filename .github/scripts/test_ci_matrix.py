@@ -189,6 +189,10 @@ def _call(name: str, arguments: list[object]) -> object:
         (argument,) = arguments
         assert isinstance(argument, str)
         return json.loads(argument)
+    if name == 'format':
+        template, *values = arguments
+        assert isinstance(template, str)
+        return template.format(*map(_text, values))
     raise AssertionError(f'unsupported function {name}()')
 
 
@@ -375,7 +379,7 @@ def _all_extras_splits(version: str, route: str) -> int:
     """The shards `test-all-extras` splits a Python version's tests into on a route."""
     if version == '3.11':
         return 3 if route == 'harness_only' else 4
-    return 1 if route == 'harness_only' else 2
+    return 2
 
 
 @pytest.mark.parametrize('event_name', ('pull_request', 'push', 'merge_group'))
@@ -395,7 +399,7 @@ def test_all_extras_shards_match_the_partition(event_name: str, route: str):
     legs = _expand('test-all-extras', event_name, route)
     assert len(legs) == len(expected)
     assert {(leg['python-version'], leg['shard']) for leg in legs} == expected
-    assert job['timeout-minutes'] == 20
+    assert job['timeout-minutes'] == 30
     for leg in legs:
         version = _text(leg['python-version'])
         splits = _all_extras_splits(version, route)
@@ -432,6 +436,30 @@ def test_durable_exec_runs_each_suite_in_its_own_leg(event_name: str):
     assert suites('harness_only') == {
         key: {'durable-exec', 'harness-temporal'} if key == ('3.15', 'locked') else {'harness-temporal'} for key in full
     }
+
+
+@pytest.mark.parametrize('event_name', ('pull_request', 'merge_group'))
+@pytest.mark.parametrize('route', ('full', 'harness_only'))
+def test_durable_exec_shards_its_slow_coverage_legs(event_name: str, route: str):
+    job = _job('test-durable-exec')
+    env = _mapping(job['env'])
+    legs = _expand('test-durable-exec', event_name, route)
+    sharded: set[tuple[str, str]] = (
+        {('3.11', 'locked'), ('3.12', 'locked'), ('3.12', 'lowest')} if route == 'full' else set()
+    )
+    assert {
+        (_text(leg['python-version']), _text(leg['resolution']))
+        for leg in legs
+        if leg.get('shard') == 2 and leg['suite'] == 'durable-exec'
+    } == sharded
+    for leg in legs:
+        key = (_text(leg['python-version']), _text(leg['resolution']))
+        splits = 2 if leg['suite'] == 'durable-exec' and key in sharded else 1
+        context = {**_context(event_name, route), 'matrix': leg}
+        assert _render(env['SPLITS'], context) == splits
+        assert leg.get('shard', 1) in range(1, splits + 1)
+        suffix = f', shard {leg["shard"]}/2' if splits == 2 else ''
+        assert _render(job['name'], context) == f'test {leg["suite"]} on {key[0]} ({key[1]}{suffix})'
 
 
 def test_durable_exec_suite_selects_its_tests():

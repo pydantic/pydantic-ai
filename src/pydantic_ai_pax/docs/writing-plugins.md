@@ -221,6 +221,12 @@ tools for cleanup; it does not undo completed side effects or retry the run.
 Retained failed turns and restored interrupted sessions are marked interrupted so
 core can close unanswered tool calls on the next prompt without replaying them.
 A prompt cancelled by `on_turn_start` never starts an agent run and is not retained.
+For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus
+each batched follow-up) and `on_turn_end` fires once with `TurnEnd.text` holding the
+accepted entries joined by `\n`; any extra entry whose `TurnStart` fired but that does
+not join the batch (cancelled, failed, blank, overridden, or edited/removed while hooks
+awaited) gets a matching `TurnEnd(outcome='cancelled')` and, if still queued, runs on
+its own turn later.
 `/fork` fires both handlers for its background run too: an `on_turn_start` that cancels
 the prompt refuses the fork, and `on_turn_end` runs when the fork finishes.
 
@@ -678,7 +684,10 @@ has to wait for streamed text to finish and the editor and status row to
 get out of the way. `host.full_screen()` flushes pending output, suspends the
 editor's input reader, and restores the editor and its draft when the block exits.
 The editor remains active during agent turns. By default, Enter queues a separate
-turn with its own `turn_start` and `turn_end` hooks. Opt-in
+turn with its own `on_turn_start` and `on_turn_end` hooks; after an interrupted turn,
+consecutive plain queued prompts go into one turn as separate user parts (stopping at
+a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or `on_turn_start`
+cancellation). Opt-in
 `input.busy_delivery=next-checkpoint` instead steers new busy composer prompts
 through the same native enqueue path described below. The configured queue key (F4 by default) shows the saved delivery
 mode; `m` changes it, including when no input is queued. Current tool work finishes
@@ -1194,6 +1203,24 @@ the credential store with the scopes the service granted, tied to the Client ID.
 Changing the app, or asking for scopes the sign-in did not grant, means signing in
 again. Services with Dynamic Client Registration need none of this: add them as
 `/mcp` servers with OAuth.
+
+### Forget them on removal: `Plugin.credentials`
+
+List the `KeySlot`s and `SignInMethod`s your plugin keeps in its `credentials` class
+attribute. `/plugins remove` clears each slot and signs out of each sign-in, unless
+another enabled or loaded plugin lists the same one. `/plugins disable` keeps them, so turning the
+plugin on again needs no new sign-in. Pax reads the list from the loaded plugin, or
+from the class a module declaration names (a built-in, or one added with
+`/plugins add NAME module`), importing it if needed. A drop-in file, a Git checkout
+or a project's declaration that is not loaded is never imported, so removing it
+forgets nothing and, while it is enabled, it keeps nothing; run `/NAME logout`
+first. Removing a drop-in file only disables it, so it keeps them. Removing a
+built-in resets it, so it stays, and forgets them all the same.
+
+```python
+class ExamplePlugin(Plugin):
+    credentials = (KEY_SLOT, sign_in)
+```
 
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
 

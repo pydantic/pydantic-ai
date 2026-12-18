@@ -37,7 +37,7 @@ Pax adds what a terminal session needs around that: the TUI and its plugins, ses
 model and account switching. Two defaults are worth knowing. **Pax runs in `/permissions auto` by default**
 (backed by harness [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)): file edits and most
 commands run without asking, while commands that delete, push, rewrite history, use `sudo`, reach the
-network, or install packages, and changes to Pax's own settings, ask first (a convenience rather than a
+network, or install packages, and changes to Pax's own settings or the web orchestrator's state, ask first (a convenience rather than a
 sandbox; `/permissions read-only` asks before every file write and command, and `/permissions full` runs
 everything without asking). And Pax works in the directory you started it in until you run
 [`/workspace`](https://pydantic.dev/docs/ai/pax/#sandboxes), which starts a conversation somewhere isolated
@@ -77,7 +77,7 @@ loads that agent on its own without Pax's plugins, unless you name some with `-x
 Pax runs commands and edits files as you, outside any sandbox: by default,
 [`/permissions auto`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
 asks before commands that delete, push, rewrite history, use `sudo`, reach the network, or install
-packages, and before changes to Pax's own settings, a convenience rather than a sandbox. Run it in a
+packages, and before changes to Pax's own settings or the web orchestrator's state, a convenience rather than a sandbox. Run it in a
 project you trust, or in a [sandbox](#sandboxes).
 
 ## Pydantic AI, the harness SDK, `Coder`, and Pax
@@ -166,7 +166,9 @@ F4 (configurable in `/input`) then `m` switches new busy prompts between **after
 **next checkpoint**, after current tool work and before the next feasible model
 request. With older queued entries or a saved edit, choose **Steer/promote** at the
 next checkpoint or **Keep queue position** for after-turn delivery. Nothing silently
-falls back; commands keep their own routing. Held edits say
+falls back; commands keep their own routing. After an interrupted turn, consecutive
+plain queued prompts go into one turn as separate user parts, stopping at a command,
+`!` line, `$MODEL`/`+EFFORT` override, held edit, or hook cancellation. Held edits say
 **Editing - won't send while you edit it** and do not count as pending.
 See [Prompt area](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#prompt-area)
 for queue ordering, Save/requeue, and Stop editing.
@@ -280,6 +282,15 @@ through its normal tools. Switching away with `/new` and returning with `/resume
 process keeps the watch and delivers pending notices on resume; a restart or `/reload` drops
 in-memory watches, after which the model inspects surviving jobs itself.
 
+Press <kbd>Ctrl</kbd>+<kbd>B</kbd> during a turn to move a slow foreground tool call (or
+foreground delegated tasks, all moved at once; a picker opens when a tool call qualifies alongside
+other work) to the background
+without restarting it. The turn finishes so queued prompts run right away, and the result is
+delivered automatically when the call completes (waking an idle session). Open `/tasks` to
+check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> or `/tasks stop ID`
+(which notifies the model). Closing or switching conversations cancels still-running calls and
+writes unresolved or undelivered tool outcomes into saved history so resumed sessions see them.
+
 ### Questions from the model
 
 When a task could go more than one way, the model can ask you instead of guessing. Pick
@@ -383,7 +394,8 @@ it ran in. What that harness added to the session itself, such as Claude Code's
 `ImportedSource`: the model is told that harness
 added it, and it isn't sent as instructions (see
 [capability parts](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts)). Text you typed stays your prompt, even when it
-starts with one of those tags.
+starts with one of those tags. A session an older Pax imported and continued gets the same
+treatment when you resume it.
 
 When you quit, Pax prints the command that reopens the session you were in:
 
@@ -676,8 +688,8 @@ repository can also pin settings for everyone who works in it with a
 and [project settings](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#project-settings)
 in the reference.
 
-Under `/permissions auto` or `read-only`, the agent asks you before it changes your Pax folder, a
-project's `.pax/` folder, your Git config, or a repository's `.git/hooks/` or Git config, by a file edit or a shell command that names
+Under `/permissions auto` or `read-only`, the agent asks you before it changes your Pax folder, the web
+orchestrator's chat file or workspace registry, a project's `.pax/` folder, your Git config, or a repository's `.git/hooks/` or Git config, by a file edit or a shell command that names
 them, and before it runs `pax config set` or `pax plugins enable`. This is a best-effort check, not a
 sandbox: see [permissions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
 in the reference.

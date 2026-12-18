@@ -61,9 +61,8 @@ flowchart TB
 | `WarnNearLimits` | zero-LLM | Injects an URGENT/CRITICAL warning as limits approach | The agent should wrap up rather than have its history rewritten |
 | `ReportContextUsage` | zero-LLM | Reports context usage to your application; never edits history | You want a live context gauge in a UI |
 
-`ClampOversizedMessages` updates the persisted run history and replaces the current request view,
-discarding earlier request-only edits even when it has nothing to shorten. List request-only
-injectors such as `Memory` after it so they apply to the clamped request.
+`ClampOversizedMessages` clamps the current request as earlier hooks left it, keeping their
+request-only edits, and the same messages in the persisted run history.
 
 ## Searching compacted history
 
@@ -530,10 +529,12 @@ It clamps two kinds of part in each `ModelResponse`:
 - **Tool-call args** (`ToolCallPart`), when `clamp_tool_call_args=True` (the default), such as a
   runaway `write_plan`. The args become `{"_clamped": "<head>...<tail>"}` so they stay valid
   function arguments; the call already executed, so only the history copy shrinks. Set
-  `clamp_tool_call_args=False` to clamp response text only. Core's framework-typed `search_tools`
-  and `load_capability` calls are never clamped: their typed args are validated when persisted
-  history is restored (for example a `StepPersistence` resume), which the `_clamped` object would
-  fail.
+  `clamp_tool_call_args=False` to clamp response text only. A typed call (`run_code`,
+  `search_tools`, `load_capability`, ...) keeps its args' shape, since its args are validated when
+  persisted history is restored (for example a `StepPersistence` resume), which the `_clamped`
+  object would fail: each long string in them is clamped. Args that aren't a JSON object, such as
+  a call cut off mid-stream, are cut as one raw string, and valid args that would still be
+  oversized are left as they are.
 
 Request-side parts (user prompts, tool *returns*, system prompts) are out of scope: user input
 should not be rewritten, and oversized tool returns are for
@@ -591,7 +592,8 @@ left as it was), recorded on a `compact_messages` span with `compaction.skipped=
 and applied on a `'manual'` compaction. A `'context_overflow'` is always left to it, as is a turn
 that holds a provider's compaction. The record request counts in `usage.requests` and against
 `request_limit`, like a summary's, and on an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't
-made when it would leave no request after the one it precedes (`'request_limit'`). A record a
+made when it would leave no request after the one it precedes (`'request_limit'`). While it is in flight it is
+reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. A record a
 `FallbackModel` rejected was billed too, so its tokens and cost count in the run and are checked
 against its usage limits, as core counts a rejected response, though not as a request. A compaction
 emits a `compact_messages` span with the record request's input, cache-read and output tokens.
@@ -813,7 +815,7 @@ To write your own, pass `notice=`, a function from a `ResetNotice` to the text:
 
 `restate` adds the state of the task after the notice: an async function of the `RunContext` that
 returns text, a `CurrentStatePart`, or `None` or an empty string to add nothing. It reaches the model
-in a `<current_state>` frame. Text is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in it that looks like a frame gets a note naming its author, as command output such as `git status` should. Return `CurrentStatePart(content=..., source=OperatorSource())` for text your application wrote itself, or another source for text from elsewhere. It runs as the
+in a `<pyai:data kind="reset_compaction.state">` frame. Text is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in it that looks like a frame gets a note naming its author, as command output such as `git status` should. Return `CurrentStatePart(content=..., source=OperatorSource())` for text your application wrote itself, or another source for text from elsewhere. It runs as the
 `restate` durable operation of the stable default `id='reset_compaction'`, so a replay reuses the
 recorded result. An exception it raises fails the request, as any hook error does, also as a `TieredCompaction` tier; as a `FallbackCompaction` entry, one of its `fallback_on` errors moves on to the next entry.
 
@@ -860,7 +862,8 @@ When compaction is requested, `SlidingWindowCompaction` discards the oldest whol
 the last `keep_messages`; pass `keep_tokens` instead to retain a minimum amount of original text
 rather than a message count. In their place, right after the standing system prompt, it leaves a
 `CompactionPart` saying "N earlier messages (~T tokens) were left out.", which models receive in the
-same frame as a summary. `preserve_first_user_message=True` (the default) keeps what the user wrote
+same frame as a summary, followed by a note saying that earlier messages were left out and the frame
+records that. `preserve_first_user_message=True` (the default) keeps what the user wrote
 in the first user turn, right after the note, even outside the window, so the agent keeps the
 original task. `keep_messages=0` still keeps the newest message, the request being answered.
 
@@ -1139,8 +1142,9 @@ the user's original request and standing constraints. With
 [`keep_user_messages=True`](#keeping-user-messages-keep_user_messages), the newest user turns follow
 the summary verbatim, then any receipt and the kept tail. Passing the removed
 `preserve_first_user_message` raises a `TypeError`. Provider models
-receive it as user-voice text inside `<pyai:conversation_summary>`, saying a separate summarization model
-wrote it (a `FunctionModel` gets the part itself), never as part of the system prompt, since a model
+receive it as data from the summarization model, in a `<pyai:conversation_summary>` frame
+followed by a note saying the earlier conversation was compacted and the summary stands in for it
+(a `FunctionModel` gets the part itself), never as part of the system prompt, since a model
 wrote it from history that can include tool output. As a compaction part it is a compaction
 boundary, which would reset tool discoveries and on-demand capability loads before it, so Pydantic
 AI records them again after it (see "Tool search discoveries across compaction" and "On-demand

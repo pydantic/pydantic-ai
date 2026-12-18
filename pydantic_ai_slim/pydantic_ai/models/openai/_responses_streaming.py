@@ -507,6 +507,14 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
             case responses.ResponseComputerToolCall() | responses.ResponseReasoningItem():
                 # A computer call's actions all arrive in its `done` event, so it is mapped there.
                 pass
+            case (
+                responses.ResponseReasoningDeadline()
+                | responses.ResponseCurrentTimeReminder()
+                | responses.ResponseClockCall()
+                | responses.ResponseClockCallOutput()
+            ):
+                # The persistent reasoning timing items are mapped from their `done` event, by `timing_part`.
+                pass
             case responses.ResponseOutputMessage():
                 if item.phase is not None:
                     self._phase_by_item[item.id] = item.phase
@@ -534,9 +542,9 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                     vendor_part_id=item.id,
                     part=map_compaction_item(item, self.provider_name),
                 )
-            case _:  # pragma: no cover
+            case _:
                 warnings.warn(
-                    f'Handling of this item type is not yet implemented. Please report on our GitHub: {chunk}',
+                    f'Handling of this item type is not yet implemented. Please report on our GitHub: {item.type}',
                     UserWarning,
                 )
 

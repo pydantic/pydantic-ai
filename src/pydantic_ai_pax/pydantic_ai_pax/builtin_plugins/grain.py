@@ -53,12 +53,6 @@ _KEY_SLOT = builtin_key_slot(
 )
 
 
-class KeyChoice(BaseModel):
-    """Kept for backwards compatibility; Grain now stores key references through `KeySlot`."""
-
-    token: KeyReference
-
-
 def saved_key() -> KeyReference | None:
     """The `/keys` entry chosen with `/grain key`, or `None` when there is none."""
     return _KEY_SLOT.load()
@@ -147,6 +141,8 @@ class GrainConnection:
 class GrainPlugin(Plugin[GrainSettings]):
     """`Grain`, authenticated by `GRAIN_ACCESS_TOKEN`, a named `/keys` entry, or a browser sign-in."""
 
+    credentials = (_KEY_SLOT, SIGN_IN)
+
     def __init__(self, host: PluginHost[None], settings: GrainSettings) -> None:
         super().__init__(host, settings)
         self.connection = GrainConnection(host)
@@ -166,11 +162,6 @@ class GrainPlugin(Plugin[GrainSettings]):
 
     async def prepare(self) -> None:
         self.connection.key = await to_thread.run_sync(saved_key)
-
-    @property
-    def command(self) -> Command:
-        """The `/grain` command registered by this plugin."""
-        return self._command
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (self.connection.capability,)
@@ -207,11 +198,6 @@ class GrainPlugin(Plugin[GrainSettings]):
 def _resolve(reference: KeyReference, _ctx: RunContext[None]) -> str:
     # Per run, so a key replaced in /keys applies and a deleted one fails closed.
     return resolve_key(token=reference)
-
-
-async def grain_command(args: list[str], *, plugin: GrainPlugin) -> str:
-    """Report the token source, choose a `/keys` token, sign in, or sign out."""
-    return await plugin.command.run(args)
 
 
 async def _grain_key(*, plugin: GrainPlugin) -> str:

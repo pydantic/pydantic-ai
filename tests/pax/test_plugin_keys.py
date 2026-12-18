@@ -1,9 +1,7 @@
 """A plugin settings menu's credential rows: a masked new value saved under the plugin's name, or a saved key's name."""
 
-import asyncio
 from collections.abc import Sequence
 
-import anyio
 import pytest
 from anyio import to_thread
 from pydantic import SecretStr
@@ -15,8 +13,7 @@ from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.credential_store import delete_credentials, load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import keys as keys_module
-from pydantic_ai_pax.plugins.keys import KeySlot, choose_key, on_loop
+from pydantic_ai_pax.plugins.keys import KeySlot, choose_key
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import Runners
@@ -179,24 +176,6 @@ async def test_the_terminal_shows_the_key_list_the_masked_input_and_the_replace_
     ]
 
 
-async def test_a_flows_own_timeout_reaches_the_menu_instead_of_being_polled_forever() -> None:
-    # `concurrent.futures.TimeoutError` is the builtin since Python 3.11, so it must not double as "still waiting".
-    async def timed_out() -> str:
-        raise TimeoutError('the service did not answer')
-
-    loop = asyncio.get_running_loop()
-    with pytest.raises(TimeoutError, match='the service did not answer'):
-        await to_thread.run_sync(on_loop, timed_out, loop)
-
-
-async def test_the_flows_result_is_returned() -> None:
-    async def answered() -> str:
-        await asyncio.sleep(0.1)  # Past one polling interval.
-        return 'done'
-
-    assert await to_thread.run_sync(on_loop, answered, asyncio.get_running_loop()) == 'done'
-
-
 async def test_key_slot_menu_row_value_and_action() -> None:
     """Not a VCR test: scripted dialogs and local credential state make no model request."""
     slot = KeySlot('demo-slot', default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
@@ -328,18 +307,3 @@ async def test_key_slot_isolates_namespace_and_validates_account() -> None:
     assert await to_thread.run_sync(lambda: load_credentials(account='openai')) == '{"token": "provider-login"}'
     await to_thread.run_sync(slot.clear)
     assert await to_thread.run_sync(lambda: load_credentials(account='openai')) == '{"token": "provider-login"}'
-
-
-async def test_a_stopping_menu_worker_cancels_its_flow(monkeypatch: pytest.MonkeyPatch) -> None:
-    cancelled = anyio.Event()
-
-    async def flow() -> None:
-        try:
-            await anyio.sleep_forever()
-        finally:
-            cancelled.set()
-
-    monkeypatch.setattr(keys_module, 'worker_stopping', lambda: True)
-    loop = asyncio.get_running_loop()
-    assert await to_thread.run_sync(on_loop, flow, loop) is None
-    assert cancelled.is_set()

@@ -398,7 +398,7 @@ have run. A call core skipped once a final result was processed also sets it, th
 nothing marks it as skipped yet (#13390). `ResetNoticePart.work_log_incomplete` carries it, so later resets
 keep it set.
 `restate=` takes an async `RunContext -> str | CurrentStatePart | None` whose result goes in a
-`<current_state>` frame after the notice; a string is recorded as the callable's output
+`<pyai:data kind="reset_compaction.state">` frame after the notice; a string is recorded as the callable's output
 (`ToolResultSource`), and a `CurrentStatePart` keeps the source you give it. It runs as the `restate` durable operation, and
 an exception it raises fails the request. The span gets `compaction.reset.number`.
 
@@ -599,6 +599,10 @@ handle or summary; the payload is part of the operation input, and a custom `Ove
 treat a repeated `write` of a key as an overwrite. Distinct from `ClampOversizedMessages`, which
 clamps model responses, not tool returns. With `CodeMode`, the limits apply to the `run_code` return,
 not to each tool call inside the script.
+In traces, a reduction sets `pydantic_ai.tool_output_limits.action`, `original_size`, `reduced_size` and
+`size_unit` on the call's `execute_tool` span. `fallback_from` names the band's action when it could
+not run: a failing store or summarizer, or `Truncate` or `Summarize` on a binary return. A
+`ToolReturn`'s `content` uses the `pydantic_ai.tool_output_limits.content.*` prefix.
 
 ## WarnOnCacheBusts
 
