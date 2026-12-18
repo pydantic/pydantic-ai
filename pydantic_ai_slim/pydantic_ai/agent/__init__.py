@@ -86,6 +86,7 @@ from .._cancel import (
     take_run_binding,
 )
 from .._capability_activation import activate_capabilities, deactivate_capabilities
+from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
 from .._instructions import AgentInstructions, lowered_block_id
@@ -138,7 +139,12 @@ from ..capabilities.abstract import (
     reject_durable_unsupported,
     select_workspace,
 )
-from ..capabilities.combined import bind_capabilities_tier, is_deferred_group
+from ..capabilities.combined import (
+    _gating_deferred_wrappers,  # pyright: ignore[reportPrivateUsage]
+    _wraps_toolset_while_deferred,  # pyright: ignore[reportPrivateUsage]
+    bind_capabilities_tier,
+    is_deferred_group,
+)
 from ..capabilities.hooks import EventT, Hooks, OnEventHookFunc
 from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
 from ..capabilities.wrapper import WrapperCapability
@@ -2374,6 +2380,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # instead of silently running the operation inline.
         durable_operations: dict[tuple[str, str], Callable[..., Awaitable[Any]]] = {}
         run_capabilities_by_id: dict[str, AbstractCapability[AgentDepsT]] = {}
+        run_state = CapabilityStateValues()
         # A run started inside another, such as a capability's summary or review, is asked about by the enclosing
         # runs' `resolve_model_settings` too.
         enclosing_runs = current_enclosing_runs()
@@ -2386,6 +2393,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             agent=self,
             _durable_operations=durable_operations,
             _run_capabilities_by_id=run_capabilities_by_id,
+            _run_state=run_state,
             _enclosing_runs=enclosing_runs,
             model=model_used,
             _model_id=model_id,
@@ -2504,6 +2512,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             cap_toolsets=cap_toolsets,
             run_capability=run_capability,
             max_output_retries=effective_output_toolset_max_retries,
+            gates_deferred_wrappers=resolved_caps.gates_deferred_wrappers,
         )
         toolset = await toolset.for_run(initial_ctx)
         tool_manager = ToolManager[AgentDepsT](
@@ -2634,6 +2643,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             carried_workspace_ref=None if workspace == 'new' else historical_workspace_ref,
             durable_operations=durable_operations,
             run_capabilities_by_id=run_capabilities_by_id,
+            run_state=run_state,
             # A read-only view, not the dict: engines that walk a task's inputs, like Prefect, descend into dicts and
             # dataclasses, and the configured capabilities in it never ran the hooks that set their per-run state.
             capability_resolutions=MappingProxyType(capability_resolutions),
@@ -3085,7 +3095,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             capabilities: The capabilities to use instead of the agent's configured capabilities. When set,
                 these replace (not merge with) the agent's existing capabilities. To add to the existing
                 set, include them explicitly:
-                `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.
+                `agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`.
+                Build the list from `effective_root_capability` rather than `root_capability`, so a nested
+                override keeps the capabilities and hooks of the override it sits inside.
                 On an agent with a durability capability, build the list this way: a list without the bound
                 durability capability raises a `UserError`, and inside a durable workflow or flow, the
                 capabilities the list adds follow the rules for capabilities passed to a run.
@@ -4162,18 +4174,23 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     ) -> tuple[CombinedCapability[AgentDepsT], frozenset[int]]:
         """Build the root capability `override(capabilities=...)` installs, binding only what the agent hasn't bound.
 
-        Items taken from `root_capability.capabilities` are bound to this agent already, so they pass through;
-        every other item goes through `for_agent`, and so does anything it holds. The agent's own capabilities
-        validate the leaves that pass through, before anything is bound: a durability capability reached any
-        other way would be bound again and register its durable units a second time.
+        Items taken from `root_capability.capabilities`, or from the `capabilities` of an enclosing override's
+        `effective_root_capability`, are bound to this agent already, so they pass through; every other item goes
+        through `for_agent`, and so does anything it holds. The agent's own capabilities validate the leaves that
+        pass through, before anything is bound: a durability capability reached any other way would be bound
+        again and register its durable units a second time.
 
-        Also returns the ids of the infrastructure capabilities injected for what the list leaves out.
+        Also returns the ids of the infrastructure capabilities injected for what the list leaves out, including
+        those the enclosing override injected, which a nested list built from its tree passes through.
         """
         override_caps = wrap_capability_funcs(capabilities)
         supplied = len(override_caps)
         _inject_auto_capabilities(override_caps)
         _reject_second_of_a_kind(override_caps)
+        outer = self._override_root_capability.get()
         configured = {id(capability) for capability in self._root_capability.capabilities}
+        if outer is not None:
+            configured.update(id(capability) for capability in outer.value[0].capabilities)
         _reject_under_a_new_engine(
             override_caps, unbound=[capability for capability in override_caps if id(capability) not in configured]
         )
@@ -4192,6 +4209,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         ]
         # `_inject_auto_capabilities` appends, so the injected items are the tail.
         injected = frozenset(id(leaf) for capability in bound[supplied:] for leaf in leaf_capabilities(capability))
+        if outer is not None:
+            injected |= outer.value[1]
         return CombinedCapability(bound), injected
 
     def _bind_run_capabilities(
@@ -4563,6 +4582,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # toolset reuses the capability instance `for_run` already resolved).
         ctx.capabilities = capabilities
 
+        gates_deferred_wrappers = await _gates_deferred_wrappers(ctx, run_capability)
+
         # Only read contributions from the resolved tree when the run actually has capabilities beyond
         # the plain agent default; otherwise fall back to the init-time snapshots.
         if run_capability is not base_capability or base_is_override:
@@ -4609,6 +4630,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             toolsets=toolsets,
             resolved_layers=resolved_layers,
             run_layer=run_layer,
+            gates_deferred_wrappers=gates_deferred_wrappers,
         )
 
     def _get_instructions(
@@ -4657,6 +4679,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         cap_toolsets: Sequence[AgentToolset[AgentDepsT]] | None = None,
         run_capability: AbstractCapability[AgentDepsT] | None = None,
         max_output_retries: int | None = None,
+        gates_deferred_wrappers: bool = True,
     ) -> AbstractToolset[AgentDepsT]:
         """Get the complete toolset.
 
@@ -4668,6 +4691,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             max_output_retries: The effective output retry budget for this run (run kwarg / spec / agent default).
                 Used as `ctx.max_retries` for the `prepare_output_tools` capability hook so it sees the
                 same budget the run will actually enforce. Falls back to the agent-level default.
+            gates_deferred_wrappers: Whether a deferred capability's wrapper toolset is gated on its load, which a
+                durable run recorded before the gate replays without, and a realtime session on a model that keeps
+                its opening tools opens without.
         """
         toolsets = list(self._build_toolset_list(cap_toolsets=cap_toolsets))
         # Don't add additional toolsets if the toolsets have been overridden
@@ -4693,7 +4719,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
             # Capability wrapper toolsets (including ToolSearch and CodeMode) are
             # applied here via get_wrapper_toolset, around the prepare_tools wrap above.
-            toolset = run_capability.get_wrapper_toolset(toolset) or toolset
+            with _gating_deferred_wrappers(gates_deferred_wrappers):
+                toolset = run_capability.get_wrapper_toolset(toolset) or toolset
 
         output_toolset = output_toolset if _utils.is_set(output_toolset) else self._output_toolset
         if output_toolset is not None:
@@ -4724,6 +4751,17 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     def root_capability(self) -> CombinedCapability[AgentDepsT]:
         """The root capability of the agent, containing all registered capabilities."""
         return self._root_capability
+
+    @property
+    def effective_root_capability(self) -> CombinedCapability[AgentDepsT]:
+        """The root capability a run started here would use.
+
+        This is the tree of the innermost [`override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override]
+        active in this context, or [`root_capability`][pydantic_ai.agent.AbstractAgent.root_capability] when none is.
+        It doesn't include capabilities passed to a single run, which are read from its
+        [`RunContext`][pydantic_ai.tools.RunContext].
+        """
+        return self._effective_root_capability()
 
     def _overridden(self) -> bool:
         return self._override_active.get()
@@ -4864,6 +4902,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         user_id = _run_user.resolve_user_id(user_id)
         max_tool_retries = self._resolve_tool_retries()
         cancellation = RunCancellation() if run_lifecycle else None
+        run_state = CapabilityStateValues()
         run_context = RunContext[AgentDepsT](
             deps=deps,
             agent=self,
@@ -4885,6 +4924,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             max_retries=max_tool_retries,
             # Only a session is a run that `emit` can deliver into; signaling just resolves configuration.
             _event_stream_buffer=RealtimeEventBuffer() if run_lifecycle else None,
+            _run_state=run_state,
         )
         # Both need the context that only exists once it's built, so they're assigned rather than passed —
         # the graph does the same via `replace`. Without them a tool validated in a session sees a
@@ -4984,6 +5024,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             additional_toolsets=toolsets,
             cap_toolsets=resolved_caps.toolsets,
             run_capability=run_capability,
+            # A model that keeps the tools a session opened with could never be given what a wrapper gated on its
+            # capability's load changes, so there the wrapper applies from the start, as it did before the gate.
+            gates_deferred_wrappers=resolved_caps.gates_deferred_wrappers
+            and model_profile.get('supports_tool_updates', False),
         )
         with _run_user.bind_user_id(user_id):
             toolset = await toolset.for_run(run_context)
@@ -4994,6 +5038,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         yielded = False
         async with AsyncExitStack() as session_stack:
+            # Registered first, so it runs last, as for a classic run: `after_run` and the end of `wrap_run` still
+            # read the session's state, and a context a hook kept can't read it once the session has ended.
+            session_stack.callback(run_state.close)
             # Runs a setup or lifecycle hook starts without a `user_id` of its own inherit the session's, until
             # the session is handed to its caller: bound across the yield, interleaved sessions would leak it to
             # each other. Afterwards the session binds it around each event it handles instead.
@@ -5785,6 +5832,8 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # Nothing drains the queue once the graph stops, so reject later enqueues instead of
             # stranding them. A normal finish already closed it inside `drain_at_end`.
             stack.callback(pending_message_queue.close)
+            # Registered early, so it runs last: `after_run` and the end of `wrap_run` still read the run's state.
+            stack.callback(graph_deps.run_state.close)
             # However the run ends, cancel the in-flight work that doesn't outlive it. A run that entered its toolset
             # already did, below, before deactivating its capabilities; this covers a run that fails before that.
             stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
@@ -6341,6 +6390,21 @@ def _combine_layer_duplicates(
     return [_combine_duplicate_capabilities(CombinedCapability(list(layer)), [layer])]
 
 
+async def _gates_deferred_wrappers(ctx: RunContext[AgentDepsT], run_capability: AbstractCapability[AgentDepsT]) -> bool:
+    """Whether the run gates a deferred capability's wrapper toolset on its load, as runs recorded before it didn't.
+
+    Asked once the run's capabilities are resolved, since a deferred capability `for_run` returned counts too, and only
+    when the gate applies, so a run without such a capability records no patch marker.
+    """
+    if not _wraps_toolset_while_deferred(run_capability):
+        return True
+    # Imported here, as `_agent_graph` does, so the agent's import graph stays inside the benchmark inputs.
+    from ..durable_exec._base import DEFERRED_WRAPPER_GATE_PATCH
+    from ..durable_exec._patches import replay_patched
+
+    return await replay_patched(ctx, DEFERRED_WRAPPER_GATE_PATCH)
+
+
 async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
     """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
     leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
@@ -6348,7 +6412,7 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
         patch_id
         for leaf in leaves
         for patch_id in leaf.durable_traits().replay_patches
-        if leaf._needs_replay_patch(patch_id)  # pyright: ignore[reportPrivateUsage]
+        if leaf._needs_replay_patch(ctx, patch_id)  # pyright: ignore[reportPrivateUsage]
     ]
     if not patch_ids:
         return
@@ -6719,6 +6783,8 @@ class _ResolvedRunCapabilities(Generic[AgentDepsT]):
     capability changed the model contribution during resolution (`model_layers_unchanged`)."""
     run_layer: AbstractCapability[AgentDepsT] | None
     """The run's own capabilities after `for_run`, combined, or `None` when the run passed none."""
+    gates_deferred_wrappers: bool
+    """Whether a deferred capability's wrapper toolset is gated on its load: see `DEFERRED_WRAPPER_GATE_PATCH`."""
 
 
 def _resolve_layered_model_settings(
