@@ -3819,12 +3819,13 @@ an open question or approval, or carry your approvals. It prints how the session
 
 - `started`: the session was idle, and starts a turn on it.
 - `queued`: with `--when-idle`, a turn runs, and reads it before it ends, without touching your queued input
-  or draft. While the turn waits for you, it adds what it waits for. One that arrives too
-  late for a turn that completes starts the next; after a failed or interrupted turn it
-  waits for your next turn instead. `/clear`, `/new`, `/fork` and `/resume` drop unread
-  messages, as closing the session does, which lists them.
-- `steered`: the session accepts it for the next feasible model request. This is the default
-  while a turn runs; `--steer` asks for it explicitly.
+  or draft. While the turn waits for you, it adds what it waits for.
+- `steered`: the session accepts it for the next feasible model request or, if the run has none
+  left, the next turn. This is the default while a turn runs; `--steer` asks for it explicitly.
+
+A `queued` or `steered` message that arrives too late for a turn that completes starts the next;
+after a failed or interrupted turn it waits for your next turn instead. `/clear`, `/new`, `/fork`
+and `/resume` drop unread messages, as closing the session does, which lists them.
 
 These replies confirm acceptance, not inclusion in history or provider acknowledgment.
 Use `pax sessions` to check status without starting a turn.
