@@ -6,18 +6,20 @@ import asyncio
 import hashlib
 import math
 import posixpath
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from typing import TypeVar
 from uuid import uuid4
 
 import anyio
 
+from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._telemetry import open_core_span
 from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
-from pydantic_ai.workspaces import WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
+from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
 try:
@@ -83,6 +85,31 @@ def check_provider(ref: WorkspaceRef, provider: str) -> None:
     """Raise `ValueError` unless `ref` names a workspace of `provider`."""
     if ref.provider != provider:
         raise ValueError(f'unsupported workspace provider {ref.provider!r}; expected {provider!r}')
+
+
+@contextmanager
+def lifecycle_span(backend: WorkspaceBackend, provider: str, *, attach: bool) -> Generator[None]:
+    """Trace the backend creating its environment, or attaching to the one its `ref` names, as `workspace create` or `workspace attach`.
+
+    Opened on the run making the call, like the `workspace {operation}` span of the call that needed the
+    environment, which it nests under. A backend wraps all of its startup in it (building its client, creating or
+    reconnecting, making `working_dir`), so its duration is the whole startup cost and the rest of the call's
+    span is the operation itself. Outside a run, such as on `result.workspace` after it, it records nothing; under Temporal, a call on
+    `result.workspace` runs in an activity on the saved run context, so it is recorded there.
+    The id is read from `backend.ref` at the end, so the block should end once the backend has recorded its ref.
+    """
+    run = get_current_run_context()
+    if run is None:
+        yield
+        return
+    with open_core_span(run, 'workspace attach' if attach else 'workspace create') as span:
+        try:
+            yield
+        finally:
+            if span.is_recording():
+                span.set_attribute('pydantic_ai.workspace.provider', provider)
+                if (ref := backend.ref) is not None:
+                    span.set_attribute('pydantic_ai.workspace.id', ref.id)
 
 
 def new_create_name() -> str:

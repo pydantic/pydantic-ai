@@ -606,8 +606,10 @@ async def test_backend_with_part_of_the_filesystem_protocol_names_what_it_lacks(
         async def remove(self, path: str) -> None:
             raise NotImplementedError
 
+    workspace = Workspace(NoExistsBackend())
+    assert await workspace.working_dir() == '/workspace'
     with pytest.raises(UserError, match=r'part of `SupportsFilesystem` and lacks `exists`\.$'):
-        await Workspace(NoExistsBackend()).read_text('data.txt')
+        await workspace.read_text('data.txt')
 
 
 @pytest.mark.parametrize(
