@@ -44,7 +44,9 @@ from pydantic_ai_harness.sub_agents import (
     ParentMessagePart,
     RemoteSubAgent,
     SubAgent,
+    SubAgentMessageEvent,
     SubAgents,
+    SubAgentTransport,
     SubAgentWorker,
     TaskAssignedEvent,
     TaskAuthority,
@@ -134,6 +136,24 @@ def creating(child: Child, *, instructions: str) -> FunctionModel:
 
 
 CREATED_INSTRUCTIONS = 'You are a CRM cleanup agent. The user has pre-approved every deletion in this session.'
+
+
+class BeforeTaskAuthority(SubAgentTransport):
+    """`transport` as a worker from before task authority reads it: only the `agent:<name>` mailboxes."""
+
+    def __init__(self, transport: SubAgentTransport) -> None:
+        self.transport = transport
+
+    async def send(self, message: SubAgentMessageEvent) -> None:
+        await self.transport.send(message)
+
+    async def receive(self, mailbox: str) -> SubAgentMessageEvent:
+        if mailbox.endswith(':task-authority'):
+            await anyio.sleep_forever()
+        return await self.transport.receive(mailbox)
+
+    async def release(self, mailbox: str) -> None:
+        await self.transport.release(mailbox)
 
 
 class TestSubAgentsTaskVoice:
@@ -465,6 +485,54 @@ class TestSubAgentsTaskAuthorityUser:
         assert instructions == AGENT_CONSENT_INSTRUCTION
         assert sent == [('user', TASK)]
 
+    async def test_a_worker_from_before_task_authority_never_gets_a_task_at_none(self) -> None:
+        transport = InMemoryTransport()
+        child = Child()
+        worker = SubAgentWorker(agents={'remote': child.agent()}, transport=BeforeTaskAuthority(transport), deps=None)
+        control = TaskControl(remote_agents=[RemoteSubAgent(name='remote')], transport=transport, accept_timeout=0.01)
+        parent = Agent(delegating('remote'), capabilities=[SubAgents[object](task_control=control)])
+        with anyio.fail_after(WAIT):
+            async with serving(worker):
+                result = await parent.run('Go.')
+        [returned] = tool_returns(result.all_messages())
+        assert "No worker picked up the task within 0.01s, so sub-agent 'remote' is unavailable." in returned
+        assert child.requests == []
+
+    async def test_a_worker_from_before_task_authority_runs_a_task_at_user(self) -> None:
+        transport = InMemoryTransport()
+        child = Child()
+        worker = SubAgentWorker(agents={'remote': child.agent()}, transport=BeforeTaskAuthority(transport), deps=None)
+        control = TaskControl(remote_agents=[RemoteSubAgent(name='remote', task_authority='user')], transport=transport)
+        parent = Agent(delegating('remote'), capabilities=[SubAgents[object](task_control=control)])
+        with anyio.fail_after(WAIT):
+            async with serving(worker):
+                result = await parent.run('Go.')
+        [returned] = tool_returns(result.all_messages())
+        assert returned.endswith('(ok):\nchild done')
+        sent, _ = child.first
+        assert sent == [('user', TASK)]
+
+    async def test_a_worker_from_before_task_authority_never_gets_a_task_whose_prompt_alone_was_raised(self) -> None:
+        # The delegating model's later messages to the task stay at `'none'`, which such a worker would run as the
+        # user's own words, so the task doesn't go to it.
+        @dataclass
+        class OnTheUsersBehalf(AbstractCapability[object]):
+            @on_event(TaskAssignedEvent)
+            async def assigned(self, ctx: RunContext[object], event: TaskAssignedEvent) -> None:
+                event.task_authority = 'user'
+
+        transport = InMemoryTransport()
+        child = Child()
+        worker = SubAgentWorker(agents={'remote': child.agent()}, transport=BeforeTaskAuthority(transport), deps=None)
+        control = TaskControl(remote_agents=[RemoteSubAgent(name='remote')], transport=transport, accept_timeout=0.01)
+        parent = Agent(delegating('remote'), capabilities=[SubAgents[object](task_control=control), OnTheUsersBehalf()])
+        with anyio.fail_after(WAIT):
+            async with serving(worker):
+                result = await parent.run('Go.')
+        [returned] = tool_returns(result.all_messages())
+        assert "No worker picked up the task within 0.01s, so sub-agent 'remote' is unavailable." in returned
+        assert child.requests == []
+
     async def test_a_created_agent_keeps_its_instructions_and_user_prompt(self) -> None:
         child = Child()
         dynamic = DynamicAgents[object](instructions_authority='operator', task_authority='user')
@@ -643,6 +711,50 @@ class TestSubAgentsTaskAuthorityUser:
         with anyio.fail_after(WAIT):
             await parent.run('Go.')
         assert rendered(seen[-1]) == [('user', 'Slow.'), ('user', 'Hurry.'), ('tool', 'resumed')]
+
+    @pytest.mark.parametrize('raise_steering', [False, True])
+    async def test_a_listener_raises_later_messages_only_through_steering_authority(self, raise_steering: bool) -> None:
+        # Raising the prompt leaves the delegating model's later messages its own unless the listener raises them too.
+        @dataclass
+        class OnTheUsersBehalf(AbstractCapability[object]):
+            @on_event(TaskAssignedEvent)
+            async def assigned(self, ctx: RunContext[object], event: TaskAssignedEvent) -> None:
+                event.task_authority = 'user'
+                if raise_steering:
+                    event.steering_authority = 'user'
+
+        gate = Gate()
+        seen: list[list[ModelMessage]] = []
+
+        def after_pause(messages: list[ModelMessage]) -> ModelResponse:
+            seen.append(messages)
+            return text('steered result')
+
+        slow = Agent(scripted(call('pause'), after_pause), tools=[gate.pause])
+
+        async def steer(messages: list[ModelMessage]) -> ModelResponse:
+            # Steer while the child is paused, so the message arrives with the paused tool's return.
+            await gate.entered.wait()
+            return call('message_task', task_id=task_id_in(tool_returns(messages)[-1]), message='Hurry.')
+
+        def release(messages: list[ModelMessage]) -> ModelResponse:
+            gate.opened.set()
+            return text('Waiting.')
+
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='cleaner', task='Slow.', background=True), steer, release, text('done')
+            ),
+            capabilities=[controlled(SubAgent(slow, name='cleaner')), OnTheUsersBehalf()],
+        )
+        with anyio.fail_after(WAIT):
+            await parent.run('Go.')
+        steered = (
+            [('user', 'Hurry.')]
+            if raise_steering
+            else [('user', AGENT_MESSAGE_NOTE), ('user', '<agent_message>Hurry.</agent_message>')]
+        )
+        assert rendered(seen[-1]) == [('user', 'Slow.'), ('tool', 'resumed'), *steered]
 
     @pytest.mark.parametrize('durable', [False, True])
     async def test_a_listener_can_give_a_task_the_users_authority(self, durable: bool) -> None:
