@@ -38,6 +38,14 @@ _DEFAULT_GUIDANCE = (
     '`list_authored_capabilities` and `disable_authored_capability` to manage them.'
 )
 
+_DIRECTORY_FIX = (
+    "Point `directory` at a location that holds only operator-written code and give it `'operator'` authority "
+    "with `path_authority`, which a directory outside the workspace's working directory needs too."
+)
+_MODULE_FIX = (
+    "Give the file, and any path it links to, `'operator'` authority, or replace the link with the file itself."
+)
+
 
 @dataclass
 class CapabilityCreation(AbstractCapability[AgentDepsT]):
@@ -122,12 +130,8 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         """
         ws = workspace if isinstance(workspace, Workspace) else Workspace(workspace)
         await self._check_workspace(ws)
-        written = Path(await self._absolute_directory())
-        for record in await anyio.to_thread.run_sync(self.store.list_all, abandon_on_cancel=True):
-            module = written / record.module_file
-            # Only a module the store would import is asked about: it refuses any other entry itself.
-            if record.status == 'active' and module.parent == written and module.suffix == '.py':
-                await self._check_operator_path(ws, str(module), label='module file')
+        for module in await anyio.to_thread.run_sync(self._active_module_files, abandon_on_cancel=True):
+            await self._check_operator_path(ws, module, label='module file', fix=_MODULE_FIX)
         return await anyio.to_thread.run_sync(self.store.load_active, abandon_on_cancel=True)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -151,9 +155,15 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
                 "`workspace=` and in `load_active`, or a `LocalWorkspace('.')` capability, not a sandbox or a "
                 'read-only workspace.'
             )
-        await self._check_operator_path(workspace, await self._absolute_directory(), label='`directory`')
+        await self._check_operator_path(
+            workspace, await self._absolute_directory(), label='`directory`', fix=_DIRECTORY_FIX
+        )
 
-    async def _check_operator_path(self, workspace: Workspace, written: str, *, label: str) -> None:
+    def _active_module_files(self) -> list[str]:
+        # Absolute like `_absolute_directory`: `directory` is relative to the process's current directory.
+        return [str(path.absolute()) for path in self.store.active_module_files()]
+
+    async def _check_operator_path(self, workspace: Workspace, written: str, *, label: str, fix: str) -> None:
         """Raise unless `written`, and where it leads, has `'operator'` authority in `workspace`."""
         # `authority_of` collapses `..` as text, while the store's file operations climb from a link's target.
         for path in dict.fromkeys((written, await workspace.realpath(written))):
@@ -161,9 +171,7 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
             if authority != 'operator':
                 raise UserError(
                     f"`CapabilityCreation` runs the code in its {label} as the operator's, but {path!r} has "
-                    f"`'{authority}'` authority in the workspace. Point `directory` at a location that holds "
-                    "only operator-written code and give it `'operator'` authority with `path_authority`, which a "
-                    "directory outside the workspace's working directory needs too."
+                    f"`'{authority}'` authority in the workspace. {fix}"
                 )
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:

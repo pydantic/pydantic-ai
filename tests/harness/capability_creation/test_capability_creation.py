@@ -1417,7 +1417,7 @@ class TestLoadActive:
             authority='operator',
             path_authority={'store/authored.py': 'none'},
         )
-        with pytest.raises(UserError, match="has `'none'` authority"):
+        with pytest.raises(UserError, match=r"has `'none'` authority in the workspace\. Give the file, and any path"):
             await creation.load_active(workspace)
         assert not (tmp_path / 'ran').exists()
 
