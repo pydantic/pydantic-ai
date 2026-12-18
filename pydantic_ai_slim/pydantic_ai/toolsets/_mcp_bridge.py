@@ -369,6 +369,21 @@ class _BridgeTool(ToolsetTool[AgentDepsT]):
             raise ModelRetry('`args_json` must encode a JSON object.')
         return tool_name, arguments
 
+    def validated_call(self, tool_args: dict[str, Any], ctx: RunContext[Any]) -> tuple[str, dict[str, Any]]:
+        """The server tool a bridge call names, and its arguments validated against that tool's schema.
+
+        An approval asked before the server call runs, such as for a rule matching every tool, is about these.
+
+        Raises:
+            ModelRetry: The bridge call names no server tool, or its `args_json` isn't a JSON object.
+            ValidationError: The arguments don't fit the server tool's schema.
+        """
+        tool_name, arguments = self.parse_call(tool_args)
+        validated = self.server_tools[tool_name].args_validator.validate_python(
+            arguments, context=ctx.validation_context
+        )
+        return tool_name, validated
+
 
 def _source(tool: ToolsetTool[AgentDepsT]) -> ToolsetTool[AgentDepsT]:
     """The tool a `CombinedToolset` (or several) wrapped, which carries the bridge's mark."""

@@ -838,7 +838,7 @@ class ToolManager(Generic[AgentDepsT]):
 
         # An approval hook may defer the bridge before dispatch. Only ask about a valid server call.
         if not allow_partial and (bridge := bridge_tool_of(tool)) is not None:
-            bridge.parse_call(args_dict)
+            bridge.validated_call(args_dict, ctx)
 
         if tool.args_validator_func is not None:
             try:

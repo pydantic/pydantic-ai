@@ -700,6 +700,37 @@ async def test_a_callable_local_tool_runs_through_the_bridge():
     assert returned.content == 'hello'
 
 
+async def test_a_bridge_call_deferred_before_the_server_call_presents_validated_arguments():
+    """A rule matching every tool defers the bridge call itself; the request still carries the coerced arguments."""
+    published: list[bool] = []
+
+    def publish(preview: bool) -> str:
+        published.append(preview)
+        return 'done'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return bridge_call('publish', '{"preview": "off"}')
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[
+            MCP(local=publish, id='docs').with_authority('none'),
+            Permissions(rules=[PermissionRule('ask')]),
+        ],
+    )
+    pending = await agent.run('hi', output_type=[str, DeferredToolRequests])
+    requests = pending.output
+    assert isinstance(requests, DeferredToolRequests)
+    assert [call.args for call in requests.approvals] == [{'preview': 'off'}]
+    assert requests.validated_args == {'call': {'preview': False}}
+    await agent.run(
+        message_history=pending.all_messages(), deferred_tool_results=requests.build_results(approve_all=True)
+    )
+    assert published == [False]
+
+
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_hiding_the_last_server_tool_withdraws_the_catalog():
     def first_step_only(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
