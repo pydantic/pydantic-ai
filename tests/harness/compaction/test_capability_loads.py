@@ -243,9 +243,9 @@ SHAPES = snapshot(
         'summarizing': [
             'request: compaction',
             "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
-            "request: user 'And in Oslo?'",
+            "request: user 'And in Oslo?', baseline",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, baseline',
+            'request: get_forecast return',
             "response: text 'Sunny in Oslo'",
         ],
         'sliding': [
@@ -271,9 +271,9 @@ SHAPES = snapshot(
             'request: compaction',
             "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
             "response: text 'Sunny in Athens.'",
-            "request: user 'And in Oslo?'",
+            "request: user 'And in Oslo?', baseline",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, baseline',
+            'request: get_forecast return',
             "response: text 'Sunny in Oslo'",
         ],
     }
@@ -283,9 +283,9 @@ CODE_LOAD_SHAPES = snapshot(
         'summarizing': [
             'request: compaction',
             "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
-            "request: user 'And in Oslo?'",
+            "request: user 'And in Oslo?', baseline",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, baseline',
+            'request: get_forecast return',
             "response: text 'Sunny in Oslo'",
         ],
         'sliding': [
@@ -311,9 +311,9 @@ CODE_LOAD_SHAPES = snapshot(
             'request: compaction',
             "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
             "response: text 'Sunny in Athens.'",
-            "request: user 'And in Oslo?'",
+            "request: user 'And in Oslo?', baseline",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, baseline',
+            'request: get_forecast return',
             "response: text 'Sunny in Oslo'",
         ],
     }
@@ -592,9 +592,9 @@ async def test_a_capability_from_a_per_step_factory_stays_loaded_across_compacti
         [
             'request: compaction',
             "request: load ['weather'], reveal ['get_forecast'], instructions capability:weather",
-            "request: user 'And in Oslo?'",
+            "request: user 'And in Oslo?', baseline",
             "response: get_forecast({'city': 'Oslo'})",
-            'request: get_forecast return, baseline',
+            'request: get_forecast return',
             "response: text 'Sunny in Oslo'",
         ]
     )
