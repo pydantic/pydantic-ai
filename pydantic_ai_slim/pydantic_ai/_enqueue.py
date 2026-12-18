@@ -913,6 +913,14 @@ def record_hook_enqueue(queue: list[PendingMessage], enqueue_id: str) -> None:
         recording[1].add(enqueue_id)
 
 
+def deliver_before_screening(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+    """Include only messages queued by this request's hooks, not concurrent outside enqueues."""
+    recording = _HOOK_ENQUEUES.get()
+    if recording is None or recording[0] is not run_queue(ctx) or resumes_suspended_response(request_context):
+        return request_context
+    return deliver_asap_messages(ctx, request_context, enqueue_ids=recording[1])
+
+
 def deliver_asap_messages(
     ctx: RunContext[Any], request_context: ModelRequestContext, *, enqueue_ids: Collection[str] | None = None
 ) -> ModelRequestContext:

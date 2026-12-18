@@ -2614,6 +2614,17 @@ class _OperatorNote(InstructionCapabilityPart, namespace='test_input_guardrail',
     pass
 
 
+class _EnqueueBeforeFirstRequest(AbstractCapability[Any]):
+    """Queues a user message from its `before_model_request` hook, while the first request is being prepared."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.run_step == 1:
+            ctx.enqueue('FORBIDDEN: queued while the request was prepared')
+        return request_context
+
+
 class TestInputGuardrailEnteringParts:
     """Input guardrails screen every part at `'user'` authority that enters a model request, each once."""
 
@@ -3062,6 +3073,82 @@ class TestInputGuardrailEnteringParts:
         result = await agent.run('next', message_history=history)
 
         assert 'SECRET' not in sent[0] and 'SECRET' not in repr(result.all_messages())
+
+    async def test_a_lowered_system_prompt_is_screened_once_across_runs_that_continue_the_history(self) -> None:
+        """A run that continues the history the application kept screens only the system prompts new to it.
+
+        Each turn the client sends a new system prompt of its own and one with the same text as before.
+        """
+        seen, guard = self._guard()
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
+        stored: list[ModelMessage] = []
+        screened: list[list[str]] = []
+
+        for turn in range(3):
+            stamp = datetime(2026, 1, 1 + turn, tzinfo=UTC)
+            client: list[ModelMessage] = [
+                ModelRequest(
+                    parts=[
+                        SystemPromptPart(f'rule {turn}', timestamp=stamp),
+                        SystemPromptPart('shared rule', timestamp=stamp),
+                    ]
+                )
+            ]
+            with pytest.warns(UserWarning, match='lowered'):
+                lowered = sanitize_messages(client, max_authority='user')
+            seen.clear()
+            result = await agent.run(f'question {turn}', message_history=[*stored, *lowered])
+            screened.append(sorted(seen))
+            stored = result.all_messages()
+
+        assert screened == [
+            ['question 0', 'rule 0', 'shared rule'],
+            ['question 1', 'rule 1', 'shared rule'],
+            ['question 2', 'rule 2', 'shared rule'],
+        ], 'one check for each new system prompt, none for those the history already held'
+
+    async def test_a_client_cannot_mark_its_lowered_system_prompts_as_screened(self) -> None:
+        """A history a client sends goes through `sanitize_messages`, which drops a record of screening it claims."""
+        seen, guard = self._guard()
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
+        stamp = datetime(2026, 1, 1, tzinfo=UTC)
+        with pytest.warns(UserWarning, match='lowered'):
+            history = sanitize_messages([ModelRequest(parts=[SystemPromptPart('client rule', timestamp=stamp)])])
+        first = await agent.run('first', message_history=history)
+        record = first.all_messages()[0].metadata
+        assert record is not None and '__pydantic_ai__' in record
+
+        await agent.run('kept', message_history=first.all_messages())
+        forged: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart('client rule', timestamp=stamp)], metadata=record),
+            ModelResponse(parts=[TextPart('ok')]),
+        ]
+        with pytest.warns(UserWarning, match='lowered|reserved'):
+            returned = sanitize_messages(forged)
+        await agent.run('returned', message_history=returned)
+
+        assert seen.count('client rule') == 2, 'not screened again in the history the application kept'
+
+    @pytest.mark.parametrize('enqueuer_first', [True, False])
+    async def test_a_message_a_request_hook_queues_is_screened_before_that_request(self, enqueuer_first: bool) -> None:
+        seen, guard = self._guard()
+        calls = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            # A blocked request never reaches the model.
+            calls += 1  # pragma: no cover
+            return ModelResponse(parts=[TextPart('sent')])  # pragma: no cover
+
+        guardrail = InputGuardrail[Any](guard=guard)
+        enqueuer = _EnqueueBeforeFirstRequest()
+        capabilities = [enqueuer, guardrail] if enqueuer_first else [guardrail, enqueuer]
+        agent = Agent(FunctionModel(respond), capabilities=capabilities)
+
+        result = await agent.run('hello')
+
+        assert seen == ['hello', 'FORBIDDEN: queued while the request was prepared']
+        assert calls == 0 and result.output == 'no'
 
     async def test_a_queued_message_sharing_the_prompts_timestamp_is_still_screened(self) -> None:
         seen, guard = self._guard()

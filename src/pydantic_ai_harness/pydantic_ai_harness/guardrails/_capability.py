@@ -39,9 +39,12 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeGuard, assert_never
 
 import anyio
+from pydantic import TypeAdapter, ValidationError
 from pydantic_core import to_json
 
 from pydantic_ai._capability_parts import effective_authority
+from pydantic_ai._enqueue import deliver_before_screening
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -563,6 +566,65 @@ def _is_lowered_part(part: ModelRequestPart) -> TypeGuard[_Screened]:
     return isinstance(part, InstructionCapabilityPart) and _is_lowered_system_prompt(part)
 
 
+_FRAMEWORK_METADATA_KEY = '__pydantic_ai__'
+"""The namespace in a request's `metadata` reserved for framework state, which `sanitize_messages` drops."""
+
+_NAMESPACE_KEY = 'input_guardrail'
+
+_RECORDED_KEYS = TypeAdapter(list[tuple[str, str, str, str]])
+
+
+def _recorded_keys(message: ModelRequest, owner: str) -> list[_ScreeningKey]:
+    """The keys `owner` recorded on `message`, or none when what is there isn't such a record."""
+    try:
+        return _RECORDED_KEYS.validate_python(_own_record(message).get(owner, []))
+    except ValidationError:
+        return []
+
+
+def _recorded_screened(messages: Sequence[ModelMessage], owner: str) -> set[_ScreeningKey]:
+    """The lowered system prompts `owner` screened in an earlier run, as recorded on the requests that hold them.
+
+    Only a history the application kept holds the record: `sanitize_messages` drops the reserved namespace from a
+    client's messages, so a client can't mark the prompts it sends as screened.
+    """
+    return {key for message in messages if isinstance(message, ModelRequest) for key in _recorded_keys(message, owner)}
+
+
+def _record_screened(history: list[ModelMessage], owner: str, screened: set[_ScreeningKey]) -> None:
+    """Record on each request of `history` the lowered system prompts in it that `owner` has screened.
+
+    A later run that continues the history then doesn't screen them again: they're in every request it sends.
+    """
+    for index, message in enumerate(history):
+        if not isinstance(message, ModelRequest):
+            continue
+        keys = _recorded_keys(message, owner)
+        new = [
+            key
+            for part in message.parts
+            if _is_lowered_part(part) and (key := _screening_key(part)) in screened and key not in keys
+        ]
+        if not new:
+            continue
+        metadata = message.metadata or {}
+        framework = metadata.get(_FRAMEWORK_METADATA_KEY)
+        framework = framework if is_str_dict(framework) else {}
+        # Stored as lists, the form a key takes in JSON, so a history read back compares equal.
+        own = {**_own_record(message), owner: [list(key) for key in (*keys, *new)]}
+        # A new message rather than a changed one, since the caller's `message_history` may hold this object.
+        history[index] = replace(
+            message, metadata={**metadata, _FRAMEWORK_METADATA_KEY: {**framework, _NAMESPACE_KEY: own}}
+        )
+
+
+def _own_record(message: ModelRequest) -> dict[str, Any]:
+    """The guards' record of what they screened in `message`, by guard."""
+    framework = (message.metadata or {}).get(_FRAMEWORK_METADATA_KEY)
+    own = framework.get(_NAMESPACE_KEY) if is_str_dict(framework) else None
+    return own if is_str_dict(own) else {}
+
+
 @positional_args_deprecated('guard', 'parallel')
 @dataclass
 class InputGuardrail(AbstractCapability[AgentDepsT]):
@@ -791,7 +853,11 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        """Screen what enters this request at `'user'` authority, once the messages queued for the run are in it."""
+        """Screen what enters this request at `'user'` authority, once the messages queued for the run are in it.
+
+        What this request's own hooks queued joins it first, so it's screened before the model reads it.
+        """
+        request_context = deliver_before_screening(ctx, request_context)
         await self._screen_entering_parts(ctx, request_context)
         return request_context
 
@@ -826,6 +892,16 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         holds it. A `block` ends the request as for the prompt, and a `replace` is written over the part and the copies
         of it that the request or the history holds, found once for the request.
         """
+        owner = self.id or 'default'
+        # A lowered system prompt an earlier run of this guard screened is in every request the history sends.
+        self._screened.update(_recorded_screened(ctx.messages, owner))
+        try:
+            await self._screen_new_parts(ctx, request_context)
+        finally:
+            _record_screened(ctx.messages, owner, self._screened)
+
+    async def _screen_new_parts(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> None:
+        """Screen the parts of this request the guard hasn't screened, for `_screen_entering_parts`."""
         history: _SeenHistory = {id(part): part for message in ctx.messages for part in message.parts}
         held = set(history)
         # What the run held before this request is not new, except what was added since the guard last looked: the
@@ -892,11 +968,13 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if verdict.action != 'replace':
             for screened in targets.values():
                 _keep_only_transcript(screened)
+                self._screened.add(_screening_key(screened))
             return
         replacement = _require_prompt_text(verdict.replacement, position)
         self._replacements.update(dict.fromkeys(parts, replacement))
         for screened in targets.values():
             _rewrite_part(screened, replacement)
+            self._screened.add(_screening_key(screened))
         trace_redaction(ctx, direction='input', replacement=replacement)
 
     async def _screen_delegated(
