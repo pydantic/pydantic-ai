@@ -765,6 +765,47 @@ async def test_deferred_wrapper_toolset_guards_calls_to_tools_a_nested_skipped_w
     )
 
 
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize('shape', ['group', 'wrapped-group'])
+async def test_deferred_group_with_a_restricting_member_keeps_its_guard_before_loading(
+    shape: Literal['group', 'wrapped-group'],
+) -> None:
+    """A deferred group whose members don't all only relocate tools keeps its restricting member's guard before the load.
+
+    The group itself skips only its relocating member, so the agent's tools stay offered and a call to `secret` is
+    refused by the guard. A wrapper capability around the group can't split it, so it applies the whole wrapper, the
+    relocation included. Either way `secret` never runs. Not a VCR test: whether the capability is loaded is decided
+    from history, not by the provider, and the stand-in wrappers are what's under test.
+    """
+    seen: list[list[str]] = []
+    group = CombinedCapability[object]([_DenySecretCalls(), _RelocateTools()], id='guarded', defer_loading=True)
+    capability: AbstractCapability[object] = WrapperCapability(group) if shape == 'wrapped-group' else group
+    calls = [ToolCallPart('secret', {}), ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'guarded'})]
+    agent = _agent_with_secret_and_public_tools(capability, calls, seen)
+
+    result = await agent.run('go')
+
+    if shape == 'group':
+        assert seen == snapshot(
+            [
+                ['load_capability', 'public', 'secret'],
+                ['load_capability', 'public', 'secret'],
+                ['audit_log', 'load_capability'],
+            ]
+        )
+        assert _tool_outcomes(result.all_messages()) == snapshot([('secret', 'Calling `secret` is not allowed.')])
+    else:
+        assert seen == snapshot([['load_capability'], ['load_capability'], ['audit_log', 'load_capability']])
+        assert _tool_outcomes(result.all_messages()) == snapshot(
+            [
+                (
+                    'secret',
+                    "Unknown tool name: 'secret'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'guarded'.",
+                )
+            ]
+        )
+
+
 def test_toolset_capability_get_toolset():
     """Toolset capability returns its toolset."""
     ts = FunctionToolset()
