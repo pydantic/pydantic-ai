@@ -9,6 +9,7 @@ session module about conversation assembly rather than telemetry.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 import pydantic_core
@@ -33,11 +34,13 @@ from .._instrumentation import (
     response_price_calculation,
     safe_to_json,
     serialize_any,
+    withheld_capability_ids,
 )
 from ..messages import ModelMessage, ModelResponse
 from ..models.instrumented import InstrumentationSettings
 
 if TYPE_CHECKING:
+    from ..capabilities.abstract import AbstractCapability
     from ..models import ModelRequestParameters
     from ..usage import RunUsage
     from .settings import RealtimeModelSettings
@@ -64,8 +67,11 @@ class SessionInstrumentation:
         model_request_parameters: ModelRequestParameters | None = None,
         model_settings: RealtimeModelSettings | None = None,
         output_type: Literal['speech', 'text'] = 'speech',
+        capabilities: Mapping[str, AbstractCapability[Any]] | None = None,
     ) -> None:
         self.settings = settings
+        # The session's capabilities, whose ids the trace withholds as `withheld_capability_ids` says.
+        self.capabilities = capabilities or {}
         self.agent_name = agent_name
         self.agent_description = agent_description
         self.model_name = model_name
@@ -217,7 +223,8 @@ class SessionInstrumentation:
             )
             attributes['pydantic_ai.all_messages'] = safe_to_json(
                 settings.messages_to_otel_messages(
-                    messages, mcp_url_ids=mcp_telemetry_history_ids(messages, mcp_url_ids)
+                    messages,
+                    mcp_url_ids=mcp_telemetry_history_ids(messages, mcp_url_ids | self._withheld_ids(settings)),
                 )
             ).decode()
             if new_message_index is not None:
@@ -303,6 +310,9 @@ class SessionInstrumentation:
             kind=SpanKind.CLIENT,
         )
 
+    def _withheld_ids(self, settings: InstrumentationSettings) -> frozenset[str]:
+        return withheld_capability_ids(self.capabilities, include_content=settings.include_content)
+
     def end_chat_span(
         self, response_id: str, input_messages: list[ModelMessage], response: ModelResponse | None
     ) -> None:
@@ -317,7 +327,13 @@ class SessionInstrumentation:
             # instrumented model uses, so realtime `chat` spans can't drift from the classic path.
             if self.model_request_parameters is not None:
                 annotate_tool_call_otel_metadata(response, self.model_request_parameters)
-            settings.handle_messages(input_messages, response, span, self.model_request_parameters)
+            settings.handle_messages(
+                input_messages,
+                response,
+                span,
+                self.model_request_parameters,
+                withheld_ids=self._withheld_ids(settings),
+            )
             span.set_attributes(
                 response_attributes(response, response.model_name or self.model_name, price_calculation)
             )

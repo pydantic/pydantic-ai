@@ -40,6 +40,9 @@ from ..messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CapabilityPartSource,
+    CapabilitySource,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionPart,
@@ -49,13 +52,16 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     ModelSettingsDeltaPart,
+    ModelSource,
     NativeToolCallPart,
     NativeToolReturnPart,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SystemPromptPart,
     ToolAvailabilityDeltaPart,
+    ToolResultSource,
     ToolsetInstructionSource,
+    WorkspaceSource,
     _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
 )
@@ -109,6 +115,62 @@ def _instruction_identity(part: InstructionPart) -> _InstructionIdentity:
         'name': instruction_id.name if instruction_id is not None else None,
         'dynamic': part.dynamic,
     }
+
+
+def _capability_part_identity(
+    part: CapabilityPart, *, include_content: bool, withheld_ids: frozenset[str]
+) -> _otel_messages.CapabilityPartIdentity:
+    """Who a capability part came from and the authority it reaches the model with, as `pydantic_ai.part` records it.
+
+    Ids and enums only, so it's recorded without content. The source's own authority says why a part was lowered,
+    whether by a capability's ceiling or a workspace file's authority. What can quote content is recorded only with
+    it: a workspace path, or a model source's author label, which capability code sets and can name a person or a
+    peer agent. A capability id in `withheld_ids` is redacted: an MCP server's id derived from its URL, or one a trace
+    records only with content. So, without content, is an id the framework assigned to an unnamed capability, which a
+    part from an earlier run in the history can carry.
+    """
+    return {
+        'part_kind': 'capability',
+        'kind': part.kind,
+        'capability_id': None
+        if part.capability_id is None
+        else _redacted(part.capability_id, withheld_ids, include_content=include_content),
+        'source': _capability_part_source_identity(
+            part.source, include_content=include_content, withheld_ids=withheld_ids
+        ),
+        'authority': effective_authority(part),
+    }
+
+
+def _capability_part_source_identity(
+    source: CapabilityPartSource, *, include_content: bool, withheld_ids: frozenset[str]
+) -> dict[str, str]:
+    identity: dict[str, str] = {'source_kind': source.source_kind, 'authority': source.authority}
+    match source:
+        case CapabilitySource():
+            identity['capability_id'] = _redacted(source.capability_id, withheld_ids, include_content=include_content)
+        case ToolResultSource():
+            identity['tool_name'] = source.tool_name
+            if source.tool_call_id is not None:
+                identity['tool_call_id'] = source.tool_call_id
+        case ImportedSource():
+            identity['harness'] = source.harness
+        case WorkspaceSource() if include_content:
+            identity['path'] = source.path
+        case ModelSource() if include_content:
+            identity['author'] = source.author
+        case _:
+            pass
+    return identity
+
+
+def _redacted(capability_id: str, withheld_ids: frozenset[str], *, include_content: bool) -> str:
+    """`capability_id`, or `[REDACTED]` when it's one of the ids a trace withholds.
+
+    The framework's ids for unnamed capabilities are shaped `<class_name:random>`, so they're told apart by shape.
+    """
+    withheld = capability_id in withheld_ids or (not include_content and capability_id.startswith('<'))
+    return '[REDACTED]' if withheld else capability_id
 
 
 @dataclass(init=False)
@@ -288,25 +350,39 @@ class InstrumentationSettings:
     def messages_to_otel_messages(
         self, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
     ) -> list[_otel_messages.ChatMessage]:
+        """Convert messages to OTel chat messages.
+
+        `mcp_url_ids` are the ids a trace withholds: MCP server ids derived from URLs, and the capability ids a
+        trace records only with content.
+        """
         result: list[_otel_messages.ChatMessage] = []
         sensitive_names = {f'mcp_server:{identity}' for identity in mcp_url_ids}
         for message in messages:
             match message:
                 case ModelRequest():
-                    result.extend(self._request_otel_messages(message))
+                    result.extend(self._request_otel_messages(message, mcp_url_ids))
                 case ModelResponse():
                     result.append(self._response_otel_message(message, sensitive_names))
                 case _:
                     assert_never(message)
         return result
 
-    def _request_otel_messages(self, message: ModelRequest) -> list[_otel_messages.ChatMessage]:
+    def _request_otel_messages(
+        self, message: ModelRequest, mcp_url_ids: frozenset[str]
+    ) -> list[_otel_messages.ChatMessage]:
         otel_messages: list[_otel_messages.ChatMessage] = []
         for role, group in self._request_part_groups(message):
             message_parts: list[_otel_messages.MessagePart] = []
             for part in group:
                 if hasattr(part, 'otel_message_parts'):
-                    message_parts.extend(part.otel_message_parts(self))
+                    part_otel_parts = part.otel_message_parts(self)
+                    if isinstance(part, CapabilityPart):
+                        identity = _capability_part_identity(
+                            part, include_content=self.include_content, withheld_ids=mcp_url_ids
+                        )
+                        for otel_part in part_otel_parts:
+                            otel_part['pydantic_ai.part'] = identity
+                    message_parts.extend(part_otel_parts)
 
             otel_messages.append(_otel_messages.ChatMessage(role=role, parts=message_parts))
         return otel_messages
@@ -391,6 +467,7 @@ class InstrumentationSettings:
         self,
         input_messages: list[ModelMessage],
         message_json_cache: MessageJsonCache | None,
+        known_url_ids: frozenset[str] = frozenset(),
     ) -> bytes:
         """Serialize the input message history to a JSON array.
 
@@ -400,15 +477,16 @@ class InstrumentationSettings:
         in the input history are evicted, so the cache (and the `parts` lists it keeps alive) stays
         bounded by the current history even when a history processor prunes or rebuilds messages.
         Without a cache (one-off requests), the whole history is serialized in a single call.
-        Historical MCP names lack their original request provenance, so each cached fragment
-        withholds those names without rescanning every part on subsequent requests.
+        Historical MCP names lack their original request provenance, so they're withheld wherever the history
+        names them. `known_url_ids` are the ids the request knows to withhold, which a capability part names without
+        a marker in the history. A cached fragment is rebuilt when the ids to withhold grow.
         """
         current_request_start = _current_request_start(input_messages)
         if not self.include_message_history:
             input_messages = input_messages[current_request_start:]
             current_request_start = 0
+        history_ids = mcp_telemetry_history_ids(input_messages, known_url_ids)
         if message_json_cache is None:
-            history_ids = mcp_telemetry_history_ids(input_messages, frozenset())
             return safe_to_json(
                 self._span_input_messages(
                     input_messages, mcp_url_ids=history_ids, current_request_start=current_request_start
@@ -426,8 +504,8 @@ class InstrumentationSettings:
                 entry is None
                 or entry.parts is not message.parts
                 or (entry.request_scoped and entry.answered != answered)
+                or not history_ids <= entry.mcp_url_ids
             ):
-                history_ids = mcp_telemetry_history_ids([message], frozenset())
                 request_scoped = _holds_request_scoped_prompt(message)
                 answered = answered and request_scoped
                 entry = CachedMessageJson(
@@ -453,6 +531,7 @@ class InstrumentationSettings:
         parameters: ModelRequestParameters | None = None,
         *,
         message_json_cache: MessageJsonCache | None = None,
+        withheld_ids: frozenset[str] = frozenset(),
     ):
         mcp_url_ids: frozenset[str] = (
             frozenset(model_request_telemetry_url_ids(parameters)) if parameters is not None else frozenset[str]()
@@ -470,7 +549,9 @@ class InstrumentationSettings:
         system_instructions_attributes = self.system_instructions_attributes(instruction_parts)
 
         attributes: dict[str, AttributeValue] = {
-            'gen_ai.input.messages': self._input_messages_json(input_messages, message_json_cache).decode(),
+            'gen_ai.input.messages': self._input_messages_json(
+                input_messages, message_json_cache, mcp_url_ids | withheld_ids
+            ).decode(),
             'gen_ai.output.messages': safe_to_json([output_message]).decode(),
             **system_instructions_attributes,
             'logfire.json_schema': to_json(
