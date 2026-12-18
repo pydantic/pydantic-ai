@@ -8035,9 +8035,14 @@ def _record_tool_population_changes(
     departed = sorted(_given_tool_names(ctx, parameters, messages, in_tools, discovered) - removed - population)
     ctx.deps.offered_tool_names.update(population)
     introduced = [name for name in immediate if name not in in_tools]
-    # A deferred tool the model was shown that's back after its withdrawal is revealed again: no search or load
-    # reveals it once more, and its withdrawal would keep refusing a call to it.
-    returned = sorted(name for name in population & removed & discovered if name not in immediate)
+    # A deferred tool the model found by search that's back after its withdrawal is revealed again: no search reveals
+    # it once more, and its withdrawal would keep refusing a call to it. A capability's tool is left to its capability:
+    # an unloaded one keeps its tools in the population while they stay withdrawn, and a reload reveals them again.
+    returned = sorted(
+        tool.name
+        for tool in parameters.function_tools
+        if tool.defer_loading and tool.capability_id is None and tool.name in removed and tool.name in discovered
+    )
     if not introduced and not departed and not returned:
         return parameters
 
