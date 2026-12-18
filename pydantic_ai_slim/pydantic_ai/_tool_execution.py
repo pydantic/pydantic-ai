@@ -31,7 +31,7 @@ from pydantic_graph import GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
 
 from . import _output, exceptions, messages as _messages, result
-from ._deferred import GATED_APPROVAL, jsonable_validated_args
+from ._deferred import GATE_NAMESPACE_KEY, GATE_TOOL_KEY, GATED_INVOCATION_KEY, jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import run_queue, within_ceiling
 from ._tool_status import (
@@ -1273,9 +1273,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             if approval:
                 metadata[call.tool_call_id] = {
                     **metadata.get(call.tool_call_id, {}),
-                    GATED_APPROVAL: binding,
-                    'pydantic_ai.gate_tool': call.tool_name,
-                    'pydantic_ai.gate_namespace': group.namespace,
+                    GATED_INVOCATION_KEY: binding,
+                    GATE_TOOL_KEY: call.tool_name,
+                    GATE_NAMESPACE_KEY: group.namespace,
                 }
             projected, server_args = project_gated_call(
                 call,
@@ -1306,14 +1306,18 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         Shared by the upfront function-call validation and the inline deferred-resolution path.
         """
         binding = self._gate_binding(call)
-        supplied = (metadata or {}).get(GATED_APPROVAL)
+        supplied = (metadata or {}).get(GATED_INVOCATION_KEY)
         # An approval built from the request carries its binding, which must match: it can't move to a changed call
         # or another capability or toolset. One built by ID alone is the application's, as it is for any tool.
-        if (supplied is not None and supplied != binding) or (
-            binding is not None and approved.override_args is not None
-        ):
+        if supplied is not None and supplied != binding:
             raise exceptions.UserError(
-                'Approval does not match this gated tool call. Use the original requests.build_results().'
+                'The approval was built for a different gated call: the call in the history, or the capability or '
+                'toolset it reaches, changed since the request was built.'
+            )
+        if binding is not None and approved.override_args is not None:
+            raise exceptions.UserError(
+                "`override_args` isn't supported for a call through a gate tool: approve or deny the call as the "
+                'model made it.'
             )
         validate_call = call
         if approved.override_args is not None:

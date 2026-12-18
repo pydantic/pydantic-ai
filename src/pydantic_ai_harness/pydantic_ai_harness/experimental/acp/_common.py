@@ -12,6 +12,7 @@ import acp
 from acp import schema
 
 from pydantic_ai import DeferredToolRequests, ToolDenied, UsageLimitExceeded
+from pydantic_ai._deferred import GATE_NAMESPACE_KEY, GATE_TOOL_KEY
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.exceptions import ContentFilterError
 from pydantic_ai.messages import FinishReason, ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
@@ -298,7 +299,7 @@ def approval_scope(policy: PermissionPolicy, call: ToolCallPart, requests: Defer
     scope = policy(
         ToolCallPermission(tool_name=call.tool_name, tool_call_id=call.tool_call_id, args=call.args_as_dict())
     )
-    return metadata.get('pydantic_ai.gate_namespace'), metadata.get('pydantic_ai.gate_tool'), scope
+    return metadata.get(GATE_NAMESPACE_KEY), metadata.get(GATE_TOOL_KEY), scope
 
 
 def cached_approval_decision(
