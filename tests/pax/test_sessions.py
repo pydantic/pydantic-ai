@@ -414,6 +414,25 @@ async def test_a_locked_save_as_a_turn_starts_is_tried_again(
         assert saved.summary.outcome == 'completed' and saved.messages == earlier
 
 
+async def test_a_save_error_as_a_turn_starts_that_is_no_lock_is_not_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only lock contention is worth waiting out; any other error fails the turn at its first save, as before."""
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    attempts = 0
+
+    async def fail(*, summary: ConversationSummary, messages: Sequence[ModelMessage]) -> ConversationSummary:
+        nonlocal attempts
+        attempts += 1
+        raise sqlite3.OperationalError('disk I/O error')
+
+    monkeypatch.setattr(conversations, 'save', fail)
+    session = Session(Agent(TestModel()), deps=None, conversations=conversations, workspace=tmp_path)
+    with pytest.raises(sqlite3.OperationalError, match='disk I/O error'):
+        await session.prompt('hello')
+    assert attempts == 1
+
+
 async def test_a_locked_save_of_a_finished_turn_does_not_fail_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
