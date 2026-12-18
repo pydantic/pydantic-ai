@@ -30,7 +30,7 @@ from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
-from tests.pax.test_live_prompt import _pasted, _slow_clipboard, editor  # pyright: ignore[reportPrivateUsage]
+from tests.pax.test_live_prompt import editor, pasted, slow_clipboard
 
 
 def _headless_shell(
@@ -804,16 +804,18 @@ async def test_esc_for_open_suggestions_waits_behind_a_pending_image_paste(monke
     async with editor() as (live, _, _):
         async with running(live) as completed:
             await _open_overlay(live, monkeypatch, 'suggestions')
-            release = _slow_clipboard(monkeypatch, image)
+            release = slow_clipboard(monkeypatch, image)
             try:
                 live.feed('ctrl-v')
                 live.feed('escape')
                 assert live.interrupts.active, 'Esc passed the paste and cancelled the turn'
+                # Only an Esc held behind the paste leaves the suggestions open until the paste lands.
+                assert _overlay_open(live), 'Esc passed the paste and closed the suggestions'
             finally:
                 release.set()
-            await _pasted(live)
+            await pasted(live)
             assert live.interrupts.active, 'the Esc held behind the paste cancelled the turn'
-            assert not live._completions  # pyright: ignore[reportPrivateUsage]
+            assert not _overlay_open(live)
             live.feed('escape')
         assert completed == [False]
         assert live.images.resolve(live.buffer.text) == ('/', [image])
