@@ -1976,9 +1976,9 @@ async def test_private_tool_availability_round_trips_through_a_client_held_histo
 
     from_client = await continue_client_held(protocol, agent, run.messages)
     assert 'secret' not in from_client.wire
-    # The client sent back the public tool's records by name; its removal isn't taken from a client, as only the
-    # server records one.
-    assert availability_records(from_client.messages) == [(['gadget'], []), ([], [])]
+    # The client sent back the public tool's reveal by name; it was never sent the removal, which only the server
+    # records.
+    assert availability_records(from_client.messages) == [(['gadget'], [])]
     assert not any('secret' in (added + removed) for added, removed in availability_records(from_client.messages))
     await agent.run('Again?', message_history=run.messages)
 

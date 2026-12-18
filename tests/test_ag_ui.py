@@ -14572,7 +14572,13 @@ async def test_ag_ui_server_history_continuation_does_not_warn_for_already_answe
         )
 
     assert conversation_view(seen[-1]) == snapshot(
-        ['user-prompt: what time is it?', 'call srv-1', 'return srv-1: noon', 'user-prompt: thanks!']
+        [
+            'user-prompt: what time is it?',
+            'call srv-1',
+            'return srv-1: noon',
+            'user-prompt: thanks!',
+            'user-prompt: <system>The following tool(s) are no longer available: `get_time`</system>',
+        ]
     )
     assert conversation_view(result) == snapshot(
         [
@@ -14770,6 +14776,7 @@ async def test_client_held_history_drops_provider_part_state():
             'return loc-1: Paris',
             'text: You are in Paris.',
             'user-prompt: and now?',
+            'user-prompt: <system>The following tool(s) are no longer available: `get_location`</system>',
         ]
     )
 

@@ -345,21 +345,17 @@ def client_tool_availability_delta(
     visibility_by_tool_name: Mapping[str, ToolUIVisibility],
     default_ui_visibility: ToolUIVisibility,
 ) -> ToolAvailabilityDeltaPart | None:
-    """`part` as a client is sent it: without the names of `'private'` tools, and `None` if it named only those.
+    """`part` as a client is sent it: its reveals of tools that aren't `'private'`, and `None` if there are none.
 
-    A tool's visibility is its stamp in `visibility_by_tool_name`, else `default_ui_visibility`. Its reveal and its
-    removal are hidden alike, so a client never holds one without the other.
+    A tool's visibility is its stamp in `visibility_by_tool_name`, else `default_ui_visibility`. A removal is the
+    server's record, which a client is never sent, so a record of removals alone sends nothing.
     """
-
-    def shown(names: list[str]) -> list[str]:
-        return [name for name in names if visibility_by_tool_name.get(name, default_ui_visibility) != 'private']
-
-    added, removed = shown(part.tools_added), shown(part.tools_removed)
-    if len(added) == len(part.tools_added) and len(removed) == len(part.tools_removed):
-        return part
-    if not added and not removed:
+    added = [name for name in part.tools_added if visibility_by_tool_name.get(name, default_ui_visibility) != 'private']
+    if not added:
         return None
-    return replace(part, tools_added=added, tools_removed=removed)
+    if len(added) == len(part.tools_added) and not part.tools_removed:
+        return part
+    return replace(part, tools_added=added, tools_removed=[])
 
 
 def client_view(messages: Sequence[ModelMessage], default_ui_visibility: ToolUIVisibility) -> list[ModelMessage]:

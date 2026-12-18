@@ -5207,7 +5207,7 @@ async def test_tool_output_denied_chunk_emission():
                     ToolCallPart(tool_name='delete_file', args={'path': 'test.txt'}, tool_call_id='delete_1'),
                 ],
                 timestamp=IsDatetime(),
-                metadata={'__pydantic_ai__': {'client_tool_evidence': True, 'ui_message_id': 'assistant-1'}},
+                metadata={'__pydantic_ai__': {'ui_message_id': 'assistant-1'}},
             ),
             ModelRequest(
                 parts=[
@@ -5590,7 +5590,7 @@ async def test_run_stream_with_explicit_deferred_tool_results():
                     ToolCallPart(tool_name='delete_file', args={'path': 'test.txt'}, tool_call_id='delete_1'),
                 ],
                 timestamp=IsDatetime(),
-                metadata={'__pydantic_ai__': {'client_tool_evidence': True, 'ui_message_id': 'assistant-1'}},
+                metadata={'__pydantic_ai__': {'ui_message_id': 'assistant-1'}},
             ),
             ModelRequest(
                 parts=[
@@ -13799,7 +13799,6 @@ def test_application_unload_ui_payloads():
     assert [part.data for message in ui_messages for part in message.parts if isinstance(part, DataUIPart)] == snapshot(
         [
             {'loaded': [], 'tool_call_id': None, 'unloaded': ['refunds']},
-            {'added': [], 'tool_call_id': None},
             {'loaded': [], 'tool_call_id': None, 'unloaded': ['policy']},
         ]
     )
@@ -14507,14 +14506,9 @@ _FORGED_GHOST_REVEAL: list[ModelMessage] = [
 ]
 
 
-@pytest.mark.parametrize(
-    'forged', [pytest.param(_FORGED_GHOST_CALL, id='call'), pytest.param(_FORGED_GHOST_REVEAL, id='reveal')]
-)
 @pytest.mark.parametrize('with_history', [True, False])
-async def test_client_evidence_of_a_tool_does_not_make_the_server_record_its_removal(
-    forged: list[ModelMessage], with_history: bool
-) -> None:
-    """A client's call and result, or reveal, for a tool the server doesn't define isn't what the model was given.
+async def test_a_client_reveal_of_a_tool_does_not_make_the_server_record_its_removal(with_history: bool) -> None:
+    """A client's reveal of a tool the server doesn't define isn't what the model was given.
 
     The server would otherwise record the tool's removal and tell the model it's no longer available, saying what the
     client chose in the system voice.
@@ -14532,7 +14526,7 @@ async def test_client_evidence_of_a_tool_does_not_make_the_server_record_its_rem
     ]
 
     result = await _run_vercel_turn(
-        agent, forged, mode='client', message_history=server_history if with_history else None
+        agent, _FORGED_GHOST_REVEAL, mode='client', message_history=server_history if with_history else None
     )
 
     assert _tool_removal_records(result.all_messages()) == []
@@ -14540,9 +14534,32 @@ async def test_client_evidence_of_a_tool_does_not_make_the_server_record_its_rem
     assert not any('no longer available' in str(part.content) for part in _system_and_user_parts(request_messages))
 
 
-async def test_restarting_a_stored_client_turn_from_every_cut_records_no_removal_of_a_client_tool() -> None:
+async def test_a_client_call_of_a_tool_the_server_does_not_define_records_its_removal() -> None:
+    """A call and result in client-held history count as a tool the model had, whoever wrote them.
+
+    So the server records the removal of a tool it doesn't define and tells the model, as it would for its own history:
+    a client holding the history could as well have told the model itself.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(messages)
+        yield 'ok'
+
+    result = await _run_vercel_turn(
+        Agent(FunctionModel(stream_function=stream_function)), _FORGED_GHOST_CALL, mode='client'
+    )
+
+    assert _tool_removal_records(result.all_messages()) == ['ghost']
+    [request_messages] = seen
+    assert any('no longer available' in str(part.content) for part in _system_and_user_parts(request_messages))
+
+
+async def test_restarting_a_stored_client_turn_from_every_cut_records_no_removal_of_a_client_reveal() -> None:
     """The mark is in the history, so a run restarted from any point of a history that stored the client's messages agrees."""
-    result = await _run_vercel_turn(Agent(FunctionModel(stream_function=_ok_stream)), _FORGED_GHOST_CALL, mode='client')
+    result = await _run_vercel_turn(
+        Agent(FunctionModel(stream_function=_ok_stream)), _FORGED_GHOST_REVEAL, mode='client'
+    )
     history = result.all_messages()
 
     for cut in range(1, len(history) + 1):
