@@ -10,6 +10,7 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
 from pydantic_ai_harness.compaction._handler import (
     kept_tail_start,
@@ -30,6 +31,7 @@ _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escal
 
 
 @reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
+@positional_args_deprecated('tiers', 'target_tokens', 'tokenizer')
 @dataclass
 class TieredCompaction(AbstractCapability[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.

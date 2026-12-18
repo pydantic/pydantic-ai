@@ -85,15 +85,23 @@ from .._cancel import (
     provide_run_deadline,
     take_run_binding,
 )
+from .._capability_activation import activate_capabilities, deactivate_capabilities
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
+    CURRENT_RUN_CONTEXT_VAR,
+    RUN_STEP_VALUES_VAR,
+    ContextValues,
     RealtimeEventBuffer,
+    RunStepValues,
     check_realtime_durability,
+    current_enclosing_runs,
     dispatch_event_stream,
+    entered_in_run_step,
     find_durability,
+    run_step_scope,
     set_current_run_context,
 )
 from .._run_conversation import failed_run_conversation
@@ -108,6 +116,7 @@ from ..capabilities import (
     ModelSelector,
     ToolSearch as ToolSearchCap,
 )
+from ..capabilities._deactivation import suspends_run
 from ..capabilities._dynamic import (
     DynamicCapability,
     ResolvedDynamicCapability,
@@ -266,6 +275,8 @@ class _ResolvedAgentRetries:
 @dataclasses.dataclass(frozen=True)
 class _RunLifecycle:
     short_circuited: bool
+    context_values: ContextValues = ()
+    """The context variable values the run's `wrap_run` and `before_run` set, to apply again for each of its steps."""
 
 
 # Raised when the caller closes the generator that owns a run or the process is interrupted: the run
@@ -369,9 +380,13 @@ class _WrapRunHandoff:
     """The context vars `wrap_run` and `before_run` set, to propagate to the caller's task."""
     body_context: contextvars.Context | None = None
     """The caller's context once the run body finished, to bring back into the `wrap_run` task."""
+    step_values: RunStepValues = dataclasses.field(default_factory=RunStepValues)
+    """This run's `wrap_run` and `before_run` values, as its steps last left them (see `run_step_scope`)."""
 
     async def do_run(self) -> AgentRunResult[Any]:
         with set_current_run_context(self.run_ctx):
+            # Carried into the caller's task with what `before_run` sets: which run's values that task holds.
+            RUN_STEP_VALUES_VAR.set(self.step_values)
             # A load from code in `before_run` takes effect on the run's first request.
             with capability_load_window(self.run_ctx.pending_messages):
                 await self.run_capability.before_run(self.run_ctx)
@@ -384,8 +399,22 @@ class _WrapRunHandoff:
         # The run body executes in the caller's task. Bring its latest ContextVar values back
         # into this wrapper task before running the post-body lifecycle, so error/after hooks and
         # the post-handler half of `wrap_run` observe state produced while the run was active.
+        # Whether the caller's task holds this run's latest values: its own, with no step of the run having had them
+        # applied over another run's, as for a run advanced on its own.
+        own_body = (
+            self.body_context is not None
+            and self.body_context.get(RUN_STEP_VALUES_VAR) is self.step_values
+            and not self.step_values.applied
+        )
         if self.body_context is not None:
-            _restore_body_context(self.body_context)
+            _restore_body_context(self.body_context, () if own_body else self.wrap_context)
+        # The post-body lifecycle (`on_run_error`, `after_run` and the rest of `wrap_run`) is a step of this run, which
+        # this task runs to its end: this run's context is current for it. Where the caller's task held this run's
+        # latest values as the body ended, those are the ones just restored, as without step scoping; otherwise it gets
+        # the values this run's steps last left current.
+        if not own_body:
+            _set_context_vars(self.step_values)
+        CURRENT_RUN_CONTEXT_VAR.set(self.run_ctx)
         if self.run_error is not None:
             error = self.extract(self.run_error)
             # The `finally` in `_run_lifecycle_hooks` cancels this task before it resumes on these, so this only
@@ -452,14 +481,26 @@ class _WrapRunHandoff:
                 run_error.__context__ = wrap_exc  # pragma: lax no cover
 
 
-def _restore_body_context(body_context: contextvars.Context) -> None:
+def _step_context_values(wrap_context: ContextValues) -> list[tuple[ContextVar[Any], Any]]:
+    """The values `wrap_run` and `before_run` set, to apply again for each of the run's steps.
+
+    Without the current run context, which each step sets to the run's own explicitly, or the marker of which run's
+    values are current, which `run_step_scope` sets (see there).
+    """
+    return [(var, value) for var, value in wrap_context if var not in (CURRENT_RUN_CONTEXT_VAR, RUN_STEP_VALUES_VAR)]
+
+
+def _restore_body_context(body_context: contextvars.Context, wrap_context: ContextValues) -> None:
     """Set the run body's latest context variable values in the post-body lifecycle task.
 
     Except the `user_id` binding: that task was started with this run's, and a run a post-body hook starts is for this
-    run's user, not whichever the caller's task had bound.
+    run's user, not whichever the caller's task had bound. Nor the current run context, which `do_run` sets to the
+    run's own, or the marker of which run's values are current. Nor `wrap_context`'s variables, which the caller passes
+    when its task held another run's values as the body ended, and sets to this run's itself.
     """
+    skipped = {_run_user.USER_ID_VAR, CURRENT_RUN_CONTEXT_VAR, RUN_STEP_VALUES_VAR, *(var for var, _ in wrap_context)}
     for var in body_context:
-        if var is not _run_user.USER_ID_VAR:
+        if var not in skipped:
             var.set(body_context[var])
 
 
@@ -530,7 +571,8 @@ async def _run_lifecycle_hooks(
 
     try:
         try:
-            yield _RunLifecycle(short_circuited=short_circuited)
+            handoff.step_values[:] = _step_context_values(handoff.wrap_context)
+            yield _RunLifecycle(short_circuited=short_circuited, context_values=handoff.step_values)
         except BaseException as exc:
             handoff.run_error = handoff.extract(exc)
             # Don't attempt recovery for GeneratorExit/KeyboardInterrupt: the `finally` below cancels
@@ -2332,6 +2374,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # instead of silently running the operation inline.
         durable_operations: dict[tuple[str, str], Callable[..., Awaitable[Any]]] = {}
         run_capabilities_by_id: dict[str, AbstractCapability[AgentDepsT]] = {}
+        # A run started inside another, such as a capability's summary or review, is asked about by the enclosing
+        # runs' `resolve_model_settings` too.
+        enclosing_runs = current_enclosing_runs()
 
         # Build initial RunContext for for_run lifecycle hooks. Includes every
         # field that's already known here — `tool_manager` and `validation_context`
@@ -2341,6 +2386,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             agent=self,
             _durable_operations=durable_operations,
             _run_capabilities_by_id=run_capabilities_by_id,
+            _enclosing_runs=enclosing_runs,
             model=model_used,
             _model_id=model_id,
             usage=usage,
@@ -2600,6 +2646,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             cancellation=cancellation,
             in_flight=InFlightRegistry(state.event_stream_buffer),
             deadline=deadline,
+            enclosing_runs=enclosing_runs,
             compaction_only=compaction_only,
         )
 
@@ -4314,6 +4361,60 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             )
         return selection if _is_model(selection) else models.infer_model(selection)
 
+    async def _select_workspace_outside_run(
+        self,
+        *,
+        deps: AgentDepsT,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        conversation_id: str | None = None,
+        workspace: Literal['new'] | None = None,
+    ) -> Workspace | None:
+        """The workspace a run with these arguments would work in, chosen without a run; `None` when it has none.
+
+        The run's own selection: the history's latest `workspace_ref`, then its capabilities in order, calling its
+        capability functions as a run does before `for_run`. Nothing else of a run happens: no `for_run` and no
+        hooks, and the workspace returned is the one selected, which no durability wraps, so calls on it are never
+        recorded. Inside a durable container, where a workspace call would have to be a durable unit, this raises
+        `UserError`. Choosing creates nothing, but a capability function is the caller's code. The model has to
+        resolve outside a run, as `model` or the agent's own, since capabilities see it on `ctx.model`. The caller
+        owns the result: pass it as `workspace=` to the next run to continue in it.
+        """
+        base_capability, _ = self._base_run_capability()
+        extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(None, capabilities))
+        _, _, root = _compose_run_capabilities([base_capability], extra_capabilities)
+        durability = find_durability(root)
+        if durability is not None and durability.in_durable_context and not durability.in_durable_unit:
+            raise exceptions.UserError(
+                "A workspace can't be chosen outside a run inside a durable workflow: "
+                'its calls would have to be durable steps. Use `ctx.workspace` in the run instead.'
+            )
+        history = list(message_history or ())
+        ctx = RunContext[AgentDepsT](
+            deps=self._get_deps(deps),
+            agent=self,
+            model=self._get_model_outside_run(model),
+            usage=_usage.RunUsage(),
+            messages=history,
+            run_step=0,
+            # As a run resolves it before choosing, so a capability keyed on the conversation picks the same workspace.
+            conversation_id=_agent_graph.resolve_conversation_id(conversation_id, history),
+        )
+        requested, explicit, offered_ref = self._run_workspace_request(workspace, _history_workspace_ref(history))
+        selected, _ = _select_pre_run_workspace(
+            ctx,
+            workspace=requested,
+            explicit=explicit,
+            offered_ref=offered_ref,
+            base_capability=base_capability,
+            extra_capabilities=extra_capabilities,
+        )
+        selected, _ = await _select_capability_function_workspace(
+            ctx, base_capability, extra_capabilities, selected=selected, ref=offered_ref
+        )
+        return selected
+
     def _resolve_instrumentation_settings(self) -> InstrumentationSettings | None:
         """Resolve effective `InstrumentationSettings` from `Agent.instrument_all` / `agent.instrument`."""
         instrument = self._instrument if self._instrument is not None else self._instrument_default
@@ -4898,6 +4999,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # each other. Afterwards the session binds it around each event it handles instead.
             setup_user = session_stack.enter_context(ExitStack())
             setup_user.enter_context(_run_user.bind_user_id(user_id))
+            # What the session's `wrap_run` and `before_run` set, applied again around each of its steps.
+            context_values: ContextValues = ()
             if lifecycle_state is not None:
                 # As for a classic run: nothing the session records is credited to an enclosing run's span.
                 session_stack.enter_context(_usage_attribution.accumulate(None))
@@ -4924,6 +5027,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                         finalize=run_edge.finalize,
                     )
                 )
+                context_values = lifecycle.context_values
                 if lifecycle.short_circuited:
                     # Nothing below this is resolved: the toolset is never entered and the caller
                     # yields a closed session in place of connecting. The empty `ToolManager` is the
@@ -4952,7 +5056,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     finally:
                         yielded = True
                     return
-            await session_stack.enter_async_context(toolset)
+            # As for a classic run, the session's context is current while it's set up, and while its toolset is
+            # entered and exited, but not across the yield: the session makes it current around each event it handles.
+            setup_run = session_stack.enter_context(ExitStack())
+            setup_run.enter_context(run_step_scope(run_context, context_values))
+            await session_stack.enter_async_context(entered_in_run_step(toolset, run_context, context_values))
             # Seeded history is taken to carry its own system prompts, with the dynamic ones re-evaluated.
             # Seeded from the run's own history, as `iter` is, so what `for_run` and `before_run` hooks change in
             # `ctx.messages` is what the session is seeded with.
@@ -5078,12 +5186,15 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     for ref, runner in self._system_prompt_dynamic_functions.items()
                     if runner.context_id is not None
                 },
+                context_values=context_values,
             )
-            setup_user.close()
-            try:
-                yield resolution
-            finally:
-                yielded = True
+            async with _activated(run_context, context_values, enabled=run_lifecycle):
+                setup_user.close()
+                setup_run.close()
+                try:
+                    yield resolution
+                finally:
+                    yielded = True
 
         if yielded:
             # Reached on the normal path, and when the run-lifecycle hooks suppressed a caller-side
@@ -5266,7 +5377,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     model_request_parameters=resolved.model_request_parameters,
                 )
             )
-            async with connection_manager as connection:
+            # The session's context is current while the connection opens and closes, as around a classic run's model
+            # request: a model can consult the agent it belongs to.
+            async with entered_in_run_step(
+                connection_manager, resolved.run_context, resolved.context_values
+            ) as connection:
                 session = RealtimeSession(
                     connection,
                     model=resolved.model,
@@ -5306,10 +5421,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     wrap_event_stream=resolved.wrap_event_stream,
                     _resolve_instructions=resolved.resolve_instructions,
                     _appending_system_prompts=resolved.appending_system_prompts,
+                    _step_context_values=resolved.context_values,
                 )
                 lifecycle.session = session
                 resolved.run_context.realtime_session = session
-                async with session:
+                async with entered_in_run_step(session, resolved.run_context, resolved.context_values):
                     try:
                         yield session
                     finally:
@@ -5669,8 +5785,8 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # Nothing drains the queue once the graph stops, so reject later enqueues instead of
             # stranding them. A normal finish already closed it inside `drain_at_end`.
             stack.callback(pending_message_queue.close)
-            # However the run ends, cancel the in-flight work that doesn't outlive it. A normal run already did, below,
-            # before its toolset exited; this covers a run that fails before entering its toolset.
+            # However the run ends, cancel the in-flight work that doesn't outlive it. A run that entered its toolset
+            # already did, below, before deactivating its capabilities; this covers a run that fails before that.
             stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
             if self.cancellation_token is not None:
                 graph_deps.cancellation.attach_token(self.cancellation_token)
@@ -5762,10 +5878,10 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                     raise asyncio.CancelledError('pydantic-ai: re-asserting a requested run cancellation')
                 agent_run._result_override = result  # pyright: ignore[reportPrivateUsage]
 
+            deactivation_errors: list[Exception] = []
+
             def _extract_error(error: BaseException) -> BaseException:
-                # Use the original node error if available, since context manager __aexit__ chains
-                # (GraphRun → anyio TaskGroup) may transform it into CancelledError or ExceptionGroup.
-                return agent_run._node_error or error  # pyright: ignore[reportPrivateUsage]
+                return _run_error(error, agent_run, deactivation_errors)
 
             def _build_result() -> AgentRunResult[Any]:
                 result = agent_run.result
@@ -5781,39 +5897,112 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 result_ready=lambda: agent_run.result is not None,
                 # Restore on `stack` in LIFO order (after toolset exit, before graph run exit).
                 restore_context_on=stack,
-            ):
+            ) as lifecycle:
+                # Each of the run's steps applies these again, so it sees this run's values even when the caller's
+                # task holds those of another run it opened later.
+                graph_deps.step_context_values = lifecycle.context_values
                 # Enter toolset AFTER context vars are propagated so that toolset
-                # __aenter__/__aexit__ run inside the run span context.
-                await stack.enter_async_context(self.toolset)
-                # Exits before the toolset, which in-flight work may still be calling.
-                stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
+                # __aenter__/__aexit__ run inside the run span context. The run's context is current while they're
+                # entered and exited, as for each of the run's steps, but not across the yield to the caller.
+                run_resources = await stack.enter_async_context(
+                    entered_in_run_step(AsyncExitStack(), run_ctx, lifecycle.context_values)
+                )
+                with run_step_scope(run_ctx, lifecycle.context_values):
+                    await run_resources.enter_async_context(self.toolset)
                 setup_user.close()
+                run_error: BaseException | None = None
                 try:
-                    async with _stopping_unfinished_work(graph_deps.in_flight, lambda: agent_run.result is not None):
-                        yield agent_run
+                    yield agent_run
+                except BaseException as error:
+                    run_error = error
+                    raise
                 finally:
-                    if agent_run.result is not None:
-                        self.resolve_metadata(agent_run.ctx)
+                    # A step of the run, as the toolset's exit after it is: `on_deactivate` sees the run's context.
+                    with run_step_scope(run_ctx, lifecycle.context_values):
+                        await self._end_run(agent_run, run_ctx, run_error, deactivation_errors)
+
+    async def _end_run(
+        self,
+        agent_run: AgentRun[Any, Any],
+        run_ctx: RunContext[Any],
+        run_error: BaseException | None,
+        deactivation_errors: list[Exception],
+    ) -> None:
+        """Stop the run's in-flight work and deactivate its capabilities, before `after_run` and the toolset's exit."""
+        graph_deps = self.graph_deps
+        try:
+            try:
+                # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
+                # stops first. A `cancel` callback's error is raised only if the run itself didn't fail.
+                await graph_deps.in_flight._aclose(raise_callback_errors=run_error is None)  # pyright: ignore[reportPrivateUsage]
+            finally:
+                if agent_run.result is not None:
+                    self.resolve_metadata(agent_run.ctx)
+        finally:
+            # Whether the run ended, failed or was cancelled. Not when a durable engine suspends it: the run isn't
+            # over, and resumes in a later invocation, which deactivates its capabilities at its end.
+            if graph_deps.activated_capabilities and (run_error is None or not suspends_run(run_ctx, run_error)):
+                teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
+                teardown_ctx.validation_context = run_ctx.validation_context
+                await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
+
+
+async def _deactivate_recording_failure(
+    run_context: RunContext[Any], run_error: BaseException | None, failures: list[Exception]
+) -> None:
+    """Deactivate the run's capabilities, adding what `on_deactivate` raised to `failures` before raising it.
+
+    When the run is leaving with a cancellation, or another error that isn't an `Exception`, that stays what it leaves
+    with and what `on_deactivate` raised isn't raised, as when `CombinedCapability` rolls back a cancelled activation:
+    raising it would hide the cancellation from the scope that cancelled the run, and let `on_run_error` recover a
+    cancelled run.
+    """
+    try:
+        await deactivate_capabilities(run_context)
+    except Exception as error:
+        if run_error is not None and not isinstance(run_error, Exception):
+            return
+        failures.append(error)
+        raise
+
+
+def _run_error(
+    error: BaseException, agent_run: AgentRun[Any, Any], deactivation_errors: list[Exception]
+) -> BaseException:
+    """The error the run lifecycle hooks are handed for the run's `error`."""
+    # A failing `on_deactivate` replaces the node error it ran after, and is handed on as it is: recovering the node
+    # error mustn't hide it.
+    if any(error is failure for failure in deactivation_errors):
+        return error
+    # Use the original node error if available, since context manager __aexit__ chains
+    # (GraphRun → anyio TaskGroup) may transform it into CancelledError or ExceptionGroup.
+    return agent_run._node_error or error  # pyright: ignore[reportPrivateUsage]
 
 
 @asynccontextmanager
-async def _stopping_unfinished_work(
-    in_flight: InFlightRegistry, has_result: Callable[[], bool]
+async def _activated(
+    run_context: RunContext[Any], context_values: ContextValues, *, enabled: bool
 ) -> AsyncGenerator[None]:
-    """Cancel the run's in-flight work as a run that didn't finish leaves this block.
+    """Activate the run's capabilities for the block and deactivate them after, if `enabled`.
 
-    That's a run that fails, is cancelled or times out, and one abandoned without a result, as by a `break` out of
-    iterating it. Entered inside the run lifecycle, so the work stops before the capabilities' `wrap_run` unwinds: work
-    the run won't finish mustn't take another step while an outer wrapper releases what it uses. A run that ended with
-    a result already drained its work.
+    Only a session is a run, so only it is `enabled`: signaling just reads back what a session would advertise, and the
+    session it answers for activates when it opens. Activation is inside the `try`, so a session cancelled
+    mid-activation still deactivates what had activated. Entered while the session's setup is a step of it, and
+    deactivation is one too (see `run_step_scope`), so both see the session's context.
     """
-    try:
+    if not enabled:
         yield
-    except BaseException:
-        await in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
+        return
+    session_error: BaseException | None = None
+    try:
+        await activate_capabilities(run_context)
+        yield
+    except BaseException as error:
+        session_error = error
         raise
-    if not has_result():
-        await in_flight._aclose(raise_callback_errors=True)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        with run_step_scope(run_context, context_values):
+            await _deactivate_recording_failure(run_context, session_error, [])
 
 
 @contextmanager
@@ -6155,7 +6344,12 @@ def _combine_layer_duplicates(
 async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
     """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
     leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
-    patch_ids = [patch_id for leaf in leaves for patch_id in leaf.durable_traits().replay_patches]
+    patch_ids = [
+        patch_id
+        for leaf in leaves
+        for patch_id in leaf.durable_traits().replay_patches
+        if leaf._needs_replay_patch(patch_id)  # pyright: ignore[reportPrivateUsage]
+    ]
     if not patch_ids:
         return
     # Imported here, as `_agent_graph` does, so the agent's import graph stays inside the benchmark inputs.

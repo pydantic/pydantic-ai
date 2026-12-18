@@ -328,7 +328,7 @@ above](#what-counts-toward-the-fraction). It measures before the history is comp
 so a reading taken when compaction runs is the size that triggered it, until the next request. Pass
 `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the
 compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an
-event listener streams every model request, so leave it off for a model that can't stream.
+event listener streams every model request, so leave it off for a model that can't stream. `on_usage` still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
 
 ## Compacting outside a run: `compact_now`
 
@@ -356,7 +356,7 @@ compacts, even when the history already fits its target. The strategy's `compact
 [span](#tracing) goes to the tracer of the instrumentation `Agent.instrument_all()` set, or to
 `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts
 on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own
-agent, which is instrumented as in a run. The span
+agent, which is instrumented as in a run. `tokenizer=` is deprecated and ignored: the span
 measures with the strategy's own `tokenizer`.
 
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to:
@@ -592,7 +592,8 @@ left as it was), recorded on a `compact_messages` span with `pydantic_ai.compact
 and applied on a `'manual'` compaction. A `'context_overflow'` is always left to it, as is a turn
 that holds a provider's compaction. The record request counts in `usage.requests` and against
 `request_limit`, like a summary's, and on an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't
-made when it would leave no request after the one it precedes (`'request_limit'`). A record a
+made when it would leave no request after the one it precedes (`'request_limit'`). While it is in flight it is
+reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. A record a
 `FallbackModel` rejected was billed too, so its tokens and cost count in the run and are checked
 against its usage limits, as core counts a rejected response, though not as a request. A compaction
 emits a `compact_messages` span with the record request's input, cache-read and output tokens.
@@ -861,7 +862,8 @@ When compaction is requested, `SlidingWindowCompaction` discards the oldest whol
 the last `keep_messages`; pass `keep_tokens` instead to retain a minimum amount of original text
 rather than a message count. In their place, right after the standing system prompt, it leaves a
 `CompactionPart` saying "N earlier messages (~T tokens) were left out.", which models receive in the
-same frame as a summary. `preserve_first_user_message=True` (the default) keeps what the user wrote
+same frame as a summary, followed by a note saying that earlier messages were left out and the frame
+records that. `preserve_first_user_message=True` (the default) keeps what the user wrote
 in the first user turn, right after the note, even outside the window, so the agent keeps the
 original task. `keep_messages=0` still keeps the newest message, the request being answered.
 
@@ -1140,8 +1142,9 @@ the user's original request and standing constraints. With
 [`keep_user_messages=True`](#keeping-user-messages-keep_user_messages), the newest user turns follow
 the summary verbatim, then any receipt and the kept tail. Passing the removed
 `preserve_first_user_message` raises a `TypeError`. Provider models
-receive it as user-voice text inside `<pyai:conversation_summary>`, saying a separate summarization model
-wrote it (a `FunctionModel` gets the part itself), never as part of the system prompt, since a model
+receive it as data from the summarization model, in a `<pyai:conversation_summary>` frame
+followed by a note saying the earlier conversation was compacted and the summary stands in for it
+(a `FunctionModel` gets the part itself), never as part of the system prompt, since a model
 wrote it from history that can include tool output. As a compaction part it is a compaction
 boundary, which would reset tool discoveries and on-demand capability loads before it, so Pydantic
 AI records them again after it (see "Tool search discoveries across compaction" and "On-demand
@@ -1154,7 +1157,8 @@ conversation:` keeps them in the standing system prompt, which every request sti
 reset drops them; the next summary is written fresh, not as an update of them.
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other
-replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system
+replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in
+a future release). `instructions` sets the internal agent's static instructions, sent in the system
 prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
 The default `summary_prompt` asks for fixed section headings. Unless `keep_user_messages` or pinning

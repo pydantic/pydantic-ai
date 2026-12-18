@@ -9,6 +9,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
 from typing import Literal
 
+from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
@@ -333,9 +334,13 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         parameters = _current_instructions(_text_parameters(conversation.parameters, model), messages[-1])
         # Prepared like the conversation's own request, so the prefix goes out as the bytes the provider cached.
         sent = model.prepare_messages(_with_instruction(prefix, instruction, ctx.conversation_id), parameters)
-        # A request of the run, like a summary's, so it's checked against the request limit too.
+        # A request of the run, like a summary's, so it's checked against the request limit too. It's also reserved
+        # until it's counted, so that runs sharing the usage can't send requests past the limit meanwhile.
         if (limits := request_step_usage_limits(ctx)) is not None:  # pragma: no branch
             limits.check_before_request(nested_usage(ctx).usage)
+        reservation = RequestReservation(ctx.usage)
+        if ctx.usage_limits is not None:  # pragma: no branch
+            reservation.reserve(ctx.usage_limits)
         try:
             response = await model_request(
                 model,
@@ -353,6 +358,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
                 ctx, strategy=self.strategy_id, skipped='summary_failed', error=error, messages=messages
             )
             return None
+        finally:
+            # With no `await` before the count below, so no other run sees the request both reserved and counted.
+            reservation.release()
         ctx.usage.requests += 1
         _count_attempts(ctx, response.failed_attempts)
         if response.state == 'suspended':

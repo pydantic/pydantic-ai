@@ -9,6 +9,7 @@ import dataclasses
 import json
 import re
 import time
+import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -108,7 +109,7 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settin
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness import BackgroundTools, Memory
+from pydantic_ai_harness import BackgroundTools, HarnessDeprecationWarning, Memory
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_harness.compaction import (
@@ -1413,8 +1414,27 @@ class TestCompaction:
         ],
     )
     def test_validation_summary_prompt_fields(self, summary_prompt: str | None):
-        with pytest.raises(ValueError, match=r'`summary_prompt` must contain a `\{messages\}` placeholder'):
+        with pytest.warns(
+            HarnessDeprecationWarning, match=r'`summary_prompt` must contain a `\{messages\}` placeholder'
+        ) as warned:
             SummarizingCompaction(model='test', summary_prompt=summary_prompt)  # pyright: ignore[reportArgumentType]
+        assert warned[0].filename == __file__
+
+    async def test_focusing_an_invalid_summary_prompt_does_not_warn_again(self):
+        prompts: list[str] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompts.append(_request_texts(messages)[-1])
+            return ModelResponse(parts=[TextPart('summary')])
+
+        with pytest.warns(HarnessDeprecationWarning):
+            comp = SummarizingCompaction(
+                model=FunctionModel(summarize), summary_prompt='Summarize the conversation.', keep_messages=1
+            )
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            await compacted(comp, [_user('first'), _assistant(_LONG_REPLY), _user('next')], focus='the deploy plan')
+        assert prompts[0].endswith('\n\nGive particular weight to: the deploy plan')
 
     async def test_summary_prompt_with_escaped_braces_is_accepted(self):
         prompts: list[str] = []
@@ -1797,8 +1817,8 @@ class TestCompaction:
         [
             pytest.param(
                 None,
-                ModelSettings(extra_headers={'X-Api-Key': 'primary'}),
-                ModelSettings(extra_headers={'X-Api-Key': 'primary'}),
+                ModelSettings(extra_headers={'X-Route': 'primary'}),
+                ModelSettings(extra_headers={'X-Route': 'primary'}),
                 id='from-primary-model-settings',
             ),
             pytest.param(
@@ -1840,10 +1860,8 @@ class TestCompaction:
             fallback_observed.append(info.model_settings)
             return ModelResponse(parts=[TextPart(content='Fallback summary.')])
 
-        primary_model = FunctionModel(primary_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'primary'}))
-        fallback_model = FunctionModel(
-            fallback_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'fallback'})
-        )
+        primary_model = FunctionModel(primary_respond, settings=ModelSettings(extra_headers={'X-Route': 'primary'}))
+        fallback_model = FunctionModel(fallback_respond, settings=ModelSettings(extra_headers={'X-Route': 'fallback'}))
         agent = Agent(
             primary_model,
             name='durable_summary_settings',
@@ -1864,7 +1882,7 @@ class TestCompaction:
         )
 
         assert primary_observed == [expected_primary_summary, expected_primary_run]
-        assert fallback_observed == [ModelSettings(extra_headers={'X-Api-Key': 'fallback'})]
+        assert fallback_observed == [ModelSettings(extra_headers={'X-Route': 'fallback'})]
 
     @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
     async def test_durable_summary_preserves_provider_model_settings_across_boundary(self):

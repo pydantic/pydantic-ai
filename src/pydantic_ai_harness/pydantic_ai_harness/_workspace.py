@@ -112,6 +112,7 @@ _LOCAL_CAPABILITIES = {'local': 'LocalWorkspace', 'windows': 'WindowsWorkspace'}
 """The capability for a host workspace's ref provider, which takes the ref's directory."""
 
 _PROVIDER_CAPABILITIES = {
+    'agent37': 'Agent37Sandbox()',
     'modal': 'ModalSandbox()',
     'e2b': 'E2BSandbox()',
     'render': 'RenderSandbox()',
