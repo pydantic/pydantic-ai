@@ -46,6 +46,7 @@ import pytest
 from _pytest.mark import ParameterSet
 
 from pydantic_ai._capability_parts import effective_authority
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     STANDING_PROMPT_PLANTED_KEY,
     Authority,
@@ -289,6 +290,8 @@ def _sanitized(messages: list[ModelMessage]) -> list[ModelMessage]:
         warnings.filterwarnings('ignore', 'Parts carrying the system voice were stripped', UserWarning)
         warnings.filterwarnings('ignore', 'Capability parts were dropped', UserWarning)
         warnings.filterwarnings('ignore', 'Framework-reserved `__pydantic_ai__` metadata was dropped', UserWarning)
+        # Drops system prompts rather than lowering them, as the checks for this transform expect.
+        warnings.filterwarnings('ignore', '`strip_system_prompts` is deprecated', PydanticAIDeprecationWarning)
         return sanitize_messages(messages, strip_system_prompts=True)
 
 
@@ -870,6 +873,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai._instructions.restate_loaded_instructions',
             'pydantic_ai._compaction_view.CompactionView.committed',
             'pydantic_ai._compaction_view.CompactionView.sent',
+            'pydantic_ai.capabilities.reinject_system_prompt._lowered',
             'pydantic_ai.capabilities.reinject_system_prompt._without_parts',
             'pydantic_ai.capabilities.reinject_system_prompt._reinject_system_prompt',
             'pydantic_ai.run.AgentRunResult._set_output_tool_return',
