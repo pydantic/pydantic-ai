@@ -1,9 +1,8 @@
 """Tests for `GoogleDecisionsModel`, the Gemini API's decisions endpoint as a decision model.
 
-The recorded tests run against `gemini-decision-1` and `gemini-decision-2`. The mocked ones cover what no real
-response produces, with bodies shaped like the live ones: answers keyed by the question IDs the request used,
-unrounded float64 probabilities, and
-usage in `total_input_tokens`.
+The recorded tests run against `gemini-decision-1` and `gemini-decision-2`. The mocked ones cover what no
+real response produces, with bodies shaped like the live ones: answers keyed by the question IDs the
+request used, unrounded float64 probabilities, and usage in `total_input_tokens`.
 """
 
 from __future__ import annotations as _annotations
@@ -76,9 +75,9 @@ class Captured:
         return [_json.validate_json(request.content) for request in self.requests]
 
 
-def mock_model(handler: Handler) -> GoogleDecisionsModel:
+def mock_model(handler: Handler, model_name: str = MODEL_NAME) -> GoogleDecisionsModel:
     http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    return GoogleDecisionsModel(MODEL_NAME, provider=GoogleProvider(api_key='test-key', http_client=http_client))
+    return GoogleDecisionsModel(model_name, provider=GoogleProvider(api_key='test-key', http_client=http_client))
 
 
 def decisions_response(answers: Mapping[str, Answer], input_tokens: int = 280) -> httpx2.Response:
@@ -657,11 +656,6 @@ async def test_output_type_decision_2(allow_model_requests: None, gemini_api_key
     )
 
 
-def mock_model_2(handler: Handler) -> GoogleDecisionsModel:
-    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    return GoogleDecisionsModel(MODEL_2_NAME, provider=GoogleProvider(api_key='test-key', http_client=http_client))
-
-
 @pytest.mark.parametrize('noul,expected', [(0.0, False), (1.0, True)])
 async def test_decision_2_noul_at_the_bounds(allow_model_requests: None, noul: float, expected: bool):
     """A `noul` of exactly `0.0` or `1.0` is accepted and reports confidence `1.0`.
@@ -673,7 +667,7 @@ async def test_decision_2_noul_at_the_bounds(allow_model_requests: None, noul: f
     def respond(request: httpx2.Request) -> httpx2.Response:
         return decisions_response({'q0': {'type': 'noul', 'noul': noul, 'confidence': max(noul, 1 - noul)}})
 
-    agent = Agent(mock_model_2(respond), output_type=bool, instructions='Is this true?')
+    agent = Agent(mock_model(respond, MODEL_2_NAME), output_type=bool, instructions='Is this true?')
 
     result = await agent.run('Water is wet.')
 
