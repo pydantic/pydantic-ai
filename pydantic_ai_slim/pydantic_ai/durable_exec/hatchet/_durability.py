@@ -55,10 +55,12 @@ from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._clock import advance_durable_clock, durable_clock
 from ._event_stream import HatchetAgentRunEvents, HatchetEventStream, publish_event, task_event_stream_handler
+from ._external_events import HatchetExternalEventWaiter, event_key_task
 from ._operation_backend import (
     HatchetOperationBackend,
     HatchetTaskConfig,
     TaskOutput,
+    run_task,
     validate_task_config,
 )
 from ._run_context import HatchetRunContext, deserialize_run_context
@@ -215,6 +217,7 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
             for toolset_id, config in (toolset_task_config or {}).items()
         }
         self._operation_backend: HatchetOperationBackend | None = None
+        self._event_key_task: Standalone[TaskInput, TaskOutput] | None = None
         self._deps_adapter: TypeAdapter[Any] | None = None
         # Shared with the bound copies `for_agent()` makes, so `workflows` on the instance the user holds lists
         # the tasks of every agent it's attached to.
@@ -278,6 +281,8 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
             non_retryable_model_errors=non_retryable_model_errors,
         )
         self._operation_backend = backend
+        self._event_key_task = event_key_task(self.hatchet, self.name, self._task_config)
+        self._register_task(self._event_key_task)
         # Bind events first, as the durable model and toolset wrappers capture this operation.
         if self._event_stream_handler is not None:
             self._bound_event_operation = self._bind_event_operation(backend)
@@ -425,6 +430,15 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         durable_ctx = self._durable_context()
         await durable_ctx.aio_sleep_for(timedelta(seconds=seconds))
         advance_durable_clock(await durable_ctx.aio_now())
+
+    def external_event_waiter(self) -> HatchetExternalEventWaiter:
+        """Wait for external events durably, with a Hatchet event the durable task waits for."""
+        return HatchetExternalEventWaiter(self._durable_context, self._draw_event_key)
+
+    async def _draw_event_key(self) -> TaskOutput:
+        task = self._event_key_task
+        assert task is not None, 'a run waits only once the capability is attached to its agent'
+        return await run_task(task, TaskInput(params=None, deps=None), self._task_config, agent_name=self.name)
 
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:

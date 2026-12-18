@@ -29,7 +29,7 @@ from pydantic_ai._utils import get_function_type_hints
 
 from . import _function_schema, _utils, messages as _messages
 from ._json_schema_validation import VALIDATING_PARTIAL_OUTPUT
-from ._run_context import AgentDepsT, RunContext
+from ._run_context import AgentDepsT, RunContext, tool_function_scope
 from .exceptions import ModelRetry, ToolRetryError, UnexpectedModelBehavior, UserError
 from .output import (
     DEFAULT_OUTPUT_TOOL_NAME,
@@ -581,7 +581,10 @@ async def execute_output_function(
         ModelRetry: When `wrap_validation_errors` is False and a `ModelRetry` occurs
     """
     try:
-        return await function_schema.call(args, run_context)
+        # A run the function starts, such as a handoff to another agent, isn't asked about by this run's
+        # `resolve_model_settings`, as with a tool function.
+        with tool_function_scope():
+            return await function_schema.call(args, run_context)
     except ModelRetry as r:
         if wrap_validation_errors:
             # Only text, native and prompted output wrap here: an output *tool* call reaches this
@@ -1705,6 +1708,8 @@ class TextFunctionOutputProcessor(TextOutputProcessor[OutputDataT]):
 @dataclass(init=False)
 class OutputToolset(AbstractToolset[AgentDepsT]):
     """A toolset that contains output tools for agent output types."""
+
+    _telemetry_internal = True
 
     _tool_defs: list[ToolDefinition]
     """The tool definitions for the output tools in this toolset."""

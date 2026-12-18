@@ -181,7 +181,8 @@ class RemoteSubAgent:
     task_authority: TaskAuthority = 'none'
     """How much authority the delegating model's task and messages carry with the agent, as `SubAgent.task_authority`.
 
-    The worker applies it to the run it serves; a worker from before this setting sends them as plain user prompts."""
+    The worker applies it to the run it serves. At `'none'`, only a worker that applies task authority picks the task
+    up: a worker from before this setting is never sent it, so the task fails after `TaskControl.accept_timeout`."""
 
     def __post_init__(self) -> None:
         if (problem := validate_agent_name(self.name)) is not None:
@@ -324,6 +325,8 @@ def operator_factory(spec: DynamicAgentSpec) -> AbstractAgent[object, str]:
 
 class TaskLink(AbstractCapability[Any], ABC):
     """Joins a sub-agent's run to its delegating run: an `ask_parent` tool, and stopping when asked to."""
+
+    _telemetry_internal = True
 
     def __init__(self, *, can_ask: bool) -> None:
         self.can_ask = can_ask

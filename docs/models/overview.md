@@ -49,11 +49,13 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [Helmcode](compatible-apis.md#helmcode) | Inference platform | explicit [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] |
 | [Heroku AI](compatible-apis.md#heroku-ai) | Cloud platform | `heroku:` |
 | [Hugging Face](huggingface.md) | Inference platform | `huggingface:` |
+| [Inference.net](compatible-apis.md#inference-net) | Inference platform | explicit [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] |
 | [LiteLLM](compatible-apis.md#litellm) | Self-hosted gateway (over HTTP; doesn't use the `litellm` package) | `litellm:` |
 | [Meta](meta.md) | Model developer | `meta:` |
 | [Mistral](mistral.md) | Model developer | `mistral:` |
 | [Moonshot AI / Kimi](moonshotai.md) | Model developer | `moonshotai:` |
 | [Nebius AI Studio](compatible-apis.md#nebius-ai-studio) | Inference platform | `nebius:` |
+| [Nebius Serverless AI](compatible-apis.md#nebius-serverless-ai) | Cloud platform running your own vLLM server | `vllm:` |
 | [Ollama](ollama.md) | Local inference; cloud inference | `ollama:` |
 | [OpenAI ChatGPT sign-in](openai-chatgpt.md) | Subscription access for your app's users | `openai-chatgpt:` with an explicit provider |
 | [OpenAI Codex](openai-codex.md) | Subscription access | `openai-codex:` |
@@ -63,7 +65,9 @@ Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to 
 | [Oracle Cloud Infrastructure (OCI) Generative AI](compatible-apis.md#oci-generative-ai) | Cloud platform | explicit [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] |
 | [Otari](compatible-apis.md#otari) | Gateway | `otari:` |
 | [OVHcloud AI Endpoints](compatible-apis.md#ovhcloud-ai-endpoints) | Cloud platform | `ovhcloud:` |
+| [Rapid-MLX](compatible-apis.md#rapid-mlx) | Local inference on Apple Silicon | explicit [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] |
 | [SambaNova](compatible-apis.md#sambanova) | Inference platform | `sambanova:` |
+| [Sarvam AI](compatible-apis.md#sarvam-ai) | Model developer; inference platform | explicit [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] |
 | [Snowflake Cortex](snowflake.md) | Cloud platform | `snowflake:` |
 | [Stav](compatible-apis.md#stav) | Gateway | `stav:` |
 | [System One API](system-one.md) | [Decision models](decision.md) such as CLM, Laya, and Ollama's | `system-one:` |
@@ -237,7 +241,7 @@ A subclass with dataclass equality, including one that inherits it, compares its
 
 The best place to start is to review the source code for existing implementations, e.g. [`OpenAIChatModel`](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/models/openai/_chat_model.py).
 
-`Agent` runs [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] before every request, so a request your model receives holds only [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s, [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]s and [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart]s, plus a [`CompactionPart`][pydantic_ai.messages.CompactionPart] where a local compaction, such as Pydantic AI Harness's `SummarizingCompaction`, stored its summary, and [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s if your model declares [`supported_tool_addition_modes`][pydantic_ai.models.Model.supported_tool_addition_modes] and its profile sets `tool_addition_mode`. Map a request's parts through [`sendable_request_parts`][pydantic_ai.models.sendable_request_parts] to have that summary rendered as user text, the way the built-in models send it. A [direct `Model.request`](../direct.md) call skips `prepare_messages`, so other parts can arrive; the built-in models raise a [`UserError`][pydantic_ai.exceptions.UserError] telling the caller to run it first.
+`Agent` runs [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] before every request, so a request your model receives holds only [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s, [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]s and [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart]s, plus [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s if your model declares [`supported_tool_addition_modes`][pydantic_ai.models.Model.supported_tool_addition_modes] and its profile sets `tool_addition_mode`. A summary a local compaction, such as Pydantic AI Harness's `SummarizingCompaction`, stored as a [`CompactionPart`][pydantic_ai.messages.CompactionPart] arrives already rendered, the way the built-in models send it: a `UserPromptPart` with the summary in a `<pyai:conversation_summary>` frame, followed by a note saying it stands in for the compacted conversation (or, for a `kind='truncation'` part, that earlier messages were left out), as a `SystemPromptPart`, or as user text in a `<system>` block when the profile doesn't set `supports_inline_system_prompts`. Earlier releases passed the `CompactionPart` itself through `prepare_messages`: a custom model that mapped it, itself or through [`sendable_request_parts`][pydantic_ai.models.sendable_request_parts], now receives these rendered parts in its place, and its own handling of the part only runs on a direct call. A [direct `Model.request`](../direct.md) call skips `prepare_messages`, so other parts can arrive; the built-in models raise a [`UserError`][pydantic_ai.exceptions.UserError] telling the caller to run it first. They still send a `CompactionPart` there, as framed user text: map a request's parts through [`sendable_request_parts`][pydantic_ai.models.sendable_request_parts] to do the same.
 
 !!! warning
     The built-in models also call private methods and attributes of `Model` (those whose names start with `_`, such as `_get_instruction_parts`). Those can change in any release without a deprecation period, so a custom model that calls them can break on a minor upgrade. A minor release can also add a request or response part kind, which a custom model then has to handle, so don't make it fail on a part it doesn't know (see the [version policy](../version-policy.md)). Check the [upgrade guide](../changelog.md) for notes on custom models before upgrading.
