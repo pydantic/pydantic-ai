@@ -5465,14 +5465,14 @@ class TestDynamicCatalog:
         assert catalog_lines == snapshot(['async def search(*, a: str | None = None, **kwargs: int) -> Any:'])
 
     async def test_run_code_delivers_top_level_additional_properties_kwarg(self) -> None:
-        received: dict[str, Any] = {}
+        received: dict[str, int] = {}
         json_schema: JsonSchemaValue = {
             'type': 'object',
             'properties': {'a': {'type': 'string'}},
             'additionalProperties': {'type': 'integer'},
         }
 
-        def _search(a: str, **kwargs: int) -> dict[str, Any]:
+        def _search(a: str, **kwargs: int) -> dict[str, str | int]:
             received.update(kwargs)
             return {'a': a, **kwargs}
 
