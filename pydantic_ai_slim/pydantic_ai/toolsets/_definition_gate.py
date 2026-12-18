@@ -461,6 +461,15 @@ def gate_group_of(tool: ToolsetTool[AgentDepsT]) -> GateGroup[AgentDepsT] | None
     return gate._groups.get(tool.tool_def.name)  # pyright: ignore[reportPrivateUsage]
 
 
+def gated_tool(call: ToolCallPart, tool: ToolsetTool[Any]) -> tuple[str, ToolsetTool[Any]] | None:
+    """The tool a call of the gate tool `tool` names, by its name, or `None` if `tool` isn't a gate tool."""
+    group = gate_group_of(tool)
+    if group is None:
+        return None
+    tool_name, _ = group.parse_call(call.args_as_dict())
+    return tool_name, group.tools[tool_name]
+
+
 def _reserve_inner_call(ctx: RunContext[Any], call: ToolCallPart) -> ToolCallReservation | None:
     """Check `tool_calls_limit` for the gated call `call` before it runs, and reserve it until it's counted.
 
