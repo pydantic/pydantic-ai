@@ -10,7 +10,7 @@ import dataclasses
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Literal
 
 import anyio
 import pytest
@@ -293,14 +293,15 @@ class ConversationStoreContract:
     async def test_state_parts_round_trip_and_continuing_does_not_branch(self, backend: Backend) -> None:
         """`save` matches messages with `==`, so a `StatePart` that came back different would branch on every save."""
         store = backend.store
-        state: dict[str, Any] = {'cart': {'items': [f'item {i}: a long product description' for i in range(10)]}}
+        items = [f'item {i}: a long product description' for i in range(10)]
+        cart: dict[str, list[str]] | None = {'items': items}
+        page = 'Checkout, step one of three, entering the delivery address.'
         agent = Agent(TestModel())
-        agent.state(authority='user', key='cart')(lambda: state['cart'])
-        agent.state(authority='operator', key='page')(lambda: state.get('page'))
+        agent.state(authority='user', key='cart')(lambda: cart)
+        agent.state(authority='operator', key='page')(lambda: page)
 
-        state['page'] = 'Checkout, step one of three, entering the delivery address.'
         conversation = (await agent.run('One')).conversation
-        for change in ({'items': [*state['cart']['items'], 'eggs']}, None):
+        for next_cart in ({'items': [*items, 'eggs']}, None):
             await store.save(conversation)
             loaded = await store.load(conversation.conversation_id)
             assert loaded is not None
@@ -309,8 +310,8 @@ class ConversationStoreContract:
             assert ModelMessagesTypeAdapter.dump_json(loaded.messages) == ModelMessagesTypeAdapter.dump_json(
                 conversation.messages
             )
-            state['cart'] = change
-            state['page'] = 'Checkout, step two of three, entering the delivery address.'
+            cart = next_cart
+            page = 'Checkout, step two of three, entering the delivery address.'
             conversation = (await agent.run('Next', conversation=loaded)).conversation
 
         await store.save(conversation)
