@@ -718,11 +718,20 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             key=lambda part: part.agent_name,
         )
         self._run_toolset = self._make_toolset()
+        if ctx.realtime:
+            self._warn_realtime_listings(self._user_listings)
+
+    def _warn_realtime_listings(self, listings: KeptParts[SubAgentListingPart]) -> None:
+        # Realtime checks hooks before disk discovery. Warn now unless a subclass override already warned.
+        if listings.parts and 'before_model_request' not in self._realtime_uncalled_hooks():
+            warnings.warn(
+                '`SubAgents` cannot add user-level listings to the conversation because realtime sessions '
+                'never call `before_model_request`.',
+                stacklevel=2,
+            )
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
-        # Only user listings need before_model_request. Still warn for hooks added by subclasses.
-        if self._user_listings is not None and self._user_listings.parts:
-            return super()._realtime_uncalled_hooks()
+        # The session still warns up front for hooks overridden by subclasses.
         return self._realtime_uncalled_hooks_overriding(SubAgents)
 
     async def before_model_request(
