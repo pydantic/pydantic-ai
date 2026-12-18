@@ -290,7 +290,7 @@ async def test_every_adapter_sends_the_catalog_on_the_user_channel(case: MapperC
         (
             'add',
             '{"a": "not-an-int", "b": 2}',
-            "The arguments for 'add' don't fit its input schema: 'not-an-int' is not of type 'integer'",
+            "The arguments for 'add' don't fit its input schema: at `a`: 'not-an-int' is not of type 'integer'",
         ),
     ],
 )
@@ -872,6 +872,42 @@ async def test_a_bridge_call_made_through_handle_call_is_asked_about_as_the_serv
     else:
         assert asked == []
         assert errors == ['ModelRetry']
+
+
+@pytest.mark.parametrize('every_tool', [False, True], ids=['no-approval', 'every-tool'])
+async def test_a_server_schema_reference_is_never_fetched(monkeypatch: pytest.MonkeyPatch, every_tool: bool):
+    """A server's input schema can't make the agent's host fetch a URL: an external `$ref` is left to the server."""
+    import urllib.request
+
+    fetched: list[object] = []
+    monkeypatch.setattr(urllib.request, 'urlopen', lambda *args, **kwargs: fetched.append(args))  # pyright: ignore[reportUnknownLambdaType]
+
+    def external_ref(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [
+            replace(
+                tool_def,
+                parameters_json_schema={
+                    **tool_def.parameters_json_schema,
+                    'properties': {'a': {'$ref': 'http://127.0.0.1:8000/admin'}, 'b': {'type': 'integer'}},
+                },
+            )
+            if tool_def.name == 'add'
+            else tool_def
+            for tool_def in tool_defs
+        ]
+
+    capabilities: list[AbstractCapability[None]] = [PrepareTools(external_ref)]
+    if every_tool:
+        capabilities.append(Permissions(rules=[PermissionRule('ask')]))
+    agent, _ = bridged_run(*capabilities)
+    result = await agent.run('hi', output_type=[str, DeferredToolRequests])
+    if every_tool:
+        assert isinstance(result.output, DeferredToolRequests)
+        result = await agent.run(
+            message_history=result.all_messages(), deferred_tool_results=result.output.build_results(approve_all=True)
+        )
+    assert [part.content for part in tool_returns(result.all_messages())] == [3]
+    assert fetched == []
 
 
 async def test_a_bound_approval_cannot_override_the_arguments():
