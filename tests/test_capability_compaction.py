@@ -2868,6 +2868,35 @@ async def test_a_substituted_standing_system_prompt_the_compaction_keeps_is_sent
     assert result.all_messages()[0].parts[0] is history[0].parts[0]
 
 
+async def test_a_substituted_part_the_compaction_keeps_in_a_request_of_its_own_is_sent_not_committed():
+    """A part a compaction keeps in a new request, as a strategy keeps a pin, is sent as substituted, committed as stored."""
+
+    def redact(messages: list[ModelMessage]) -> list[ModelMessage]:
+        first, *rest = messages
+        assert isinstance(first, ModelRequest)
+        question, secret = first.parts
+        return [replace(first, parts=[question, replace(secret, content='[redacted]')]), *rest]
+
+    def keep_the_second_part(request: CompactionRequest) -> CompactionResult:
+        first = request.messages[0]
+        assert isinstance(first, ModelRequest)
+        part = CompactionPart(content='summary')
+        messages = [ModelRequest(parts=[part, first.parts[1]]), request.messages[-1]]
+        return CompactionResult(messages=messages, part=part, handler='h', kept_from=1)
+
+    seen: list[list[ModelMessage]] = []
+    agent = Agent(no_files(seen), capabilities=[Rewrite(redact), Returns(keep_the_second_part)])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first'), UserPromptPart('the secret is 42')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    result = await agent.run('next', message_history=history)
+
+    assert texts(seen[0]) == ['summary', '[redacted]', 'next']
+    assert texts(result.all_messages()) == ['summary', 'the secret is 42', 'next', 'done']
+    assert result.all_messages()[0].parts[1] is history[0].parts[1]
+
+
 async def test_what_a_request_leaves_out_is_never_given_to_the_compaction():
     """Content a hook filters out of the request stays out of the compaction, and in the history."""
 
