@@ -39,9 +39,10 @@ the unit's recorded result wouldn't submit the output again; a unit the capabili
 lose the submission on recovery.
 
 `BaseDurabilityCapability.wrap_run` installs the engine's `external_event_waiter()` for the run.
-`AskUser` and a `HandleDeferredToolCalls` handler that takes a resume token can suspend the container
-through that waiter. Hatchet and Azure Durable Task support these waits. Render Workflows refuses a
-mid-run approval wait: retrying the task starts it over rather than resuming at the wait.
+Every built-in engine except Render Workflows provides a waiter. On Azure Durable Task, use `AskUser`
+or give `HandleDeferredToolCalls` an `id` so the handler runs as a durable operation. The orchestrator
+can't run a plain callable. Render Workflows refuses a mid-run approval wait because retrying the task
+starts it over rather than resuming at the wait.
 
 When durable units can run in another process (Temporal activities, Render child tasks), give the
 backend a `ParameterTransports` subclass that moves the public `*Params` types across the boundary,
