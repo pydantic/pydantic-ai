@@ -209,9 +209,6 @@ Tests: `tests/models/bedrock/test_stream_parity.py`, `tests/models/test_bedrock.
 
 ### Google
 
-- On `GoogleModel`, split `contents` whenever a run of `function_response` parts starts or ends. Test text, tool result, then more text: a single split leaves the trailing text with the result (#17625).
-- On `GoogleInteractionsModel`, check a system prompt *after* an earlier turn. Gemini 4 takes a `system_input` step at that position (#16267). A test with only leading instructions won't exercise this path.
-
 Code: `models/google.py` (`GoogleModel` on GenerateContent, `GeminiStreamedResponse`), `models/google_interactions/` (`GoogleInteractionsModel` on the Interactions API), `models/_google_common.py`, `providers/google.py`, `providers/google_cloud.py`, `profiles/google.py`.
 
 Verify against: `google.genai.types` in the installed SDK, and `tests/models/google/cassettes/` and `tests/models/cassettes/test_google*/`. Check a fact on both transports: a Gemini API recording does not show what Vertex AI accepts.
@@ -219,7 +216,8 @@ Verify against: `google.genai.types` in the installed SDK, and `tests/models/goo
 - One SDK client has two transports, the Gemini API and Vertex AI. Read the transport off the client (`GoogleModel._is_google_cloud`, from `client.vertexai`), never off the provider name, which is stored in history (#7280). Whether to send a feature on a transport is a profile flag set in `_instance_profile_defaults` or `profile`. A branch that sends one feature in each transport's own wire form is mapping.
 - Both model classes take the provider's name, `google` or `google-cloud`, and either provider accepts either transport's client, so the name does not identify the transport. The canonical system follows the client, so thought signatures replay only to the transport that issued them (#11504). `GoogleModel` leaves out Interactions steps and `GoogleInteractionsModel` leaves out GenerateContent native parts (#12636).
 - The first function call of a replayed model turn carries a thought signature: its own when this model accepts it, else the dummy value Google documents (#3882).
-- `_split_function_responses` ends a `Content` where `function_response` parts give way to other parts (#3996). Tool media goes after the last function response.
+- `_split_function_responses` ends a `Content` wherever a run of `function_response` parts starts or ends (#3996, #17625). Tool media goes after the last function response. Test text, a tool result, then more text: a single split leaves the trailing text with the result.
+- On `GoogleInteractionsModel`, check a system prompt *after* an earlier turn. Gemini 4 takes a `system_input` step at that position (#16267). A test with only leading instructions won't exercise this path.
 - Never send a `*_UNSPECIFIED` enum value the adapter picked. See `models/AGENTS.md`.
 - A long decode continues across provider requests inside one stream, and one Interactions stream carries several requests. Both are request boundaries under "Stream state at request boundaries" in `models/AGENTS.md`: handle each open step at the event that starts the next request (#10202, #12636).
 - `google_logprobs` is returned on non-streamed responses only, as its docstring says.
