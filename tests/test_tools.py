@@ -5144,13 +5144,13 @@ def test_from_schema_strict():
 
     Not a VCR test: it pins the `ToolDefinition` built from a JSON schema, before any provider request.
     """
-    json_schema = {
+    json_schema: dict[str, object] = {
         'type': 'object',
         'properties': {'x': {'type': 'integer'}},
         'required': ['x'],
     }
 
-    def foobar(**kwargs: Any) -> int:
+    def foobar(**kwargs: int) -> int:
         return kwargs['x']  # pragma: no cover
 
     tool = Tool.from_schema(
@@ -5169,13 +5169,13 @@ def test_from_schema_accepts_tool_options():
 
     Not a VCR test: it pins the attributes `from_schema` forwards, before any provider request.
     """
-    json_schema = {
+    json_schema: dict[str, object] = {
         'type': 'object',
         'properties': {'x': {'type': 'integer'}},
         'required': ['x'],
     }
 
-    def foobar(**kwargs: Any) -> int:
+    def foobar(**kwargs: int) -> int:
         return kwargs['x']  # pragma: no cover
 
     async def prepare(ctx: RunContext[int], tool_def: ToolDefinition) -> ToolDefinition:
