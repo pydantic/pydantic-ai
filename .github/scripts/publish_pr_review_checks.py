@@ -41,8 +41,6 @@ LABELER = 'area-labeler'
 EVIDENCE_LIMIT = 300
 # A check's coverage line in the review body; model text the PR can steer, so it cannot be allowed to fill the body.
 COVERAGE_LIMIT = 1000
-# Why an area label was added: the path floor names a path, a claim carries the labeler's own text.
-AreaEvidence = tuple[Literal['floor', 'claim'], str]
 
 
 class ReviewFinding(BaseModel):
@@ -265,7 +263,7 @@ def review_payload(
     inline: bool,
     lines: Mapping[str, Mapping[tuple[str, int], str]],
     posted: Set[str] = frozenset(),
-    areas: Mapping[str, AreaEvidence] = {},
+    areas: Mapping[str, str] = {},
 ) -> str:
     """One `COMMENT` review for every check's findings that no earlier run posted, bound to this run and head."""
     comments: list[dict[str, object]] = []
@@ -293,7 +291,7 @@ def review_payload(
     )
     if areas:
         body += '\n\nAdded area labels, so that each area is reviewed by its owner:\n\n' + '\n'.join(
-            f'- `{label}`: {_evidence_text(kind, text)}' for label, (kind, text) in areas.items()
+            f'- `{label}`: {_one_line(evidence)}' for label, evidence in areas.items()
         )
     if repeated:
         body += f'\n\n{repeated} more findings repeat findings an earlier run posted.'
@@ -310,13 +308,6 @@ def _one_line(text: str, *, limit: int | None = EVIDENCE_LIMIT) -> str:
     return line if limit is None else line[:limit]
 
 
-def _evidence_text(kind: str, text: str) -> str:
-    """A floor path goes in a code span with no backtick left to close it; a claim is flattened model text."""
-    if kind == 'floor':
-        return f'path floor, {_path_span(text)} changed'
-    return _one_line(text)
-
-
 def _path_span(path: str) -> str:
     """An author-controlled file name as a code span: no backtick to close it, no comment opener to forge a marker.
 
@@ -326,26 +317,24 @@ def _path_span(path: str) -> str:
 
 
 def area_labels(
-    github: ReviewChecksGitHub, files: list[PullFile], result: CheckResult | None, existing: set[str]
-) -> dict[str, AreaEvidence]:
-    """Add the `area-review:<id>` labels the path floor and the labeler's claims call for, and return the new ones.
+    github: ReviewChecksGitHub, result: CheckResult | None, existing: set[str]
+) -> dict[str, str]:
+    """Add the `area-review:<id>` labels the labeler's claims call for, and return the new ones with their evidence.
 
-    This only adds. A label a `User` with write access removed stays off, because that removal is a decision;
-    the gate recomputes the path floor itself. The labeler's ids come from model output, so only ids in the area table
-    count, and a label failure never fails the publish.
+    This only adds. A label a `User` with write access removed stays off, because that removal is a decision.
+    The labeler's ids come from model output, so only ids in the area table count, and a label failure never fails
+    the publish. Changed paths add no label: the labeler judges which areas the change materially affects.
     """
     if review_areas is None:
         print(f'{LABELER}: review_areas.py is not checked out (a branch older than #16568); area labels skipped.')
         return {}
-    wanted: dict[str, AreaEvidence] = {}
+    wanted: dict[str, str] = {}
     if result is not None:
         claims = [(claim.area, claim.evidence) for claim in result.areas]
         accepted = review_areas.valid_claims(claims)
         if len(claims) != len(accepted):
             print(f'{LABELER}: discarded {len(claims) - len(accepted)} claims that name no area or repeat one.')
-        wanted = {review_areas.label_for(area): ('claim', evidence) for area, evidence in accepted.items()}
-    floor = review_areas.floor_areas(path for file in files for path in (file.filename, file.previous_filename))
-    wanted |= {review_areas.label_for(area): ('floor', path) for area, path in floor.items()}
+        wanted = {review_areas.label_for(area): evidence for area, evidence in accepted.items()}
     wanted = {label: evidence for label, evidence in wanted.items() if label not in existing}
     if not wanted:
         return {}
@@ -401,7 +390,7 @@ def publish(github: ReviewChecksGitHub, env: Mapping[str, str]) -> None:
         results[check] = result.model_copy(update=update)
     state, description = verdict(checks, results)
     ordered = [results[check] for check in checks if check in results]
-    added = area_labels(github, files, results.get(LABELER), {label.name for label in pull.labels})
+    added = area_labels(github, results.get(LABELER), {label.name for label in pull.labels})
     # A finding an earlier run already posted still counts toward the verdict, but is not posted again.
     posted = github.posted_finding_keys() if any(result.findings for result in ordered) else set[str]()
     new_findings = any(finding_key(r.check, f, changed) not in posted for r in ordered for f in r.findings)
@@ -430,7 +419,7 @@ def _post_review(
     run_id: int,
     changed: Mapping[str, Mapping[tuple[str, int], str]],
     posted: Set[str],
-    added: Mapping[str, AreaEvidence],
+    added: Mapping[str, str],
 ) -> str:
     """Post the review inline, or with its findings in the body when GitHub rejects inline comments."""
     review = review_payload(ordered, head, run_id, inline=True, lines=changed, posted=posted, areas=added)

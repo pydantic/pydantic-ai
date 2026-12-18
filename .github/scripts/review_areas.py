@@ -1,7 +1,8 @@
 """The review areas: one table for the area labeler, the path floor and, later, the area gate.
 
 A pull request carries `area-review:<id>` for every area whose owner should sign off on it. The labeler adds the
-labels, and nothing removes them. The path floor below is the part of the claim that needs no model.
+labels from its judgment of which areas the change materially affects, and nothing removes them. The path floor
+below adds no label: it records which paths an area owns, and nothing in the publisher reads it.
 
 One rule shapes every floor: an area owns its source, its own `docs/<area>/` subtree and its own `tests/<area>/`
 subtrees, so a change to any of them puts the pull request in the area. Only directories that exist are listed. Where an
@@ -39,7 +40,7 @@ class Area:
     doc: str
     """The area's agent doc, or a note when it has none yet."""
     floor: re.Pattern[str]
-    """A changed file whose path or previous path fully matches this puts the pull request in the area."""
+    """A changed file whose path or previous path fully matches this lies inside the area. It adds no label."""
 
 
 AREAS: tuple[Area, ...] = (
