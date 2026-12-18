@@ -425,8 +425,8 @@ folder itself, an untrusted session therefore treats these files as yours too. A
 inside a `workspace.untrusted_paths` entry, a dependency folder or a git submodule (see below) gets
 no authority, as it would in a trusted folder. A `/workspace` conversation does not keep these files
 yours: its workspace is a copy of the folder, and takes only the folder's trust. The read-only
-Review specialist keeps the authority for the directory it is sent to. Agent folders are not loaded while the
-folder is untrusted.
+Review specialist keeps the authority for the directory it is sent to. The folder's own agent folders are
+not loaded while it is untrusted; your personal ones are.
 
 Pax uses the session folder, not the sandbox workspace, to set the maximum authority
 for project MCP servers, even in a `/workspace` conversation. The same cap applies to
@@ -903,8 +903,11 @@ list you save.
 Missing files are skipped, identical targets or contents load once, and `self`
 delegates carry the same global instructions with `repo_context`. While the
 `repo_context` plugin is loaded with `global_files` on, these files receive
-`'operator'` authority on Pax's local workspace even in untrusted folders
-(skipping any entry that resolves to the workspace or one of its ancestors). Set
+`'operator'` authority on Pax's local workspace even in untrusted folders. An entry gets
+none when it resolves to the workspace or one of its ancestors, or when it sits inside a
+`workspace.untrusted_paths` entry, a dependency folder or a git submodule. Outside your home
+folder, an entry inside or linking into the workspace, its repository root, or the folder
+you answered No for gets none either. Set
 `repo_context.global_file_paths` to `[]` or set `{"global_files": false}` on the
 `repo_context` plugin to turn them off. `pax acp` honors saved
 `repo_context.global_file_paths` and saved `repo_context` plugin opt-outs on
