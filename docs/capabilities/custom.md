@@ -485,9 +485,9 @@ An instruction part's content is a string literal in your code or an [`OperatorT
 
 A capability can cap the authority of everything it enqueues with its [`authority`][pydantic_ai.capabilities.AbstractCapability] attribute, `'operator'` by default. It only ever lowers: with `authority='user'`, what the capability says goes in the user's turn, labelled as attached on the user's behalf, and with `authority='none'` it's framed as data whose note names the capability. Set it on a capability whose mid-conversation content you don't fully control, such as one loaded from a plugin: a subclass of the reviewer above that sets `authority = 'none'`.
 
-To lower one instance rather than a whole class, call [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority], which returns a lowered copy: with two instances of the reviewer above in one agent, one of them lowered with `.with_authority('none')`, only what that one enqueues is framed as data. `with_authority('operator')` on a capability whose class sets `'none'` leaves it at `'none'`.
+To lower one instance rather than a whole class, call [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority], which returns a lowered copy: with two instances of the reviewer above in one agent, one of them lowered with `.with_authority('none')`, only what that one enqueues is framed as data. `with_authority('operator')` on a capability whose class sets `'none'` leaves it at `'none'`. On a [`CombinedCapability`][pydantic_ai.capabilities.CombinedCapability] or a [wrapper](#wrapping-capabilities), `with_authority()` lowers the whole subtree: every capability inside keeps the lower of its own authority and the new one, so one that's already lower stays lower.
 
-The ceiling covers what the capability sends mid-conversation, wherever its code runs: a hook, a tool, `for_run`, a `DynamicCapability` factory, or a function it returns for its toolset, instructions, model settings or description. It also covers the capability's [instructions](#lowered-instructions). It doesn't cap its tool names and descriptions or its tools' return values, which reach the model as the application configured them: review or leave those out yourself. Content the application enqueues itself, from [`AgentRun.enqueue`][pydantic_ai.run.AgentRun.enqueue] or a [`Hooks`](../hooks.md) function, keeps its voice.
+The ceiling covers what the capability sends mid-conversation, wherever its code runs: a hook, a tool, `for_run`, a `DynamicCapability` factory, or a function it returns for its toolset, instructions, model settings or description. It also covers the capability's [instructions](#lowered-instructions), and the model's turn and retry feedback its model request hooks write (below). It doesn't cap its tool names and descriptions or its tools' return values, which reach the model as the application configured them: review or leave those out yourself. Content the application enqueues itself, from [`AgentRun.enqueue`][pydantic_ai.run.AgentRun.enqueue] or a [`Hooks`](../hooks.md) function, keeps its voice.
 
 Below `'operator'`, `ctx.enqueue` treats what the capability sends by kind, so nothing reaches the model as the application's or the user's words:
 
@@ -505,6 +505,17 @@ Anything else raises `UserError` in `ctx.enqueue`:
 - a typed tool return such as a tool search result, which the framework acts on;
 - a `ModelResponse`, which the model reads as its own, and a `ModelRequest` with `instructions`, which it reads in the application's voice;
 - a `SpeechPart` from a capability at `'none'`, since it reads as the user's own turn.
+
+The same holds for the model's turn when the capability's model request hooks write it. Below `'operator'`:
+
+- A hook that raises [`SkipModelRequest`][pydantic_ai.exceptions.SkipModelRequest] with a response, an `after_model_request` that returns a different response or changes the one it was given, a `wrap_model_request` that returns anything but its handler's response or changes it, a hook that changes a `SkipModelRequest` response it hands on, and an `on_model_request_error` that returns a response each raise `UserError`. Such a capability can still inspect the response, raise an error, or hand on what its handler returned.
+- A part its `before_model_request` or `prepare_model_request` adds to `request_context.messages` directly, or its `wrap_model_request` adds before calling its handler, or one either changes there in place, is held as if it had enqueued it.
+- A typed tool return it received can have the fields its kind declares no shape for changed there, such as a `read_file` result's `content` and `metadata`, which compaction clears: that's tool output whoever writes it. A field its kind does declare a shape for, such as a tool search's results, which the framework acts on, its type, or any other field can't be changed, and adding a typed return it didn't receive raises `UserError`.
+- Adding or changing a `ModelResponse` there, or the instructions in `request_context.model_request_parameters`, raises `UserError`. Removing messages, or copying them, adds nothing.
+- What its [`process_history`](#processing-history) returns is held the same way before it replaces the run's history: a part it adds or changes is held as if it had enqueued it, and adding or changing a `ModelResponse` raises `UserError`.
+- A [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] it raises from one of these hooks sends its message as the capability's own text, as retry feedback it enqueues does: plain user text at `'user'`, and data at `'none'`.
+
+A [`Hooks`](../hooks.md) function is the application's own, so none of this applies to it. A [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] around `Hooks` that overrides one of these hooks is held to its authority in that hook, since the override is the wrapper's code. These checks are best effort: they cover what a hook returns or raises, the response it's handed, and the messages the hooks above change, which is what a hook that means well touches. They don't follow edits to `request_context.messages` from `after_model_request`, `on_model_request_error` or `wrap_model_request` after its handler returns, or capability code that reaches the run's objects some other way. A ceiling sets the voice a capability's content reaches the model in; it isn't a way to run code you don't trust.
 
 A downgraded instruction part with `scope='request'` still applies to its own request only: Pydantic AI leaves it out of later requests. It's on the user channel, which no provider clears, so it goes last in its request, and the cache breakpoints Pydantic AI places on the message history go ahead of it. That leaves the conversation before it cached, even for a capability that sends one on every step.
 
@@ -537,7 +548,7 @@ print(delta.content, delta.authority)
 #> Prefer the cheapest option. none
 ```
 
-A container or [wrapper](#wrapping-capabilities) whose subclass overrides `get_instructions()` decides what the model gets: below `'operator'` its text is one lowered block, and at `'operator'` its override replaces a lowered child's own `get_instructions()`, which then aren't sent at all (Pydantic AI warns once), since lowered text never goes out in a higher-authority override. The instructions of the child's toolsets, such as an MCP server's, are still sent as data. To send them as data, leave the child's instructions to the framework rather than merging them into the override.
+A container or [wrapper](#wrapping-capabilities) whose subclass overrides `get_instructions()` decides what the model gets: below `'operator'` its text is one lowered block, and its override replaces a lowered child's own `get_instructions()`, which then aren't sent at all (Pydantic AI warns once), since a lowered child's text never goes out as part of the override's. The instructions of the child's toolsets, such as an MCP server's, are still sent as data. To send them as data, leave the child's instructions to the framework rather than merging them into the override.
 
 A realtime session has no channel for such a block, so a lowered capability's instructions aren't sent to one ([tracking issue](https://github.com/pydantic/pydantic-ai/issues/14458)).
 
@@ -739,6 +750,44 @@ The constructor ID remains a string through [`for_agent()`][pydantic_ai.capabili
 
 Resolution results are cached by model ID and resolver tree for the duration of one run. If a per-step selector returns the same string again, Pydantic AI reuses the same model, provider, and client rather than invoking the resolver again. To deliberately resolve differently on a later step, select a different ID or return a [`Model`][pydantic_ai.models.Model] instance directly from the selector.
 
+## Adding settings where a request is sent
+
+Override [`resolve_model_settings()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_settings] to add settings to each model request that shouldn't be recorded with it, such as a credential in `extra_headers`. It's called once per request, where the request is sent, with the agent, the run's dependencies and the model the request goes to. Under [durable execution](../durable_execution/overview.md#credentials) that's inside the durable unit on the worker, so the settings never reach the engine's history. The token-counting request [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request] sends and native compaction's request don't get them yet ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)).
+
+```python {title="tenant_credentials.py" run_agent="skip - its capability reads a tenant from deps, which the example run doesn't pass"}
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, ModelResolutionContext
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
+
+# In practice, a secret store the worker can reach.
+GATEWAY_KEYS = {'acme': 'key-for-acme'}
+
+
+@dataclass
+class Tenant:
+    name: str
+
+
+class TenantCredentials(AbstractCapability[Tenant]):
+    """Send the tenant's gateway key with each request, looked up from the tenant's name in `deps`."""
+
+    async def resolve_model_settings(
+        self, ctx: ModelResolutionContext[Tenant], *, model: Model
+    ) -> ModelSettings | None:
+        key = GATEWAY_KEYS[ctx.deps.name]
+        return {'extra_headers': {'Authorization': f'Bearer {key}'}}
+
+
+agent = Agent('{{ openai:medium }}', deps_type=Tenant, capabilities=[TenantCredentials()])
+```
+
+The result is merged over the request's settings: `extra_headers` header by header, with header names matched in any case, and other keys replaced. Every capability is asked, in order, and a later one wins a conflict. The settings aren't added to [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], and aren't recorded on spans.
+
+Any agent run started inside the run, such as a capability's summary or review, or a run a history processor or output validator starts, is asked about by the capabilities of the run it was started in too, before its own agent's, so it gets the same settings. A run a tool or an output function starts, such as a sub-agent it delegates or hands off to, isn't, whichever toolset runs it, as it may send its requests to another model or provider: a sub-agent that should get the same settings is passed them explicitly, with its own capability or `model_settings`. Check `model` before adding a credential that only one provider should see. `model` is the model the request is handed to: a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent to each of its models it tries, in order, until one serves the request, so it can't scope a credential to one of them.
+
 ## Wrapping the model
 
 [`get_wrapper_model`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model] lets a capability wrap the model that serves each model request with a [`WrapperModel`][pydantic_ai.models.wrapper.WrapperModel], to change how requests are sent. [`BatchModelRequests`][pydantic_ai.capabilities.BatchModelRequests] uses it to send requests through the provider's [batch API](../batch.md).
@@ -819,6 +868,7 @@ Dynamic selection is not currently supported by durable execution capabilities. 
 | [`get_workspace()`][pydantic_ai.capabilities.AbstractCapability.get_workspace] | [`WorkspaceBackend`][pydantic_ai.workspaces.WorkspaceBackend] `| None` | The run's [workspace](../workspace-custom.md#supplying-a-workspace-from-a-capability): a backend for `ref` (fresh when `ref` is `None`), or `None` for a `ref` you don't recognize. Synchronous, no I/O. With several workspace capabilities, the first that returns one wins |
 | [`get_model()`][pydantic_ai.capabilities.AbstractCapability.get_model] | [`AgentModel`][pydantic_ai.capabilities.AgentModel] `| None` | Static or per-step [model selection](#selecting-the-model) |
 | [`resolve_model_id()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_id] | [`Model`][pydantic_ai.models.Model] `| None` | [Resolve a selected model ID](#resolving-model-ids) using the agent and run dependencies |
+| [`resolve_model_settings()`][pydantic_ai.capabilities.AbstractCapability.resolve_model_settings] | [`ModelSettings`][pydantic_ai.settings.ModelSettings] `| None` | [Settings to add where each request is sent](#adding-settings-where-a-request-is-sent), never recorded with it |
 | [`get_default_run_id()`][pydantic_ai.capabilities.AbstractCapability.get_default_run_id] | `str | None` | A replay-stable `run_id` for a run started without one |
 | [`get_default_conversation_id()`][pydantic_ai.capabilities.AbstractCapability.get_default_conversation_id] | `str | None` | A replay-stable `conversation_id` for a run with none to inherit |
 | [`get_run_clock()`][pydantic_ai.capabilities.AbstractCapability.get_run_clock] | `Callable[[], datetime] | None` | A replay-safe clock for the run's [deadline](../timeouts.md#bounding-a-whole-run) |
@@ -912,8 +962,59 @@ A short-circuiting wrapper skips `before_*`, including policy hooks. Put mandato
 | [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, *, result: `[`AgentRunResult`][pydantic_ai.run.AgentRunResult]`) -> `[`AgentRunResult`][pydantic_ai.run.AgentRunResult] | Modify the final result |
 | [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, *, handler: `[`WrapRunHandler`][pydantic_ai.capabilities.WrapRunHandler]`) -> `[`AgentRunResult`][pydantic_ai.run.AgentRunResult] | Wrap the complete run lifecycle |
 | [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, *, error: BaseException) -> `[`AgentRunResult`][pydantic_ai.run.AgentRunResult] | Handle run-body errors (see [error hooks](#error-hooks)) |
+| [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`) -> None` | Set up what the capability needs, each time it becomes active, including when it's [loaded mid-run](#activation-hooks) |
+| [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`) -> None` | Release what `on_activate` set up, when the capability stops being active or the run ends |
 
 `wrap_run` supports error recovery: `on_run_error` first gets a chance to recover run-body failures inside `handler()`. If the error remains unrecovered and `handler()` raises, `wrap_run` can catch it and return a result instead. `on_run_error` only sees run-body failures: an exception from any capability's `before_run` or `after_run` reaches `wrap_run` but not `on_run_error`, so release resources acquired in `before_run` from `wrap_run`, in a `try`/`finally` around `handler()`. Don't acquire them in [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run], which runs before any run hook. This works with [`agent.run()`][pydantic_ai.agent.AbstractAgent.run], [`agent.iter()`][pydantic_ai.agent.Agent.iter], [`agent.run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] for a run that fails before it streams its final result, and [realtime sessions](../realtime/capabilities.md). A realtime session is a run, so all four hooks fire once around it, with `wrap_run`'s handler resolving when the session closes. Check [`ctx.realtime`][pydantic_ai.tools.RunContext.realtime] to branch behavior, and use [`ctx.realtime_session`][pydantic_ai.tools.RunContext.realtime_session] (set once the session is connected) to interact with the live session.
+
+#### Activation hooks
+
+[`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run] and [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] run once, when the run starts. A [deferred capability](on-demand.md) that the model or your code loads later in the run is still skipped by them, and they aren't run late for it. [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] and [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] are the pair that covers a capability's setup and teardown whenever it becomes *active* (in force on the current step, as in [`ctx.active_capability_ids`][pydantic_ai.tools.RunContext.active_capability_ids]), however that happens.
+
+| When | `on_activate` | `on_deactivate` |
+|---|---|---|
+| An always-on capability | Before the run's first model request, once the first step's node hooks, model selection, per-step factories and tool preparation have run | At the end of the run |
+| A deferred capability already loaded in the message history the run resumes from | Before the run's first model request, like an always-on capability | At the end of the run |
+| A deferred capability the model loads with `load_capability` | In the `load_capability` call, so before the model's next request | At the end of the run |
+| A deferred capability your code loads with [`ctx.load_capability()`][pydantic_ai.tools.RunContext.load_capability] | Where the request that carries the load is prepared | At the end of the run |
+| A deferred capability a [per-step `DynamicCapability`](on-demand.md#per-step) stops returning, which unloads it | Again, if it's returned and loaded again | As the step that drops it is prepared, before its model request |
+| A run that fails or is cancelled | | For every capability still active, shielded from the cancellation |
+
+!!! note
+    Unloading a deferred capability other than by a per-step `DynamicCapability` dropping it isn't supported yet ([#14594](https://github.com/pydantic/pydantic-ai/issues/14594)), so a capability loaded otherwise stays active, and is deactivated at the end of the run.
+
+Use them for anything a capability sets up for itself that must also work when it's loaded mid-run: opening a client or a background task, claiming a resource, registering state. Keep `before_run` for what belongs to the run as a whole, and `after_run` for the run's result. Unlike `after_run`, `on_deactivate` also runs when the run fails or is cancelled, so cleanup that must always happen belongs there. A capability in a [deferred group](on-demand.md) is activated and deactivated with the group.
+
+```python {test="skip - open_ledger_session stands in for your own client" lint="skip"}
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability
+
+
+class Ledger(AbstractCapability[None]):
+    id = 'ledger'
+    description = 'Reads and updates the ledger.'
+    defer_loading = True
+
+    async def for_run(self, ctx: RunContext[None]) -> 'Ledger':
+        # A fresh instance per run, so overlapping runs don't share the session `on_activate` opens.
+        return Ledger()
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        self.session = await open_ledger_session()
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        await self.session.close()
+```
+
+The details:
+
+- **Order.** The capability's toolsets are entered before `on_activate` runs, so the hook can use them, and exited after `on_deactivate`, or at the suspension when a durable engine suspends the run (see Durable execution below). Capabilities that become active at the same point are activated first to last, in the order their other hooks run (see [Composition and middleware semantics](#composition-and-middleware-semantics)). On the run's first step, for an always-on or already-loaded capability, `on_activate` runs after the capability's other hooks that precede the first model request: [`before_node_run`][pydantic_ai.capabilities.AbstractCapability.before_node_run] and [`wrap_node_run`][pydantic_ai.capabilities.AbstractCapability.wrap_node_run] for the first two nodes, model selection, the factories of a per-step `DynamicCapability`, and [`prepare_tools`][pydantic_ai.capabilities.AbstractCapability.prepare_tools] and dynamic toolset functions. Those hooks must not depend on what `on_activate` sets up; keep state they need in [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run]. A deferred capability loaded mid-run has no such window. At the end of the run, capabilities deactivate in the reverse order they were activated in, after the run's last model request and before [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run]. The run's [in-flight work](#in-flight-work) that doesn't outlive it has stopped by then, so it can't still be using what `on_deactivate` releases.
+- **Cancellation.** `on_deactivate` runs inside a shielded AnyIO cancel scope. Cancellation from an enclosing AnyIO scope waits for cleanup, but a direct `asyncio.Task.cancel()` can interrupt an awaiting hook and skip the remaining hooks.
+- **Failure of `on_activate`.** If the model's `load_capability` call activates a capability whose hook raises, the load fails like a toolset that can't be entered: the model reads why in the result, the capability stays unloaded, and `on_deactivate` isn't called for it. A failure outside a `load_capability` call (as the run starts, or for a load from code) is raised from that step's node, like any other error there: [`on_node_run_error`][pydantic_ai.capabilities.AbstractCapability.on_node_run_error] and [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] see it and can recover the run.
+- **Failure of `on_deactivate`.** Every capability deactivated at the same point is deactivated even if another's hook raises. The exceptions are raised once all of them ran, as an `ExceptionGroup` if there are several. One raised for a capability a per-step `DynamicCapability` drops is raised from that step, and ends the run as an error from any other hook does; the capability isn't deactivated again when the run ends. When the run is cancelled, the cancellation is what the run raises, not the hooks' exceptions, so the scope or timeout that cancelled it still sees it.
+- **Tasks.** Don't rely on `on_activate` running in the task `on_deactivate` runs in. In an agent run it never does: at the start of the run it runs in the task of the first step's node, and for a load by the model in the `load_capability` tool call's own task, even when tool calls run sequentially. A `ContextVar` it sets, or a task group or cancel scope it opens, doesn't last until `on_deactivate`. Start background work on [`ctx.in_flight`](#in-flight-work) instead, which the run stops before `on_deactivate`, and keep what `on_deactivate` needs on the capability instance, as `Ledger` does above.
+- **Durable execution.** Like `before_run`, both hooks run in workflow code, so I/O goes through [durable operations](#durable-capability-operations). Whether they fire is decided from the message history and, for a capability a per-step `DynamicCapability` drops, from its deterministic function, so a replay fires both hooks again at the same points, `on_deactivate` included. Keep them deterministic, with any external side effect in a durable operation. An engine that suspends a run by ending it, like AWS Lambda, Absurd or pgtask during a durable sleep or a wait for an external event, doesn't end the run's activation: `on_deactivate` doesn't fire then, nor for a load the suspension interrupts, and fires once, at the end of the run the engine resumes. An `on_deactivate` that suspends the run, such as by sleeping durably, stops the deactivations after it, and the suspension reaches the engine as it was raised: the resumed run deactivates them at its end. The resumed run activates its own copies of the capabilities, so what `on_activate` set up in the suspended invocation's memory isn't released: on an engine whose worker process keeps running, like Absurd or pgtask, don't have `on_activate` hold a process resource that needs an explicit release, such as an open connection. The capability's toolsets still exit at the suspension.
+- **Realtime sessions.** A [realtime session](../realtime/capabilities.md) is a run: capabilities activate once the session's toolsets are entered, when the model loads one mid-session, and deactivate when the session closes.
 
 !!! warning "Tearing down tasks you spawn"
     A run is cancelled — via [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel], a [`CancellationToken`][pydantic_ai.CancellationToken], an `asyncio.wait_for` timeout, or an enclosing task group — by cancelling the single asyncio task that drives it. Work the run `await`s inline receives the `CancelledError` automatically; a task you start yourself with `asyncio.create_task(...)` runs on a **different** task and does **not**, so a capability that spawns tasks must tear them down itself.
@@ -1553,7 +1654,7 @@ Its `on_end` decides what happens when the run ends, and follows from where the 
 
 [`run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] doesn't commit a streamed output tool call while draining work runs: it refuses it as `run()` does. A streamed text output is committed, so `run_stream()` waits in the same way once the caller has consumed it, but the model gets no further turn and what the work queued isn't delivered. Use [`run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events], [`run()`][pydantic_ai.agent.AbstractAgent.run] or [`iter()`][pydantic_ai.agent.AbstractAgent.iter] when the final response needs the work's results.
 
-A run that ends with an error, is [cancelled](../agent.md#cancelling-a-run), [times out](../timeouts.md#bounding-a-whole-run) or hits a [usage limit](../agent.md#usage-limits) cancels all work except `'detach'` work, and so does a run abandoned without a result, as by a `break` out of [iterating it](../agent.md#iterating-over-an-agents-graph). The run waits for that work to stop before the capabilities' [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] hooks unwind, so a wrapper can release what the work used. Nothing else bounds how long the run waits: bound slow work with its own timeout, and the whole wait with the run's `timeout=`. An error raised by work you started ends the run once the step that's running when it fails has finished, or while the run waits for the work, so catch the errors the model should hear about and enqueue them instead. The run's node error hooks don't see it, and an error raised after the run's last step is not raised at all. If several pieces of work fail, only the first error is raised. When the run ends, it waits for the work it cancels to stop, and nothing, not even the run's `timeout=`, cuts that wait short: work that catches and ignores cancellation keeps the run from returning. For work that might, such as work that calls code you don't control, pass `start()` a `cancel_timeout`: once the work has been cancelled that long without stopping, it settles as cancelled and is [`abandoned`][pydantic_ai.in_flight.InFlightWork.abandoned], and nothing waits for it any more.
+A run that ends with an error, is [cancelled](../agent.md#cancelling-a-run), [times out](../timeouts.md#bounding-a-whole-run) or hits a [usage limit](../agent.md#usage-limits) cancels all work except `'detach'` work, and so does a run abandoned without a result, as by a `break` out of [iterating it](../agent.md#iterating-over-an-agents-graph). The run waits for that work to stop before the capabilities' [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] hooks unwind, so a wrapper can release what the work used. Nothing else bounds how long the run waits: bound slow work with its own timeout, and the whole wait with the run's `timeout=`. An error raised by work you started ends the run once the step that's running when it fails has finished, or while the run waits for the work, so catch the errors the model should hear about and enqueue them instead. The run's node error hooks don't see it, and an error raised after the run's last step is not raised at all. If several pieces of work fail, only the first error is raised. When the run ends, it waits for the work it cancels to stop, and nothing, not even the run's `timeout=`, cuts that wait short: work that catches and ignores cancellation keeps the run from returning. For work that might, such as work that calls code you don't control, pass `start()` a `cancel_timeout`: once the work has been cancelled that long without stopping, it settles as cancelled and is [`abandoned`][pydantic_ai.in_flight.InFlightWork.abandoned], and nothing waits for it any more. The work stops before capabilities' [`on_deactivate`](#activation-hooks) hooks and [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run] run, with the run's toolsets still open.
 
 [`live()`][pydantic_ai.in_flight.InFlightRegistry.live] lists the work that is still running, and [`wait_idle()`][pydantic_ai.in_flight.InFlightRegistry.wait_idle] waits for all of it except `'detach'` work, for example in a [deferred tool call handler](#deferred-tool-calls). Each [`InFlightWork`][pydantic_ai.in_flight.InFlightWork] handle also has [`wait()`][pydantic_ai.in_flight.InFlightWork.wait], [`result()`][pydantic_ai.in_flight.InFlightWork.result] and [`cancel()`][pydantic_ai.in_flight.InFlightWork.cancel]. The run emits an [`InFlightWorkEvent`][pydantic_ai.in_flight.InFlightWorkEvent] when work starts or settles, and when it starts and stops waiting for it, with the number of live pieces, so a UI can show that the agent is still working. Events emitted while a step streams reach stream consumers right away. Those emitted while the run waits to end, when no step streams, arrive with the next step's events, or not at all if the run then ends. Each wait to end the run is also an `in_flight drain` span.
 
@@ -1757,6 +1858,8 @@ class AuditedCapability(WrapperCapability[Any]):
 ```
 
 The built-in [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] is an example of a `WrapperCapability` — it wraps another capability and prefixes its tool names.
+
+A capability that runs code it doesn't register, like a strategy it delegates to, can read [`ctx.attributed_capability_id`][pydantic_ai.tools.RunContext.attributed_capability_id] to attribute what that code records to the capability whose hook is running. During a run, it's the id that capability is registered under in `ctx.capabilities`, and `None` in code the application calls directly. It records provenance, not proof, so don't authorize on it.
 
 ## Per-run state isolation
 
