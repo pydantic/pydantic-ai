@@ -14,6 +14,7 @@ from pydantic_ai.capabilities import (
     PrefixTools,
     SetToolMetadata,
 )
+from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -24,6 +25,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai_harness import DenyUnanswered
@@ -42,9 +45,13 @@ from tests.harness.sub_agents._delegation import (
     worker,
 )
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
+from tests.harness.sub_agents._lockstep import TaskEvents, delegating_parent, run_in_lockstep
 
 with try_import() as imports_successful:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
+    from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
 
@@ -130,13 +137,14 @@ async def test_durable_delegate_runs_as_a_child_workflow(dbos: DBOS) -> None:
     steps = await dbos.list_workflow_steps_async(workflow_id)
     child_name = 'dbos_delegator__function_toolset__sub_agents.call_tool__child_workflow'
     assert [step['function_name'] for step in steps] == [
+        'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
         'DBOS.patch-pydantic_ai:child_workflow_usage',
         'dbos_delegator__model.request',
         child_name,
         'DBOS.getResult',
         'dbos_delegator__model.request',
     ]
-    child_id = steps[2]['child_workflow_id']
+    child_id = steps[3]['child_workflow_id']
     assert child_id is not None
     child_steps = await dbos.list_workflow_steps_async(child_id)
     assert [step['function_name'] for step in child_steps] == ['dbos_worker__model.request']
@@ -304,6 +312,163 @@ async def test_delegation_to_self_alongside_other_agents_survives_recovery(dbos:
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
     assert await handle.get_result(polling_interval_sec=0.01) == 'lead got: from the worker, from the child'
     assert calls == [], 'recovery ran the delegated agents again'
+
+
+async def test_plain_delegation_survives_recovery(dbos: DBOS) -> None:
+    """A plain delegation runs in a `delegate` step of its own, so recovery reuses its result."""
+    calls: list[str] = []
+    agent = Agent(
+        delegate_each(('worker',), calls),
+        name='subagents_plain',
+        deps_type=type(None),
+        capabilities=[SubAgents[None](agents=[SubAgent(worker(calls))], agent_folders=None), DBOSDurability[None]()],
+    )
+
+    @DBOS.workflow(name='subagents_plain')
+    async def workflow() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await workflow() == 'lead got: from the worker'
+    assert calls == ['lead', 'worker', 'lead']
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert [step['function_name'] for step in steps] == [
+        'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
+        'subagents_plain__model.request',
+        'subagents_plain__capability__sub_agents.delegate',
+        'subagents_plain__model.request',
+    ]
+
+    calls.clear()
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
+    assert await handle.get_result(polling_interval_sec=0.01) == 'lead got: from the worker'
+    assert calls == [], 'recovery ran the delegate again'
+
+
+async def test_a_plain_delegation_to_a_durable_delegate_records_its_steps_in_the_workflow(dbos: DBOS) -> None:
+    """A delegate bound to `DBOSDurability` itself runs in workflow code, where its model requests are its own steps."""
+    calls: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('worker')
+        return ModelResponse(parts=[TextPart('from the worker')])
+
+    durable_worker = Agent(FunctionModel(respond), name='durable_worker', capabilities=[DBOSDurability[object]()])
+    agent = Agent(
+        delegate_each(('durable_worker',), calls),
+        name='subagents_durable_delegate',
+        deps_type=type(None),
+        capabilities=[SubAgents[None](agents=[SubAgent(durable_worker)], agent_folders=None), DBOSDurability[None]()],
+    )
+
+    @DBOS.workflow(name='subagents_durable_delegate')
+    async def workflow() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await workflow() == 'lead got: from the worker'
+    assert calls == ['lead', 'worker', 'lead']
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert [step['function_name'] for step in steps] == [
+        'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
+        'subagents_durable_delegate__model.request',
+        'durable_worker__model.request',
+        'subagents_durable_delegate__model.request',
+    ]
+
+
+async def test_a_run_recorded_before_the_patch_keeps_its_plain_delegation_in_the_workflow(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow recorded before plain delegations got a step of their own replays without that step.
+
+    Faking `DBOS.patch_async` stands in for the code before the upgrade, which never asked the patch.
+    """
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    calls: list[str] = []
+    agent = Agent(
+        delegate_each(('worker',), calls),
+        name='subagents_plain_old',
+        deps_type=type(None),
+        capabilities=[SubAgents[None](agents=[SubAgent(worker(calls))], agent_folders=None), DBOSDurability[None]()],
+    )
+
+    @DBOS.workflow(name='subagents_plain_old')
+    async def workflow() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await workflow() == 'lead got: from the worker'
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert [step['function_name'] for step in steps] == ['subagents_plain_old__model.request'] * 2
+
+    # Recovered on the new code, DBOS finds a recorded request where the marker would go, so the run keeps its path.
+    monkeypatch.undo()
+    calls.clear()
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
+    assert await handle.get_result(polling_interval_sec=0.01) == 'lead got: from the worker'
+    assert calls == ['worker'], 'the recorded requests replay and the delegation runs in the workflow again'
+    steps = await dbos.list_workflow_steps_async(handle.workflow_id)
+    assert [step['function_name'] for step in steps] == ['subagents_plain_old__model.request'] * 2
+
+
+def _run_of(span: ReadableSpan) -> str:
+    """Which of `run_in_lockstep`'s runs a span is for, from the messages it records."""
+    attributes = span.attributes or {}
+    recorded = str(attributes.get('pydantic_ai.all_messages') or attributes.get('gen_ai.input.messages'))
+    [run] = [run for run in ('prompt-a', 'prompt-b') if run in recorded]
+    return run
+
+
+async def test_each_run_gets_its_own_tasks_and_spans_when_two_runs_are_advanced_from_one_workflow(dbos: DBOS) -> None:
+    """Two runs opened with `iter()` in one workflow and advanced in turn: a task's events reach the run that delegated
+    it, and each run's model request spans are under that run's own `invoke_agent` span."""
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    child = Agent(TestModel(call_tools=[], custom_output_text='findings for a'), name='researcher', description='R')
+    events = TaskEvents()
+    parent = Agent(
+        delegating_parent(background=False),
+        name='subagents_lockstep',
+        deps_type=str,
+        capabilities=[
+            SubAgents[str](agents=[SubAgent(child, name='researcher')]),
+            events,
+            Instrumentation(settings=InstrumentationSettings(tracer_provider=tracer_provider, include_content=True)),
+            DBOSDurability[str](),
+        ],
+    )
+
+    @DBOS.workflow(name='subagents_lockstep')
+    async def workflow() -> tuple[str, str]:
+        result_a, result_b = await run_in_lockstep(parent)
+        return result_a.output, result_b.output
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await workflow() == ('reported=True', 'reported=False')
+
+    assert {deps for deps, _ in events.seen} == {'A'}
+    assert {kind for _, kind in events.seen} == {'sub_agents.delegation_start', 'sub_agents.delegation_end'}
+    spans = exporter.get_finished_spans()
+    by_id = {span.context.span_id: span for span in spans if span.context is not None}
+    chats = [span for span in spans if span.name.startswith('chat ') and span.parent is not None]
+    parents = {
+        (_run_of(span), by_id[span.parent.span_id].name, _run_of(by_id[span.parent.span_id]))
+        for span in chats
+        if span.parent is not None
+    }
+    assert parents == {
+        ('prompt-a', 'invoke_agent subagents_lockstep', 'prompt-a'),
+        ('prompt-b', 'invoke_agent subagents_lockstep', 'prompt-b'),
+    }
 
 
 async def test_the_parents_managed_permissions_reach_a_durable_child_in_the_workflow(dbos: DBOS) -> None:
@@ -487,6 +652,7 @@ async def test_a_durable_delegate_passes_the_managed_layer_on_to_its_own_delegat
     toolset = SubAgentToolset[object](
         agents={'grandchild': SubAgent(grandchild)},
         forward_usage=True,
+        inherit_tools=False,
         shared_capabilities=[],
         event_stream_handler=None,
         tool_name='delegate_task',
