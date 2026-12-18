@@ -3372,6 +3372,98 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         assert 'async def demo_tool' in seen_descriptions[1]
         assert 'demo_tool' not in seen_tools[1]
 
+    @pytest.mark.moves_cache_prefix(reason="loading code mode moves the agent's tools behind `run_code`")
+    @pytest.mark.parametrize('grouped', [False, True], ids=['code_mode', 'group'])
+    async def test_deferred_code_mode_offers_run_code_only_once_loaded(self, grouped: bool) -> None:
+        """Until code mode is loaded, the agent's tools are offered and called as without it, and `run_code` isn't.
+
+        Not a VCR test: whether code mode is loaded is decided from history, not by the provider.
+        """
+        seen: list[list[str]] = []
+        calls = [
+            ToolCallPart('run_code', {'code': 'await add(a=1, b=2)'}),
+            ToolCallPart('add', {'a': 1, 'b': 2}),
+            ToolCallPart('load_capability', {'id': 'code'}),
+            ToolCallPart('run_code', {'code': 'await add(a=3, b=4)'}),
+        ]
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(sorted(tool.name for tool in info.function_tools))
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[step] if step < len(calls) else TextPart('done')])
+
+        code_mode: AbstractCapability[object] = (
+            CombinedCapability[object]([CodeMode[object]()], id='code', defer_loading=True)
+            if grouped
+            else CodeMode[object](id='code', defer_loading=True)
+        )
+        agent: Agent[object, str] = Agent(FunctionModel(model_fn), tools=[add], capabilities=[code_mode])
+        result = await agent.run('add')
+
+        assert seen == snapshot(
+            [
+                ['add', 'load_capability'],
+                ['add', 'load_capability'],
+                ['add', 'load_capability'],
+                ['load_capability', 'run_code'],
+                ['load_capability', 'run_code'],
+            ]
+        )
+        assert [
+            (part.tool_name, part.content)
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name != 'load_capability'
+        ] == snapshot(
+            [
+                (
+                    'run_code',
+                    "Unknown tool name: 'run_code'. Available tools: 'add', 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'code'.",
+                ),
+                ('add', 3),
+                ('run_code', 7),
+            ]
+        )
+
+    @pytest.mark.moves_cache_prefix(reason="loading code mode moves the agent's tools behind `run_code`")
+    @pytest.mark.parametrize('guarded', [False, True], ids=['code_mode', 'subclass'])
+    async def test_deferred_code_mode_subclass_overriding_its_wrapper_toolset_applies_it_before_the_load(
+        self, guarded: bool
+    ) -> None:
+        """Unlike `CodeMode`'s own wrapper, a subclass's override may restrict tools, so it applies before the load.
+
+        The agent's tools then stay behind `run_code`, which is hidden until the load. Not a VCR test: whether code
+        mode is loaded is decided from history, not by the provider.
+        """
+
+        class Guarded(CodeMode[object]):
+            def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object] | None:
+                return super().get_wrapper_toolset(toolset)
+
+        seen: list[list[str]] = []
+        calls = [
+            ToolCallPart('load_capability', {'id': 'code'}),
+            ToolCallPart('run_code', {'code': 'await add(a=1, b=2)'}),
+        ]
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(sorted(tool.name for tool in info.function_tools))
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[step] if step < len(calls) else TextPart('done')])
+
+        code_mode = (Guarded if guarded else CodeMode[object])(id='code', defer_loading=True)
+        agent: Agent[object, str] = Agent(FunctionModel(model_fn), tools=[add], capabilities=[code_mode])
+        await agent.run('add')
+
+        assert seen == (
+            snapshot([['load_capability'], ['load_capability', 'run_code'], ['load_capability', 'run_code']])
+            if guarded
+            else snapshot(
+                [['add', 'load_capability'], ['load_capability', 'run_code'], ['load_capability', 'run_code']]
+            )
+        )
+
     @staticmethod
     def _ping_agent(*codes: str) -> tuple[Agent[object, str], list[int]]:
         """An agent whose model sends one `run_code` call per snippet, then answers 'done'.

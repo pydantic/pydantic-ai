@@ -82,7 +82,7 @@ from pydantic_ai._utils import (
     now_utc,
 )
 from pydantic_ai._uuid import uuid7
-from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
+from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
 from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
@@ -775,17 +775,19 @@ class _AttemptBaseline:
             introduced_tool_names=set(parameters.introduced_tool_names),
             deferred_capability_ids=set(parameters.deferred_capability_ids),
             output_tools=[copy_tools(tool) for tool in parameters.output_tools],
-            instruction_parts=_copy_container(parameters.instruction_parts),
+            instruction_parts=_copy_instruction_parts(parameters.instruction_parts),
         )
 
 
 @dataclasses.dataclass
 class _StepRecording:
-    """The instructions and model settings changes the step recorded on its request, to record again for another model.
+    """The instructions and model settings changes the step recorded on its request, to record again for an attempt.
 
     An attempt at another model than the step's is sent the instructions and settings resolved for that model, so
     history records those instead: the changes recorded for the step's model are replaced by the ones recorded, the
-    same way, for the model serving the attempt. Whichever attempt is accepted, history holds what it was sent.
+    same way, for the model serving the attempt. An attempt a compaction is applied to records its instructions again
+    against the compacted messages (see `record_compacted`), since the compaction opens a new instruction window.
+    Whichever attempt is accepted, history holds what it was sent.
     """
 
     messages: list[_messages.ModelMessage]
@@ -823,6 +825,11 @@ class _StepRecording:
     """The thinking effort currently recorded, as `_record_model_settings_changes` resolves it."""
     rewrites_outside_prefix: bool
     """Whether the instructions were recorded for a model that reads dynamic rewrite-mode blocks outside the prefix."""
+    compacted: list[_messages.ModelMessage] | None = None
+    """The compacted messages the current attempt sends, which the instruction window is found in instead of `messages`.
+
+    A compaction ends the instruction window, so the request it's applied to opens a new one (see `record_compacted`).
+    """
 
     def record(
         self,
@@ -857,13 +864,10 @@ class _StepRecording:
             ]
         )
         if record_instructions:
-            for target, instructions in zip([*self.targets, *self.instruction_targets], self.instructions):
-                target.instructions = instructions
             self.resolved = resolved
             self.removed = removed
             self.rewrites_outside_prefix = rewrites_outside_prefix
-            self.sent = self._record_instructions(resolved)
-            self.instruction_records = [target.parts[start:] for target, start in zip(self.targets, self.starts)]
+            self._record_instructions()
         for target, tail in zip(self.targets, tails):
             target.parts = [*target.parts, *tail]
         if record_settings:
@@ -897,17 +901,42 @@ class _StepRecording:
             target.parts = target.parts[:start]
         return tails
 
-    def _record_instructions(
-        self, resolved: list[_messages.InstructionPart] | None
-    ) -> list[_messages.InstructionPart] | None:
-        """Record `resolved` as the step recorded its own, and render what's sent onto the instruction targets."""
+    def record_compacted(self, compacted: list[_messages.ModelMessage] | None) -> None:
+        """Record the instructions again with their window found in `compacted`, the messages an attempt sends.
+
+        A compaction applied to the attempt ends the instruction window, so the request opens a new one with the
+        current values, rather than being sent the old window's prefix and opening the new one only on the next
+        request. `None` records them against the step's own messages again, for an attempt whose compaction was
+        discarded. Only the prefix's records are replaced: the blocks delivered through history, loaded and below
+        `'operator'` authority, are stated on the compacted history by the compaction itself (see
+        `_keep_capability_loads`). Instruction parts a hook changed are left as it recorded them (see `parameters`).
+        """
+        if self.parameters is None or compacted is self.compacted:
+            return
+        self.compacted = compacted
+        tails = self._take_records([list(records) for records in self.instruction_records])
+        self._record_instructions()
+        for target, tail in zip(self.targets, tails):
+            target.parts = [*target.parts, *tail]
+
+    def _record_instructions(self) -> None:
+        """Record `resolved` as the step recorded its own, and render what's sent onto the instruction targets.
+
+        Expects the targets cut back to where the instruction changes start (see `_take_records`). Afterwards, `sent`
+        holds the instruction parts to send, and `instruction_records` what was recorded.
+        """
         assert self.parameters is not None
-        parameters = replace(self.parameters, instruction_parts=_request_instruction_parts(resolved, self.loaded_parts))
+        for target, instructions in zip([*self.targets, *self.instruction_targets], self.instructions):
+            target.instructions = instructions
+        messages = self.compacted if self.compacted is not None else self.messages
+        parameters = replace(
+            self.parameters, instruction_parts=_request_instruction_parts(self.resolved, self.loaded_parts)
+        )
         prefix_parts, _ = _split_loaded_instruction_parts(
             parameters, self.resolved_loaded_parts, self.loaded_capability_ids
         )
         sent = update_instruction_history(
-            self.messages,
+            messages,
             prefix_parts,
             self.targets,
             removed=self.removed,
@@ -918,8 +947,9 @@ class _StepRecording:
                 # As the step left the request when it resolved no instructions.
                 target.instructions = None
             else:
-                _apply_instruction_parts(target, sent, self.messages)
-        return sent
+                _apply_instruction_parts(target, sent, messages)
+        self.sent = sent
+        self.instruction_records = [target.parts[start:] for target, start in zip(self.targets, self.starts)]
 
 
 def _attempt_run_context(run_context: RunContext[DepsT], request_context: ModelRequestContext) -> RunContext[DepsT]:
@@ -960,6 +990,11 @@ def _copy_container(value: T) -> T:
         # A subclass, or a set, whose items are hashable and so not edited in place: a copy of the same type.
         return cast(T, copy(value))  # pyright: ignore[reportUnknownArgumentType]
     return value
+
+
+def _copy_instruction_parts(parts: list[_messages.InstructionPart] | None) -> list[_messages.InstructionPart] | None:
+    """Copies of `parts`, so a hook editing one in place for an attempt changes neither the recording nor another attempt."""
+    return None if parts is None else [copy(part) for part in parts]
 
 
 @dataclasses.dataclass
@@ -1130,6 +1165,8 @@ class _AttemptCompaction:
     """The record the compaction's usage was committed with, at the provider boundary."""
     size: tuple[_messages.ModelRequest, int] | None = None
     """The compacted size recorded on the compacted history's last request, removed if the attempt is discarded."""
+    recording: _StepRecording | None = None
+    """The step's instruction recording, recorded again for the compacted history while it's sent."""
 
     def commit(self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
         """Replace the run's history with the compacted one, now that a response to it is kept."""
@@ -1169,6 +1206,9 @@ class _AttemptCompaction:
             request_context._usage_response_ledger.rejected.append(self.billed)  # pyright: ignore[reportPrivateUsage]
         if self.size is not None:
             unmark_compacted_size(self.size[0])
+        if self.recording is not None:
+            # The next attempt starts from the step's own recording, as it does from the history before compacting.
+            self.recording.record_compacted(None)
         self.result = self.committed = self.sent = self.record = self.billed = self.error = self.size = None
 
     def restore(self, request_context: ModelRequestContext, prepared: _PreparedAttempt) -> None:
@@ -1178,6 +1218,24 @@ class _AttemptCompaction:
             request_context.messages = list(self.sent)
             # A reader of the hooked request, like a trajectory judge, sees the request this compaction sends.
             request_context._hooked_messages = list(self.sent)  # pyright: ignore[reportPrivateUsage]
+            self._record_instructions(request_context)
+
+    def _record_instructions(self, request_context: ModelRequestContext) -> None:
+        """Open the instruction window the compaction starts on the request it's sent, rather than the next one."""
+        recording = self.recording
+        parameters = request_context.model_request_parameters
+        # Instruction parts a `before_model_request` hook changed stay as it recorded them (see `record_compacted`), and
+        # ones a `prepare_model_request` hook changed for this attempt are sent as it left them. Either way the request
+        # stays in the window it was recorded in, so history holds what it was sent.
+        if (
+            recording is not None
+            and recording.parameters is not None
+            and parameters.instruction_parts == recording.sent
+        ):
+            recording.record_compacted(self.sent)
+            request_context.model_request_parameters = replace(
+                parameters, instruction_parts=_copy_instruction_parts(recording.sent)
+            )
 
     def raise_error(self) -> None:
         """Fail the attempt with the error compacting failed with, if it did."""
@@ -2584,6 +2642,7 @@ async def _get_lowered_instructions(
         authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
     await _add_gate_catalogs(ctx, run_context, parts, authorities, loaded_catalog_authorities, resolved, only)
+    await _add_lowered_catalog_entries(run_context, parts, authorities, only)
     return parts, authorities, gate_ids, loaded_catalog_authorities
 
 
@@ -2630,6 +2689,35 @@ async def _add_gate_catalogs(
                 )
             )
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
+
+
+async def _add_lowered_catalog_entries(
+    run_context: RunContext[DepsT],
+    parts: dict[str, list[_messages.InstructionPart]],
+    authorities: dict[str, _messages.Authority],
+    only: Collection[str] | None,
+) -> None:
+    """State each deferred capability below `'operator'` (its id and description) as a block of data at its authority.
+
+    The catalog in the instruction prefix leaves such a capability out, since its id and description are text a
+    lower authority wrote. With `only`, just those blocks are resolved, but the authorities are still added for all.
+    """
+    if (loader := _deferred_capability_loader(run_context)) is None:
+        return
+    await loader.catalog(run_context)
+    for capability_id, (description, authority) in loader.lowered_entries.items():
+        block_id = lowered_catalog_block_id(capability_id)
+        authorities[block_id] = authority
+        if only is not None and block_id not in only:
+            continue  # Not held back by a deferred group, so a hook's edits to it stand.
+        parts[block_id] = [
+            _messages.InstructionPart(
+                content=f'{capability_id}: {description}' if description else capability_id,
+                dynamic=True,
+                name='description',
+                id=_messages.InstructionId(_messages.CapabilityInstructionSource(block_id), name='description'),
+            )
+        ]
 
 
 def _split_loaded_instruction_parts(
@@ -2725,8 +2813,13 @@ async def _deferred_capability_catalog(run_context: RunContext[DepsT]) -> list[m
     Called after the instructions are rendered, which is when the loader resolves the catalog for the step, so both
     read the same resolution.
     """
-    loader = next((cap for cap in run_context.capabilities.values() if isinstance(cap, DeferredCapabilityLoader)), None)
+    loader = _deferred_capability_loader(run_context)
     return [] if loader is None else await loader.catalog(run_context)
+
+
+def _deferred_capability_loader(run_context: RunContext[DepsT]) -> DeferredCapabilityLoader[DepsT] | None:
+    """The run's deferred capability loader, if it has deferred capabilities."""
+    return next((cap for cap in run_context.capabilities.values() if isinstance(cap, DeferredCapabilityLoader)), None)
 
 
 def _run_may_add_deferred_tools(
@@ -5262,7 +5355,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         *,
         original_request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        """Apply `process_history` and `before_model_request`, and finalize the step's persistent state, inside the wrap.
+        """Apply every capability's `process_history`, then the `before_model_request` chain, inside the wrap.
+
+        Also finalizes the step's persistent state.
 
         This runs once per request step, so the history the processors write back is in place before any attempt
         compacts it. Everything that depends on which model serves the request runs per attempt, in `_prepare_attempt`.
@@ -5276,9 +5371,20 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # A load from code in `process_history` or `before_model_request` is recorded on the request being
             # prepared, below.
             with capability_load_window(run_context.pending_messages):
-                processed_context = await ctx.deps.root_capability._before_model_request_step(  # pyright: ignore[reportPrivateUsage]
-                    run_context, request_context
+                # Every capability processes the history before any `before_model_request` runs, so a processor
+                # sees persisted history, never what an earlier capability's hook added for this request only.
+                # The processors see the request as it stands: its model, settings and parameters.
+                history_context = replace(
+                    run_context,
+                    model=request_context.model,
+                    _model_id=request_context.model_id,
+                    model_settings=request_context.model_settings,
+                    model_request_parameters=request_context.model_request_parameters,
                 )
+                request_context = await ctx.deps.root_capability._process_history_step(  # pyright: ignore[reportPrivateUsage]
+                    history_context, request_context
+                )
+                processed_context = await ctx.deps.root_capability.before_model_request(run_context, request_context)
         finally:
             # Only the before-chain keeps the old write-back; wrap and after hooks get a request-only list.
             mirrored_messages.detach()
@@ -5729,7 +5835,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # them in place for one attempt doesn't change the next attempt's.
             request_context.model_request_parameters = withhold_unowned_toolset_ids(
                 replace(
-                    request_context.model_request_parameters, instruction_parts=_copy_container(recording.sent or [])
+                    request_context.model_request_parameters,
+                    instruction_parts=_copy_instruction_parts(recording.sent or []),
                 ),
                 resolved,
             )
@@ -5796,7 +5903,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self._serving_model = prepared.model
         self._serving_model_id = prepared.model_id or prepared.model.model_id
         self._serving_attempt = request_context.attempt
-        compaction = _AttemptCompaction()
+        compaction = _AttemptCompaction(recording=self._step_recording)
         await self._compact_attempt(ctx, run_context, request_context, prepared, compaction)
         if ctx.deps.compaction_only and compaction.error is None:
             # Nothing is sent, so the compaction is kept now. One that failed is the attempt's error, which the error
@@ -5805,7 +5912,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             raise _Compacted
         if compaction.error is None:
             compaction.restore(request_context, prepared)
-            await self._prepare_attempt(ctx, run_context, request_context, prepared)
+            try:
+                await self._prepare_attempt(ctx, run_context, request_context, prepared)
+            except BaseException:
+                # Like an attempt that fails once sent: history keeps nothing this unsent compaction recorded.
+                compaction.discard(request_context)
+                raise
         return request_context, attempt_model, compaction, prepared
 
     async def _prepare_attempt(
@@ -6097,7 +6209,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request to send; when no capability compacted, the attempt is left as it was, to fail with the overflow. When
         compacting failed, that's noted on the overflow, which is still what the attempt failed with.
         """
-        retry = _AttemptCompaction()
+        retry = _AttemptCompaction(recording=self._step_recording)
         await self._compact_attempt(ctx, run_context, request_context, prepared, retry, overflow=True)
         if retry.result is None:
             if retry.error is not None:
@@ -7624,8 +7736,9 @@ def _keep_loaded_state_across_response_compaction(
     """
     history = ctx.state.message_history
     index = latest_compaction_index(history)
-    # Only a response a run committed, which has its `run_id`: a history assembled by hand keeps what it records.
-    if index is None or not isinstance(response := history[index], _messages.ModelResponse) or response.run_id is None:
+    # Any compaction response, `run_id` or not: a UI adapter or a store that drops message metadata rebuilds history
+    # without it (#17183).
+    if index is None or not isinstance(history[index], _messages.ModelResponse):
         return delivered
     restored = keep_loaded_state(
         history[:index],
