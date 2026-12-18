@@ -666,7 +666,9 @@ def restate_state_hooks_dropped(
         again = _fresh(last, content=None if last.withdrawn else last.content)
         if _needs_statement(again, visible.values.statements.get(key), visible.parts.get(key), live=False):
             changes.append(again)
-    _state.record_on(targets, changes)
+    if changes:
+        for target in targets:
+            target.parts = placed(target.parts, changes)
 
 
 def record_state_after_compaction(

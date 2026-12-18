@@ -4029,7 +4029,12 @@ async def test_operator_state_is_its_own_part_before_the_users_text_and_renders_
     body = await case.body(second.all_messages())
     assert await case.body(reloaded) == body
     texts = [block.value for message in case.wire(body.messages) for block in message.blocks if block.kind == 'text']
-    assert texts.index('Two') > next(i for i, text in enumerate(texts) if 'pyai:context_diff' in text)
+    diff_at = next(i for i, text in enumerate(texts) if 'pyai:context_diff' in text)
+    if case.id == 'anthropic':
+        # Anthropic's adapter sends a request's system entries after its user content (`_system_entries_follow_user_turn`).
+        assert texts.index('Two') < diff_at
+    else:
+        assert texts.index('Two') > diff_at
     # A model with a system role gets a system message, which needs no announcement; a model without one gets a
     # `<system>` block, which the system prompt announces once, where there is one.
     announced = (json.dumps(body.system) + json.dumps(body.messages)).count('inside user turns')

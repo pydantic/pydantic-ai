@@ -848,7 +848,7 @@ agent = Agent(FunctionModel(model), deps_type=list[str], capabilities=[Shop()])
 basket = ['2 litres of semi-skimmed milk', 'a dozen free-range eggs', 'a loaf of sourdough bread']
 first = agent.run_sync('What is in my basket?', deps=basket)
 second = agent.run_sync('I added honey.', deps=[*basket, 'a jar of honey'], message_history=first.all_messages())
-content = sent[-1].content
+content = sent[-2].content
 assert not isinstance(content, str)
 print(''.join(item.content for item in content if isinstance(item, TextContent)))
 """
@@ -861,7 +861,7 @@ print(latest.text.splitlines()[-1] if latest.text else None)
 ```
 
 1. An item was removed, which this format doesn't describe, so the full value is sent instead.
-2. What the model is sent: the last part is the statement. State uses the capability's `authority`, which defaults to `'operator'`. `Shop` uses `'user'` because the user chooses the items.
+2. What the model is sent: the statement is the part right before the user's prompt. State uses the capability's `authority`, which defaults to `'operator'`. `Shop` uses `'user'` because the user chooses the items.
 3. Reads the latest statement of this kind back, as a `Basket`.
 
 _(This example is complete, it can be run "as is")_
