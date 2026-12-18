@@ -428,25 +428,6 @@ def _copy_message_refs(conn: sqlite3.Connection, seq: int, run_id: str, parent_s
     )
 
 
-_INLINE_HISTORY = "substr(messages, 1, 1) != '{'"
-"""Matches the snapshot rows written before messages were stored once, which hold the history's JSON list."""
-
-
-def _compact_snapshot(conn: sqlite3.Connection, seq: int, history: str) -> bool:
-    """Move snapshot `seq`'s inline `history` to stored messages; whether it did."""
-    try:
-        messages = _OBJECT_LIST_ADAPTER.validate_json(history)
-    except ValidationError:
-        _logger.warning('Skipping snapshot %d, whose history is not a JSON list', seq)
-        return False
-    _store_messages(conn, seq, messages)
-    conn.execute(
-        'UPDATE snapshots SET messages = ? WHERE seq = ?',
-        (json.dumps(_StoredMessages(stored_messages=len(messages))), seq),
-    )
-    return True
-
-
 _INLINE_INSTRUCTIONS = (
     "json_extract(message, '$.kind') = 'request' AND json_type(message, '$.instructions') = 'text' "
     f"AND length(CAST(json_extract(message, '$.instructions') AS BLOB)) >= {INSTRUCTIONS_THRESHOLD_BYTES}"
@@ -516,6 +497,25 @@ def _share_prefix(conn: sqlite3.Connection, seq: int, run_id: str, parent_seq: i
             '(SELECT prefix_len FROM snapshots WHERE seq = ? AND base_seq IS NOT NULL)',
             (complete[1], complete[1]),
         )
+
+
+_INLINE_HISTORY = "substr(messages, 1, 1) != '{'"
+"""Matches the snapshot rows written before messages were stored once, which hold the history's JSON list."""
+
+
+def _compact_snapshot(conn: sqlite3.Connection, seq: int, history: str) -> bool:
+    """Move snapshot `seq`'s inline `history` to stored messages; whether it did."""
+    try:
+        messages = _OBJECT_LIST_ADAPTER.validate_json(history)
+    except ValidationError:
+        _logger.warning('Skipping snapshot %d, whose history is not a JSON list', seq)
+        return False
+    _store_messages(conn, seq, messages)
+    conn.execute(
+        'UPDATE snapshots SET messages = ? WHERE seq = ?',
+        (json.dumps(_StoredMessages(stored_messages=len(messages))), seq),
+    )
+    return True
 
 
 @contextmanager
