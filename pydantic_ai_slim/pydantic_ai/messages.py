@@ -7778,10 +7778,10 @@ def sanitize_messages(
       again, for example. A request holding an [on-demand capability](../capabilities/on-demand.md)'s load is
       marked there instead, so the next request states the capability's current instructions on it again, where
       server-held history states them. Responses with load calls are marked too, so a run can distinguish
-      those calls from server history when enforcing a revocation. A message naming tools, such as a response with a
-      tool call or a request revealing tools, is marked there too, so an agent run doesn't take the tools it names for
-      ones the model was given, and never records the removal of one, telling the model it's
-      [no longer available](../tools-advanced.md#mid-run-tool-removals), on the client's word.
+      those calls from server history when enforcing a revocation. A request revealing tools is marked there too, so an
+      agent run doesn't take the tools it reveals for ones the model was given, which would have it record the removal
+      of one, telling the model it's [no longer available](../tools-advanced.md#mid-run-tool-removals), on the
+      client's word, and a client's reveal doesn't bring back a tool the server withdrew.
     - [`ToolCallPart`][pydantic_ai.messages.ToolCallPart]s at the end of the history that aren't in
       `resolved_tool_call_ids`. An unresolved tool call at the end of client-supplied history doesn't
       correspond to a paused agent run and shouldn't be executed.
@@ -8136,29 +8136,27 @@ metadata, so server-held history never carries it and is never rewritten.
 
 
 _CLIENT_TOOL_EVIDENCE_KEY = 'client_tool_evidence'
-"""Marks a message from untrusted history that names tools, in the reserved namespace.
+"""Marks a request from untrusted history that reveals tools, in the reserved namespace.
 
-That's a response with a tool call or a native tool search result, or a request with a tool result or a
-`ToolAvailabilityDeltaPart` revealing tools. A run takes a tool that history shows the model calling or having revealed
-for one the model was given, and records its removal if it no longer offers it, telling the model in the system voice.
-A client can write such a message for any name, so a run doesn't count the tools a marked message names (see
-`_names_client_tools`). Only [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] sets it, after dropping the
-client's own reserved metadata, so server-held history never carries it, and a run restarted from a history that
-stored the client's messages counts the same tools.
+That's a request with a `ToolAvailabilityDeltaPart` whose `tools_added` names tools. A run takes a tool such a reveal
+names for one the model was given, and a reveal lifts an earlier withdrawal of the tool. A client can write one for
+any name, so a run doesn't count the tools a marked request reveals, and a marked reveal doesn't bring a withdrawn
+tool back (see `_names_client_tools`). The client's own tool calls and results aren't marked: a run counts a tool the
+history shows the model calling as one it was given, whoever wrote the history. Only
+[`sanitize_messages`][pydantic_ai.messages.sanitize_messages] sets it, after dropping the client's own reserved
+metadata, so server-held history never carries it, and a run restarted from a history that stored the client's
+messages counts the same tools.
 """
 
 
 def _sanitized_request_metadata(
     request: ModelRequest, parts: Sequence[ModelRequestPart], stripped: list[ModelMessage]
 ) -> dict[str, Any] | None:
-    """The metadata of an untrusted request keeping `parts`: without the reserved key, marked if it holds a load or names tools."""
+    """The metadata of an untrusted request keeping `parts`: without the reserved key, marked if it holds a load or reveals tools."""
     marks: dict[str, Any] = {}
     if any(isinstance(part, (LoadCapabilityReturnPart, CapabilityLoadDeltaPart)) for part in parts):
         marks[_UNSTATED_LOADS_KEY] = True
-    if any(
-        isinstance(part, ToolReturnPart) or (isinstance(part, ToolAvailabilityDeltaPart) and part.tools_added)
-        for part in parts
-    ):
+    if any(isinstance(part, ToolAvailabilityDeltaPart) and part.tools_added for part in parts):
         marks[_CLIENT_TOOL_EVIDENCE_KEY] = True
     return _with_framework_marks(_without_reserved_metadata(request, stripped), marks)
 
@@ -8166,17 +8164,13 @@ def _sanitized_request_metadata(
 def _sanitized_response_metadata(
     response: ModelResponse, parts: Sequence[ModelResponsePart], stripped: list[ModelMessage]
 ) -> dict[str, Any] | None:
-    """The metadata of an untrusted response keeping `parts`: without the reserved key, marked if it holds a load call or names tools."""
+    """The metadata of an untrusted response keeping `parts`: without the reserved key, marked if it holds a load call."""
     return _with_response_marks(_without_reserved_metadata(response, stripped), parts)
 
 
 def _with_response_marks(metadata: dict[str, Any] | None, parts: Sequence[ModelResponsePart]) -> dict[str, Any] | None:
-    """`metadata`, which has no reserved key, marked if `parts` hold a load call or name tools."""
-    marks: dict[str, Any] = {}
-    if any(isinstance(part, LoadCapabilityCallPart) for part in parts):
-        marks[_UNSTATED_LOADS_KEY] = True
-    if any(isinstance(part, (ToolCallPart, NativeToolSearchReturnPart)) for part in parts):
-        marks[_CLIENT_TOOL_EVIDENCE_KEY] = True
+    """`metadata`, which has no reserved key, marked if `parts` hold a load call."""
+    marks = {_UNSTATED_LOADS_KEY: True} if any(isinstance(part, LoadCapabilityCallPart) for part in parts) else {}
     return _with_framework_marks(metadata, marks)
 
 
@@ -8186,7 +8180,7 @@ def _with_framework_marks(metadata: dict[str, Any] | None, marks: dict[str, Any]
 
 
 def _names_client_tools(message: ModelMessage) -> bool:
-    """Whether `message` came from untrusted history and names tools. See `_CLIENT_TOOL_EVIDENCE_KEY`."""
+    """Whether `message` came from untrusted history and reveals tools. See `_CLIENT_TOOL_EVIDENCE_KEY`."""
     namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
     return _utils.is_str_dict(namespace) and namespace.get(_CLIENT_TOOL_EVIDENCE_KEY) is True
 
