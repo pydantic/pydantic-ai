@@ -272,7 +272,9 @@ class GoogleImageGenerationModel(ImageGenerationModel):
             raise google_credential_error(
                 self.model_name,
                 e,
-                permanent=isinstance(e, GoogleAuthRefreshError) and not e.retryable,  # pyright: ignore[reportUnknownMemberType]
+                permanent=isinstance(e, GoogleAuthRefreshError)
+                and not e.retryable  # pyright: ignore[reportUnknownMemberType]
+                and not isinstance(e.__cause__, GoogleAuthTransportError),
             ) from e
 
         return self._map_response(prompt, response)

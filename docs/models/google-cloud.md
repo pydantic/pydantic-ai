@@ -37,11 +37,14 @@ Whichever way you authenticate, you'll need to have the Vertex AI API (now brand
 
 When Pydantic AI refreshes expired Google credentials for a request and the refresh fails, the request raises a
 [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] subclass instead of google-auth's own error, so a configured
-[fallback model](overview.md#fallback-model) takes over by default. A transport failure reaching the token endpoint, or a
-refresh failure google-auth marks retryable, raises [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError]:
+[fallback model](overview.md#fallback-model) takes over by default. A transport failure reaching the token endpoint, a
+refresh failure google-auth marks retryable, or a refresh failure caused by a transport failure — as Compute Engine
+credentials surface a metadata-server outage — raises [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError]:
 waiting may fix it, so transient-error retries apply. Any other refresh failure — a revoked or expired refresh token, a
 missing token file, a credential executable that exits non-zero — is permanent and raises
 [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError], which transient-error retries do not retry.
+Impersonated credentials raise unflagged refresh failures for every non-200 response from the IAM endpoint, including 429
+and 5xx responses, so those take the permanent path too, even though waiting might fix them.
 Either way the message is fixed and names only the google-auth error type: the original error is its `__cause__`, not
 part of the message, since it can hold the token endpoint's response data.
 

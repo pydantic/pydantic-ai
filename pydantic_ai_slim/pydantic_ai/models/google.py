@@ -487,7 +487,9 @@ def _map_api_error(
         return _model_errors.google_credential_error(
             model_name,
             e,
-            permanent=isinstance(e, GoogleAuthRefreshError) and not e.retryable,  # pyright: ignore[reportUnknownMemberType]
+            permanent=isinstance(e, GoogleAuthRefreshError)
+            and not e.retryable  # pyright: ignore[reportUnknownMemberType]
+            and not isinstance(e.__cause__, GoogleAuthTransportError),
         )
     if (status_code := e.code) >= 400:
         headers = dict(e.response.headers) if e.response is not None else None  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]

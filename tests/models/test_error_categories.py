@@ -3322,6 +3322,17 @@ _GOOGLE_PERMANENT_REFRESH: set[type[ModelAPIError]] = {ModelRequestRejectedError
 """A permanent credential failure is a rejected authentication, with no HTTP status."""
 
 
+def _google_refresh_from_transport() -> GoogleAuthRefreshError:
+    """A `RefreshError` wrapping a transport failure as its cause, as Compute Engine credentials raise it."""
+    try:
+        raise GoogleAuthTransportError('metadata server unreachable')
+    except GoogleAuthTransportError as transport_error:
+        try:
+            raise GoogleAuthRefreshError(transport_error) from transport_error
+        except GoogleAuthRefreshError as refresh_error:
+            return refresh_error
+
+
 @pytest.mark.parametrize(
     ('make_error', 'categories'),
     [
@@ -3334,6 +3345,11 @@ _GOOGLE_PERMANENT_REFRESH: set[type[ModelAPIError]] = {ModelRequestRejectedError
             lambda: GoogleAuthRefreshError('token endpoint unreachable', retryable=True),
             {ModelConnectionError},
             id='refresh-retryable',
+        ),
+        pytest.param(
+            _google_refresh_from_transport,
+            {ModelConnectionError},
+            id='refresh-from-transport',
         ),
         pytest.param(
             lambda: GoogleAuthRefreshError('missing token file'),

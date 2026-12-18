@@ -2224,6 +2224,7 @@ async def test_google_image_generation_transport_error(
     [
         pytest.param('transport', ModelConnectionError, id='transport'),
         pytest.param('refresh-retryable', ModelConnectionError, id='refresh-retryable'),
+        pytest.param('refresh-from-transport', ModelConnectionError, id='refresh-from-transport'),
         pytest.param('refresh', ModelAuthenticationError, id='refresh'),
         pytest.param('reauth', ModelAuthenticationError, id='reauth'),
     ],
@@ -2243,6 +2244,15 @@ async def test_google_image_generation_credential_refresh_error_is_wrapped(
         refresh_error = GoogleAuthTransportError('token endpoint unreachable')
     elif error_kind == 'refresh-retryable':
         refresh_error = GoogleAuthRefreshError('token endpoint unreachable', retryable=True)
+    elif error_kind == 'refresh-from-transport':
+        # As Compute Engine credentials raise it: a `RefreshError` caused by a `TransportError`, unflagged.
+        try:
+            raise GoogleAuthTransportError('metadata server unreachable')
+        except GoogleAuthTransportError as transport_error:
+            try:
+                raise GoogleAuthRefreshError(transport_error) from transport_error
+            except GoogleAuthRefreshError as caught_refresh_error:
+                refresh_error = caught_refresh_error
     elif error_kind == 'reauth':
         refresh_error = GoogleAuthReauthFailError('run `gcloud auth application-default login`')
     else:

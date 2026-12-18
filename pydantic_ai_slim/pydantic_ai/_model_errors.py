@@ -536,10 +536,12 @@ def google_credential_error(model_name: str, error: Exception, *, permanent: boo
     endpoint's response data or a credential executable's output, so it's only on `__cause__`.
 
     The caller classifies with `isinstance` against google-auth's types, which this module needn't import:
-    a transport failure, or a `RefreshError` google-auth marks `retryable` (its token-endpoint client sets
-    that from the status and body), is a `ModelConnectionError`, which waiting may fix. A permanent
-    `RefreshError` — a revoked refresh token, a missing token file — is a `ModelAuthenticationError`,
-    which `FallbackModel` still falls back on but transient-error retries do not retry.
+    a transport failure, a `RefreshError` google-auth marks `retryable` (its token-endpoint client sets
+    that from the status and body), or a `RefreshError` caused by a transport failure (Compute Engine
+    credentials wrap a metadata-server outage that way, without marking it retryable), is a
+    `ModelConnectionError`, which waiting may fix. Any other `RefreshError` — a revoked refresh token, a
+    missing token file, an unflagged IAM impersonation failure — is a `ModelAuthenticationError`, which
+    `FallbackModel` still falls back on but transient-error retries do not retry.
     """
     message = f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
     if permanent:
