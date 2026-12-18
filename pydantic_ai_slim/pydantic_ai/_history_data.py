@@ -306,7 +306,9 @@ def _group(
         assert isinstance(part, UserPromptPart)
         omitted = ', '.join(_file_kind(item) for item in _files(part))
         alone = _finished(tag, step, role, text, {**attributes, 'omitted': omitted}, part_max_chars)
-    return _Group([element, *files], alone, asks=isinstance(part, UserPromptPart | DataCapabilityPart))
+    # A user prompt a `describe` relabeled, such as a harness delivery an earlier version stored as one, asks nothing.
+    asks = (isinstance(part, UserPromptPart) and role == 'user') or isinstance(part, DataCapabilityPart)
+    return _Group([element, *files], alone, asks=asks)
 
 
 def _finished(
