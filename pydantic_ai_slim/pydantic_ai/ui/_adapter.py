@@ -64,6 +64,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     ToolUIVisibility,
     UserPromptPart,
+    _compaction_without_reserved_metadata,  # pyright: ignore[reportPrivateUsage]
     _dangling_tool_calls_by_response,  # pyright: ignore[reportPrivateUsage]
     _drop_compaction_parts,  # pyright: ignore[reportPrivateUsage]
     _is_request_compaction_part,  # pyright: ignore[reportPrivateUsage]
@@ -304,7 +305,9 @@ def compaction_payload(part: CompactionPart, *, canonical_system: str | None = N
     [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], which strips the stamp.
     `canonical_system` is the response's, from `part_canonical_system`. `encrypted_content` travels in
     `provider_details`, which mirrors it, and loads back into the field.
+    The reserved `__pydantic_ai__` key of `metadata` is server-only state, so it's left out.
     """
+    part = _compaction_without_reserved_metadata(part)
     # TODO(v3): add `encrypted_content` when `provider_details` stops mirroring it.
     return {
         key: value

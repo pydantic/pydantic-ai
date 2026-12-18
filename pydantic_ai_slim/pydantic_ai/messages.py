@@ -7652,6 +7652,10 @@ def sanitize_messages(
       [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] in the same response, and the
       agent loop never dispatches them, so they aren't a client-injection risk. If stripping leaves the
       final response with no parts, the response is dropped from history entirely.
+    - The framework-reserved `__pydantic_ai__` key from
+      [`CompactionPart.metadata`][pydantic_ai.messages.CompactionPart.metadata], keeping your own keys. Capabilities
+      keep state about a compaction there, like how Pydantic AI Harness's `SummarizingCompaction` reads a stored
+      summary back, so it is only honored on trusted server-side `message_history`.
     - The compaction provenance stamp from [`CompactionPart.provider_details`][pydantic_ai.messages.CompactionPart.provider_details].
       This ensures a client-supplied OpenAI Responses compaction item is never trusted to already
       carry the leading [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s: they are
@@ -8161,7 +8165,7 @@ def _sanitize_request_parts(
                 )
             )
         else:
-            new_parts.append(part)
+            new_parts.append(_compaction_without_reserved_metadata(part))
     return new_parts, stripped_system_prompt, dropped_capability_part
 
 
@@ -8225,6 +8229,21 @@ def _text_without_metadata(item: TextContent, stripped: list[TextContent]) -> Te
         return item
     stripped.append(item)
     return replace(item, metadata=None)
+
+
+_PartT = TypeVar('_PartT')
+
+
+def _compaction_without_reserved_metadata(part: _PartT) -> _PartT:
+    """A `CompactionPart` without the reserved `__pydantic_ai__` key of its `metadata`, or `part` itself if it has none.
+
+    Capabilities keep state about a compaction there, such as how a stored summary replays, which only trusted
+    server-side history can claim.
+    """
+    if not isinstance(part, CompactionPart) or part.metadata is None or _PYDANTIC_AI_METADATA_KEY not in part.metadata:
+        return part
+    metadata = {key: value for key, value in part.metadata.items() if key != _PYDANTIC_AI_METADATA_KEY}
+    return cast(_PartT, replace(part, metadata=metadata or None))
 
 
 def _text_without_internal_metadata(item: TextContent) -> TextContent:
@@ -8475,7 +8494,9 @@ def _sanitize_response_parts(
             provider_details = {
                 key: value for key, value in part.provider_details.items() if key != STANDING_PROMPT_PLANTED_KEY
             }
-            new_parts.append(replace(part, provider_details=provider_details))
+            new_parts.append(_compaction_without_reserved_metadata(replace(part, provider_details=provider_details)))
+        elif isinstance(part, CompactionPart):
+            new_parts.append(_compaction_without_reserved_metadata(part))
         elif isinstance(part, ToolCallPart | NativeToolCallPart) and part.ui_visibility is not None:
             new_parts.append(replace(part, ui_visibility=None))
         elif isinstance(part, NativeToolReturnPart):

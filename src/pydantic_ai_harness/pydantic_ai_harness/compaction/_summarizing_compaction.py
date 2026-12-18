@@ -104,6 +104,12 @@ from pydantic_ai_harness.compaction._shared import (
     split_legacy_memory,
     tool_pair_boundaries,
 )
+from pydantic_ai_harness.compaction._stored_summaries import (
+    compaction_floor,
+    history_to_compact,
+    record_compaction,
+    sent_history,
+)
 from pydantic_ai_harness.compaction._summary import (
     SUMMARY_PREFIX,
     WrittenSummary,
@@ -841,6 +847,19 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             tokenizer=self.tokenizer,
         )
 
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Send a history that kept the messages an earlier summary replaced as the history that summary left.
+
+        A history loaded from a `ConversationStore` keeps them (see `effective_history`). Only this request is sent
+        the shorter history, so `CompactionThreshold` measures it and a compaction is made from it, while the run's
+        history keeps every message and a store isn't given copies of ones it has.
+        """
+        if (view := sent_history(ctx.messages, request_context.messages)) is not None:
+            request_context.messages = view
+        return request_context
+
     async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         messages = request.messages
         if declines_for_request_limit(ctx, self.strategy_id, request, self.tokenizer):
@@ -871,7 +890,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
 
     async def _summarized(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         """The history with its older messages summarized, or `None` when there's nothing to summarize."""
-        messages = request.messages
+        messages = history_to_compact(request.messages)
         cutoff = self._cutoff(messages)
         if cutoff is None:
             return None
@@ -928,7 +947,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         part = summary_message.parts[0]
         assert isinstance(part, CompactionPart)
         usage = None if isinstance(written, str) else written.usage
-        return handler_result(self.strategy_id, request, result, part, usage=usage)
+        result, part = record_compaction(messages, result, part, ctx.messages)
+        return handler_result(self.strategy_id, replace(request, messages=messages), result, part, usage=usage)
 
     def _cutoff(self, messages: list[ModelMessage]) -> int | None:
         """Where the messages to summarize end, or `None` when there's nothing to summarize."""
@@ -939,7 +959,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         if (latest := latest_compaction(messages)) is not None:
             # Every model is sent the history from the latest compaction on, so the new summary has to come after the
             # earlier one: it summarizes it too, and the messages after it up to the cutoff.
-            cutoff = safe_cutoff_from(messages, max(cutoff, latest[0] + 1))
+            cutoff = safe_cutoff_from(messages, max(cutoff, latest[0] + 1, compaction_floor(messages)))
             if leaves_out_workspace(messages, cutoff):
                 # The next run finds its workspace in the latest response, which can't be summarized away.
                 return None
