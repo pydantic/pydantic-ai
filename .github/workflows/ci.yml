@@ -1134,6 +1134,9 @@ jobs:
                 --shards 2 --output "test-durations/$python-lowest-versions.json")
             fi
           done
+          for leg in 3.11-durable-exec-locked 3.12-durable-exec-locked 3.12-durable-exec-lowest; do
+            baselines+=(--prefix "test-durations-$leg-" --shards 2 --output "test-durations/$leg.json")
+          done
           python3 .github/scripts/shard_durations.py fetch "${baselines[@]}"
 
       # Only a baseline no API failure emptied, so a failure never outlives the run that hit it. A
@@ -1160,11 +1163,12 @@ jobs:
   # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
   # the last jobs to finish, so it gets four shards to the other versions' two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
-  # three shards on 3.11 and one shard on every other version.
+  # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
+  # 20 and up to 23 minutes, the slowest of such a pull request.
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || 2
       }})
     needs: [classify, test-durations-baseline]
     if: >-
@@ -1178,16 +1182,16 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1]' || '[1, 2]') }}
+        shard: [1, 2]
         # 3.11 and 3.14 collect coverage and 3.13 enforces the per-test budget, so a pull request skips
         # 3.12, and 3.15 unless it changes only `pydantic-ai-harness`: the `test` job runs the newest
-        # Python on a pull request, but not for that route, where this one-shard leg is the only 3.15
+        # Python on a pull request, but not for that route, where this leg is the only 3.15
         # run of `tests/harness` and `tests/pax`. The merge queue runs every version here, as does a
         # `main` push that doesn't reuse its results (see the `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 2}, {"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
@@ -1201,7 +1205,7 @@ jobs:
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
+      SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || 2 }}
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
@@ -1450,8 +1454,12 @@ jobs:
   # Each Python and resolution runs as two legs, one per `suite`, so neither suite's time counts
   # against the other's `timeout-minutes` (#14423).
   test-durable-exec:
-    name: test ${{ matrix.suite }} on ${{ matrix.python-version }} (${{ matrix.resolution }})
-    needs: classify
+    name: >-
+      test ${{ matrix.suite }} on ${{ matrix.python-version }} (${{ matrix.resolution }}${{
+        matrix.suite == 'durable-exec' && (matrix.python-version == '3.12' || matrix.python-version == '3.11' && matrix.resolution == 'locked')
+        && format(', shard {0}/2', matrix.shard) || ''
+      }})
+    needs: [classify, test-durations-baseline]
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
       && needs.classify.outputs.reuse != 'true'
@@ -1467,6 +1475,10 @@ jobs:
         resolution: [locked, lowest]
         # `durable-exec` runs `tests/durable_exec`; `harness-temporal` runs the harness `temporal` tests.
         suite: [durable-exec, harness-temporal]
+        # The `durable-exec` legs that collect coverage on 3.11 and 3.12 pay for the legacy tracer, which
+        # put them at the job's timeout on slow runners (#18577), so each runs in two shards (see `SPLITS`).
+        # Every other leg runs whole, as shard 1.
+        shard: [1, 2]
         # A `pydantic-ai-harness`-only change runs no `durable-exec` leg but the 3.15 one below.
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         # A pull request runs only the Python and resolution pairs whose legs carry a check: the pairs
@@ -1489,6 +1501,15 @@ jobs:
             resolution: lowest
           - harness_only: "true"
             suite: durable-exec
+          - shard: 2
+            suite: harness-temporal
+          - shard: 2
+            python-version: "3.11"
+            resolution: lowest
+          - shard: 2
+            python-version: "3.13"
+          - shard: 2
+            python-version: "3.14"
         # 3.15 runs the `locked` legs only: `lowest` installs our declared minimums, and 13 of them
         # have no 3.15 wheel (pydantic-core 2.41, numpy 2.3, tiktoken 0.12, ...), so the leg would
         # compile them from source past this job's timeout.
@@ -1507,6 +1528,10 @@ jobs:
           matrix.python-version == '3.12'
           || ((matrix.python-version == '3.11' || matrix.python-version == '3.14') && matrix.resolution == 'locked')
         }}
+      SHARD: ${{ matrix.shard }}
+      SPLITS: ${{ matrix.suite == 'durable-exec' && (matrix.python-version == '3.12' || matrix.python-version == '3.11' && matrix.resolution == 'locked') && 2 || 1 }}
+      DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-durable-exec-${{ matrix.resolution }}-
+      DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-durable-exec-${{ matrix.resolution }}.json
       # Blocking detection already runs in the Python 3.13 slim, evals, and standard jobs.
       BLOCKBUSTER_ENABLED: false
       # The one leg that runs the Render local runtime tests (see that step).
@@ -1641,6 +1666,12 @@ jobs:
         env:
           COVERAGE_PROCESS_START: ""
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.SPLITS == '2'
+        with:
+          name: test-durations-baseline
+          path: ${{ runner.temp }}/test-durations-baseline
+
       # `--all-extras` matches the all-extras matrix cell these tests used to run in, so
       # the module-level `try_import` skip-gating (logfire, mcp, openai, anthropic, ...)
       # behaves identically and coverage combination stays complete. The lowest leg was
@@ -1649,6 +1680,7 @@ jobs:
       # 2.6 GB of a 3.2 GB install, and no test here imports it. A slow download of them has
       # run this job past `timeout-minutes` (#12625). Keep every `uv` call in this job on the
       # same extras, so none of them syncs it back in.
+      # A sharded leg runs its share of the `tests/durable_exec` modules, split as in `test-all-extras`.
       - name: run tests
         shell: bash
         run: |
@@ -1670,8 +1702,15 @@ jobs:
           # manifest freshness test, on the leg that sets `DURABLE_EXEC_MANIFEST_FRESHNESS`: the
           # manifest also walks the Harness engines, so a harness change can leave it stale.
           elif [[ "$HARNESS_ONLY" != "true" ]]; then
+            shard_args=()
+            if (( SPLITS > 1 )); then
+              uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
+                --shards "$SPLITS" --shard "$SHARD" --path tests/durable_exec > "$RUNNER_TEMP/shard-args.txt"
+              mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
+              shard_args+=(--store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json")
+            fi
             uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
-              "${runner[@]}" --durations=20 -n logical --dist=loadgroup tests/durable_exec
+              "${runner[@]}" --durations=20 -n logical --dist=loadgroup "${shard_args[@]}" tests/durable_exec
           elif [[ "$DURABLE_EXEC_MANIFEST_FRESHNESS" == "true" ]]; then
             uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
               "${runner[@]}" tests/durable_exec/test_durable_exec_contract_manifest.py
@@ -1679,8 +1718,18 @@ jobs:
         env:
           SUITE: ${{ matrix.suite }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
-          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-${{ matrix.suite }}-${{ matrix.resolution }}
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-${{ matrix.suite }}-${{ matrix.resolution }}-${{ matrix.shard }}
           HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
+
+      # Only `main` push runs are ever read back as the baseline (`shard_durations.py fetch`).
+      - name: store test durations
+        if: ${{ !cancelled() && github.event_name == 'push' && env.SPLITS == '2' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.DURATIONS_PREFIX }}${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-durations.json
+          if-no-files-found: ignore
+          retention-days: 30
 
       # The engine creates `~/.embedded-postgres-go` only when it downloads its bundled PostgreSQL.
       - name: check that the embedded Hatchet engine downloaded no PostgreSQL
@@ -1715,23 +1764,21 @@ jobs:
           uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }}
           coverage combine
         env:
-          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-${{ matrix.suite }}-${{ matrix.resolution }}
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-${{ matrix.suite }}-${{ matrix.resolution }}-${{ matrix.shard }}
 
       - name: store coverage files
         if: env.COLLECT_COVERAGE == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-${{ matrix.python-version }}-${{ matrix.suite }}-${{ matrix.resolution }}
+          name: coverage-${{ matrix.python-version }}-${{ matrix.suite }}-${{ matrix.resolution }}-${{ matrix.shard }}
           path: .coverage
           include-hidden-files: true
 
   # The harness declares minimum bounds for its own dependencies, so a `pydantic-ai-harness`-only
-  # change still proves them here, running just `tests/harness` and `tests/pax` in one shard.
+  # change still proves them here, running just `tests/harness` and `tests/pax`, in two shards like
+  # the full suite: as one shard, the 3.14 leg took a median 19.5 and up to 24 minutes of its 30.
   test-lowest-versions:
-    name: >-
-      test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/${{
-        needs.classify.outputs.harness_only == 'true' && 1 || 2
-      }})
+    name: test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/2)
     needs: [classify, test-durations-baseline]
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
@@ -1745,7 +1792,7 @@ jobs:
       matrix:
         # No 3.15: our declared minimums (pydantic-core 2.41, numpy 2.3, tiktoken 0.12, ...) have no 3.15 wheels.
         python-version: ["3.11", "3.12", "3.13", "3.14"]
-        shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1]' || '[1, 2]') }}
+        shard: [1, 2]
         # A pull request runs only 3.14, the version that collects coverage (see the `test` job's
         # matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
@@ -1769,7 +1816,7 @@ jobs:
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-lowest-versions.json
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: ${{ needs.classify.outputs.harness_only == 'true' && 1 || 2 }}
+      SPLITS: 2
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2089,12 +2136,12 @@ jobs:
 
   # `WindowsWorkspaceBackend` and the PowerShell side of the harness's file and shell tools run only on
   # Windows, and every other test job runs on Linux. Their coverage joins the rest in the `coverage` job.
+  # It also runs the one test that reads a real Windows ACL, which a change to Pax alone must not skip.
   test-windows-workspace:
-    name: test Windows workspace
+    name: test Windows workspace and Pax managed settings
     needs: classify
     if: >-
-      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
-      && needs.classify.outputs.reuse != 'true'
+      needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -2123,7 +2170,7 @@ jobs:
       - run: uv sync --only-dev
 
       - name: run tests
-        run: uv run --package pydantic-ai-pax coverage run -m pytest tests/test_windows_workspace.py tests/harness/coder/test_windows.py
+        run: uv run --package pydantic-ai-pax coverage run -m pytest tests/test_windows_workspace.py tests/harness/coder/test_windows.py tests/pax/test_managed_settings.py::test_the_windows_api_reads_the_owner_and_entries_of_a_real_file tests/pax/test_managed_settings.py::test_a_junction_to_the_managed_folder_is_not_locked_down
 
       # The remote-sandbox fakes run commands as POSIX processes on the host, so their suites must skip here.
       - name: run sandbox backend tests
@@ -2160,7 +2207,7 @@ jobs:
   # The workspace locks FastMCP 4 / MCP SDK v2; `[mcp]` still allows FastMCP 3 (MCP SDK v1), so the
   # tests whose behavior depends on the generation run here on its floor and on its newest release.
   test-fastmcp-3:
-    name: test FastMCP 3 compatibility (${{ matrix.fastmcp.name }})
+    name: test FastMCP 3 compatibility (${{ matrix.fastmcp.name }}, ${{ matrix.tests }})
     needs: classify
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
@@ -2181,6 +2228,17 @@ jobs:
           - name: latest
             spec: ">=3,<4"
             skip: ""
+        # The MCP modules, the Temporal ones under `tests/durable_exec`, and the rest of
+        # `tests/durable_exec` each get a leg: together, under the 3.13 coverage tracer, they put one
+        # leg at its timeout on slow runners (#18577). A `pydantic-ai-harness`-only change runs only
+        # harness modules, which are all in the `mcp` leg.
+        tests: [mcp, temporal, durable-exec]
+        harness_only: ["${{ needs.classify.outputs.harness_only }}"]
+        exclude:
+          - harness_only: "true"
+            tests: temporal
+          - harness_only: "true"
+            tests: durable-exec
     env:
       CI: true
       COVERAGE_PROCESS_START: ${{ github.workspace }}/pyproject.toml
@@ -2241,7 +2299,7 @@ jobs:
       # `tests/durable_exec/test_hatchet.py` runs here too. See the matching step in `test-durable-exec`.
       - name: start PostgreSQL for the embedded Hatchet engine
         id: postgres
-        if: needs.classify.outputs.harness_only != 'true'
+        if: matrix.tests == 'durable-exec'
         run: |
           sudo systemctl start postgresql.service
           pg_isready
@@ -2252,14 +2310,14 @@ jobs:
       # the test fixture, where one failed request fails every test in the module (#17181, #17182). The key
       # covers the pinned version and checksums.
       - name: cache the embedded Hatchet engine
-        if: needs.classify.outputs.harness_only != 'true'
+        if: matrix.tests == 'durable-exec'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.hatchet/embedded
           key: hatchet-embedded-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/hatchet_utils.py') }}
 
       - name: download the embedded Hatchet engine
-        if: needs.classify.outputs.harness_only != 'true'
+        if: matrix.tests == 'durable-exec'
         shell: bash
         run: |
           script='
@@ -2316,21 +2374,27 @@ jobs:
             echo tests/test_conftest.py
             echo tests/test_history_append_only.py
           } | sort -u)
-          durable=() other=()
+          selected=()
           for module in "${modules[@]}"; do
             if [[ "$HARNESS_ONLY" == true && "$module" != tests/harness/* ]]; then continue; fi
             if [[ -n "$SKIP" && "$module" == "$SKIP"* ]]; then continue; fi
             if [[ "$module" == tests/harness/test_history_append_only.py ]]; then continue; fi
-            if [[ "$module" == tests/durable_exec/* ]]; then durable+=("$module"); else other+=("$module"); fi
+            case "$module" in
+              tests/durable_exec/temporal/*) leg=temporal ;;
+              tests/durable_exec/*) leg=durable-exec ;;
+              *) leg=mcp ;;
+            esac
+            if [[ "$leg" == "$TESTS" ]]; then selected+=("$module"); fi
           done
-          (( ${#other[@]} )) || { echo '::error::No MCP test module matched.'; exit 1; }
-          printf '%s\n' "${other[@]}" "${durable[@]}"
-          "${run[@]}" "${other[@]}"
-          if (( ${#durable[@]} )); then BLOCKBUSTER_ENABLED=false "${run[@]}" "${durable[@]}"; fi
+          (( ${#selected[@]} )) || { echo "::error::No $TESTS test module matched."; exit 1; }
+          printf '%s\n' "${selected[@]}"
+          if [[ "$TESTS" != mcp ]]; then export BLOCKBUSTER_ENABLED=false; fi
+          "${run[@]}" "${selected[@]}"
         env:
-          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}-${{ matrix.tests }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
           SKIP: ${{ matrix.fastmcp.skip }}
+          TESTS: ${{ matrix.tests }}
           HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
 
       - name: check that the embedded Hatchet engine downloaded no PostgreSQL
@@ -2342,12 +2406,12 @@ jobs:
       - name: combine coverage files
         run: uv run --all-extras --no-extra sentence-transformers --all-packages coverage combine
         env:
-          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}-${{ matrix.tests }}
 
       - name: store coverage files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-fastmcp-3-${{ matrix.fastmcp.name }}
+          name: coverage-fastmcp-3-${{ matrix.fastmcp.name }}-${{ matrix.tests }}
           path: .coverage
           include-hidden-files: true
 
@@ -3043,7 +3107,7 @@ jobs:
               && needs.classify.outputs.docs_changed != 'true'
               && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
               || needs.classify.outputs.clai2_only == 'true'
-              && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-windows-workspace,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || needs.classify.outputs.harness_only == 'true'
               && needs.classify.outputs.docs_changed == 'true'
               && 'content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'

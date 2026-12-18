@@ -86,6 +86,7 @@ from .._cancel import (
     provide_run_deadline,
     take_run_binding,
 )
+from .._capability_activation import activate_capabilities, deactivate_capabilities
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import is_deferred, registered_loaded_capability_ids, requires_load_approval
 from .._instructions import AgentInstructions, lowered_block_id
@@ -116,6 +117,7 @@ from ..capabilities import (
     ModelSelector,
     ToolSearch as ToolSearchCap,
 )
+from ..capabilities._deactivation import suspends_run
 from ..capabilities._dynamic import (
     DynamicCapability,
     ResolvedDynamicCapability,
@@ -5187,12 +5189,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 },
                 context_values=context_values,
             )
-            setup_user.close()
-            setup_run.close()
-            try:
-                yield resolution
-            finally:
-                yielded = True
+            async with _activated(run_context, context_values, enabled=run_lifecycle):
+                setup_user.close()
+                setup_run.close()
+                try:
+                    yield resolution
+                finally:
+                    yielded = True
 
         if yielded:
             # Reached on the normal path, and when the run-lifecycle hooks suppressed a caller-side
@@ -5783,8 +5786,8 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # Nothing drains the queue once the graph stops, so reject later enqueues instead of
             # stranding them. A normal finish already closed it inside `drain_at_end`.
             stack.callback(pending_message_queue.close)
-            # However the run ends, cancel the in-flight work that doesn't outlive it. A normal run already did, below,
-            # before its toolset exited; this covers a run that fails before entering its toolset.
+            # However the run ends, cancel the in-flight work that doesn't outlive it. A run that entered its toolset
+            # already did, below, before deactivating its capabilities; this covers a run that fails before that.
             stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
             if self.cancellation_token is not None:
                 graph_deps.cancellation.attach_token(self.cancellation_token)
@@ -5876,10 +5879,10 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                     raise asyncio.CancelledError('pydantic-ai: re-asserting a requested run cancellation')
                 agent_run._result_override = result  # pyright: ignore[reportPrivateUsage]
 
+            deactivation_errors: list[Exception] = []
+
             def _extract_error(error: BaseException) -> BaseException:
-                # Use the original node error if available, since context manager __aexit__ chains
-                # (GraphRun → anyio TaskGroup) may transform it into CancelledError or ExceptionGroup.
-                return agent_run._node_error or error  # pyright: ignore[reportPrivateUsage]
+                return _run_error(error, agent_run, deactivation_errors)
 
             def _build_result() -> AgentRunResult[Any]:
                 result = agent_run.result
@@ -5907,35 +5910,100 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 )
                 with run_step_scope(run_ctx, lifecycle.context_values):
                     await run_resources.enter_async_context(self.toolset)
-                # Exits before the toolset, which in-flight work may still be calling.
-                run_resources.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
                 setup_user.close()
+                run_error: BaseException | None = None
                 try:
-                    async with _stopping_unfinished_work(graph_deps.in_flight, lambda: agent_run.result is not None):
-                        yield agent_run
+                    yield agent_run
+                except BaseException as error:
+                    run_error = error
+                    raise
                 finally:
-                    if agent_run.result is not None:
-                        self.resolve_metadata(agent_run.ctx)
+                    # A step of the run, as the toolset's exit after it is: `on_deactivate` sees the run's context.
+                    with run_step_scope(run_ctx, lifecycle.context_values):
+                        await self._end_run(agent_run, run_ctx, run_error, deactivation_errors)
+
+    async def _end_run(
+        self,
+        agent_run: AgentRun[Any, Any],
+        run_ctx: RunContext[Any],
+        run_error: BaseException | None,
+        deactivation_errors: list[Exception],
+    ) -> None:
+        """Stop the run's in-flight work and deactivate its capabilities, before `after_run` and the toolset's exit."""
+        graph_deps = self.graph_deps
+        try:
+            try:
+                # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
+                # stops first. A `cancel` callback's error is raised only if the run itself didn't fail.
+                await graph_deps.in_flight._aclose(raise_callback_errors=run_error is None)  # pyright: ignore[reportPrivateUsage]
+            finally:
+                if agent_run.result is not None:
+                    self.resolve_metadata(agent_run.ctx)
+        finally:
+            # Whether the run ended, failed or was cancelled. Not when a durable engine suspends it: the run isn't
+            # over, and resumes in a later invocation, which deactivates its capabilities at its end.
+            if graph_deps.activated_capabilities and (run_error is None or not suspends_run(run_ctx, run_error)):
+                teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
+                teardown_ctx.validation_context = run_ctx.validation_context
+                await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
+
+
+async def _deactivate_recording_failure(
+    run_context: RunContext[Any], run_error: BaseException | None, failures: list[Exception]
+) -> None:
+    """Deactivate the run's capabilities, adding what `on_deactivate` raised to `failures` before raising it.
+
+    When the run is leaving with a cancellation, or another error that isn't an `Exception`, that stays what it leaves
+    with and what `on_deactivate` raised isn't raised, as when `CombinedCapability` rolls back a cancelled activation:
+    raising it would hide the cancellation from the scope that cancelled the run, and let `on_run_error` recover a
+    cancelled run.
+    """
+    try:
+        await deactivate_capabilities(run_context)
+    except Exception as error:
+        if run_error is not None and not isinstance(run_error, Exception):
+            return
+        failures.append(error)
+        raise
+
+
+def _run_error(
+    error: BaseException, agent_run: AgentRun[Any, Any], deactivation_errors: list[Exception]
+) -> BaseException:
+    """The error the run lifecycle hooks are handed for the run's `error`."""
+    # A failing `on_deactivate` replaces the node error it ran after, and is handed on as it is: recovering the node
+    # error mustn't hide it.
+    if any(error is failure for failure in deactivation_errors):
+        return error
+    # Use the original node error if available, since context manager __aexit__ chains
+    # (GraphRun → anyio TaskGroup) may transform it into CancelledError or ExceptionGroup.
+    return agent_run._node_error or error  # pyright: ignore[reportPrivateUsage]
 
 
 @asynccontextmanager
-async def _stopping_unfinished_work(
-    in_flight: InFlightRegistry, has_result: Callable[[], bool]
+async def _activated(
+    run_context: RunContext[Any], context_values: ContextValues, *, enabled: bool
 ) -> AsyncGenerator[None]:
-    """Cancel the run's in-flight work as a run that didn't finish leaves this block.
+    """Activate the run's capabilities for the block and deactivate them after, if `enabled`.
 
-    That's a run that fails, is cancelled or times out, and one abandoned without a result, as by a `break` out of
-    iterating it. Entered inside the run lifecycle, so the work stops before the capabilities' `wrap_run` unwinds: work
-    the run won't finish mustn't take another step while an outer wrapper releases what it uses. A run that ended with
-    a result already drained its work.
+    Only a session is a run, so only it is `enabled`: signaling just reads back what a session would advertise, and the
+    session it answers for activates when it opens. Activation is inside the `try`, so a session cancelled
+    mid-activation still deactivates what had activated. Entered while the session's setup is a step of it, and
+    deactivation is one too (see `run_step_scope`), so both see the session's context.
     """
-    try:
+    if not enabled:
         yield
-    except BaseException:
-        await in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
+        return
+    session_error: BaseException | None = None
+    try:
+        await activate_capabilities(run_context)
+        yield
+    except BaseException as error:
+        session_error = error
         raise
-    if not has_result():
-        await in_flight._aclose(raise_callback_errors=True)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        with run_step_scope(run_context, context_values):
+            await _deactivate_recording_failure(run_context, session_error, [])
 
 
 @contextmanager
