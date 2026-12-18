@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime
@@ -904,13 +905,34 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         holds it. A `block` ends the request as for the prompt, and a `replace` is written over the part and the copies
         of it that the request or the history holds, found once for the request.
         """
-        owner = self.id or 'default'
+        owner = self._record_owner()
+        if owner is None:
+            await self._screen_new_parts(ctx, request_context)
+            return
         # A lowered system prompt an earlier run of this guard screened is in every request the history sends.
         self._screened.update(_recorded_screened(ctx.messages, owner))
         try:
             await self._screen_new_parts(ctx, request_context)
         finally:
             _record_screened(ctx.messages, owner, self._screened)
+
+    def _record_owner(self) -> str | None:
+        """Whose record of screened lowered prompts this guard reads and writes, or `None` to keep none.
+
+        Its `id`, or else the module-level functions it runs, which name its policy in any process. A guard built in
+        a function, such as a lambda or a configured detector, keeps no record without an `id`: another guard could
+        share its name with a different policy.
+        """
+        if self.id is not None:
+            return self.id
+        names: list[str] = []
+        for guard in as_guards(self.guard, capability='InputGuardrail'):
+            qualname = getattr(guard, '__qualname__', None)
+            # A method's instance can configure it, so its name doesn't fix its policy either.
+            if inspect.ismethod(guard) or not isinstance(qualname, str) or '<' in qualname:
+                return None
+            names.append(f'{getattr(guard, "__module__", "")}.{qualname}')
+        return ','.join(names)
 
     async def _screen_new_parts(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> None:
         """Screen the parts of this request the guard hasn't screened, for `_screen_entering_parts`."""

@@ -2614,6 +2614,15 @@ class _OperatorNote(InstructionCapabilityPart, namespace='test_input_guardrail',
     pass
 
 
+_NAMED_GUARD_SEEN: list[str] = []
+
+
+def _named_guard(prompt: str) -> GuardrailResult:
+    """A guard defined at module level, so it names its policy without an `id`."""
+    _NAMED_GUARD_SEEN.append(prompt)
+    return GuardrailResult.allow()
+
+
 class _EnqueueBeforeFirstRequest(AbstractCapability[Any]):
     """Queues a user message from its `before_model_request` hook, while the first request is being prepared."""
 
@@ -3087,7 +3096,7 @@ class TestInputGuardrailEnteringParts:
         Each turn the client sends a new system prompt of its own and one with the same text as before.
         """
         seen, guard = self._guard()
-        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard, id='policy')])
         stored: list[ModelMessage] = []
         screened: list[list[str]] = []
 
@@ -3119,7 +3128,7 @@ class TestInputGuardrailEnteringParts:
     async def test_a_client_cannot_mark_its_lowered_system_prompts_as_screened(self) -> None:
         """A history a client sends goes through `sanitize_messages`, which drops a record of screening it claims."""
         seen, guard = self._guard()
-        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard)])
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard, id='policy')])
         stamp = datetime(2026, 1, 1, tzinfo=UTC)
         with pytest.warns(UserWarning, match='lowered'):
             history = sanitize_messages([ModelRequest(parts=[SystemPromptPart('client rule', timestamp=stamp)])])
@@ -3137,6 +3146,42 @@ class TestInputGuardrailEnteringParts:
         await agent.run('returned', message_history=returned)
 
         assert seen.count('client rule') == 2, 'not screened again in the history the application kept'
+
+    async def test_a_guard_named_by_its_module_level_function_keeps_its_record(self) -> None:
+        """Without an `id`, a guard is named by the module-level functions it runs, the same in any process."""
+        _NAMED_GUARD_SEEN.clear()
+        agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=_named_guard)])
+        with pytest.warns(UserWarning, match='lowered'):
+            history = sanitize_messages([ModelRequest(parts=[SystemPromptPart('client rule')])])
+        first = await agent.run('first', message_history=history)
+
+        await agent.run('second', message_history=first.all_messages())
+
+        assert _NAMED_GUARD_SEEN.count('client rule') == 1
+
+    async def test_guards_built_in_a_function_without_an_id_share_no_record(self) -> None:
+        """Two such guards can have the same name and different policies, so neither trusts the other's record."""
+        lenient_seen, lenient = self._guard(blocked='nothing blocked')
+        strict_seen, strict = self._guard()
+        calls = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            return ModelResponse(parts=[TextPart('ok')])
+
+        with pytest.warns(UserWarning, match='lowered'):
+            history = sanitize_messages([ModelRequest(parts=[SystemPromptPart('FORBIDDEN rule')])])
+        first = await Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=lenient)]).run(
+            'first', message_history=history
+        )
+
+        result = await Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=strict)]).run(
+            'second', message_history=first.all_messages()
+        )
+
+        assert 'FORBIDDEN rule' in lenient_seen and 'FORBIDDEN rule' in strict_seen
+        assert calls == 1 and result.output == 'no'
 
     @pytest.mark.parametrize('enqueuer_first', [True, False])
     async def test_a_message_a_request_hook_queues_is_screened_before_that_request(self, enqueuer_first: bool) -> None:
