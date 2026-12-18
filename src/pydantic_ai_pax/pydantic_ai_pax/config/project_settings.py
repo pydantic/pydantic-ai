@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai_pax.config import (
     PERMISSION_MODES,
@@ -15,6 +15,7 @@ from pydantic_ai_pax.config import (
     PluginSettings,
     Settings,
     resolve_settings,
+    validation_reason,
 )
 from pydantic_ai_pax.config.hooks import HOOKS_FACTORY, PROJECT_HOOKS, HookTable
 from pydantic_ai_pax.config.managed import layer_settings, load_managed_settings
@@ -234,7 +235,7 @@ def load_project_settings(workspace: Path, *, store: SettingsStore | None = None
                 'and cannot be set in a project file'
             )
     except (OSError, ValueError) as exc:
-        raise ValueError(f'{path}: {exc}') from exc
+        raise ValueError(f'{path}: {validation_reason(exc) if isinstance(exc, ValidationError) else exc}') from exc
     root = path.parent.parent
     project = ProjectSettings(
         path=path,

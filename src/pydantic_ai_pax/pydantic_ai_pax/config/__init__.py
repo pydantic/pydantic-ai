@@ -12,6 +12,7 @@ from pydantic import (
     Field,
     JsonValue,
     TypeAdapter,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -633,6 +634,18 @@ def _sanitize_stored_bindings(raw: dict[str, JsonValue]) -> dict[str, JsonValue]
         for action in drop:
             chosen.pop(action, None)
     return {**chosen, **invalid}
+
+
+def validation_reason(exc: ValidationError) -> str:
+    """Each value `exc` rejects as `key: reason`, by its `/set` key where it has one, without pydantic's details."""
+    keys = {field: key for key, field in SETTING_FIELDS.items()}
+    reasons: list[str] = []
+    for error in exc.errors():
+        reason = error['msg'].removeprefix('Value error, ')
+        head, *rest = error['loc'] or ('',)
+        where = '.'.join([str(keys.get(str(head), head)), *map(str, rest)])
+        reasons.append(f'{where}: {reason}' if where else reason)
+    return '; '.join(reasons)
 
 
 def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -> Settings:

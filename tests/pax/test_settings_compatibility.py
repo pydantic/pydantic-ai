@@ -2964,3 +2964,29 @@ def test_saved_read_only_choice_survives_the_read_only_default(
         NotionSettings if name == 'notion' else PylonSettings
     )
     assert settings.read_only is read_only
+
+
+def test_validation_reason_names_settings_by_key_and_keeps_other_locations() -> None:
+    from pydantic import BaseModel, ValidationError, model_validator
+
+    from pydantic_ai_pax.config import resolve_settings, validation_reason
+
+    with pytest.raises(ValidationError) as limit:
+        resolve_settings({'run.request_limit': 0})
+    assert validation_reason(limit.value) == 'run.request_limit: Input should be greater than 0'
+
+    class Whole(BaseModel):
+        other: int = 0
+
+        @model_validator(mode='after')
+        def refuse(self) -> 'Whole':
+            raise ValueError('never valid')
+
+    with pytest.raises(ValidationError) as other:
+        Whole(other='x')  # pyright: ignore[reportArgumentType]
+    assert (
+        validation_reason(other.value) == 'other: Input should be a valid integer, unable to parse string as an integer'
+    )
+    with pytest.raises(ValidationError) as whole:
+        Whole()
+    assert validation_reason(whole.value) == 'never valid'

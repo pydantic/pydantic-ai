@@ -28,10 +28,12 @@ from pydantic_ai.exceptions import (
     ModelRateLimitError,
     ModelTimeoutError,
     TransportPhase,
+    UserError,
 )
 from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers import missing_api_key_error
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openai_codex import CredentialsPersistenceError, CredentialsRefreshError
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
@@ -111,6 +113,47 @@ async def test_provider_error_message(
     saved = await SqliteSessionStore(database=tmp_path / 'sessions.db').listing()
     assert len(saved) == 1
     assert saved[0].outcome == 'failed'
+
+
+@pytest.mark.parametrize('mode', ['interactive', 'headless'])
+async def test_missing_api_key_points_at_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    class NoKey(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            raise missing_api_key_error(
+                'Set the `OPENAI_API_KEY` environment variable or pass it via `OpenAIProvider(api_key=...)` '
+                'to use the OpenAI provider.'
+            )
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[NoKey()])
+    store = SettingsStore(tmp_path / 'config.db')
+    if mode == 'headless':
+        monkeypatch.setattr(headless, 'create_agent', lambda: agent)
+        monkeypatch.setattr(headless, 'STOCK_PLUGINS', ())
+        settings = Settings(model='test')
+        assert await headless.run_headless(text='hi', settings=settings, store=store, project=ProjectSettings()) == 1
+        output = capsys.readouterr().err
+    else:
+        inputs(monkeypatch, ['hi', '/exit'])
+        stream = io.StringIO()
+        await chat(agent, deps=None, store=store, console=Console(file=stream, width=200))
+        output = stream.getvalue()
+    output = ' '.join(output.split())
+    assert (
+        'No API key for this model. Save one with /keys or set `OPENAI_API_KEY`, or use /login or /model add for '
+        'another provider.'
+    ) in output
+    assert "Agent('test')" not in output and 'OpenAIProvider(api_key=' not in output
+
+
+def test_missing_key_advice_without_a_named_variable_and_other_user_errors() -> None:
+    assert error_message(missing_api_key_error('Pass `api_key` to use this provider.')) == (
+        'No API key for this model. Save one with /keys, or use /login or /model add for another provider.'
+    )
+    assert error_message(UserError('Unknown model: nope')) == 'Unknown model: nope'
 
 
 def connection_error(
@@ -347,3 +390,18 @@ def test_connection_error_renders_a_rejected_header_value_once_and_redacted(
 def test_group_message_redacts_a_rejected_header_value() -> None:
     group = ExceptionGroup(f'failed: {ECHO}', [ValueError('x')])
     assert error_message(group).splitlines()[0] == f'failed: {REDACTED} (1 sub-exception)'
+
+
+def test_http_error_shortens_a_raw_text_body_but_keeps_a_parsed_one() -> None:
+    page = '<html><body>' + '<div>Bad gateway</div>' * 500 + '</body></html>'
+    rendered = error_message(ModelHTTPError(502, 'gpt-x', body=page))
+    assert rendered.startswith('status_code: 502, model_name: gpt-x, body: <html><body><div>Bad gateway</div>')
+    assert rendered.endswith('...')
+    assert len(rendered) == len('status_code: 502, model_name: gpt-x, body: ') + 200
+    parsed = {
+        'error': {'type': 'invalid_request_error', 'message': 'messages.1: ' + 'tool_use ids must be unique. ' * 10}
+    }
+    assert (
+        error_message(ModelHTTPError(400, 'gpt-x', body=parsed))
+        == f'status_code: 400, model_name: gpt-x, body: {parsed}'
+    )

@@ -1,5 +1,6 @@
 """Actionable terminal messages without changing exceptions delivered to plugins."""
 
+import re
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -42,6 +43,24 @@ def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseExcept
     return f'{message} ({detail})'
 
 
+def _missing_key_message(error: BaseException) -> str | None:
+    """Pax's advice when a provider has no API key, or `None` for any other error.
+
+    Core's message is advice for code, such as `OpenAIProvider(api_key=...)` or the keyless test model; in Pax a key
+    is saved with `/keys`.
+    """
+    from pydantic_ai.exceptions import UserError
+    from pydantic_ai.providers import missing_api_key_error
+
+    if not isinstance(error, UserError) or not str(error).endswith(str(missing_api_key_error('')).strip()):
+        return None
+    found = re.search(r'Set the `(\w+)` environment variable', str(error))
+    variable = f' or set `{found[1]}`' if found else ''
+    return (
+        f'No API key for this model. Save one with /keys{variable}, or use /login or /model add for another provider.'
+    )
+
+
 def error_message(error: BaseException) -> str:
     """Explain Codex refresh failures and Pax's rate-limit veto, including wrapped errors.
 
@@ -67,6 +86,8 @@ def error_message(error: BaseException) -> str:
         chain.append(current)
         current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
     for current in chain:
+        if (advice := _missing_key_message(current)) is not None:
+            return advice
         if isinstance(current, ModelRateLimitError) and (veto := retry_after_message(error=current)) is not None:
             return veto
         if isinstance(current, CredentialsRefreshError):
@@ -77,4 +98,8 @@ def error_message(error: BaseException) -> str:
             )
     if isinstance(error, ModelConnectionError) and not isinstance(error, ModelHTTPError):
         return _connection_message(error=error, chain=chain)
-    return redact_echoed_header_value(str(error))
+    message = str(error)
+    if isinstance(error, ModelHTTPError) and isinstance(error.body, str):
+        # A raw text body is often a gateway's whole HTML page; a parsed JSON body holds the provider's message.
+        message = message.replace(f'body: {error.body}', f'body: {_shorten(error.body)}', 1)
+    return redact_echoed_header_value(message)

@@ -181,7 +181,6 @@ def _prune_sessions(arguments: list[str], *, settings: Path | None) -> None:
     from datetime import UTC, datetime, timedelta
 
     from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
-    from pydantic_ai_pax.config.settings_store import SettingsStore
 
     parser = argparse.ArgumentParser(
         prog='pax sessions prune',
@@ -192,10 +191,28 @@ def _prune_sessions(arguments: list[str], *, settings: Path | None) -> None:
     parser.add_argument('--older-than', metavar='DAYS', type=_days, required=True)
     parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
     args = parser.parse_args(arguments)
-    store = SqliteSessionStore(database=SettingsStore(args.database).path.with_name('sessions.db'))
-    pruned = asyncio.run(store.prune_runs(finished_before=datetime.now(UTC) - timedelta(days=args.older_than)))
+    database = _sessions_database(parser, args.database)
+    before = datetime.now(UTC) - timedelta(days=args.older_than)
+    pruned = (
+        asyncio.run(SqliteSessionStore(database=database).prune_runs(finished_before=before))
+        if database.exists()
+        else 0
+    )
     runs = 'run' if pruned == 1 else 'runs'
     print(f'Deleted the step data of {pruned} finished {runs}. Run `VACUUM` with every Pax closed to shrink the file.')
+
+
+def _sessions_database(parser: argparse.ArgumentParser, settings: Path | None) -> Path:
+    """`sessions.db` beside the `settings` database, without creating either.
+
+    A `--database` with no sessions beside it is most likely a typo, so it is an error rather than nothing to do.
+    """
+    from pydantic_ai_pax.paths import config_dir
+
+    database = (settings or config_dir() / 'config.db').with_name('sessions.db')
+    if settings is not None and not database.exists():
+        parser.error(f'no sessions at {database}; --database names the config.db Pax uses')
+    return database
 
 
 def _days(value: str) -> int:
@@ -212,7 +229,6 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
     import sqlite3
 
     from pydantic_ai_harness.step_persistence import SqliteStepStore
-    from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 
     parser = argparse.ArgumentParser(
@@ -220,7 +236,7 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
         description='Shrink the step checkpoints Pax saved in sessions.db before 0.58. Sessions keep running meanwhile.',
     )
     parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
-    database = SettingsStore(parser.parse_args(arguments).database).path.with_name('sessions.db')
+    database = _sessions_database(parser, parser.parse_args(arguments).database)
     store = SqliteStepStore(database=database, media_store=None)
     try:
         compacted = asyncio.run(store.compact_inline_snapshots()) if database.exists() else 0
@@ -359,7 +375,9 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
         help='With acp, serve the stock agent alone without saved or drop-in plugins',
     )
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
-    parser.add_argument('--request-limit', type=int)
+    parser.add_argument(
+        '--request-limit', type=int, metavar='N', help='Most model requests one prompt may make (run.request_limit)'
+    )
     parser.add_argument('--database', type=Path, help='Settings database location')
     parser.set_defaults(database_as_typed=())
     parser.add_argument(
@@ -578,6 +596,9 @@ def _launch(
         _relaunch(args, relaunch, launched=launched, launch_folder=launch_folder)
     except (ValueError, TypeError, ImportError, AttributeError, LookupError, OSError) as exc:
         _report_kept_worktree(worktree)
+        if (invalid := _invalid_values(exc)) is not None:
+            # The value was wrong, not how Pax was called, so the usage block would only bury the reason.
+            parser.exit(2, f'{parser.prog}: error: {invalid}\n')
         parser.error(str(exc))
     except KeyboardInterrupt:
         if _interrupt_fails(args):
@@ -666,6 +687,15 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
     finally:
         gc.freeze()
         gc.enable()
+
+
+def _invalid_values(exc: BaseException) -> str | None:
+    from pydantic import ValidationError
+
+    from pydantic_ai_pax.config import Settings, validation_reason
+
+    # Only Pax's own settings: a plugin's settings error keeps the model title that names the plugin.
+    return validation_reason(exc) if isinstance(exc, ValidationError) and exc.title == Settings.__name__ else None
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:
