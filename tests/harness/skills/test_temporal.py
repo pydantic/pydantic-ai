@@ -294,9 +294,9 @@ async def test_a_user_skill_loaded_in_an_activity_reaches_the_conversation(clien
 
     directory = (WORK / 'skills' / 'reviewer').resolve()
     assert output == (
-        '<skill>\n'
+        '<pyai:data kind="skills.skill">\n'
         f'# Skill: reviewer\n\nSkill directory: `{directory}`. Relative paths in this skill resolve against it.'
-        '\n\nCheck the tests.\n</skill>'
+        '\n\nCheck the tests.\n</pyai:data>'
     )
 
 

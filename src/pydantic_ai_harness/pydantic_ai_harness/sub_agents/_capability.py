@@ -925,7 +925,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         user_listed = self._user_listed_names()
         if user_listed:
             # Their names and descriptions are the user's, so they're listed in the conversation instead.
-            lines.append('- the sub-agents listed in the conversation as `<sub_agent_listing>` data')
+            lines.append('- the sub-agents listed in the conversation as `<pyai:data kind="sub_agents.listing">` data')
         for name, sub_agent in self._by_name.items():
             if name in user_listed:
                 continue

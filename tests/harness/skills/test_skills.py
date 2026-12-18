@@ -903,8 +903,8 @@ class TestUserLevelSkills:
         )
         # The listing and the instructions reach the model framed on the user channel, attributed to the user's file.
         assert _framed(requests) == [
-            '<skill_listing>alpha: Alpha help.</skill_listing>',
-            f'<skill>\n{_loaded(tmp_path.resolve() / "skills", "alpha", "Alpha directions.")}\n</skill>',
+            '<pyai:data kind="skills.listing">alpha: Alpha help.</pyai:data>',
+            f'<pyai:data kind="skills.skill">\n{_loaded(tmp_path.resolve() / "skills", "alpha", "Alpha directions.")}\n</pyai:data>',
         ]
         notes = [
             part.content
@@ -915,7 +915,7 @@ class TestUserLevelSkills:
         ]
         assert notes == snapshot(
             [
-                '<system>The accompanying <skill> holds the instructions of a skill you loaded with `load_skill`. The <skill> was written by the user, in `SKILL.md`, not by the application.</system>'
+                '<system>The accompanying <pyai:data kind="skills.skill"> holds the instructions of a skill you loaded with `load_skill`. The <pyai:data kind="skills.skill"> was written by the user, in `SKILL.md`, not by the application.</system>'
             ]
         )
         # The tool result only points at the part that follows it.
@@ -931,7 +931,7 @@ class TestUserLevelSkills:
         skill_at = next(
             i
             for i, part in enumerate(loaded_in.parts)
-            if any(text.startswith('<skill>') for text in _framed([ModelRequest(parts=[part])]))
+            if any(text.startswith('<pyai:data kind="skills.skill">') for text in _framed([ModelRequest(parts=[part])]))
         )
         assert result_at < skill_at
         messages = result.all_messages()
@@ -1007,8 +1007,8 @@ class TestUserLevelSkills:
         ]
         # `'user'`: listed and loaded as framed data.
         assert _framed(requests) == [
-            '<skill_listing>mine: Mine help.</skill_listing>',
-            f'<skill>\n{_loaded(library, "mine", "Mine directions.")}\n</skill>',
+            '<pyai:data kind="skills.listing">mine: Mine help.</pyai:data>',
+            f'<pyai:data kind="skills.skill">\n{_loaded(library, "mine", "Mine directions.")}\n</pyai:data>',
         ]
         assert [part.content for part in _parts_of(result.all_messages(), 'skills.listing')] == ['mine: Mine help.']
 

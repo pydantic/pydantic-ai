@@ -878,7 +878,9 @@ class TestUserLevelDiskAgents:
         await Agent(parent, capabilities=[ProcessHistory(trim), cap, LocalWorkspace(tmp_path, authority='user')]).run(
             'go'
         )
-        assert _framed(seen.parent[-1]) == ['<sub_agent_listing>researcher: Researches topics.</sub_agent_listing>']
+        assert _framed(seen.parent[-1]) == [
+            '<pyai:data kind="sub_agents.listing">researcher: Researches topics.</pyai:data>'
+        ]
 
     async def test_a_user_definition_is_listed_and_delegated_to_as_framed_data(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
@@ -908,19 +910,21 @@ class TestUserLevelDiskAgents:
 You can delegate self-contained tasks to these sub-agents using the `delegate_task` tool. Each runs in its own fresh context and does not see this conversation, so pass everything it needs.
 
 Available sub-agents:
-- the sub-agents listed in the conversation as `<sub_agent_listing>` data
+- the sub-agents listed in the conversation as `<pyai:data kind="sub_agents.listing">` data
 </pyai:context>
 A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
 """)
-        assert _framed(seen.parent[-1]) == ['<sub_agent_listing>researcher: Researches topics.</sub_agent_listing>']
+        assert _framed(seen.parent[-1]) == [
+            '<pyai:data kind="sub_agents.listing">researcher: Researches topics.</pyai:data>'
+        ]
         # The sub-agent gets its definition framed in its user turn, after the task (the delegating agent's message),
         # and only the operator's note that every delegated task gets as instructions.
         [child_request] = seen.child[0]
         assert isinstance(child_request, ModelRequest)
         assert child_request.instructions == AGENT_TASK_INSTRUCTIONS
         assert _framed(seen.child[0]) == [
-            '<agent_message>Look up X.</agent_message>',
-            '<agent_definition>You research. Cite sources.</agent_definition>',
+            '<pyai:data kind="subagents.parent_message">Look up X.</pyai:data>',
+            '<pyai:data kind="sub_agents.definition">You research. Cite sources.</pyai:data>',
         ]
         [listing] = _parts_of(result.all_messages(), 'sub_agents.listing')
         assert (listing.content, listing.source.authority) == ('researcher: Researches topics.', 'user')
@@ -948,7 +952,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         )
         await Agent(parent, capabilities=[cap, UserTask(), LocalWorkspace(tmp_path, authority='user')]).run('go')
 
-        assert _framed(seen) == ['<agent_definition>You research. Cite sources.</agent_definition>']
+        assert _framed(seen) == ['<pyai:data kind="sub_agents.definition">You research. Cite sources.</pyai:data>']
         [request] = [
             message
             for message in seen
@@ -961,7 +965,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             index
             for index, part in enumerate(request.parts)
             if part in definitions
-            or any('<agent_definition>' in text for text in _framed([ModelRequest(parts=[part])]))
+            or any('<pyai:data kind="sub_agents.definition">' in text for text in _framed([ModelRequest(parts=[part])]))
         )
         task = next(
             index
@@ -994,10 +998,15 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         instructions = seen.first_parent_request.instructions or ''
         # `'operator'`: in the instructions, as before.
         assert '- planner: Plans work.' in instructions
-        assert '- the sub-agents listed in the conversation as `<sub_agent_listing>` data' in instructions
+        assert (
+            '- the sub-agents listed in the conversation as `<pyai:data kind="sub_agents.listing">` data'
+            in instructions
+        )
         assert 'research' not in instructions.lower() and 'planted' not in instructions
         # `'user'`: listed in the conversation.
-        assert _framed(seen.parent[0]) == ['<sub_agent_listing>researcher: Researches topics.</sub_agent_listing>']
+        assert _framed(seen.parent[0]) == [
+            '<pyai:data kind="sub_agents.listing">researcher: Researches topics.</pyai:data>'
+        ]
 
     @pytest.mark.parametrize('discovery_order', [('mine', 'team'), ('team', 'mine')], ids=['mine-first', 'team-first'])
     async def test_an_operator_definition_wins_a_name_clash_with_a_user_one(
@@ -1049,7 +1058,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert child_request.instructions == f'You research. Cite sources.\n\n{AGENT_TASK_INSTRUCTIONS}'
         # The operator definition adds no framed part of its own: the only frame is the task, which every delegated
         # run gets as the delegating agent's message.
-        assert _framed(seen.child[0]) == ['<agent_message>Look up X.</agent_message>']
+        assert _framed(seen.child[0]) == ['<pyai:data kind="subagents.parent_message">Look up X.</pyai:data>']
 
     async def test_a_user_definition_gets_no_tools_from_the_resolver(self, tmp_path: Path) -> None:
         folder = tmp_path / '.agents' / 'agents'
@@ -1100,8 +1109,8 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             result = await agent.run('go')
             assert _delegate_returns(result) == ['found it']
             assert _framed(seen.child[-1]) == [
-                '<agent_message>Look up X.</agent_message>',
-                f'<agent_definition>{body}</agent_definition>',
+                '<pyai:data kind="subagents.parent_message">Look up X.</pyai:data>',
+                f'<pyai:data kind="sub_agents.definition">{body}</pyai:data>',
             ]
             assert _built(cap) == {}
 
