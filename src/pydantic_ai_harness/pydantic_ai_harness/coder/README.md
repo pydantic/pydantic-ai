@@ -166,6 +166,12 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    Pass your own `RepoContext` as `repo_context=` to use it in this one's place, or `repo_context=False` to leave
    it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
+   `Coder`'s guidance keeps its sentences about instruction files at every workspace authority. When the workspace's
+   authority keeps instruction files out of the instructions (below `'operator'`, or with a `path_authority` zone at
+   another level), a note follows the guidance saying so, as the block `capability:coder_instructions:instruction_files`.
+   A change of authority between runs of one conversation appends the new note, or its withdrawal, to the history as an
+   `InstructionDeltaPart` instead of rewriting the instructions. [`RepoContext`](https://pydantic.dev/docs/ai/harness/repo-context/)
+   describes which files each authority loads.
 5. [`Skills`](https://pydantic.dev/docs/ai/harness/skills/)`('.agents/skills', '.claude/skills')`, offering the Agent Skills the project ships. Only the
    workspace's project folders in its working directory are read, so personal folders such as `~/.agents/skills` are
    not; a missing folder is skipped, and when both define a name, `.agents` wins. Bundled-discovery limits
