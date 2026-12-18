@@ -2454,6 +2454,48 @@ async def test_a_conversation_can_branch_back_to_a_branch_it_left() -> None:
     assert (record.head_id, record.branches) == (original[-1].id, [edited_tip])
 
 
+@pytest.mark.parametrize('leave', ['branch', 'save a rewritten history'])
+@pytest.mark.parametrize('operation', ['branch', 'fork'])
+async def test_returning_to_a_paused_turn_waits_on_its_tool_calls_again(
+    leave: Literal['branch', 'save a rewritten history'], operation: Literal['branch', 'fork']
+) -> None:
+    store = InMemoryConversationStore()
+    agent = Agent(TestModel(), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        return 'deleted'
+
+    paused = await agent.run('delete x')
+    *_, paused_tip = await store.save(paused)
+    loaded = await store.load(paused.conversation_id)
+    assert loaded is not None and loaded.deferred_tool_requests is not None
+    if leave == 'branch':
+        away = await store.branch(loaded.conversation_id, at=1, expected_revision=loaded.revision)
+        await store.save(await Agent(TestModel()).run('another question', conversation=away))
+    else:
+        rewritten: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('an edited first prompt')])]
+        await store.save(
+            Conversation(messages=rewritten, conversation_id=loaded.conversation_id, revision=loaded.revision)
+        )
+    record = await store.read_record(loaded.conversation_id)
+    assert record is not None and record.branches == [paused_tip.id]
+
+    if operation == 'branch':
+        back = await store.branch(loaded.conversation_id, from_entry=paused_tip.id, expected_revision=record.revision)
+    else:
+        back = await store.fork(loaded.conversation_id, from_entry=paused_tip.id)
+
+    assert back.messages == loaded.messages
+    assert back.deferred_tool_requests is not None
+    assert back.deferred_tool_requests == loaded.deferred_tool_requests
+    [call] = back.deferred_tool_requests.approvals
+    resumed = await agent.run(
+        conversation=back, deferred_tool_results=DeferredToolResults(approvals={call.tool_call_id: True})
+    )
+    assert resumed.output == snapshot('{"delete_file":"deleted"}')
+
+
 async def test_branching_needs_exactly_one_known_point() -> None:
     store = InMemoryConversationStore()
     stored = await _stored_conversation(store, turns=1)

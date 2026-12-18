@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, Self, cast
+from typing import Any, ClassVar, Literal, Self, cast
 from unittest.mock import AsyncMock, patch
 
 import anyio
@@ -208,7 +208,7 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('openai not installed', allow_module_level=True)
 
 from pydantic_ai import ExternalToolset, FunctionToolset
-from pydantic_ai.capabilities import ProcessEventStream, ResolveModelId, SelectModel, Toolset
+from pydantic_ai.capabilities import CapabilityState, ProcessEventStream, ResolveModelId, SelectModel, Toolset
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
 from pydantic_ai.toolsets._dynamic import DynamicToolset
@@ -5096,6 +5096,130 @@ async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_th
     expected = ['run', 'later', 'repaired']
     assert _user_prompts((await plain.run('run')).all_messages()) == expected
     assert await run_workflow() == expected
+
+
+@dataclass
+class _CopyCalls(AbstractCapability[object]):
+    """A tool counts its calls in `tool_access='copy'` state, from inside its step."""
+
+    @dataclass
+    class Counts:
+        calls: int = 0
+
+    counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, tool_access='copy')
+
+
+@pytest.mark.parametrize('where', ['workflow_code', 'step', 'child_workflow'])
+async def test_dbos_copy_capability_state_crosses_into_steps(
+    dbos: DBOS, where: Literal['workflow_code', 'step', 'child_workflow']
+) -> None:
+    """A tool counts in `tool_access='copy'` state wherever DBOS runs it.
+
+    A plain function tool runs in workflow code, which recovery runs again. A dynamic toolset's tool runs in a step,
+    and a tool with `child_workflow` metadata in a child workflow: each gets the value the workflow holds, and its
+    change comes back in the recorded result.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
+    """
+    counter = _CopyCalls()
+
+    async def count_call(ctx: RunContext[object]) -> int:
+        counts = counter.counts(ctx)
+        counts.calls += 1
+        return counts.calls
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if len(returns) < 2:
+            return ModelResponse(parts=[ToolCallPart('count_call', {})])
+        return ModelResponse(parts=[TextPart(f'counted {returns[-1].content}')])
+
+    tool = Tool(count_call, metadata={'dbos': {'child_workflow': {}}} if where == 'child_workflow' else None)
+    toolset: AbstractToolset[object] = FunctionToolset([tool], id=f'copy_calls_{where}')
+    if where == 'step':
+        toolset = DynamicToolset(lambda ctx: FunctionToolset([count_call]), id='copy_calls_dynamic')
+    agent = Agent(
+        FunctionModel(model_fn),
+        deps_type=object,
+        name=f'dbos_copy_state_{where}',
+        toolsets=[toolset],
+        capabilities=[counter, DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        return (await agent.run('run')).output
+
+    # The second call started from the change the first one made.
+    assert await run_workflow() == 'counted 2'
+
+
+@dataclass
+class _RecoverToolErrors(AbstractCapability[object]):
+    """Turns a tool's unexpected error into its result, so the run goes on after it."""
+
+    async def on_tool_execute_error(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        return f'recovered from {error}'
+
+
+@pytest.mark.parametrize('error', ['model_retry', 'unexpected'])
+@pytest.mark.parametrize('where', ['workflow_code', 'step', 'child_workflow'])
+async def test_dbos_copy_capability_state_of_a_tool_that_raises(
+    dbos: DBOS, where: Literal['workflow_code', 'step', 'child_workflow'], error: Literal['model_retry', 'unexpected']
+) -> None:
+    """A change a tool made before raising `ModelRetry` is kept, and one before an unexpected error is dropped.
+
+    Wherever DBOS runs the tool, as without durable execution: a step or child workflow that fails records no result
+    to carry the change back in.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
+    """
+    counter = _CopyCalls()
+    tool_runs: list[None] = []
+
+    async def count_call(ctx: RunContext[object]) -> int:
+        counts = counter.counts(ctx)
+        counts.calls += 1
+        tool_runs.append(None)
+        if len(tool_runs) == 1:
+            if error == 'model_retry':
+                raise ModelRetry('Count again.')
+            raise RuntimeError('boom')
+        return counts.calls
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) < 5:
+            return ModelResponse(parts=[ToolCallPart('count_call', {})])
+        last_return = messages[-1].parts[-1]
+        assert isinstance(last_return, ToolReturnPart)
+        return ModelResponse(parts=[TextPart(f'counted {last_return.content}')])
+
+    tool = Tool(count_call, metadata={'dbos': {'child_workflow': {}}} if where == 'child_workflow' else None)
+    toolset: AbstractToolset[object] = FunctionToolset([tool], id=f'copy_raises_{where}')
+    if where == 'step':
+        toolset = DynamicToolset(lambda ctx: FunctionToolset([count_call]), id='copy_raises_dynamic')
+    capabilities: list[AbstractCapability[object]] = [counter, _RecoverToolErrors(), DBOSDurability()]
+    agent = Agent(
+        FunctionModel(model_fn),
+        deps_type=object,
+        name=f'dbos_copy_raises_{where}_{error}',
+        toolsets=[toolset],
+        capabilities=capabilities,
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        return (await agent.run('run')).output
+
+    assert await run_workflow() == ('counted 2' if error == 'model_retry' else 'counted 1')
 
 
 @dataclass(kw_only=True)

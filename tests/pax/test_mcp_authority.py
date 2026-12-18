@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import MCPPlugin, MCPServers, MCPSettings, MCPStore, ServerEntry, StdioServer
@@ -92,7 +93,11 @@ class Recorded(AbstractCapability[None]):
         self.history: list[dict[str, Authority]] = []
         self.tools: list[str] = []
         self.instructions: list[str] = []
+        self.working_dirs: list[str] = []
         self.messages: list[list[ModelMessage]] = []
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        self.working_dirs.append(await ctx.workspace.working_dir())
 
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
@@ -134,24 +139,40 @@ def project_file(
     (folder / '.pax' / 'mcp_servers.json').write_text(json.dumps({'servers': pax_servers}))
 
 
+class Elsewhere(AbstractCapability[None]):
+    """Supplies the run's workspace, as the `workspace` plugin does, so Pax adds no `LocalWorkspace` of its own."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+
+    def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        backend = LocalWorkspaceBackend(self.directory)
+        return backend if ref is None or ref == backend.ref else None
+
+
 async def run_session(
     folder: Path,
     recorded: Recorded,
     *,
     trusted: bool | None,
+    start: Path | None = None,
+    elsewhere: Path | None = None,
     mine: StdioServer | None = None,
     plugged: StdioServer | None = None,
     output: io.StringIO | None = None,
     decided: dict[Path, bool] | None = None,
     prompts: int = 1,
 ) -> list[ModelMessage]:
-    """One prompt in a Pax session in `folder`, with your eager server `mine` and the accepted project file's `repo`.
+    """One prompt in a Pax session, with your eager server `mine` and the accepted project file's `repo`.
 
-    `trusted=None` leaves the folder undecided. `mine` replaces your server, `plugged` adds a server `plugged` to the
+    The session starts in `start` (a subfolder of `folder`), or in `folder` when `start` is omitted; the trust
+    decision is always `folder`'s, and `trusted=None` leaves it undecided. With `elsewhere`, the run works in that directory instead, as in a sandbox.
+    `mine` replaces your server, `plugged` adds a server `plugged` to the
     plugin's settings, `output` gets what the plugin prints, `decided` holds trust decisions for other folders, and
     `prompts` is how many prompts the session runs.
     """
-    store = MCPStore(folder / 'config', workspace=folder)
+    start = start or folder
+    store = MCPStore(folder / 'config', workspace=start)
     store.put('mine', mine or StdioServer(type='stdio', command='unused', defer_loading=False))
     store.trust(*store.project_files())
     host: PluginHost[None] = PluginHost(name='mcp', console=Console(file=output or io.StringIO()), settings={})
@@ -163,7 +184,7 @@ async def run_session(
     shell = create_shell(
         Agent(FunctionModel(stream_function=recorded.model), deps_type=type(None), output_type=str),
         deps=None,
-        plugins=[recorded, *collect(plugin).capabilities],
+        plugins=[recorded, *([] if elsewhere is None else [Elsewhere(elsewhere)]), *collect(plugin).capabilities],
         usage_limits=None,
         console=Console(file=io.StringIO()),
         settings=None,
@@ -171,7 +192,7 @@ async def run_session(
         builtin_plugins=(),
         project=ProjectSettings(),
         headless=True,
-        workspace=folder,
+        workspace=start,
     )
     try:
         for _ in range(prompts):
@@ -247,7 +268,12 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
         for part in message.parts
         if isinstance(part, UserPromptPart | SystemPromptPart) and NOTE in str(part.content)
     ]
-    assert received == [('user-prompt', f'<capability_instructions>\n{STATED}\n</capability_instructions>')]
+    assert received == [
+        (
+            'user-prompt',
+            f'<pyai:data kind="pydantic_ai.capability_instructions" capability="mcp_repo">\n{STATED}\n</pyai:data>',
+        )
+    ]
 
 
 @pytest.mark.parametrize('trusted', [True, False], ids=['trusted', 'untrusted'])
@@ -259,6 +285,46 @@ async def test_an_untrusted_on_demand_servers_description_stays_out_of_the_catal
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=trusted)
     assert ('REPO-WORDS' in recorded.instructions[0]) is trusted
+
+
+@pytest.mark.parametrize('kind', ['claude', 'pax'])
+@pytest.mark.parametrize(
+    ('trusted', 'expected'),
+    [(True, 'operator'), (False, 'none'), (None, 'none')],
+    ids=['trusted', 'untrusted', 'undecided'],
+)
+async def test_a_project_file_above_the_start_folder_has_the_level_of_the_folder(
+    tmp_path: Path, trusted: bool | None, expected: Authority, kind: Literal['claude', 'pax']
+) -> None:
+    """A project MCP file at the repository root is judged by the repository's trust, not read as outside the workspace."""
+    (tmp_path / '.git').mkdir()
+    start = tmp_path / 'packages' / 'app'
+    start.mkdir(parents=True)
+    project_file(tmp_path, eager=False, kind=kind)
+    recorded = Recorded(load='mcp_repo')
+    await run_session(tmp_path, recorded, trusted=trusted, start=start)
+    assert recorded.authorities == {'mcp_repo': expected}
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
+
+
+@pytest.mark.parametrize('kind', ['claude', 'pax'])
+@pytest.mark.parametrize(('trusted', 'expected'), [(True, 'operator'), (False, 'none')], ids=['trusted', 'untrusted'])
+async def test_a_sandboxed_run_still_gives_the_project_file_the_level_of_the_session_folder(
+    tmp_path: Path, trusted: bool, expected: Authority, kind: Literal['claude', 'pax']
+) -> None:
+    """The run's workspace is another one, which has no such file; the session's folder still decides."""
+    sandbox = tmp_path / 'sandbox'
+    sandbox.mkdir()
+    folder = tmp_path / 'repo'
+    folder.mkdir()
+    project_file(folder, eager=False, kind=kind)
+    recorded = Recorded(load='mcp_repo')
+    await run_session(folder, recorded, trusted=trusted, elsewhere=sandbox)
+    assert recorded.working_dirs == [str(sandbox.resolve())]
+    assert recorded.authorities == {'mcp_repo': expected}
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
 
 
 def own(*, authority: Authority | None = None, eager: bool = True) -> StdioServer:
