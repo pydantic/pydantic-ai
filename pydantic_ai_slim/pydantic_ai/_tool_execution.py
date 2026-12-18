@@ -2076,7 +2076,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         # The chain runs as a task so that, once a handler's wait is announced, events reach stream
         # consumers while the run is suspended in it. Without a wait they are drained after the chain, as always.
         resolve = asyncio.create_task(
-            self.tool_manager.resolve_deferred_tool_calls(deferred_tool_requests), name='resolve_deferred_tool_calls'
+            self.tool_manager.resolve_deferred_tool_calls(
+                deferred_tool_requests,
+                bridged_calls=[call for bucket in _DEFERRED_BUCKETS for call in self.deferred_calls[bucket]],
+            ),
+            name='resolve_deferred_tool_calls',
         )
         try:
             async with aclosing(_iter_buffered_once_waiting(resolve, self.ctx.state.event_stream_buffer)) as items:
