@@ -43,7 +43,7 @@ To keep two rather than resolving them, pass a distinct `id` to each, or `id=Non
 
 One limit: for a capability that contributes a [native tool](../native-tools.md), these escapes do not dissolve the native tool's own `id`. Two differently-configured duplicates of a `WebSearch` still raise the native-tool-id conflict whether you give the capabilities distinct `id`s or `id=None` — only identical configurations avoid it.
 
-[`Agent.override`][pydantic_ai.agent.Agent.override] replaces differently from a run: `agent.override(capabilities=[Thinking(effort='low')])` replaces the agent's configured capabilities as a whole for every run inside the block, not only its `Thinking`, and a run's own capabilities then resolve against that set. To add a capability for one run, pass it to the run method's `capabilities=`; to add one for every run inside the block, list the agent's own beside it: `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`. [`root_capability`][pydantic_ai.agent.Agent.root_capability] is always the set the agent was constructed with, so inside another override this list drops what the outer override added. On an agent with a [durability capability](../durable_execution/overview.md), build the list this way: a list without the agent's bound durability capability raises a [`UserError`][pydantic_ai.exceptions.UserError], and inside a durable workflow or flow, the capabilities the list adds follow the rules for capabilities passed to a run there ([Temporal](../harness/temporal.md#capabilities-at-runtime), [DBOS](../harness/dbos.md#capabilities-at-runtime), [Prefect](../harness/prefect.md#capabilities-at-runtime)).
+[`Agent.override`][pydantic_ai.agent.Agent.override] replaces differently from a run: `agent.override(capabilities=[Thinking(effort='low')])` replaces the agent's configured capabilities as a whole for every run inside the block, not only its `Thinking`, and a run's own capabilities then resolve against that set. To add a capability for one run, pass it to the run method's `capabilities=`; to add one for every run inside the block, list the agent's own beside it: `agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`. [`effective_root_capability`][pydantic_ai.agent.Agent.effective_root_capability] is the set the innermost active override uses, or the agent's own when none is, so a nested override keeps what the outer one added; [`root_capability`][pydantic_ai.agent.Agent.root_capability] is always the set the agent was constructed with, so building from it inside another override drops what the outer override added. Capabilities passed to a single run aren't part of it; read those from the run's `RunContext`. On an agent with a [durability capability](../durable_execution/overview.md), build the list this way: a list without the agent's bound durability capability raises a [`UserError`][pydantic_ai.exceptions.UserError], and inside a durable workflow or flow, the capabilities the list adds follow the rules for capabilities passed to a run there ([Temporal](../harness/temporal.md#capabilities-at-runtime), [DBOS](../harness/dbos.md#capabilities-at-runtime), [Prefect](../harness/prefect.md#capabilities-at-runtime)).
 
 ```python {title="custom_capability_plain.py"}
 from typing import Any
@@ -1153,7 +1153,7 @@ To change the [instructions](../agent.md#instruction-parts) for a request, rewri
 
 #### Processing history {#processing-history}
 
-[`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] rewrites the message history before it's sent, to filter, redact or trim it. It runs once per request step, right before the same capability's `before_model_request`, and what it returns is both sent and kept: it replaces the run's history, so later requests and [`all_messages()`][pydantic_ai.agent.AgentRunResult.all_messages] start from it.
+[`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] rewrites the message history before it's sent, to filter, redact or trim it. It runs once per request step, for every capability before any capability's `before_model_request`, so it sees persisted history and the new request, never a message a `before_model_request` hook added for this request only. What it returns is both sent and kept: it replaces the run's history, so later requests and [`all_messages()`][pydantic_ai.agent.AgentRunResult.all_messages] start from it.
 
 ```python {title="redact_emails.py"}
 import re
@@ -1241,8 +1241,8 @@ Unlike [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], which starts a new ste
 
 ```text
 wrap_model_request(handler)              once per step
-  └─ handler: process_history,          once per step, for each capability in turn
-              before_model_request
+  └─ handler: every process_history      once per step, in capability order
+              every before_model_request   once per step, in capability order, after the above
        └─ for each attempt:
             prepare_model_request        the model about to serve this attempt is known
             compact_history              only when compaction was requested
