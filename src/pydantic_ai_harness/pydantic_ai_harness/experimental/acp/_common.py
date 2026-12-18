@@ -292,11 +292,13 @@ def needs_pending_downgrade(
     return announced_status.get(call.tool_call_id) == 'in_progress' and call.tool_name not in known_non_approval_names
 
 
-def approval_scope(policy: PermissionPolicy, call: ToolCallPart) -> Hashable:
-    """Compute the canonical remembered-permission scope key for `call`."""
-    return policy(
+def approval_scope(policy: PermissionPolicy, call: ToolCallPart, requests: DeferredToolRequests) -> Hashable:
+    """Keep remembered decisions separate for identical calls exposed by different MCP bridges."""
+    bridge = requests.metadata.get(call.tool_call_id, {}).get('pydantic_ai.mcp_bridge')
+    scope = policy(
         ToolCallPermission(tool_name=call.tool_name, tool_call_id=call.tool_call_id, args=call.args_as_dict())
     )
+    return bridge, scope
 
 
 def cached_approval_decision(

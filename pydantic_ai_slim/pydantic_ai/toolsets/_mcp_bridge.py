@@ -246,15 +246,7 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         bridge_tool = bridge_tool_of(tool)
         assert bridge_tool is not None, 'the tool manager only dispatches a bridge tool to its bridge'
         server_tools = {name: _in_place_of(tool, server_tool) for name, server_tool in bridge_tool.server_tools.items()}
-        tool_name: str = tool_args['tool_name']
-        if tool_name not in server_tools:
-            raise ModelRetry(f'The server has no tool {tool_name!r}. Call one of the tools its catalog lists.')
-        try:
-            arguments = json.loads(tool_args['args_json'])
-        except ValueError as e:
-            raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
-        if not is_str_dict(arguments):
-            raise ModelRetry('`args_json` must encode a JSON object.')
+        tool_name, arguments = bridge_tool.parse_call(tool_args)
         return await self._call(ctx, tool_name, arguments, server_tools, toolset)
 
     async def _call(
@@ -349,6 +341,19 @@ class _BridgeTool(ToolsetTool[AgentDepsT]):
     """The server's tools as the tool pass left them, by the name the model gives in a bridge call."""
     folded_by: AbstractToolset[AgentDepsT] | None
     """The wrapper that folded the server's tools early (`ToolSearch`, a code mode, `ToolBridge`), or `None`."""
+
+    def parse_call(self, tool_args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """Use the same target and argument checks before approval and at dispatch."""
+        tool_name: str = tool_args['tool_name']
+        if tool_name not in self.server_tools:
+            raise ModelRetry(f'The server has no tool {tool_name!r}. Call one of the tools its catalog lists.')
+        try:
+            arguments = json.loads(tool_args['args_json'])
+        except ValueError as e:
+            raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
+        if not is_str_dict(arguments):
+            raise ModelRetry('`args_json` must encode a JSON object.')
+        return tool_name, arguments
 
 
 def _source(tool: ToolsetTool[AgentDepsT]) -> ToolsetTool[AgentDepsT]:

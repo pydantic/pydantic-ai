@@ -1278,14 +1278,18 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             binding = self._bridge_binding(call)
             if binding is None:
                 return call
-            args = call.args_as_dict()
-            arguments = json.loads(args['args_json'])
-            if not isinstance(arguments, dict):
-                raise exceptions.UserError('Cannot defer a bridge call without an argument object.')
+            assert self.tool_manager.tools is not None
+            bridge = bridge_tool_of(self.tool_manager.tools[call.tool_name])
+            assert bridge is not None
+            name, arguments = bridge.parse_call(call.args_as_dict())
             if approval:
-                metadata[call.tool_call_id] = {**metadata.get(call.tool_call_id, {}), BRIDGE_APPROVAL: binding}
+                metadata[call.tool_call_id] = {
+                    **metadata.get(call.tool_call_id, {}),
+                    BRIDGE_APPROVAL: binding,
+                    'pydantic_ai.mcp_bridge': call.tool_name,
+                }
             validated[call.tool_call_id] = deepcopy(arguments)
-            return dataclasses.replace(call, tool_name=args['tool_name'], args=arguments)
+            return dataclasses.replace(call, tool_name=name, args=arguments)
 
         return dataclasses.replace(
             requests,

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 import anyio
 import pytest
 from dirty_equals import IsStr
+from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
@@ -42,6 +43,7 @@ from pydantic_ai.messages import (
     InstructionDeltaPart,
     InstructionId,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     NativeToolSearchReturnPart,
@@ -268,9 +270,15 @@ async def test_every_adapter_sends_the_catalog_on_the_user_channel(case: MapperC
         ('add', '[1, 2]', '`args_json` must encode a JSON object.'),
     ],
 )
-async def test_a_bad_bridge_call_asks_the_model_to_retry(tool_name: str, args_json: str, error: str):
+@pytest.mark.parametrize('wildcard', [False, True])
+async def test_a_bad_bridge_call_asks_the_model_to_retry(tool_name: str, args_json: str, error: str, wildcard: bool):
     agent = scripted_agent(docs_server(), bridge_call(tool_name, args_json), received=Received(), lowered=True)
-    result = await agent.run('hi')
+    result = await agent.run(
+        'hi',
+        capabilities=[Permissions(rules=[PermissionRule('ask')])] if wildcard else [],
+        output_type=[str, DeferredToolRequests],
+    )
+    assert result.output == 'Done.'
 
     retries = [
         part
@@ -376,8 +384,9 @@ def bridged_run(
     *capabilities: AbstractCapability[None],
     server: FastMCP | MCPToolset | None = None,
     name: str = 'call_mcp_46b42b42_tool',
+    resuming: bool = False,
 ):
-    """An agent that calls `add` through the bridge once, and the received tools."""
+    """An agent that calls `add` once, or finishes a call from restored history."""
     received = Received()
     responses = [
         ModelResponse(
@@ -390,7 +399,7 @@ def bridged_run(
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         received.tools.append(info.function_tools)
         received.messages.append(messages)
-        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+        return responses.pop(0) if responses and not resuming else ModelResponse(parts=[TextPart('Done.')])
 
     capability = MCP(local=server or docs_server(), id='docs').with_authority('none')
     agent = Agent(
@@ -503,13 +512,41 @@ async def test_the_server_lists_its_own_tools_which_fold_into_the_bridge():
     assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_46b42b42_tool']] * 2
 
 
+_requests_adapter = TypeAdapter(DeferredToolRequests)
+_results_adapter = TypeAdapter(DeferredToolResults)
+
+
+async def test_approved_bridge_still_waits_for_an_external_result():
+    def external(ctx: RunContext[None], tools: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [replace(tool, kind='external') if tool.name == 'add' else tool for tool in tools]
+
+    agent, _ = bridged_run(PrepareTools(external), Permissions(rules=[PermissionRule('ask')]))
+    pending = await agent.run('hi', output_type=[str, DeferredToolRequests])
+    assert isinstance(pending.output, DeferredToolRequests)
+    assert [c.tool_name for c in pending.output.approvals] == ['add']
+    waiting = await agent.run(
+        message_history=pending.all_messages(),
+        deferred_tool_results=pending.output.build_results(approve_all=True),
+        output_type=[str, DeferredToolRequests],
+    )
+    assert isinstance(waiting.output, DeferredToolRequests)
+    assert not waiting.output.approvals
+    assert [(c.tool_name, c.args, c.tool_call_id) for c in waiting.output.calls] == [('add', {'a': 1, 'b': 2}, 'call')]
+    assert not tool_returns(waiting.all_messages())
+    done = await agent.run(
+        message_history=waiting.all_messages(), deferred_tool_results=waiting.output.build_results(calls={'call': 77})
+    )
+    assert [r.content for r in tool_returns(done.all_messages())] == [77]
+
+
 @pytest.mark.parametrize('change', ['target', 'arguments', 'invocation', 'missing'])
 async def test_bridge_approval_cannot_transfer(change: str):
     agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval))
     pending = await agent.run('hi', output_type=[str, DeferredToolRequests])
     assert isinstance(pending.output, DeferredToolRequests)
-    results = pending.output.build_results(approve_all=True)
-    history = pending.all_messages()
+    requests = _requests_adapter.validate_json(_requests_adapter.dump_json(pending.output))
+    results = requests.build_results(approve_all=True)
+    history = ModelMessagesTypeAdapter.validate_json(pending.all_messages_json())
     response = history[-1]
     assert isinstance(response, ModelResponse)
     (call,) = response.tool_calls
@@ -524,8 +561,12 @@ async def test_bridge_approval_cannot_transfer(change: str):
         else:
             args['args_json'] = '{"a":10,"b":2}'
         history[-1] = replace(response, parts=[replace(call, args=args)])
+    fresh, _ = bridged_run(PrepareTools(mark_add_as_needing_approval), resuming=True)
     with pytest.raises(UserError, match='Approval does not match'):
-        await agent.run(message_history=history, deferred_tool_results=results)
+        await fresh.run(
+            message_history=history,
+            deferred_tool_results=_results_adapter.validate_json(_results_adapter.dump_json(results)),
+        )
 
 
 async def test_an_approval_nothing_resolves_fails_the_run_rather_than_running_the_tool():
@@ -546,9 +587,15 @@ async def test_deferred_bridge_approval(approved: bool, wildcard: bool):
     (call,) = requests.approvals
     assert (call.tool_name, call.args, call.tool_call_id) == ('add', {'a': 1, 'b': 2}, 'call')
     assert requests.validated_args == {'call': {'a': 1, 'b': 2}}
-    resumed = await agent.run(
-        message_history=pending.all_messages(),
-        deferred_tool_results=requests.build_results(approvals={'call': approved}),
+    fresh, _ = bridged_run(
+        Permissions(rules=[PermissionRule('ask')]) if wildcard else PrepareTools(mark_add_as_needing_approval),
+        resuming=True,
+    )
+    restored = _requests_adapter.validate_json(_requests_adapter.dump_json(requests))
+    results = restored.build_results(approvals={'call': approved})
+    resumed = await fresh.run(
+        message_history=ModelMessagesTypeAdapter.validate_json(pending.all_messages_json()),
+        deferred_tool_results=_results_adapter.validate_json(_results_adapter.dump_json(results)),
     )
     (answer,) = tool_returns(resumed.all_messages())
     assert answer.tool_name == 'call_mcp_46b42b42_tool'

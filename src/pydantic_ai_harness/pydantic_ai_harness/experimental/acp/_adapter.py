@@ -1046,7 +1046,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             # executed (see `_TurnState.known_non_approval_names`).
             if needs_pending_downgrade(turn.announced_status, turn.known_non_approval_names, call):
                 await self._update_status(turn, call.tool_call_id, 'pending')
-            scope = approval_scope(self._permission_policy, call)
+            scope = approval_scope(self._permission_policy, call, requests)
             person_only = person_only_request(requests.metadata.get(call.tool_call_id))
             decision = (
                 None

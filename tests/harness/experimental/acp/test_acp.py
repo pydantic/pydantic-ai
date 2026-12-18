@@ -1779,6 +1779,64 @@ class TestPermission:
             *persisted_updates,
         ]
 
+    async def test_remembered_mcp_approval_is_scoped_to_one_server(self, tmp_path: Path) -> None:
+        pytest.importorskip('fastmcp')
+        from fastmcp import FastMCP
+
+        from pydantic_ai.capabilities import MCP
+
+        executed: list[str] = []
+
+        def server(name: str) -> FastMCP:
+            local = FastMCP(name)
+
+            @local.tool
+            def add(a: int, b: int) -> int:
+                executed.append(name)
+                return a + b
+
+            return local
+
+        targets = iter([0, 1, 0])
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            if _has_tool_return(messages):
+                yield 'done'
+            else:
+                bridges = [tool.name for tool in info.function_tools if tool.name.startswith('call_mcp_')]
+                assert len(bridges) == 2
+                yield {
+                    0: DeltaToolCall(
+                        name=bridges[next(targets)],
+                        json_args=json.dumps({'tool_name': 'add', 'args_json': '{"a":1,"b":2}'}),
+                    )
+                }
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                MCP(local=server('one'), id='one').with_authority('none'),
+                MCP(local=server('two'), id='two').with_authority('none'),
+                Permissions(rules=[PermissionRule('ask')]),
+            ],
+        )
+        client = FakeClient(decider=lambda _: 'allow_always' if not executed else 'reject_once')
+        async with wire_agent(PydanticAIACPAgent(agent), client) as (conn, _):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            for count in (1, 2, 2):
+                result = await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='add')]
+                )
+                assert result.stop_reason == 'end_turn'
+                assert len(client.permission_requests) == count
+                assert client.permission_requests[-1].title == 'add'
+                assert client.permission_requests[-1].raw_input == {'a': 1, 'b': 2}
+        assert len(executed) == 2
+        assert executed[0] == executed[1]
+
     async def test_allow_always_skips_the_prompt_on_later_turns(self) -> None:
         executed: list[str] = []
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(_approval_agent(executed))

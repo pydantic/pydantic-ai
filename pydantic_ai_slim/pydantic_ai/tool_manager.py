@@ -833,6 +833,10 @@ class ToolManager(Generic[AgentDepsT]):
                 _copy_args(raw_args or {}), allow_partial=pyd_allow_partial, context=ctx.validation_context
             )
 
+        # An approval hook may defer the bridge before dispatch. Only ask about a valid server call.
+        if not allow_partial and (bridge := bridge_tool_of(tool)) is not None:
+            bridge.parse_call(args_dict)
+
         if tool.args_validator_func is not None:
             try:
                 result = tool.args_validator_func(ctx, **args_dict)
@@ -1777,11 +1781,12 @@ class ToolManager(Generic[AgentDepsT]):
         # already raised during validation carries the caller's metadata, so it stays with the path below.
         try:
             if (
-                not approved
-                and validated.args_valid
+                validated.args_valid
                 and validated.deferral is None
                 and (deferred_tool := validated.tool) is not None
                 and deferred_tool.tool_def.defer
+                # Approval grants consent, not a result from an external executor.
+                and (not approved or deferred_tool.tool_def.kind == 'external')
             ):
                 # Convert the *declarative* deferral into the raised one, right where every caller
                 # passes, so the single resolution path below handles both forms identically and a
