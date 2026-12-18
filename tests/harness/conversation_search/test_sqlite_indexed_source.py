@@ -861,3 +861,164 @@ class TestStoredMessages:
 
         assert 'the shared WALRUS' in await _search(_toolset(store), 'walrus')
         assert _rows(database, indexed) == [(2,)]
+
+
+def _delta(
+    database: Path, run_id: str, step_index: int, base_step: int, prefix_len: int, *, whole: bool = False
+) -> None:
+    """Store a run's snapshot as `SqliteStepStore` keeps a delta of a newer one, whatever the store's own layout.
+
+    Its first `prefix_len` messages are then its `base_step` snapshot's, and it keeps references only from there on.
+    `whole` keeps every reference, as the store does for the newest `complete` snapshot it marked as a delta.
+    """
+    conn = sqlite3.connect(database)
+    with conn:
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(snapshots)')}
+        for column in ('base_seq', 'prefix_len'):
+            if column not in columns:
+                conn.execute(f'ALTER TABLE snapshots ADD COLUMN {column} INTEGER')
+        seqs = dict(conn.execute('SELECT step_index, seq FROM snapshots WHERE run_id = ?', (run_id,)).fetchall())
+        conn.execute(
+            'UPDATE snapshots SET base_seq = ?, prefix_len = ? WHERE seq = ?',
+            (seqs[base_step], prefix_len, seqs[step_index]),
+        )
+        if not whole:
+            conn.execute(
+                'DELETE FROM snapshot_message_refs WHERE snapshot_seq = ? AND position < ?',
+                (seqs[step_index], prefix_len),
+            )
+    conn.close()
+
+
+async def _seed_deltas(store: InMemoryStepStore | SqliteStepStore) -> None:
+    """Runs whose earlier snapshots `_layout_deltas` stores as deltas, each holding a message only they hold."""
+    opening, summary, after = _user('the opening'), _user('the SUMMARY of it'), _user('after compaction')
+    rewritten = _response('a rewritten answer')
+    await _seed_run(
+        store,
+        'compacted',
+        [opening, _response('an early MANGO')],
+        [opening, rewritten, _user('next')],
+        # A compaction replaced the history, so this snapshot shares nothing with the one before.
+        [summary, after],
+        [summary, after, _response('a later answer')],
+        conversation_id='c1',
+        minute=1,
+    )
+    start, settled, go_on = _user('the start'), _response('a settled reply'), _user('go on')
+    await store.register_run(RunRecord(run_id='interrupted', conversation_id='c2', started_at=_started(2)))
+    for step_index, (messages, state) in enumerate(
+        (
+            ([start, _response('a PELICAN draft')], 'complete'),
+            ([start, settled, go_on], 'interrupted'),
+            ([start, settled, go_on, _response('done')], 'complete'),
+        )
+    ):
+        await store.save_snapshot(
+            ContinuableSnapshot(run_id='interrupted', step_index=step_index, messages=messages, state=state)
+        )
+    hello = _user('hello there')
+    await _seed_run(
+        store,
+        'marked',
+        [hello, _response('a HERON sighting')],
+        [hello, _response('no birds'), _user('bye')],
+        conversation_id='c3',
+        minute=3,
+    )
+
+
+def _layout_deltas(database: Path) -> None:
+    _delta(database, 'compacted', 0, 1, 1)
+    _delta(database, 'compacted', 2, 3, 2)
+    # The base is `interrupted`, and a delta itself.
+    _delta(database, 'interrupted', 0, 1, 1)
+    _delta(database, 'interrupted', 1, 2, 3)
+    # Marked as a delta, but still referencing its first message: whole.
+    _delta(database, 'marked', 0, 1, 1, whole=True)
+
+
+_DELTA_QUERIES = (
+    'mango',
+    'rewritten',
+    'summary',
+    'compaction',
+    'later',
+    'opening',
+    'pelican',
+    'settled',
+    'done',
+    'start',
+    'heron',
+    'birds',
+    'hello',
+)
+
+
+class TestDeltaSnapshots:
+    """Snapshots `SqliteStepStore` keeps as deltas of newer ones are read whole, as the store's own reads put them together."""
+
+    async def test_earlier_only_messages_match_the_scan(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        memory = InMemoryStepStore()
+        sqlite = SqliteStepStore(database=database)
+        await _seed_deltas(memory)
+        await _seed_deltas(sqlite)
+        _layout_deltas(database)
+        assert _rows(database, "SELECT COUNT(*) FROM snapshots WHERE base_seq IS NOT NULL AND run_id != 'marked'") == [
+            (4,)
+        ]
+
+        for run_id in (None, 'compacted', 'interrupted', 'marked'):
+            for query in _DELTA_QUERIES:
+                expected = await _search(_toolset(memory, context_lines=1), query, run_id=run_id)
+                actual = await _search(_toolset(sqlite, context_lines=1), query, run_id=run_id)
+                assert _excerpts(actual) == _excerpts(expected), (run_id, query)
+
+        # Each is held only by a snapshot stored as a delta, or marked as one.
+        rendered = await _search(_toolset(sqlite, context_lines=0), 'mango pelican heron')
+        assert 'an early MANGO' in rendered
+        assert 'a PELICAN draft' in rendered
+        assert 'a HERON sighting' in rendered
+
+    async def test_a_delta_whose_base_is_gone_is_skipped(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(
+            store, 'r1', [_user('the opening'), _response('an early MANGO')], [_user('the opening')], minute=1
+        )
+        _delta(database, 'r1', 0, 1, 1)
+        await _write(database, "UPDATE snapshots SET base_seq = -1 WHERE run_id = 'r1' AND base_seq IS NOT NULL")
+
+        assert 'No matches' in await _search(_toolset(store), 'mango')
+        assert 'Skipping unparsable snapshot row for run r1' in caplog.text
+
+    async def test_a_run_indexed_before_deltas_were_read_is_indexed_again(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_deltas(store)
+        _layout_deltas(database)
+        assert 'an early MANGO' in await _search(_toolset(store), 'mango')
+        stored = _rows(database, 'SELECT * FROM conversation_search_stored ORDER BY sha256')
+        assert _rows(database, 'SELECT DISTINCT format_version FROM conversation_search_runs') == [(_fts._RUN_FORMAT,)]  # pyright: ignore[reportPrivateUsage]
+
+        # What a build that skipped delta snapshots indexed: the same state, without the message only one holds.
+        await _write(
+            database,
+            "DELETE FROM conversation_search_messages WHERE run_id = 'compacted' AND hash || ' ' || deltas IN "
+            "(SELECT hash || ' ' || deltas FROM conversation_search_documents WHERE words LIKE '%mango%')",
+        )
+        await _write(database, "UPDATE conversation_search_runs SET format_version = '4'")
+        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words LIKE '%mango%'") == [
+            (0,)
+        ]
+
+        assert 'an early MANGO' in await _search(_toolset(SqliteStepStore(database=database)), 'mango')
+        assert _rows(database, 'SELECT DISTINCT format_version FROM conversation_search_runs') == [(_fts._RUN_FORMAT,)]  # pyright: ignore[reportPrivateUsage]
+        # Only the runs are indexed again: each stored message's keys are kept.
+        assert _rows(database, 'SELECT * FROM conversation_search_stored ORDER BY sha256') == stored
+        assert _rows(database, "SELECT value FROM conversation_search_meta WHERE key = 'format'") == [
+            (_fts._FORMAT_VERSION,)  # pyright: ignore[reportPrivateUsage]
+        ]

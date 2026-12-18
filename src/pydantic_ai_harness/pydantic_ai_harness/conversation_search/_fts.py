@@ -71,6 +71,16 @@ versions: each stored message's keys are derived once and kept, so processes on 
 database read the same keys instead of re-indexing each other's runs.
 """
 
+_RECORD_VERSION = '2'
+"""How a run's record is rebuilt from the store's snapshots; a change re-indexes every run, keeping stored keys and words.
+
+Bump it when the rebuild changes but a stored message's keys and words do not. Version 2 reads snapshots that
+`SqliteStepStore` keeps as deltas of newer ones, which version 1 skipped, so a run it indexed could miss messages.
+"""
+
+_RUN_FORMAT = f'{_FORMAT_VERSION}.{_RECORD_VERSION}'
+"""Stored with each indexed run. A run indexed under another `_FORMAT_VERSION` has its documents rendered again."""
+
 _State = tuple[str, int, int]
 """A run's registration (conversation, registration id, start), max `complete` snapshot `seq`, and their count."""
 
@@ -373,6 +383,42 @@ def _rebuild(snapshots: Sequence[Sequence[_Item]], materialize: Callable[[_Item]
     return record.items
 
 
+def _references(conn: sqlite3.Connection, seqs: Sequence[int]) -> dict[int, list[str]]:
+    """Each of `seqs`' stored message keys in history order, as `SqliteStepStore` puts its history together.
+
+    A snapshot the store keeps as a delta of a newer one has `base_seq` and `prefix_len` set and no
+    reference at position 0: its first `prefix_len` messages are those of its `base_seq` snapshot, in
+    whatever state, which may be a delta itself. Its own references start at `prefix_len`. A snapshot
+    with `prefix_len` set that still references position 0 is whole. A store that predates deltas has
+    neither column. Bases are always newer, so resolving newest first finds each base already whole.
+    """
+    with_deltas = 'base_seq' in SqliteStepStore._snapshot_columns(conn)  # pyright: ignore[reportPrivateUsage]
+    deltas: dict[int, tuple[int, int]] = {}
+    read: set[int] = set()
+    pending = list(seqs)
+    while with_deltas and pending:
+        read.update(pending)
+        for seq, base_seq, prefix_len in conn.execute(
+            'SELECT seq, base_seq, prefix_len FROM snapshots s WHERE seq IN (SELECT value FROM json_each(?)) '
+            'AND base_seq IS NOT NULL AND prefix_len AND NOT EXISTS ('
+            'SELECT 1 FROM snapshot_message_refs r WHERE r.snapshot_seq = s.seq AND r.position = 0)',
+            (json.dumps(pending),),
+        ):
+            deltas[seq] = (base_seq, prefix_len)
+        pending = sorted({base_seq for base_seq, _ in deltas.values()} - read)
+    references: dict[int, list[str]] = {}
+    for seq, sha256 in conn.execute(
+        'SELECT snapshot_seq, sha256 FROM snapshot_message_refs WHERE snapshot_seq IN '
+        '(SELECT value FROM json_each(?)) ORDER BY snapshot_seq, position',
+        (json.dumps(sorted(read | set(seqs))),),
+    ):
+        references.setdefault(seq, []).append(sha256)
+    for seq in sorted(deltas, reverse=True):
+        base_seq, prefix_len = deltas[seq]
+        references[seq] = references.get(base_seq, [])[:prefix_len] + references.get(seq, [])
+    return references
+
+
 class _Undecodable(ValueError):
     """A stored message that is missing or does not decode, so the snapshots holding it are skipped."""
 
@@ -416,13 +462,7 @@ class _StoredRecords:
         rows: list[tuple[int, str]] = conn.execute(
             "SELECT seq, messages FROM snapshots WHERE run_id = ? AND state = 'complete' ORDER BY seq", (run_id,)
         ).fetchall()
-        references: dict[int, list[str]] = {}
-        for seq, sha256 in conn.execute(
-            'SELECT snapshot_seq, sha256 FROM snapshot_message_refs WHERE snapshot_seq IN '
-            "(SELECT seq FROM snapshots WHERE run_id = ? AND state = 'complete') ORDER BY snapshot_seq, position",
-            (run_id,),
-        ):
-            references.setdefault(seq, []).append(sha256)
+        references = _references(conn, [seq for seq, _ in rows])
         snapshots: list[list[_Item]] = []
         for seq, messages in rows:
             try:
@@ -888,9 +928,9 @@ class _SqliteSearchIndex:
                 )
             }
         return {
-            run_id: (state, run_id in indexed and indexed[run_id][3] != _FORMAT_VERSION)
+            run_id: (state, run_id in indexed and indexed[run_id][3].partition('.')[0] != _FORMAT_VERSION)
             for run_id, state in current.items()
-            if indexed.get(run_id) != (*state, _FORMAT_VERSION)
+            if indexed.get(run_id) != (*state, _RUN_FORMAT)
         }
 
     async def _load(self, run_id: str, rerender: bool) -> _Loaded:
@@ -960,7 +1000,7 @@ class _SqliteSearchIndex:
             current = conn.execute(_CURRENT_STATE, (_ids([run_id]),)).fetchone()
             if current is None or current[1] != state[0]:
                 return
-            if indexed in ((*state, _FORMAT_VERSION), (*current[1:], _FORMAT_VERSION)):
+            if indexed in ((*state, _RUN_FORMAT), (*current[1:], _RUN_FORMAT)):
                 return
             _store_derived(conn, loaded.stored)
             conn.execute('DELETE FROM conversation_search_messages WHERE run_id = ?', (run_id,))
@@ -991,7 +1031,7 @@ class _SqliteSearchIndex:
             conn.execute(
                 'INSERT OR REPLACE INTO conversation_search_runs '
                 '(run_id, registration, snapshot_seq, snapshot_count, format_version) VALUES (?, ?, ?, ?, ?)',
-                (run_id, *state, _FORMAT_VERSION),
+                (run_id, *state, _RUN_FORMAT),
             )
 
     async def read(self, query: Callable[[_IndexReader], T]) -> T:
