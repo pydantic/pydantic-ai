@@ -102,6 +102,7 @@ from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 with try_import() as ui_adapters_available:
     from pydantic_ai.ui.ag_ui import AGUIAdapter
+    from pydantic_ai.ui.ag_ui._utils import ENCRYPTED_VALUE_VERSION, detect_ag_ui_version, parse_ag_ui_version
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 COMPACTION_USAGE = RequestUsage(input_tokens=1000, output_tokens=50)
@@ -3925,26 +3926,49 @@ def _through_ag_ui(messages: list[ModelMessage]) -> list[ModelMessage]:
 
 
 @pytest.mark.skipif(not ui_adapters_available(), reason='UI adapter dependencies not installed')
-# The lowest `ag-ui-protocol` can't carry `tool_kind` either, and says so.
-@pytest.mark.filterwarnings('ignore:ag-ui-protocol 0.1.10 predates:UserWarning')
-@pytest.mark.parametrize('round_trip', [_through_vercel_ai, _through_ag_ui])
-async def test_a_history_rebuilt_without_run_id_keeps_the_reset(
+@pytest.mark.parametrize(
+    'round_trip',
+    [
+        _through_vercel_ai,
+        pytest.param(
+            _through_ag_ui,
+            # Below it, the `load_capability` exchange loads back as a plain tool call, so the history has no load.
+            marks=pytest.mark.skipif(
+                not ui_adapters_available() or parse_ag_ui_version(detect_ag_ui_version()) < ENCRYPTED_VALUE_VERSION,
+                reason='`ag-ui-protocol` before 0.1.11 has no carrier for `tool_kind`',
+            ),
+        ),
+    ],
+)
+async def test_a_history_rebuilt_without_run_id_keeps_the_load(
     round_trip: Callable[[list[ModelMessage]], list[ModelMessage]],
 ):
-    """A UI adapter rebuilds the history without `run_id`, so its compaction still unloads the capability.
+    """A UI adapter rebuilds the history without `run_id`, and its provider compaction still keeps the capability loaded.
 
-    The "a compaction resets loads" contract of #7225 and #7271 stays for such a history until the design
-    decision in https://github.com/pydantic/pydantic-ai/issues/17183.
+    The compaction came back on the response that ended the turn, so the next run's first request records the load
+    again: the capability's tool is offered and runs, and its instructions are stated after the compaction (#17183).
     """
     provider = _InRequestCompaction(answers=True)
     agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
     history = round_trip((await agent.run('hi')).all_messages())
     assert all(message.run_id is None for message in history if isinstance(message, ModelResponse))
+    assert recorded_load_ids(history) == []
 
     result = await agent.run('again', message_history=history)
 
-    assert 'get_forecast' not in provider.offered[2]
-    assert recorded_load_ids(result.all_messages()) == []
+    assert 'get_forecast' in provider.offered[2]
+    assert recorded_load_ids(result.new_messages()) == ['weather']
+    assert [
+        part.content
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'get_forecast'
+    ] == ['Sunny in Rome']
+    sent = provider.sent[2]
+    compaction = next(
+        index for index, message in enumerate(sent) if any(isinstance(part, CompactionPart) for part in message.parts)
+    )
+    assert _stated(sent[compaction:]) == 1
 
 
 async def test_a_capability_no_longer_deferred_is_not_recorded_after_an_in_request_compaction():
@@ -3961,13 +3985,15 @@ async def test_a_capability_no_longer_deferred_is_not_recorded_after_an_in_reque
 
 
 async def test_records_from_the_hook_path_are_not_repeated():
-    """A provider's compaction response through the `compact_history` hook already has the records."""
+    """A provider's compaction response through the `compact_history` hook already has the records.
+
+    The next request's restore looks at that response too, and finds them.
+    """
 
     def native(request: CompactionRequest) -> CompactionResult:
         part = CompactionPart(provider_name='openai', provider_details={'encrypted_content': 'gAAA'})
         return CompactionResult(
-            # A hook's response has no `run_id`; this one has, so the next request's restore looks at it too.
-            messages=[ModelResponse(parts=[part], provider_name='openai', run_id='earlier'), *request.messages[-3:]],
+            messages=[ModelResponse(parts=[part], provider_name='openai'), *request.messages[-3:]],
             part=part,
             handler='native',
             kept_from=1,

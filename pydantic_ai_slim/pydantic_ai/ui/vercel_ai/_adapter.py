@@ -1592,12 +1592,15 @@ def _load_user_file(part: FileUIPart) -> MultiModalContent:
 def _load_user_data_part(builder: MessagesBuilder, part: DataUIPart, content: list[UserContent]) -> None:
     """Load a data part of a user `UIMessage`, closing off the user content before a record that follows it."""
     if part.type == TOOL_AVAILABILITY_DELTA_DATA_TYPE and _is_str_dict(part.data):
+        # After the prompt it was recorded behind, as a load restored after a compaction is (#17183).
+        _flush_user_prompt(builder, content)
         builder.add(tool_availability_delta_from_payload(part.data))
     elif (
         part.type == CAPABILITY_LOAD_DELTA_DATA_TYPE
         and _is_str_dict(part.data)
         and (load_part := capability_load_delta_from_payload(part.data)) is not None
     ):
+        _flush_user_prompt(builder, content)
         builder.add(load_part)
     elif (
         part.type == COMPACTION_DATA_TYPE
