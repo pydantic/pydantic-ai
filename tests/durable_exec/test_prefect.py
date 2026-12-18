@@ -3946,7 +3946,6 @@ def test_cache_key_run_context_projection_is_exhaustive():
         'partial_output',  # only set for output validators, which run in flow code, never inside a task
         'run_id',  # per-run id; deliberately excluded so an identical run replays instead of re-executing
         'conversation_id',  # per-conversation id; same rationale as run_id
-        'conversation_step',  # derived from the message history, which `messages` already projects
         'capability_active',  # derived from loaded_capability_ids plus the static capability set, which are projected
         '_mcp_tool_defs_cache',  # live per-run memo of MCP tool defs, reconstructed from messages
         '_appended_messages',  # live record of the history, which `messages` already projects
@@ -4022,6 +4021,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         retry=1,
         max_retries=3,
         run_step=4,
+        conversation_step=6,
         tool_call_approved=True,
         tool_call_metadata={'approved_by': 'ops'},
         metadata={'trace': 'abc'},
@@ -4063,6 +4063,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
                 'retry': 1,
                 'max_retries': 3,
                 'run_step': 4,
+                'conversation_step': 6,
                 'loaded_capability_ids': ['cap-a', 'cap-b'],
                 'discovered_tool_names': ['tool-a', 'tool-b'],
                 '_anchored_evidence': (['anchored-tool'], ['anchored-cap']),
