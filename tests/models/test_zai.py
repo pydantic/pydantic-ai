@@ -1085,3 +1085,41 @@ async def test_zai_tool_stream_streams_tool_call_arguments(
 
     assert zai_request_fields(request_capture) == expected_request_fields
     assert events == expected_events
+
+
+async def test_zai_max_tokens_sent_as_max_tokens(allow_model_requests: None):
+    """A `max_tokens` setting reaches Z.AI as `max_tokens`, the only field its endpoint documents.
+
+    Z.AI silently ignores `max_completion_tokens`, which the OpenAI chat schema prefers, so the
+    provider profile turns that preference off; otherwise the setting would go out unenforced.
+    """
+    message = ChatCompletionMessage(role='assistant', content='Hello')
+    completion = chat.ChatCompletion.model_construct(
+        id='123',
+        choices=[Choice.model_construct(finish_reason='stop', index=0, message=message)],
+        created=1704067200,  # 2024-01-01
+        model='glm-4.5-flash',
+        object='chat.completion',
+    )
+    client = MockOpenAI.create_mock(completion)
+    agent = Agent(ZaiModel('glm-4.5-flash', provider=ZaiProvider(openai_client=client)))
+
+    result = await agent.run('Hi', model_settings=ModelSettings(max_tokens=8))
+
+    assert result.output == 'Hello'
+    kwargs = get_mock_chat_completion_kwargs(client)[-1]
+    assert kwargs['max_tokens'] == 8
+    assert 'max_completion_tokens' not in kwargs
+
+
+async def test_zai_streaming_max_tokens_sent_as_max_tokens(allow_model_requests: None):
+    """The streaming request body carries the same `max_tokens` field as the non-streaming one."""
+    client = MockOpenAI.create_mock_stream([zai_chunk(ChoiceDelta(content='Hello'), 'stop')])
+    agent = Agent(ZaiModel('glm-4.5-flash', provider=ZaiProvider(openai_client=client)))
+
+    async with agent.run_stream('Hi', model_settings=ModelSettings(max_tokens=8)) as streamed:
+        assert await streamed.get_output() == 'Hello'
+
+    kwargs = get_mock_chat_completion_kwargs(client)[-1]
+    assert kwargs['max_tokens'] == 8
+    assert 'max_completion_tokens' not in kwargs

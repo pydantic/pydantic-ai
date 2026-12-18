@@ -71,6 +71,9 @@ class ZaiProvider(_OpenAISDKProvider):
                 supports_json_object_output=True,
                 openai_chat_thinking_field='reasoning_content',
                 openai_chat_send_back_thinking_parts='field',
+                # Z.AI's Chat Completions endpoint documents only `max_tokens` and silently ignores
+                # `max_completion_tokens`, which would let the `max_tokens` setting go unenforced.
+                openai_chat_supports_max_completion_tokens=False,
             ),
             special_token_route_profile('zai', model_name),
         )
