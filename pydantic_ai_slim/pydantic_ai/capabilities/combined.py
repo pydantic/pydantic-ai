@@ -497,14 +497,16 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 instructions.extend(capability._collect_instructions())
         return instructions
 
-    def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
+    def _lowered_instruction_sources(
+        self, *, wrappers_relay: bool = True
+    ) -> list[_LoweredInstructionSource[AgentDepsT]]:
         # Each source is judged on its own: `with_authority` lowers a container's children too. A container whose
         # subclass took `get_instructions` over decides what it says instead of its lowered children, whose toolsets'
         # instructions are still stated; below operator authority, what it says is a block of its own.
         children = [
             source
             for capability in self._ordered_instruction_sources()
-            for source in capability._lowered_instruction_sources()
+            for source in capability._lowered_instruction_sources(wrappers_relay=wrappers_relay)
         ]
         if type(self).get_instructions is CombinedCapability.get_instructions:
             sources = children

@@ -411,11 +411,15 @@ works in a subfolder. Agent Skills, your own skill
 folders included, stay out of the skill catalog: the model lists them with `list_skills` and
 reads one with `load_skill`, as tool output, and a skill's `/command` sends it after your command
 line as the repository's data. The read-only Review specialist keeps the authority
-for the directory it is sent to. A project MCP server you accepted with `/mcp trust accept` is capped at the folder's authority,
-whatever its own `authority` setting asks for: in an untrusted folder, Pax lowers its capability to `'none'`
-(see [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted)). Agent folders do not check it yet,
-and load as before in both cases. A `/workspace` conversation works in the sandbox's own workspace,
-which does not take the decision yet.
+for the directory it is sent to. Agent folders are not loaded while the folder is untrusted.
+
+Pax uses the session folder, not the sandbox workspace, to set the maximum authority
+for project MCP servers, even in a `/workspace` conversation. The same cap applies to
+`.mcp.json` and `.pax/mcp_servers.json` (including the `.clai` fallback) from the
+session folder up to the repository root. If you haven't
+trusted the session folder, the server's authority is `'none'`,
+even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more.
+See [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted).
 
 ### Code in a trusted folder that is not yours
 
@@ -2965,7 +2969,16 @@ The menu is the built-in `ask_user` plugin around the harness's
 [`AskUser`](../../../docs/harness/ask-user.md) capability. The capability only knows an
 `Answerer`; the terminal menu is one, and [PLUGINS.md](../PLUGINS.md#ask_user-questions-answered-from-the-terminal)
 shows how to put a different one, a web form for instance, in its place.
-`/plugins disable ask_user` removes the tool.
+`/plugins disable ask_user` removes the tool, and the approval picker with it.
+
+For a session nobody watches, set `questions` to `false` in `/plugins configure ask_user`: the model
+gets no `ask_user_question`, so it can't wait on you, and a call it makes anyway fails at once so it
+carries on with its own choice. Approvals still ask. To keep questions but stop them waiting for
+good, set `question_timeout_seconds`: when nobody answers a question in time, the model is told so,
+picks for itself and says which choice it made, and the transcript shows that nobody answered. The
+timeout never applies to approvals, so it can't approve anything. Headless `-p` runs never offer the
+tool. Both settings are for the terminal picker: while the web UI answers questions, its `ask_user`
+setting in `/plugins configure web` decides instead.
 
 ### Permissions
 
@@ -3067,8 +3080,8 @@ belongs in a [gateway](../../../docs/gateway.md).
 | macOS | `/Library/Application Support/Pax/managed-settings.json` |
 | Windows | `%ProgramData%\Pax\managed-settings.json` |
 
-No environment variable moves it. Without the file, nothing changes. A file the current user can write still
-applies, but `pax config show` warns that it is not locked down.
+No environment variable moves it. Without the file, nothing changes. A file the current user can write, or whose folder they can write, still
+applies, but `pax config show` warns that it is not locked down. On Windows, where `os.access` ignores ACLs, Pax reads the ACLs of the file it opened, from the same handle it read the settings from, and of its folder: they are locked down only when the owner and every account that can write the file, or delete or take over it or its folder, is the `Administrators` group, `SYSTEM` or `TrustedInstaller`. A user who may only add files to the folder, as the default `%ProgramData%` ACL allows, does not unlock it. It does not matter who runs Pax, as long as they can read the ACLs; ACLs they cannot read count as not locked down. A path that leads somewhere else, such as through a junction or symbolic link at the file, its folder or a folder above it, counts as not locked down; so does one that reaches the file through a short (8.3) name or a mapped drive, so check where `%ProgramData%` leads when the warning appears. A hard link is not detected, and on POSIX the check is by path.
 
 ```json
 {
@@ -3107,11 +3120,11 @@ a message that names the file: `/set` and `/config` of a locked key, `pax config
 A file that cannot be read, is not valid JSON, has a key Pax does not know outside `defaults`, has a bad rule
 string, or has a `locked` entry that is not a setting or has no value in `defaults`, stops Pax starting, with a message
 naming the file and the key. A `defaults` key Pax does not know, or a value it rejects, prints a warning naming
-the key and is dropped; the rest apply. The file is also protected like Pax's own settings: outside `full`, a write to
+the key and is dropped; the rest apply. The file's path is also protected like Pax's own settings, even when no file exists: outside `full`, a write to
 it or a command naming it asks.
 
-When the file applies, every span of a run carries `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
-(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down; left out on Windows, where Pax can't read the folder's ACL), and `pax.managed.version` when set.
+When the file applies, the `Pax session` root span and each run's span (not its model and tool spans) carry `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
+(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down), and `pax.managed.version` when set.
 
 ### A decision model
 
@@ -3413,7 +3426,7 @@ path, such as `my-app-3f2a9c1b0d4e5f67/main/`. `/memory` shows this project's fo
 delete the notes there, or delete the folder to forget everything; the next turn reads the change.
 It is not available on Windows yet.
 
-The notebook reaches the model as data the agent wrote in an earlier run, inside a `<memory>` block
+The notebook reaches the model as the memory snapshot, data the agent wrote in an earlier run,
 on your side of the conversation, never as instructions, so a note can't speak for you or for
 Pax. That holds in a folder you don't trust too, but a note the model saved while reading such a
 folder's files can carry their text into later sessions of the same project. The notebook is added
@@ -3451,8 +3464,8 @@ Use foreground delegation when the answer is needed immediately, and background
 delegation for independent work. Give each child a self-contained task with
 paths, constraints, and expected evidence. A background acceptance receipt is
 not a result. Pax delivers a settled child's report through core's native
-queued-message API, as the child's output framed as `<task_output>` task
-data, never in system voice. Reports are not user
+queued-message API, as the child's output in a
+`<pyai:data kind="subagents.task_output">` frame, never in system voice. Reports are not user
 instructions or permission grants, and the transcript, `/rewind` and the web
 history don't show them as prompts you typed. In the interactive stock CLI, a report
 that arrives while idle automatically continues the parent. No extra user prompt
@@ -3815,7 +3828,7 @@ Saved conversations that are not open remain available through `/resume`.
 
 `pax sessions send TARGET TEXT` messages a live session from another terminal, script, or
 agent. `TARGET` is an ID prefix from `pax sessions` or a conversation ID, and `-` as `TEXT`
-reads the message from stdin. The model reads it as a `<peer_message>` from the name `--as`
+reads the message from stdin. The model reads it as a peer message from the name `--as`
 gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
 an open question or approval, or carry your approvals. It prints how the session took it:
 

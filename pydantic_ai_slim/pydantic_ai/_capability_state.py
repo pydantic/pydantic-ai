@@ -24,7 +24,7 @@ from typing import (
 from pydantic import PydanticSchemaGenerationError, PydanticUndefinedAnnotation, TypeAdapter, ValidationError
 from typing_extensions import TypeVar
 
-from ._utils import is_list, is_str_dict, own_annotations
+from ._utils import is_classvar_annotation, is_list, is_str_dict, own_annotations
 from .exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
 
 if TYPE_CHECKING:
@@ -82,7 +82,8 @@ class CapabilityState(Generic[StateT]):
     the capability doesn't need a [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] copy to hold it.
     Declare it as a `ClassVar`, so it's never a dataclass field, a constructor parameter or part of an agent spec,
     and read it by calling the attribute with the run context: the first read in a run creates the value with
-    `factory`.
+    `factory`. To update state, mutate the returned object in place. There's no setter: for a counter,
+    put an `int` field on a mutable dataclass rather than declaring `CapabilityState(int)`.
 
     ```python {test="skip" lint="skip"}
     @dataclass
@@ -150,7 +151,8 @@ class CapabilityState(Generic[StateT]):
         """Declare state created by `factory`, a function or class called with no arguments.
 
         Args:
-            factory: Creates the value. Setup that needs the run context or I/O goes in
+            factory: Creates a fresh value. Return a mutable object for state you update in place.
+                Setup that needs the run context or I/O goes in
                 [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] instead. With
                 `tool_access='copy'`, it must be a class (such as a dataclass or `list[str]`) or a function with a
                 return annotation, of a type Pydantic can serialize, and it should return equal values each time it's
@@ -168,10 +170,7 @@ class CapabilityState(Generic[StateT]):
 
     def __set_name__(self, owner: type[Any], name: str) -> None:
         annotation = own_annotations(owner).get(name)
-        # A string under `from __future__ import annotations`, otherwise a `typing.ClassVar` or a forward reference to
-        # one: each spells `ClassVar` when printed. Without `ClassVar`, `@dataclass` and Pydantic would make the state a
-        # field, and so configuration.
-        if annotation is not None and 'ClassVar' not in str(annotation):
+        if annotation is not None and not is_classvar_annotation(annotation):
             raise UserError(
                 f'`{owner.__name__}.{name}` must be declared as `ClassVar[CapabilityState[...]]`: state lives on the '
                 'run, and configuration goes in fields.'
@@ -195,8 +194,8 @@ class CapabilityState(Generic[StateT]):
         store = ctx._run_state  # pyright: ignore[reportPrivateUsage]
         if store is None:
             raise UserError(
-                f'`{self._label}` is only available during an agent run: read it with the `RunContext` a hook or tool '
-                'of the run receives.'
+                f'`{self._label}` requires capability state. Use the context a hook or tool receives, or call '
+                '`with_capability_state()` on a hand-built `RunContext` for testing.'
             )
         return store.get(capability, self)
 
