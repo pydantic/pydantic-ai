@@ -198,8 +198,6 @@ def _decoded(
 
 def _held_entry(ctx: RunContext[Any], key: str) -> Skill | None:
     """The entry the skill was last loaded from in this conversation, kept in its `SKILL.md` tool result."""
-    from fastmcp.skills import Skill
-
     # A prefix or rename changes the name the model calls the tool by, and two servers can each have one, so the
     # results to look at are the ones under the name of the call being answered.
     tool_name = next(
@@ -219,14 +217,17 @@ def _held_entry(ctx: RunContext[Any], key: str) -> Skill | None:
         for part in reversed(message.parts)
         if isinstance(part, messages.ToolReturnPart) and part.tool_name == tool_name
     )
-    for part in results:
-        metadata = cast(object, part.metadata)
-        if not isinstance(metadata, dict) or SKILL_TOOL_METADATA_KEY not in metadata:
-            continue
-        entry = Skill.model_validate(cast(dict[str, Any], metadata)[SKILL_TOOL_METADATA_KEY])
-        if skill_key(entry.uri) == key:
-            return entry
-    return None
+    return next((entry for part in results if (entry := _kept_entry(part)) and skill_key(entry.uri) == key), None)
+
+
+def _kept_entry(part: messages.ToolReturnPart) -> Skill | None:
+    """The entry a `SKILL.md` result keeps in its metadata, if `part` is one."""
+    from fastmcp.skills import Skill
+
+    metadata = cast(object, part.metadata)
+    if not isinstance(metadata, dict) or SKILL_TOOL_METADATA_KEY not in metadata:
+        return None
+    return Skill.model_validate(cast(dict[str, Any], metadata)[SKILL_TOOL_METADATA_KEY])
 
 
 def _frontmatter(text: str) -> object:
