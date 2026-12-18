@@ -6,7 +6,12 @@ from typing import Literal, assert_never, cast
 
 import httpx2
 
-from pydantic_ai._model_errors import connection_error, google_status_error, google_transport_status_error
+from pydantic_ai._model_errors import (
+    connection_error,
+    google_credential_error,
+    google_status_error,
+    google_transport_status_error,
+)
 from pydantic_ai._utils import is_google_files_api_url, is_str_dict
 from pydantic_ai.exceptions import (
     ContentFilterError,
@@ -264,7 +269,7 @@ class GoogleImageGenerationModel(ImageGenerationModel):
         except (GoogleAuthTransportError, GoogleAuthRefreshError) as e:
             # `google.genai` refreshes credentials before sending, so a failed refresh surfaces as google-auth's
             # own error, not an `APIError` or an httpx transport error (#17379).
-            raise connection_error(self.model_name, transport_error_message(e), e, timeout=False) from e
+            raise google_credential_error(self.model_name, e) from e
 
         return self._map_response(prompt, response)
 

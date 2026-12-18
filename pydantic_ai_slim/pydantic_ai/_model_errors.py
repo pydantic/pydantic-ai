@@ -529,6 +529,16 @@ def bedrock_credential_error(model_name: str, error: Exception) -> ModelConnecti
     return connection_error(model_name, message, error, timeout=False)
 
 
+def google_credential_error(model_name: str, error: Exception) -> ModelConnectionError:
+    """A `ModelConnectionError` for a google-auth `error` refreshing Google credentials, with a fixed message.
+
+    google-auth refreshes credentials while `google.genai` builds a request. Its message can hold the token
+    endpoint's response data or a credential executable's output, so it's only on `__cause__`.
+    """
+    message = f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
+    return connection_error(model_name, message, error, timeout=False)
+
+
 def aws_credential_retrieval_errors() -> tuple[type[Exception], ...]:
     """The botocore errors that `bedrock_credential_error` maps, or none while botocore isn't imported.
 

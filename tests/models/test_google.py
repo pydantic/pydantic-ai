@@ -6081,23 +6081,31 @@ async def test_google_connect_error_is_wrapped(allow_model_requests: None, strea
 
 
 @pytest.mark.parametrize(
-    ('refresh_error', 'stream'),
+    ('error_kind', 'mode'),
     [
-        pytest.param(GoogleAuthTransportError('token endpoint unreachable'), False, id='transport-request'),
-        pytest.param(GoogleAuthTransportError('token endpoint unreachable'), True, id='transport-stream'),
-        pytest.param(GoogleAuthRefreshError('missing token file'), False, id='refresh-request'),
-        pytest.param(GoogleAuthRefreshError('missing token file'), True, id='refresh-stream'),
+        pytest.param('transport', 'request', id='transport-request'),
+        pytest.param('transport', 'stream', id='transport-stream'),
+        pytest.param('transport', 'count_tokens', id='transport-count_tokens'),
+        pytest.param('refresh', 'request', id='refresh-request'),
+        pytest.param('refresh', 'stream', id='refresh-stream'),
+        pytest.param('refresh', 'count_tokens', id='refresh-count_tokens'),
     ],
 )
 async def test_google_credential_refresh_error_is_wrapped(
     allow_model_requests: None,
-    refresh_error: GoogleAuthTransportError | GoogleAuthRefreshError,
-    stream: bool,
+    error_kind: str,
+    mode: str,
 ):
     """A failed credential refresh raises `ModelConnectionError`, not google-auth's own error (#17379).
 
+    The error is built in the test, not at collection, so the module collects without `google-auth`.
     `google.genai` refreshes credentials before sending, so no request is made and there is nothing to record.
     """
+    refresh_error: GoogleAuthTransportError | GoogleAuthRefreshError = (
+        GoogleAuthTransportError('token endpoint unreachable')
+        if error_kind == 'transport'
+        else GoogleAuthRefreshError('missing token file')
+    )
 
     class FailingCredentials(GoogleCredentials):
         def refresh(self, request: object) -> None:
@@ -6114,14 +6122,18 @@ async def test_google_credential_refresh_error_is_wrapped(
     model = GoogleModel('gemini-2.5-flash', provider=provider)
 
     with pytest.raises(ModelAPIError) as exc_info:
-        if stream:
+        if mode == 'stream':
             async with Agent(model).run_stream('test'):
                 pass  # pragma: no cover
+        elif mode == 'count_tokens':
+            await Agent(model).run(
+                'test', usage_limits=UsageLimits(input_tokens_limit=100, count_tokens_before_request=True)
+            )
         else:
             await Agent(model).run('test')
 
     assert type(exc_info.value) is ModelConnectionError
-    assert exc_info.value.message == str(refresh_error)
+    assert exc_info.value.message == f'Failed to retrieve Google credentials (`{type(refresh_error).__name__}`)'
     assert exc_info.value.__cause__ is refresh_error
 
 

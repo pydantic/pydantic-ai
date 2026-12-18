@@ -2218,20 +2218,18 @@ async def test_google_image_generation_transport_error(
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
-@pytest.mark.parametrize(
-    'refresh_error',
-    [
-        pytest.param(GoogleAuthTransportError('token endpoint unreachable'), id='transport'),
-        pytest.param(GoogleAuthRefreshError('missing token file'), id='refresh'),
-    ],
-)
-async def test_google_image_generation_credential_refresh_error_is_wrapped(
-    refresh_error: GoogleAuthTransportError | GoogleAuthRefreshError,
-):
+@pytest.mark.parametrize('error_kind', ['transport', 'refresh'])
+async def test_google_image_generation_credential_refresh_error_is_wrapped(error_kind: str):
     """A failed credential refresh raises `ModelConnectionError`, not google-auth's own error (#17379).
 
+    The error is built in the test, not at collection, so the module collects without `google-auth`.
     `google.genai` refreshes credentials before sending, so no request is made and there is nothing to record.
     """
+    refresh_error: GoogleAuthTransportError | GoogleAuthRefreshError = (
+        GoogleAuthTransportError('token endpoint unreachable')
+        if error_kind == 'transport'
+        else GoogleAuthRefreshError('missing token file')
+    )
 
     class FailingCredentials(GoogleCredentials):
         def refresh(self, request: object) -> None:
@@ -2251,7 +2249,7 @@ async def test_google_image_generation_credential_refresh_error_is_wrapped(
         await model.generate('tiny robot')
 
     assert type(exc_info.value) is ModelConnectionError
-    assert exc_info.value.message == str(refresh_error)
+    assert exc_info.value.message == f'Failed to retrieve Google credentials (`{type(refresh_error).__name__}`)'
     assert exc_info.value.__cause__ is refresh_error
 
 
