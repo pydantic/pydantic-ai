@@ -242,6 +242,11 @@ so the tool returns them as its result, which works on every provider. When a se
 [seeded](history.md#seeding-a-session) with the history of a regular run that loaded a capability, the
 session's instructions include that capability's instructions instead.
 
+An [on-demand capability](../capabilities/on-demand.md) below `'operator'` isn't listed in a session's catalog: a
+regular run sends its catalog entry as a block of framed data, which a session has no channel for, so the model there
+only loads it by an `id` it learns elsewhere (see [lowered capabilities](../capabilities/custom.md) and the
+[tracking issue](https://github.com/pydantic/pydantic-ai/issues/14458)).
+
 A capability that contributes tools also has to give the model those tools mid-conversation. On a
 model whose [profile](overview.md#provider-support) sets
 [`supports_tool_updates`][pydantic_ai.realtime.RealtimeModelProfile.supports_tool_updates] (OpenAI
