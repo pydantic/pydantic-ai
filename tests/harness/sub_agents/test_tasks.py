@@ -23,7 +23,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import LocalWorkspace, ReinjectSystemPrompt
+from pydantic_ai.capabilities import ReinjectSystemPrompt
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -46,6 +46,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings
 from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection, RealtimeInput, ResponseDone
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.step_persistence import FileStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import (
@@ -596,9 +597,8 @@ async def test_realtime_without_user_listings_does_not_warn(tmp_path: Path) -> N
     folder = tmp_path / 'skills' / 'review'
     folder.mkdir(parents=True)
     (folder / 'SKILL.md').write_text('---\nname: review\ndescription: Review code\n---\nCheck the diff.')
-    agent = Agent(
-        capabilities=[LocalWorkspace(tmp_path, authority='none'), Skills('skills'), SubAgents(agent_folders=None)]
-    )
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
+    agent = Agent(capabilities=[Skills('skills', workspace=workspace), SubAgents(agent_folders=None)])
     async with agent.realtime(_OneReplyModel(_OneReplyConnection())).session():
         pass
 
@@ -609,8 +609,9 @@ async def test_realtime_warns_for_user_listings(tmp_path: Path) -> None:
     (folder / 'SKILL.md').write_text('---\nname: review\ndescription: Review code\n---\nCheck the diff.')
     (tmp_path / 'agents').mkdir()
     (tmp_path / 'agents' / 'helper.md').write_text('---\nname: helper\ndescription: Help out\n---\nHelp the user.')
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user')
     agent = Agent(
-        capabilities=[LocalWorkspace(tmp_path, authority='user'), Skills('skills'), SubAgents(agent_folders=['agents'])]
+        capabilities=[Skills('skills', workspace=workspace), SubAgents(agent_folders=['agents'], workspace=workspace)]
     )
     with pytest.warns(UserWarning, match='before_model_request') as warnings:
         async with agent.realtime(_OneReplyModel(_OneReplyConnection())).session():
