@@ -719,6 +719,12 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         )
         self._run_toolset = self._make_toolset()
 
+    def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
+        # Only user listings need before_model_request. Still warn for hooks added by subclasses.
+        if self._user_listings is not None and self._user_listings.parts:
+            return super()._realtime_uncalled_hooks()
+        return self._realtime_uncalled_hooks_overriding(SubAgents)
+
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:

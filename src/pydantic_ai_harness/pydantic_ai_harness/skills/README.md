@@ -214,6 +214,9 @@ out of the catalog, the instructions and every tool definition, but:
 - `load_skill` adds the skill's instructions to the conversation right after its
   result, framed the same way, rather than returning them as tool output.
 
+Realtime sessions don't call `before_model_request`, so they warn instead of
+adding these listings to the conversation. The model can still call `list_skills`.
+
 `list_skills` lists these skills as well, and `read_skill_file` returns their
 files as tool output, as for any skill below `'operator'`. Like all framing, this
 is best-effort hardening: the model still

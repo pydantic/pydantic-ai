@@ -597,6 +597,12 @@ class Skills(AbstractCapability[AgentDepsT]):
         """Point at `list_skills` in a run that has skills below `'operator'` authority."""
         return _UNTRUSTED_SKILLS_NOTE if self._offers_untrusted else None
 
+    def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
+        # Only user listings need before_model_request. Still warn for hooks added by subclasses.
+        if self._user_skills:
+            return super()._realtime_uncalled_hooks()
+        return self._realtime_uncalled_hooks_overriding(Skills)
+
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
