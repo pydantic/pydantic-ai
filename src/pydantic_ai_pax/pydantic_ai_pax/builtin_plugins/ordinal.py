@@ -26,12 +26,13 @@ from functools import partial
 from typing import Generic, Literal
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, JsonValue, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.ordinal import Ordinal
+from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.builtin_plugins.settings_rows import choose_sign_in, server_instructions_row
 from pydantic_ai_pax.commands import Command
@@ -62,16 +63,21 @@ class OrdinalSettings(BaseModel):
     """The plugin's settings. Nothing here is secret; an unknown field such as a pasted token fails to load."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True, hide_input_in_errors=True)
-    sign_in: SignIn = 'browser'
+    auth: SignIn = 'browser'
     """Which credential runs use; see the module docstring."""
     include_instructions: bool = True
     """Pass Ordinal's own server instructions to the model."""
 
-    @field_validator('sign_in', mode='before')
+    @model_validator(mode='before')
     @classmethod
-    def _automatic_is_browser(cls, value: object) -> object:
-        """Earlier builds offered `auto`; it now means the browser sign-in default."""
-        return 'browser' if value == 'auto' else value
+    def _older_auth(cls, data: object) -> object:
+        """Earlier builds saved `sign_in`, and offered `auto`, which now means the browser sign-in default."""
+        return older_auth(data, field='sign_in', values={'auto': 'browser'})
+
+    @model_serializer(mode='wrap', when_used='json')
+    def _older_builds_read_sign_in(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        """Also save the choice as `sign_in`: older builds drop the tagged `auth` and read it there instead."""
+        return {**handler(self), 'sign_in': self.auth}
 
 
 _KEY_SLOT = builtin_key_slot(KEY_ACCOUNT, default_name=KEY_NAME, service='Ordinal', setup=SETUP)
@@ -113,7 +119,7 @@ class OrdinalAuth(Generic[DepsT]):
     async def __call__(self, ctx: RunContext[DepsT]) -> Ordinal[DepsT] | None:
         """The capability for this run; `None` without a browser sign-in, and a missing chosen key raises."""
         instructions = self.settings.include_instructions
-        match await to_thread.run_sync(source, self.settings.sign_in):
+        match await to_thread.run_sync(source, self.settings.auth):
             case KeyReference() as reference:
                 token = await to_thread.run_sync(partial(resolve_key, token=reference))
                 return Ordinal[DepsT](defer_loading=True, auth=token, include_instructions=instructions)
@@ -132,6 +138,8 @@ class OrdinalAuth(Generic[DepsT]):
 class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
     """`Ordinal` and its settings menu; without a terminal, refuses to load when its chosen key is missing."""
 
+    requires = {'auth': [AUTH_FEATURE]}
+
     credentials = (_KEY_SLOT, SIGN_IN)
 
     def __init__(self, host: PluginHost[DepsT], settings: OrdinalSettings) -> None:
@@ -139,9 +147,9 @@ class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
         self.auth = OrdinalAuth[DepsT](settings)
 
     async def prepare(self) -> None:
-        sign_in = self.settings.sign_in
-        if not sys.stdin.isatty() and await to_thread.run_sync(missing, sign_in):
-            raise UserError(f'Ordinal has no credential for sign-in `{sign_in}` and no terminal. {SETUP}')
+        auth = self.settings.auth
+        if not sys.stdin.isatty() and await to_thread.run_sync(missing, auth):
+            raise UserError(f'Ordinal has no credential for sign-in `{auth}` and no terminal. {SETUP}')
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (self.auth,)
@@ -167,7 +175,7 @@ class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
 
     async def on_session_start(self, event: SessionStart) -> None:
         try:
-            method = await to_thread.run_sync(source, self.settings.sign_in, abandon_on_cancel=True)
+            method = await to_thread.run_sync(source, self.settings.auth, abandon_on_cancel=True)
         except UserError as exc:
             # Loading anyway keeps the menu available to choose again; runs fail closed meanwhile.
             self.host.warn(str(exc))
@@ -178,7 +186,7 @@ class OrdinalPlugin(Plugin[OrdinalSettings, DepsT]):
 
 def status(settings: OrdinalSettings) -> str:
     """One line on which credential the next run uses, and whether that run will fail for want of it."""
-    match source(settings.sign_in):
+    match source(settings.auth):
         case KeyReference(name=name) if name in load_keys():
             return f'Ordinal uses {name} from /keys.'
         case KeyReference(name=name):
@@ -194,7 +202,7 @@ def status(settings: OrdinalSettings) -> str:
 
 
 METHOD = FieldRow(
-    key='sign_in',
+    key='auth',
     label='Sign-in',
     description='Which credential runs use: the browser sign-in by default, a /keys entry, or the environment.',
     default='browser',
@@ -266,9 +274,9 @@ class OrdinalSource(ModelFieldSource[OrdinalSettings], Generic[DepsT]):
 
     def _switch_to_key(self) -> bool:
         """Use the chosen key for runs; whether that changed the setting."""
-        if self.settings.sign_in == 'key':
+        if self.settings.auth == 'key':
             return False
-        self.save(self.settings.model_copy(update={'sign_in': 'key'}))
+        self.save(self.settings.model_copy(update={'auth': 'key'}))
         return True
 
     def _key_name(self) -> str:

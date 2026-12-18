@@ -17,11 +17,21 @@ from typing import Generic, Literal
 from urllib.parse import urlsplit
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.github import GITHUB_MCP_URL, GitHub
+from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.builtin_plugins.settings_rows import read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
@@ -45,7 +55,7 @@ class GitHubSettings(BaseModel):
     """The JSON a `github` declaration may carry: `GitHub`'s non-secret options and the name of its token."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    login: Literal['gh', 'key'] = Field(
+    auth: Literal['gh', 'key'] = Field(
         default='gh', description="Use the GitHub CLI's browser sign-in, or the saved key named by `token`."
     )
     token: KeyReference = Field(
@@ -55,6 +65,17 @@ class GitHubSettings(BaseModel):
     read_only: bool = Field(default=True, description="Offer only GitHub's read tools.")
     toolsets: list[str] | None = Field(default=None, description="GitHub's tool groups; `None` keeps its defaults.")
     include_instructions: bool = Field(default=True, description="Forward the server's instructions to the agent.")
+
+    @model_validator(mode='before')
+    @classmethod
+    def _older_auth(cls, data: object) -> object:
+        """Earlier builds saved the choice as `login`."""
+        return older_auth(data, field='login', values={})
+
+    @model_serializer(mode='wrap', when_used='json')
+    def _older_builds_read_login(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        """Also save the choice as `login`: older builds drop the tagged `auth` and read it there instead."""
+        return {**handler(self), 'login': self.auth}
 
     @field_validator('url')
     @classmethod
@@ -77,11 +98,13 @@ class GitHubSettings(BaseModel):
 class GitHubPlugin(Plugin[GitHubSettings, DepsT]):
     """`GitHub` with a token resolved from `gh` or `/keys` on every run, and a settings menu."""
 
+    requires = {'auth': [AUTH_FEATURE]}
+
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
         auth = (
             GhToken(hostname=gh_host(settings.url), setup=SETUP)
-            if settings.login == 'gh'
+            if settings.auth == 'gh'
             else SavedKey(name=settings.token.name, setup=SETUP)
         )
         return (
@@ -111,7 +134,7 @@ class GitHubPlugin(Plugin[GitHubSettings, DepsT]):
         problem = await anyio.to_thread.run_sync(_token_problem, settings, abandon_on_cancel=True)
         if problem is not None:
             return f'GitHub has no token: {problem} {SETUP}'
-        if settings.login == 'key':
+        if settings.auth == 'key':
             return f'GitHub uses {settings.token.name} from /keys.'
         return f'GitHub uses the GitHub CLI login for {gh_host(settings.url)}.'
 
@@ -120,7 +143,7 @@ class GitHubPlugin(Plugin[GitHubSettings, DepsT]):
         return SettingsMenu(
             source=source,
             actions={
-                'login': lambda dialogs: _pick_login(source, dialogs),
+                'auth': lambda dialogs: _pick_login(source, dialogs),
                 'url': lambda dialogs: _pick_host(source, dialogs),
             },
         )
@@ -135,7 +158,7 @@ class GitHubPlugin(Plugin[GitHubSettings, DepsT]):
 
 def _token_problem(settings: GitHubSettings) -> str | None:
     """Why no token is available now, or `None` when there is one."""
-    if settings.login == 'key':
+    if settings.auth == 'key':
         return None if settings.token.name in load_keys() else f'{settings.token.name} is not in /keys.'
     hostname = gh_host(settings.url)
     try:
@@ -158,7 +181,7 @@ def enterprise_url(text: str) -> str:
 
 
 _LOGIN = FieldRow(
-    key='login',
+    key='auth',
     label='Sign-in',
     description=(
         'Sign in through the GitHub CLI in your browser (gh keeps the token in your OS keyring), or use a '
@@ -223,7 +246,7 @@ class GitHubSource(ModelFieldSource[GitHubSettings], Generic[DepsT]):
     def current(self, row: FieldRow) -> str:
         """The value as the user would type it."""
         settings = self.settings
-        if row.key == 'login' and settings.login == 'key':
+        if row.key == 'auth' and settings.auth == 'key':
             return f'{settings.token.name} in /keys'
         if row.key == 'toolsets':
             return ','.join(settings.toolsets) if settings.toolsets else 'default'
@@ -251,7 +274,7 @@ def _options(row: FieldRow) -> list[Option]:
 async def _pick_login(source: GitHubSource[DepsT], dialogs: Dialogs) -> list[str]:
     """Pick where the token comes from, then sign in through `gh` or pick a key in `/keys`."""
     picked = await dialogs.choose(
-        title=f'Choose {_LOGIN.label}', options=_options(_LOGIN), current=source.settings.login
+        title=f'Choose {_LOGIN.label}', options=_options(_LOGIN), current=source.settings.auth
     )
     if picked is None:
         return []
@@ -264,7 +287,7 @@ async def _pick_token(source: GitHubSource[DepsT], dialogs: Dialogs) -> list[str
     reference = await choose_key(name=name, label=f'GitHub token (saved in /keys as {name})', dialogs=dialogs)
     if reference is None:
         return []
-    settings = source.settings.model_copy(update={'login': 'key', 'token': reference})
+    settings = source.settings.model_copy(update={'auth': 'key', 'token': reference})
     await anyio.to_thread.run_sync(source.save, settings)
     return [f'GitHub uses the saved key {reference.name}. Manage it in /keys.']
 
@@ -288,7 +311,7 @@ async def _sign_in_with_gh(source: GitHubSource[DepsT], dialogs: Dialogs) -> lis
                 return messages
     except UserError as exc:
         return [*messages, str(exc)]
-    await anyio.to_thread.run_sync(source.save, source.settings.model_copy(update={'login': 'gh'}))
+    await anyio.to_thread.run_sync(source.save, source.settings.model_copy(update={'auth': 'gh'}))
     return [*messages, f'GitHub uses your GitHub CLI login for {hostname}.']
 
 

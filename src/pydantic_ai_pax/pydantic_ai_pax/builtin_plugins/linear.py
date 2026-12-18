@@ -10,7 +10,7 @@ saves a new one under `LINEAR_API_KEY`, and only that name is stored. Each run r
 key in `/keys` reaches Linear on the next run and a deleted key fails the run instead of connecting without it.
 
 The browser sign-in runs only from that menu or `/linear login`, never while loading or in a prompt; see
-`pydantic_ai_pax.plugins.sign_in`. Its tokens are kept in the keyring under `mcp-linear_plugin`.
+`pydantic_ai_pax.plugins.sign_in`. Its tokens are kept in the keyring under `mcp-plugin_linear`.
 """
 
 from collections.abc import Sequence
@@ -18,12 +18,21 @@ from functools import partial
 from typing import Generic, Literal
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.linear import Linear
+from pydantic_ai_pax.builtin_plugins.integration_auth import older_auth
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.builtin_plugins.settings_rows import choose_sign_in, read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
@@ -37,7 +46,7 @@ KEY_NAME = 'LINEAR_API_KEY'
 """The `/keys` label a new Linear key is saved under, and the one used until the menu picks another."""
 ACCOUNT = 'linear'
 """Credential-store account holding the chosen key's name. `api_keys.key_users` checks it before a rename."""
-TOKEN_ACCOUNT = 'linear_plugin'
+TOKEN_ACCOUNT = 'plugin_linear'
 """`TokenStore` name for OAuth tokens. `/mcp` server names cannot contain `_`, so no `/mcp` server shares it."""
 # The endpoints harness `Linear` connects to; with `client`, the plugin picks the URL itself.
 _URL = 'https://mcp.linear.app/mcp'
@@ -52,7 +61,9 @@ def sign_in(read_only: bool) -> OAuthSignIn:
     different boundary.
     """
     url = _READ_ONLY_URL if read_only else _URL
-    return OAuthSignIn(name=TOKEN_ACCOUNT, service='Linear', setup='/linear login', url=url)
+    return OAuthSignIn(
+        name=TOKEN_ACCOUNT, renamed_from='linear_plugin', service='Linear', setup='/linear login', url=url
+    )
 
 
 class LinearSettings(BaseModel):
@@ -63,11 +74,21 @@ class LinearSettings(BaseModel):
     """
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    auth: Literal['api_key', 'oauth'] = Field(
-        default='api_key', description='An API key from /keys, or browser sign-in with tokens kept in the keyring.'
+    auth: Literal['browser', 'key'] = Field(
+        default='key', description='An API key from /keys, or browser sign-in with tokens kept in the keyring.'
     )
     read_only: bool = Field(default=True, description="Connect to Linear's read-only endpoint.")
     include_instructions: bool = Field(default=True, description="Pass the server's own instructions to the agent.")
+
+    @model_validator(mode='before')
+    @classmethod
+    def _older_auth(cls, data: object) -> object:
+        return older_auth(data, values={'api_key': 'key', 'oauth': 'browser'})
+
+    @model_serializer(mode='wrap', when_used='json')
+    def _older_builds_read_auth(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        """Save `auth` as the `api_key` or `oauth` older builds read, so they keep the choice."""
+        return {**handler(self), 'auth': 'api_key' if self.auth == 'key' else 'oauth'}
 
 
 _READ_ONLY = read_only_row(
@@ -97,7 +118,7 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
-        if settings.auth == 'oauth':
+        if settings.auth == 'browser':
             return (self.for_run,)
 
         def token(ctx: RunContext[DepsT]) -> str:
@@ -114,7 +135,7 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
 
     def get_commands(self) -> Sequence[Command]:
         settings = self.settings
-        if settings.auth == 'oauth':
+        if settings.auth == 'browser':
             return (sign_in_command('linear', sign_in(settings.read_only)),)
         return (
             Command.subcommands(
@@ -138,7 +159,7 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
         )
 
     async def on_session_start(self, event: SessionStart) -> None:
-        if self.settings.auth == 'oauth':
+        if self.settings.auth == 'browser':
             await warn_if_signed_out(sign_in(self.settings.read_only), self.host.console)
             return
         try:
@@ -161,13 +182,13 @@ class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
                 key='auth',
                 label='Sign-in',
                 description=LinearSettings.model_fields['auth'].description or '',
-                default='api_key',
-                choices=('api_key', 'oauth'),
-                choice_labels={'api_key': 'API key from /keys', 'oauth': 'Browser sign-in (OAuth)'},
+                default='key',
+                choices=('key', 'browser'),
+                choice_labels={'key': 'API key from /keys', 'browser': 'Browser sign-in (OAuth)'},
                 allow_custom=False,
             )
         ]
-        if self.settings.auth == 'api_key':
+        if self.settings.auth == 'key':
             rows.append(
                 FieldRow(
                     key='api_key',
@@ -208,7 +229,7 @@ class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
 
     def _sign_in(self) -> OAuthSignIn | None:
         settings = self.settings
-        return sign_in(settings.read_only) if settings.auth == 'oauth' else None
+        return sign_in(settings.read_only) if settings.auth == 'browser' else None
 
     def _key_note(self) -> str:
         try:

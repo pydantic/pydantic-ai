@@ -16,12 +16,21 @@ from collections.abc import Sequence
 from typing import Generic, Literal
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness.notion import Notion
+from pydantic_ai_pax.builtin_plugins.integration_auth import older_auth
 from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.builtin_plugins.settings_rows import choose_sign_in, read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
@@ -52,18 +61,23 @@ class NotionSettings(BaseModel):
     """The JSON a `notion` declaration may carry. Secrets are not accepted here; they live in `/keys`."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    auth: Literal['key', 'oauth'] = Field(
-        default='oauth',
-        description='`oauth` (the default) uses only the browser sign-in; `key` uses only the chosen key.',
+    auth: Literal['browser', 'key'] = Field(
+        default='browser',
+        description='`browser` (the default) uses only the browser sign-in; `key` uses only the chosen key.',
     )
     read_only: bool = Field(default=True, description='Keep only the tools the server marks as read-only.')
     include_instructions: bool = Field(default=True, description="Forward the server's instructions to the agent.")
 
-    @field_validator('auth', mode='before')
+    @model_validator(mode='before')
     @classmethod
-    def _automatic_is_browser(cls, value: object) -> object:
-        """Earlier builds saved `null` for an automatic choice; it now means the browser sign-in default."""
-        return 'oauth' if value is None else value
+    def _older_auth(cls, data: object) -> object:
+        """Earlier builds saved `oauth`, or `null` for an automatic choice; both mean the browser sign-in."""
+        return older_auth(data, values={'oauth': 'browser', None: 'browser'})
+
+    @model_serializer(mode='wrap', when_used='json')
+    def _older_builds_read_auth(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        """Save `auth` as the `oauth` or `key` older builds read, so they keep the choice."""
+        return {**handler(self), 'auth': 'oauth' if self.auth == 'browser' else 'key'}
 
 
 _KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='Notion', setup=SETUP)
@@ -76,7 +90,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
-        if settings.auth == 'oauth':
+        if settings.auth == 'browser':
             return (
                 SIGN_IN.for_run(
                     lambda client: Notion[DepsT](
@@ -107,7 +121,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
 
     async def on_session_start(self, event: SessionStart) -> None:
         # Here rather than on load, so the keyring read does not block the shell's loop.
-        if self.settings.auth == 'oauth':
+        if self.settings.auth == 'browser':
             await warn_if_signed_out(SIGN_IN, self.host.console)
             return
         try:
@@ -158,9 +172,9 @@ _AUTH = FieldRow(
     description='Browser, the default, uses the browser sign-in and keeps its tokens in the keyring; choosing it '
     'signs in now if needed, and /notion login signs in again later. Key only uses the chosen key and never the '
     'browser sign-in, for headless and remote machines.',
-    default='oauth',
-    choices=('oauth', 'key'),
-    choice_labels={'oauth': 'browser', 'key': 'key only'},
+    default='browser',
+    choices=('browser', 'key'),
+    choice_labels={'browser': 'browser', 'key': 'key only'},
     allow_custom=False,
 )
 _ROWS = (
@@ -193,7 +207,7 @@ class NotionSource(ModelFieldSource[NotionSettings], Generic[DepsT]):
         if row.key == 'key':
             _KEY_SLOT.clear()
             if self.settings.auth == 'key':
-                self.apply(_AUTH, 'oauth')
+                self.apply(_AUTH, 'browser')
             return 'Notion no longer uses a saved key and uses the browser sign-in. The key itself stays in /keys.'
         return super().reset(row)
 
@@ -211,7 +225,7 @@ class NotionSource(ModelFieldSource[NotionSettings], Generic[DepsT]):
 
     async def pick_auth(self, dialogs: Dialogs) -> list[str]:
         """The Sign-in row: choosing the browser signs in now when not signed in yet."""
-        return await choose_sign_in(dialogs, self, _AUTH, lambda picked: SIGN_IN if picked == 'oauth' else None)
+        return await choose_sign_in(dialogs, self, _AUTH, lambda picked: SIGN_IN if picked == 'browser' else None)
 
     def _uses_key(self) -> bool:
         return self.settings.auth == 'key'

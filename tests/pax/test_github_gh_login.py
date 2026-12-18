@@ -70,7 +70,7 @@ class Shell:
         return await self.sign_in_through(asked), asked
 
     async def sign_in_through(self, asked: ScriptedDialogs) -> list[str]:
-        return list(await self.loader.edit_settings('github', lambda menu: menu.actions['login'](asked)))
+        return list(await self.loader.edit_settings('github', lambda menu: menu.actions['auth'](asked)))
 
 
 async def test_browser_sign_in_through_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh) -> None:
@@ -97,7 +97,7 @@ async def test_the_terminal_waiting_screen_closes_once_gh_finishes(
 ) -> None:
     shell = Shell(tmp_path, {'login': 'key'}, terminal=True)
     await shell.loader.enable('github')
-    shown = Script(lists=[pick('login'), CLOSE], choices=[pick('gh'), UNTIL_CLOSED], texts=[])
+    shown = Script(lists=[pick('auth'), CLOSE], choices=[pick('gh'), UNTIL_CLOSED], texts=[])
     monkeypatch.setattr(dialogs, 'RUNNERS', shown.runners)
     with anyio.fail_after(20):
         assert await shell.loader.configure('github') == (
@@ -160,7 +160,7 @@ async def test_cancelling_sign_in_changes_nothing(
     await shell.loader.enable('github')
     asked = ScriptedDialogs(answers)
     with anyio.fail_after(20):
-        assert await shell.loader.edit_settings('github', lambda menu: menu.actions['login'](asked)) == []
+        assert await shell.loader.edit_settings('github', lambda menu: menu.actions['auth'](asked)) == []
     assert shell.login() == 'key'
     assert not (fake_gh.state / 'github.com').exists()
 

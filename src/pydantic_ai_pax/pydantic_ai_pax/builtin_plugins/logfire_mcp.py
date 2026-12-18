@@ -16,17 +16,28 @@ import os
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
+from typing import Literal
 from urllib.parse import urlsplit
 
 import anyio
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from keyring.errors import KeyringError
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.logfire_mcp import LOGFIRE_US_MCP_URL, LogfireMCP
+from pydantic_ai_pax.builtin_plugins.integration_auth import AUTH_FEATURE, older_auth
 from pydantic_ai_pax.builtin_plugins.logfire_destination import (
     REGIONS,
     choose_destination,
@@ -34,7 +45,7 @@ from pydantic_ai_pax.builtin_plugins.logfire_destination import (
     remember,
     remembered,
 )
-from pydantic_ai_pax.builtin_plugins.settings_rows import read_only_row, server_instructions_row, toggle_row
+from pydantic_ai_pax.builtin_plugins.settings_rows import read_only_row, server_instructions_row
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.logfire_oauth import DeviceAuth, LogfireSignIn, forget, status
@@ -42,7 +53,11 @@ from pydantic_ai_pax.mcp import http_client
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_subcommands, warn_if_signed_out
+from pydantic_ai_pax.plugins.sign_in import (
+    is_signed_in,
+    sign_in_subcommands,
+    warn_if_signed_out,
+)
 
 KEY_NAME = 'LOGFIRE_API_KEY'
 """The conventional `/keys` label, matching the variable `LogfireMCP` reads, so other tools can share one key."""
@@ -61,9 +76,23 @@ class LogfireMCPSettings(BaseModel):
         description='Which Logfire to connect to: a host, the URL you open Logfire at, or its MCP URL; saved as the '
         'MCP URL.',
     )
-    oauth: bool = Field(default=True, description='Sign in, or sign up, through the browser when there is no API key.')
+    auth: Literal['browser', 'key'] = Field(
+        default='browser',
+        description='`browser` signs in, or up, through the browser when there is no API key; `key` uses only a key.',
+    )
     read_only: bool = Field(default=True, description='Offer only the tools the server marks read-only.')
     include_instructions: bool = Field(default=True, description="Forward the server's instructions to the agent.")
+
+    @model_validator(mode='before')
+    @classmethod
+    def _older_auth(cls, data: object) -> object:
+        """Earlier builds saved whether to sign in through the browser as `oauth`."""
+        return older_auth(data, field='oauth', values={True: 'browser', False: 'key'})
+
+    @model_serializer(mode='wrap', when_used='json')
+    def _older_builds_read_oauth(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
+        """Also save the choice as `oauth`: older builds drop the tagged `auth` and read it there instead."""
+        return {**handler(self), 'oauth': self.auth == 'browser'}
 
     @field_validator('url')
     @classmethod
@@ -82,6 +111,8 @@ class LogfireMCPSettings(BaseModel):
 
 class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
     """The settings menu and `/logfire` are there on load; the connection is chosen at session start, off the loop."""
+
+    requires = {'auth': [AUTH_FEATURE]}
 
     credentials = (LogfireSignIn(resource=LogfireMCPSettings().url, read_only=True),)
 
@@ -176,7 +207,7 @@ def _capability(*, settings: LogfireMCPSettings) -> tuple[LogfireMCP[None], str 
     if settings.key is None and os.environ.get(KEY_NAME):
         return build(), None
     saved = load_keys()
-    if settings.key is None and KEY_NAME not in saved and settings.oauth:
+    if settings.key is None and KEY_NAME not in saved and settings.auth == 'browser':
         return build(client=_oauth_client(settings=settings)), None
     # Resolved on every run, so saving the key in /keys connects without a reload.
     name = settings.key.name if settings.key is not None else KEY_NAME
@@ -248,14 +279,17 @@ _ROWS = (
     server_instructions_row(
         "Whether the server's instructions, query guidance, and the current UTC time reach the agent."
     ),
-    toggle_row(
-        'oauth',
+    FieldRow(
+        key='auth',
         label='Browser sign-in',
         description=(
             'Sign in, or sign up, through the browser when no API key is chosen, set, or saved. /logfire login '
             'shows a link and a code that also work from another device. Tokens stay in the OS keyring.'
         ),
-        labels=('when there is no key', 'off'),
+        default='browser',
+        choices=('browser', 'key'),
+        choice_labels={'browser': 'when there is no key', 'key': 'off'},
+        allow_custom=False,
     ),
 )
 
@@ -275,7 +309,7 @@ class LogfireMCPSource(ModelFieldSource[LogfireMCPSettings]):
         signed = status(resource=settings.url, read_only=settings.read_only)
         notes = {
             'key': _key_note(settings.key),
-            'oauth': signed if signed == 'signed in' else f'{signed}: /logfire login signs in',
+            'auth': signed if signed == 'signed in' else f'{signed}: /logfire login signs in',
         }
         return [replace(row, note=notes.get(row.key, '')) for row in _ROWS]
 

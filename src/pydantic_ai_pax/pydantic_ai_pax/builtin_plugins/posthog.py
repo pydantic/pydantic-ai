@@ -53,8 +53,8 @@ KEY_NAME = 'POSTHOG_PERSONAL_API_KEY'
 ACCOUNT = 'posthog'
 """The credential account holding the key reference, never the key."""
 
-TOKENS = 'posthog_plugin'
-"""Browser tokens are the `mcp-posthog_plugin` credential. `/mcp` server names cannot contain `_`, so none shares it."""
+TOKENS = 'plugin_posthog'
+"""Browser tokens are the `mcp-plugin_posthog` credential. `/mcp` server names cannot contain `_`, so none shares it."""
 
 US_URL = 'https://mcp.posthog.com/mcp'
 """PostHog's default endpoint, the one harness `PostHog` uses."""
@@ -134,7 +134,9 @@ class PostHogSettings(BaseModel):
 
 
 _KEY_SLOT = builtin_key_slot(ACCOUNT, default_name=KEY_NAME, service='PostHog', setup=SETUP)
-_BROWSER = OAuthSignIn(name=TOKENS, service='PostHog', setup='/posthog login', url=US_URL)
+_BROWSER = OAuthSignIn(
+    name=TOKENS, renamed_from='posthog_plugin', service='PostHog', setup='/posthog login', url=US_URL
+)
 """The browser sign-in for the US endpoint; `browser` points it at the one the settings pick."""
 
 
@@ -227,7 +229,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
 
 
 def browser(settings: PostHogSettings) -> OAuthSignIn:
-    """The browser sign-in for the endpoint `settings` describe; its tokens are the `mcp-posthog_plugin` credential."""
+    """The browser sign-in for the endpoint `settings` describe; its tokens are the `mcp-plugin_posthog` credential."""
     return replace(_BROWSER, url=_url(settings), headers=_headers(settings))
 
 

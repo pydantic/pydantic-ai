@@ -311,3 +311,64 @@ async def test_oauth_sign_in_for_run(vault: Vault, monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(OAuthSignIn, 'signed_in', unreadable)
     assert await per_run(ctx) is None
+
+
+async def test_tokens_an_older_build_kept_move_to_the_plugin_name(vault: Vault) -> None:
+    """Sign-ins stored under an older plugin token name move to `mcp-plugin_NAME` once, so nobody signs in again.
+
+    Not a VCR test: token storage is local keyring state with no provider request.
+    """
+    old = TokenStorageAdapter(TokenStore('x_plugin'), server_url=URL)
+    current = TokenStorageAdapter(TokenStore('plugin_x'), server_url=URL)
+    sign_in = OAuthSignIn(name='plugin_x', renamed_from='x_plugin', service='X', setup='/x login', url=URL)
+    await old.set_tokens(token())
+    assert sign_in.signed_in()
+    assert stored_accounts() == {'mcp-plugin_x'}
+
+    newer = token().model_copy(update={'access_token': 'newer'})
+    await current.set_tokens(newer)
+    await old.set_tokens(token())
+    await TokenStorageAdapter(TokenStore('x_plugin'), server_url='https://stale.example.com').set_tokens(token())
+    assert sign_in.signed_in()
+    assert stored_accounts() == {'mcp-plugin_x'}
+    assert await current.get_tokens() == newer, 'the current name wins for the same server'
+    assert TokenStore('plugin_x').signed_in(url='https://stale.example.com'), 'other servers join the current ones'
+
+    await old.set_tokens(token())
+    assert stored_accounts() == {'mcp-plugin_x', 'mcp-x_plugin'}
+    sign_in.sign_out()
+    assert stored_accounts() == set(), 'signing out clears both names'
+
+
+def test_a_keyring_that_fails_the_move_reads_as_signed_out(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: token storage is local keyring state with no provider request."""
+
+    def locked(_self: TokenStore, _old: str) -> None:
+        raise KeyringLocked('locked')
+
+    monkeypatch.setattr(TokenStore, 'adopt', locked)
+    sign_in = OAuthSignIn(name='plugin_x', renamed_from='x_plugin', service='X', setup='/x login', url=URL)
+    assert sign_in.signed_in() is False, 'the move is tried again on the next check'
+
+
+def test_plugin_sign_ins_keep_tokens_under_the_plugin_name() -> None:
+    """Not a VCR test: it checks built-in sign-in names and makes no provider request."""
+    from pydantic_ai_pax.builtin_plugins import day_ai, grain, linear, notion, ordinal, posthog, pylon
+
+    sign_ins = {
+        'day_ai': day_ai.SIGN_IN,
+        'grain': grain.SIGN_IN,
+        'linear': linear.sign_in(read_only=True),
+        'notion': notion.SIGN_IN,
+        'ordinal': ordinal.SIGN_IN,
+        'posthog': posthog.browser(posthog.PostHogSettings()),
+        'pylon': pylon.SIGN_IN,
+    }
+    assert {plugin: method.name for plugin, method in sign_ins.items()} == {
+        plugin: f'plugin_{plugin}' for plugin in sign_ins
+    }
+    assert {plugin: method.renamed_from for plugin, method in sign_ins.items() if method.renamed_from} == {
+        'day_ai': 'day_ai',
+        'linear': 'linear_plugin',
+        'posthog': 'posthog_plugin',
+    }

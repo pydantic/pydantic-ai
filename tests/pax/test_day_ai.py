@@ -229,8 +229,8 @@ async def test_browser_sign_in_is_the_default_even_with_the_conventional_key_sav
     assert 'Not signed in to Day AI. Run /day-ai login to sign in.' in shell.output.getvalue()
     source = DayAISource(shell.host())
     [auth, _] = source.rows()
-    assert source.current(auth) == 'oauth' and auth.note == ''
-    script(monkeypatch, lists=[pick('auth')], choices=[pick('oauth'), UNTIL_CLOSED])
+    assert source.current(auth) == 'browser' and auth.note == ''
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), UNTIL_CLOSED])
     assert await shell.loader.configure('day_ai') == 'Saved Sign-in.\nSigned in to Day AI.'
     assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}
     assert isinstance(await shell.client(), Client)
@@ -253,7 +253,7 @@ async def test_automatic_saved_by_an_earlier_build_means_the_browser(tmp_path: P
     shell = Shell(tmp_path, settings={'auth': None, 'include_instructions': False})
     await shell.loader.enable('day_ai')
     source = DayAISource(shell.host())
-    assert source.current(source.rows()[0]) == 'oauth'
+    assert source.current(source.rows()[0]) == 'browser'
     capability = await shell.run_capability()
     assert capability is not None and not capability.include_instructions
     assert SignIn.attempts == 0
@@ -266,7 +266,7 @@ async def test_failed_sign_in_is_reported_and_adds_no_capability(
     SignIn.error = RuntimeError('Client failed to connect: authorization denied')
     shell = Shell(tmp_path)
     await shell.loader.enable('day_ai')
-    script(monkeypatch, lists=[pick('auth')], choices=[pick('oauth'), UNTIL_CLOSED])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), UNTIL_CLOSED])
     assert await shell.loader.configure('day_ai') == '\n'.join(
         [
             'Saved Sign-in.',
@@ -312,7 +312,7 @@ async def test_esc_cancels_an_unfinished_sign_in_and_leaves_day_ai_signed_out(
     SignIn.unfinished = True
     shell = Shell(tmp_path)
     await shell.loader.enable('day_ai')
-    script(monkeypatch, lists=[pick('auth')], choices=[pick('oauth'), CLOSE])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), CLOSE])
     with anyio.fail_after(5):
         message = await shell.loader.configure('day_ai')
     assert message == 'Saved Sign-in.\nDay AI sign-in cancelled. Run /day-ai login to try again.'
@@ -362,7 +362,7 @@ async def test_choosing_the_browser_when_already_signed_in_does_not_open_it(
     await store_sign_in()
     shell = Shell(tmp_path)
     await shell.loader.enable('day_ai')
-    script(monkeypatch, lists=[pick('auth')], choices=[pick('oauth')])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('browser')])
     assert await shell.loader.configure('day_ai') == 'Saved Sign-in.'
     assert isinstance(await shell.client(), Client)
     assert SignIn.attempts == 0
@@ -390,12 +390,12 @@ async def test_cancelling_or_resetting_in_the_menu(tmp_path: Path, monkeypatch: 
     assert shell.saved() == {'auth': 'oauth', 'include_instructions': False}
     source = DayAISource(shell.host())
     [auth, instructions] = source.rows()
-    assert source.current(auth) == 'oauth' and auth.note == ''
+    assert source.current(auth) == 'browser' and auth.note == ''
     assert source.reset(instructions) == 'Reset Server instructions.'
     assert source.apply(auth, 'WORK_DAY_AI') == 'Saved Sign-in.'
     assert source.reset(auth) == 'Reset Sign-in.'
     assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}
-    assert source.current(auth) == 'oauth'
+    assert source.current(auth) == 'browser'
     await shell.loader.close('exit')
 
 
@@ -408,6 +408,8 @@ def test_menu_validates_like_saving_would() -> None:
     assert source.problem(auth, '') is not None, 'a key needs a name'
     assert source.apply(auth, 'WORK_DAY_AI') == 'Saved Sign-in.'
     assert source.current(auth) == 'WORK_DAY_AI'
+    assert source.apply(auth, 'key') == 'Saved Sign-in.'
+    assert source.current(auth) == 'WORK_DAY_AI', 'choosing key keeps the chosen key'
 
 
 async def test_add_replacing_the_builtin_opens_the_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -510,7 +512,7 @@ async def test_cancelling_configure_cancels_an_open_key_picker(tmp_path: Path, m
 
 
 AUTH_OPTIONS = (
-    Option(value='oauth', label='browser sign-in'),
+    Option(value='browser', label='browser sign-in'),
     Option(value='key', label='choose or enter a key in /keys...'),
 )
 
@@ -518,7 +520,7 @@ AUTH_OPTIONS = (
 async def test_the_sign_in_action_signs_in_through_the_dialogs_it_is_given(tmp_path: Path) -> None:
     shell = Shell(tmp_path, terminal=False, settings={'auth': {'name': 'GONE'}})
     await shell.loader.enable('day_ai')
-    scripted = ScriptedDialogs([Pick(value='oauth'), Finish()])
+    scripted = ScriptedDialogs([Pick(value='browser'), Finish()])
     assert await shell.choose_auth(scripted) == ['Saved Sign-in.', 'Signed in to Day AI.']
     choose, wait = scripted.asked
     assert (choose.kind, choose.title, choose.options, choose.current) == (
@@ -530,9 +532,9 @@ async def test_the_sign_in_action_signs_in_through_the_dialogs_it_is_given(tmp_p
     assert (wait.kind, wait.title) == ('wait', 'Signing in to Day AI')
     assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}
     assert SignIn.attempts == 1
-    scripted = ScriptedDialogs([Pick(value='oauth')])
+    scripted = ScriptedDialogs([Pick(value='browser')])
     assert await shell.choose_auth(scripted) == ['Saved Sign-in.'], 'already signed in: no browser'
-    assert scripted.asked[0].current == 'oauth' and SignIn.attempts == 1
+    assert scripted.asked[0].current == 'browser' and SignIn.attempts == 1
     await shell.loader.close('exit')
 
 
@@ -540,7 +542,7 @@ async def test_backing_out_of_the_sign_in_wait_leaves_day_ai_signed_out(tmp_path
     SignIn.unfinished = True
     shell = Shell(tmp_path, terminal=False)
     await shell.loader.enable('day_ai')
-    scripted = ScriptedDialogs([Pick(value='oauth'), Back()])
+    scripted = ScriptedDialogs([Pick(value='browser'), Back()])
     with anyio.fail_after(5):
         messages = await shell.choose_auth(scripted)
     assert messages == ['Saved Sign-in.', 'Day AI sign-in cancelled. Run /day-ai login to try again.']
@@ -591,3 +593,23 @@ async def test_configure_without_a_terminal_points_to_one(tmp_path: Path) -> Non
 class Redraw:
     def replace_items(self, items: object) -> None:
         pass
+
+
+def test_key_sign_in_without_a_key_uses_the_conventional_name() -> None:
+    """Not a VCR test: a settings property makes no model request."""
+    assert DayAISettings(auth='key').key_name == 'DAY_AI_ACCESS_TOKEN'
+
+
+async def test_key_sign_in_chosen_in_the_menu_keeps_its_key_from_being_renamed(tmp_path: Path) -> None:
+    """Not a VCR test: settings and `/keys` make no model request."""
+    api_keys.save_key(name='DAY_AI_ACCESS_TOKEN', value='saved')
+    shell = Shell(tmp_path)
+    await shell.loader.enable('day_ai')
+    source = DayAISource(shell.host())
+    [auth, _] = source.rows()
+    source.apply(auth, 'browser')
+    source.apply(auth, 'key')
+    assert shell.saved()['auth'] == {'name': 'DAY_AI_ACCESS_TOKEN'}
+    with pytest.raises(ValueError, match='day_ai'):
+        api_keys.rename_key(name='DAY_AI_ACCESS_TOKEN', new_name='OTHER', store=shell.store)
+    await shell.loader.close('exit')

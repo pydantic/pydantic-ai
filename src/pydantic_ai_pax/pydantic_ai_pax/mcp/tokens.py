@@ -7,7 +7,7 @@ or a private file when no keyring exists. FastMCP keys entries by server URL, so
 
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, SupportsFloat, TypeVar
 
@@ -102,10 +102,20 @@ class TokenStore:
         prefix = f'{_TOKENS}/' if url is None else _slot(_TOKENS, f'{url.rstrip("/")}/tokens')
         return any(slot.startswith(prefix) and entry.live(now) for slot, entry in bundle.items())
 
-    def forget(self) -> None:
-        """Sign out: drop the tokens and the registered client."""
-        with _lock(self.name):
+    def forget(self, old: str | None = None) -> None:
+        """Sign out: drop the tokens and the registered client, and those an older build kept under the name `old`."""
+        with _lock(self.name), nullcontext() if old is None else _lock(old):
             delete_credentials(account=account(self.name))
+            if old is not None:
+                delete_credentials(account=account(old))
+
+    def adopt(self, old: str) -> None:
+        """Move the entries an older build kept under the store name `old` here; this store's own entries win."""
+        if load_credentials(account=account(old)) is None:
+            return  # Already moved, the usual case: no locks taken.
+        with _lock(self.name), _lock(old):
+            _save(self.name, {**_load(old), **_load(self.name)})
+            delete_credentials(account=account(old))
 
     async def _update(self, change: Callable[[Bundle], int]) -> int:
         return await to_thread.run_sync(self._update_now, change)
@@ -204,6 +214,8 @@ class OAuthSignIn:
     """Seconds a run allows for the handshake; `None` keeps FastMCP's default."""
     callback_host: str = '127.0.0.1'
     """The loopback host the browser returns to; some servers register only `localhost`."""
+    renamed_from: str | None = None
+    """The token store name an older build used; `signed_in` moves its tokens to `name`."""
 
     def signed_in(self) -> bool | None:
         """Whether tokens are stored for this URL; `None` when the keyring cannot be read.
@@ -211,7 +223,11 @@ class OAuthSignIn:
         Tokens belong to the URL they were issued for, so a plugin whose URL follows its settings (read-only tools,
         a region) is signed out after the URL changes, and its menu offers to sign in again.
         """
-        return TokenStore(self.name).signed_in(url=self.url)
+        store = TokenStore(self.name)
+        if self.renamed_from is not None:
+            with suppress(KeyringError, UserError):  # The next check tries again.
+                store.adopt(self.renamed_from)
+        return store.signed_in(url=self.url)
 
     def for_run(
         self,
@@ -232,8 +248,8 @@ class OAuthSignIn:
         return _for_run
 
     def sign_out(self) -> None:
-        """Forget the tokens and the registered client."""
-        TokenStore(self.name).forget()
+        """Forget the tokens and the registered client, under the older name too."""
+        TokenStore(self.name).forget(self.renamed_from)
 
     def transport(self) -> 'StreamableHttpTransport | SSETransport':
         """A run's transport. Each call holds its own tokens, so a sign-out reaches the next run."""

@@ -236,7 +236,7 @@ async def test_terminal_menu_signs_in_when_browser_sign_in_is_chosen(
     tmp_path: Path, vault: Vault, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     loader, _, _ = make(tmp_path, terminal=True)
-    script = Script(lists=[pick('auth'), CLOSED], choices=[pick('oauth'), UNTIL_CLOSED], texts=[])
+    script = Script(lists=[pick('auth'), CLOSED], choices=[pick('browser'), UNTIL_CLOSED], texts=[])
     monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
     with anyio.fail_after(5):
         message = await loader.command(['enable', 'linear'])
@@ -259,7 +259,7 @@ async def test_rows_follow_the_sign_in(tmp_path: Path, vault: Vault) -> None:
     assert source.title == 'Linear settings'
     rows = source.rows()
     assert [(row.label, source.current(row), row.note) for row in rows] == [
-        ('Sign-in', 'api_key', ''),
+        ('Sign-in', 'key', ''),
         ('API key', KEY_NAME, f'{KEY_NAME} is missing from /keys'),
         ('Access', 'true', ''),
         ('Server instructions', 'true', ''),
@@ -271,7 +271,7 @@ async def test_rows_follow_the_sign_in(tmp_path: Path, vault: Vault) -> None:
     assert source.reset(key_row) == f'Linear uses {KEY_NAME} from /keys from the next run.'
     assert source.reset(rows[3]) == 'Linear Server instructions: Include (default).'
 
-    await act(loader, 'auth', Pick(value='oauth'), Back())
+    await act(loader, 'auth', Pick(value='browser'), Back())
     menu = menu_of(loader)
     assert [row.key for row in menu.source.rows()] == ['auth', 'read_only', 'include_instructions'], 'no key row'
     await loader.close('exit')
@@ -280,13 +280,13 @@ async def test_rows_follow_the_sign_in(tmp_path: Path, vault: Vault) -> None:
 async def test_choosing_browser_sign_in_signs_in_for_the_chosen_access(tmp_path: Path, vault: Vault) -> None:
     loader, _, _ = make(tmp_path)
     await loader.enable('linear')
-    messages, scripted = await act(loader, 'auth', Pick(value='oauth'), Finish())
+    messages, scripted = await act(loader, 'auth', Pick(value='browser'), Finish())
     assert messages == ['Linear Sign-in: Browser sign-in (OAuth).', 'Signed in to Linear.']
     [choose, wait] = scripted.asked
-    assert (choose.kind, choose.title, choose.current) == ('choose', 'Choose Sign-in', 'api_key')
+    assert (choose.kind, choose.title, choose.current) == ('choose', 'Choose Sign-in', 'key')
     assert choose.options == (
-        Option(value='api_key', label='API key from /keys'),
-        Option(value='oauth', label='Browser sign-in (OAuth)'),
+        Option(value='key', label='API key from /keys'),
+        Option(value='browser', label='Browser sign-in (OAuth)'),
     )
     assert choose.description.startswith('An API key from /keys')
     assert (wait.kind, wait.title) == ('wait', 'Signing in to Linear')
@@ -302,11 +302,11 @@ async def test_choosing_browser_sign_in_signs_in_for_the_chosen_access(tmp_path:
     assert isinstance(client, Client) and isinstance(client.transport, StreamableHttpTransport)
     assert client.transport.url == URL
 
-    messages, _ = await act(loader, 'auth', Pick(value='oauth'))
+    messages, _ = await act(loader, 'auth', Pick(value='browser'))
     assert messages == ['Linear Sign-in: Browser sign-in (OAuth).'], 'already signed in, so no second sign-in'
     messages, _ = await act(loader, 'read_only', Back())
     assert messages == []
-    messages, _ = await act(loader, 'auth', Pick(value='api_key'))
+    messages, _ = await act(loader, 'auth', Pick(value='key'))
     assert messages == ['Linear Sign-in: API key from /keys.'], 'an API key needs no sign-in'
     assert saved(tmp_path) == {'auth': 'api_key', 'read_only': False, 'include_instructions': True}
     assert len(SignIn.urls) == 2
@@ -332,7 +332,7 @@ async def test_menu_sign_in_that_does_not_finish_leaves_linear_signed_out(
     loader, _, output = make(tmp_path)
     await loader.enable('linear')
     with anyio.fail_after(5):
-        messages, _ = await act(loader, 'auth', Pick(value='oauth'), answer)
+        messages, _ = await act(loader, 'auth', Pick(value='browser'), answer)
     assert messages == ['Linear Sign-in: Browser sign-in (OAuth).', message]
     assert await for_run(loader) is None
     assert 'Not signed in to Linear. Run /linear login to sign in.' in output.getvalue()

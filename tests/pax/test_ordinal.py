@@ -260,7 +260,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
 ) -> None:
     shown = script(
         monkeypatch,
-        lists=[pick('sign_in'), pick('key'), pick('include_instructions')],
+        lists=[pick('auth'), pick('key'), pick('include_instructions')],
         choices=[pick('environment'), pick('false')],
         texts=[typed(' ord_new ')],
     )
@@ -276,7 +276,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     )
     assert shown.opened == ['list', 'choice', 'list', 'text', 'list', 'choice', 'list']
     assert load_keys()[KEY_NAME].get_secret_value() == 'ord_new'
-    assert shell.saved() == {'sign_in': 'key', 'include_instructions': False}
+    assert shell.saved() == {'auth': 'key', 'include_instructions': False, 'sign_in': 'key'}
     assert b'ord_new' not in shell.path.read_bytes()
     assert 'ord_new' not in (load_credentials(account=KEY_ACCOUNT) or '')
     ordinal = await shell.next_run()
@@ -293,7 +293,7 @@ async def test_reopening_repicks_a_saved_key_and_options_without_reinstalling(
         ['Ordinal uses SHARED_ORDINAL from /keys. Manage it there.', 'Saved Sign-in: Saved key from /keys.']
     )
     assert shown.opened == ['list', 'choice', 'list']
-    assert shell.saved() == {'sign_in': 'key', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'key', 'include_instructions': True, 'sign_in': 'key'}
     assert (await shell.next_run()).auth == 'shared-token'
     assert set(load_keys()) == {'SHARED_ORDINAL'}
     with pytest.raises(ValueError, match='used by ordinal'):
@@ -329,7 +329,7 @@ async def test_menu_marks_a_missing_or_invalid_key_and_r_resets(
     assert [row.note for row in source.rows()] == ['', 'missing from /keys', '']
 
     # `/keys` is empty, so the key row goes straight to the masked input.
-    script(monkeypatch, lists=[pick('key'), pick('sign_in')], choices=[CLOSE], texts=[TextInputResult(cancelled=True)])
+    script(monkeypatch, lists=[pick('key'), pick('auth')], choices=[CLOSE], texts=[TextInputResult(cancelled=True)])
     assert await shell.loader.configure('ordinal') == UNCHANGED
 
     menu = FieldMenu(source)
@@ -338,7 +338,7 @@ async def test_menu_marks_a_missing_or_invalid_key_and_r_resets(
     assert await shell.loader.configure('ordinal') == (
         'Ordinal uses no /keys entry.\nReset Server instructions.\nReset Sign-in.'
     )
-    assert shell.saved() == {'sign_in': 'browser', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'include_instructions': True, 'sign_in': 'browser'}
     assert source.current(KEY) == KEY.default
 
     save_credentials(account=KEY_ACCOUNT, value='{"token": "a raw secret"}')
@@ -392,11 +392,11 @@ async def test_the_menu_declares_its_rows_and_the_rows_that_ask_more(vault: Vaul
     menu = await settings_menu()
     assert menu.source.title == 'Ordinal'
     assert [(row.key, row.label) for row in menu.source.rows()] == [
-        ('sign_in', 'Sign-in'),
+        ('auth', 'Sign-in'),
         ('key', '/keys entry'),
         ('include_instructions', 'Server instructions'),
     ]
-    assert list(menu.actions) == ['sign_in', 'key'] and menu.searchable
+    assert list(menu.actions) == ['auth', 'key'] and menu.searchable
 
 
 async def test_configure_outside_a_terminal_explains_how(vault: Vault) -> None:
@@ -450,20 +450,20 @@ async def test_the_key_action_asks_before_replacing_and_backing_out_changes_noth
 
 async def test_the_sign_in_action_saves_the_choice_and_signs_in_only_when_needed(vault: Vault) -> None:
     menu = await settings_menu()
-    assert await act(menu, 'sign_in', [Back()]) == ([], [METHODS])
-    assert await act(menu, 'sign_in', [Pick(value='environment')]) == (['Saved Sign-in.'], [METHODS])
-    messages, asked = await act(menu, 'sign_in', [Pick(value='browser'), Finish()])
+    assert await act(menu, 'auth', [Back()]) == ([], [METHODS])
+    assert await act(menu, 'auth', [Pick(value='environment')]) == (['Saved Sign-in.'], [METHODS])
+    messages, asked = await act(menu, 'auth', [Pick(value='browser'), Finish()])
     assert messages == ['Saved Sign-in.', 'Signed in to Ordinal.']
     assert asked[0] == replace(METHODS, current='environment')
     assert (asked[1].kind, asked[1].title) == ('wait', 'Signing in to Ordinal')
     assert SignIn.attempts == 1
-    assert await act(menu, 'sign_in', [Pick(value='browser')]) == (['Saved Sign-in.'], [METHODS])
+    assert await act(menu, 'auth', [Pick(value='browser')]) == (['Saved Sign-in.'], [METHODS])
     assert SignIn.attempts == 1, 'already signed in, so the browser stays closed'
 
 
 async def test_backing_out_of_the_sign_in_action_cancels_it(vault: Vault) -> None:
     SignIn.unfinished = True
-    messages, asked = await act(await settings_menu(sign_in='environment'), 'sign_in', [Pick(value='browser'), Back()])
+    messages, asked = await act(await settings_menu(sign_in='environment'), 'auth', [Pick(value='browser'), Back()])
     assert messages == ['Saved Sign-in.', 'Ordinal sign-in cancelled. Run /ordinal login to try again.']
     assert asked[1].shown == ['https://ordinal.example/authorize']
     assert SignIn.attempts == 1
@@ -680,9 +680,9 @@ async def test_choosing_the_browser_in_the_menu_signs_in(
 ) -> None:
     shell = Shell(tmp_path)
     await shell.loader.enable('ordinal')
-    script(monkeypatch, lists=[pick('sign_in')], choices=[pick('browser'), UNTIL_CLOSED])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), UNTIL_CLOSED])
     assert await shell.loader.configure('ordinal') == 'Saved Sign-in.\nSigned in to Ordinal.'
-    assert shell.saved() == {'sign_in': 'browser', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'browser', 'include_instructions': True, 'sign_in': 'browser'}
     assert isinstance((await shell.next_run()).client, Client)
     assert SignIn.attempts == 1
     await shell.loader.close('exit')
@@ -694,7 +694,7 @@ async def test_choosing_the_browser_when_already_signed_in_does_not_open_it(
     await store_sign_in()
     shell = Shell(tmp_path)
     await shell.loader.enable('ordinal')
-    shown = script(monkeypatch, lists=[pick('sign_in')], choices=[pick('browser')])
+    shown = script(monkeypatch, lists=[pick('auth')], choices=[pick('browser')])
     assert await shell.loader.configure('ordinal') == 'Saved Sign-in.'
     assert shown.opened == ['list', 'choice', 'list']
     assert SignIn.attempts == 0
@@ -705,7 +705,7 @@ async def test_esc_cancels_an_unfinished_sign_in(vault: Vault, tmp_path: Path, m
     SignIn.unfinished = True
     shell = Shell(tmp_path)
     await shell.loader.enable('ordinal')
-    script(monkeypatch, lists=[pick('sign_in')], choices=[pick('browser'), CLOSE])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), CLOSE])
     with anyio.fail_after(5):
         message = await shell.loader.configure('ordinal')
     assert message == 'Saved Sign-in.\nOrdinal sign-in cancelled. Run /ordinal login to try again.'
@@ -720,7 +720,7 @@ async def test_failed_sign_in_is_reported_and_adds_no_tools(
     SignIn.error = RuntimeError('Client failed to connect: authorization denied')
     shell = Shell(tmp_path)
     await shell.loader.enable('ordinal')
-    script(monkeypatch, lists=[pick('sign_in')], choices=[pick('browser'), UNTIL_CLOSED])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('browser'), UNTIL_CLOSED])
     assert await shell.loader.configure('ordinal') == (
         'Saved Sign-in.\nCould not sign in to Ordinal: Client failed to connect: authorization denied. '
         'Run /ordinal login to try again.'
@@ -762,7 +762,7 @@ async def test_enabling_in_the_plugins_menu_opens_the_settings_menu(
     vault: Vault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     shell = Shell(tmp_path)
-    script(monkeypatch, lists=[pick('sign_in')], choices=[pick('environment')])
+    script(monkeypatch, lists=[pick('auth')], choices=[pick('environment')])
     notices: list[str | None] = []
 
     def run_menu(menu: PluginMenu[None]) -> MenuResult:
@@ -774,7 +774,7 @@ async def test_enabling_in_the_plugins_menu_opens_the_settings_menu(
 
     assert await open_plugins_menu(shell.loader, run=run_menu) == 'Saved Sign-in.'
     assert notices == [None, 'Saved Sign-in.']
-    assert shell.saved() == {'sign_in': 'environment', 'include_instructions': True}
+    assert shell.saved() == {'auth': 'environment', 'include_instructions': True, 'sign_in': 'environment'}
 
 
 async def test_saved_catalog_toggle_becomes_the_built_in(

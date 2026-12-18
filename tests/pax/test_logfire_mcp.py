@@ -159,8 +159,8 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
 ) -> None:
     shown = script(
         monkeypatch,
-        lists=[pick('key'), pick('url'), pick('read_only'), pick('include_instructions'), pick('oauth')],
-        choices=[pick(OTHER), pick('false'), pick('false'), pick('false')],
+        lists=[pick('key'), pick('url'), pick('read_only'), pick('include_instructions'), pick('auth')],
+        choices=[pick(OTHER), pick('false'), pick('false'), pick('key')],
         texts=[typed(' typed-secret '), typed('logfire.example.com')],
     )
     shell = Shell(tmp_path)
@@ -179,9 +179,10 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     assert shell.saved() == {
         'key': {'name': 'LOGFIRE_API_KEY'},
         'url': SELF_HOSTED,
-        'oauth': False,
+        'auth': 'key',
         'read_only': False,
         'include_instructions': False,
+        'oauth': False,
     }
     assert b'typed-secret' not in shell.path.read_bytes()
     capability = shell.capability()
@@ -283,7 +284,7 @@ def test_menu_validates_resets_and_notes_where_the_key_comes_from(monkeypatch: p
 
     rows = {row.key: row for row in source.rows()}
     assert (source.current(rows['key']), note()) == ('(none)', 'browser sign-in, if on')
-    assert rows['oauth'].note == 'signed out: /logfire login signs in'
+    assert rows['auth'].note == 'signed out: /logfire login signs in'
     assert (rows['url'].note, rows['read_only'].note) == ('', '')
     api_keys.save_key(name='LOGFIRE_API_KEY', value='saved')
     assert note() == 'LOGFIRE_API_KEY from /keys'
