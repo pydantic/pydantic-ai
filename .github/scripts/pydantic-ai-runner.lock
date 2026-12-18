@@ -16,12 +16,8 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
-boxd = "2026-11-23T10:00:00Z"
 cassetter = false
 genai-prices = false
-google-genai = "2026-12-03T00:00:00Z"
-hatchet-sdk = "2026-12-02T00:00:00Z"
-k8s-agent-sandbox = "2026-11-12T19:37:00Z"
 listentome = false
 logfire = false
 logfire-api = false
@@ -37,7 +33,6 @@ pydantic-monty-client = false
 pydantic-monty-runtime = false
 pydantic-settings = false
 pytest-xdist = "2026-12-12T00:00:00Z"
-semver = "2026-11-26T10:00:00Z"
 termflow-md = "2026-12-16T00:00:00Z"
 
 [manifest]
