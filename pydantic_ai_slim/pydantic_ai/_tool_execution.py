@@ -55,7 +55,7 @@ from .tools import (
     ToolDefinitionKind,
     ToolDenied,
 )
-from .toolsets._mcp_bridge import bridge_tool_of
+from .toolsets._mcp_bridge import bridge_tool_of, project_bridge_call
 
 if TYPE_CHECKING:
     from ._agent_graph import GraphAgentDeps, GraphAgentState
@@ -1271,19 +1271,19 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         )
         return hashlib.sha256(json.dumps(invocation, sort_keys=True).encode()).hexdigest()
 
-    def _present_requests(self, requests: DeferredToolRequests) -> DeferredToolRequests:
+    async def _present_requests(self, requests: DeferredToolRequests) -> DeferredToolRequests:
         # Keep the original bridge calls in the execution queue and history. Only project the request sent to the app.
         metadata = requests.metadata.copy()
         validated = requests.validated_args.copy()
 
-        def present(call: _messages.ToolCallPart, *, approval: bool) -> _messages.ToolCallPart:
+        async def present(call: _messages.ToolCallPart, *, approval: bool) -> _messages.ToolCallPart:
             binding = self._bridge_binding(call)
             if binding is None:
                 return call
-            assert self.tool_manager.tools is not None
-            bridge = bridge_tool_of(self.tool_manager.tools[call.tool_name])
+            assert self.tool_manager.tools is not None and self.tool_manager.ctx is not None
+            tool = self.tool_manager.tools[call.tool_name]
+            bridge = bridge_tool_of(tool)
             assert bridge is not None
-            name, arguments = bridge.parse_call(call.args_as_dict())
             if approval:
                 metadata[call.tool_call_id] = {
                     **metadata.get(call.tool_call_id, {}),
@@ -1291,21 +1291,18 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                     'pydantic_ai.mcp_bridge': call.tool_name,
                     'pydantic_ai.mcp_server': bridge.bridge.server,
                 }
-            # What the server tool validated, or, when the bridge call itself was deferred before the server call
-            # ran, the arguments validated against the server tool's schema.
-            inner_args = self.tool_manager._deferred_inner_args.get(call.tool_call_id)  # pyright: ignore[reportPrivateUsage]
-            if inner_args is None:
-                assert self.tool_manager.ctx is not None
-                inner_args = jsonable_validated_args(
-                    bridge.validated_call(call.args_as_dict(), self.tool_manager.ctx)[1]
-                )
-            validated[call.tool_call_id] = deepcopy(inner_args)
-            return dataclasses.replace(call, tool_name=name, args=arguments)
+            projected, server_args = project_bridge_call(
+                call,
+                tool,
+                self.tool_manager._deferred_inner_args.get(call.tool_call_id),  # pyright: ignore[reportPrivateUsage]
+            )
+            validated[call.tool_call_id] = deepcopy(server_args)
+            return projected
 
         return dataclasses.replace(
             requests,
-            approvals=[present(c, approval=True) for c in requests.approvals],
-            calls=[present(c, approval=False) for c in requests.calls],
+            approvals=[await present(c, approval=True) for c in requests.approvals],
+            calls=[await present(c, approval=False) for c in requests.calls],
             metadata=metadata,
             validated_args=validated,
         )
@@ -1821,7 +1818,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 # tool-call order as `run()` reports them.
                 _with_deferred_tool_requests(
                     self.final_result.output,
-                    self._present_requests(
+                    await self._present_requests(
                         _deferred_tool_requests(
                             self.deferred_calls,
                             self.deferred_metadata,
@@ -2061,7 +2058,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 f'Deferred tool calls must have unique tool_call_id values; duplicate ids: {duplicate_ids}'
             )
 
-        deferred_tool_requests: DeferredToolRequests | None = self._present_requests(
+        deferred_tool_requests: DeferredToolRequests | None = await self._present_requests(
             _deferred_tool_requests(
                 self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
             )
@@ -2112,7 +2109,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # pending batch still surfaces as the run's `DeferredToolRequests` output below.
             deferred_tool_requests = _with_deferred_tool_requests(
                 deferred_tool_requests,
-                self._present_requests(
+                await self._present_requests(
                     _deferred_tool_requests(
                         new_deferred_calls, new_deferred_metadata, new_deferred_validated_args, order=self.tool_calls
                     )

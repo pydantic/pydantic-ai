@@ -24,11 +24,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import Any, Final, NotRequired
+from typing import TYPE_CHECKING, Any, Final, NotRequired
 
 from pydantic_core import SchemaValidator, core_schema
 from typing_extensions import TypedDict
@@ -51,6 +52,9 @@ from .combined import CombinedToolset, _CombinedToolsetTool  # pyright: ignore[r
 from .prefixed import PrefixedToolset
 from .renamed import RenamedToolset
 from .wrapper import WrapperToolset
+
+if TYPE_CHECKING:
+    from ..tool_manager import ToolManager
 
 _MAX_ARGS_NESTING: Final = 64
 
@@ -268,21 +272,7 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         the bridge in history. The arguments aren't coerced: the model's `args_json` is parsed, and the tool
         validates the rest.
         """
-        from ..tool_manager import ToolManager  # the tool manager folds and dispatches bridges
-
-        parent = ctx.tool_manager
-        if parent is None:  # pragma: no cover -- the run sets it before any tool runs.
-            raise UserError("`MCPBridgeToolset` needs the run's tool manager, so the server's tools run through hooks.")
-        manager = ToolManager(
-            toolset=toolset,
-            root_capability=parent.root_capability,
-            ctx=ctx,
-            tools=server_tools,
-            failed_tools=parent.failed_tools,
-            succeeded_tools=parent.succeeded_tools,
-        )
-        # A deferred-call handler gets this context, so it must resolve the server's tool.
-        manager.ctx = replace(ctx, tool_manager=manager)
+        parent, manager = _nested_manager(ctx, server_tools, toolset)
         assert ctx.tool_call_id is not None, 'the run sets the ID of the bridge call being executed'
         # One bridge call runs one server call, so they share an ID, as a direct call would keep its own.
         call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=ctx.tool_call_id)
@@ -309,6 +299,33 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
         if isinstance(result, ToolDenied):
             raise ToolFailed(result.message)
         return result
+
+    async def validate_server_call(
+        self,
+        tool_args: dict[str, Any],
+        ctx: RunContext[AgentDepsT],
+        tool: ToolsetTool[AgentDepsT],
+        toolset: AbstractToolset[AgentDepsT],
+        tool_call_id: str,
+    ) -> dict[str, Any]:
+        """Validate the server call a bridge call names as dispatching it would, hooks included, without running it.
+
+        For a bridge call deferred before the server call runs, such as by a rule matching every tool: an invalid call
+        is retried rather than approved, and the approval is asked about the arguments the server tool will get.
+
+        Raises:
+            ValidationError, ModelRetry, ToolFailed: The server call's validation failed.
+        """
+        bridge_tool = bridge_tool_of(tool)
+        assert bridge_tool is not None, 'only a bridge tool has a server call'
+        server_tools = {name: _in_place_of(tool, server_tool) for name, server_tool in bridge_tool.server_tools.items()}
+        tool_name, arguments = bridge_tool.parse_call(tool_args)
+        _, manager = _nested_manager(ctx, server_tools, toolset)
+        call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=tool_call_id)
+        # A deferral its own hooks raise is the one already being asked about: the arguments are what's needed.
+        validated = await manager.validate_tool_call(call, wrap_validation_errors=False)
+        assert validated.validated_args is not None, 'a failed validation raises when errors are not wrapped'
+        return validated.validated_args
 
     async def get_instructions(
         self, ctx: RunContext[AgentDepsT]
@@ -367,22 +384,65 @@ class _BridgeTool(ToolsetTool[AgentDepsT]):
             raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
         if not is_str_dict(arguments):
             raise ModelRetry('`args_json` must encode a JSON object.')
+        _check_server_schema(tool_name, self.server_tools[tool_name], arguments)
         return tool_name, arguments
 
-    def validated_call(self, tool_args: dict[str, Any], ctx: RunContext[Any]) -> tuple[str, dict[str, Any]]:
-        """The server tool a bridge call names, and its arguments validated against that tool's schema.
 
-        An approval asked before the server call runs, such as for a rule matching every tool, is about these.
+def _check_server_schema(name: str, tool: ToolsetTool[Any], arguments: dict[str, Any]) -> None:
+    """Check `arguments` against an MCP server tool's input schema, which its permissive validator accepts as-is.
 
-        Raises:
-            ModelRetry: The bridge call names no server tool, or its `args_json` isn't a JSON object.
-            ValidationError: The arguments don't fit the server tool's schema.
-        """
-        tool_name, arguments = self.parse_call(tool_args)
-        validated = self.server_tools[tool_name].args_validator.validate_python(
-            arguments, context=ctx.validation_context
-        )
-        return tool_name, validated
+    A native MCP call leaves this to the server. Behind the bridge, an approval can be asked before the call reaches
+    it, so an invalid call is retried first rather than approved.
+    """
+    mcp = sys.modules.get('pydantic_ai.mcp')
+    if mcp is None or tool.args_validator is not mcp.TOOL_SCHEMA_VALIDATOR:
+        return
+    import jsonschema
+
+    try:
+        jsonschema.validate(arguments, tool.tool_def.parameters_json_schema)
+    except jsonschema.ValidationError as e:
+        raise ModelRetry(f"The arguments for {name!r} don't fit its input schema: {e.message}") from e
+
+
+def project_bridge_call(
+    call: ToolCallPart,
+    tool: ToolsetTool[AgentDepsT],
+    validated_args: dict[str, Any] | None,
+) -> tuple[ToolCallPart, dict[str, Any]]:
+    """A deferred bridge call as the application is asked about it, with the server tool's validated arguments.
+
+    The call names the server's tool and carries the arguments as the model gave them. `validated_args` are those the
+    server tool validated before the deferral, which every deferral of a bridge call records.
+    """
+    bridge_tool = bridge_tool_of(tool)
+    assert bridge_tool is not None, 'only a bridge call is projected'
+    tool_name, arguments = bridge_tool.parse_call(call.args_as_dict())
+    return replace(
+        call, tool_name=tool_name, args=arguments
+    ), validated_args if validated_args is not None else arguments
+
+
+def _nested_manager(
+    ctx: RunContext[AgentDepsT], server_tools: dict[str, ToolsetTool[AgentDepsT]], toolset: AbstractToolset[AgentDepsT]
+) -> tuple[ToolManager[AgentDepsT], ToolManager[AgentDepsT]]:
+    """The run's tool manager, and one over the server's tools that shares its step's record of failed tools."""
+    from ..tool_manager import ToolManager  # the tool manager folds and dispatches bridges
+
+    parent = ctx.tool_manager
+    if parent is None:  # pragma: no cover -- the run sets it before any tool runs.
+        raise UserError("`MCPBridgeToolset` needs the run's tool manager, so the server's tools run through hooks.")
+    manager = ToolManager(
+        toolset=toolset,
+        root_capability=parent.root_capability,
+        ctx=ctx,
+        tools=server_tools,
+        failed_tools=parent.failed_tools,
+        succeeded_tools=parent.succeeded_tools,
+    )
+    # A deferred-call handler gets this context, so it must resolve the server's tool.
+    manager.ctx = replace(ctx, tool_manager=manager)
+    return parent, manager
 
 
 def _source(tool: ToolsetTool[AgentDepsT]) -> ToolsetTool[AgentDepsT]:

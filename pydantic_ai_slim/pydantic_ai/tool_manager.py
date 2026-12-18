@@ -839,7 +839,7 @@ class ToolManager(Generic[AgentDepsT]):
 
         # An approval hook may defer the bridge before dispatch. Only ask about a valid server call.
         if not allow_partial and (bridge := bridge_tool_of(tool)) is not None:
-            bridge.validated_call(args_dict, ctx)
+            bridge.parse_call(args_dict)
 
         if tool.args_validator_func is not None:
             try:
@@ -1264,7 +1264,9 @@ class ToolManager(Generic[AgentDepsT]):
             # consumed, no `on_tool_validate_error`) and the deferral is carried on the result for
             # `execute_tool_call` to raise, which routes it into the same deferred-call handling as
             # a deferral raised by the tool function.
-            return replace(self._make_validation_success(call, tool, ctx, e.validated_args), deferral=e.deferral)
+            return await self._validation_deferral_result(
+                call, tool, ctx, e, approved=approved, wrap_validation_errors=wrap_validation_errors
+            )
         except (ValidationError, ModelRetry) as e:
             if not wrap_validation_errors:
                 raise
@@ -1285,6 +1287,37 @@ class ToolManager(Generic[AgentDepsT]):
                 validated_args=None,
                 validation_error=self._wrap_error_as_failed(call.tool_name, call, e),
             )
+
+    async def _validation_deferral_result(
+        self,
+        call: ToolCallPart,
+        tool: ToolsetTool[AgentDepsT],
+        ctx: RunContext[AgentDepsT],
+        deferral: _ValidationDeferral,
+        *,
+        approved: bool,
+        wrap_validation_errors: bool,
+    ) -> ValidatedToolCall[AgentDepsT]:
+        """The valid, deferred call, or, for a bridge call whose server call fails its own validation, that failure.
+
+        An approval is then never asked for a server call that would fail its own validation, and is asked about the
+        arguments the server tool will run with.
+        """
+        deferred = replace(
+            self._make_validation_success(call, tool, ctx, deferral.validated_args), deferral=deferral.deferral
+        )
+        if approved or (bridge := bridge_tool_of(tool)) is None:
+            return deferred
+        try:
+            server_args = await bridge.bridge.validate_server_call(
+                deferral.validated_args, ctx, tool, self.toolset, call.tool_call_id
+            )
+        except (ValidationError, ModelRetry) as e:
+            if not wrap_validation_errors:
+                raise
+            return self._make_validation_failure(call.tool_name, call, tool, ctx, e)
+        self._deferred_inner_args[call.tool_call_id] = jsonable_validated_args(server_args)
+        return deferred
 
     async def execute_tool_call(
         self,
@@ -1324,9 +1357,46 @@ class ToolManager(Generic[AgentDepsT]):
         if self.ctx is None:
             raise ValueError('ToolManager has not been prepared for a run step yet')  # pragma: no cover
 
-        return await self._execute_tool_call_impl(
-            validated, usage=self.ctx.usage, wrap_validation_errors=wrap_validation_errors
-        )
+        try:
+            return await self._execute_tool_call_impl(
+                validated, usage=self.ctx.usage, wrap_validation_errors=wrap_validation_errors
+            )
+        except (ApprovalRequired, CallDeferred):
+            # A hook deferred a bridge call before its server call ran: retry one that would fail its own validation.
+            await self._retry_invalid_deferred_bridge_call(validated, wrap_validation_errors=wrap_validation_errors)
+            raise
+
+    async def _retry_invalid_deferred_bridge_call(
+        self, validated: ValidatedToolCall[AgentDepsT], *, wrap_validation_errors: bool
+    ) -> None:
+        """Validate the server call of a deferred bridge call that didn't run, recording its arguments for approval.
+
+        Raises:
+            ToolRetryError: The server call's validation failed. Only when `wrap_validation_errors=True`.
+            ModelRetry / ValidationError: When `wrap_validation_errors=False`.
+        """
+        call, tool = validated.call, validated.tool
+        if (
+            tool is None
+            or validated.ctx.tool_call_approved
+            or call.tool_call_id in self._deferred_inner_args
+            or (bridge := bridge_tool_of(tool)) is None
+        ):
+            return
+        assert validated.validated_args is not None
+        try:
+            server_args = await bridge.bridge.validate_server_call(
+                validated.validated_args, validated.ctx, tool, self.toolset, call.tool_call_id
+            )
+        except (ValidationError, ModelRetry) as e:
+            if not wrap_validation_errors:
+                raise
+            attempt = self._check_max_retries(call.tool_name, tool.max_retries, e)
+            self.failed_tools.add(call.tool_name)
+            raise self._wrap_error_as_retry(
+                call.tool_name, call, e, attempt=attempt, max_retries=tool.max_retries
+            ) from e
+        self._deferred_inner_args[call.tool_call_id] = jsonable_validated_args(server_args)
 
     async def after_tool_execute(
         self, validated: ValidatedToolCall[AgentDepsT], result: Any, *, wrap_validation_errors: bool = True
@@ -1835,6 +1905,23 @@ class ToolManager(Generic[AgentDepsT]):
             results = await self.root_capability.handle_deferred_tool_calls(self.ctx, requests=requests)
         return filter_deferred_results(requests, results) if results is not None else None
 
+    async def _project_bridge_requests(
+        self, requests: DeferredToolRequests, executed: ValidatedToolCall[AgentDepsT]
+    ) -> DeferredToolRequests:
+        """`requests` for a deferred bridge call asked about as the server call it makes, as the graph asks about it."""
+        call, tool = executed.call, executed.tool
+        if tool is None or bridge_tool_of(tool) is None:
+            return requests
+        from .toolsets._mcp_bridge import project_bridge_call  # the bridge builds tool managers
+
+        projected, server_args = project_bridge_call(call, tool, self._deferred_inner_args.get(call.tool_call_id))
+        return replace(
+            requests,
+            approvals=[projected] if requests.approvals else [],
+            calls=[projected] if requests.calls else [],
+            validated_args={call.tool_call_id: server_args},
+        )
+
     async def _resolve_single_deferred(
         self,
         call: ToolCallPart,
@@ -1893,6 +1980,7 @@ class ToolManager(Generic[AgentDepsT]):
             validated_args={call.tool_call_id: jsonable_validated_args(executed.validated_args)},
             _kinds={call.tool_call_id: 'question'} if isinstance(exc, CallDeferred) and exc.kind == 'question' else {},
         )
+        requests = await self._project_bridge_requests(requests, executed)
         if on_deferred_requests is not None:
             # Before the handler, as the graph emits `DeferredToolRequestsEvent`: a handler may take a
             # while (e.g. awaiting a person), and the caller can surface the pending request meanwhile.
