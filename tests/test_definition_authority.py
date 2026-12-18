@@ -1035,6 +1035,7 @@ async def test_a_deferred_gate_call_presents_the_validated_arguments() -> None:
 
     agent = Agent(
         FunctionModel(model),
+        deps_type=type(None),
         toolsets=[DefinitionAuthorityToolset(toolset, authority='none')],
         output_type=[str, DeferredToolRequests],
     )

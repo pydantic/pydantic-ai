@@ -332,7 +332,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
 
         async def keep_validated_args(requests: DeferredToolRequests) -> None:
             # Approval is asked about the arguments the tool validated, which can differ from the model's.
-            parent.deferred_inner_args[call.tool_call_id] = requests.validated_args[call.tool_call_id]
+            parent._deferred_inner_args[call.tool_call_id] = requests.validated_args[call.tool_call_id]  # pyright: ignore[reportPrivateUsage]
 
         reservation = _reserve_inner_call(ctx, call)
         try:

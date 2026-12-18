@@ -533,8 +533,6 @@ class ToolManager(Generic[AgentDepsT]):
     """Names of tools that failed in this run step."""
     succeeded_tools: set[str] = field(default_factory=set[str])
     """Names of tools that succeeded in this run step."""
-    deferred_inner_args: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]], repr=False)
-    """The validated arguments of a call deferred inside a gate or bridge call this step, by that call's ID."""
     availability_refused: set[str] = field(default_factory=set[str])
     """Names of tools that have already spent their one free availability refusal this run, and the key for the run's one free refusal of an unknown tool name.
 
@@ -566,6 +564,10 @@ class ToolManager(Generic[AgentDepsT]):
     """
     _tool_concurrency_limiter: AbstractConcurrencyLimiter | None = None
     """Optional limiter shared by tool calls made by this agent."""
+    _deferred_inner_args: dict[str, dict[str, Any]] = field(
+        default_factory=dict[str, dict[str, Any]], init=False, repr=False
+    )
+    """The validated arguments of a call deferred inside a gate or bridge call this step, by that call's ID."""
 
     @classmethod
     @contextmanager
@@ -639,7 +641,6 @@ class ToolManager(Generic[AgentDepsT]):
             # under-count the retries the next step's carry-over derives from them.
             failed_tools=self.failed_tools if same_step else set[str](),
             succeeded_tools=self.succeeded_tools if same_step else set[str](),
-            deferred_inner_args=self.deferred_inner_args if same_step else {},
             _tool_concurrency_limiter=self._tool_concurrency_limiter,
         )
         # Make the prepared ToolManager accessible from RunContext so that
@@ -831,11 +832,10 @@ class ToolManager(Generic[AgentDepsT]):
             )
 
         # An approval hook may defer a gate tool call before dispatch. Only ask about a valid gated call.
-        if not allow_partial:
-            from .toolsets._definition_gate import gate_group_of  # the gate builds tool managers
+        from .toolsets._definition_gate import gate_group_of  # the gate builds tool managers
 
-            if (group := gate_group_of(tool)) is not None:
-                group.validated_call(args_dict, ctx)
+        if not allow_partial and (group := gate_group_of(tool)) is not None:
+            group.validated_call(args_dict, ctx)
 
         if tool.args_validator_func is not None:
             try:
