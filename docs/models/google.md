@@ -622,7 +622,10 @@ levels with [`GoogleModelProfile.google_thinking_levels`][pydantic_ai.profiles.g
 `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-4-neon` support the `low`, `medium` and `high`
 levels, so `thinking=False` and `'minimal'` resolve to `low`. `gemini-4-hydrogen` and `gemini-4-neon` also support
 `xhigh`, their deepest reasoning, which `thinking='xhigh'` and `'max'` select; on models without it, they resolve to
-`high`. `google-genai` earlier than 3.3 doesn't list `XHIGH` in its `ThinkingLevel` enum, so the SDK warns
+`high`. `gemini-helium` supports every level from `minimal` to `xhigh`, so `thinking=False` and `'minimal'` send
+`minimal` and `thinking='xhigh'` and `'max'` send `xhigh`.
+
+`google-genai` earlier than 3.3 doesn't list `XHIGH` in its `ThinkingLevel` enum, so the SDK warns
 `XHIGH is not a valid ThinkingLevel` and sends the level anyway.
 
 On Google Cloud, `gemini-4-argon` rejects a `thinking_budget` in `google_thinking_config` with a 400 error: use

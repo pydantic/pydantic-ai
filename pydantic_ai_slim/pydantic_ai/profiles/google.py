@@ -49,13 +49,17 @@ _INTERACTIONS_TOOL_RETURN_MIME_TYPES: tuple[tuple[str, tuple[str, ...]], ...] = 
     ('gemini-4-hydrogen', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
     # Verified live 2026-11-27 on the Gemini API: MP3 and MP4 `function_result` items are read natively.
     ('gemini-4-neon', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
+    # `gemini-helium` is not listed: no live probe yet shows it reads MP3/MP4 `function_result` items natively,
+    # so it keeps the base native tool-return MIME types above.
 )
-_INTERACTIONS_SYSTEM_INPUT_MODELS = frozenset({'gemini-4-neon', 'gemini-4-hydrogen'})
+_INTERACTIONS_SYSTEM_INPUT_MODELS = frozenset({'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-helium'})
 """The models whose Interactions API takes a `system_input` step, directly before a `user_input` step.
 
 Verified live 2026-12-11 on the Gemini API: `gemini-4-hydrogen` accepts a `system_input` step directly before a
 `user_input` step (200, `completed`) and follows it; see `test_system_input_step_before_a_user_input_step_is_accepted_live`.
 `gemini-4-neon` was measured with native steps on 2026-12-04 (n=16, see `docs/message-history.md`).
+`gemini-helium` accepts a `system_input` step directly before a `user_input` step (200, `completed`, verified
+live 2026-12-18 on the Gemini API).
 `gemini-4-carbon` is left out: no measurement shows it accepts the step. Not verified on Google Cloud either, where
 `GoogleInteractionsModel` turns the flag off.
 """
@@ -263,8 +267,18 @@ class GoogleModelProfile(ModelProfile, total=False):
     """
 
 
-_COMPUTER_USE_MODEL_PREFIXES = ('gemini-4-', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview')
-"""The models Google lists for computer use: https://ai.google.dev/gemini-api/docs/computer-use#model-versions."""
+_COMPUTER_USE_MODEL_PREFIXES = (
+    'gemini-4-',
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3-flash-preview',
+    'gemini-helium',
+)
+"""The models Google lists for computer use: https://ai.google.dev/gemini-api/docs/computer-use#model-versions.
+
+`gemini-helium` is not on that page's list as checked 2026-12-18, but a request carrying a `computerUse` tool
+declaration returns 200 on the Gemini API and on Vertex `global` (verified live 2026-12-18).
+"""
 
 _MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ...] = (
     # Documented per-model thinking levels, most specific prefix first. Gemini 3+ models not
@@ -303,6 +317,12 @@ _MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ...] =
     # https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
     # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
     ('gemini-4-neon', frozenset(('LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
+    # Verified live 2026-12-18 against the Gemini API: `MINIMAL`, `LOW`, `MEDIUM`, `HIGH` and `XHIGH` are all
+    # accepted, and a request without `thinking_config` reports thought tokens, so it thinks by default while
+    # `thinking_budget=0` still turns thinking off. All five levels are accepted on Vertex `global` too
+    # (verified live 2026-12-18). `gemini-helium` carries no generation digit, so no `gemini-<digit>` prefix
+    # gate may be relied on to reach it.
+    ('gemini-helium', frozenset(('MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
     # Verified live 2026-11-15 against the Gemini API on `gemma-4-31b-it` and `gemma-4-26b-a4b-it`: `MINIMAL` and
     # `HIGH` are accepted, `LOW`, `MEDIUM` and `XHIGH` return 400 `Thinking level is not supported for this model`.
     ('gemma-4', frozenset(('MINIMAL', 'HIGH'))),
@@ -327,11 +347,20 @@ API and Vertex `global`).
 """
 
 
-_GOOGLE_CLOUD_PENALTY_REJECTING_MODELS = ('gemini-3.5-flash-lite', 'gemini-3.6', 'gemini-3.7', 'gemini-3.8', 'gemini-4')
+_GOOGLE_CLOUD_PENALTY_REJECTING_MODELS = (
+    'gemini-3.5-flash-lite',
+    'gemini-3.6',
+    'gemini-3.7',
+    'gemini-3.8',
+    'gemini-4',
+    'gemini-helium',
+)
 """The models Google Cloud rejects `presence_penalty` and `frequency_penalty` for (verified live 2026-11-04).
 
 They answer `Penalty is not enabled for this model`, as do the Gemini 3 image models. The Gemini API answers that for
 every model. Other models, including ones this doesn't recognize, like a tuned model's endpoint, keep sending them.
+`gemini-helium` answers the same on Vertex `global` (verified live 2026-12-18), so it is listed here by its own name:
+no `gemini-<digit>` prefix reaches it.
 """
 
 
