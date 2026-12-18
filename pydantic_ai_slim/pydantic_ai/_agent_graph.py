@@ -84,7 +84,11 @@ from pydantic_ai._utils import (
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
-from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    ModelSelector,
+    _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.capabilities.capability import Capability
 from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
@@ -128,6 +132,7 @@ from ._capability_loads import (
     latest_compaction_index,
 )
 from ._capability_parts import has_capability_parts
+from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
 from ._context_size import (
@@ -1855,6 +1860,12 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     See `RunContext._activated_capabilities`.
     """
 
+    run_state: CapabilityStateValues = dataclasses.field(default_factory=CapabilityStateValues, repr=False)
+    """The run's `CapabilityState` values, shared by reference with every `RunContext`.
+
+    See `RunContext._run_state`.
+    """
+
     capability_resolutions: Mapping[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = dataclasses.field(
         default_factory=lambda: {}, repr=False
     )
@@ -2502,6 +2513,23 @@ async def _get_loaded_instructions(
     return resolved
 
 
+async def _replay_lowered_instruction_sources(
+    root: AbstractCapability[DepsT], run_context: RunContext[DepsT]
+) -> list[_LoweredInstructionSource[DepsT]]:
+    """The lowered instruction sources of `root`, without the ones its wrappers relay if the run was recorded before."""
+    sources = root._lowered_instruction_sources()  # pyright: ignore[reportPrivateUsage]
+    unrelayed = root._lowered_instruction_sources(wrappers_relay=False)  # pyright: ignore[reportPrivateUsage]
+    if [(id(s.capability), s.own) for s in unrelayed] == [(id(s.capability), s.own) for s in sources]:
+        return sources
+    # Resolving the blocks a wrapper relays runs their toolsets' `get_instructions`, in durable units on some
+    # engines, which a run recorded before the wrapper relayed them doesn't have.
+    from .durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH, replay_patched
+
+    if await replay_patched(run_context, WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH):
+        return sources
+    return unrelayed
+
+
 async def _get_lowered_instructions(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     run_context: RunContext[DepsT],
@@ -2517,10 +2545,11 @@ async def _get_lowered_instructions(
     left out unless the group is among the `loaded` capabilities. With `only`, just those blocks are resolved, but the
     authorities and groups are still returned for all of them.
     """
+    sources = await _replay_lowered_instruction_sources(ctx.deps.root_capability, run_context)
     parts: dict[str, list[_messages.InstructionPart]] = {}
     authorities: dict[str, _messages.Authority] = {}
     gate_ids: dict[str | None, set[str]] = {}
-    for source in ctx.deps.root_capability._lowered_instruction_sources():  # pyright: ignore[reportPrivateUsage]
+    for source in sources:
         capability = source.capability
         if source.gate is not None:
             # By `id` or identity, as `load_capability` resolves a registered capability.
@@ -7415,6 +7444,7 @@ def build_run_context(
         loaded_capability_ids=ctx.deps.loaded_capability_ids,
         discovered_tool_names=ctx.deps.discovered_tool_names,
         _activated_capabilities=ctx.deps.activated_capabilities,
+        _run_state=ctx.deps.run_state,
         pending_messages=ctx.state.pending_messages,
         _compaction_requests=ctx.state.compaction_requests,
         _cancellation=ctx.deps.cancellation,
@@ -7437,7 +7467,7 @@ def build_run_context(
     validation_context = build_validation_context(ctx.deps.validation_context, run_context)
     # Only `validation_context` may be passed to `replace`: it shallow-copies, preserving the shared
     # identity of the mutable members passed by reference above — `loaded_capability_ids`,
-    # `_activated_capabilities`, `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`,
+    # `_activated_capabilities`, `_run_state`, `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`,
     # `_in_flight`, `_event_stream_buffer`,
     # `_mcp_tool_defs_cache`, `_appended_messages`, `_durable_operations`, `_run_capabilities_by_id` (see the
     # invariant on `GraphAgentDeps.loaded_capability_ids`). Never add any of them as a `replace` kwarg — forking
