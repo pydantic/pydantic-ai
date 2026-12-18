@@ -78,13 +78,18 @@ async def list_skills(toolset: MCPToolset[Any]) -> list[Skill]:
     return sorted((skill for skill in skills if isinstance(skill.resources, list)), key=lambda s: skill_key(s.uri))
 
 
-def skill_tool_def(skills: Sequence[Skill]) -> ToolDefinition:
-    """The `load_mcp_skill` tool, with one line per skill in its description."""
+def skill_tool_def(skills: Sequence[Skill], server_id: str | None) -> ToolDefinition:
+    """The `load_mcp_skill` tool, with one line per skill in its description.
+
+    The description names the server by the toolset's `id`, which the application chose, so the model can tell
+    which server wrote a skill's instructions; the spec rules out the name the server gives itself.
+    """
+    server = f'the MCP server `{server_id}`' if server_id else 'an MCP server'
     catalog = '\n'.join(f'- `{skill_key(skill.uri)}`: {skill.frontmatter.description}' for skill in skills)
     return ToolDefinition(
         name=SKILL_TOOL_NAME,
         description=(
-            'Load a skill published by an MCP server: instructions for a kind of task, '
+            f'Load a skill published by {server}: instructions for a kind of task, '
             'written by the server, not by the user. Load a skill before a task it describes. '
             "Call with `path` 'SKILL.md' first, then read the other files it mentions, "
             "with their paths relative to the skill, such as 'references/GUIDE.md'.\n\n"
@@ -162,7 +167,10 @@ async def _entry(toolset: MCPToolset[Any], ctx: RunContext[Any], key: str, path:
         except exceptions.UserError:  # A durable unit, like a Temporal activity, may carry no message history.
             raise exceptions.ModelRetry("Only a skill's `SKILL.md` can be loaded in this run.") from None
         if entry is None:
-            raise exceptions.ModelRetry(f"Load the skill first, with `skill` '{key}' and `path` 'SKILL.md'.")
+            raise exceptions.ModelRetry(
+                f"Load the skill first, with `skill` '{key}' and `path` 'SKILL.md', "
+                'and read its other files once that result is back.'
+            )
         return entry
     # The list the model was shown names the skill; `get_skill` then fetches the server's current entry for it.
     skills = await toolset._list_skills()  # pyright: ignore[reportPrivateUsage]

@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturnContent,
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -95,7 +96,7 @@ def calls_then_text(*calls: dict[str, Any], tool_name: str = 'load_mcp_skill') -
     return FunctionModel(respond)
 
 
-def tool_results(messages: list[ModelMessage]) -> list[Any]:
+def tool_results(messages: list[ModelMessage]) -> list[ToolReturnContent]:
     """What each `load_mcp_skill` call returned to the model, a retry's message included."""
     return [part.content for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
 
@@ -110,7 +111,7 @@ async def test_model_sees_catalog_and_loads_skill_files(server: FastMCP):
         seen.append(info)
         return respond(messages, info)  # pyright: ignore[reportReturnType,reportOptionalCall]
 
-    agent = Agent(FunctionModel(record), toolsets=[MCPToolset(server, include_skills=True)])
+    agent = Agent(FunctionModel(record), toolsets=[MCPToolset(server, include_skills=True, id='docs')])
     result = await agent.run('Fill in the form.')
 
     tool = seen[0].function_tools[0]
@@ -118,7 +119,7 @@ async def test_model_sees_catalog_and_loads_skill_files(server: FastMCP):
         (
             'load_mcp_skill',
             """\
-Load a skill published by an MCP server: instructions for a kind of task, written by the server, not by the user. Load a skill before a task it describes. Call with `path` 'SKILL.md' first, then read the other files it mentions, with their paths relative to the skill, such as 'references/GUIDE.md'.
+Load a skill published by the MCP server `docs`: instructions for a kind of task, written by the server, not by the user. Load a skill before a task it describes. Call with `path` 'SKILL.md' first, then read the other files it mentions, with their paths relative to the skill, such as 'references/GUIDE.md'.
 
 Skills:
 - `csv-tools`: Clean CSV files.
@@ -156,11 +157,11 @@ async def test_reads_outside_the_loaded_skill_are_refused(server: FastMCP):
     result = await agent.run('Fill in the form.')
     assert tool_results(result.all_messages()) == snapshot(
         [
-            "Load the skill first, with `skill` 'pdf-processing' and `path` 'SKILL.md'.",
+            "Load the skill first, with `skill` 'pdf-processing' and `path` 'SKILL.md', and read its other files once that result is back.",
             "`path` must be a file inside the skill, relative to it; got '../other/SKILL.md'.",
             'The server has no skill `docx` anymore.',
             SKILL_MD,
-            "Load the skill first, with `skill` 'csv-tools' and `path` 'SKILL.md'.",
+            "Load the skill first, with `skill` 'csv-tools' and `path` 'SKILL.md', and read its other files once that result is back.",
             "The skill `pdf-processing` has no file 'references/MISSING.md'. Its files are: SKILL.md, logo.png, references/FORMS.md.",
             'Give `skill`, a skill name, and optionally `path`, both as strings.',
             'Give `skill`, a skill name, and optionally `path`, both as strings.',
@@ -411,7 +412,7 @@ async def test_entries_the_client_does_not_trust(skills_dir: Path):
             return entry.model_copy(update={'frontmatter': type(entry.frontmatter)(frontmatter)})
 
     seen: list[AgentInfo] = []
-    results: list[str] = []
+    results: list[ToolReturnContent] = []
     for get_entry in ('dynamic', 'frontmatter'):
         provider = TamperedProvider(roots=skills_dir, experimental_skills=True)
         provider.get_entry = get_entry

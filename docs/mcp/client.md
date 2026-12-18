@@ -467,7 +467,10 @@ Pydantic AI checks each file before returning it:
 - A file's size and SHA-256 digest must match the entry. If the skill changed on the server since it was loaded, the model is asked to load it again.
 - A skill whose files the server lists as `"dynamic"` can't be checked this way, so it isn't offered.
 
-The server writes the skills, so they reach the model as tool results, not as instructions, and the tool description says they come from the server. These checks confirm a file is the one the server listed, not that following it is safe. A skill's `allowed-tools` field is ignored.
+The server writes the skills, so they reach the model as tool results, not as instructions, and the tool description says they come from the server. These checks confirm a file is the one the server listed, not that following it is safe. A skill's `allowed-tools` field is ignored. The description names the server by the toolset's `id` when it has one, so the model can tell which server a skill came from.
+
+!!! warning
+    A skill can tell the model to run scripts or commands. If the agent has tools that run code or shell commands or write files, put them behind [tool approval](../deferred-tools.md#human-in-the-loop-tool-approval) or in a sandbox when `include_skills=True` is on.
 
 Each toolset with skills adds a tool named `load_mcp_skill`, so give each such server a [`tool_prefix`](#tool-prefixes-to-avoid-naming-conflicts) when an agent uses more than one. Reading files other than `SKILL.md` needs the run's message history, which [Temporal](../harness/temporal.md) activities and Hatchet tasks don't carry, so under those engines only `SKILL.md` can be loaded, and the model is told so if it asks for another file. The same holds when Harness [Code Mode](../harness/code-mode.md) calls the tool, since it keeps the results of the calls it makes inside its own tool result.
 

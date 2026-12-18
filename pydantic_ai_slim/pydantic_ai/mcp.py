@@ -1686,7 +1686,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     f'{self.label} has a tool named {SKILL_TOOL_NAME!r}, which `include_skills` also adds. '
                     'Turn off `include_skills` for this server.'
                 )
-            tools[SKILL_TOOL_NAME] = self.tool_for_tool_def(skill_tool_def(skills), ctx=ctx)
+            tools[SKILL_TOOL_NAME] = self.tool_for_tool_def(skill_tool_def(skills, self.id), ctx=ctx)
         return tools
 
     async def get_tool_for_tool_def(
