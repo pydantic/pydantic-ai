@@ -16,6 +16,7 @@ import pytest
 
 from .decision_sites import (
     AUTHORITY_READ,
+    CORE,
     FRAME_MATCH,
     HARNESS,
     PAX_CAPABILITIES,
@@ -30,7 +31,16 @@ _BUILDS_A_WORKSPACE = (
     'operator-voice text before anything is read, so a file can only lose authority by it'
 )
 
+_STATE_CEILING = (
+    "lowers the authority a capability's state is stated at to the least of the capability's ceiling and each state "
+    "function's declared `authority`; the levels come from the capability's configuration, never from a part's "
+    'text, and can only lower what the state may do'
+)
+
 DECISION_SITES: dict[Site, str] = {
+    (CORE + 'capability.py', 'Capability._collect_state', AUTHORITY_READ): _STATE_CEILING,
+    (CORE + 'capability.py', 'Capability._state_authority', AUTHORITY_READ): _STATE_CEILING,
+    (CORE + 'wrapper.py', 'WrapperCapability._collect_state', AUTHORITY_READ): _STATE_CEILING,
     (HARNESS + 'conversation_search/_source.py', 'delta_keys', AUTHORITY_READ): (
         "hashes an `InstructionDeltaPart`'s stored fields into the storage key `SqliteIndexedHistorySource` keeps; "
         'decides nothing about what the part may do'

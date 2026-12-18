@@ -792,8 +792,18 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.realtime._session.RealtimeSession._replayable_messages',
             'pydantic_ai.realtime._utils.wrap_seeded_system_prompts',
             'pydantic_ai.realtime._utils.replay_recorded_system_prompts_in_place',
+            'pydantic_ai._state_parts.project_state',
+            'pydantic_ai._state_parts._revive_unknown_state',
         ],
         _PREPARE,
+    ),
+    'pydantic_ai._state_parts.drop_rewritten_state': (
+        "leaves replaced `on_change='rewrite'` statements out of the history a realtime session is seeded with; its "
+        'output goes to the session and never back into history'
+    ),
+    'pydantic_ai._state_parts.drop_state_a_hook_ended': (
+        "leaves a rewrite key's replaced statements out of copies of the request a `before_model_request` hook built; "
+        'the history stays as it is'
     ),
     **dict.fromkeys(
         [
@@ -826,6 +836,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai._enqueue._build_enqueue_messages',
             'pydantic_ai._enqueue.stamp_capability_parts',
             'pydantic_ai._enqueue.stamped_messages',
+            'pydantic_ai._run_context.RunContext._without_borrowed_authority',
         ],
         _BUILDS,
     ),
