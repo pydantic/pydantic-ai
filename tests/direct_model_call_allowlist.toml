@@ -156,6 +156,13 @@ path = "pydantic_ai_slim/pydantic_ai/models/_in_memory_batch.py"
 function = "InMemoryBatchModel.batch_create"
 reason = "Runs each batched request, prepared when it was submitted, through the model's own `request`."
 
+# SDK calls that share a model method name.
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/anthropic/__init__.py"
+function = "AnthropicModel._count_message_tokens"
+reason = "Calls the Anthropic SDK's token counter with provider parameters, not a Pydantic AI model."
+
 # Durable execution: the activity, step or task that runs a request the agent run already prepared.
 
 [[allow]]

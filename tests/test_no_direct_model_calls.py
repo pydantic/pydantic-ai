@@ -207,11 +207,15 @@ def _scope_nodes(scope: _Scope) -> Iterator[ast.AST]:
 def _is_model_call(method: str, call: ast.Call) -> bool:
     """Whether a call to `method` passes what a model request takes, so a `history.request(part)` or an HTTP
     client's `request(method, url)` isn't mistaken for one."""
-    positional = len(call.args)
+    if method not in _REQUEST_METHODS and method != 'compact_messages':
+        return False
     keywords = {keyword.arg for keyword in call.keywords}
+    # Unpacking can hide the entire model signature in a forwarding wrapper.
+    if None in keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
+        return True
     if method == 'compact_messages':
-        return positional >= 1 or 'request_context' in keywords
-    return method in _REQUEST_METHODS and (positional >= 3 or 'model_request_parameters' in keywords)
+        return bool(call.args) or 'request_context' in keywords
+    return len(call.args) >= 3 or 'model_request_parameters' in keywords
 
 
 def find_direct_calls(source: str, *, path: str, package: str) -> list[DirectCall]:
@@ -281,6 +285,15 @@ def test_no_direct_model_calls():
             [('f', 'model.request_stream')],
             id='request-stream',
         ),
+        pytest.param(
+            'self.wrapped.request(*args, **kwargs)', [('<module>', 'self.wrapped.request')], id='forward-request'
+        ),
+        pytest.param('model.request_stream(*args)', [('<module>', 'model.request_stream')], id='forward-positional'),
+        pytest.param('model.count_tokens(**kwargs)', [('<module>', 'model.count_tokens')], id='forward-keywords'),
+        pytest.param(
+            'model.compact_messages(**kwargs)', [('<module>', 'model.compact_messages')], id='forward-compact'
+        ),
+        pytest.param('model.instructions(*args, **kwargs)', [], id='forward-other-method'),
         pytest.param('history.request(part, at=at)', [], id='history-request'),
         pytest.param('client.request(method, url, content=body)', [], id='http-request'),
         pytest.param('model.compact_messages()', [], id='compact-messages-without-context'),
