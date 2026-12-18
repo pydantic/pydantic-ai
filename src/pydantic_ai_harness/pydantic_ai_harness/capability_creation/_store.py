@@ -207,7 +207,7 @@ class CapabilityStore:
         """Construct every active authored capability for per-run injection.
 
         This runs the code in `directory` without checking who controls it: `CapabilityCreation.load_active`
-        refuses a directory below `'operator'` authority first.
+        refuses a directory, or an active module file, below `'operator'` authority first.
 
         Re-imports, re-constructs, and re-validates each active entry with the same
         checks as `write`. Entries that fail (corrupt source, construction error, a
@@ -242,6 +242,19 @@ class CapabilityStore:
         if changed:
             self._record_load_errors(changed)
         return instances
+
+    def active_module_files(self) -> list[Path]:
+        """The module file of each active entry that `load_active` would import, as written in `directory`.
+
+        An entry whose module file `load_active` refuses (not a `.py` file directly in `directory`) is left out.
+        """
+        files: list[Path] = []
+        for record in self._load_manifest().capabilities:
+            if record.status != 'active':
+                continue
+            with contextlib.suppress(CapabilityValidationError):
+                files.append(self._module_path(record))
+        return files
 
     def _source_digest(self, record: AuthoredCapability) -> str | None:
         """A hash of the record's module source, or `None` when there is none to read."""
