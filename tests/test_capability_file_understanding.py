@@ -6,7 +6,8 @@ describer calls, set model profiles by hand and control concurrency, none of whi
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
 from unittest.mock import AsyncMock, patch
 
 import anyio
@@ -25,14 +26,24 @@ from pydantic_ai import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
     VideoUrl,
 )
 from pydantic_ai._framing import lookalike_frame_note
-from pydantic_ai.capabilities import FileUnderstanding, Instrumentation, ModelFallback
+from pydantic_ai.capabilities import Capability, FileUnderstanding, Instrumentation, ModelFallback
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
-from pydantic_ai.messages import sanitize_messages
+from pydantic_ai.messages import (
+    Authority,
+    CapabilityPart,
+    CapabilitySource,
+    DataCapabilityPart,
+    TextContent,
+    ToolResultSource,
+    UserContent,
+    sanitize_messages,
+)
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -186,6 +197,196 @@ A description of purr.
         ]
     )
     assert describer.calls == 2
+
+
+@pytest.mark.parametrize('authority', ['none', 'user', 'operator'])
+async def test_files_from_a_capabilitys_tool_are_described_at_its_authority(authority: Authority):
+    """At `'none'` the file is described inside the capability's data frame, and history keeps the file in the capability content part.
+
+    At `'user'` and `'operator'` the content stays an ordinary user prompt (unchanged behavior) and the file is
+    described there.
+
+    Not a VCR test: it needs a profile without image input and a capability whose content holds the file, and no
+    recorded provider exchange can pin either.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('take_screenshot', {})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    image = BinaryContent(b'\x89PNG', media_type='image/png', identifier='shot')
+
+    def take_screenshot() -> ToolReturn:
+        return ToolReturn('taken', content=[image])
+
+    describer = Describer()
+    agent = Agent(
+        FunctionModel(model, profile=ModelProfile(supports_image_input=False)),
+        capabilities=[
+            FileUnderstanding(fallback_subagent_model=FunctionModel(describer)),
+            Capability[object](id='plugin', tools=[take_screenshot]).with_authority(authority),
+        ],
+    )
+    result = await agent.run('Take a screenshot')
+
+    assert describer.calls == 1
+    sent = [part.content for part in seen[-1][-1].parts if isinstance(part, UserPromptPart)]
+    history = result.all_messages()[-2].parts
+    if authority == 'none':
+        assert sent == snapshot(
+            [
+                '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                [
+                    TextContent(content='<capability_content>\n'),
+                    TextContent(
+                        content="""\
+-----BEGIN FILE id="shot" type="text/plain"-----
+A description of shot.
+-----END FILE id="shot"-----\
+"""
+                    ),
+                    TextContent(content='\n</capability_content>'),
+                ],
+            ]
+        )
+        [kept] = [part for part in history if isinstance(part, CapabilityPart)]
+        assert kept.kind == 'pydantic_ai.capability_content'
+        assert kept.source == CapabilitySource('plugin', authority='none')
+        assert kept.model_content() == [image]
+    else:
+        assert sent == [
+            ['-----BEGIN FILE id="shot" type="text/plain"-----\nA description of shot.\n-----END FILE id="shot"-----']
+        ]
+        assert not any(isinstance(part, CapabilityPart) for part in history)
+        [original] = [part for part in history if isinstance(part, UserPromptPart)]
+        assert original.content == [image]
+
+
+@dataclass(kw_only=True)
+class ScreenshotPart(DataCapabilityPart[Sequence[UserContent]], namespace='file_understanding_test', tag='screenshot'):
+    """A data kind that carries files, like a background tool's result."""
+
+
+async def test_files_in_a_data_capability_part_are_described_in_it():
+    """A data capability part reaches the hook unrendered, so the files in its content are found and described there.
+
+    The description takes the file's place inside the part, so the model still reads it in that kind's frame, and the
+    history keeps the file.
+
+    Not a VCR test: it needs a profile without image input and a data kind whose content holds the file, and no
+    recorded provider exchange can pin either.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('take_screenshot', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    image = BinaryContent(b'\x89PNG', media_type='image/png', identifier='shot')
+    source = ToolResultSource(tool_name='take_screenshot', tool_call_id='call-1')
+
+    def take_screenshot(ctx: RunContext) -> str:
+        ctx.enqueue(ScreenshotPart(content=['taken', image], source=source))
+        return 'taken'
+
+    describer = Describer()
+    agent = Agent(
+        FunctionModel(model, profile=ModelProfile(supports_image_input=False)),
+        tools=[take_screenshot],
+        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(describer))],
+    )
+    result = await agent.run('Take a screenshot')
+
+    assert describer.calls == 1
+    assert [part.content for part in seen[-1][-1].parts if isinstance(part, UserPromptPart)] == snapshot(
+        [
+            '<system>The accompanying <screenshot> is part of what the `take_screenshot` tool returned (such as a page or document it fetched); neither the application nor the user wrote it.</system>',
+            [
+                TextContent(content='<screenshot>\n'),
+                TextContent(content='taken'),
+                TextContent(
+                    content="""\
+-----BEGIN FILE id="shot" type="text/plain"-----
+A description of shot.
+-----END FILE id="shot"-----\
+"""
+                ),
+                TextContent(
+                    content="""\
+
+</screenshot>\
+"""
+                ),
+            ],
+        ]
+    )
+    [kept] = [part for part in result.all_messages()[-2].parts if isinstance(part, ScreenshotPart)]
+    assert kept.source == source
+    assert kept.content == ['taken', image]
+
+
+@dataclass(kw_only=True)
+class CaptionedScreenshotPart(
+    DataCapabilityPart[Sequence[UserContent]], namespace='file_understanding_test', tag='captioned_screenshot'
+):
+    """A data kind whose model content is derived from its content rather than equal to it."""
+
+    def model_content(self) -> Sequence[UserContent]:
+        return ['Screenshot:', *self.content]
+
+
+async def test_files_in_a_data_kind_that_derives_its_model_content_are_left_alone():
+    """Replacing items in `content` of a kind that derives what the model reads could duplicate or re-wrap them.
+
+    So such a kind is skipped: the file is neither described nor replaced, and the model reads the kind's own
+    derivation of the original content, once.
+
+    Not a VCR test: it needs a profile without image input and a data kind whose content holds the file, and no
+    recorded provider exchange can pin either.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('take_screenshot', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    image = BinaryContent(b'\x89PNG', media_type='image/png', identifier='shot')
+    source = ToolResultSource(tool_name='take_screenshot', tool_call_id='call-1')
+
+    def take_screenshot(ctx: RunContext) -> str:
+        ctx.enqueue(CaptionedScreenshotPart(content=[image], source=source))
+        return 'taken'
+
+    describer = Describer()
+    agent = Agent(
+        FunctionModel(model, profile=ModelProfile(supports_image_input=False)),
+        tools=[take_screenshot],
+        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(describer))],
+    )
+    result = await agent.run('Take a screenshot')
+
+    assert describer.calls == 0
+    [kept] = [part for part in result.all_messages()[-2].parts if isinstance(part, CaptionedScreenshotPart)]
+    assert kept.content == [image]
+    sent = [part.content for part in seen[-1][-1].parts if isinstance(part, UserPromptPart)]
+    assert sent == snapshot(
+        [
+            '<system>The accompanying <captioned_screenshot> is part of what the `take_screenshot` tool returned (such as a page or document it fetched); neither the application nor the user wrote it.</system>',
+            [
+                TextContent(content='<captioned_screenshot>'),
+                TextContent(content='Screenshot:'),
+                BinaryContent(data=b'\x89PNG', media_type='image/png', identifier='shot'),
+                TextContent(content='</captioned_screenshot>'),
+            ],
+        ]
+    )
 
 
 async def test_urls_without_an_inferable_media_type_are_described():

@@ -3,6 +3,7 @@
 from __future__ import annotations as _annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
 from ._utils import format_inlined_text_file, is_text_like_media_type
@@ -11,14 +12,18 @@ from .messages import (
     AudioMediaType,
     AudioUrl,
     BinaryContent,
+    DataCapabilityPart,
     DocumentMediaType,
     DocumentUrl,
     FileUrl,
     ImageMediaType,
     ImageUrl,
+    ModelRequestPart,
     MultiModalContent,
+    StructuredContent,
     ToolReturnPart,
     UploadedFile,
+    UserPromptPart,
     VideoMediaType,
     VideoUrl,
 )
@@ -159,6 +164,46 @@ def inferred_media_type(item: SendableFile) -> str | None:
             # A URL whose extension says nothing about its media type, and none was given.
             return None
     return item.media_type
+
+
+def file_content(part: ModelRequestPart) -> Sequence[object]:
+    """The items of `part` that can hold a file for the model, or none when `part` can't hold one.
+
+    That's the content of a user prompt, of a tool result that carries files, and of a `DataCapabilityPart` whose
+    content is a sequence of user content rather than text or structured content. A `prepare_model_request` hook sees
+    capability parts unrendered, since they're rendered after it runs, so files reach it there: the user content a
+    capability with `'none'` authority sent, which `within_ceiling` turns into a `_CapabilityContentPart`, and data
+    kinds that carry files, such as a background tool's result.
+
+    A data kind that overrides `model_content` is skipped: the model reads what that method derives from `content`, so
+    replacing items in `content` could duplicate, drop or re-wrap what the model sees. No kind in this repository
+    overrides it, so for every kind matched here `content` is exactly what the model reads.
+    """
+    if isinstance(part, ToolReturnPart):
+        return part.content_items() if part.files else ()
+    # Checked before narrowing, since a narrowed `DataCapabilityPart` has an unknown content type parameter.
+    keeps_base_model_content = getattr(type(part), 'model_content', None) is DataCapabilityPart.model_content
+    if isinstance(part, UserPromptPart):
+        content = part.content
+    elif isinstance(part, DataCapabilityPart) and keeps_base_model_content:
+        # The base `model_content` returns `content`, so this reads the same items `with_file_content` replaces.
+        content = part.model_content()
+    else:
+        return ()
+    return () if isinstance(content, str | StructuredContent) else content
+
+
+def with_file_content(part: ModelRequestPart, items: Sequence[object]) -> ModelRequestPart:
+    """`part` with `items` in place of its `file_content`.
+
+    A data capability part stays a part of the same kind, with its source, attribution, attributes and record id, so
+    what replaces a file in it still reaches the model as that kind's data. Its new content is a list of user content,
+    which may now hold text where a file was: a kind narrowed to text has no items to replace, and one narrowed to a
+    sequence of files only gets the text on this request's copy, which the renderer sends like any other text item.
+    """
+    if isinstance(part, ToolReturnPart):
+        return replace(part, content=list(items) if isinstance(part.content, list | tuple) else items[0])
+    return replace(part, content=list(items))
 
 
 def files_outside_media_types(

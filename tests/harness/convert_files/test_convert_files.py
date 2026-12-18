@@ -13,16 +13,22 @@ import pytest
 
 pytest.importorskip('pillow_heif')
 
+from inline_snapshot import snapshot
 from PIL import Image, ImageOps
 
-from pydantic_ai import Agent, BinaryContent, ImageUrl
-from pydantic_ai.capabilities import FileUnderstanding, Instrumentation
+from pydantic_ai import Agent, BinaryContent, ImageUrl, ToolReturn
+from pydantic_ai.capabilities import Capability, FileUnderstanding, Instrumentation
 from pydantic_ai.messages import (
+    Authority,
+    CapabilityPart,
+    CapabilitySource,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    TextContent,
     TextPart,
     ToolCallPart,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -31,7 +37,8 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai_harness import ConvertFiles
+from pydantic_ai_harness import BackgroundTools, CodeMode, ConvertFiles
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 if TYPE_CHECKING:
@@ -65,6 +72,10 @@ def _images(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
             elif isinstance(part, ToolReturnPart):
                 found.extend(item for item in part.content_items() if isinstance(item, BinaryContent))
     return found
+
+
+def _media_type_or_item(item: object) -> object:
+    return item.media_type if isinstance(item, BinaryContent) else item
 
 
 class _Recorder:
@@ -123,6 +134,128 @@ class TestConvertFiles:
         assert sent.identifier == 'shot-1'
         (kept,) = _images(result.all_messages())
         assert kept.media_type == 'image/bmp'
+
+    @pytest.mark.parametrize('code_mode', [False, True], ids=['direct', 'code_mode'])
+    @pytest.mark.parametrize('authority', ['none', 'user', 'operator'])
+    async def test_bmp_from_a_capabilitys_tool_is_converted_at_its_authority(
+        self, code_mode: bool, authority: Authority
+    ) -> None:
+        """At `'none'` the file is converted inside the capability's data frame, and history keeps the original in the capability content part.
+
+        At `'user'` and `'operator'` the content stays an ordinary user prompt (unchanged behavior) and the file is
+        converted there. A call nested in Code Mode is lowered the same way.
+
+        Not a VCR test: it needs a profile that rejects `image/bmp`, which no recorded provider exchange can pin.
+        """
+        requests: list[list[ModelMessage]] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append(messages)
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            if any(tool.name == 'run_code' for tool in info.function_tools):
+                return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await take_screenshot()'})])
+            return ModelResponse(parts=[ToolCallPart('take_screenshot', {})])
+
+        bmp = BinaryContent(_image('BMP'), media_type='image/bmp', identifier='shot-1')
+
+        def take_screenshot() -> ToolReturn:
+            return ToolReturn('taken', content=[bmp])
+
+        plugin = Capability[object](id='plugin', tools=[take_screenshot]).with_authority(authority)
+        capabilities = [ConvertFiles(), plugin, *([CodeMode()] if code_mode else [])]
+        result = await Agent(FunctionModel(model, profile=_profile('image/png')), capabilities=capabilities).run(
+            'Take a screenshot'
+        )
+
+        sent = [part.content for part in requests[-1][-1].parts if isinstance(part, UserPromptPart)]
+        assert [
+            content if isinstance(content, str) else [_media_type_or_item(item) for item in content] for content in sent
+        ] == snapshot(
+            {
+                'none': [
+                    '<system>The accompanying <capability_content> was written by the `plugin` capability, not by the user or the application.</system>',
+                    [
+                        TextContent(content='<capability_content>'),
+                        'image/png',
+                        TextContent(content='</capability_content>'),
+                    ],
+                ],
+                'user': [['image/png']],
+                'operator': [['image/png']],
+            }
+        )[authority]
+        (converted,) = _images(requests[-1])
+        assert _format(converted) == 'PNG'
+        assert converted.identifier == 'shot-1'
+        history = result.all_messages()[-2].parts
+        if authority == 'none':
+            [kept] = [part for part in history if isinstance(part, CapabilityPart)]
+            assert kept.kind == 'pydantic_ai.capability_content'
+            assert kept.source == CapabilitySource('plugin', authority='none')
+            assert kept.model_content() == [bmp]
+        else:
+            assert not any(isinstance(part, CapabilityPart) for part in history)
+            [original] = [part for part in history if isinstance(part, UserPromptPart)]
+            assert original.content == [bmp]
+
+    async def test_bmp_from_a_background_tool_is_converted_in_its_result(self) -> None:
+        """A background tool's files reach the hook in its `BackgroundToolResultPart`, a capability part not yet rendered.
+
+        The converted image takes the original's place inside that part, so the model reads it in the `<tool_result>`
+        frame, and the history keeps the original.
+
+        Not a VCR test: it needs a profile that rejects `image/bmp`, which no recorded provider exchange can pin.
+        """
+        requests: list[list[ModelMessage]] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append(messages)
+            if len(requests) == 1:
+                return ModelResponse(parts=[ToolCallPart('screenshot', {}, tool_call_id='call-1')])
+            last = messages[-1]
+            assert isinstance(last, ModelRequest)
+            # The result may arrive with the tool's acknowledgement or in a later request, depending on scheduling.
+            framed = any(isinstance(part, UserPromptPart) and not isinstance(part.content, str) for part in last.parts)
+            return ModelResponse(parts=[TextPart('done' if framed else 'waiting')])
+
+        bmp = BinaryContent(_image('BMP'), media_type='image/bmp', identifier='shot-1')
+        agent = Agent(
+            FunctionModel(model, profile=_profile('image/png')), capabilities=[ConvertFiles(), BackgroundTools()]
+        )
+
+        @agent.tool_plain(metadata={'background': True})
+        async def screenshot() -> ToolReturn:
+            return ToolReturn('taken', content=[bmp])
+
+        result = await agent.run('Take a screenshot')
+
+        sent = [part.content for part in requests[-1][-1].parts if isinstance(part, UserPromptPart)]
+        assert [
+            content if isinstance(content, str) else [_media_type_or_item(item) for item in content] for content in sent
+        ] == snapshot(
+            [
+                '<system>The accompanying <tool_result tool_name="screenshot" tool_call_id="call-1"> is part of what the `screenshot` tool returned (such as a page or document it fetched); neither the application nor the user wrote it.</system>',
+                [
+                    TextContent(content='<tool_result tool_name="screenshot" tool_call_id="call-1">'),
+                    TextContent(content='taken'),
+                    'image/png',
+                    TextContent(content='</tool_result>'),
+                ],
+            ]
+        )
+        (converted,) = _images(requests[-1])
+        assert _format(converted) == 'PNG'
+        assert converted.identifier == 'shot-1'
+        [kept] = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, BackgroundToolResultPart)
+        ]
+        assert kept.source == ToolResultSource(tool_name='screenshot', tool_call_id='call-1')
+        assert (kept.tool_call_id, kept.content) == ('call-1', ['taken', bmp])
 
     async def test_bmp_in_tool_result_list_is_converted(self) -> None:
         recorder = _Recorder(_profile('image/png'), call_tool='snapshot')

@@ -7,8 +7,8 @@ Convert images in a format the model rejects, such as HEIC, AVIF, BMP, TIFF, or 
 ```mermaid
 flowchart TB
     accTitle: Convert Files: send each image in a type the model reads
-    accDescr: A user prompt or tool result carries an image in a format the model's profile does not list. Before each model request, the ConvertFiles capability checks the image's media type against the profile's supported image media types. A listed type is sent as it is. An unlisted type is converted to JPEG or PNG, and the converted copy goes to the model while the message history keeps the original.
-    source(["image in a prompt<br/>or tool result"])
+    accDescr: A user prompt, tool result or capability data carries an image in a format the model's profile does not list. Before each model request, the ConvertFiles capability checks the image's media type against the profile's supported image media types. A listed type is sent as it is. An unlisted type is converted to JPEG or PNG, and the converted copy goes to the model while the message history keeps the original.
+    source(["image in a prompt, tool result<br/>or capability data"])
     check{"media type in the<br/>model's profile?"}
     convert["ConvertFiles()<br/>HEIC, HEIF, AVIF to JPEG<br/>others to PNG"]:::capability
     model(["model request"])
@@ -74,7 +74,7 @@ The history keeps the BMP; only the request to the model carries the PNG. A HEIC
 
 ## What gets converted
 
-Before each model request, `ConvertFiles` looks at the `ModelProfile` of the model that serves that request. Every `BinaryContent` image in a user prompt or a tool result whose media type is not in the profile's `supported_image_media_types` is converted:
+Before each model request, `ConvertFiles` looks at the `ModelProfile` of the model that serves that request. Every `BinaryContent` image in a user prompt, a tool result or capability data that can carry files (like a background tool's result, or content from a capability at `'none'` authority) whose media type is not in the profile's `supported_image_media_types` is converted:
 
 - HEIC, HEIF, and AVIF images become JPEG, since a PNG of a phone photo is several times larger. If the profile lists no JPEG, they become PNG.
 - Every other image, such as BMP, TIFF, or GIF, becomes PNG. If the profile lists no PNG, it becomes JPEG. A GIF keeps its first frame, and an image in a mode PNG can't hold, such as a CMYK TIFF, becomes RGBA.

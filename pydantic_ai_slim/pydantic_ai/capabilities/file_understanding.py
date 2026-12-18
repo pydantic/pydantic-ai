@@ -10,7 +10,13 @@ from typing import TYPE_CHECKING, TypeGuard, TypeVar
 import anyio
 from pydantic import TypeAdapter, ValidationError
 
-from pydantic_ai._file_input import SendableFile, inferred_media_type, unsupported_file_input
+from pydantic_ai._file_input import (
+    SendableFile,
+    file_content,
+    inferred_media_type,
+    unsupported_file_input,
+    with_file_content,
+)
 from pydantic_ai._utils import format_inlined_text_file, gather, is_str_dict, is_text_like_media_type
 from pydantic_ai.messages import (
     BinaryContent,
@@ -18,8 +24,6 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
-    ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import (
     KnownModelName,
@@ -70,7 +74,9 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
     sees the description in the file's place; files it accepts are sent as they are. With
     [`ModelFallback`][pydantic_ai.capabilities.ModelFallback], each candidate is judged by its own profile, so
     one that reads the file gets it and only one that can't gets the description. Without this capability, a
-    file a tool returned that the model cannot read is replaced by a note saying so instead.
+    file a tool returned that the model cannot read is replaced by a note saying so instead. Files in capability
+    data that can carry them, like a background tool's result or content from a capability at `'none'` authority,
+    are handled the same way, and stay framed as that capability's data.
 
     ```python
     from pydantic_ai import Agent, DocumentUrl
@@ -276,14 +282,11 @@ def _split_unaccepted_files(
 
 
 def _file_content(messages: list[ModelMessage]) -> Iterator[object]:
-    """The items of every user prompt and of every tool result that carries files."""
+    """The items of every request part that can hold a file, as `file_content` finds them."""
     for message in messages:
         if isinstance(message, ModelRequest):
             for part in message.parts:
-                if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
-                    yield from part.content
-                elif isinstance(part, ToolReturnPart) and part.files:
-                    yield from part.content_items()
+                yield from file_content(part)
 
 
 def _own_namespace(metadata: dict[str, object]) -> dict[str, object]:
@@ -313,11 +316,8 @@ def _substitute(message: ModelMessage, profile: ModelProfile, descriptions: dict
     original_parts = list(message.parts)
     parts: list[ModelRequestPart] = []
     for part in original_parts:
-        if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
-            part = replace(part, content=[_text_for(item, profile, descriptions) for item in part.content])
-        elif isinstance(part, ToolReturnPart) and part.files:
-            items = [_text_for(item, profile, descriptions) for item in part.content_items()]
-            part = replace(part, content=items if isinstance(part.content, (list, tuple)) else items[0])
+        if items := file_content(part):
+            part = with_file_content(part, [_text_for(item, profile, descriptions) for item in items])
         parts.append(part)
     return replace(message, parts=parts) if parts != original_parts else message
 
