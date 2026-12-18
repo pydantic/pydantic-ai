@@ -464,7 +464,7 @@ def render_context_file(file: ContextFile, *, label: str) -> str:
 def context_file_part_content(file: ContextFile) -> str:
     """A nested file's text as a `ContextFilePart` holds it: as written, without trailing line terminators.
 
-    Pydantic AI sends a data part's content byte for byte: text in it that opens or closes the `<context_file>` frame, or
+    Pydantic AI sends a data part's content byte for byte: text in it that opens or closes its `<pyai:data>` frame, or
     looks like one of the application's frames, gets a note saying the file's author wrote it.
     """
     return file.content.rstrip('\r\n')
@@ -478,6 +478,5 @@ def context_file_label(path: Path, relative_to: Path) -> str:
     """
     if path.is_relative_to(relative_to):
         return path.relative_to(relative_to).as_posix()
-    if relative_to.is_relative_to(path.parent):
-        return '../' * len(relative_to.relative_to(path.parent).parts) + path.name
-    return path.as_posix()
+    assert relative_to.is_relative_to(path.parent), f'{path} is neither under nor an ancestor file of {relative_to}'
+    return '../' * len(relative_to.relative_to(path.parent).parts) + path.name

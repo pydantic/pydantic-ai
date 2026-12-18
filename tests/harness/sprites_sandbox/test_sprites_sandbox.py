@@ -51,6 +51,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sprites_sandbox import SpritesSandbox, SpritesSandboxBackend, _backend
+from tests.conftest import Instrumented
 
 from .conftest import live_token
 from .fake_sprites import FakeExecSocket, SpriteTransport
@@ -267,6 +268,30 @@ class TestSpritesSandbox:
         first, second = await asyncio.gather(attached.run(['cat', 'note.txt']), attached.exists(note))
         assert (first.stdout, second) == ('hi', True)
         assert (len(transport.clients), transport.close_calls) == (2, 2)
+
+    async def test_only_the_first_operation_of_a_rebuilt_backend_is_traced_as_attaching(
+        self, transport: SpriteTransport, instrumented: Instrumented
+    ) -> None:
+        """A backend that opens a client per operation attaches once; later operations rebuild the handle locally."""
+        owner = SpritesSandboxBackend()
+        await owner.get_sandbox()
+        # What a Temporal activity does: rebuild the backend from the ref and run several operations.
+        backend = SpritesSandbox[None]().get_workspace(context(), ref=owner.ref)
+        instrumentation, exporter = instrumented(False)
+        agent = Agent(TestModel(call_tools=['twice']), deps_type=type(None), capabilities=[instrumentation])
+
+        @agent.tool
+        async def twice(ctx: RunContext[None]) -> str:
+            await ctx.workspace.run(['true'])
+            await ctx.workspace.run(['true'])
+            return 'done'
+
+        await agent.run('go', workspace=backend)
+        assert [span.name for span in exporter.get_finished_spans() if span.name.startswith('workspace ')] == [
+            'workspace attach',
+            'workspace run',
+            'workspace run',
+        ]
 
     async def test_operations_on_one_backend_look_the_sprite_up_once(self, transport: SpriteTransport) -> None:
         owner = SpritesSandboxBackend()

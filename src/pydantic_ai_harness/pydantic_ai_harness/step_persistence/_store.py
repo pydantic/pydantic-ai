@@ -427,6 +427,61 @@ def _copy_message_refs(conn: sqlite3.Connection, seq: int, run_id: str, parent_s
     )
 
 
+def _share_prefix(conn: sqlite3.Connection, seq: int, run_id: str, parent_seq: int, shared: int) -> None:
+    """Reference from `seq` the first `shared` messages of the run's `parent_seq` snapshot, keeping one copy.
+
+    The new snapshot gets every reference, and the parent becomes a delta of it: `base_seq` and
+    `prefix_len` say its first `shared` messages are `seq`'s, and it keeps references only from
+    there on. So a run's references grow with its history, not with snapshots times history.
+
+    The newest snapshot and the newest `complete` one keep all their references, so a build that
+    predates deltas still reads `latest_snapshot` in both modes. A parent that is still the newest
+    `complete` snapshot is marked as a delta but keeps its references until a newer `complete`
+    snapshot is saved. Deleting a snapshot that others are deltas of gives them the references they
+    took from it, by the `snapshots_rebase_dependents` trigger, so pruning keeps every history whole.
+    """
+    conn.execute('UPDATE snapshots SET base_seq = ?, prefix_len = ? WHERE seq = ?', (seq, shared, parent_seq))
+    complete = [
+        row[0]
+        for row in conn.execute(
+            "SELECT seq FROM snapshots WHERE run_id = ? AND state = 'complete' ORDER BY seq DESC LIMIT 2", (run_id,)
+        )
+    ]
+    if complete[:1] == [parent_seq]:
+        _copy_message_refs(conn, seq, run_id, parent_seq, shared)
+        return
+    conn.execute(
+        'UPDATE snapshot_message_refs SET snapshot_seq = ? WHERE snapshot_seq = ? AND position < ?',
+        (seq, parent_seq, shared),
+    )
+    if complete[:1] == [seq] and len(complete) == 2 and complete[1] != parent_seq:
+        # The new snapshot takes over as the newest `complete` one, so the previous one becomes its delta.
+        conn.execute(
+            'DELETE FROM snapshot_message_refs WHERE snapshot_seq = ? AND position < '
+            '(SELECT prefix_len FROM snapshots WHERE seq = ? AND base_seq IS NOT NULL)',
+            (complete[1], complete[1]),
+        )
+
+
+_INLINE_HISTORY = "substr(messages, 1, 1) != '{'"
+"""Matches the snapshot rows written before messages were stored once, which hold the history's JSON list."""
+
+
+def _compact_snapshot(conn: sqlite3.Connection, seq: int, history: str) -> bool:
+    """Move snapshot `seq`'s inline `history` to stored messages; whether it did."""
+    try:
+        messages = _OBJECT_LIST_ADAPTER.validate_json(history)
+    except ValidationError:
+        _logger.warning('Skipping snapshot %d, whose history is not a JSON list', seq)
+        return False
+    _store_messages(conn, seq, messages)
+    conn.execute(
+        'UPDATE snapshots SET messages = ? WHERE seq = ?',
+        (json.dumps(_StoredMessages(stored_messages=len(messages))), seq),
+    )
+    return True
+
+
 @contextmanager
 def _atomically(conn: sqlite3.Connection, *, store_owned: bool, begin: str = 'BEGIN') -> Generator[None]:
     """Run the statements inside as one transaction, so they apply, and are read, all together.
@@ -463,6 +518,44 @@ def _referenced_messages(
     ):
         histories.setdefault(seq, []).append(message)
     return histories
+
+
+def _snapshot_histories(
+    conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]
+) -> tuple[dict[int, list[str | None]], dict[str, str]]:
+    """Each snapshot's full referenced history, and the stored `instructions` it references.
+
+    A snapshot stored as a delta (see `_share_prefix`) lacks the references before its `prefix_len`
+    and takes those messages from its `base_seq` snapshot, so the bases it needs are read too, even
+    ones `seqs_sql` leaves out. A snapshot whose `prefix_len` is set but which still references its
+    first message is whole.
+    """
+    histories: dict[int, list[str | None]] = {}
+    instructions: dict[str, str] = {}
+    deltas: dict[int, tuple[int, int]] = {}
+    read: set[int] = set()
+    while True:
+        for seq, base_seq, prefix_len, whole in conn.execute(
+            'SELECT seq, base_seq, prefix_len, EXISTS ('
+            'SELECT 1 FROM snapshot_message_refs r WHERE r.snapshot_seq = s.seq AND r.position = 0'
+            f') FROM snapshots s WHERE seq IN ({seqs_sql})',
+            params,
+        ):
+            read.add(seq)
+            if base_seq is not None and prefix_len and not whole:
+                deltas[seq] = (base_seq, prefix_len)
+        histories.update(_referenced_messages(conn, seqs_sql, params))
+        instructions.update(_referenced_instructions(conn, seqs_sql, params))
+        missing = sorted({base_seq for base_seq, _ in deltas.values()} - read)
+        if not missing:
+            break
+        read.update(missing)
+        seqs_sql, params = ','.join('?' * len(missing)), tuple(missing)
+    # A base is always newer than its delta, so resolving newest first finds every base already whole.
+    for seq in sorted(deltas, reverse=True):
+        base_seq, prefix_len = deltas[seq]
+        histories[seq] = histories.get(base_seq, [])[:prefix_len] + histories.get(seq, [])
+    return histories, instructions
 
 
 def _referenced_instructions(conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]) -> dict[str, str]:
@@ -1223,7 +1316,9 @@ CREATE TABLE IF NOT EXISTS snapshots (
     timestamp TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'complete',
     messages TEXT NOT NULL,
-    idempotency_key TEXT
+    idempotency_key TEXT,
+    base_seq INTEGER,
+    prefix_len INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_snapshots_run ON snapshots(run_id, seq);
 
@@ -1268,6 +1363,20 @@ CREATE TABLE IF NOT EXISTS snapshot_message_instructions (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_snapshot_message_instructions_inst
     ON snapshot_message_instructions(instructions_sha256);
+CREATE INDEX IF NOT EXISTS idx_snapshots_base ON snapshots(base_seq) WHERE base_seq IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS snapshots_rebase_dependents
+BEFORE DELETE ON snapshots
+WHEN EXISTS (SELECT 1 FROM snapshots WHERE base_seq = OLD.seq)
+BEGIN
+    INSERT OR IGNORE INTO snapshot_message_refs (snapshot_seq, position, sha256)
+    SELECT d.seq, r.position, r.sha256 FROM snapshots d
+    JOIN snapshot_message_refs r ON r.snapshot_seq = OLD.seq AND r.position < d.prefix_len
+    WHERE d.base_seq = OLD.seq;
+    UPDATE snapshots SET
+        prefix_len = CASE WHEN OLD.base_seq IS NULL THEN NULL ELSE MIN(prefix_len, OLD.prefix_len) END,
+        base_seq = OLD.base_seq
+    WHERE base_seq = OLD.seq;
+END;
 CREATE TRIGGER IF NOT EXISTS snapshots_release_messages
 AFTER DELETE ON snapshots
 BEGIN
@@ -1331,13 +1440,18 @@ class SqliteStepStore:
       the `AUTOINCREMENT` `seq` mirrors `FileStepStore._next_snapshot_seq`
       so `ctx.run_step` resets across `Agent.run` cannot collide. `messages`
       holds `{"stored_messages": N}`; rows written before messages were
-      stored once hold the history's JSON list, and still read.
+      stored once hold the history's JSON list, and still read. `base_seq`
+      and `prefix_len` mark a snapshot whose first `prefix_len` messages are
+      those of the run's newer `base_seq` snapshot.
     - `snapshot_messages(sha256 PK, message)` -- each message's JSON once,
       keyed by its SHA-256.
     - `snapshot_message_refs(snapshot_seq, position PK, sha256)` -- each
-      snapshot's history, in order. Deleting a snapshot row deletes its
-      references, and a message no snapshot references any more, by trigger,
-      so pruning and deleting runs release messages without the caller's help.
+      snapshot's history, in order, from `prefix_len` on for a snapshot that
+      takes the rest from its `base_seq` one. Deleting a snapshot row deletes
+      its references, and a message no snapshot references any more, by
+      trigger, so pruning and deleting runs release messages without the
+      caller's help. Snapshots built on a deleted one get the references they
+      took from it first, by trigger too.
     - `snapshot_instructions(sha256 PK, instructions)` and
       `snapshot_message_instructions(message_sha256 PK, instructions_sha256)` --
       each distinct `ModelRequest.instructions` >= 1 KiB once, linked from its
@@ -1359,6 +1473,12 @@ class SqliteStepStore:
 
     Every snapshot repeats the history before it, so each message's content is
     stored once and a snapshot keeps only a short reference row per message.
+    When `StepPersistence` saves a snapshot that extends the run's previous one,
+    the previous one keeps references only for the messages the new one
+    doesn't share, so a run's references grow with its history rather than
+    with snapshots times history. The newest snapshot and the newest
+    `complete` one keep all their references, which builds without this
+    format read through `latest_snapshot`.
 
     A snapshot's row, messages and references are written together: in a
     transaction on a connection the store opened, and in a savepoint on a
@@ -1451,11 +1571,17 @@ class SqliteStepStore:
         except sqlite3.OperationalError:
             if 'state' not in self._snapshot_columns(conn):
                 raise
-        for table in ('events', 'snapshots'):
+        # `base_seq` and `prefix_len` store a snapshot as a delta of a newer one; see `_share_prefix`.
+        for table, column, column_type in (
+            ('events', 'idempotency_key', 'TEXT'),
+            ('snapshots', 'idempotency_key', 'TEXT'),
+            ('snapshots', 'base_seq', 'INTEGER'),
+            ('snapshots', 'prefix_len', 'INTEGER'),
+        ):
             try:
-                conn.execute(f'ALTER TABLE {table} ADD COLUMN idempotency_key TEXT')
+                conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {column_type}')
             except sqlite3.OperationalError:
-                if 'idempotency_key' not in self._table_columns(conn, table):
+                if column not in self._table_columns(conn, table):
                     raise  # pragma: no cover
         try:
             conn.execute('ALTER TABLE runs ADD COLUMN registration_id TEXT')
@@ -1725,9 +1851,9 @@ class SqliteStepStore:
             assert cursor.lastrowid is not None
             seq = cursor.lastrowid
             if shared:
-                _copy_message_refs(conn, seq, snapshot.run_id, parent_seq, shared)
+                _share_prefix(conn, seq, snapshot.run_id, parent_seq, shared)
             _store_messages(conn, seq, messages, shared)
-        # After the references are copied: pruning the parent would release the messages they share.
+        # After the references are shared: pruning the parent would release the messages they share.
         self._sync_prune_snapshots(conn, snapshot.run_id)
         return seq
 
@@ -1757,6 +1883,31 @@ class SqliteStepStore:
             'ORDER BY seq DESC LIMIT 1))',
             (run_id, run_id, self._max_snapshots_per_run, run_id),
         )
+
+    async def compact_inline_snapshots(self) -> int:
+        """Store the history of snapshots written before pydantic-ai-harness 0.58 once, as newer snapshots do; return how many.
+
+        Each row is rewritten in its own short transaction, so other writers keep going, and a row
+        whose history doesn't parse is left as it is. SQLite keeps the freed space until `VACUUM`.
+        """
+        return await anyio.to_thread.run_sync(self._sync_compact_inline_snapshots)
+
+    def _sync_compact_inline_snapshots(self) -> int:
+        compacted = seq = 0
+        next_sql = f'SELECT seq FROM snapshots WHERE seq > ? AND {_INLINE_HISTORY} ORDER BY seq LIMIT 1'
+        with self._connect() as conn:
+            # Found outside the write transaction, so scanning for rows doesn't hold up other writers.
+            while (row := conn.execute(next_sql, (seq,)).fetchone()) is not None:
+                (seq,) = row
+                with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
+                    # Unless it was pruned or compacted since.
+                    if (
+                        inline := conn.execute(
+                            f'SELECT messages FROM snapshots WHERE seq = ? AND {_INLINE_HISTORY}', (seq,)
+                        ).fetchone()
+                    ) is not None:
+                        compacted += _compact_snapshot(conn, seq, inline[0])
+        return compacted
 
     async def latest_snapshot(self, *, run_id: str, include_interrupted: bool = False) -> ContinuableSnapshot | None:
         row = await anyio.to_thread.run_sync(self._sync_load_latest_snapshot, run_id, include_interrupted)
@@ -1805,8 +1956,7 @@ class SqliteStepStore:
             # One read transaction, so a concurrent prune can't remove the references between the queries.
             with _atomically(conn, store_owned=self._connection is None):
                 row = conn.execute(sql + ' ORDER BY seq DESC LIMIT 1', (run_id,)).fetchone()
-                referenced = _referenced_messages(conn, '?', (row[8],)) if row is not None else {}
-                instructions = _referenced_instructions(conn, '?', (row[8],)) if row is not None else {}
+                referenced, instructions = _snapshot_histories(conn, '?', (row[8],)) if row is not None else ({}, {})
             if row is not None:
                 row = (*row[:6], _history_json(row[6], referenced.get(row[8], [])), row[7])
         finally:
@@ -1880,8 +2030,7 @@ class SqliteStepStore:
                 where += " AND state = 'complete'"
             # One read transaction, so a concurrent prune can't remove the references between the queries.
             with _atomically(conn, store_owned=self._connection is None):
-                referenced = _referenced_messages(conn, f'SELECT seq {where}', (run_id,))
-                instructions = _referenced_instructions(conn, f'SELECT seq {where}', (run_id,))
+                referenced, instructions = _snapshot_histories(conn, f'SELECT seq {where}', (run_id,))
                 snapshot_rows = conn.execute(
                     'SELECT step_index, conversation_id, parent_run_id, agent_name, timestamp, state, messages, '
                     f'idempotency_key, seq {where} ORDER BY seq ASC',

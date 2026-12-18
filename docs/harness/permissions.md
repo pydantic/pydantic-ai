@@ -43,11 +43,11 @@ A coding agent's [`FileSystem`](filesystem.md) and [`Shell`](shell.md) tools run
 
 `Permissions` holds the calls a permission mode asks about and lets the rest run:
 
-| Mode | File writes | Commands and IPython cells | `CodeMode` `'read-write'` mounts |
-|---|---|---|---|
-| `'full'` (default) | run | run | writable |
-| `'auto'` | run | run, unless they match `ask_commands` | writable |
-| `'read-only'` | ask | ask | read-only |
+| Mode | File writes | Commands and IPython cells | Tools that are not read-only | `CodeMode` `'read-write'` mounts |
+|---|---|---|---|---|
+| `'full'` (default) | run | run | run | writable |
+| `'auto'` | run | run, unless they match `ask_commands` | ask | writable |
+| `'read-only'` | ask | ask | ask | read-only |
 
 A call that asks raises [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired], so it uses the same [deferred approval flow](../deferred-tools.md#human-in-the-loop-tool-approval) as `requires_approval=True`. Without a handler the run ends with the call in its [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output. To ask a person inside the run instead, add a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) whose handler is `approval_ask` with an approver:
 
@@ -83,14 +83,14 @@ agent = Agent(
 
 `approval_ask` asks the approver about each held call in turn and returns its answers in place. A denied call does not run; the model receives a tool result saying the user denied it, with the person's `reason` when given. Approvals that other capabilities ask for, such as a tool registered with `requires_approval=True`, are left for the next handler.
 
-A `PermissionDecision` with `remember=True` lets later calls of the same tool on the same command or path run without asking for the rest of the conversation (keyed by `conversation_id`):
+A `PermissionDecision` with `remember=True` lets later calls of the same tool on the same command, path, or arguments run without asking for the rest of the conversation (keyed by `conversation_id`):
 
 - **In-process runs**: remembered approvals live in the `remembered` set. Pass your own set to share it, clear it, or drop it with the conversation.
 - **Durable execution workflows**: remembered approvals are stored in message history, in the metadata of the approved call's `ToolReturnPart`. They hold across workflow replays and in later runs given that history. Because a history marker skips asking, only pass trusted history; compaction that drops the part makes the call ask again.
 
 In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a resume token so the engine can record its answer:
 
-- **Temporal** ([`TemporalDurability`](../durable_execution/temporal.md)) and **Absurd** ([`AbsurdDurability`](absurd.md#waiting-for-approvals-and-answers)): `approval_ask` runs in the activity or step that records its answer, so the approver must return quickly.
+- **Temporal** ([`TemporalDurability`](temporal.md)) and **Absurd** ([`AbsurdDurability`](absurd.md#waiting-for-approvals-and-answers)): `approval_ask` runs in the activity or step that records its answer, so the approver must return quickly.
 - **AWS Lambda** ([`AWSLambdaDurability`](aws-lambda.md#approvals)): `approval_ask` runs in the step that records its answer, so the approver must return quickly; the callback created for the wait stays open until it expires, so set `HandleDeferredToolCalls(..., timeout=...)`. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls; record the person's approvals, and `remember=True`, with `approval_metadata` (see [Who approved](#who-approved)).
 - **Other durable engines**: refuse resume-token handlers with a `UserError` (see [Engines](../capabilities/handle-deferred-tool-calls.md#engines)). Pass the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_permissions(requests, approve))` instead.
 
@@ -119,12 +119,46 @@ await adapter.run_stream(deferred_tool_results=results)
 - **File writes** are the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`, recognized by their tool kind, so a renamed or prefixed tool is still recognized. They only reach files inside the file system's root, so `'auto'` lets them run. The exception is the ACP editor's `write_file`: it writes through the client, which decides its reach, yet `'auto'` still lets it run. Use `'read-only'` or `protected_paths` to gate it.
 - **Commands** are the tools whose metadata declares `code_arg_language='shell'` and a `code_arg_name`, the argument holding the command, as the `Shell` tools that take a command (`run_command`, `start_command`, and `shell`) do.
 - **IPython cells** are the `run_code` calls of [`IPythonCodeMode`](ipython-code-mode.md), recognized by their tool kind. A cell can write files and run `!` shell lines, so it asks as a command does: `'read-only'` asks before every cell, and `'auto'` before a cell whose code matches `ask_commands`. `ask_commands` searches the cell's whole code, Python included, so a name such as `dd` (as in `import dask.dataframe as dd`) or a string naming `ssh` makes `'auto'` ask too. A rule's `command`, `protected_paths`, and `protected_commands` don't look inside a cell.
+- **Tools that are not read-only** are any other tools annotated `ToolAnnotations(read_only=False)`, such as a mutating MCP tool. `'auto'` and `'read-only'` ask before them, unless a rule allows the call; with `review` set, `'auto'` asks the review first. A tool with no annotation, or `read_only=True`, is not checked this way: an unset hint never changes behavior. The held request's `action` is `'tool'` and its `subject` is the call as `name(args)`, so it can be approved for the session like a command. Its arguments show as they serialize, so secrets stay masked and excluded fields out; when that hides a difference, such as a secret's value, a fingerprint keyed to the process follows, so two calls share a subject only when their arguments do. Under an `'auto'` `max_mode`, such a call is held as the person's own `'auto'` holds it: reviewed first, and an approval for the session covers it.
 - **[`CodeMode`](code-mode.md) mounts** can't ask before each write, so in `'read-only'` a `'read-write'` mount is read-only for the run's code, as [`PlanMode`](plan-mode.md) makes it, and a write through it fails. `'full'` and `'auto'` leave mounts as configured, and writes through them aren't checked against `protected_paths`.
 - **Sub-agents** run only the capabilities that reach them. A delegate does not see a `Permissions` passed to the parent's run, so pass it in [`SubAgents(shared_capabilities=[permissions, handler])`](subagents.md) to check delegates too.
 - Every other tool runs in every mode, unless a [rule](#rules) matches it. Gate a tool of your own with `requires_approval=True`, a [`ToolGuardrail`](guardrails.md), or a [`ToolCallJudge`](tool-call-judge.md).
 - With `defer_loading=True` on its own, `Permissions` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
 
-`ask_commands` is a list of regular expressions, each searched for anywhere in the command. `DEFAULT_ASK_COMMANDS` asks about forced or recursive deletes (`rm -rf`), `git push`, `git reset --hard` and `git clean`, `sudo`, network clients (`curl`, `wget`, `ssh`, and others), package installs, `dd`, and `mkfs`. It is a convenience, not a sandbox: a command can do the same thing in a form no pattern matches, such as a script it writes first. Use a [sandbox](../workspace.md) when the agent must not reach something.
+`ask_commands` is a list of regular expressions, each searched for anywhere in the command. `DEFAULT_ASK_COMMANDS` asks about forced or recursive deletes (`rm -rf`), `git push`, `git reset --hard` and `git clean`, `sudo`, network clients (`curl`, `wget`, `ssh`, and others), package installs, `dd`, and `mkfs`. It is a convenience, not a sandbox: a command can do the same thing in a form no pattern matches, such as a script it writes first. The default list is not exhaustive: DNS lookups such as `dig` or `ping` (which can carry data out in the hostname) and infrastructure deletes such as `terraform destroy` or `kubectl delete` do not match, so `'auto'` runs them; add patterns for the ones you need to `ask_commands`. Use a [sandbox](../workspace.md) when the agent must not reach something.
+
+## Reviewing what `'auto'` lets through
+
+`review` is an async function that decides, in `'auto'`, the calls no rule allows: the commands no `ask_commands` pattern matches, which otherwise run, and the tools annotated `ToolAnnotations(read_only=False)`, which otherwise ask the person. IPython cells aren't reviewed. It gets the run context and the call, and returns `True` to run the call or `False` to hold it for the person like any other ask. To have a second model decide, use [`ApprovalReviewer.review`](approval-reviewer.md):
+
+```python {run_agent="agent"}
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
+from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.shell import Shell
+
+reviewer = ApprovalReviewer(
+    '{{ anthropic:small }}',
+    question='Could this command delete or overwrite data, leak secrets, or reach the network?',
+    tools=[],
+)
+
+
+async def review(ctx: RunContext[object], call: ToolCallPart) -> bool:
+    return (await reviewer.review(ctx, call)).decision == 'approve'
+
+
+agent = Agent(
+    '{{ anthropic:large }}',
+    capabilities=[LocalWorkspace('.'), Shell(), Permissions('auto', review=review)],
+)
+```
+
+Calls approved or remembered before aren't reviewed again. A call whose arguments validation or a hook changed goes to the person unreviewed, so the review judges exactly what runs. A cleared call still needs any approval its tool requires. Pax's `auto` mode works this way.
+
+`review` runs in `before_tool_execute`, which a durable run executes in workflow code, so a model review there must be a durable operation. `ApprovalReviewer.review` is one when the reviewer is also one of the agent's capabilities, with an `id`: add it to `capabilities`, and keep `tools=[]` so its own approval handler doesn't approve the commands `Permissions` holds for the person.
 
 ## Rules
 
@@ -296,14 +330,14 @@ In a durable run, a `mode` or `max_mode` function runs in workflow code and is r
 
 ## Telemetry
 
-`Permissions` emits no spans of its own. It records each decision as attributes on core's `execute_tool` span for the call, whatever the content settings, so a denied or held call can be told apart from one that ran:
+`Permissions` opens no spans of its own. It records each decision as attributes on core's `execute_tool` span for the call, so a denied or held call can be told apart from one that ran. A run that is not instrumented records nothing:
 
 | Attribute | Value |
 | --- | --- |
-| `permissions.decision` | `allow`, `ask`, or `deny` |
-| `permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved, or a person-only call refused because its approval records no person), or `remembered` (an approval given with `remember=True`) |
-| `permissions.mode` | the permission mode in effect |
-| `permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
+| `pydantic_ai.permissions.decision` | `allow`, `ask`, or `deny` |
+| `pydantic_ai.permissions.source` | what decided: `rule`, `protected` (a call that changes a protected path or runs a protected command), `mode`, `approved` (a held call a person approved, or a person-only call refused because its approval records no person), `remembered` (an approval given with `remember=True`), or `reviewed` (a command `review` cleared). A command `review` didn't clear is `decision='ask'` with `source='mode'` |
+| `pydantic_ai.permissions.mode` | the permission mode in effect |
+| `pydantic_ai.permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
 
 A held call also shows up in the run's deferred tool requests and results, which carry the request's `subject` and `reason` as metadata. A call a rule denies shows up in the history as a `ToolReturnPart` with `outcome='denied'`.
 

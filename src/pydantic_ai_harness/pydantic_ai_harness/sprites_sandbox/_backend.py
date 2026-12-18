@@ -93,6 +93,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_env_types,
     check_provider,
     command_argv,
+    lifecycle_span,
     require_asyncio,
     run_to_completion,
     running_on_asyncio,
@@ -552,10 +553,21 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         # Every operation acquires the Sprite first, so this one check covers them all.
         require_asyncio(_ASYNCIO_ONLY)
         async with self._lock:
-            sandbox = await self._acquire_locked(fetched=fetched)
-            if self._working_dir_pending:
-                # Still pending after a failed or cancelled attempt, so the next acquisition retries it.
-                await self._make_working_dir(sandbox)
+            if (sandbox := self._sandbox) is not None and not (fetched and self._unfetched):
+                if self._working_dir_pending:
+                    # Still pending after a failed or cancelled attempt, so the next acquisition retries it.
+                    # Returns the handle it checked: a cancelled operation's cleanup may clear `_sandbox` meanwhile.
+                    await self._make_working_dir(sandbox)
+                return sandbox
+            ref = self._ref
+            if not fetched and not self._working_dir_pending and ref is not None and ref.id == self._attached_name:
+                # This backend already attached to the Sprite: a client opened for this operation builds its handle
+                # by name without a control-plane request, so this is per-call work, not startup.
+                return await self._acquire_locked(fetched=False)
+            with lifecycle_span(self, 'sprites', attach=self._pending_name is None):
+                sandbox = await self._acquire_locked(fetched=fetched)
+                if self._working_dir_pending:
+                    await self._make_working_dir(sandbox)
             return sandbox
 
     async def _make_working_dir(self, sandbox: AsyncSprite) -> None:
@@ -578,10 +590,7 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         self._working_dir_pending = False
 
     async def _acquire_locked(self, *, fetched: bool) -> AsyncSprite:
-        """Create or attach to the Sprite; the caller holds `_lock`."""
-        if (sandbox := self._sandbox) is not None and not (fetched and self._unfetched):
-            return sandbox
-
+        """Create or attach to the Sprite; the caller holds `_lock` and has no handle it can reuse."""
         client = self._client
         if client is None:
             client = await _new_client()

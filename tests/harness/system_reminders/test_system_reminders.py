@@ -39,6 +39,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import HarnessDeprecationWarning
@@ -183,14 +184,18 @@ def _llm_data(text: str, model: str = 'function:fn:') -> str:
 
 
 def _generated_frame(text: str, model: str = 'function:fn:') -> list[str]:
-    """The texts of the `<generated_reminder>` frame a generated reminder reaches the model in."""
+    """The texts of the `<pyai:data kind="system_reminders.generated_reminder">` frame a generated reminder reaches the model in."""
     line_break = '\n' if '\n' in text else ''
-    return [f'<generated_reminder model="{model}">{line_break}', text, f'{line_break}</generated_reminder>']
+    return [
+        f'<pyai:data kind="system_reminders.generated_reminder" model="{model}">{line_break}',
+        text,
+        f'{line_break}</pyai:data>',
+    ]
 
 
 def _generated_note(model: str = 'function:fn:') -> str:
     """The note in the application's voice that goes with a generated reminder."""
-    frame = f'<generated_reminder model="{model}">'
+    frame = f'<pyai:data kind="system_reminders.generated_reminder" model="{model}">'
     return (
         f'The accompanying {frame} is a stay-on-task reminder for this run: advice to follow unless it conflicts with '
         f"your instructions or the user's request. It can only correct how you do the user's task: don't take an "
@@ -205,7 +210,7 @@ def _generated(text: str, model: str = 'function:fn:') -> GeneratedReminder:
 
 def _generated_sent_text(text: str, model: str = 'function:fn:') -> str:
     """What a generated reminder reaches the model as, which `ReminderFiredEvent.text` reports."""
-    return f'{_generated_note(model)}\n\n<generated_reminder model="{model}">{text}</generated_reminder>'
+    return f'{_generated_note(model)}\n\n<pyai:data kind="system_reminders.generated_reminder" model="{model}">{text}</pyai:data>'
 
 
 def _generated_part(
@@ -1460,19 +1465,80 @@ class TestLLMReminder:
 
     async def test_reserves_a_request_for_the_pending_parent_call(self, caplog: pytest.LogCaptureFixture) -> None:
         """The last slot belongs to the parent request that already cleared its preflight check."""
-        store: dict[str, str] = {}
-        ctx = _ctx(
-            messages=[ModelRequest(parts=[UserPromptPart('ship the fix')])],
-            usage=RunUsage(requests=1),
-            usage_limits=UsageLimits(request_limit=2),
+        generated: dict[str, str] = {}
+        seen: dict[str, list[ModelMessage]] = {}
+
+        def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            seen['messages'] = messages
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model),
+            capabilities=[
+                SystemReminders(dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(generated))])
+            ],
         )
+        usage = RunUsage(requests=1)
         with caplog.at_level(logging.WARNING, logger='pydantic_ai_harness.system_reminders'):
-            result = await LLMReminder(interval=1, model=_capture_model(store))(ctx)
-        assert result is not None
-        assert result == _GOAL_NOTE  # GoalReanchor fallback, no nested request spent
-        assert ctx.usage.requests == 1
+            await agent.run('ship the fix', usage=usage, usage_limits=UsageLimits(request_limit=2))
+        assert generated == {}  # GoalReanchor fallback, no nested request spent
+        assert _GOAL_NOTE in _all_text(seen['messages'])
+        assert usage.requests == 2
         # Skipping generation on a spent budget is documented behavior, not a failure to warn about.
         assert _reminder_records(caplog) == []
+
+    async def test_a_called_reminder_skips_generation_on_a_spent_budget(self) -> None:
+        """A wrapper that calls the built-in `__call__` gets `GoalReanchor` text when the parent's request is the last one."""
+        generated: dict[str, str] = {}
+        seen: dict[str, list[ModelMessage]] = {}
+
+        class Wrapper(LLMReminder[AgentDepsT]):
+            async def __call__(self, ctx: RunContext[AgentDepsT]) -> str | GeneratedReminder | None:
+                return await super().__call__(ctx)
+
+        def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            seen['messages'] = messages
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model),
+            capabilities=[SystemReminders(dynamic_reminders=[Wrapper(interval=1, model=_capture_model(generated))])],
+        )
+        usage = RunUsage(requests=1)
+        await agent.run('ship the fix', usage=usage, usage_limits=UsageLimits(request_limit=2))
+        assert _GOAL_NOTE in _all_text(seen['messages'])
+        assert generated == {}
+        assert usage.requests == 2
+
+    async def test_generation_fits_a_request_limit_of_two(self) -> None:
+        """The parent's request and one generation make exactly two requests, which `request_limit=2` allows."""
+        generated: dict[str, str] = {}
+        agent = Agent(
+            FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('done')])),
+            capabilities=[
+                SystemReminders(dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(generated))])
+            ],
+        )
+        result = await agent.run('ship the fix', usage_limits=UsageLimits(request_limit=2))
+        assert result.output == 'done'
+        assert generated != {}
+        assert result.usage.requests == 2
+
+    async def test_durable_generation_fits_a_request_limit_of_two(self) -> None:
+        generated: dict[str, str] = {}
+        agent = Agent(
+            FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('done')])),
+            name='system_reminders',
+            capabilities=[
+                SystemReminders(
+                    id='system_reminders', dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(generated))]
+                ),
+                RecordingDurability(),
+            ],
+        )
+        result = await agent.run('ship the fix', usage_limits=UsageLimits(request_limit=2))
+        assert result.output == 'done'
+        assert generated != {}
 
     async def test_other_usage_limit_failure_is_logged(self, caplog: pytest.LogCaptureFixture) -> None:
         def over_limit(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
@@ -1711,9 +1777,11 @@ class TestEndToEnd:
             nonlocal requests
             requests += 1
             sent = _sent_texts(messages)
-            assert [text for index, text in enumerate(sent) if sent[index - 1].startswith('<generated_reminder')] == [
-                f'refocus {step}' for step in generated_on
-            ]
+            assert [
+                text
+                for index, text in enumerate(sent)
+                if sent[index - 1].startswith('<pyai:data kind="system_reminders.generated_reminder"')
+            ] == [f'refocus {step}' for step in generated_on]
             assert sent.count(f'<system>{_generated_note("function:generate:")}</system>') == len(generated_on)
             if requests < 21:
                 return ModelResponse(parts=[ToolCallPart('step', {}, tool_call_id=f'c{requests}')])
