@@ -260,7 +260,7 @@ def look_up_archive(topic: str) -> str:
 def _changing_cart(authority: Authority, *, items: int = 15) -> Fixture:
     """`@capability.state` over a cart the conversation's tool calls add to, big enough that a change is a patch.
 
-    With no `items`, the cart is empty, so there's no state until the first tool call adds to it.
+    With `items=0` the cart is empty, so there's no state until the first tool call adds to it.
     """
 
     def build(_: Path) -> list[AbstractCapability[Any]]:
