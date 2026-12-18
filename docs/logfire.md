@@ -646,6 +646,8 @@ The span goes on the run that made the call, even when several runs share one wo
 
 An exception sets `error.type` and an error status, and with content on its message, as the backend wrote it. A `FileNotFoundError` sets only `error.type`: a missing file is usually the answer to a check, not a failure.
 
+A workspace wrapper or backend can show a step of a call as a child span with [`workspace_span`][pydantic_ai.workspaces.workspace_span], as [`BubblewrapWorkspace`](harness/bubblewrap-sandbox.md#telemetry) does with its one-time `bubblewrap setup`. Such a span records its name, its duration and the error type if the step fails, nothing else. See [Showing a step as its own span](workspace-custom.md#showing-a-step).
+
 ### Adding Custom Metadata
 
 Use the agent's `metadata` parameter to attach additional data to the agent's span.

@@ -10,8 +10,8 @@ import posixpath
 import shlex
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Concatenate, Literal, ParamSpec, Protocol, TypeVar, cast
@@ -240,7 +240,35 @@ def _traced(
     return decorate
 
 
-__all__ = ('Workspace', 'WorkspacePaths', 'WrapperWorkspace', 'lowest_authority_under')
+@contextmanager
+def workspace_span(name: str) -> Iterator[None]:
+    """Trace the work in the block as its own span called `name`, under the current span.
+
+    For work a workspace wrapper or backend does inside a call, such as a sandbox's one-time setup, that would
+    otherwise only make the call's `workspace {operation}` span slower. Inside a call, the span is that call's child.
+    The span goes on the run that made the call, like the call's own span, and records nothing outside a traced run.
+
+    It records only `name`, its timing and, when the block raises, the error, by type alone unless the run records
+    content. Workspace calls made in the block add no spans of their own. `name` is recorded whatever
+    `include_content` says, so keep paths, commands and other values out of it: name the layer and the step, such as
+    `'bubblewrap setup'`.
+
+    Args:
+        name: The span name, the same for every time the step runs.
+    """
+    run = get_current_run_context()
+    if run is None or not traces_core_spans(run):
+        yield
+        return
+    token = _IN_TRACED_CALL.set(True)
+    try:
+        with open_core_span(run, name):
+            yield
+    finally:
+        _IN_TRACED_CALL.reset(token)
+
+
+__all__ = ('Workspace', 'WorkspacePaths', 'WrapperWorkspace', 'lowest_authority_under', 'workspace_span')
 
 
 class WorkspacePaths(Protocol):

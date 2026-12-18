@@ -25,7 +25,7 @@ from .protocol import (
 from .readonly import ReadOnlyWorkspace
 from .unavailable import UnavailableWorkspace
 from .windows import WindowsWorkspaceBackend
-from .workspace import Workspace, WorkspacePaths, WrapperWorkspace, lowest_authority_under
+from .workspace import Workspace, WorkspacePaths, WrapperWorkspace, lowest_authority_under, workspace_span
 
 __all__ = (
     'AuthorityWorkspace',
@@ -55,4 +55,5 @@ __all__ = (
     'SupportsRunInDirectory',
     'UnavailableWorkspace',
     'lowest_authority_under',
+    'workspace_span',
 )

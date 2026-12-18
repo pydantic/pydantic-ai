@@ -79,6 +79,9 @@ else read/write/remove through its file methods (never a shell command), which i
 and refuses a directory symlink inside a tree before writing anything. A `WrapperWorkspace` subclass that overrides
 `read_bytes`, `write_bytes`, `make_dir`, `remove` or `resolve` gets `move` and `copy` built from those overrides, so its
 policy holds; if a wrapper inside it overrides only `move` or `copy`, the built one raises `UserError` instead of bypassing it.
+In a trace, an overridden call is one `workspace {operation}` span and the calls it makes add none; wrap extra work in it,
+such as one-time setup, in `with workspace_span('<wrapper> <step>'):` (from `pydantic_ai.workspaces`) to show it as a child
+span. It records only the name, timing and error type, so keep paths and commands out of the name.
 
 Pydantic AI Harness's `ComputerUse` gives the model a `computer` tool that drives the screen of the run's workspace.
 The workspace's backend must have a screen, as the harness's sandbox desktops do. The protocols a screen implements
