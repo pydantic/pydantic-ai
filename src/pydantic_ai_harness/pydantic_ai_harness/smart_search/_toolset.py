@@ -138,7 +138,8 @@ class SmartSearchToolset(FunctionToolset[AgentDepsT]):
             attributes['smart_search.query'] = query
         # The judge runs are not instrumented (their prompts carry source), so this span is what a trace shows.
         # Failures are left to the enclosing tool span, which redacts them by `include_content`: an exception
-        # message here can carry the arguments or a judge's error body.
+        # message here can carry the arguments or a judge's error body. That is why this span stays on `ctx.tracer`:
+        # `ctx.instrumentation.open_span` records a failure on the span.
         with ctx.tracer.start_as_current_span(
             'smart search', attributes=attributes, record_exception=False, set_status_on_exception=False
         ) as span:

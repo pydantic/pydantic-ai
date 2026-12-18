@@ -6,7 +6,7 @@ from typing import Any, TypeVar
 
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset
 
 CapabilityT = TypeVar('CapabilityT', bound=AbstractCapability[Any])
@@ -52,3 +52,16 @@ def unwrap(capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
     while isinstance(capability, WrapperCapability):
         capability = capability.wrapped
     return capability
+
+
+def recording_context(ctx: RunContext[AgentDepsT], capability: AbstractCapability[Any]) -> RunContext[AgentDepsT]:
+    """`ctx` for recording `capability`'s spans, even when it comes from another capability's hook or no hook.
+
+    A capability can delegate to `capability`'s hook with the context of its own hook, and code can call a
+    public method such as `ApprovalReviewer.review` with a plain context. Neither context's `ctx.instrumentation`
+    accepts `capability`'s attribute keys, so the spans are recorded for `capability`.
+    """
+    own = ctx._own_capability()  # pyright: ignore[reportPrivateUsage]
+    if own is not None and unwrap(own).telemetry_namespace == capability.telemetry_namespace:
+        return ctx
+    return ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]

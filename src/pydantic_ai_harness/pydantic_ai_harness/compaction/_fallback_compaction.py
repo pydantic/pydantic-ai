@@ -35,6 +35,8 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     to compact, not when: add `CompactionThreshold` to compact as the conversation grows.
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'fallback'
 
     fallback_chain: Sequence[AbstractCapability[AgentDepsT]]

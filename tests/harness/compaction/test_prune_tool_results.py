@@ -300,10 +300,12 @@ async def test_span_marks_the_prune_model_requested(capfire: CaptureLogfire) -> 
 
     [span] = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'compact_messages']
     attributes = span['attributes']
-    assert attributes['compaction.strategy'] == 'prune_tool_results'
-    assert attributes['compaction.model_requested'] is True
-    assert attributes['compaction.messages_before'] == attributes['compaction.messages_after'] == 4
-    assert attributes['compaction.tokens_after'] < attributes['compaction.tokens_before']
+    assert attributes['pydantic_ai.compaction.strategy'] == 'prune_tool_results'
+    assert attributes['pydantic_ai.compaction.model_requested'] is True
+    assert (
+        attributes['pydantic_ai.compaction.messages_before'] == attributes['pydantic_ai.compaction.messages_after'] == 4
+    )
+    assert attributes['pydantic_ai.compaction.tokens_after'] < attributes['pydantic_ai.compaction.tokens_before']
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)

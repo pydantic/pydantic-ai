@@ -172,7 +172,7 @@ def resolve_token_trigger(
 
 SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
-goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
+goes in the `pydantic_ai.compaction.strategy` attribute rather than the span name to keep cardinality low."""
 
 
 _pending_span_attributes: ContextVar[dict[str, AttributeValue] | None] = ContextVar(
@@ -224,19 +224,19 @@ async def compact_with_span(
     """Run *compact* and emit a `compact_messages` span when it changes the history.
 
     *compact* runs before the span so a no-op compaction (a trigger fired but the history is
-    returned unchanged) emits nothing. The span is started on `ctx.tracer`, which is a no-op
-    tracer unless core's instrumentation is active, so this adds no overhead to a
-    non-instrumented run; the before/after attributes are only computed when the span records.
+    returned unchanged) emits nothing. The span is emitted in the run's trace and is a no-op
+    unless the run is instrumented, so this adds no overhead to a non-instrumented run; the
+    before/after attributes are only computed when the span records.
 
     Args:
-        ctx: Run context whose `tracer` the span is started on.
-        strategy: Strategy name recorded in the `compaction.strategy` attribute.
+        ctx: Run context whose trace the span is emitted in.
+        strategy: Strategy name recorded in the `pydantic_ai.compaction.strategy` attribute.
         messages: The pre-compaction messages, measured for the `*_before` attributes.
         compact: Zero-argument async callable returning the compacted message list.
-        tokenizer: Optional tokenizer for the `compaction.tokens_*` estimates. When `None`,
+        tokenizer: Optional tokenizer for the `pydantic_ai.compaction.tokens_*` estimates. When `None`,
             uses the same text estimate as `estimate_token_count`.
         model_requested: Whether the model asked for this compaction, recorded as
-            `compaction.model_requested` (set only when `True`).
+            `pydantic_ai.compaction.model_requested` (set only when `True`).
     """
     recorded_attributes: dict[str, AttributeValue] = {}
     attributes_token = _pending_span_attributes.set(recorded_attributes)
@@ -246,21 +246,21 @@ async def compact_with_span(
         _pending_span_attributes.reset(attributes_token)
     if not _history_changed(messages, compacted):
         return messages
-    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
+    with ctx.instrumentation.open_span(SPAN_NAME) as span:
         if span.is_recording():
             span.set_attributes(
                 {
                     # GenAI semconv flag; the convention says set `true` only, never `false`.
                     'gen_ai.conversation.compacted': True,
-                    'compaction.strategy': strategy,
-                    'compaction.messages_before': len(messages),
-                    'compaction.messages_after': len(compacted),
-                    'compaction.tokens_before': estimate_token_count(messages, tokenizer),
-                    'compaction.tokens_after': estimate_token_count(compacted, tokenizer),
+                    'pydantic_ai.compaction.strategy': strategy,
+                    'pydantic_ai.compaction.messages_before': len(messages),
+                    'pydantic_ai.compaction.messages_after': len(compacted),
+                    'pydantic_ai.compaction.tokens_before': estimate_token_count(messages, tokenizer),
+                    'pydantic_ai.compaction.tokens_after': estimate_token_count(compacted, tokenizer),
                 }
             )
             if model_requested:
-                span.set_attribute('compaction.model_requested', True)
+                span.set_attribute('pydantic_ai.compaction.model_requested', True)
             span.set_attributes(recorded_attributes)
     return compacted
 
@@ -275,14 +275,14 @@ def record_failed_compaction(
     tokenizer: Callable[[str], int] | None = None,
 ) -> None:
     """Emit a `compact_messages` span recording a compaction attempt that raised *error* and was skipped."""
-    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
+    with ctx.instrumentation.open_span(SPAN_NAME) as span:
         span.set_attributes(
             {
-                'compaction.strategy': strategy,
-                'compaction.skipped': skipped,
+                'pydantic_ai.compaction.strategy': strategy,
+                'pydantic_ai.compaction.skipped': skipped,
                 'error.type': f'{type(error).__module__}.{type(error).__qualname__}',
-                'compaction.messages_before': len(messages),
-                'compaction.tokens_before': estimate_token_count(messages, tokenizer),
+                'pydantic_ai.compaction.messages_before': len(messages),
+                'pydantic_ai.compaction.tokens_before': estimate_token_count(messages, tokenizer),
             }
         )
 

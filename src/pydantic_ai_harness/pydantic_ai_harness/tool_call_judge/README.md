@@ -245,13 +245,13 @@ Every judged call opens a `judge tool call` span on the run's tracer:
 
 | Attribute | Value |
 |---|---|
-| `tool_call_judge.tool` | tool name |
-| `tool_call_judge.tool_call_id` | call identifier |
-| `tool_call_judge.model_result` | `yes`, `no`, `unsure`, or `error` |
-| `tool_call_judge.verdict` | `allow`, `block`, or `ask` |
-| `tool_call_judge.confidence` | answer confidence from provider metadata, when reported |
-| `tool_call_judge.error.type` | exception type when the judge failed |
-| `tool_call_judge.arguments` | validated arguments, only when `trace_include_content` is on |
+| `gen_ai.tool.name` | tool name |
+| `gen_ai.tool.call.id` | call identifier |
+| `pydantic_ai.tool_call_judge.model_result` | `yes`, `no`, `unsure`, or `error` |
+| `pydantic_ai.tool_call_judge.verdict` | `allow`, `block`, or `ask` |
+| `pydantic_ai.tool_call_judge.confidence` | answer confidence from provider metadata, when reported |
+| `pydantic_ai.tool_call_judge.error.type` | exception type when the judge failed |
+| `pydantic_ai.tool_call_judge.arguments` | validated arguments, only when `trace_include_content` is on |
 
 Each run, whether it succeeds or fails, ends with a `tool_call_judge coverage` span whose `pydantic_ai.tool_call_judge.matched_calls` is how many calls the selector matched in that run.
 

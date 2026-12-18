@@ -21,7 +21,7 @@ from uuid import uuid4
 import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
-from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
+from opentelemetry.trace import get_tracer
 from pydantic import Field, JsonValue
 from typing_extensions import TypedDict
 
@@ -210,6 +210,10 @@ except ImportError:  # pragma: no cover
 # ---------------------------------------------------------------------------
 
 
+class _CompactionCapability(AbstractCapability[None]):
+    telemetry_namespace = 'compaction'
+
+
 def _make_ctx(
     messages: list[ModelMessage] | None = None,
     *,
@@ -218,42 +222,27 @@ def _make_ctx(
     output_tokens: int = 0,
     usage_limits: UsageLimits | None = None,
 ) -> Any:
-    """Build a minimal RunContext-like object for testing hooks."""
+    """A context outside an agent run, as a hook gets it: attributed to a compaction capability.
 
-    usage = RunUsage(requests=requests, input_tokens=input_tokens, output_tokens=output_tokens)
+    Typed `Any`, as tests put test doubles in its `capabilities`.
+    """
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(requests=requests, input_tokens=input_tokens, output_tokens=output_tokens),
+        run_id=str(uuid4()),
+        run_step=1,
+        messages=list(messages or ()),
+        usage_limits=usage_limits,
+        pending_messages=[],
+    )
+    return ctx.attributed_to(_CompactionCapability())
 
-    @dataclasses.dataclass
-    class _FakeCtx:
-        usage: RunUsage
-        run_id: str = dataclasses.field(default_factory=lambda: str(uuid4()))
-        run_step: int = 1
-        messages: list[ModelMessage] = dataclasses.field(default_factory=list[ModelMessage])
-        usage_limits: UsageLimits | None = None
-        model: Model = dataclasses.field(default_factory=TestModel)
-        model_settings: ModelSettings | None = None
-        deps: None = None
-        conversation_id: str | None = None
-        tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
-        trace_include_content: bool = False
-        # Like a context outside an agent run's event stream, so no compaction events are emitted.
-        _event_stream_buffer: None = None
-        # A declared field, like the real `RunContext`: a strategy reached from
-        # `before_model_request` sees a context rebuilt for the request's model, and an
-        # attribute merely assigned onto the fake would not survive that rebuild.
-        capabilities: dict[str, AbstractCapability[None]] = dataclasses.field(
-            default_factory=dict[str, AbstractCapability[None]]
-        )
-        enqueued: list[Any] = dataclasses.field(default_factory=list[Any])
 
-        def enqueue(self, *content: Any) -> None:
-            self.enqueued.extend(content)
-
-        @property
-        def attributed_capability_id(self) -> str | None:
-            # As outside any capability's hook: a strategy called directly runs under none.
-            return None
-
-    return _FakeCtx(usage=usage, messages=list(messages or ()), usage_limits=usage_limits)
+def _enqueued(ctx: RunContext[None]) -> list[ModelRequestPart | ModelResponsePart]:
+    """The parts enqueued on `ctx`."""
+    assert ctx.pending_messages is not None
+    return [part for pending in ctx.pending_messages for message in pending.messages for part in message.parts]
 
 
 def _make_request_context(messages: list[ModelMessage], model: Model | None = None) -> ModelRequestContext:
@@ -311,7 +300,7 @@ def _legacy_warning() -> ModelRequest:
 
 def _enqueued_warning(ctx: Any) -> str:
     """The text of the one warning `WarnNearLimits` enqueued, checking it's a request-scoped `LimitWarningPart`."""
-    [part] = ctx.enqueued
+    [part] = _enqueued(ctx)
     assert isinstance(part, LimitWarningPart)
     assert part.scope == 'request'
     return part.content
@@ -1000,7 +989,7 @@ class TestWarnNearLimits:
         ctx = _make_ctx(requests=10)
         result = await lw.before_model_request(ctx, rc)
         assert len(result.messages) == 1
-        assert ctx.enqueued == []
+        assert _enqueued(ctx) == []
 
     async def test_iteration_warning_urgent(self):
         lw = WarnNearLimits(max_iterations=20, warning_threshold=0.7, critical_remaining_iterations=3)
@@ -1052,7 +1041,7 @@ Complete the current task efficiently and avoid unnecessary tool calls.\
         result = await lw.before_model_request(ctx, rc)
         # Old warning removed, no new warning added (below threshold).
         assert len(result.messages) == 1
-        assert ctx.enqueued == []
+        assert _enqueued(ctx) == []
 
     async def test_keeps_text_that_only_looks_like_a_warning(self):
         """Warnings are recognized by their metadata, never by text a user could also write."""
@@ -1079,7 +1068,7 @@ Complete the current task efficiently and avoid unnecessary tool calls.\
         ctx = _make_ctx(requests=9)
         result = await lw.before_model_request(ctx, rc)
         assert result.messages == messages
-        assert ctx.enqueued == []
+        assert _enqueued(ctx) == []
 
     async def test_user_prompt_quoting_the_marker_survives_a_run(self):
         """A user prompt that quotes the warning marker reaches every request and stays in history."""
@@ -4493,11 +4482,15 @@ class TestCompactionSpan:
         # reporting integers.
         assert len(spans) == 1
         attrs = spans[0]['attributes']
+        assert attrs['pydantic_ai.capability.namespace'] == 'compaction'
         assert attrs['gen_ai.conversation.compacted'] is True
-        assert attrs['compaction.strategy'] == 'sliding_window'
-        assert (attrs['compaction.handler'], attrs['compaction.reason']) == ('sliding_window', 'threshold')
-        assert attrs['compaction.messages_before'] > attrs['compaction.messages_after']
-        assert attrs['compaction.tokens_before'] > attrs['compaction.tokens_after']
+        assert attrs['pydantic_ai.compaction.strategy'] == 'sliding_window'
+        assert (attrs['pydantic_ai.compaction.handler'], attrs['pydantic_ai.compaction.reason']) == (
+            'sliding_window',
+            'threshold',
+        )
+        assert attrs['pydantic_ai.compaction.messages_before'] > attrs['pydantic_ai.compaction.messages_after']
+        assert attrs['pydantic_ai.compaction.tokens_before'] > attrs['pydantic_ai.compaction.tokens_after']
 
     async def test_summarizing_compaction_emits_span(self, capfire: CaptureLogfire) -> None:
         comp = SummarizingCompaction(model='test:m', keep_messages=1, incremental=False)
@@ -4515,7 +4508,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'summarizing'
+        assert spans[0]['attributes']['pydantic_ai.compaction.strategy'] == 'summarizing'
 
     @pytest.mark.usefixtures('instrument_all_agents')
     async def test_summarizer_run_is_named_after_the_capability(self, capfire: CaptureLogfire) -> None:
@@ -4542,7 +4535,7 @@ class TestCompactionSpan:
         await comp.before_model_request(_make_ctx_with_tracer(oversized), _make_request_context(oversized))
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
+        assert spans[0]['attributes']['pydantic_ai.compaction.strategy'] == 'clamp_oversized_messages'
 
     async def test_clamp_emits_span_for_oversized_tool_call_args(self, capfire: CaptureLogfire) -> None:
         comp = ClampOversizedMessages(max_part_chars=4, keep_head_chars=1, keep_tail_chars=1, clamp_tool_call_args=True)
@@ -4553,7 +4546,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
+        assert spans[0]['attributes']['pydantic_ai.compaction.strategy'] == 'clamp_oversized_messages'
 
     async def test_clamp_no_span_for_non_oversized_or_skipped_parts(self, capfire: CaptureLogfire) -> None:
 
@@ -4589,7 +4582,7 @@ class TestCompactionSpan:
         spans = _compact_spans(capfire)
         # The orchestrator drives each tier's `compact` directly, so only one span is emitted.
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'tiered'
+        assert spans[0]['attributes']['pydantic_ai.compaction.strategy'] == 'tiered'
 
     async def test_tiered_reports_a_target_its_tiers_cannot_reach(
         self, capfire: CaptureLogfire, caplog: pytest.LogCaptureFixture
@@ -4624,9 +4617,9 @@ class TestCompactionSpan:
         )
         assert len(summarized) == snapshot(1)
         attributes = _compact_spans(capfire)[0]['attributes']
-        assert attributes['compaction.target_unreached'] is True
-        assert attributes['compaction.target_tokens'] == 5
-        assert attributes['compaction.estimate'] == snapshot(101)
+        assert attributes['pydantic_ai.compaction.target_unreached'] is True
+        assert attributes['pydantic_ai.compaction.target_tokens'] == 5
+        assert attributes['pydantic_ai.compaction.estimate'] == snapshot(101)
         assert caplog.messages == snapshot(
             [
                 '`TieredCompaction` ran every tier and left the history at an estimated 101 tokens, above its target of 5. The messages its tiers keep cost more than the target.'
@@ -4650,7 +4643,7 @@ class TestCompactionSpan:
 
         assert calls == ['inner', 'outer']
         assert _parts(_kept(result.messages)) == _parts(messages[-1:])
-        assert 'compaction.target_unreached' not in _compact_spans(capfire)[0]['attributes']
+        assert 'pydantic_ai.compaction.target_unreached' not in _compact_spans(capfire)[0]['attributes']
         assert caplog.messages == []
 
     async def test_direct_tiered_compact_logs_an_unreachable_target_without_a_span_scope(
@@ -4691,7 +4684,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'deduplicate_file_reads'
+        assert spans[0]['attributes']['pydantic_ai.compaction.strategy'] == 'deduplicate_file_reads'
 
     async def test_clear_tool_results_emits_span(self, capfire: CaptureLogfire) -> None:
         # ClearToolResults is otherwise only exercised inside TieredCompaction, which reports the
@@ -4707,7 +4700,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'clear_tool_results'
+        assert spans[0]['attributes']['pydantic_ai.compaction.strategy'] == 'clear_tool_results'
 
 
 # ---------------------------------------------------------------------------
@@ -4777,13 +4770,13 @@ class TestCompactWithSpan:
         assert len(spans) == 1
         attrs = spans[0]['attributes']
         assert attrs['gen_ai.conversation.compacted'] is True
-        assert attrs['compaction.strategy'] == 'Strat'
-        assert attrs['compaction.messages_before'] == 2
-        assert attrs['compaction.messages_after'] == 1
+        assert attrs['pydantic_ai.compaction.strategy'] == 'Strat'
+        assert attrs['pydantic_ai.compaction.messages_before'] == 2
+        assert attrs['pydantic_ai.compaction.messages_after'] == 1
         # tokenizer counts characters: before = len('aaaa') + len('bb') = 6, after = len('aaaa') = 4.
-        assert attrs['compaction.tokens_before'] == 6
-        assert attrs['compaction.tokens_after'] == 4
-        assert attrs['compaction.tokens_before'] > attrs['compaction.tokens_after']
+        assert attrs['pydantic_ai.compaction.tokens_before'] == 6
+        assert attrs['pydantic_ai.compaction.tokens_after'] == 4
+        assert attrs['pydantic_ai.compaction.tokens_before'] > attrs['pydantic_ai.compaction.tokens_after']
         assert seen  # the strategy tokenizer reached the span attributes, not the default heuristic
 
     async def test_non_recording_tracer_skips_attributes(self):
@@ -5380,9 +5373,9 @@ class TestReceiptSpanEvent:
         receipt_events = [e for e in events if e['name'] == 'compaction.receipt']
         assert len(receipt_events) == 1
         attrs = receipt_events[0]['attributes']
-        assert attrs['compaction.receipt.strategy'] == 'sliding_window'
-        assert attrs['compaction.receipt.by'] == 'the harness'
-        assert 'compaction.receipt.handle' not in attrs
+        assert attrs['pydantic_ai.compaction.receipt.strategy'] == 'sliding_window'
+        assert attrs['pydantic_ai.compaction.receipt.by'] == 'the harness'
+        assert 'pydantic_ai.compaction.receipt.handle' not in attrs
 
     async def test_receipt_event_carries_handle(self, capfire: CaptureLogfire) -> None:
         """The span event carries the handle only when content capture is on.
@@ -5395,7 +5388,7 @@ class TestReceiptSpanEvent:
         ctx.trace_include_content = True
         ctx.capabilities = {'sp': _FakeTranscriptStore('run-77')}
         await _handle(sw, ctx, _make_request_context(messages))
-        assert _receipt_event_attributes(capfire)['compaction.receipt.handle'] == 'run-77'
+        assert _receipt_event_attributes(capfire)['pydantic_ai.compaction.receipt.handle'] == 'run-77'
 
     async def test_receipt_event_leaves_out_the_handle_without_content_capture(self, capfire: CaptureLogfire) -> None:
         """Without content capture the span event leaves the handle out.
@@ -5407,7 +5400,7 @@ class TestReceiptSpanEvent:
         ctx = _make_ctx_with_tracer(messages)
         ctx.capabilities = {'sp': _FakeTranscriptStore('run-77')}
         await _handle(sw, ctx, _make_request_context(messages))
-        assert 'compaction.receipt.handle' not in _receipt_event_attributes(capfire)
+        assert 'pydantic_ai.compaction.receipt.handle' not in _receipt_event_attributes(capfire)
 
     async def test_receipt_event_carries_a_handle_the_receipt_leaves_out(self, capfire: CaptureLogfire) -> None:
         """The span event keeps a handle the receipt rejects, since traces are not the model's context.
@@ -5420,7 +5413,7 @@ class TestReceiptSpanEvent:
         ctx.trace_include_content = True
         ctx.capabilities = {'sp': _FakeTranscriptStore('run 77, not an id')}
         result = await _handle(sw, ctx, _make_request_context(messages))
-        assert _receipt_event_attributes(capfire)['compaction.receipt.handle'] == 'run 77, not an id'
+        assert _receipt_event_attributes(capfire)['pydantic_ai.compaction.receipt.handle'] == 'run 77, not an id'
         assert 'Persisted run handle' not in _receipt_parts(result.messages)[0]
 
 

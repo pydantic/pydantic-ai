@@ -175,7 +175,7 @@ async def _assert_skipped_on_its_trigger(
     assert result.all_messages()[: len(history)] == history
     assert not any(isinstance(part, CompactionPart) for message in result.all_messages() for part in message.parts)
     [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
-    assert span['attributes']['compaction.skipped'] == 'summary_failed'
+    assert span['attributes']['pydantic_ai.compaction.skipped'] == 'summary_failed'
     assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.ModelContextWindowExceededError'
 
 
@@ -361,7 +361,7 @@ class TestSummarizingCompaction:
             await agent.run('next', message_history=history)
 
         spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
-        assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [4, None]
+        assert [span['attributes'].get('pydantic_ai.compaction.summary_calls') for span in spans] == [4, None]
 
     @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
     async def test_a_history_estimated_over_32_requests_fails_before_any_request(self, capfire: CaptureLogfire) -> None:

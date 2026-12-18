@@ -17,7 +17,7 @@ from opentelemetry.trace import NoOpTracer, Tracer
 from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ImageUrl,
@@ -44,7 +44,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition, ToolSelector
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge, ToolCallVerdict
-from tests.conftest import legacy_retry_prompt_part
+from tests.conftest import Instrumented, legacy_retry_prompt_part
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
 from tests.harness._recording_durability import RecordingDurability
@@ -189,7 +189,7 @@ def _ctx(
     trace_include_content: bool = False,
     messages: list[ModelMessage] | None = None,
 ) -> RunContext[None]:
-    return RunContext(
+    ctx = RunContext(
         deps=None,
         model=TestModel(),
         usage=RunUsage(),
@@ -197,6 +197,8 @@ def _ctx(
         trace_include_content=trace_include_content,
         messages=messages or [],
     )
+    # The context a hook gets: attributed to the capability, which `ctx.instrumentation` requires.
+    return ctx.attributed_to(_judge(_judge_model('no'), id='judge'))
 
 
 def _tool_def(name: str = 'danger', *, metadata: dict[str, Any] | None = None) -> ToolDefinition:
@@ -826,9 +828,9 @@ class TestTimeout:
         assert seen == ['entered', 'cancelled']
         assert ctx.usage.requests == 0
         attributes = _only_span(exporter).attributes or {}
-        assert attributes['tool_call_judge.model_result'] == 'error'
-        assert attributes['tool_call_judge.error.type'] == 'TimeoutError'
-        assert attributes['tool_call_judge.verdict'] == 'block'
+        assert attributes['pydantic_ai.tool_call_judge.model_result'] == 'error'
+        assert attributes['pydantic_ai.tool_call_judge.error.type'] == 'TimeoutError'
+        assert attributes['pydantic_ai.tool_call_judge.verdict'] == 'block'
 
     async def test_a_judgement_inside_its_timeout_is_unaffected(self) -> None:
         ran: list[str] = []
@@ -1125,6 +1127,34 @@ assistant: spoken reply
 
 
 class TestObservability:
+    async def test_a_capability_can_delegate_to_the_judge_with_its_own_context(
+        self, instrumented: Instrumented
+    ) -> None:
+        @dataclass
+        class Delegating(AbstractCapability[None]):
+            judge: ToolCallJudge[None]
+
+            async def before_tool_execute(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                return await self.judge.before_tool_execute(ctx, call=call, tool_def=tool_def, args=args)
+
+        tracing, exporter = instrumented(True)
+        agent = Agent(
+            _outer_model(ToolCallPart('danger', {'x': 1}, tool_call_id='call-1')),
+            deps_type=type(None),
+            capabilities=[tracing, Delegating(_judge(_judge_model('no')))],
+        )
+
+        @agent.tool_plain
+        def danger(x: int) -> str:
+            return f'danger ran with {x!r}'
+
+        assert (await agent.run('go')).output == 'done'
+        # The delegated context is another capability's, so the span is recorded for the judge instead.
+        (span,) = [span for span in exporter.get_finished_spans() if span.name == 'judge tool call']
+        assert (span.attributes or {})['pydantic_ai.capability.namespace'] == 'tool_call_judge'
+
     async def test_the_run_span_records_the_matched_call_count(self) -> None:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
@@ -1158,12 +1188,14 @@ class TestObservability:
                 args={'x': 1},
             )
         attributes = _only_span(exporter).attributes or {}
-        assert attributes['tool_call_judge.tool'] == 'danger'
-        assert attributes['tool_call_judge.tool_call_id'] == 'call-1'
-        assert attributes['tool_call_judge.model_result'] == 'yes'
-        assert attributes['tool_call_judge.verdict'] == 'block'
-        assert attributes['tool_call_judge.confidence'] == 0.75
-        assert 'tool_call_judge.arguments' not in attributes
+        assert attributes['gen_ai.tool.name'] == 'danger'
+        assert attributes['gen_ai.tool.call.id'] == 'call-1'
+        assert attributes['pydantic_ai.tool_call_judge.model_result'] == 'yes'
+        assert attributes['pydantic_ai.tool_call_judge.verdict'] == 'block'
+        assert attributes['pydantic_ai.tool_call_judge.confidence'] == 0.75
+        assert 'pydantic_ai.tool_call_judge.arguments' not in attributes
+        assert attributes['pydantic_ai.capability.namespace'] == 'tool_call_judge'
+        assert attributes['pydantic_ai.capability.id'] == 'judge'
 
     @pytest.mark.parametrize(
         'provider_details',
@@ -1179,7 +1211,7 @@ class TestObservability:
             tool_def=_tool_def(),
             args={'x': 1},
         )
-        assert 'tool_call_judge.confidence' not in (_only_span(exporter).attributes or {})
+        assert 'pydantic_ai.tool_call_judge.confidence' not in (_only_span(exporter).attributes or {})
 
     async def test_the_span_records_arguments_only_when_content_is_enabled(self) -> None:
         tracer, exporter = _recording_tracer()
@@ -1190,7 +1222,7 @@ class TestObservability:
             tool_def=_tool_def(),
             args={'x': 1},
         )
-        assert (_only_span(exporter).attributes or {})['tool_call_judge.arguments'] == '{"x": 1}'
+        assert (_only_span(exporter).attributes or {})['pydantic_ai.tool_call_judge.arguments'] == '{"x": 1}'
 
     async def test_the_span_records_a_model_failure_and_the_fail_closed_verdict(self) -> None:
         tracer, exporter = _recording_tracer()
@@ -1203,9 +1235,9 @@ class TestObservability:
                 args={'x': 1},
             )
         attributes = _only_span(exporter).attributes or {}
-        assert attributes['tool_call_judge.model_result'] == 'error'
-        assert attributes['tool_call_judge.error.type'] == 'RuntimeError'
-        assert attributes['tool_call_judge.verdict'] == 'block'
+        assert attributes['pydantic_ai.tool_call_judge.model_result'] == 'error'
+        assert attributes['pydantic_ai.tool_call_judge.error.type'] == 'RuntimeError'
+        assert attributes['pydantic_ai.tool_call_judge.verdict'] == 'block'
 
     @pytest.mark.parametrize('host_instrument', ['redacted', 'off'])
     async def test_the_internal_judge_does_not_trace_its_prompt(self, host_instrument: str) -> None:

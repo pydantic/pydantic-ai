@@ -1233,5 +1233,5 @@ async def test_the_span_records_the_reset_number(capfire: CaptureLogfire) -> Non
     await agent.run('Go on.', message_history=_history(), conversation_id=_CONVERSATION)
 
     [span] = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'compact_messages']
-    assert span['attributes']['compaction.strategy'] == 'reset'
-    assert span['attributes']['compaction.reset.number'] == 1
+    assert span['attributes']['pydantic_ai.compaction.strategy'] == 'reset'
+    assert span['attributes']['pydantic_ai.compaction.reset.number'] == 1

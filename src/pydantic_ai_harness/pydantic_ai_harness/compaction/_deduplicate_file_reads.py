@@ -61,6 +61,8 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'deduplicate_file_reads'
 
     _: KW_ONLY
