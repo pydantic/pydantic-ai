@@ -1996,9 +1996,15 @@ class TestNestedTraversal:
             'go', workspace=LocalWorkspaceBackend(working_dir=tmp_path)
         )
 
-    async def test_customized_sniff_labels_a_context_file_outside_the_workspace(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('alias_inside', [False, True])
+    async def test_customized_sniff_skips_a_context_file_outside_the_workspace(
+        self, tmp_path: Path, alias_inside: bool
+    ) -> None:
         workspace = tmp_path / 'workspace'
         workspace.mkdir()
+        if alias_inside:
+            (workspace / 'nested').mkdir()
+            (tmp_path / 'outside').symlink_to(workspace / 'nested', target_is_directory=True)
         outside = _write(tmp_path / 'outside' / 'AGENTS.md', 'OUTSIDE BODY')
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
@@ -2006,9 +2012,7 @@ class TestNestedTraversal:
                 args = json.dumps({'target': str(outside.parent)})
                 yield {0: DeltaToolCall(name='list_dir', json_args=args, tool_call_id='out')}
             else:
-                notes = _repo_notes(messages)
-                assert len(notes) == 1
-                assert outside.as_posix() in notes[0]
+                assert _repo_notes(messages) == []
                 yield 'done'
 
         def list_dir(target: object) -> str:
@@ -2026,7 +2030,7 @@ class TestNestedTraversal:
             'go', workspace=LocalWorkspaceBackend(working_dir=workspace)
         )
 
-    async def test_customized_sniff_labels_an_ancestor_context_file_relatively(self, tmp_path: Path) -> None:
+    async def test_customized_sniff_skips_an_ancestor_context_file(self, tmp_path: Path) -> None:
         workspace = tmp_path / 'workspace'
         workspace.mkdir()
         _write(tmp_path / 'AGENTS.md', 'PARENT BODY')
@@ -2052,9 +2056,7 @@ class TestNestedTraversal:
         result = await Agent(FunctionModel(stream_function=stream), capabilities=[capability], tools=[list_dir]).run(
             'go', workspace=LocalWorkspaceBackend(working_dir=workspace)
         )
-        assert _repo_notes(result.all_messages()) == snapshot(
-            ['<context_file path="../AGENTS.md">PARENT BODY</context_file>']
-        )
+        assert _repo_notes(result.all_messages()) == []
 
 
 class TestWalkUpAuthority:
