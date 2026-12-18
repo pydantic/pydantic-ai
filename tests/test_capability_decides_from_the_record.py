@@ -31,6 +31,9 @@ _BUILDS_A_WORKSPACE = (
 )
 
 DECISION_SITES: dict[Site, str] = {
+    (HARNESS + 'announce_working_directory/_capability.py', 'AnnounceWorkingDirectory.for_run', AUTHORITY_READ): (
+        _BUILDS_A_WORKSPACE
+    ),
     (HARNESS + 'conversation_search/_source.py', 'delta_keys', AUTHORITY_READ): (
         "hashes an `InstructionDeltaPart`'s stored fields into the storage key `SqliteIndexedHistorySource` keeps; "
         'decides nothing about what the part may do'
