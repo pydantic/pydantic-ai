@@ -8,6 +8,7 @@ from pathlib import Path
 
 import anyio
 import pytest
+from azure.containerapps.sandbox.models import ExecResult
 from azure.core.exceptions import ResourceNotFoundError
 
 from pydantic_ai.exceptions import UserError
@@ -18,7 +19,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness.azure_container_apps_sandbox import AzureContainerAppsSandboxBackend
+from pydantic_ai_harness.azure_container_apps_sandbox import AzureContainerAppsSandboxBackend, _backend
 
 from .fake_azure import FakeAzure, authentication_error, http_error
 
@@ -96,6 +97,13 @@ class TestCreate:
         with pytest.raises(WorkspaceUnavailableError, match='Container Apps SandboxGroup Data Owner'):
             await AzureContainerAppsSandboxBackend().get_sandbox()
 
+    async def test_a_working_dir_that_cannot_be_made_is_an_error(self, fake_azure: FakeAzure) -> None:
+        (fake_azure.root / 'file').write_bytes(b'')
+        backend = AzureContainerAppsSandboxBackend(working_dir=str(fake_azure.root / 'file' / 'work'))
+        with pytest.raises(WorkspaceError, match='Could not create working_dir'):
+            await backend.run(['true'])
+        await backend.aclose()
+
     async def test_working_dir_is_made_in_a_new_sandbox(self, fake_azure: FakeAzure) -> None:
         directory = fake_azure.root / 'work' / 'tree'
         backend = AzureContainerAppsSandboxBackend(working_dir=str(directory))
@@ -145,6 +153,17 @@ class TestAttach:
             await backend.run(['true'])
         await backend.aclose()
 
+    async def test_rejected_credentials_on_resume_name_the_role(self, fake_azure: FakeAzure) -> None:
+        fake_azure.fail('ensure_running', authentication_error())
+        with pytest.raises(WorkspaceUnavailableError, match='Container Apps SandboxGroup Data Owner'):
+            await AzureContainerAppsSandboxBackend(ref=_ref(fake_azure.add())).get_sandbox()
+
+    async def test_a_missing_working_dir_cannot_be_resolved(self, fake_azure: FakeAzure) -> None:
+        backend = AzureContainerAppsSandboxBackend(ref=_ref(fake_azure.add()), working_dir='/nonexistent/pydantic-ai')
+        with pytest.raises(WorkspaceError, match='Could not determine the working directory'):
+            await backend.working_dir()
+        await backend.aclose()
+
 
 class TestClient:
     async def test_the_environment_names_the_group_and_its_client_closes(self, fake_azure: FakeAzure) -> None:
@@ -191,12 +210,38 @@ class TestClient:
         await backend.aclose()
         assert not group.closed and fake_azure.credentials == []
 
+    async def test_rejected_credentials_mid_run_name_the_role(self, fake_azure: FakeAzure) -> None:
+        backend = AzureContainerAppsSandboxBackend()
+        await backend.get_sandbox()
+        fake_azure.fail('exec', authentication_error())
+        with pytest.raises(WorkspaceUnavailableError, match='Container Apps SandboxGroup Data Owner'):
+            await backend.run(['true'])
+        await backend.aclose()
+
+    async def test_closing_twice_at_once_closes_the_client_once(self, fake_azure: FakeAzure) -> None:
+        backend = AzureContainerAppsSandboxBackend()
+        await backend.get_sandbox()
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(backend.aclose)
+            tasks.start_soon(backend.aclose)
+        assert [group.closed for group in fake_azure.groups] == [True]
+
     async def test_a_failing_close_is_logged(self, fake_azure: FakeAzure, caplog: pytest.LogCaptureFixture) -> None:
         backend = AzureContainerAppsSandboxBackend()
         await backend.get_sandbox()
         fake_azure.fail('close', RuntimeError('connection reset'))
         await backend.aclose()
         assert 'connection reset' in caplog.text and fake_azure.credentials[0].closed
+
+    async def test_a_close_that_hangs_is_abandoned_and_logged(
+        self, fake_azure: FakeAzure, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend = AzureContainerAppsSandboxBackend()
+        await backend.get_sandbox()
+        monkeypatch.setattr(_backend, '_TEARDOWN_TIMEOUT', 0.05)
+        monkeypatch.setattr(fake_azure.credentials[0], 'close', anyio.sleep_forever)
+        await backend.aclose()
+        assert 'did not complete within 0.05s' in caplog.text
 
     async def test_closing_during_an_operation_waits_for_it(self, fake_azure: FakeAzure) -> None:
         backend = AzureContainerAppsSandboxBackend()
@@ -281,6 +326,32 @@ class TestCommands:
             await backend.run(find + change, shell=True)
         await backend.aclose()
 
+    async def test_a_command_still_running_is_waited_for_again(
+        self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(f'{_BACKEND}._WAIT_SECONDS', 0)
+        backend = AzureContainerAppsSandboxBackend()
+        result = await backend.run('sleep 0.3; echo finished', shell=True)
+        assert result.stdout == 'finished\n'
+        await backend.aclose()
+
+    async def test_an_unexpected_answer_while_waiting_is_an_error(
+        self, fake_azure: FakeAzure, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend = AzureContainerAppsSandboxBackend()
+        sandbox = await backend.get_sandbox()
+        real_exec = sandbox.exec
+
+        async def tampered(command: str, **kwargs: object) -> ExecResult:
+            if 'echo running' in command:
+                return ExecResult(exit_code=0, stdout='what?\n', stderr='', execution_time_ms=0)
+            return await real_exec(command, **kwargs)  # pyright: ignore[reportArgumentType]
+
+        monkeypatch.setattr(sandbox, 'exec', tampered)
+        with pytest.raises(WorkspaceError, match='Unexpected answer'):
+            await backend.run(['true'])
+        await backend.aclose()
+
     async def test_a_sandbox_deleted_mid_command_is_unavailable(self, fake_azure: FakeAzure) -> None:
         backend = AzureContainerAppsSandboxBackend()
         sandbox = await backend.get_sandbox()
@@ -350,6 +421,13 @@ class TestFiles:
             await backend.write_bytes(str(fake_azure.root / 'fifo'), b'data')
         await backend.aclose()
 
+    @pytest.mark.skipif(not Path('/proc/1/status').exists(), reason='removes from procfs, which refuses it')
+    async def test_a_path_that_cannot_be_removed_is_an_error(self, fake_azure: FakeAzure) -> None:
+        backend = AzureContainerAppsSandboxBackend()
+        with pytest.raises(WorkspaceError, match='Could not remove'):
+            await backend.remove('/proc/1/status')
+        await backend.aclose()
+
     async def test_a_write_to_a_symlink_loop_is_an_os_error(self, fake_azure: FakeAzure) -> None:
         (fake_azure.root / 'a').symlink_to(fake_azure.root / 'b')
         (fake_azure.root / 'b').symlink_to(fake_azure.root / 'a')
@@ -390,3 +468,8 @@ class TestFiles:
         with pytest.raises(WorkspaceError, match='payload too large'):
             await backend.write_bytes(str(fake_azure.root / 'big'), b'x')
         await backend.aclose()
+
+
+def test_output_that_is_not_base64_reads_as_empty() -> None:
+    # A job's output files can be read while it is still writing them.
+    assert _backend._decode_tails('aGk=\nnot base64!') == ('hi', '')  # pyright: ignore[reportPrivateUsage]

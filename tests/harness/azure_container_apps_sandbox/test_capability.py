@@ -136,6 +136,21 @@ async def test_the_run_leaves_a_supplied_client_open(fake_azure: FakeAzure) -> N
     assert not group.closed and fake_azure.groups == [group]
 
 
+async def test_the_run_leaves_a_backend_passed_as_workspace_open(fake_azure: FakeAzure) -> None:
+    agent = Agent(
+        TestModel(call_tools=['_touch']),
+        deps_type=type(None),
+        tools=[_touch],
+        capabilities=[AzureContainerAppsSandbox()],
+    )
+    backend = AzureContainerAppsSandboxBackend()
+    await backend.get_sandbox()
+    await agent.run('go', workspace=backend)
+    assert [group.closed for group in fake_azure.groups] == [False]
+    await backend.aclose()
+    assert [group.closed for group in fake_azure.groups] == [True]
+
+
 async def test_continuing_the_history_attaches_to_the_same_sandbox(fake_azure: FakeAzure) -> None:
     agent = Agent(
         TestModel(call_tools=['_touch']),
