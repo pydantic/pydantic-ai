@@ -60,6 +60,7 @@ from ..messages import (
     ToolAvailabilityDeltaPart,
     ToolReturnPart,
     ToolSearchReturnPart,
+    _names_client_tools,  # pyright: ignore[reportPrivateUsage]
     post_compaction_window,
 )
 from ..native_tools._tool_search import (
@@ -239,14 +240,18 @@ def removed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
     """The tool names the post-compaction window's [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s withdraw and nothing has revealed again.
 
     Kept apart from `parse_discovered_tools`, which is what the model was *shown*. A call to a removed tool is
-    refused, whether its definition is still declared to the model (an unloaded capability's tool) or not.
+    refused, whether its definition is still declared to the model (an unloaded capability's tool) or not. A reveal
+    in a message [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] marked as the client's doesn't bring a
+    tool back: a client can write one for any name, and the server's withdrawal stands.
     """
     removed: set[str] = set()
     for message in post_compaction_window(messages):
+        trusted = not _names_client_tools(message)
         for part in message.parts:
             if isinstance(part, ToolAvailabilityDeltaPart):
                 removed.update(part.tools_removed)
-                removed.difference_update(part.tools_added)
+                if trusted:
+                    removed.difference_update(part.tools_added)
     return removed
 
 

@@ -8022,10 +8022,13 @@ def _record_tool_population_changes(
     departed = sorted(_given_tool_names(ctx, parameters, messages, in_tools, discovered) - removed - population)
     ctx.deps.offered_tool_names.update(population)
     introduced = [name for name in immediate if name not in in_tools]
-    if not introduced and not departed:
+    # A deferred tool the model was shown that's back after its withdrawal is revealed again: no search or load
+    # reveals it once more, and its withdrawal would keep refusing a call to it.
+    returned = sorted(name for name in population & removed & discovered if name not in immediate)
+    if not introduced and not departed and not returned:
         return parameters
 
-    announced = [name for name in introduced if name not in discovered or name in removed]
+    announced = [name for name in introduced if name not in discovered or name in removed] + returned
     if (announced or departed) and requests:
         _record_tool_availability_delta(ctx, announced, departed, messages, requests)
     return replace(parameters, introduced_tool_names=set(introduced)) if introduced else parameters
