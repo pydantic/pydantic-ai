@@ -48,7 +48,7 @@ from ..tool_manager import (
     _drop_superseded_tools,  # pyright: ignore[reportPrivateUsage]
     _unloaded_tool_kinds,  # pyright: ignore[reportPrivateUsage]
 )
-from ..tools import ToolDefinition, ToolDenied, ToolUIVisibility
+from ..tools import DeferredToolRequests, ToolDefinition, ToolDenied, ToolUIVisibility
 from ._definition_authority import GateWording
 from .abstract import AbstractToolset, ToolsetTool
 from .wrapper import WrapperToolset
@@ -177,6 +177,19 @@ class GateGroup(Generic[AgentDepsT]):
         if not is_str_dict(arguments):
             raise ModelRetry('`args_json` must encode a JSON object.')
         return tool_name, arguments
+
+    def validated_call(self, tool_args: dict[str, Any], ctx: RunContext[Any]) -> tuple[str, dict[str, Any]]:
+        """The tool a gate call names, and its arguments validated against that tool's schema.
+
+        An approval asked before the tool runs, such as for a rule matching every tool, is about these.
+
+        Raises:
+            ModelRetry: The gate call names no tool of the group, or its `args_json` isn't a JSON object.
+            ValidationError: The arguments don't fit the tool's schema.
+        """
+        tool_name, arguments = self.parse_call(tool_args)
+        validated = self.tools[tool_name].args_validator.validate_python(arguments, context=ctx.validation_context)
+        return tool_name, validated
 
 
 @dataclass
@@ -333,11 +346,19 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         assert ctx.tool_call_id is not None, 'the run sets the ID of the gate call being executed'
         # One gate call runs one call, so they share an ID, as a direct call would keep its own.
         call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=ctx.tool_call_id)
+
+        async def keep_validated_args(requests: DeferredToolRequests) -> None:
+            # Approval is asked about the arguments the tool validated, which can differ from the model's.
+            parent.deferred_inner_args[call.tool_call_id] = requests.validated_args[call.tool_call_id]
+
         reservation = _reserve_inner_call(ctx, call)
         try:
             with reservation.running(call) if reservation is not None else nullcontext():
                 result = await manager.handle_call(
-                    call, approved=ctx.tool_call_approved, metadata=ctx.tool_call_metadata
+                    call,
+                    approved=ctx.tool_call_approved,
+                    metadata=ctx.tool_call_metadata,
+                    on_deferred_requests=keep_validated_args,
                 )
         except ToolRetryError as exc:
             retry = exc.tool_retry
