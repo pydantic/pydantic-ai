@@ -105,6 +105,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     WorkspaceCommand,
     WrapperWorkspace,
+    workspace_span,
 )
 
 from .conftest import try_import
@@ -180,6 +181,7 @@ SECRETS = {
     'workspace_command': 'SENTINEL-workspace-command',
     'workspace_shell_command': 'SENTINEL-workspace-shell-command',
     'workspace_env': 'SENTINEL-workspace-env',
+    'workspace_step_error': 'SENTINEL-workspace-step-error',
 }
 
 
@@ -269,6 +271,44 @@ async def test_no_content_reaches_telemetry_from_workspace_calls(tmp_path: Path,
     await agent.run('go', workspace=_EnvInArgvWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
 
     check(exporter, include_content, {'workspace_path', 'workspace_command', 'workspace_shell_command'})
+
+
+class _FailingStepWorkspace(WrapperWorkspace):
+    """Fails a step of its own, traced with `workspace_span`, with a message that carries content."""
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
+        with workspace_span('example setup'):
+            raise RuntimeError(f'setup failed reading {SECRETS["workspace_step_error"]}')
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_workspace_step(tmp_path: Path, include_content: bool) -> None:
+    """The error of a step a wrapper traces with `workspace_span`, on the step's span and the call's.
+
+    The step's name is exported by design, with capture off too: the wrapper's author picks it, as with
+    `ctx.instrumentation.open_span`, and `workspace_span` documents that it must not carry content.
+    """
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(TestModel(call_tools=['use_workspace']), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool
+    async def use_workspace(ctx: RunContext[object]) -> str:
+        with pytest.raises(RuntimeError):
+            await ctx.workspace.run(['true'])
+        return 'failed'
+
+    await agent.run('go', workspace=_FailingStepWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    assert 'example setup' in {span.name for span in exporter.get_finished_spans()}
+    check(exporter, include_content, {'workspace_step_error'})
 
 
 async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:

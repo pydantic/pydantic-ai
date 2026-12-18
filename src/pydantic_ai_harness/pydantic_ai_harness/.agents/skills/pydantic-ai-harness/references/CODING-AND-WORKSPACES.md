@@ -738,6 +738,8 @@ capability's commands in a Linux `bwrap` wrapper on that workspace's host:
   wrapped commands can see and signal the host user's processes.
 - Commands read everything the host user can (hide `~/.ssh` with `--tmpfs`), and files they write
   (Git hooks, `Makefile`) run outside the wrapper if you run them later.
+- In a trace, the one-time setup before the first command (reading the host home, creating the read-only login
+  files) is a `bubblewrap setup` span under that call's `workspace {operation}` span.
 - The ref and `backend` are the wrapped workspace's. `BubblewrapWorkspace` is the wrapper for building
   a `workspace=` directly: `BubblewrapWorkspace(Workspace(SSHWorkspaceBackend('dev@box', working_dir='/srv/app')))`.
 

@@ -118,6 +118,43 @@ class RootedWrites(WrapperWorkspace):
 - In an instrumented run, a call to an operation the wrapper overrides is one
   [workspace span](logfire.md#workspace-spans), and the calls the override makes add none.
 
+### Showing a step as its own span {#showing-a-step}
+
+A call's span covers everything the override does. When some calls do extra work, such as setup before the
+first command, wrap it in [`workspace_span`][pydantic_ai.workspaces.workspace_span] so the trace shows how long
+it took, as a child of the call's span:
+
+```python
+from pydantic_ai.workspaces import WorkspaceError, WrapperWorkspace, workspace_span
+
+
+class WithDependencies(WrapperWorkspace):
+    installed = False
+
+    async def run(self, command, **kwargs):
+        if not self.installed:
+            with workspace_span('dependencies install'):
+                if (await self.wrapped.run(['uv', 'sync'])).exit_code != 0:
+                    raise WorkspaceError('dependency install failed')
+            self.installed = True
+        return await self.wrapped.run(command, **kwargs)
+```
+
+The first command's trace then reads:
+
+```text
+workspace run                   12.4s
+└── dependencies install        12.1s
+```
+
+- The span records its name, its duration and, if the block raises, the error type. The error message is
+  recorded only when the run records content.
+- The name is recorded even with `include_content=False`, so keep paths, commands and ids out of it. Use the
+  same name every time: the wrapper and the step.
+- Inside a call, the workspace calls the block makes add no spans, like the call's other calls.
+- Outside an instrumented run, it records nothing.
+- A backend can use it too, around work of its own inside a call.
+
 ## Marking who wrote the files {#workspace-authority}
 
 The model treats your instructions, as the operator of the application, differently from what a user types

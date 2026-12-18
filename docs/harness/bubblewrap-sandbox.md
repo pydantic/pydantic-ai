@@ -147,6 +147,13 @@ The wrapped workspace must run commands without a controlling terminal. Otherwis
 
 In an instrumented run, each workspace call is one [`workspace {operation}` span](../logfire.md#workspace-spans) under its tool call's span: the calls `BubblewrapWorkspace` makes to run a command in the sandbox add none. With content on, a `workspace run` span records the command the tool gave, never the `bwrap` command line or the `--setenv` values that carry `env`. The run's workspace is the wrapped one's, so core's [instrumentation](../capabilities/instrumentation.md) records its `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span and on each workspace span.
 
+Before its first command, `BubblewrapWorkspace` asks the host for the account's home directory and, when the working directory contains it, creates the login files it mounts read-only. That one-time setup is a `bubblewrap setup` span under the first call that runs a command in the sandbox: a `workspace run`, or a file call unless the wrapped workspace is read-only. A slow first call then shows where its time went:
+
+```text
+workspace run                   2.0s
+└── bubblewrap setup            1.8s
+```
+
 ## API reference
 
 ::: pydantic_ai_harness.bubblewrap_sandbox.BubblewrappedWorkspace

@@ -45,7 +45,7 @@ from pydantic_ai_harness.bubblewrap_sandbox import (
 )
 from pydantic_ai_harness.bubblewrap_sandbox._seccomp import NETWORK_FILTER_BASE64
 from pydantic_ai_harness.ssh_workspace import SSHWorkspace, SSHWorkspaceBackend
-from tests.conftest import Instrumented
+from tests.conftest import Instrumented, IsStr
 
 from .. import _fake_remote_tools
 from .._fake_remote_tools import FakeRemoteTools, install_fake_remote_tools, require_bwrap
@@ -126,6 +126,54 @@ async def test_a_command_is_one_span_recording_the_command_the_tool_gave(
         for span in spans
     ] == snapshot([('workspace run', {'process.command_args': ('ls',), 'process.exit.code': 0})])
     assert all('secret-token' not in str(span.attributes) for span in exporter.get_finished_spans())
+
+
+async def test_the_one_time_setup_is_a_span_under_the_first_call(
+    tools: FakeRemoteTools, tmp_path: Path, instrumented: Instrumented
+) -> None:
+    """The host probes the first command waits for show as `bubblewrap setup`; later commands skip them."""
+    del tools
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['list_files']), capabilities=[instrumentation])
+
+    @agent.tool
+    async def list_files(ctx: RunContext[object]) -> int:
+        await ctx.workspace.run(['ls'])
+        return (await ctx.workspace.run(['ls'])).exit_code
+
+    await agent.run('go', workspace=BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    spans = sorted(exporter.get_finished_spans(), key=lambda span: span.start_time or 0)
+    names = {span.context.span_id: span.name for span in spans if span.context}
+    assert [
+        (span.name, names.get(span.parent.span_id) if span.parent else None, dict(span.attributes or {}))
+        for span in spans
+        if span.name in ('workspace run', 'bubblewrap setup')
+    ] == snapshot(
+        [
+            (
+                'workspace run',
+                'execute_tool list_files',
+                {
+                    'process.command_args': ('ls',),
+                    'process.exit.code': 0,
+                    'pydantic_ai.workspace.provider': 'local',
+                    'pydantic_ai.workspace.id': IsStr(),
+                },
+            ),
+            ('bubblewrap setup', 'workspace run', {}),
+            (
+                'workspace run',
+                'execute_tool list_files',
+                {
+                    'process.command_args': ('ls',),
+                    'process.exit.code': 0,
+                    'pydantic_ai.workspace.provider': 'local',
+                    'pydantic_ai.workspace.id': IsStr(),
+                },
+            ),
+        ]
+    )
 
 
 async def test_a_file_call_records_the_path_the_sandbox_read(

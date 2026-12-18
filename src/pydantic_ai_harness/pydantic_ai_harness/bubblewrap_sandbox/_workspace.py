@@ -18,6 +18,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceUnavailableError,
     WrapperWorkspace,
+    workspace_span,
 )
 from pydantic_ai_harness._workspace_provider import check_timeout
 from pydantic_ai_harness.bubblewrap_sandbox._seccomp import NETWORK_FILTER_BASE64
@@ -390,7 +391,9 @@ class BubblewrapWorkspace(WrapperWorkspace):
             return self._login_guard
         async with self._login_guard_lock:
             if self._login_guard is None:
-                self._login_guard = await self._compute_login_path_mounts(working_dir)
+                # The first command pays for these host probes; its span shows them as their own step.
+                with workspace_span('bubblewrap setup'):
+                    self._login_guard = await self._compute_login_path_mounts(working_dir)
             return self._login_guard
 
     async def _compute_login_path_mounts(self, working_dir: str) -> tuple[str, ...]:
