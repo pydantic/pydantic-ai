@@ -605,3 +605,33 @@ async def test_load_sharing_its_call_id_with_another_call_loads_nothing() -> Non
 
     assert 'open_page' not in seen_tools[-1]
     assert parse_loaded_capabilities(result.all_messages()) == set()
+
+
+async def test_shared_call_id_still_loads_when_no_capability_needs_approval() -> None:
+    """Without a `'require_approval'` capability, a load sharing its call id with another call loads as before."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'reader'}, tool_call_id='dup'),
+                    ToolCallPart('final_result', {'nope': 1}, tool_call_id='dup'),
+                    ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'writer'}, tool_call_id='dup'),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart('final_result', {'response': 1}, tool_call_id='out')])
+
+    reader = Capability[object](id='reader', description='Reads.', defer_loading=True)
+    writer = Capability[object](id='writer', description='Writes.', defer_loading=True)
+    agent = Agent(FunctionModel(model), capabilities=[reader, writer], output_type=[int, DeferredToolRequests])
+    result = await agent.run('Read.')
+
+    load_returns = [
+        part
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.tool_name == LOAD_CAPABILITY_TOOL_NAME
+    ]
+    assert [part.content for part in load_returns] == [
+        {'message': "Capability 'reader' loaded. Its instructions, if any, follow."},
+        {'message': "Capability 'writer' loaded. Its instructions, if any, follow."},
+    ]

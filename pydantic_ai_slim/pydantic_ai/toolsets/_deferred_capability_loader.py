@@ -159,7 +159,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             raise ModelRetry(
                 LOAD_CAPABILITY_OVERRIDDEN_ID_MESSAGE_TEMPLATE.format(named_id=named_id, capability_id=capability_id)
             )
-        if _call_id_is_shared(ctx):
+        # Only a gated capability's load can be miscounted, so plain `defer_loading=True` runs load as before.
+        if _call_id_is_shared(ctx) and any(requires_load_approval(c) for c in ctx.capabilities.values()):
             raise ModelRetry(LOAD_CAPABILITY_SHARED_CALL_ID_MESSAGE)
         if capability_id in ctx.active_capability_ids:
             # A load of an already-active capability is a success-shaped no-op, not a
