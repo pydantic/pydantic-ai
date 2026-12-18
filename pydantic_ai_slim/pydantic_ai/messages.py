@@ -4823,21 +4823,24 @@ SpeechTimestampGranularity = TypeAliasType('SpeechTimestampGranularity', Literal
 
 @dataclass(repr=False, kw_only=True)
 class SpeechTimestamp:
-    """When a piece of the model's speech is heard in its audio, as the provider reports it.
+    """When a piece of speech is heard in audio, as the provider reports it.
 
-    Lets an application line a reply's text up with its playback, for example to reveal words as they are
-    spoken. Turned on with the realtime
-    [`output_speech_timestamps`][pydantic_ai.realtime.RealtimeModelSettings.output_speech_timestamps] setting.
+    Used by both realtime speech playback (via
+    [`output_speech_timestamps`][pydantic_ai.realtime.RealtimeModelSettings.output_speech_timestamps] on
+    [`SpeechPart`][pydantic_ai.messages.SpeechPart]) and batch speech-to-text (via
+    [`TranscriptionResult.timestamps`][pydantic_ai.transcription.TranscriptionResult.timestamps]).
     """
 
     text: str
     """The text spoken: a word (punctuation may come as an entry of its own), or a stretch of the transcript."""
 
     start_ms: int
-    """Where the text starts in the audio of its [`SpeechPart`][pydantic_ai.messages.SpeechPart], in milliseconds.
+    """Where the text starts in the audio, in milliseconds.
 
-    Relative to the part's own audio, like
-    [`SpeechPart.interrupted_at_ms`][pydantic_ai.messages.SpeechPart.interrupted_at_ms], not to the session.
+    For a realtime [`SpeechPart`][pydantic_ai.messages.SpeechPart], this is relative to the part's own audio,
+    like [`SpeechPart.interrupted_at_ms`][pydantic_ai.messages.SpeechPart.interrupted_at_ms], not to the
+    session. For a [`TranscriptionResult`][pydantic_ai.transcription.TranscriptionResult], this is relative to
+    the start of the transcribed audio.
     """
 
     duration_ms: int
@@ -4845,6 +4848,9 @@ class SpeechTimestamp:
 
     granularity: SpeechTimestampGranularity = 'word'
     """How much text this timestamp covers: a single `'word'`, or a `'segment'` of one or more words."""
+
+    speaker_id: str | None = None
+    """Diarized speaker identifier for this span when speaker diarization is enabled (e.g. `'speaker_0'` or `'A'`), if reported."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -4886,11 +4892,13 @@ class SpeechPart:
     """
 
     timestamps: list[SpeechTimestamp] | None = None
-    """When each piece of the model's speech is heard in the part's audio, if the provider reported it.
+    """When each piece of the part's speech is heard in its audio, if the provider reported it.
 
-    Only recorded when the realtime
-    [`output_speech_timestamps`][pydantic_ai.realtime.RealtimeModelSettings.output_speech_timestamps] setting
-    is on, on a model that reports them. On an interrupted part, a timestamp starting at or after
+    Set by a realtime model when
+    [`output_speech_timestamps`][pydantic_ai.realtime.RealtimeModelSettings.output_speech_timestamps] is on,
+    or copied from a transcription by
+    [`TranscriptionResult.to_speech_part()`][pydantic_ai.transcription.TranscriptionResult.to_speech_part].
+    On an interrupted part, a timestamp starting at or after
     [`interrupted_at_ms`][pydantic_ai.messages.SpeechPart.interrupted_at_ms] is dropped: that speech
     was never heard.
     """
