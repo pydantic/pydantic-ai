@@ -1,8 +1,8 @@
 """Busy input steers the running turn at its next checkpoint by default, through core delivery; a follow-up after
 the turn is the explicit alternative.
 
-These tests pin Pax's local editor and session state machine and the order of its events, driven by `TestModel`,
-`FunctionModel` and `ProcessHistory` gates. They make no provider request, so there is nothing for a cassette to record.
+These tests pin Pax's local editor and session state machine and the order of its events, driven by `TestModel`
+and `ProcessHistory` gates. They make no provider request, so there is nothing for a cassette to record.
 """
 
 from collections.abc import AsyncGenerator, AsyncIterable, Sequence
