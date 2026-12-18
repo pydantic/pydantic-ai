@@ -585,7 +585,15 @@ print(TaskBoardPart.kind)
 #> tasks.task_board
 ```
 
-After any compaction, whichever capability ran it, provider-native compaction included, Pydantic AI takes the latest part of the kind for each `board_id` since the previous compaction, and adds it again, as it was stored, if the compaction dropped it. It goes where the [capability loads the compaction dropped are recorded again](compaction.md#the-compaction-hook): right after a summary, or after a provider's compaction response. Earlier parts with the same key are superseded, so the compaction can drop them. So is the latest one when the compacted history already holds a part with its key created as late or later, such as a fresher state or a redacted copy your `compact_history` hook wrote, or one a tool enqueued for the request after a provider's compaction: the dropped one isn't added back next to it. So to redact a kept part, write a replacement with the same key, made with `dataclasses.replace` so it keeps its `record_id`, or created fresh: deleting it, or replacing it with a part of another key or kind, still adds the original back. One it keeps stays where it was, after the restored latest part, until a later compaction drops it: a compaction that keeps older messages but drops newer ones should drop the older parts of a kept key too. Pass `compaction_survival=CompactionSurvival(keep_latest_by=())` to keep only the single latest part of the kind.
+This example keeps the latest part for each `board_id`. To keep just one latest part across all boards, pass `compaction_survival=CompactionSurvival(keep_latest_by=())`.
+
+After any compaction, including provider-native compaction, Pydantic AI checks the latest part for each key since the previous compaction. If compaction dropped it, Pydantic AI restores it as stored, [alongside any restored capability loads](compaction.md#the-compaction-hook), right after the summary or the provider's compaction response.
+
+A part with the same key that's at least as new supersedes the dropped part. For example, if a tool enqueues a newer board state for the request after provider-native compaction, Pydantic AI doesn't restore the old state alongside it.
+
+To redact a part in your `compact_history` hook, replace it with a part of the same kind and key. Use `dataclasses.replace` to preserve its `record_id`, or create a fresh part. If you delete the part or change its kind or key, Pydantic AI restores the original.
+
+If your hook keeps older messages but drops newer ones, drop the older parts for the same key too. Otherwise they stay in their original messages and can appear **after** the restored latest part.
 
 A key is never retired: once a part has had a key, the latest part with that key is added again after every later compaction. So key a kind by fields with a small, bounded set of values, such as a memory scope, and not by something that keeps growing, such as a task ID.
 
