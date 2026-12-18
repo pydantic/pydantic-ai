@@ -27,7 +27,9 @@ from pydantic_ai import (
 )
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, Instrumentation
-from pydantic_ai.models import ModelRequestContext, infer_model
+from pydantic_ai.models import ModelRequestContext, infer_model, infer_model_profile
+from pydantic_ai.providers import infer_provider_class
+from pydantic_ai.providers._gateway_doubleword import DoublewordGatewayProvider
 from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.usage import UsageLimits
 
@@ -777,8 +779,9 @@ async def test_gateway_doubleword_thinking(
 ):
     """Unit (not VCR): the claim is the request body we build, and there is no Doubleword cassette.
 
-    A thinking model gets a top-level `reasoning_effort` (`'none'` for `thinking=False`) and none of the
-    provider-specific fields Doubleword rejects; a model the family profile doesn't mark as thinking gets nothing.
+    A thinking model gets a top-level `reasoning_effort` (`'none'` for `thinking=False`, or `'minimal'` on
+    always-on models) and none of the provider-specific fields Doubleword rejects; a model the family profile
+    doesn't mark as thinking gets nothing.
     """
     assert await _doubleword_request_body(model_name, thinking) == expected
 
@@ -792,6 +795,20 @@ def test_gateway_doubleword_profile_with_gateway_prefix():
     prefixed = gateway_provider('gateway/doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
     plain = gateway_provider('doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
     assert prefixed.model_profile(model_name) == plain.model_profile(model_name)
+
+
+def test_gateway_doubleword_infer_paths():
+    """The class and profile inference paths resolve `gateway/doubleword` to its own provider, like the instance path.
+
+    Unit (not VCR): no request is sent, the claim is the profile the route builds, and there is no Doubleword cassette.
+    """
+    assert infer_provider_class('gateway/doubleword') is DoublewordGatewayProvider
+    with pytest.raises(ValueError, match='Unknown provider: doubleword'):
+        infer_provider_class('doubleword')
+    profile = infer_model_profile('gateway/doubleword:deepseek-ai/DeepSeek-V4.1-Flash')
+    assert profile.get('supports_thinking') is True
+    efforts = profile.get('openai_reasoning_efforts')
+    assert efforts is not None and 'none' in efforts
 
 
 @pytest.mark.parametrize(

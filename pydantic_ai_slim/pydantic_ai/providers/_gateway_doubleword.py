@@ -36,7 +36,8 @@ def doubleword_model_profile(model_name: str) -> ModelProfile:
     if not profile.get('supports_thinking'):
         return profile
     # Doubleword documents `none` plus `minimal` through `max`, and may reject `none` on
-    # reasoning-only models, so an always-on model gets the efforts without it: `thinking=False`
+    # reasoning-only models: https://docs.doubleword.ai/inference-api/reasoning-controls. An always-on
+    # model gets the efforts without it: `thinking=False`
     # then sends its lowest accepted effort instead of a `'none'` it cannot represent.
     efforts: frozenset[OpenAIReasoningEffort] = frozenset(
         {'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}

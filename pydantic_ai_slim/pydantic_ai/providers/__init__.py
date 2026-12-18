@@ -312,6 +312,11 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
     if provider.startswith('gateway/'):
         from .gateway import normalize_gateway_provider
 
+        if provider.removeprefix('gateway/') == 'doubleword':
+            # `doubleword` collapses to `openai-chat` under normalization, which would lose its own profiles.
+            from .gateway import _openai_provider_cls  # pyright: ignore[reportPrivateUsage]
+
+            return _openai_provider_cls(provider)
         provider = normalize_gateway_provider(provider)
 
     match provider:
