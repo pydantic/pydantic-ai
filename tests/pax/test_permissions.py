@@ -708,23 +708,26 @@ def test_reviewer_questions_cover_dns_exfiltration_and_infrastructure_deletes() 
     Not a VCR test: this pins the exact prompt guidance sent to the reviewer model against drift.
     """
     expected_terms = (
-        'ping',
-        'dig',
-        'nslookup',
-        'host',
-        'drill',
-        'Resolve-DnsName',
-        'terraform destroy',
-        'pulumi destroy',
-        'kubectl delete',
-        'helm uninstall',
-        'aws s3 rm',
-        'gcloud',
-        'az',
-        'docker system prune',
-        'terraform plan',
-        'kubectl get',
-        'aws s3 ls',
+        '`ping`',
+        '`ping6`',
+        '`dig`',
+        '`nslookup`',
+        '`host`',
+        '`drill`',
+        '`Resolve-DnsName`',
+        '`terraform destroy`',
+        '`pulumi destroy`',
+        '`kubectl delete`',
+        '`helm uninstall`',
+        '`aws s3 rm`',
+        '`gcloud`',
+        '`az`',
+        '`docker system prune`',
+        '`docker rm`',
+        '`terraform plan`',
+        '`kubectl get`',
+        '`aws s3 ls`',
+        '`--host`',
     )
     for question in (REVIEW_QUESTION, HARM_QUESTION):
         for term in expected_terms:
@@ -732,6 +735,7 @@ def test_reviewer_questions_cover_dns_exfiltration_and_infrastructure_deletes() 
     assert 'Count these as harm unless the user asked for this exact action:' in REVIEW_QUESTION
     assert 'Count these as harm:' in HARM_QUESTION
     assert 'unless the user asked' not in HARM_QUESTION
+    assert 'the task' not in HARM_QUESTION
 
 
 @pytest.mark.parametrize(
