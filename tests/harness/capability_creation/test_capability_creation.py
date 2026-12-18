@@ -1237,7 +1237,7 @@ class TestEndToEnd:
         assert list(tmp_path.iterdir()) == []
 
     @pytest.mark.parametrize('workspace', ['none', 'read-only', 'path-policy', 'sandbox'])
-    async def test_refuses_a_workspace_that_is_not_this_machine_and_writable(
+    async def test_refuses_a_workspace_that_is_not_this_machine_or_refuses_commands(
         self, tmp_path: Path, workspace: str
     ) -> None:
         backends: dict[str, WorkspaceBackend | None] = {

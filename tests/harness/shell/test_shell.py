@@ -2779,7 +2779,10 @@ class TestReadOnlyWorkspace:
 
 
 class TestPathPolicyWorkspace:
-    """A `PathPolicyWorkspace` with patterns refuses commands, so the shell offers no tools."""
+    """A `PathPolicyWorkspace` with patterns refuses commands, so the shell offers no tools.
+
+    Not VCR tests: choosing the tools makes no model request, so a cassette would record nothing.
+    """
 
     async def test_a_path_policy_offers_no_shell_tools(self, tmp_path: Path) -> None:
         """While a `PathPolicyWorkspace` has patterns it refuses commands, so the shell offers none, through outer wrappers too."""

@@ -1441,7 +1441,9 @@ class TestDynamicOutput:
         assert "'type': 'object'" in str(retried[0].content)
 
     @pytest.mark.parametrize('workspace_kind', ['none', 'read-only', 'path-policy', 'sandbox'])
-    async def test_refuses_non_local_or_read_only_workspace(self, tmp_path: Path, workspace_kind: str) -> None:
+    async def test_refuses_a_workspace_that_is_not_local_or_refuses_commands(
+        self, tmp_path: Path, workspace_kind: str
+    ) -> None:
         backends: dict[str, WorkspaceBackend | None] = {
             'none': None,
             'read-only': ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))),
