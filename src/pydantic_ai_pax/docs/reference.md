@@ -704,6 +704,13 @@ keeps the tools and hooks it started with, because the agent binds them when a
 run begins; the change reaches the agent on your next prompt, and Pax says so.
 A plugin turned off mid-turn finishes its cleanup when the turn ends. While a
 delegated task is running, `/plugins` still refuses changes, as between turns.
+After the first request, Pax appends the instructions from a newly enabled
+plugin's plain instruction-only capabilities. On resume, Pax restores these
+groups from recorded loads or the same settings database. A plugin enabled
+elsewhere while the conversation was closed can change the prefix on resume.
+Startup plugins, capabilities with tools or hooks, and the first group on an
+agent without a loader can also change the cached prefix. See
+[PLUGINS.md](../PLUGINS.md#where-plugins-live) for the details.
 
 `run.tool_retries` sets the default retry budget per tool call, starting at `3`.
 Use a non-negative integer; `0` disables retries. Changes apply to the next turn.
@@ -1868,8 +1875,11 @@ Up also recalls queued messages (see Up/down above). Control bytes in completion
 text are escaped in previews and prompt echoes; the submitted text is unchanged.
 
 With the default `input.busy_delivery=after-turn`, messages and slash commands
-run in submission order after the current turn and cleanup finish, including
-after an interrupt; queued entries do not steer the active turn.
+run in submission order after the current turn and cleanup finish; queued
+entries do not steer the active turn. After an interrupted turn, consecutive
+plain queued prompts go into one turn as separate user parts; the batch stops
+at a slash command, a `!` line, a `$MODEL`/`+EFFORT` override, a held edit, or
+an `on_turn_start` cancellation.
 
 For new busy composer prompts, press F4 (configurable in `/input`) then `m` to switch delivery persistently,
 or use `/set input.busy_delivery next-checkpoint`. **Next checkpoint** transfers
@@ -2955,17 +2965,29 @@ The menu is the built-in `ask_user` plugin around the harness's
 [`AskUser`](../../../docs/harness/ask-user.md) capability. The capability only knows an
 `Answerer`; the terminal menu is one, and [PLUGINS.md](../PLUGINS.md#ask_user-questions-answered-from-the-terminal)
 shows how to put a different one, a web form for instance, in its place.
-`/plugins disable ask_user` removes the tool.
+`/plugins disable ask_user` removes the tool, and the approval picker with it.
+
+For a session nobody watches, set `questions` to `false` in `/plugins configure ask_user`: the model
+gets no `ask_user_question`, so it can't wait on you, and a call it makes anyway fails at once so it
+carries on with its own choice. Approvals still ask. To keep questions but stop them waiting for
+good, set `question_timeout_seconds`: when nobody answers a question in time, the model is told so,
+picks for itself and says which choice it made, and the transcript shows that nobody answered. The
+timeout never applies to approvals, so it can't approve anything. Headless `-p` runs never offer the
+tool. Both settings are for the terminal picker: while the web UI answers questions, its `ask_user`
+setting in `/plugins configure web` decides instead.
 
 ### Permissions
 
 `/permissions` chooses what the agent may do without asking, for this session:
 
-| Mode | File writes | Shell commands |
-|---|---|---|
-| `full` | run | run |
-| `auto` (default) | run | run once a reviewer model clears them, except commands that delete (`rm -rf`), push (`git push`), rewrite history (`git reset --hard`, `git clean`), use `sudo`, reach the network (`curl`, `ssh`, ...), or install packages, which always ask |
-| `read-only` | ask | ask |
+| Mode | File writes | Shell commands | Tools that are not read-only |
+|---|---|---|---|
+| `full` | run | run | run |
+| `auto` (default) | run | run once a reviewer model clears them, except commands that delete (`rm -rf`), push (`git push`), rewrite history (`git reset --hard`, `git clean`), use `sudo`, reach the network (`curl`, `ssh`, ...), or install packages, which always ask | run once a reviewer model clears them, or ask |
+| `read-only` | ask | ask | ask |
+
+A tool that is not read-only is one annotated `read_only=False`, such as a mutating MCP tool; one with no annotation runs as
+before.
 
 A held call waits for your answer: the inline picker in the terminal, or an approval card in the web UI,
 showing the command or the file change; the terminal prints the command (or a path too long for the
@@ -2973,7 +2995,7 @@ picker) in full above it. A call held in a session the terminal does not show wa
 shows it, or the web UI answers it. With `input.questions=composer`, the approval waits above the composer
 instead: F2 (configurable in `/input`) focuses it before an option can authorize the call. Generic send, steering, queued
 text and the remembered question preference never approve a tool. A custom text answer always denies it. **Approve** runs it once, **Approve for this session** also runs the
-same tool on the same command (or the same file) without asking for the rest of the conversation, and **Deny** tells
+same tool on the same command, the same file, or, for a tool that is not read-only, the same arguments, without asking for the rest of the conversation, and **Deny** tells
 the model the call did not run, with the reason you type, if any. The web UI's orchestrator reports a workspace
 session's approvals, of tool calls and plans, to you as waiting for your answer, and its `session_answer` returns
 a message saying only you can give them. The web UI shows the mode as a chip by the
@@ -2982,14 +3004,18 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands, plus the built-in `cdp_browser` and `browser` plugins holding their browser
-calls for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers' and the `web_search` plugin's, run as before. In
+the coding tools' file writes and commands and tools annotated as not read-only, plus the built-in `cdp_browser` and `browser` plugins holding their browser
+calls for approval outside `full` mode and while plan mode is on; other tools, such as an MCP server's tools with no `read_only` annotation and the `web_search` plugin's, run as before. In
 `auto`, the session reuses a harness [`ApprovalReviewer`](../../../docs/harness/approval-reviewer.md) for each review question.
 It uses the provider's small model when available, otherwise the session's model. It sees each command no rule decides, as the call the
 model made (the `run_code` cell, in code mode, when the command is written in it) with your prompt for the turn, but
-never tool results: it runs what it clears, and the rest asks you as above. A command you denied earlier, or one a
-cell computes, asks again; a command a cell runs while the model is still writing it is reviewed with the cell as
-written so far. A delegate's or fork's commands are reviewed for harm only, without your prompt. Every command
+never tool results. In an interactive session, Pax runs commands the reviewer clears and asks you about the
+rest, including when a decision no longer applies. For commands that would go to review, Pax asks you directly
+if the same tool retries one you denied in this conversation during this session, even after compaction. A
+matching approval remembered for this session still takes precedence. In code mode, Pax asks you if it can't
+find the command text in the cell, either literally or with string escapes. When the reviewer checks a command
+before the model finishes writing a cell, it sees the code written so far.
+A delegate's or fork's commands are reviewed for harm only, without your prompt. Every command
 follows the rule-based `auto` when the session's model can't review. Reviews count toward the session's cost. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
@@ -3050,8 +3076,8 @@ belongs in a [gateway](../../../docs/gateway.md).
 | macOS | `/Library/Application Support/Pax/managed-settings.json` |
 | Windows | `%ProgramData%\Pax\managed-settings.json` |
 
-No environment variable moves it. Without the file, nothing changes. A file the current user can write still
-applies, but `pax config show` warns that it is not locked down.
+No environment variable moves it. Without the file, nothing changes. A file the current user can write, or whose folder they can write, still
+applies, but `pax config show` warns that it is not locked down. On Windows, where `os.access` ignores ACLs, Pax reads the ACLs of the file it opened, from the same handle it read the settings from, and of its folder: they are locked down only when the owner and every account that can write the file, or delete or take over it or its folder, is the `Administrators` group, `SYSTEM` or `TrustedInstaller`. A user who may only add files to the folder, as the default `%ProgramData%` ACL allows, does not unlock it. It does not matter who runs Pax, as long as they can read the ACLs; ACLs they cannot read count as not locked down. A path that leads somewhere else, such as through a junction or symbolic link at the file, its folder or a folder above it, counts as not locked down; so does one that reaches the file through a short (8.3) name or a mapped drive, so check where `%ProgramData%` leads when the warning appears. A hard link is not detected, and on POSIX the check is by path.
 
 ```json
 {
@@ -3090,11 +3116,11 @@ a message that names the file: `/set` and `/config` of a locked key, `pax config
 A file that cannot be read, is not valid JSON, has a key Pax does not know outside `defaults`, has a bad rule
 string, or has a `locked` entry that is not a setting or has no value in `defaults`, stops Pax starting, with a message
 naming the file and the key. A `defaults` key Pax does not know, or a value it rejects, prints a warning naming
-the key and is dropped; the rest apply. The file is also protected like Pax's own settings: outside `full`, a write to
+the key and is dropped; the rest apply. The file's path is also protected like Pax's own settings, even when no file exists: outside `full`, a write to
 it or a command naming it asks.
 
-When the file applies, every span of a run carries `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
-(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down; left out on Windows, where Pax can't read the folder's ACL), and `pax.managed.version` when set.
+When the file applies, the `Pax session` root span and each run's span (not its model and tool spans) carry `pax.managed.source` (`file:PATH`), `pax.managed.fingerprint`
+(`sha256:` of the file), `pax.managed.locked_ok` (whether the file is locked down), and `pax.managed.version` when set.
 
 ### A decision model
 
@@ -3450,10 +3476,29 @@ as a `?` task row, and the parent answers it with `answer_task`. Like a report, 
 question continues an idle parent without a user prompt, and one queued on a turn
 you cancel waits for your next prompt.
 
-- **Ctrl+B** moves foreground children of the main run to the background without
-  restarting them. The hint appears only while a foreground child can be
-  backgrounded. In tmux, send Ctrl+B through to the application or change the
-  tmux prefix.
+- **Ctrl+B** moves a running foreground tool call (such as a slow shell command)
+  or foreground delegated children of the main run to the background without
+  restarting them, letting the current turn finish so queued prompts run right
+  away while the backgrounded call keeps running. When the call finishes (or is
+  cancelled via `/tasks`), its result is delivered automatically as a follow-up
+  message (waking an idle session just like delegated tasks and watched shell
+  jobs). Closing the session, or clearing, forking, or switching conversations,
+  cancels any backgrounded tool calls still running and writes their cancelled
+  outcomes and any undelivered results into the saved history so a resumed
+  conversation sees them resolved. When only delegated tasks qualify, Ctrl+B
+  backgrounds them directly; when a single tool call qualifies, it backgrounds
+  that call directly; when multiple eligible tasks or tool calls are running,
+  Ctrl+B opens a picker to move one or all of them. A call becomes eligible once
+  its approval checks and `before_tool_execute` hooks have passed and the tool is
+  about to run, so pending approvals are never shown or backgrounded. The
+  foreground-tool hint appears once a call has been visible for 1.5 seconds so
+  fast calls do not flicker the panel (Ctrl+B itself works immediately). Because a backgrounded
+  tool call is detached when the turn finishes, tools that rely on run-scoped
+  resources (such as an MCP session entered only for that turn, a per-run
+  toolset copy, or `Shell(persist_cwd=True)`'s run cwd) can fail once the turn
+  ends and report that failure in the follow-up result; detached calls also stay
+  parented to the ended turn's trace span. In tmux, send Ctrl+B
+  through to the application or change the tmux prefix.
 
 Task rows use the selected `/theme`: foreground and background modes, running
 activity, and failures each have their own role colour.
@@ -3574,7 +3619,11 @@ Definition files are read as data and never executed.
   so a paste is never sent until you press Enter.
 - **Ctrl+B / `/tasks background ID`** backgrounds the selected child.
 - **Ctrl+X / `/tasks stop ID`** stops that child and its descendants, leaving siblings
-  running. Stopping a child prevents automatic model resume.
+  running, or cancels a running Ctrl+B backgrounded tool call (delivering a cancelled
+  result to the model's next request). Stopping a child prevents
+  automatic model resume. Backgrounded tool calls also appear in `/tasks` with their
+  running/finished/failed/cancelled status and elapsed time; steering, prompting, and
+  resuming apply only to delegated tasks.
 - **Ctrl+R** on a finished child does what `/tasks resume ID` does, and closes the view.
 - **`/tasks resume ID`** explicitly authorizes resume and queues a request to the
   parent to continue the saved child. Explore and Plan cannot resume. The parent

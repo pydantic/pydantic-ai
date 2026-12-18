@@ -707,6 +707,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai._cli.ask_agent',
             'pydantic_ai._appended_messages.AppendedMessages.start',
+            'pydantic_ai._history_mirroring.HistoryMirroringMessages.mirrored',
             'pydantic_ai.agent.abstract.AgentRunEvents.all_messages',
             'pydantic_ai.agent.abstract.AgentRunEvents.new_messages',
             'pydantic_ai.agent.abstract._recorded_at_pause',
@@ -772,6 +773,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models._replace_unsupported_tool_return_files',
             'pydantic_ai.models._project_instruction_state',
             'pydantic_ai.models._drop_capability_load_deltas',
+            'pydantic_ai.models._summaries_as_data',
             'pydantic_ai.models._project_model_settings_deltas',
             'pydantic_ai.models._without_model_settings_deltas',
             'pydantic_ai.models._render_system_prompt_contexts',

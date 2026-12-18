@@ -9,6 +9,7 @@ import dataclasses
 import json
 import re
 import time
+import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -108,7 +109,7 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settin
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness import BackgroundTools, Memory
+from pydantic_ai_harness import BackgroundTools, HarnessDeprecationWarning, Memory
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_harness.compaction import (
@@ -247,7 +248,8 @@ def _make_ctx(
         def enqueue(self, *content: Any) -> None:
             self.enqueued.extend(content)
 
-        def _calling_capability_id(self) -> str | None:
+        @property
+        def attributed_capability_id(self) -> str | None:
             # As outside any capability's hook: a strategy called directly runs under none.
             return None
 
@@ -1423,8 +1425,27 @@ class TestCompaction:
         ],
     )
     def test_validation_summary_prompt_fields(self, summary_prompt: str | None):
-        with pytest.raises(ValueError, match=r'`summary_prompt` must contain a `\{messages\}` placeholder'):
+        with pytest.warns(
+            HarnessDeprecationWarning, match=r'`summary_prompt` must contain a `\{messages\}` placeholder'
+        ) as warned:
             SummarizingCompaction(model='test', summary_prompt=summary_prompt)  # pyright: ignore[reportArgumentType]
+        assert warned[0].filename == __file__
+
+    async def test_focusing_an_invalid_summary_prompt_does_not_warn_again(self):
+        prompts: list[str] = []
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompts.append(_request_texts(messages)[-1])
+            return ModelResponse(parts=[TextPart('summary')])
+
+        with pytest.warns(HarnessDeprecationWarning):
+            comp = SummarizingCompaction(
+                model=FunctionModel(summarize), summary_prompt='Summarize the conversation.', keep_messages=1
+            )
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            await compacted(comp, [_user('first'), _assistant(_LONG_REPLY), _user('next')], focus='the deploy plan')
+        assert prompts[0].endswith('\n\nGive particular weight to: the deploy plan')
 
     async def test_summary_prompt_with_escaped_braces_is_accepted(self):
         prompts: list[str] = []
@@ -6164,6 +6185,112 @@ class TestStructuralFeaturesThroughAgent:
             for part in message.parts
             if isinstance(part, UserPromptPart) and is_pinned(part)
         ] == ['DURABLE STATE']
+
+    @pytest.mark.parametrize('strategy', ['sliding', 'summarizing'])
+    async def test_a_compaction_commits_the_stored_pin_not_a_request_only_edit(self, strategy: str):
+        """A hook's edit to a pin is only this request's: a compaction that keeps the pin commits the stored one."""
+        durable = pin('DURABLE STATE')
+        history: list[ModelMessage] = [
+            _user('first'),
+            _assistant('a'),
+            ModelRequest(parts=[UserPromptPart('second'), durable]),
+            _assistant('b'),
+        ]
+        seen: list[list[ModelMessage]] = []
+        prompts: list[str] = []
+
+        @dataclass
+        class EditPin(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                ctx.request_compaction()
+                request_context.messages = [
+                    dataclasses.replace(
+                        message,
+                        parts=[
+                            dataclasses.replace(
+                                part,
+                                content=[
+                                    dataclasses.replace(item, content='EDITED STATE')
+                                    if isinstance(item, TextContent)
+                                    else item
+                                    for item in part.content
+                                ],
+                            )
+                            if isinstance(part, UserPromptPart)
+                            and is_pinned(part)
+                            and not isinstance(part.content, str)
+                            else part
+                            for part in message.parts
+                        ],
+                    )
+                    if isinstance(message, ModelRequest) and any(is_pinned(part) for part in message.parts)
+                    else message
+                    for message in request_context.messages
+                ]
+                return request_context
+
+        compactor: AbstractCapability[None] = (
+            SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
+            if strategy == 'sliding'
+            else SummarizingCompaction(model=_recording_summarizer(prompts), keep_messages=1)
+        )
+        agent = Agent(_recording_model(seen), deps_type=type(None), capabilities=[EditPin(), compactor])
+        result = await agent.run('go', message_history=history)
+
+        assert result.compactions
+        assert bool(prompts) == (strategy == 'summarizing')
+        assert not any('DURABLE STATE' in prompt for prompt in prompts)
+        assert _pinned_texts(seen[-1]) == ['EDITED STATE']
+        assert _pinned_parts(result.all_messages()) == [durable]
+        assert _pinned_parts(result.all_messages())[0] is durable
+
+    @pytest.mark.parametrize('strategy', ['sliding', 'summarizing'])
+    async def test_one_substitute_for_several_pins_commits_no_wrong_original(self, strategy: str):
+        """A hook that puts one shared object in place of several pins can't say which pin a kept copy stands for.
+
+        So no pin's original is committed in another's place: each copy is committed as the shared substitute.
+        """
+        secret_a, secret_b = pin('SECRET A'), pin('SECRET B')
+        history: list[ModelMessage] = [
+            _user('first'),
+            _assistant('a'),
+            ModelRequest(parts=[UserPromptPart('second'), secret_a]),
+            _assistant('b'),
+            ModelRequest(parts=[UserPromptPart('third'), secret_b]),
+            _assistant('c'),
+        ]
+        redacted = pin('REDACTED')
+
+        @dataclass
+        class RedactPins(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                ctx.request_compaction()
+                request_context.messages = [
+                    dataclasses.replace(
+                        message, parts=[redacted if is_pinned(part) else part for part in message.parts]
+                    )
+                    if isinstance(message, ModelRequest) and any(is_pinned(part) for part in message.parts)
+                    else message
+                    for message in request_context.messages
+                ]
+                return request_context
+
+        compactor: AbstractCapability[None] = (
+            SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
+            if strategy == 'sliding'
+            else SummarizingCompaction(model=_recording_summarizer([]), keep_messages=1)
+        )
+        seen: list[list[ModelMessage]] = []
+        agent = Agent(_recording_model(seen), deps_type=type(None), capabilities=[RedactPins(), compactor])
+        result = await agent.run('go', message_history=history)
+
+        assert result.compactions
+        assert _pinned_texts(seen[-1]) == ['REDACTED', 'REDACTED']
+        assert _pinned_texts(result.all_messages()) == ['REDACTED', 'REDACTED']
 
     async def test_stream_only_summarizer_completes_parent_run(self):
         seen: list[list[ModelMessage]] = []

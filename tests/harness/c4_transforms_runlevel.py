@@ -291,6 +291,7 @@ RUN_LEVEL_TRANSFORMS: dict[Transformation, Transform] = {
         'history_processor',
         _history_processor,
         functions=(
+            'pydantic_ai.capabilities.abstract._process_history_held',
             'pydantic_ai.capabilities.process_history._run_history_processor',
             'pydantic_ai.capabilities.process_history.ProcessHistory.process_history',
         ),
