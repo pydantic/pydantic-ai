@@ -737,7 +737,7 @@ class ReviewGitHub:
         default_factory=list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]]
     )
     events: list[review_gates.IssueEvent] = field(default_factory=list[review_gates.IssueEvent])
-    pushed: datetime | None = datetime(2026, 11, 26, 12, tzinfo=UTC)
+    pushed: datetime | None = datetime(2026, 10, 26, tzinfo=UTC)
     """When the default activity log's only push, the one that created the branch at the head, happened."""
     permissions: dict[str, str] = field(default_factory=dict[str, str])
     """The permission of each user other than the author."""
@@ -1412,7 +1412,7 @@ def test_merge_group_that_main_already_holds_reports_success_without_evaluation(
         (GROUP, 'dispositions', 'success'),
         (GROUP, 'cooldown', 'success'),
     ]
-    assert descriptions == ['Already in `main`; merge-group evaluation skipped.'] * 4
+    assert descriptions == ['Already in `main`; merge-group evaluation skipped.'] * 5
 
 
 def test_merge_group_fails_closed_when_the_comparison_cannot_be_read():
@@ -3236,7 +3236,8 @@ def test_gate_uses_shared_calculator_with_base_attributes(
 
 
 LOCKED = ChangedFile(filename='tests/models/test_claude_agent_compliance.py')
-COMPLIANCE_PUSHED_AT = datetime(2026, 11, 26, 12, tzinfo=UTC)
+# The default head push of the fake `ReviewGitHub`, before the reviews `review()` makes.
+COMPLIANCE_PUSHED_AT = datetime(2026, 10, 26, tzinfo=UTC)
 
 
 def approval(
