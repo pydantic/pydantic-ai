@@ -498,11 +498,12 @@ class ModelRequestParameters:
 
     The same resolution the catalog in the instructions is rendered from, so a callable `description` is called
     once per step. It also lists a capability below `'operator'` authority, which the catalog in the instructions
-    leaves out, with its `description` left out too. Empty when the run has no deferred capabilities. Never sent to a model as it is: a language
-    model reads the catalog in the instructions and calls the `load_capability` tool, whose schema doesn't depend
-    on what can be loaded, so the cached prompt doesn't either. A model that builds its own request from these
-    parameters, as a [decision model](../../models/decision.md#on-demand-capabilities) does, reads which
-    capabilities it can load from here.
+    leaves out, with its `description` left out too. Empty when the run has no deferred capabilities. Never sent
+    to a model as it is: a language model reads the catalog in the instructions and calls the `load_capability`
+    tool, whose schema doesn't depend on what can be loaded, so the cached prompt doesn't either. A model that
+    builds its own request from these parameters, as a
+    [decision model](../../models/decision.md#on-demand-capabilities) does, reads which capabilities it can load
+    from here.
 
     Its ids are those in [`deferred_capability_ids`][pydantic_ai.models.ModelRequestParameters.deferred_capability_ids],
     which tool visibility reads. Change both together.
