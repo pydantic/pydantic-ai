@@ -277,7 +277,8 @@ _COMPUTER_USE_MODEL_PREFIXES = (
 """The models Google lists for computer use: https://ai.google.dev/gemini-api/docs/computer-use#model-versions.
 
 `gemini-helium` is not on that page's list as checked 2026-12-18, but a request carrying a `computerUse` tool
-declaration returns 200 on the Gemini API and on Vertex `global` (verified live 2026-12-18).
+declaration returns 200 on the Gemini API and on Vertex `global` (verified live 2026-12-18), and asked to click a
+red square in a screenshot it returns a `click` action call at the square's center (verified live 2026-12-18).
 """
 
 _MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ...] = (
