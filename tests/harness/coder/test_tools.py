@@ -182,6 +182,11 @@ class _PatchRecording(RecordingDurability):
 
 
 class TestCoder:
+    def test_deprecated_workspace_is_ignored(self) -> None:
+        with pytest.warns(Warning, match='workspace'):
+            coder = Coder(workspace='elsewhere')
+        assert coder is not None
+
     @pytest.mark.parametrize('extra_limits', [False, True])
     @pytest.mark.parametrize('recorded_before_skills', [False, True], ids=['new', 'recorded-before-skills'])
     async def test_durable_binding(self, tmp_path: Path, extra_limits: bool, recorded_before_skills: bool) -> None:
