@@ -1079,39 +1079,6 @@ def global_files_authority(
     return authority or None
 
 
-def _trust_roots(workspace: str | Path, trust: WorkspaceTrust) -> set[Path]:
-    """The folders `trust` gives `workspace`'s authority: the folder, its repository root and trust scope.
-
-    Also the folder the decision was made for (`decided_for`), a parent outside Git whose rejection reaches the folder.
-    """
-    folder = Path(workspace).resolve()
-    decided_for = [trust.decided_for.resolve()] if trust.decided_for else []
-    return {folder, repository_directories(folder)[-1], trust.scope.key, *decided_for}
-
-
-def personal_files_authority(
-    paths: Sequence[str],
-    *,
-    workspace: str | Path,
-    roots: set[Path],
-    authority: Authority,
-) -> dict[str, Authority]:
-    """`path_authority` that keeps your own files at `'operator'` in a folder whose files have `authority`.
-
-    The longest matching path wins, so `roots` (see `_trust_roots`) are named at `authority` too: a folder cloned
-    inside one of `paths` (a skill repository in `~/.agents/skills`) stays at `authority`, while `paths` beside it
-    keep `'operator'`. Opening your home folder itself leaves your own files in it at `'operator'`.
-    """
-    folder = Path(workspace).resolve()
-    # Your own files are only exempt where they sit apart from the folder, its repository and its trust scope: one inside
-    # any of them, or a link that leads into one, is theirs, since its own rule would otherwise lose to the longer one for
-    # the file. Your home folder is yours, even when it is the repository (a dotfiles checkout) or the scope.
-    home = Path.home().resolve()
-    others = [root for root in roots if root != home]
-    own = [path for path in paths if folder == home or not _inside_any(path, others)]
-    return {**dict.fromkeys(own, 'operator'), **{str(path): authority for path in roots}}
-
-
 def _readings(path: Path) -> list[Path]:
     """`path` in every way it can be read: as written, with `..` collapsed, and where its links lead."""
     # The workspace collapses `..` before following links, while `resolve` follows them first: keep both readings.
@@ -1122,16 +1089,6 @@ def _readings(path: Path) -> list[Path]:
         with suppress(OSError, RuntimeError):
             readings.append(reading.resolve())
     return readings
-
-
-def _read_into(readings: Sequence[Path], folder: Path) -> bool:
-    """Whether any of `readings` is in `folder`, whatever its case."""
-    # A case-folded overlap counts too, as it may on a case-insensitive filesystem: conservatively, a folder you
-    # rejected is never beaten by a longer spelling of it.
-    return any(
-        reading.is_relative_to(folder) or PurePath(str(reading).casefold()).is_relative_to(str(folder).casefold())
-        for reading in readings
-    )
 
 
 _MAX_SUBMODULES = 1000
@@ -1182,6 +1139,14 @@ def _submodule_paths(working_dir: Path) -> list[str]:
     return ['.'] if returncode or len(paths) > _MAX_SUBMODULES else paths
 
 
+def _resolved(path: Path) -> Path | None:
+    """`path` resolved; `None` when it cannot be, as for a symlink loop before Python 3.13."""
+    resolved = None
+    with suppress(OSError, RuntimeError):
+        resolved = path.resolve()
+    return resolved
+
+
 def untrusted_paths_authority(
     extra: Sequence[str], *, working_dir: str | Path, authority: Authority = 'operator'
 ) -> dict[str, Authority] | None:
@@ -1225,7 +1190,7 @@ def workspace_path_authority(
     """Pax's `path_authority` for `working_dir`: `global_files_authority`, `untrusted_paths_authority`, and your own files.
 
     A user-global file inside an untrusted path loses its grant, which would otherwise win as the longer match. With
-    `trust`, your own `operator_paths` keep `'operator'` where it lowers the folder (see `personal_files_authority`),
+    `trust`, your own `operator_paths` keep `'operator'` where it lowers the folder (see `_personal_files_authority`),
     and only where no `'none'` entry contains them: an untrusted path caps your own files as it caps the folder's, also
     in an untrusted folder, and a `'none'` entry inside one of them is the longer match. Authority is never raised.
     Reads `.gitmodules` and resolves paths, so call it off the event loop.
@@ -1234,7 +1199,7 @@ def workspace_path_authority(
     # The folders an untrusted folder's trust lowers: neither a global file nor one of yours inside one stays yours.
     roots = _trust_roots(root, trust) if trust is not None and authority != 'operator' else set[Path]()
     personal = (
-        personal_files_authority(operator_paths, workspace=root, roots=roots, authority=authority) if roots else {}
+        _personal_files_authority(operator_paths, workspace=root, roots=roots, authority=authority) if roots else {}
     )
     # A folder at `'none'` needs its untrusted paths only to cap your own files, so only with `trust`. Its own
     # entries count too, not just `untrusted`: one may be a link that leads to your files outside the folder.
@@ -1252,10 +1217,49 @@ def workspace_path_authority(
     return {**granted, **own, **lowered} or None
 
 
+def _trust_roots(workspace: Path, trust: WorkspaceTrust) -> set[Path]:
+    """The folders `trust` gives `workspace`'s authority: the folder, its repository root and trust scope.
+
+    Also the folder the decision was made for (`decided_for`), a parent outside Git whose rejection reaches the folder.
+    A complexity helper for `workspace_path_authority`, its only caller.
+    """
+    decided_for = [trust.decided_for.resolve()] if trust.decided_for else []
+    return {workspace, repository_directories(workspace)[-1], trust.scope.key, *decided_for}
+
+
+def _personal_files_authority(
+    paths: Sequence[str],
+    *,
+    workspace: Path,
+    roots: set[Path],
+    authority: Authority,
+) -> dict[str, Authority]:
+    """`path_authority` that keeps your own files at `'operator'` in a folder whose files have `authority`.
+
+    The longest matching path wins, so `roots` (see `_trust_roots`) are named at `authority` too: a folder cloned
+    inside one of `paths` (a skill repository in `~/.agents/skills`) stays at `authority`, while `paths` beside it
+    keep `'operator'`. Opening your home folder itself leaves your own files in it at `'operator'`. A complexity
+    helper for `workspace_path_authority`, its only caller.
+    """
+    # Your own files are only exempt where they sit apart from the folder, its repository and its trust scope: one inside
+    # any of them, or a link that leads into one, is theirs, since its own rule would otherwise lose to the longer one for
+    # the file. Your home folder is yours, even when it is the repository (a dotfiles checkout) or the scope.
+    home = Path.home().resolve()
+    others = [root for root in roots if root != home]
+    own = [path for path in paths if workspace == home or not _inside_any(path, others)]
+    return {**dict.fromkeys(own, 'operator'), **{str(path): authority for path in roots}}
+
+
 def _inside_any(path: str, caps: Sequence[Path]) -> bool:
     """Whether `path`, in any way it can be read, is in one of `caps`, whatever its case."""
     readings = _readings(Path(path).expanduser())  # resolved once, not once per cap
-    return any(_read_into(readings, cap) for cap in caps)
+    # A case-folded overlap counts too, as it may on a case-insensitive filesystem: conservatively, a folder you
+    # rejected is never beaten by a longer spelling of it.
+    return any(
+        reading.is_relative_to(cap) or PurePath(str(reading).casefold()).is_relative_to(str(cap).casefold())
+        for cap in caps
+        for reading in readings
+    )
 
 
 async def enter_run_folder(
@@ -1372,14 +1376,6 @@ def _absolute(paths: Mapping[str, Authority] | None, root: Path) -> dict[str, Au
         key = os.path.normpath(root / path)
         merged[key] = min(level, merged.get(key, level), key=_RANK.__getitem__)
     return merged
-
-
-def _resolved(path: Path) -> Path | None:
-    """`path` resolved; `None` when it cannot be, as for a symlink loop before Python 3.13."""
-    resolved = None
-    with suppress(OSError, RuntimeError):
-        resolved = path.resolve()
-    return resolved
 
 
 def _capped(granted: Mapping[str, Authority], limits: Mapping[str, Authority]) -> dict[str, Authority]:

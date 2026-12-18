@@ -307,18 +307,6 @@ class CoderSettings(BaseModel):
         return list(dict.fromkeys(libraries))
 
 
-def _personal_folders(settings: CoderSettings, *, home: Path) -> list[str]:
-    """The skill and agent folders under `home`, which are yours whatever the folder you work in."""
-    skills = [_expand_home(value, home=home) for value in settings.skill_folders if _below_home(value, home=home)]
-    agents = [_expand_home(value, home=home) for value in settings.agent_folders if _below_home(value, home=home)] + [
-        (home / f'{prefix}/{value}').as_posix()
-        for value in settings.agent_folders
-        if is_folder_name(value)
-        for prefix in ('.agents', '.claude', '.codex')
-    ]
-    return list(dict.fromkeys([*skills, *agents]))
-
-
 def _below_home(value: str, *, home: Path) -> bool:
     """Whether `value` is a `~/` folder inside `home`: not `home` itself (`~/`), nor outside it (`~/../shared`)."""
     if not value.startswith('~/'):
@@ -335,8 +323,16 @@ def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
     Codex's global `~/.codex/AGENTS.override.md`. The folders between the repository and `home` are not on it: they
     belong to whoever put them there.
     """
+    # The skill and agent folders under `home`, which are yours whatever the folder you work in.
+    skills = [_expand_home(value, home=home) for value in settings.skill_folders if _below_home(value, home=home)]
+    agents = [_expand_home(value, home=home) for value in settings.agent_folders if _below_home(value, home=home)] + [
+        (home / f'{prefix}/{value}').as_posix()
+        for value in settings.agent_folders
+        if is_folder_name(value)
+        for prefix in ('.agents', '.claude', '.codex')
+    ]
     return [
-        *_personal_folders(settings, home=home),
+        *dict.fromkeys([*skills, *agents]),
         *(str(home / name) for name in INSTRUCTION_FILENAMES),
         str(home / Path(CODEX_GLOBAL_OVERRIDE_FILE).relative_to('~')),
     ]
