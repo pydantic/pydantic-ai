@@ -766,11 +766,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             self.host.warn(terminal_text(notice))
         if self.settings.conversation_search and (index := search_index(self.host.conversation.step_store)) is not None:
             # Searches scan this repository's sessions until the index of every session is built.
-            index.start()
+            # Sessions in this process share the build; it is cancelled only once the last of them ends.
+            index.start(self)
 
     async def on_session_end(self, event: SessionEnd) -> None:
         if (index := search_index(self.host.conversation.step_store)) is not None:
-            await index.stop()
+            await index.stop(self)
 
     async def on_turn_start(self, event: TurnStart) -> None:
         if not event.automated:

@@ -15,7 +15,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.conversation_search import SnapshotHistorySource
+from pydantic_ai_harness.conversation_search import HistoryMatch, SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax.builtin_plugins import coder_recall
@@ -38,9 +38,12 @@ from tests.pax.test_coder_recall import (
     _StoreCatalog,  # pyright: ignore[reportPrivateUsage]
 )
 
+_OWNER = object()
+"""The session a test starts and stops a `SearchIndex` for."""
+
 
 async def _built(index: SearchIndex) -> None:
-    index.start()
+    index.start(_OWNER)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await index.wait()
     assert index.ready
@@ -118,15 +121,15 @@ async def test_the_index_is_left_to_the_process_holding_its_lock(
 
     with (tmp_path / 'sessions.db.search-index.lock').open('a') as other_process:
         fcntl.flock(other_process, fcntl.LOCK_EX)
-        index.start()
+        index.start(_OWNER)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await turned_away.wait()
         assert not index.ready
         fcntl.flock(other_process, fcntl.LOCK_UN)
     await _built(index)
     # Starting a built index does nothing.
-    index.start()
-    await index.stop()
+    index.start(_OWNER)
+    await index.stop(_OWNER)
 
 
 async def test_a_failed_build_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,13 +163,13 @@ async def test_stopping_cancels_a_build_in_progress(tmp_path: Path, monkeypatch:
 
     monkeypatch.setattr(index.source, 'search', never)
     await index.wait()  # Nothing started yet.
-    index.start()
-    index.start()
+    index.start(_OWNER)
+    index.start(_OWNER)
     await started.wait()
 
-    await index.stop()
+    await index.stop(_OWNER)
     assert not index.ready
-    await index.stop()
+    await index.stop(_OWNER)
 
 
 async def test_a_cancelled_build_resumes_when_started_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -182,9 +185,9 @@ async def test_a_cancelled_build_resumes_when_started_again(tmp_path: Path, monk
         await anyio.sleep_forever()
 
     monkeypatch.setattr(index.source, 'search', hang)
-    index.start()
+    index.start(_OWNER)
     await started.wait()
-    await index.stop()
+    await index.stop(_OWNER)
     assert not index.ready
 
     # The lock file was let go, so the next start (the next session) takes it and finishes the build.
@@ -216,6 +219,108 @@ async def test_coder_builds_the_index_while_the_session_runs(tmp_path: Path) -> 
         extra_settings={'session_recall': False},
     )
     await CoderPlugin[None].from_host(off).on_session_start(SessionStart(agent=Agent(TestModel())))
+
+
+async def test_ending_one_session_leaves_the_build_to_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    await _save(store, steps, 'here', tmp_path)
+    first, second = (
+        CoderPlugin[None].from_host(
+            _coder_host(workspace=tmp_path, conversation_id=conversation_id, steps=steps, sessions=_StoreCatalog(store))
+        )
+        for conversation_id in ('first', 'second')
+    )
+    index = search_index(steps)
+    assert index is not None
+    search = index.source.search
+    started, release = anyio.Event(), anyio.Event()
+
+    async def gated(query: str, **kwargs: object) -> object:
+        started.set()
+        await release.wait()
+        return await search(query, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(index.source, 'search', gated)
+    await first.on_session_start(SessionStart(agent=Agent(TestModel())))
+    await second.on_session_start(SessionStart(agent=Agent(TestModel())))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await started.wait()
+
+    # The second session still uses the index, so the first ending does not cancel the build.
+    await first.on_session_end(SessionEnd(reason='quit'))
+    release.set()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await index.wait()
+    assert index.ready
+    await second.on_session_end(SessionEnd(reason='quit'))
+
+
+async def test_the_last_owner_ending_cancels_the_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    index = SearchIndex(tmp_path / 'sessions.db')
+    started, cancelled = anyio.Event(), anyio.Event()
+
+    async def hang(query: str, **kwargs: object) -> object:
+        started.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(index.source, 'search', hang)
+    first, second = object(), object()
+    index.start(first)
+    index.start(second)
+    await started.wait()
+
+    await index.stop(first)
+    # Stopping for a session that never started the build changes nothing either.
+    await index.stop(object())
+    assert not cancelled.is_set()
+    await index.stop(second)
+    assert cancelled.is_set()
+    assert not index.ready
+
+
+async def test_filtered_recall_asks_the_index_for_more_until_enough_are_allowed(tmp_path: Path) -> None:
+    index = SearchIndex(tmp_path / 'sessions.db')
+    index.ready = True
+    # More disallowed matches rank ahead of the allowed one than the first, overfetched, request returns.
+    ranked = [
+        *(HistoryMatch(messages=[], conversation_id=f'hidden-{n}', run_id=f'run-hidden-{n}') for n in range(10)),
+        HistoryMatch(messages=[], conversation_id='shown', run_id='run-shown'),
+    ]
+    asked: list[int] = []
+
+    async def ranked_search(
+        query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+    ) -> list[HistoryMatch]:
+        asked.append(limit)
+        return ranked[:limit]
+
+    index.source.search = ranked_search  # pyright: ignore[reportAttributeAccessIssue]
+    allowed: set[str] = {'shown'}
+
+    async def allowed_conversations() -> set[str]:
+        return allowed
+
+    source = IndexedHistorySource(index, SnapshotHistorySource(InMemoryStepStore()), allowed=allowed_conversations)
+
+    async def found(limit: int) -> list[str | None]:
+        asked.clear()
+        matches = await source.search('garnet', conversation_id=None, run_id=None, limit=limit, context_lines=0)
+        return [match.conversation_id for match in matches]
+
+    assert await found(1) == ['shown']
+    assert asked == [3, 9, 27]
+    # The index running out of matches ends the search with what was allowed.
+    assert await found(2) == ['shown']
+    assert asked == [6, 18]
+    allowed = {'absent'}
+    assert await found(1) == []
+    assert asked == [3, 9, 27]
 
 
 async def test_conversation_scope_uses_the_index_once_built(tmp_path: Path) -> None:

@@ -69,7 +69,8 @@ _INDEX_RETRY_SECONDS = 60.0
 """How long a process waits before building the search index again after a failure, or while another builds it."""
 
 _INDEX_OVERFETCH = 3
-"""How many times `limit` matches to ask the index for when some conversations are filtered out after ranking."""
+"""How many times `limit` matches to ask the index for when some conversations are filtered out after ranking,
+and how many times more to ask for again while too few of them are allowed."""
 
 _WARMUP_QUERY = 'index'
 """Any word: a search with `limit=0` only brings the index up to date."""
@@ -367,7 +368,8 @@ class SearchIndex:
 
     Building it reads every stored message once, which takes minutes on a large database, so searches scan their
     fallback until it is `ready`. The index commits each run as it goes, so a build that is cut short resumes, and a
-    lock file beside the database lets one Pax process build it while the others wait for it.
+    lock file beside the database lets one Pax process build it while the others wait for it. Every session in the
+    process shares the build, so it runs until the last session that started it stops it.
     """
 
     def __init__(self, database: Path) -> None:
@@ -377,9 +379,12 @@ class SearchIndex:
         self.source = SqliteIndexedHistorySource(SqliteStepStore(database=database))
         self.ready = False
         self._task: asyncio.Task[None] | None = None
+        # Keyed by `id`, holding the owner so its id is not reused while it is here.
+        self._owners: dict[int, object] = {}
 
-    def start(self) -> None:
-        """Start bringing the index up to date in the background, unless it is or that already runs."""
+    def start(self, owner: object) -> None:
+        """Start bringing the index up to date in the background for `owner`, unless it is or that already runs."""
+        self._owners[id(owner)] = owner
         if self.ready or (self._task is not None and not self._task.done()):
             return
         self._task = asyncio.get_running_loop().create_task(self._build(), name='pax-search-index')
@@ -389,8 +394,10 @@ class SearchIndex:
         if self._task is not None:
             await asyncio.shield(self._task)
 
-    async def stop(self) -> None:
-        """Cancel a build in progress; what it committed stays."""
+    async def stop(self, owner: object) -> None:
+        """Let `owner` go, cancelling a build in progress once no owner is left; what it committed stays."""
+        if self._owners.pop(id(owner), None) is None or self._owners:
+            return
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
@@ -449,7 +456,8 @@ class IndexedHistorySource:
     """A `SearchableHistorySource` over a `SearchIndex`, scanning `fallback` until the index is built.
 
     `allowed` returns the conversations a match may come from, or `None` for any; the index ranks every
-    conversation, so matches outside it are dropped after ranking.
+    conversation, so matches outside it are dropped after ranking, and the index is asked for more until
+    `limit` allowed matches are found or it has no more.
     """
 
     def __init__(
@@ -483,14 +491,20 @@ class IndexedHistorySource:
                 context_lines=context_lines,
             )
         allowed = None if self._allowed is None else await self._allowed()
-        matches = await self._index.source.search(
-            query,
-            conversation_id=conversation_id,
-            run_id=run_id,
-            limit=limit if allowed is None else limit * _INDEX_OVERFETCH,
-            context_lines=context_lines,
-        )
-        return [match for match in matches if allowed is None or match.conversation_id in allowed][:limit]
+        if allowed is None:
+            return await self._index.source.search(
+                query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
+            )
+        fetch = limit * _INDEX_OVERFETCH
+        while True:
+            matches = await self._index.source.search(
+                query, conversation_id=conversation_id, run_id=run_id, limit=fetch, context_lines=context_lines
+            )
+            kept = [match for match in matches if match.conversation_id in allowed]
+            # Fewer matches than asked for means the index has no more.
+            if len(kept) >= limit or len(matches) < fetch:
+                return kept[:limit]
+            fetch *= _INDEX_OVERFETCH
 
 
 async def _scan(
