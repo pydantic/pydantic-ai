@@ -435,7 +435,7 @@ async def _workspace_mount(workspace: Workspace, mode: _MountMode | None) -> Mou
         mode is None
         or not is_local(workspace)
         or (workspace.refuses_commands and not workspace.read_only)
-        or PathPolicyWorkspace in workspace_layers(workspace)
+        or any(issubclass(layer, PathPolicyWorkspace) for layer in workspace_layers(workspace))
     ):
         return None
     directory = await workspace.working_dir()

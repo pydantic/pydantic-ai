@@ -496,6 +496,10 @@ def judge(tools: ToolSelector[None] = 'all') -> ToolCallJudge[None]:
     return ToolCallJudge[None](TestModel(), question='Is this call risky?', tools=tools)
 
 
+class _HideSecrets(PathPolicyWorkspace):
+    """A user's own policy class, so the mount check must match subclasses too."""
+
+
 class ApprovalCoder(WrapperCapability[object]):
     """A wrapper around `Coder` whose combined toolset requires approval via `.approval_required()`."""
 
@@ -744,9 +748,13 @@ class TestWorkspaceMount:
         assert returned == ['original PermissionError']
         assert secret.read_text() == 'original'
 
-    @pytest.mark.parametrize('read_only', [False, True])
-    async def test_a_path_policy_workspace_is_not_mounted(self, tmp_path: Path, read_only: bool) -> None:
-        """`pathlib` would skip the policy's checks, so the workspace isn't mounted, read-only or not."""
+    @pytest.mark.parametrize(
+        ('read_only', 'policy'), [(False, PathPolicyWorkspace), (True, PathPolicyWorkspace), (True, _HideSecrets)]
+    )
+    async def test_a_path_policy_workspace_is_not_mounted(
+        self, tmp_path: Path, read_only: bool, policy: type[PathPolicyWorkspace]
+    ) -> None:
+        """`pathlib` would skip the policy's checks, so the workspace isn't mounted, read-only or not, subclass or not."""
         secret = tmp_path.resolve() / '.env'
         secret.write_text('original')
         calls = iter([ToolCallPart('run_code', {'code': PATHLIB_SNIPPET.format(path=str(secret))})])
@@ -763,7 +771,7 @@ class TestWorkspaceMount:
 
         file_system = FileSystem[object](read_only_patterns=[])
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system,))
-        workspace = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), denied_patterns=['.env'])
+        workspace = policy(Workspace(LocalWorkspaceBackend(tmp_path)), denied_patterns=['.env'])
         if read_only:
             workspace = ReadOnlyWorkspace(workspace)
         await Agent(streamed(respond), capabilities=[file_system, *sandbox]).run('go', workspace=workspace)
