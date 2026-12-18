@@ -125,7 +125,7 @@ first command, wrap it in [`workspace_span`][pydantic_ai.workspaces.workspace_sp
 it took, as a child of the call's span:
 
 ```python
-from pydantic_ai.workspaces import WrapperWorkspace, workspace_span
+from pydantic_ai.workspaces import WorkspaceError, WrapperWorkspace, workspace_span
 
 
 class WithDependencies(WrapperWorkspace):
@@ -134,7 +134,8 @@ class WithDependencies(WrapperWorkspace):
     async def run(self, command, **kwargs):
         if not self.installed:
             with workspace_span('dependencies install'):
-                await self.wrapped.run(['uv', 'sync'])
+                if (await self.wrapped.run(['uv', 'sync'])).exit_code != 0:
+                    raise WorkspaceError('dependency install failed')
             self.installed = True
         return await self.wrapped.run(command, **kwargs)
 ```
