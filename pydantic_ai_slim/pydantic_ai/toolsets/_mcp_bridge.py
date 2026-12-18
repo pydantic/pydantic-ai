@@ -409,6 +409,15 @@ def _check_server_schema(name: str, tool: ToolsetTool[Any], arguments: dict[str,
         raise ModelRetry(f"The arguments for {name!r} don't fit its input schema: {problems}") from e
 
 
+def bridged_server_tool(call: ToolCallPart, tool: ToolsetTool[Any]) -> tuple[str, ToolsetTool[Any]] | None:
+    """The server tool a call of the bridge tool `tool` names, by its name, or `None` if `tool` isn't a bridge tool."""
+    bridge_tool = bridge_tool_of(tool)
+    if bridge_tool is None:
+        return None
+    tool_name, _ = bridge_tool.parse_call(call.args_as_dict())
+    return tool_name, bridge_tool.server_tools[tool_name]
+
+
 def project_bridge_call(
     call: ToolCallPart,
     tool: ToolsetTool[AgentDepsT],

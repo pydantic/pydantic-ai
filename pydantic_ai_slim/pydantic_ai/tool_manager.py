@@ -4,6 +4,7 @@ import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Generic, Literal
@@ -1886,11 +1887,15 @@ class ToolManager(Generic[AgentDepsT]):
     async def resolve_deferred_tool_calls(
         self,
         requests: DeferredToolRequests,
+        *,
+        bridged_calls: Sequence[ToolCallPart] = (),
     ) -> DeferredToolResults | None:
         """Invoke the capability handler to resolve deferred tool calls.
 
         Args:
             requests: The deferred tool requests to resolve.
+            bridged_calls: The calls of MCP bridge tools that `requests` asks about as the server calls they make. The
+                handler's context resolves those server tools by name, as it resolves any other tool asked about.
 
         Returns:
             `DeferredToolResults` with results for some or all calls, or `None` if
@@ -1902,8 +1907,33 @@ class ToolManager(Generic[AgentDepsT]):
         # A handler that waits for an external event in a durable run applies the run's in-flight work's `on_end`.
         # Read via `__dict__`, like `RunContext.in_flight`: the registry never crosses a durable boundary.
         with external_waits_apply_on_end(self.ctx.__dict__.get('_in_flight'), self.ctx):
-            results = await self.root_capability.handle_deferred_tool_calls(self.ctx, requests=requests)
+            results = await self.root_capability.handle_deferred_tool_calls(
+                self._resolving_context(bridged_calls), requests=requests
+            )
         return filter_deferred_results(requests, results) if results is not None else None
+
+    def _resolving_context(self, bridged_calls: Sequence[ToolCallPart]) -> RunContext[AgentDepsT]:
+        """The run context a deferred-call handler gets, whose tool manager also lists the bridged server tools.
+
+        A handler that selects tools by name, such as `ApprovalReviewer`, then resolves a server tool it's asked about
+        as it would natively. Server tool names don't clash with other tools': listing the tools rejects that.
+        """
+        assert self.ctx is not None
+        if not bridged_calls or self.tools is None:
+            return self.ctx
+        from .toolsets._mcp_bridge import bridged_server_tool  # the bridge builds tool managers
+
+        server_tools: dict[str, ToolsetTool[AgentDepsT]] = {}
+        for call in bridged_calls:
+            tool = self.tools.get(call.tool_name)
+            if tool is not None and (named := bridged_server_tool(call, tool)) is not None:
+                server_tools[named[0]] = named[1]
+        if not server_tools:
+            return self.ctx
+        view = copy(self)
+        view.tools = {**self.tools, **server_tools}
+        view.ctx = replace(self.ctx, tool_manager=view)
+        return view.ctx
 
     async def _project_bridge_requests(
         self, requests: DeferredToolRequests, executed: ValidatedToolCall[AgentDepsT]
@@ -1985,7 +2015,7 @@ class ToolManager(Generic[AgentDepsT]):
             # Before the handler, as the graph emits `DeferredToolRequestsEvent`: a handler may take a
             # while (e.g. awaiting a person), and the caller can surface the pending request meanwhile.
             await on_deferred_requests(requests)
-        deferred_results = await self.resolve_deferred_tool_calls(requests)
+        deferred_results = await self.resolve_deferred_tool_calls(requests, bridged_calls=[call])
         if deferred_results is None:
             raise exc
 
