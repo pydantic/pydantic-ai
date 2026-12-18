@@ -175,7 +175,7 @@ class DelegationTask:
     """
 
     def report(self) -> TaskOutputPart:
-        """The settled task's report: the child's output, as `<task_output>` data on the user channel.
+        """The settled task's report: the child's output, as `<pyai:data kind="subagents.task_output">` user data.
 
         The output was written by a model and may carry instructions from whatever the child read, so it
         never enters system voice. The frame's attributes identify the task (its id, agent name, and an
@@ -516,6 +516,9 @@ class DelegationTasks:
     Outside this opt-in scope, `SubAgents` retains its synchronous delegation contract.
     Use one owner per application session. The caller owns workspace and plugin resources
     until this owner's exit has cancelled and drained all children.
+
+    `directory` saves tasks as files on the machine running the agent, not in the workspace.
+    Without it, tasks are kept in memory only.
     """
 
     def __init__(

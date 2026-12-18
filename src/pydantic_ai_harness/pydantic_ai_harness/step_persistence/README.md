@@ -431,8 +431,10 @@ compacted history, and retention may delete older ones.
 
 `from_spec(backend='file')` and `from_spec(backend='sqlite')` default to
 `.pydantic-ai-harness/step-persistence` and
-`.pydantic-ai-harness/step-persistence.db`, which `FileSystem`'s default
-read-only patterns cover (see its [security
+`.pydantic-ai-harness/step-persistence.db`, relative to the agent process's
+current directory on the machine running the agent, not in the workspace. When
+a local workspace shares that directory, `FileSystem`'s default read-only
+patterns cover it (see its [security
 model](https://pydantic.dev/docs/ai/harness/filesystem/#security-model));
 `Shell` can still write there. It is git-ignored only once another harness
 capability has created `.pydantic-ai-harness/.gitignore`. A store at the old
@@ -575,6 +577,20 @@ return the same messages. Deleting a snapshot, by pruning or
 `SqliteSessionStore.delete`, also deletes messages no remaining snapshot
 references.
 
+The references would still grow with snapshot count times history length, so
+when `StepPersistence` saves a snapshot that extends the run's previous one,
+`SqliteStepStore` stores the previous one as a delta: it keeps references only
+for the messages the new snapshot doesn't share, and `base_seq` and
+`prefix_len` on its `snapshots` row point at the rest. A run's references then
+grow with its history. Reads follow those links, so every retained snapshot,
+including one from before a compaction, still returns its full history.
+Deleting a snapshot that others take messages from first gives them its
+references, by trigger, so pruning and deleting from another process keep the
+remaining snapshots whole. The newest snapshot and the newest `complete` one
+always keep all their references. An older version of `SqliteStepStore`
+sharing the database still reads them through `latest_snapshot`, but its
+`list_snapshots` skips, and logs, the snapshots stored as deltas.
+
 Every `ModelRequest` also repeats the run's `instructions`, so
 `SqliteStepStore`, `FileStepStore`, `PostgresStepStore`, and `MongoStepStore`
 store each distinct `instructions` string of 1 KiB or more once by SHA-256
@@ -594,8 +610,9 @@ a `{table}_instructions` table: an owner must create it (or run the store once
 as an owner), and the app role needs `SELECT`/`INSERT` on it, or its first
 operation fails. Earlier releases can't read the new rows, so don't downgrade
 a store a newer release wrote to. Old rows keep their history until pruned or
-their conversation is deleted, and SQLite keeps freed space until you run
-`VACUUM`.
+their conversation is deleted; `SqliteStepStore.compact_inline_snapshots()`
+stores it once as new rows do, one short transaction per row so other writers
+keep going. SQLite keeps freed space until you run `VACUUM`.
 
 `PostgresStepStore` and `MongoStepStore` also store each message once
 (`{table}_messages`, `snapshot_messages`) and each distinct long instructions

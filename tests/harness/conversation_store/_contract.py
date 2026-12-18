@@ -19,10 +19,12 @@ from pydantic_ai import (
     Agent,
     BinaryImage,
     Conversation,
+    DeferredToolRequests,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     TextPart,
+    ToolCallPart,
     UserPromptPart,
 )
 from pydantic_ai.conversation_store import (
@@ -270,6 +272,18 @@ class ConversationStoreContract:
         expected = (1, 1) if backend.collects_garbage else (2, 1)
         assert (await backend.count_entries(), await backend.count_messages()) == expected
 
+    async def test_a_message_repeated_in_one_history_keeps_an_entry_per_position(self, backend: Backend) -> None:
+        again, ok = _prompt('again'), ModelResponse(parts=[TextPart('ok')])
+        conversation = Conversation(messages=[again, ok, again, ok])
+        record = await _saved(backend.store, conversation)
+
+        history = await backend.store.read_history(record.head_id)
+
+        assert [entry.message for entry in history] == conversation.messages
+        assert len({entry.id for entry in history}) == 4
+        assert await backend.store.load(conversation.conversation_id) == conversation
+        assert (await backend.count_entries(), await backend.count_messages()) == (4, 2)
+
     async def test_an_entry_reads_back_alone(self, backend: Backend) -> None:
         conversation = Conversation(messages=[_prompt('one'), ModelResponse(parts=[TextPart('two')])])
         record = await _saved(backend.store, conversation)
@@ -375,6 +389,25 @@ class ConversationStoreContract:
         returned = await _return_to_left_branch(store, operation, current, tip)
 
         assert _user_prompts(returned) == ['first', 'old branch']
+
+    async def test_returning_to_a_left_paused_branch_waits_on_its_calls_again(self, backend: Backend) -> None:
+        store = backend.store
+        requests = DeferredToolRequests(
+            approvals=[ToolCallPart('delete_file', {'path': 'x'}, tool_call_id='call')],
+            metadata={'call': {'reason': 'approval'}},
+        )
+        paused = Conversation(messages=[_prompt('first'), _prompt('paused')], deferred_tool_requests=requests)
+        tip = (await store.save(paused))[-1].id
+        current = await store.branch(paused.conversation_id, at=1, expected_revision=paused.revision)
+        current.messages.append(_prompt('current branch'))
+        await store.save(current)
+
+        returned = await store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
+
+        assert returned.deferred_tool_requests == requests
+        record = await store.read_record(current.conversation_id)
+        assert record is not None
+        assert (record.deferred_tool_requests, record.branch_deferred_tool_requests) == (requests, {})
 
     @delete_race_cases
     async def test_returning_to_a_left_branch_while_the_conversation_is_deleted(

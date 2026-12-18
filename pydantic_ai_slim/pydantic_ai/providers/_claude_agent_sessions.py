@@ -129,6 +129,8 @@ _MAX_SESSIONS = 8
 _MAX_FORK_POINTS = 256
 """Finished answers a provider remembers the transcript entry of, so a new session can fork from one."""
 
+PROMPT_CACHE_TTL_MINUTES = 5
+
 _ENV = {
     # Claude Code prefers an API key, a replacement for the Anthropic API or a cloud provider from the environment over
     # the user's login. Those are usually set for other providers, and would bill the API, or send the login's token to
@@ -175,7 +177,7 @@ _ENV = {
     'CLAUDE_CODE_MAX_RETRIES': '0',
     # Claude Code writes 1-hour cache entries on a plan by default, which cost more than they save when an agent's
     # requests come minutes apart; 5 minutes matches what the `anthropic` provider asks for.
-    'CLAUDE_CODE_PROMPT_CACHE_TTL': '5m',
+    'CLAUDE_CODE_PROMPT_CACHE_TTL': f'{PROMPT_CACHE_TTL_MINUTES}m',
     # Never switch to another model or a non-streaming request behind the model's back.
     'CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK': '1',
     'CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK': '1',
@@ -217,8 +219,8 @@ class _Tool(BaseModel):
     name: str
     description: str = ''
     input_schema: dict[str, JsonValue]
-    # Claude Code offers function tools over MCP, which has no strict mode, so a request for one is refused rather than
-    # run without it.
+    # Claude Code offers function tools over MCP, which has no strict mode. `ClaudeAgentModel` leaves `strict` out; a
+    # request from another model that sets it is refused rather than run without it.
     strict: Literal[False] | None = None
 
 

@@ -2556,7 +2556,12 @@ def test_database_from_before_folder_trust_keeps_its_settings_and_trusts_nothing
     store = SettingsStore(path)
     assert store.workspace_trust(tmp_path) is None
     store.set_workspace_trust(tmp_path, trusted=True)
+    assert not store.deferred_plugins('chat')
+    store.defer_plugin('chat', 'greeter')
     reopened = SettingsStore(path)
+    assert reopened.deferred_plugins('chat') == {'greeter'}
+    reopened.delete_plugin('greeter')
+    assert not store.deferred_plugins('chat')
     assert reopened.workspace_trust(tmp_path) is True
     assert reopened.overrides() == {'model': 'test'}
     with closing(sqlite3.connect(path)) as connection:
@@ -2572,10 +2577,10 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     previous = store.overrides()
     assert previous == {'display.thinking': False}
     assert store.load().input_bindings == InputBindings()
-    assert store.load().busy_delivery == 'after-turn'
+    assert store.load().busy_delivery == 'next-checkpoint', 'busy prompts steer by default'
     assert store.load().question_placement == 'picker'
     assert store.load().keyboard_labels == 'neutral', 'a store saved before input settings existed loads'
-    store.set('input.busy_delivery', 'next-checkpoint')
+    store.set('input.busy_delivery', 'after-turn')
     store.set('input.questions', 'composer')
     store.set('input.keyboard_labels', 'mac')
     store.set('input.question_submit', 'answer')
@@ -2583,7 +2588,7 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     reopened = SettingsStore(store.path)
     assert reopened.load().keyboard_labels == 'mac'
     assert reopened.load().question_submit == 'answer'
-    assert reopened.load().busy_delivery == 'next-checkpoint'
+    assert reopened.load().busy_delivery == 'after-turn', 'a saved after-turn outlives the new default'
     assert reopened.load().question_placement == 'composer'
     assert reopened.load().input_bindings == InputBindings(
         send='ctrl-s', steer='alt-enter', newline='shift-enter', question='f2', queue='f4'

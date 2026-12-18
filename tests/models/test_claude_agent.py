@@ -14,6 +14,7 @@ import logging
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from pathlib import Path
 
 import anyio
@@ -62,6 +63,7 @@ with try_import() as imports_successful:
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.models.claude_agent import ClaudeAgentModel, ClaudeAgentModelSettings
+    from pydantic_ai.profiles.anthropic import AnthropicModelProfile
     from pydantic_ai.providers import _claude_agent_sessions
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
@@ -96,7 +98,8 @@ def test_infer_model():
     model = infer_model('claude-agent:claude-sonnet-5-5')
     assert isinstance(model, ClaudeAgentModel)
     assert model.system == 'claude-agent'
-    assert model.provider is not None and model.provider.canonical_system == 'anthropic'
+    assert model.canonical_system == 'claude-agent'
+    assert model.compatible_systems == frozenset({'anthropic'})
     profile = model.profile
     assert (
         profile.get('supports_cache'),
@@ -227,7 +230,6 @@ async def test_tool_calls_continue_the_same_session():
                 timestamp=IsDatetime(),
                 provider_name='claude-agent',
                 provider_url='https://claude-agent.invalid',
-                canonical_system='anthropic',
                 provider_details={'finish_reason': 'tool_use'},
                 provider_response_id='msg_fake',
                 finish_reason='tool_call',
@@ -258,7 +260,6 @@ async def test_tool_calls_continue_the_same_session():
                 timestamp=IsDatetime(),
                 provider_name='claude-agent',
                 provider_url='https://claude-agent.invalid',
-                canonical_system='anthropic',
                 provider_details={'finish_reason': 'end_turn'},
                 provider_response_id='msg_fake',
                 finish_reason='stop',
@@ -490,7 +491,6 @@ async def test_native_output_is_the_json_of_claude_codes_structured_output_tool(
                 timestamp=IsDatetime(),
                 provider_name='claude-agent',
                 provider_url='https://claude-agent.invalid',
-                canonical_system='anthropic',
                 provider_response_id='msg_fake',
                 provider_details={'finish_reason': 'end_turn'},
                 finish_reason='stop',
@@ -1311,6 +1311,19 @@ async def test_anthropic_settings_claude_code_doesnt_send_are_reported():
     )
 
 
+async def test_cache_retention_matches_claude_code_launch(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv('CLAUDE_CODE_PROMPT_CACHE_TTL', '1h')
+    model, fake = claude_agent(FakeResponse([text('Hi.')]))
+    settings = AnthropicModelSettings(anthropic_cache='1h')
+    await Agent(model, model_settings=settings).run('Hello')
+
+    assert fake.sessions[0].options.env['CLAUDE_CODE_PROMPT_CACHE_TTL'] == '5m'
+    assert model.resolve_cache_retention(None) == timedelta(minutes=5)
+    assert model.resolve_cache_retention({'cache': False}) == timedelta(minutes=5)
+    assert model.resolve_cache_retention({'cache': '1h'}) == timedelta(minutes=5)
+    assert model.resolve_cache_retention(settings) == timedelta(minutes=5)
+
+
 async def test_tuning_settings_are_ignored_silently():
     """Claude Code always caches, and drops tuning knobs like `anthropic_cache_messages` without changing a guarantee."""
     model, _ = claude_agent(FakeResponse([text('Hi.')]))
@@ -1339,9 +1352,39 @@ async def test_a_setting_claude_code_would_drop_raises(settings: AnthropicModelS
     assert fake.sessions == []
 
 
-async def test_a_strict_tool_is_refused():
-    """Function tools reach Claude Code over MCP, which has no strict mode, so a strict one isn't run without it."""
-    model, fake = claude_agent()
+async def test_a_strict_tool_runs_with_its_arguments_validated():
+    """Function tools reach Claude Code over MCP, which has no strict mode, so `strict` is left out, as on other models
+    without it, and Pydantic AI still validates the arguments."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'double', {'x': 'two'})], stop_reason='tool_use'),
+        FakeResponse([tool_use('toolu_2', 'double', {'x': 2})], stop_reason='tool_use'),
+        FakeResponse([text('4.')]),
+    )
+    agent = Agent(model)
+
+    @agent.tool_plain(strict=True)
+    def double(x: int) -> int:
+        return x * 2
+
+    result = await agent.run('Double 2.')
+
+    assert result.output == '4.'
+    [session] = fake.sessions
+    # The first call's invalid argument comes back as the call's error result, in the same session.
+    assert [item['isError'] for item in session.tool_results] == [True, False]
+
+
+async def test_the_transport_refuses_a_strict_tool():
+    """Even from an `AnthropicModel` that sends `strict`: Claude Code would run the tool without it."""
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = AnthropicModel(
+        'claude-sonnet-5-5',
+        provider=provider,
+        profile=AnthropicModelProfile(anthropic_supports_strict_tool_definition=True),
+        settings={'max_retries': 0},
+    )
     agent = Agent(model)
 
     @agent.tool_plain(strict=True)

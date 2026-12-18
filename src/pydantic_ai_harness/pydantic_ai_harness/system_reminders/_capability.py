@@ -42,7 +42,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import is_parent_message, user_prompt_text
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import request_step_usage_limits
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_ignored, warn_default_changed
 from pydantic_ai_harness.system_reminders._events import ReminderFiredEvent
 
@@ -119,9 +119,9 @@ class GeneratedReminderPart(
 ):
     """A reminder a model generated, as a `SystemReminders` firing enqueues it.
 
-    Data on the user channel in a `<generated_reminder model="...">` tag, as the model wrote it, behind a note in the
-    application's voice saying what it is and that the reminder model wrote it, not the user or the application.
-    Find them in history by this type.
+    Data on the user channel in a `<pyai:data kind="system_reminders.generated_reminder" model="...">` frame, as the
+    model wrote it, behind a note in the application's voice saying what it is and that the reminder model wrote it, not
+    the user or the application. Find them in history by this type.
     """
 
     model: str
@@ -137,9 +137,9 @@ class GeneratedReminder:
     """Reminder text a model generated, which `SystemReminders` never sends in system voice.
 
     `LLMReminder` returns one. `SystemReminders` sends it as a lasting `GeneratedReminderPart`: `text` as data on the
-    user channel in a `<generated_reminder>` tag, behind a note saying a reminder model wrote it. A plain `str` a
-    dynamic reminder returns is operator text, sent in system voice as written, so this is a distinct type rather
-    than a `str`: string operations can't drop its provenance and promote it.
+    user channel in a `<pyai:data kind="system_reminders.generated_reminder">` frame, behind a note saying a reminder
+    model wrote it. A plain `str` a dynamic reminder returns is operator text, sent in system voice as written, so this
+    is a distinct type rather than a `str`: string operations can't drop its provenance and promote it.
     """
 
     text: str
@@ -735,7 +735,7 @@ class LLMReminder(Generic[AgentDepsT]):
                 transcript,
                 conversation_id=ctx.conversation_id,
                 usage=ctx.usage,
-                usage_limits=reserved_usage_limits(ctx.usage_limits),
+                usage_limits=ctx.usage_limits,
                 capabilities=parent_instrumentation(ctx),
             )
         text = result.output.strip()
@@ -759,7 +759,7 @@ def _model_label(model: Model | KnownModelName | str) -> str:
 
 def _request_reserved_for_parent(ctx: RunContext[AgentDepsT]) -> bool:
     """Whether a nested request would spend the request already approved for the parent."""
-    limits = reserved_usage_limits(ctx.usage_limits)
+    limits = request_step_usage_limits(ctx)
     return limits is not None and limits.request_limit is not None and ctx.usage.requests >= limits.request_limit
 
 

@@ -23,7 +23,15 @@ from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability, Capability, NativeTool, ProcessHistory, WrapModelRequestHandler
+from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    NativeTool,
+    ProcessHistory,
+    RaiseContentFilterError,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord, InMemoryConversationStore
 from pydantic_ai.durable_exec import JSON_CODEC
@@ -150,7 +158,7 @@ with try_import() as otel_sdk_installed:
 with try_import() as starlette_import_successful:
     from starlette.exceptions import HTTPException
     from starlette.requests import Request
-    from starlette.responses import StreamingResponse
+    from starlette.responses import Response, StreamingResponse
 
     from pydantic_ai.ui import DEFAULT_ALLOWED_CONTENT_TYPES, NativeEvent
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter, VercelAIEventStream
@@ -191,6 +199,7 @@ with try_import() as starlette_import_successful:
     from pydantic_ai.ui.vercel_ai.response_types import (
         BaseChunk,
         DataChunk,
+        DoneChunk,
         ErrorChunk,
         FileChunk,
         SourceDocumentChunk,
@@ -3888,6 +3897,77 @@ async def test_run_stream_error_closes_open_text():
     )
 
 
+@pytest.mark.parametrize(
+    'chunks, raised, expected_types',
+    [
+        ([''], False, ['start', 'start-step', 'text-start', 'text-end', 'finish-step', 'finish', '[DONE]']),
+        (
+            [{0: DeltaThinkingPart(content='I should refuse.')}],
+            False,
+            [
+                'start',
+                'start-step',
+                'reasoning-start',
+                'reasoning-delta',
+                'reasoning-end',
+                'finish-step',
+                'finish',
+                '[DONE]',
+            ],
+        ),
+        (
+            ['I cannot help with that.'],
+            True,
+            ['start', 'start-step', 'text-start', 'text-delta', 'text-end', 'finish-step', 'finish', '[DONE]'],
+        ),
+    ],
+    ids=['empty', 'thinking-only', 'text-with-raise-capability'],
+)
+async def test_run_stream_content_filter_error_finishes_with_content_filter(
+    chunks: list[str | dict[int, DeltaThinkingPart]], raised: bool, expected_types: list[str]
+):
+    """A `ContentFilterError` finishes as `content-filter` with no `error` chunk, whatever raised it.
+
+    The agent loop raises it for a refusal with no text, and `RaiseContentFilterError` for one with text.
+
+    Not a VCR test: no provider recording yields these refusals on demand, so each is synthesized with a
+    `FunctionModel` and a capability that marks the response `content_filter`.
+    """
+
+    @dataclass
+    class MarkContentFilter(AbstractCapability[None]):
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            return replace(response, finish_reason='content_filter')
+
+    async def refuse(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaThinkingPart]]:
+        for chunk in chunks:
+            yield chunk
+
+    capabilities: list[AbstractCapability[None]] = [MarkContentFilter()]
+    if raised:
+        capabilities.insert(0, RaiseContentFilterError())
+    agent = Agent(model=FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=capabilities)
+    request = SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    adapter = VercelAIAdapter(agent, request, sdk_version=6)
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+    ]
+
+    event_types = [e if isinstance(e, str) else e['type'] for e in events]
+    # No `error` chunk, and an open reasoning part closes before `finish`.
+    assert event_types == expected_types
+    finish = next(e for e in events if not isinstance(e, str) and e['type'] == 'finish')
+    assert finish['finishReason'] == 'content-filter'
+
+
 async def test_run_stream_error_closes_open_thinking():
     """A mid-stream `UsageLimitExceeded` while a thinking part is open must emit `reasoning-end` before `error`."""
 
@@ -5540,6 +5620,144 @@ async def test_run_stream_with_explicit_deferred_tool_results():
     )
 
 
+def _hello_request() -> SubmitMessage:
+    return SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+
+
+async def test_run_stream_infers_agent_name_from_caller():
+    """The name comes from the caller's variable, not from the adapter's own frames, where the agent is `self.agent`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
+
+    chunks = [chunk async for chunk in adapter.run_stream()]
+
+    assert isinstance(chunks[-1], DoneChunk)
+    assert served.name == 'served'
+
+
+async def test_run_stream_native_infers_agent_name_from_caller():
+    """`run_stream_native` names the agent after the caller's variable. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
+
+    events = [event async for event in adapter.run_stream_native()]
+
+    assert isinstance(events[-1], AgentRunResultEvent)
+    assert served.name == 'served'
+
+
+async def test_dispatch_request_infers_agent_name_from_caller():
+    """`dispatch_request` names the agent after the caller's variable, never after its own `agent` parameter. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    body = _hello_request().model_dump_json().encode('utf-8')
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=served)
+
+    assert isinstance(response, StreamingResponse)
+    assert served.name == 'served'
+
+
+async def test_run_stream_infer_name_false_leaves_agent_unnamed():
+    """`infer_name=False` leaves the agent unnamed. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
+
+    chunks = [chunk async for chunk in adapter.run_stream(infer_name=False)]
+
+    assert isinstance(chunks[-1], DoneChunk)
+    assert served.name is None
+
+
+class _OverridingAdapter(VercelAIAdapter[Any, Any]):
+    """Overrides the entry points the way a third-party adapter does, holding the agent as a local called `agent`."""
+
+    def run_stream(self, **kwargs: Any) -> AsyncIterator[BaseChunk]:
+        agent = self.agent
+        assert agent.name is None
+        return super().run_stream(**kwargs)
+
+    @classmethod
+    async def dispatch_request(cls, request: Request, *, agent: AbstractAgent[Any, Any], **kwargs: Any) -> Response:
+        return await super().dispatch_request(request, agent=agent, **kwargs)
+
+
+def _starlette_hello_request() -> Request:
+    body = _hello_request().model_dump_json().encode('utf-8')
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    return Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+
+async def test_run_stream_override_does_not_name_agent_after_its_own_local():
+    """A subclass's `run_stream` that calls `super()` is skipped: the name comes from its caller, or stays unset. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    chunks = [chunk async for chunk in _OverridingAdapter(agent=served, run_input=_hello_request()).run_stream()]
+    assert isinstance(chunks[-1], DoneChunk)
+    assert served.name == 'served'
+
+    unheld = [Agent(model=TestModel())]
+    chunks = [chunk async for chunk in _OverridingAdapter(agent=unheld[0], run_input=_hello_request()).run_stream()]
+    assert isinstance(chunks[-1], DoneChunk)
+    assert unheld[0].name is None
+
+
+class _UnrelatedOwner:
+    @classmethod
+    async def start(cls, adapter: VercelAIAdapter[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
+    async def start_instance(self, adapter: VercelAIAdapter[Any, Any], method_local: Agent[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
+
+async def test_run_stream_does_not_skip_an_unrelated_callers_frame():
+    """A caller whose first parameter is not this adapter or its class is not skipped: a classmethod or function leaves the agent unnamed, and an instance method of another object names it from its own frame. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+
+    async def start(request: object, *, adapter: VercelAIAdapter[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
+    served = Agent(model=TestModel())
+    await start(None, adapter=VercelAIAdapter(agent=served, run_input=_hello_request()))
+    assert served.name is None
+
+    owned = Agent(model=TestModel())
+    await _UnrelatedOwner.start(VercelAIAdapter(agent=owned, run_input=_hello_request()))
+    assert owned.name is None
+
+    held = Agent(model=TestModel())
+    await _UnrelatedOwner().start_instance(VercelAIAdapter(agent=held, run_input=_hello_request()), held)
+    assert held.name == 'method_local'
+
+
+async def test_dispatch_request_override_does_not_name_agent_after_its_parameter():
+    """A subclass's `dispatch_request` that calls `super()` is skipped: the name comes from its caller, or stays unset. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    response = await _OverridingAdapter.dispatch_request(_starlette_hello_request(), agent=served)
+    assert isinstance(response, StreamingResponse)
+    assert served.name == 'served'
+
+    unheld = [Agent(model=TestModel())]
+    response = await _OverridingAdapter.dispatch_request(_starlette_hello_request(), agent=unheld[0])
+    assert isinstance(response, StreamingResponse)
+    assert unheld[0].name is None
+
+
 @pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
 async def test_adapter_dispatch_request_user_id_comes_from_the_server_only():
     seen: list[str | None] = []
@@ -5684,6 +5902,34 @@ async def test_adapter_dispatch_request_returns_422_for_malformed_uploaded_file(
     assert response.status_code == 422
     assert response.media_type == 'application/json'
     assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
+
+
+@pytest.mark.parametrize('url', ['data:image/png;base64,abc', 'data:image/png,abc', 'https://example.com/a.png'])
+async def test_adapter_dispatch_request_returns_422_for_undecodable_assistant_file(url: str):
+    """An assistant file part whose URL isn't a decodable base64 data URI is answered with 422, not a 500 (#15939)."""
+    agent = Agent(model=TestModel())
+    request = SubmitMessage(
+        id='foo',
+        messages=[
+            UIMessage(
+                id='bar', role='assistant', parts=[FileUIPart(media_type='image/png', url=url), TextUIPart(text='hi')]
+            ),
+        ],
+    )
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': request.model_dump_json().encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert {error['type'] for error in json.loads(bytes(response.body))} == {'invalid_client_file'}
 
 
 async def test_adapter_dispatch_request_cancellation_token():
@@ -14688,6 +14934,26 @@ def test_tool_availability_delta_treats_blank_tool_call_id_as_absent(tool_call_i
     ]
 
 
+def test_records_after_a_user_prompt_load_back_after_it():
+    """A load and a reveal recorded behind a user prompt, as after an in-request compaction (#17183), keep their place.
+
+    Loaded ahead of the prompt instead, the next request would send them in another order than the server's history.
+    """
+    request = ModelRequest(
+        parts=[
+            UserPromptPart(content='Question 1'),
+            CapabilityLoadDeltaPart(loaded=['refunds']),
+            ToolAvailabilityDeltaPart(tools_added=['refund_status']),
+        ]
+    )
+
+    [loaded] = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages([request]))
+
+    assert [type(part).__name__ for part in loaded.parts] == snapshot(
+        ['UserPromptPart', 'CapabilityLoadDeltaPart', 'ToolAvailabilityDeltaPart']
+    )
+
+
 @pytest.mark.parametrize(
     'added, expected_added',
     [
@@ -15394,6 +15660,58 @@ async def test_server_message_history_follow_up(client_sends: str):
 
     assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?'])
     assert conversation_view(stored) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?', 'text: ok'])
+
+
+async def test_server_message_history_mixed_server_and_frontend_continuation_does_not_warn():
+    """`addToolOutput` for a frontend tool resends the server tool's result with it, which the history already holds."""
+    requests: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(messages)
+        last = messages[-1].parts[-1]
+        if isinstance(last, UserPromptPart) and last.content == 'pick a file':
+            yield {
+                0: DeltaToolCall(name='lookup', json_args='{}', tool_call_id='srv-1'),
+                1: DeltaToolCall(name='pick_file', json_args='{}', tool_call_id='front-1'),
+            }
+        else:
+            yield 'ok'
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        toolsets=[ExternalToolset([ToolDefinition(name='pick_file')])],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'server value'
+
+    prompt = UIMessage(id='u1', role='user', parts=[TextUIPart(text='pick a file')])
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[prompt]), None)
+    answered = UIMessage(
+        id='a1',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(tool_name='lookup', tool_call_id='srv-1', input={}, output='server value'),
+            DynamicToolOutputAvailablePart(tool_name='pick_file', tool_call_id='front-1', input={}, output='a.txt'),
+        ],
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await _server_history_turn(agent, SubmitMessage(id='chat', messages=[prompt, answered]), stored)
+
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: pick a file',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
+        ]
+    )
 
 
 async def test_client_held_history_drops_provider_part_state():
@@ -16144,6 +16462,79 @@ async def test_conversation_store_regenerate_branches():
     )
     record = await store.read_record('chat')
     assert record is not None and len(record.branches) == 1
+
+
+def _submit_from_entry(messages: list[UIMessage], entry_id: str) -> SubmitMessage:
+    """A submit whose body names, as `pydanticAiEntryId`, the last stored entry the client was told about."""
+    return SubmitMessage.model_validate({'id': 'chat', 'messages': messages, 'pydanticAiEntryId': entry_id})
+
+
+def _regenerate_from_entry(messages: list[UIMessage], entry_id: str) -> RegenerateMessage:
+    """A regenerate of the last reply whose body names, as `pydanticAiEntryId`, the last stored entry the client was told about."""
+    return RegenerateMessage.model_validate(
+        {'trigger': 'regenerate-message', 'id': 'chat', 'messages': messages, 'pydanticAiEntryId': entry_id}
+    )
+
+
+@pytest.mark.parametrize('trigger', ['submit', 'regenerate'])
+async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_moved_on_from(trigger: str):
+    """A request naming the last stored entry the client was told about runs only while that entry is the conversation's last.
+
+    Tab A and tab B show the same conversation. Tab B edits the second prompt, which branches the stored
+    conversation, so tab A's next turn would follow tab B's edit, which tab A doesn't show.
+
+    Not a VCR test: the rejection happens before any model request, against an in-memory store.
+    """
+    agent, requests, _ = server_history_agent()
+    store = InMemoryConversationStore()
+    await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[_HI]))
+    both_tabs = _saved_entry_ids(
+        await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[_HI, _OK, _AND_NOW]))
+    )[-1]
+    tab_b = await _stored_turn(agent, store, _submit_from_entry([_HI, _OK, _EDITED], both_tabs))
+    edited = await store.load('chat')
+    assert edited is not None
+    sent = len(requests)
+
+    third = UIMessage(id='u3', role='user', parts=[TextUIPart(text='third')])
+    if trigger == 'submit':
+        tab_a_turn = _submit_from_entry([_HI, _OK, _AND_NOW, _OK, third], both_tabs)
+    else:
+        tab_a_turn = _regenerate_from_entry([_HI, _OK, _AND_NOW, _OK], both_tabs)
+    tab_a = await _stored_turn(agent, store, tab_a_turn)
+
+    assert len(requests) == sent
+    [error] = [chunk for chunk in tab_a if isinstance(chunk, ErrorChunk)]
+    assert error.error_text == snapshot(
+        'The stored conversation has changed since the client last saw it, say on another branch or in another tab, so this request did not run. Reload the conversation from the server and try again.'
+    )
+    assert await store.load('chat') == edited
+    # Tab B is on the stored conversation's last entry, so its turn runs.
+    tab_b_entry = _saved_entry_ids(tab_b)[-1]
+    if trigger == 'submit':
+        await _stored_turn(agent, store, _submit_from_entry([_HI, _OK, _EDITED, _OK, third], tab_b_entry))
+        assert conversation_view(requests[-1]) == snapshot(
+            ['user-prompt: hi', 'text: ok', 'user-prompt: edited', 'text: ok', 'user-prompt: third']
+        )
+    else:
+        await _stored_turn(agent, store, _regenerate_from_entry([_HI, _OK, _EDITED, _OK], tab_b_entry))
+        assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: edited'])
+
+
+async def test_conversation_store_rejects_an_entry_id_for_a_conversation_it_has_not_stored():
+    """A request naming a stored entry of a conversation the store has no record of, say a deleted one, doesn't run.
+
+    Not a VCR test: the rejection happens before any model request, against an in-memory store.
+    """
+    agent, requests, _ = server_history_agent()
+    store = InMemoryConversationStore()
+
+    chunks = await _stored_turn(agent, store, _submit_from_entry([_HI], 'an-entry-of-a-deleted-conversation'))
+
+    assert requests == []
+    [error] = [chunk for chunk in chunks if isinstance(chunk, ErrorChunk)]
+    assert error.error_text.startswith('The stored conversation has changed since the client last saw it')
+    assert await store.load('chat') is None
 
 
 def _keep_last_two(messages: list[ModelMessage]) -> list[ModelMessage]:

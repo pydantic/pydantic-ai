@@ -273,6 +273,9 @@ def replay_blocks(
                 }
                 frames.append(('user', [search_result]))
                 frames.append(('assistant', []))
+            case 'text' if 'citations' in block:
+                # A citation's encrypted index belongs to the original search, which we replay as text.
+                frames[-1][1].append({key: value for key, value in block.items() if key != 'citations'})
             case _:
                 frames[-1][1].append(block)
     yield from (frame for frame in frames if frame[1])

@@ -16,6 +16,7 @@ def claude_agent_model_profile(model_name: str) -> ModelProfile:
     travel beside the tool results, since the live MCP bridge only carries text and images.
 
     Native (JSON schema) output is turned on for every model: Claude Code answers it with its `StructuredOutput` tool.
+    Function tools reach Claude Code over MCP, which has no strict mode, so a tool's `strict` isn't sent.
 
     Claude Code turns thinking off with its own `--thinking disabled` flag, including on the models whose API takes
     `{'type': 'between_tools'}` for that instead.
@@ -37,6 +38,9 @@ def claude_agent_model_profile(model_name: str) -> ModelProfile:
             supports_forced_tool_choice_with_thinking=False,
             # Claude Code takes the schema as a flag when it starts, and whatever model it runs can follow it.
             supports_json_schema_output=True,
+            # Function tools reach Claude Code as tools of an in-process MCP server, and MCP tool definitions have no
+            # strict mode, so `strict` is left out and Pydantic AI validates the arguments, as on other models without it.
+            anthropic_supports_strict_tool_definition=False,
             # Claude Code's automatic compaction is turned off, and it exposes no on-demand compaction to a client.
             supports_compaction_on_demand=False,
             # Claude Code's own `WebSearch` tool serves web search; its other server-side tools aren't exposed.

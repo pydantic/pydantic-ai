@@ -182,7 +182,7 @@ class DurabilityEngineSpec:
     still had running, such as [`ctx.in_flight`][pydantic_ai.tools.RunContext.in_flight] work, is cancelled rather
     than kept running across the wait, which
     [`RunDurability.keeps_tasks_across_waits`][pydantic_ai.tools.RunDurability.keeps_tasks_across_waits] reports.
-    Set on AWS Lambda, Absurd and pgtask.
+    Set on AWS Lambda, Absurd, pgtask and Hatchet.
     """
 
     def __post_init__(self) -> None:

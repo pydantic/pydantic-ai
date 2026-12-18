@@ -325,6 +325,10 @@ When `PYTEST_COLLECT_BUDGET_SECONDS` is set (on the same CI leg and events), a t
   - An object in a cycle that's still referenced when its test ends, such as one a module-scoped fixture holds, is collected after the last test if it's dropped later. It's reported on stderr as `Leaked by a test, and dropped after it ended`, without failing anything or naming a test. Until then it keeps whatever it holds, so close resources explicitly in higher-scoped fixtures.
   - A leak finalized in an `xfail` test's teardown is reported as `xfail`, not as an error.
 
+## Restarting from any point
+
+`tests/restart_replay.py` checks the [message history invariant](../pydantic_ai_slim/pydantic_ai/AGENTS.md#message-history-invariant-restart-from-any-point) for what a restart rebuilds from `message_history`; state kept beside the history in a `ConversationStore` isn't covered yet. To check it, add a `Scenario` for the feature to `SCENARIOS` in `tests/test_restart_replay.py`, or call `assert_restart_reproduces_every_request` from the feature's own tests. It restarts a fresh agent from every boundary of a reference conversation and checks each restart sends the request the original run sent there; its module docstring lists the cut points. A scenario that fails on main is a strict `xfail` linked to the issue tracking the fix.
+
 ## Property tests
 
 `tests/history_strategies.py` draws message histories with Hypothesis. `tests/history_invariants.py` holds the checkers: plain functions that return a stable code for each violation. `tests/test_history_properties.py` runs the properties, and `tests/test_history_invariants.py` holds the falsifiers.

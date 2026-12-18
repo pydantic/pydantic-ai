@@ -206,6 +206,15 @@ from pydantic_ai_harness import CodeMode
 CodeMode(tools=lambda ctx, td: td.with_native is None)
 ```
 
+`CodeMode` can itself be an [on-demand
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/), with
+`CodeMode(defer_loading=True)`. Until the model loads it, its wrapper is skipped: the
+agent's tools are offered and called directly, and `run_code` isn't offered. On the request after
+the load, the tools move behind `run_code`, which moves the cached prefix once. A subclass that
+overrides `get_wrapper_toolset` applies its wrapper before the load instead, and so does a realtime
+session on a model that keeps its opening tools. See [Wrapper
+toolsets](https://pydantic.dev/docs/ai/capabilities/on-demand/#wrapper-toolsets).
+
 ### Metadata-based selection
 
 Metadata lets the decision travel with a shared toolset: its author tags tools safe to call from
@@ -267,6 +276,8 @@ When a nested tool returns a [`ToolReturn`](https://pydantic.dev/docs/ai/tools-t
 
 A nested tool that raises [`ToolFailed`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#tool-failed) the snippet doesn't catch ends `run_code` with a failed tool result instead of a retry, as for a direct call, and doesn't spend `run_code`'s retries. The result is the tool's message, after any printed output and followed by a summary of the other nested calls, if the snippet made any. A hook on the nested tool receives the tool's exception; the `ToolFailed` that `run_code` raises is a new one carrying the extra text, with the tool's exception as its `__cause__`, so a hook around `run_code` that needs a `ToolFailed` subclass's attributes walks the `__cause__` chain one step further than for a direct call. An uncaught nested `ModelRetry` is still a retry.
 
+A nested tool that raises [`ToolBlocked`](https://pydantic.dev/docs/ai/harness/guardrails/#tool-calls) from a tool guardrail ends the run with it, as for a direct call, even if the snippet catches it. The snippet sees only a short error naming the tool, and any further call it makes fails.
+
 Printed output over 10 MiB makes `run_code` return a model retry.
 
 ### Resource limits
@@ -315,7 +326,7 @@ In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, 
 or pgtask workflow, or a workflow of a
 [custom engine](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/) that doesn't
 declare `replays_orchestrator_code`, `CodeMode` disables `max_duration_seconds`, even an explicit
-override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
+override (which warns once per engine per process that it's ignored), because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render
 Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns
 as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, suspension, and recursion caps still apply,
 but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's
@@ -380,6 +391,14 @@ A `sequential=True` tool renders as `async def` and is awaited like every other 
 every mode: when the code calls it, after the calls started before it finish and before any later
 call starts. Its result and any error arrive at the `await`, which is a second pause for the host, so
 each sequential call uses two entries from `max_suspensions`.
+
+A call the code doesn't `await` still runs (in `'sequential'` mode, only if it's a `sequential=True`
+tool's call, or once the code calls a `sequential=True` tool or awaits another call), but the code only
+gets an unresolved future for it. Once the code finishes, Code Mode stops any such call still running,
+and the `run_code` output lists the calls whose results never reached the code, with what each
+returned, or that it was stopped and may already have applied its change, so the model doesn't repeat
+them. A call left unawaited before the code awaits another call isn't listed, because that `await`
+settles it too.
 
 Durable engines that record nested calls as steps number them as they start, so if a tool or a hook
 such as `before_tool_execute` awaits before its step starts, concurrent calls can start steps in a
@@ -459,8 +478,9 @@ Memory is shared by the session.
 Limitations:
 
 - Side effects from code that already ran can't be undone.
-- With a parallel `InputGuardrail`, nested calls and host module calls
-  from eager statements wait for its verdict, so a blocked prompt runs no tool or module function.
+- With a parallel `InputGuardrail`, eager execution starts once the guard allows the prompt, so a
+  blocked prompt runs none of the snippet: no statement, mount write, `os_access` call, tool or
+  module function, and no REPL state is saved.
 - If the model later requests `restart: true`, some work may run again.
 - If the model changes an earlier line while streaming, `CodeMode` resets the REPL and asks it to
   resend the code.
@@ -776,7 +796,7 @@ agent = Agent(
 ```
 
 Follow the [Pydantic AI Temporal
-guide](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/) to call the plain
+guide](https://pydantic.dev/docs/ai/harness/temporal/) to call the plain
 agent from a workflow and register its activities with `PydanticAIPlugin` and either
 `__pydantic_ai_agents__` or `AgentPlugin`.
 
@@ -971,6 +991,8 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(), RecordSni
 ```
 
 `run_code` calls recorded before `CodeMode` declared this kind load as plain `ToolCallPart`s; `ToolCallPart.narrow_type(part, tool_kind='code_mode.run_code')` promotes one.
+
+A hook on a tool the code calls can read the cell it runs inside with `running_cell(ctx)` (from `pydantic_ai_harness.code_mode`): the `run_code` call's `tool_call_id`, the `code` run so far (with `eager=True`, only the statements the model has written yet), and the cell's `tool_calls` and `tool_returns` so far. It returns `None` outside a cell, including for the calls of another agent run that a cell's call started, such as a delegate's. A call `speculate` launches early sees the cell's code as streamed so far, and only itself among its calls.
 
 ## Filesystem and OS access
 

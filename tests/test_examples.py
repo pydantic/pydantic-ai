@@ -89,6 +89,8 @@ from pydantic_ai.realtime.codec import (
     ToolCall,
     ToolResult,
 )
+from pydantic_ai.transcription import TranscriptionModel, infer_transcription_model
+from pydantic_ai.transcription.test import TestTranscriptionModel
 
 from .conftest import TestEnv, legacy_retry_prompt_part, try_import
 from .docs_model_aliases import resolve_model_aliases, restore_model_aliases
@@ -168,6 +170,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'cdp-browser.md',
         'compaction.md',
         'computer-use.md',
+        'dbos.md',
         'deny-unanswered.md',
         'detect-loops.md',
         'firecrawl-search.md',
@@ -177,10 +180,12 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'peers.md',
         'permissions.md',
         'plan-mode.md',
+        'prefect.md',
         'report-remaining-budget.md',
         'report-tool-errors.md',
         'skills.md',
         'smart-search.md',
+        'temporal.md',
         'timers.md',
         'tool-budgets.md',
         'wrap-up-at-limits.md',
@@ -629,6 +634,7 @@ def test_docs_examples(
     mocker.patch('pydantic_ai.agent.models.infer_model', side_effect=mock_infer_model)
     mocker.patch('pydantic_ai.embeddings.infer_embedding_model', side_effect=mock_infer_embedding_model)
     mocker.patch('pydantic_ai.images.infer_image_generation_model', side_effect=mock_infer_image_generation_model)
+    mocker.patch('pydantic_ai.transcription.infer_transcription_model', side_effect=mock_infer_transcription_model)
     mocker.patch('pydantic_ai._utils.group_by_temporal', side_effect=mock_group_by_temporal)
     mocker.patch.object(BatchModelRequests, '__post_init__', fast_batching)
     mocker.patch.object(MockPrintFunction, '__call__', mock_print)
@@ -710,6 +716,7 @@ def test_docs_examples(
     env.set('VOYAGE_API_KEY', 'testing')
     env.set('XAI_API_KEY', 'testing')
     env.set('ELEVENLABS_API_KEY', 'testing')
+    env.set('DEEPGRAM_API_KEY', 'testing')
     env.set('TAVILY_API_KEY', 'testing')
     env.set('EXA_API_KEY', 'testing')
     env.set('ZAI_API_KEY', 'testing')
@@ -2367,6 +2374,19 @@ def mock_infer_embedding_model(model: EmbeddingModel | str) -> EmbeddingModel:
     }
     dimensions = dimensions_map.get(model_name, 8)
     return TestEmbeddingModel(model_name, provider_name=provider_name, dimensions=dimensions)
+
+
+def mock_infer_transcription_model(model: TranscriptionModel | str) -> TranscriptionModel:
+    """Mock transcription model inference while validating the provider and model name."""
+    if isinstance(model, TranscriptionModel):
+        return model
+
+    actual_model = infer_transcription_model(model)
+    return TestTranscriptionModel(
+        actual_model.model_name,
+        provider_name=actual_model.system,
+        text="Hi, I'd like to book a table for two tonight at seven.",
+    )
 
 
 def mock_infer_image_generation_model(model: ImageGenerationModel | str) -> ImageGenerationModel:
