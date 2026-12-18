@@ -47,9 +47,9 @@ class PathPolicyWorkspace(WrapperWorkspace):
     no file, so it can show where a link to a denied path leads.
 
     While any pattern is set, [`run`][pydantic_ai.workspaces.Workspace.run] raises `PermissionError`, since a
-    command can read and change any file its process can, so the harness `Shell` tools are left out. This
-    restricts the workspace API; it is not isolation. It doesn't cover `ctx.workspace.backend`, which skips every
-    wrapper, workspaces built for other agents such as a `SubAgents` delegation with its own working directory,
+    command can read and change any file its process can, so the harness `Shell` and `ComputerUse` tools are left
+    out. This restricts the workspace API; it is not isolation. It doesn't cover `ctx.workspace.backend`, which skips
+    every wrapper, workspaces built for other agents such as a `SubAgents` delegation with its own working directory,
     or symlinks on a backend that can neither resolve paths nor run commands, where
     [`realpath`][pydantic_ai.workspaces.Workspace.realpath] only normalizes the text.
     """
@@ -157,8 +157,10 @@ class PathPolicyWorkspace(WrapperWorkspace):
         with self._span('remove', content={'file.path': resolved}):
             locations = await self._locations(resolved)
             self._check(locations, write=True)
-            for suffix, is_dir, _ in await self._tree(resolved):
+            for suffix, is_dir, targets in await self._tree(resolved):
                 self._check([_child(location, suffix) for location in locations], write=True, is_dir=is_dir)
+                # As for a link removed on its own, where a link under the directory leads is checked too.
+                self._check(targets, write=True, is_dir=is_dir)
             await self.wrapped.remove(resolved)
 
     async def move(self, src: str, dst: str) -> None:
@@ -195,12 +197,13 @@ class PathPolicyWorkspace(WrapperWorkspace):
         self._check(source_locations, write=write_source, is_dir=source_is_dir)
         self._check(destination_locations, write=True, is_dir=source_is_dir)
         if source_is_dir:
-            for suffix, is_dir, target in await self._tree(source):
+            for suffix, is_dir, targets in await self._tree(source):
                 self._check(
                     [_child(location, suffix) for location in source_locations], write=write_source, is_dir=is_dir
                 )
-                # A backend without its own copy reads what a symlink leads to, so the target must be readable too.
-                self._check([target], is_dir=is_dir)
+                # A backend without its own copy reads what a symlink leads to, so the target must be readable too,
+                # and as for a link moved on its own, a move checks it as a change.
+                self._check(targets, write=write_source, is_dir=is_dir)
                 self._check([_child(location, suffix) for location in destination_locations], write=True, is_dir=is_dir)
         return source, destination
 
@@ -230,30 +233,40 @@ class PathPolicyWorkspace(WrapperWorkspace):
         """The path relative to the working directory as written and as it resolves, with `/` separators."""
         root = await self.working_dir()
         real, real_root = await self.wrapped.realpath(resolved), await self.wrapped.realpath(root)
-        locations = [self._relative(resolved, root), self._relative(real, real_root)]
-        return list(dict.fromkeys(locations))
+        return list(dict.fromkeys([*self._relative(resolved, root), *self._relative(real, real_root)]))
 
-    def _relative(self, location: str, root: str) -> str:
+    def _relative(self, location: str, root: str) -> list[str]:
+        """The spellings of `location` to check: relative to `root` when it's under it, else absolute.
+
+        On a case-insensitive filesystem (macOS by default) `/Users/me/Project/secrets` is `/Users/me/project/secrets`,
+        and `realpath` doesn't fix the case, so a path under `root` ignoring case is also checked relative to it. Every
+        spelling must pass, so on a case-sensitive filesystem the extra one can only refuse more.
+        """
         paths = self.paths
         if is_within(paths.normcase(location), paths.normcase(root), sep=paths.sep):
-            relative = paths.relpath(location, root)
+            spellings = [paths.relpath(location, root)]
         else:
             # Kept absolute, leading `/` or drive included, so patterns for the working directory miss it.
-            relative = location
-        return relative.replace(paths.sep, '/')
+            spellings = [location]
+            parts, root_parts = location.split(paths.sep), root.rstrip(paths.sep).split(paths.sep)
+            if len(parts) >= len(root_parts) and all(
+                part.casefold() == root_part.casefold() for part, root_part in zip(parts, root_parts)
+            ):
+                spellings.append(paths.sep.join(parts[len(root_parts) :]) or '.')
+        return [spelling.replace(paths.sep, '/') for spelling in spellings]
 
-    async def _tree(self, directory: str) -> list[tuple[str, bool, str]]:
+    async def _tree(self, directory: str) -> list[tuple[str, bool, list[str]]]:
         """Every path under `directory`: relative to it, whether it is a directory, and where it leads.
 
-        Where it leads is relative to the working directory, as `_locations` gives it. A link to a directory at the top
-        is walked, as `_is_dir` explains; one below it is listed but not followed, as removing, moving or copying the
-        tree treats it as a link. Reads the wrapped workspace, so paths this policy hides are included.
+        Where it leads is relative to the working directory, in the spellings `_locations` gives. A link to a directory
+        at the top is walked, as `_is_dir` explains; one below it is listed but not followed, as removing, moving or
+        copying the tree treats it as a link. Reads the wrapped workspace, so paths this policy hides are included.
         """
         if not await self._is_dir(directory):
             return []
         paths = self.paths
         real_root = await self.wrapped.realpath(await self.working_dir())
-        found: list[tuple[str, bool, str]] = []
+        found: list[tuple[str, bool, list[str]]] = []
         pending = [(directory, await self.wrapped.realpath(directory), '')]
         while pending:
             current, real_current, prefix = pending.pop()

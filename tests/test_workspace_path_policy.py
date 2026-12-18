@@ -204,6 +204,17 @@ async def test_moving_or_copying_a_directory_checks_every_path_under_it(root: Pa
     with pytest.raises(PermissionError, match='denied by pattern'):
         await hides_secrets.move('docs', 'docs2')
     assert not (root / 'docs2').exists()
+    with pytest.raises(PermissionError, match='denied by pattern'):
+        await hides_secrets.remove('docs')
+    assert (root / 'docs' / 'key-link').is_symlink()
+    with pytest.raises(WorkspaceReadOnlyError, match='read-only'):
+        await _policy(root, read_only_patterns=('secrets',)).remove('docs')
+    (root / 'docs' / 'key-link').unlink()
+    (root / 'docs' / 'lib-link').symlink_to(root / 'vendor' / 'lib.py')
+    with pytest.raises(WorkspaceReadOnlyError, match='read-only'):
+        await _policy(root, read_only_patterns=('vendor',)).move('docs', 'docs2')
+    assert (root / 'docs' / 'lib-link').is_symlink()
+    await _policy(root, read_only_patterns=('vendor',)).copy('docs', 'docs2')
     await hides_secrets.remove('docs')
 
     read_only_target = _policy(root, read_only_patterns=('backup/pkg/*.py',))
@@ -315,3 +326,18 @@ async def test_a_directory_spelled_in_another_case_is_still_walked() -> None:
         await workspace.remove('CONFIG')
     with pytest.raises(PermissionError, match=r"'CONFIG/secrets\.yaml' is denied"):
         await workspace.copy('CONFIG', 'out')
+
+
+@posix_only
+async def test_the_working_directory_spelled_in_another_case_is_still_checked(root: Path) -> None:
+    """On a case-insensitive filesystem, as macOS has by default, `REPO/secrets` is `repo/secrets`."""
+    workspace = _policy(root, denied_patterns=('secrets',), read_only_patterns=('vendor',))
+    other_case = root.parent / root.name.upper()
+
+    with pytest.raises(PermissionError, match='denied by pattern'):
+        await workspace.read_bytes(str(other_case / 'secrets' / 'key.pem'))
+    with pytest.raises(PermissionError, match='denied by pattern'):
+        await workspace.read_bytes(f'../{other_case.name}/secrets/key.pem')
+    with pytest.raises(WorkspaceReadOnlyError, match='read-only'):
+        await workspace.write_bytes(str(other_case / 'vendor' / 'lib.py'), b'x')
+    assert (root / 'vendor' / 'lib.py').read_text() == 'lib'
