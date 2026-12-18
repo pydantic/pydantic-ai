@@ -80,6 +80,7 @@ from mcp import types as mcp_types
 if TYPE_CHECKING:
     from fastmcp.client.client import CallToolResult
     from fastmcp.server import FastMCP
+    from fastmcp.skills import Skill
 else:
     try:
         from fastmcp.server import FastMCP
@@ -866,7 +867,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """
 
     cache_tools: bool
-    """Whether to cache the list of tools across `get_tools()` calls.
+    """Whether to cache the list of tools, and of skills with `include_skills`, across `get_tools()` calls.
 
     When enabled (default), tools are fetched once and cached until either:
 
@@ -956,6 +957,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     _server_capabilities: ServerCapabilities | None
     _instructions: str | None
     _cached_tools: list[mcp_types.Tool] | None
+    _cached_skills: list[Skill] | None
     _cached_resources: list[Resource] | None
     _cached_prompts: list[Prompt] | None
     _running_count: int
@@ -1219,6 +1221,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self._server_capabilities = None
         self._instructions = None
         self._cached_tools = None
+        self._cached_skills = None
         self._cached_resources = None
         self._cached_prompts = None
         self._running_count = 0
@@ -1444,6 +1447,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def _invalidate_tools_cache(self) -> None:
         self._tools_cache_generation += 1
         self._cached_tools = None
+        self._cached_skills = None
 
     def _invalidate_resources_cache(self) -> None:
         self._resources_cache_generation += 1
@@ -1594,6 +1598,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     self._session_run_context = None
                     self._calling_run_contexts = None
                     self._cached_tools = None
+                    self._cached_skills = None
                     self._cached_resources = None
                     self._cached_prompts = None
         return None
@@ -1631,6 +1636,16 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 self._cached_tools = tools
             return tools
 
+    async def _list_skills(self) -> list[Skill]:
+        """The skills `load_mcp_skill` offers, cached like the tools: the server sends no notice when they change."""
+        if self.cache_tools and self._cached_skills is not None:
+            return self._cached_skills
+        generation = self._tools_cache_generation
+        skills = await list_skills(self)
+        if self.cache_tools and generation == self._tools_cache_generation:
+            self._cached_skills = skills
+        return skills
+
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         # A kept tool list is built from as it is, without connecting.
         mcp_tools = self._kept_tools if self._kept_tools is not None else await self.list_tools()
@@ -1665,7 +1680,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 ),
                 ctx=ctx,
             )
-        if self.include_skills and (skills := await list_skills(self)):
+        if self.include_skills and (skills := await self._list_skills()):
             if SKILL_TOOL_NAME in tools:
                 raise exceptions.UserError(
                     f'{self.label} has a tool named {SKILL_TOOL_NAME!r}, which `include_skills` also adds. '

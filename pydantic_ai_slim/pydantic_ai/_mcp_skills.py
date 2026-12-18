@@ -161,7 +161,9 @@ async def _entry(toolset: MCPToolset[Any], ctx: RunContext[Any], key: str, path:
         if entry is None:
             raise exceptions.ModelRetry(f"Load the skill first, with `skill` '{key}' and `path` 'SKILL.md'.")
         return entry
-    listed = next((skill for skill in await list_skills(toolset) if skill_key(skill.uri) == key), None)
+    # The list the model was shown names the skill; `get_skill` then fetches the server's current entry for it.
+    skills = await toolset._list_skills()  # pyright: ignore[reportPrivateUsage]
+    listed = next((skill for skill in skills if skill_key(skill.uri) == key), None)
     if listed is None:
         raise exceptions.ModelRetry(f'The server has no skill `{key}` anymore.')
     async with toolset._connected():  # pyright: ignore[reportPrivateUsage]

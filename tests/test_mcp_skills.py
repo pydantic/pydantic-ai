@@ -294,6 +294,26 @@ async def test_skill_md_with_invalid_yaml_is_refused(server: FastMCP, monkeypatc
     )
 
 
+@pytest.mark.parametrize('cache_tools,requests', [(True, 1), (False, 4)])
+async def test_skill_list_is_cached_like_tools(
+    server: FastMCP, monkeypatch: pytest.MonkeyPatch, cache_tools: bool, requests: int
+):
+    """The catalog is fetched once per session with `cache_tools`, so the tool description holds still across steps."""
+    toolset = MCPToolset(server, include_skills=True, cache_tools=cache_tools)
+    list_skills = toolset.client.list_skills
+    sent: list[None] = []
+
+    async def counted_list_skills() -> list[Skill]:
+        sent.append(None)
+        return await list_skills()
+
+    monkeypatch.setattr(toolset.client, 'list_skills', counted_list_skills)
+    calls = ({'skill': 'pdf-processing'}, {'skill': 'pdf-processing', 'path': 'references/FORMS.md'})
+    async with toolset:
+        await Agent(calls_then_text(*calls), toolsets=[toolset]).run('Fill in the form.')
+    assert len(sent) == requests
+
+
 async def test_new_run_reads_files_of_skill_loaded_in_history(server: FastMCP):
     """The loaded entry is kept in the history, so a later run from a serialized history can read the skill's files."""
     toolset = MCPToolset(server, include_skills=True)
