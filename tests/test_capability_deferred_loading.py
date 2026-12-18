@@ -10,7 +10,7 @@ import json
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -57,6 +57,7 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
+    CapabilitySource,
     CompactionPart,
     EnqueuedMessagesEvent,
     InstructionDeltaPart,
@@ -66,6 +67,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     RetryInfo,
+    TextContent,
     TextPart,
     ToolAvailabilityDeltaEvent,
     ToolAvailabilityDeltaPart,
@@ -4524,6 +4526,41 @@ async def test_a_callable_description_is_resolved_once_per_step():
     ]
 
 
+@pytest.mark.parametrize('authority', ['none', 'user'])
+@pytest.mark.parametrize('defer_loading', [True, False])
+async def test_a_group_lowered_with_authority_states_its_members_instructions_only_once_loaded(
+    authority: Literal['none', 'user'], defer_loading: bool
+):
+    """A group lowered with `with_authority()` states its members' instructions at that authority, after its load.
+
+    Without deferral, the control, they're stated from the first request. Not a VCR test: the claim is about what a
+    `FunctionModel` receives on each request, which a recorded provider response can't show.
+    """
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        if defer_loading and len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'w'})])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object](
+        [Capability(id='a', instructions='Note a.'), Capability(id='b', instructions='Note b.')],
+        id='w',
+        defer_loading=defer_loading,
+        description='d',
+    ).with_authority(authority)
+    result = await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
+
+    assert ('Note a.' in seen[0], 'Note b.' in seen[0]) == (not defer_loading, not defer_loading)
+    assert [
+        (part.source.capability_id, part.source.authority, part.content)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart) and isinstance(part.source, CapabilitySource)
+    ] == [('a', authority, 'Note a.'), ('b', authority, 'Note b.')]
+
+
 async def test_deferred_group_holds_back_a_user_member_instructions_until_loaded():
     """A `'user'`-authority member of a deferred group states its instructions only once the group is loaded.
 
@@ -4579,10 +4616,23 @@ async def test_loading_a_deferred_group_states_a_user_member_at_its_own_authorit
     await Agent(FunctionModel(respond), capabilities=[group]).run('hi')
 
     sent, instructions = seen[1]
-    # Framed as the user's data in history, not stated in the application's voice in the instructions.
-    assert "from the user: the application attached it on the user's behalf" in repr(sent)
-    assert '<capability_instructions>' in repr(sent)
-    assert 'USER-MEMBER-INSTRUCTION' in repr(sent)
+    # Framed as the user's data in history, not stated in the application's voice in the instructions. Read from the
+    # parts' own text, as `repr` escapes the apostrophe in "user's" now that the frame tag carries double quotes.
+    texts: list[str] = []
+    for message in sent:
+        for part in message.parts:
+            if not isinstance(part, UserPromptPart):
+                continue
+            for item in [part.content] if isinstance(part.content, str) else part.content:
+                if isinstance(item, str):
+                    texts.append(item)
+                else:
+                    assert isinstance(item, TextContent)
+                    texts.append(item.content)
+    text = '\n'.join(texts)
+    assert "from the user: the application attached it on the user's behalf" in text
+    assert '<pyai:data kind="pydantic_ai.capability_instructions">' in text
+    assert 'USER-MEMBER-INSTRUCTION' in text
     assert 'USER-MEMBER-INSTRUCTION' not in (instructions or '')
 
 

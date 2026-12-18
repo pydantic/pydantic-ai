@@ -19,6 +19,7 @@ from pydantic_ai_harness._durable import ToolOperation, raise_retry
 from pydantic_ai_harness._json_api import JsonApiClient, MalformedResponse, recoverable
 from pydantic_ai_harness._output import one_line, truncate_head_within, validated_budget
 from pydantic_ai_harness._typeguards import is_object_list
+from pydantic_ai_harness._warn import warn_argument_renamed
 
 KEENABLE_DEFAULT_MAX_RESULTS = 5
 """Number of results `web_search` returns per query unless configured."""
@@ -165,6 +166,7 @@ class KeenableSearchToolset(FunctionToolset[AgentDepsT]):
         max_page_chars: int,
         id: str | None = None,
         operations: KeenableSearchOperations | None = None,
+        num_results: int | None = None,
     ) -> None:
         """Configure the tools.
 
@@ -182,13 +184,19 @@ class KeenableSearchToolset(FunctionToolset[AgentDepsT]):
                 needs to identify it.
             operations: The durable operations each tool's Keenable request
                 runs through. `None` makes the request directly.
+            num_results: Deprecated name of `max_results`.
 
         Raises:
             ValueError: If a budget is not a positive integer, or
                 `max_results` is above 50.
         """
         super().__init__(id=id)
-        if max_results is None:
+        if num_results is not None:
+            if max_results is not None:
+                raise TypeError('Pass `max_results` only: `num_results` is its deprecated name.')
+            warn_argument_renamed('KeenableSearchToolset', 'num_results', 'max_results')
+            max_results = num_results
+        elif max_results is None:
             max_results = KEENABLE_DEFAULT_MAX_RESULTS
         # `KeenableSearch` validates these at construction, but the toolset is
         # public too, so a direct caller gets the same guarantee. Validated

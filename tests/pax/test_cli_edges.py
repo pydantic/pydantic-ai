@@ -159,7 +159,8 @@ def test_sessions_rejects_ignored_arguments(run_cli: CliRunner, args: list[str])
     result = run_cli(*args)
     assert result.returncode == 2
     assert (
-        '`sessions` takes only `send`, or `prune` with `--database`, and no chat or settings options' in result.stderr
+        '`sessions` takes only `send`, or `prune` or `compact` with `--database`, and no chat or settings options'
+        in result.stderr
     )
 
 
@@ -192,6 +193,57 @@ def test_sessions_prune_deletes_runs_finished_before_the_cutoff(
         result = run_cli('sessions', 'prune', '--older-than', days)
         assert result.returncode == 2
         assert 'DAYS is a whole number of days, from 0 to 36500' in result.stderr
+
+
+@pytest.mark.parametrize('database_at', [None, 'before', 'after'])
+def test_sessions_compact_stores_old_checkpoints_once(
+    run_cli: CliRunner, tmp_path: Path, database_at: Literal['before', 'after'] | None
+) -> None:
+    """Not a VCR test: local CLI and SQLite state, with no provider request to record."""
+    option = ['--database', str(tmp_path / 'custom' / 'config.db')] if database_at else []
+    command = ['sessions', 'compact', *option] if database_at == 'after' else [*option, 'sessions', 'compact']
+    database = (tmp_path / 'custom' if database_at else config_dir()) / 'sessions.db'
+    assert run_cli(*command).stdout == 'No step checkpoints to compact.\n'
+    asyncio.run(SqliteStepStore(database=database).latest_snapshot(run_id='r1'))
+    with closing(sqlite3.connect(database)) as conn, conn:
+        # A checkpoint as Pax saved it before 0.58, with its history inline.
+        conn.execute(
+            'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+            ('r1', 0, '2026-01-01T00:00:00+00:00', '[]'),
+        )
+
+    result = run_cli(*command)
+    assert result.returncode == 0
+    assert result.stdout == (
+        'Step checkpoints compacted: 1. To return the freed space to the disk, close every Pax '
+        f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
+    )
+    with closing(sqlite3.connect(database)) as conn:
+        assert conn.execute('SELECT messages FROM snapshots').fetchall() == [('{"stored_messages": 0}',)]
+
+
+@pytest.mark.parametrize(
+    ('code', 'raised', 'match'),
+    [
+        (sqlite3.SQLITE_BUSY, SystemExit, 'stayed locked by another Pax; run it again'),
+        (sqlite3.SQLITE_IOERR, sqlite3.OperationalError, 'disk I/O error'),
+    ],
+)
+def test_sessions_compact_explains_only_a_locked_database(
+    monkeypatch: pytest.MonkeyPatch, code: int, raised: type[BaseException], match: str
+) -> None:
+    """Not a VCR test: local CLI and SQLite state, with no provider request to record."""
+    asyncio.run(SqliteStepStore(database=config_dir() / 'sessions.db').latest_snapshot(run_id='r1'))
+    error = sqlite3.OperationalError('database is locked' if code == sqlite3.SQLITE_BUSY else 'disk I/O error')
+    error.sqlite_errorcode = code
+
+    async def compact(self: SqliteStepStore) -> int:
+        raise error
+
+    monkeypatch.setattr(SqliteStepStore, 'compact_inline_snapshots', compact)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'sessions', 'compact'])
+    with pytest.raises(raised, match=match):
+        cli.run()
 
 
 def test_cli_startup_interrupt(tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
