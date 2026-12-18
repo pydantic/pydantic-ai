@@ -16,6 +16,7 @@ import hashlib
 import posixpath
 import re
 from collections.abc import Sequence
+from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urlsplit
 
@@ -26,6 +27,7 @@ from . import exceptions, messages
 from .tools import RunContext, ToolDefinition
 
 if TYPE_CHECKING:
+    import yaml
     from fastmcp.skills import Skill, SkillResource, SkillsClientExtension
 
     from .mcp import MCPToolset
@@ -243,11 +245,28 @@ def _kept_entry(part: messages.ToolReturnPart) -> Skill | None:
     return Skill.model_validate(cast(dict[str, Any], metadata)[SKILL_TOOL_METADATA_KEY])
 
 
+@cache
+def _frontmatter_loader() -> type[yaml.SafeLoader]:
+    """PyYAML's safe loader, but leaving dates as the strings they're written as.
+
+    An entry's frontmatter is the YAML rendered as JSON, which has no dates, so a server sends `2026-01-15` as a string.
+    """
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        yaml_implicit_resolvers = {
+            first: [(tag, regexp) for tag, regexp in resolvers if tag != 'tag:yaml.org,2002:timestamp']
+            for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+        }
+
+    return Loader
+
+
 def _frontmatter(text: str) -> object:
     import yaml
 
     match = _FRONTMATTER.match(text.removeprefix('\ufeff'))
     try:
-        return yaml.safe_load(match.group(1)) if match else None
+        return yaml.load(match.group(1), Loader=_frontmatter_loader()) if match else None
     except yaml.YAMLError:
         return None  # Never equal to an entry's frontmatter, which is an object.

@@ -1279,6 +1279,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         return self._id if self._id_explicit else None
 
     @property
+    def _chosen_id(self) -> str | None:
+        """The `id` the application chose, leaving out one derived from the server URL, which telemetry masks."""
+        return None if self._telemetry_url_derived_id else self._explicit_id
+
+    @property
     def label(self) -> str:
         if self.id:
             return super().label
@@ -1686,7 +1691,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     f'{self.label} has a tool named {SKILL_TOOL_NAME!r}, which `include_skills` also adds. '
                     'Turn off `include_skills` for this server.'
                 )
-            tools[SKILL_TOOL_NAME] = self.tool_for_tool_def(skill_tool_def(skills, self.id), ctx=ctx)
+            tools[SKILL_TOOL_NAME] = self.tool_for_tool_def(skill_tool_def(skills, self._chosen_id), ctx=ctx)
         return tools
 
     async def get_tool_for_tool_def(

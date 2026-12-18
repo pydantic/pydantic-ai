@@ -27,6 +27,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 
 from ._inline_snapshot import snapshot
 from .conftest import IsStr, try_import
@@ -35,7 +37,7 @@ with try_import() as imports_successful:
     from fastmcp import FastMCP
     from fastmcp.exceptions import McpError
     from fastmcp.server.providers.skills import SkillsDirectoryProvider
-    from fastmcp.skills import Skill
+    from fastmcp.skills import Skill, SkillFrontmatter
     from fastmcp.skills.extension import SkillsExtension
     from mcp.types import BlobResourceContents, TextResourceContents
 
@@ -265,41 +267,66 @@ async def test_reads_a_fastmcp_server_does_not_send(
     assert tool_results(result.all_messages())[1] == expected
 
 
-async def test_skill_md_with_invalid_yaml_is_refused(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
-    """A `SKILL.md` whose frontmatter isn't valid YAML is refused like one that doesn't match its entry.
+DATED_SKILL_MD = SKILL_MD.replace('description:', 'updated: 2026-01-15\ndescription:')
 
-    A unit-level patch: a FastMCP server never lists such a file, so only other servers send one.
+
+@pytest.mark.parametrize(
+    'skill_md,frontmatter,expected',
+    [
+        pytest.param(
+            '---\nname: [\n---\nBody.\n',
+            None,
+            'The `SKILL.md` of `pdf-processing` does not match its entry on the server.',
+            id='invalid-yaml',
+        ),
+        pytest.param(
+            DATED_SKILL_MD,
+            {'name': 'pdf-processing', 'description': 'Fill in PDF forms.', 'updated': '2026-01-15'},
+            DATED_SKILL_MD,
+            id='date-as-string',
+        ),
+    ],
+)
+async def test_skill_md_from_other_servers(
+    server: FastMCP,
+    monkeypatch: pytest.MonkeyPatch,
+    skill_md: str,
+    frontmatter: dict[str, str] | None,
+    expected: str,
+):
+    """Frontmatter that isn't valid YAML is refused, and an unquoted date matches the string the entry renders it as.
+
+    A unit-level patch: a FastMCP server refuses to list either file, so only other servers send one.
     """
-    bad = b'---\nname: [\n---\nBody.\n'
+    content = skill_md.encode()
     toolset = MCPToolset(server, include_skills=True)
     get_skill, read_resource = toolset.client.get_skill, toolset.client.read_resource
 
-    async def get_bad_skill(uri: str) -> Skill:
+    async def get_other_skill(uri: str) -> Skill:
         entry = await get_skill(uri)
         assert isinstance(entry.resources, list)
-        skill_md = entry.resources[0].model_copy(
-            update={'size': len(bad), 'digest': f'sha256:{hashlib.sha256(bad).hexdigest()}'}
+        listed = entry.resources[0].model_copy(
+            update={'size': len(content), 'digest': f'sha256:{hashlib.sha256(content).hexdigest()}'}
         )
-        return entry.model_copy(update={'resources': [skill_md, *entry.resources[1:]]})
+        update: dict[str, Any] = {'resources': [listed, *entry.resources[1:]]}
+        if frontmatter is not None:
+            update['frontmatter'] = SkillFrontmatter.model_validate(frontmatter)
+        return entry.model_copy(update=update)
 
-    async def read_bad_skill_md(uri: str) -> list[BlobResourceContents | TextResourceContents]:
+    async def read_other_skill_md(uri: str) -> list[BlobResourceContents | TextResourceContents]:
         if uri.endswith('SKILL.md'):
-            return [TextResourceContents(uri=uri, text=bad.decode())]
+            return [TextResourceContents(uri=uri, text=skill_md)]
         return await read_resource(uri)  # pragma: no cover
 
-    monkeypatch.setattr(toolset.client, 'get_skill', get_bad_skill)
-    monkeypatch.setattr(toolset.client, 'read_resource', read_bad_skill_md)
+    monkeypatch.setattr(toolset.client, 'get_skill', get_other_skill)
+    monkeypatch.setattr(toolset.client, 'read_resource', read_other_skill_md)
     result = await Agent(calls_then_text({'skill': 'pdf-processing'}), toolsets=[toolset]).run('Go.')
-    assert tool_results(result.all_messages()) == snapshot(
-        ['The `SKILL.md` of `pdf-processing` does not match its entry on the server.']
-    )
+    assert tool_results(result.all_messages()) == [expected]
 
 
 async def test_durable_unit_without_history_can_only_load_skill_md(server: FastMCP):
     """A durable unit's context, like a Temporal activity's, carries no history, so other files get a retry, not a crash."""
     from pydantic_ai.durable_exec import DurableRunContext
-    from pydantic_ai.models.test import TestModel
-    from pydantic_ai.usage import RunUsage
 
     toolset = MCPToolset(server, include_skills=True)
     ctx = RunContext[None](
@@ -348,7 +375,7 @@ async def test_new_run_reads_files_of_skill_loaded_in_history(server: FastMCP):
     assert tool_results(second.new_messages()) == [FORMS_MD]
 
 
-async def test_mcp_capability_with_prefix(server: FastMCP):
+async def test_mcp_capability_with_prefix(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
     """The `MCP` capability passes `include_skills` on, a prefixed `load_mcp_skill` still finds the loaded entry, and `allowed_tools` filters the tool like a server tool."""
     capability = MCP(local=server, include_skills=True, tool_prefix='docs')
     agent = Agent(
@@ -376,6 +403,24 @@ async def test_mcp_capability_with_prefix(server: FastMCP):
     from_url = MCP(url='https://example.com/mcp', local=True, include_skills=True)
     toolset = from_url.get_toolset()
     assert isinstance(toolset, MCPToolset) and toolset.include_skills
+    # An `id` derived from the URL names a durable operation and is masked in telemetry, so the description leaves it out.
+    async with MCPToolset(server, include_skills=True) as served:
+        skills = await served._list_skills()  # pyright: ignore[reportPrivateUsage]
+
+    async def no_tools() -> list[Any]:
+        return []
+
+    async def served_skills() -> list[Skill]:
+        return skills
+
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    for derived in (toolset, MCPToolset('https://example.com/mcp', include_skills=True)):
+        assert derived.id == 'example.com'
+        monkeypatch.setattr(derived, 'list_tools', no_tools)
+        monkeypatch.setattr(derived, '_list_skills', served_skills)
+        tools = await derived.get_tools(ctx)
+        description = tools['load_mcp_skill'].tool_def.description
+        assert description and description.startswith('Load a skill published by an MCP server:')
     assert MCP.from_spec('https://example.com/mcp', include_skills=True).include_skills
 
 
