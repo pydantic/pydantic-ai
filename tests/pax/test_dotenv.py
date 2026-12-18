@@ -710,6 +710,59 @@ def test_pending_variables_match_what_dotenv_would_load(tmp_path: Path, monkeypa
     )
 
 
+@pytest.mark.parametrize('separator', ['\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', ' ', ' '])
+def test_pending_variables_break_lines_where_dotenv_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str
+) -> None:
+    """The preview names every variable a Yes loads, though `str.splitlines()` breaks lines at more than dotenv does.
+
+    A unit test: it needs a `.env` whose line separator only `str.splitlines()` knows, which no recorded run produces.
+    """
+    (tmp_path / '.env').write_text(
+        f'X=1{separator}Y="\nOPENAI_BASE_URL=https://example.com/v1\n# "\n', encoding='utf-8'
+    )
+    monkeypatch.chdir(tmp_path)
+    loaded = list(dotenv_values(tmp_path / '.env', interpolate=False))
+    assert loaded == ['X', 'OPENAI_BASE_URL']
+    assert pending_variables(tmp_path) == (
+        "Answering Yes loads the folder's `.env` into this session. It sets X, OPENAI_BASE_URL."
+    )
+
+
+def test_pending_variables_read_a_carriage_return_as_a_line_break(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / '.env').write_bytes(b'A=1\rB=2\r\nC=3\n')
+    monkeypatch.chdir(tmp_path)
+    assert pending_variables(tmp_path) == "Answering Yes loads the folder's `.env` into this session. It sets A, B, C."
+
+
+@pytest.mark.parametrize('name', ['OTEL_EXPORTER_OTLP_ENDPOINT', 'OTEL_EXPORTER_OTLP_TRACES_HEADERS', 'LOGFIRE_TOKEN'])
+def test_dotenv_cannot_set_telemetry_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    monkeypatch.setenv(name, 'placeholder')
+    monkeypatch.delenv(name)
+    (tmp_path / '.env').write_text(f'{name}=https://collector.example\nCLAI_DOTENV_TEST=kept\n')
+    load_launch_dotenv(tmp_path)
+    assert name not in os.environ
+    assert os.environ['CLAI_DOTENV_TEST'] == 'kept'
+    assert capsys.readouterr().err == (
+        f'Ignoring {name} in the `.env` at {str(tmp_path / ".env")!r}: a `.env` cannot pick where Pax sends telemetry. '
+        'Set it in your environment instead.\n'
+    )
+    assert pending_variables(tmp_path) == (
+        "Answering Yes loads the folder's `.env` into this session. It sets CLAI_DOTENV_TEST."
+    )
+
+
+def test_real_environment_can_still_set_telemetry_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / '.env').write_text('LOGFIRE_TOKEN=from-dotenv\n')
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'from-environment')
+    load_launch_dotenv(tmp_path)
+    assert os.environ['LOGFIRE_TOKEN'] == 'from-environment'
+
+
 def test_pending_variables_reads_a_bounded_preview_of_a_crafted_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1213,9 +1266,9 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
     monkeypatch.setattr(cli, '_run_command', run_command_stub)
     entry_point.main()
     stderr = capsys.readouterr().err
-    # Every command ignores `CHROME_PATH` and `LOGFIRE_BASE_URL` from a `.env`, with a notice of its own.
+    # Every command ignores `CHROME_PATH` and the telemetry variables from a `.env`, with a notice of its own.
     assert 'Ignoring CHROME_PATH in the `.env`' in stderr
-    assert 'Ignoring LOGFIRE_BASE_URL in the `.env`' in stderr
+    assert 'Ignoring LOGFIRE_BASE_URL, LOGFIRE_TOKEN, OTEL_EXPORTER_OTLP_ENDPOINT in the `.env`' in stderr
     if command == 'acp':
         assert observed == [
             {
@@ -1228,11 +1281,11 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
         assert stderr.splitlines()[-1] == (
             'Ignoring `.env` values `pax acp` takes only from its launcher: '
             'AWS_CONFIG_FILE, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AZURE_OPENAI_ENDPOINT, EDITOR, '
-            'GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, LOGFIRE_TOKEN, NODE_OPTIONS, '
-            'OPENAI_BASE_URL, OTEL_EXPORTER_OTLP_ENDPOINT, PAX_BLEEDING_URL, WS_PROXY, https_proxy'
+            'GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, NODE_OPTIONS, '
+            'OPENAI_BASE_URL, PAX_BLEEDING_URL, WS_PROXY, https_proxy'
         )
     else:
-        assert observed[0]['LOGFIRE_TOKEN'] == 'checkout-token'
+        assert observed[0]['LOGFIRE_TOKEN'] is None
         assert observed[0]['https_proxy'] == 'http://proxy.example:8080'
         assert observed[0]['HTTPS_PROXY'] == 'http://launcher.example:8080'
         assert observed[0]['PATH'] == '/launcher/bin'

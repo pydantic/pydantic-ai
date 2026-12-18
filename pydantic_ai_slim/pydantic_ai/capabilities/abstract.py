@@ -1217,11 +1217,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         native compaction's request don't get the settings yet
         ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)).
 
-        Any agent run started inside the run, such as a capability's summary or review, or a run a history processor
-        or output validator starts, is asked about too, after the capabilities of the runs it was started in, so check
-        `model` before adding a credential that only one provider should see. A run a tool or an output function
-        starts, such as a sub-agent it delegates or hands off to, isn't asked about by the enclosing run's
-        capabilities, whichever toolset runs it: it may send its requests to another model or provider, so a
+        Any agent run started by the run's own steps and hooks, such as a capability's summary or review, or a run a
+        history processor or output validator starts, is asked about too, after the capabilities of the runs it was
+        started in, so check `model` before adding a credential that only one provider should see. A run a tool or an
+        output function starts, such as a sub-agent it delegates or hands off to, isn't asked about by the enclosing
+        run's capabilities, whichever toolset runs it, and neither is a run the application starts in its own code
+        around the run: inside an open `agent.iter()` or `agent.run_stream()` block, in a task created there, or
+        after the run. Such a run may send its requests to another model or provider, so a
         sub-agent that should get the same settings is passed them explicitly, with its own capability or
         `model_settings`. `model` is the model the request is handed to: a
         [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent

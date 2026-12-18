@@ -769,6 +769,8 @@ from pydantic_ai.settings import ModelSettings
 
 # In practice, a secret store the worker can reach.
 GATEWAY_KEYS = {'acme': 'key-for-acme'}
+# The models served through the gateway, the only ones that should see its key.
+GATEWAY_MODELS = {'gpt-5'}
 
 
 @dataclass
@@ -782,6 +784,8 @@ class TenantCredentials(AbstractCapability[Tenant]):
     async def resolve_model_settings(
         self, ctx: ModelResolutionContext[Tenant], *, model: Model
     ) -> ModelSettings | None:
+        if model.model_name not in GATEWAY_MODELS:
+            return None
         key = GATEWAY_KEYS[ctx.deps.name]
         return {'extra_headers': {'Authorization': f'Bearer {key}'}}
 
@@ -791,7 +795,7 @@ agent = Agent('{{ openai:medium }}', deps_type=Tenant, capabilities=[TenantCrede
 
 The result is merged over the request's settings: `extra_headers` header by header, with header names matched in any case, and other keys replaced. Every capability is asked, in order, and a later one wins a conflict. The settings aren't added to [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], and aren't recorded on spans.
 
-Any agent run started inside the run, such as a capability's summary or review, or a run a history processor or output validator starts, is asked about by the capabilities of the run it was started in too, before its own agent's, so it gets the same settings. A run a tool or an output function starts, such as a sub-agent it delegates or hands off to, isn't, whichever toolset runs it, as it may send its requests to another model or provider: a sub-agent that should get the same settings is passed them explicitly, with its own capability or `model_settings`. Check `model` before adding a credential that only one provider should see. `model` is the model the request is handed to: a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent to each of its models it tries, in order, until one serves the request, so it can't scope a credential to one of them.
+Any agent run started by the run's own steps and hooks, such as a capability's summary or review, or a run a history processor or output validator starts, is asked about by the capabilities of the run it was started in too, before its own agent's, so it gets the same settings. A run a tool or an output function starts, such as a sub-agent it delegates or hands off to, isn't, whichever toolset runs it, and neither is a run your application starts in its own code around the run: inside an open `agent.iter()` or `agent.run_stream()` block, in a task created there, or after the run, as they may send their requests to another model or provider: a sub-agent that should get the same settings is passed them explicitly, with its own capability or `model_settings`. Check `model` before adding a credential that only one provider should see. `model` is the model the request is handed to: a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent to each of its models it tries, in order, until one serves the request, so it can't scope a credential to one of them.
 
 ## Wrapping the model
 

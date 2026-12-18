@@ -7,7 +7,9 @@ the request goes out with, which `request_capture` reads off the wire, not about
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -295,3 +297,73 @@ async def test_a_sub_agent_run_from_any_toolset_or_output_function_is_not_asked_
 
     assert (await agent.run('go', deps='acme')).output == 'approved'
     assert sub_sent == [{'extra_headers': {'X-Agent': 'sub'}}] * 2
+
+
+async def test_a_run_the_application_starts_in_the_callers_block_is_not_asked_about_by_the_outer_run() -> None:
+    """The caller's block of `iter()` or `run_stream()` is not a step of the run, so its credential stays out.
+
+    That holds for a run started in the block, in a task created there that runs after the outer run ended, and in a
+    later sibling run opened from the same task.
+    """
+    other_sent: list[ModelSettings | None] = []
+    other = _settings_recording_agent('other', other_sent)
+    outer_sent: list[ModelSettings | None] = []
+
+    def outer_reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        outer_sent.append(info.model_settings)
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def outer_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        outer_sent.append(info.model_settings)
+        yield 'done'
+
+    agent = Agent(
+        FunctionModel(outer_reply, stream_function=outer_stream, model_name='outer'),
+        deps_type=str,
+        capabilities=[TenantCredentials()],
+    )
+    expected: ModelSettings = {'extra_headers': {'X-Agent': 'other'}}
+
+    gate = asyncio.Event()
+
+    async def later() -> None:
+        await gate.wait()
+        await other.run('in a task created in the block')
+
+    async with agent.run_stream('go', deps='acme') as result:
+        await other.run('in the block')
+        task = asyncio.create_task(later())
+        await result.get_output()
+    assert other_sent == [expected]
+    gate.set()
+    await task
+    assert other_sent == [expected] * 2
+
+    async with agent.iter('go', deps='acme') as run_a, other.iter('sibling') as run_b:
+        async for _ in run_b:
+            pass
+        async for _ in run_a:
+            pass
+    async with agent.iter('go', deps='acme') as run_c:
+        await other.run('between steps')
+        async for _ in run_c:
+            pass
+    assert other_sent == [expected] * 4
+    assert outer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}'}}] * 3
+
+
+async def test_a_run_started_by_a_hook_of_the_run_is_still_asked_about_by_it_after_the_callers_block_ran() -> None:
+    """A step's hooks are inside the run even while the caller's block, which is not, holds the same run's context."""
+    reviewer_sent: list[ModelSettings | None] = []
+    reviews: list[str] = []
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='outer'),
+        deps_type=str,
+        capabilities=[TenantCredentials(), Reviews(_settings_recording_agent('reviewer', reviewer_sent), reviews)],
+    )
+
+    async with agent.iter('go', deps='acme') as run:
+        async for _ in run:
+            pass
+    assert reviews == ['approved']
+    assert reviewer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'reviewer'}}]

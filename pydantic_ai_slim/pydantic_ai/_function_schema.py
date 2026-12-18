@@ -350,7 +350,8 @@ def function_schema(
         attribute_docstrings: Whether a field's attribute docstring becomes its description in the JSON schema.
         resets_file_url_force_download: Whether the validators reset the `force_download` of each `FileUrl` in the
             arguments to `False`, at any depth, as `sanitize_messages` does. On by default, for a function tool's
-            arguments, which the model chooses; other callers whose files should keep it pass `False`.
+            arguments and an output function's, which the model chooses; other callers whose files should keep it pass
+            `False`.
 
     Returns:
         A `FunctionSchema` instance.
@@ -547,14 +548,19 @@ def _schema_validator(
     schema_validator = cast(SchemaValidator, validator)
     if not resets_file_url_force_download:
         return schema_validator
+    return resetting_file_url_force_download(schema_validator)
+
+
+def resetting_file_url_force_download(validator: SchemaValidator) -> SchemaValidator:
+    """`validator`, validating with `_validating_tool_args` set, so a `FileUrl` the model chose has its `force_download` reset."""
     # `_ToolArgsValidator` is only compatible with `SchemaValidatorProt`, its `validate_python` and `validate_json`,
     # which are all that tool validation calls.
-    return cast(SchemaValidator, _ToolArgsValidator(schema_validator))
+    return cast(SchemaValidator, _ToolArgsValidator(validator))
 
 
 @dataclass(frozen=True)
 class _ToolArgsValidator:
-    """A function tool's arguments validator, which validates with `_validating_tool_args` set.
+    """A validator for what the model chose, such as a tool's arguments, which validates with `_validating_tool_args` set.
 
     So each `FileUrl` in the arguments, which the model chose, has its `force_download` reset. A `ContextVar` set
     around the call rather than a schema of our own: a model or dataclass in the arguments validates with the
