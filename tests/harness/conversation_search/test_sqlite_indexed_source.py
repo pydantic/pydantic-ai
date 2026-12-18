@@ -862,6 +862,42 @@ class TestStoredMessages:
         assert 'the shared WALRUS' in await _search(_toolset(store), 'walrus')
         assert _rows(database, indexed) == [(2,)]
 
+    async def test_messages_pruned_while_loading_words_are_read_from_the_loaded_snapshots(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Another process pruning a run's messages between reading its snapshots and its words fails no search."""
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the CRANE original')], minute=1)
+        assert 'the CRANE original' in await _search(_toolset(store), 'crane')
+        # Rendered again from the stored keys, so the words are read from the store, not kept from decoding the keys.
+        await _write(database, "UPDATE conversation_search_runs SET format_version = 'other'")
+        original = _fts._StoredRecords.words  # pyright: ignore[reportPrivateUsage]
+        pruned: list[bool] = []
+
+        def words(
+            records: _fts._StoredRecords,  # pyright: ignore[reportPrivateUsage]
+            conn: sqlite3.Connection,
+            shas: Sequence[str],
+        ) -> dict[str, list[str]]:
+            if not pruned:
+                pruned.append(True)
+                # Another process prunes the run's snapshots, which releases their messages.
+                other = sqlite3.connect(database)
+                with other:
+                    other.execute("DELETE FROM snapshots WHERE run_id = 'r1'")
+                other.close()
+                assert _rows(database, 'SELECT COUNT(*) FROM snapshot_messages') == [(0,)]
+            return original(records, conn, shas)
+
+        monkeypatch.setattr(_fts._StoredRecords, 'words', words)  # pyright: ignore[reportPrivateUsage]
+
+        # The run is indexed as loaded; its window no longer matches the pruned run, so it is dropped.
+        assert 'No matches' in await _search(_toolset(SqliteStepStore(database=database)), 'crane')
+        assert pruned == [True]
+        assert 'No matches' in await _search(_toolset(SqliteStepStore(database=database)), 'crane')
+        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_messages WHERE run_id = 'r1'") == [(0,)]
+
 
 def _delta(
     database: Path, run_id: str, step_index: int, base_step: int, prefix_len: int, *, whole: bool = False
