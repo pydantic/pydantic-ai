@@ -979,6 +979,20 @@ async def test_a_path_outside_the_working_directory_is_outside_the_workspace(aut
 
 
 @posix_only
+async def test_a_deprecated_path_authority_entry_for_the_working_directory_names_only_it(authority_root: Path) -> None:
+    root = authority_root
+    uploads = root.parent / 'uploads'
+    # An inner wrapper brings a path outside the working directory into the workspace.
+    inner = _authority_workspace(root, authority={str(uploads): 'operator'})
+    with pytest.warns(PydanticAIDeprecationWarning, match='path_authority'):
+        legacy = AuthorityWorkspace(inner, authority='none', path_authority={'.': 'operator'})
+
+    assert legacy.authority == 'none'
+    assert await legacy.authority_of('AGENTS.md') == 'operator'
+    assert await legacy.authority_of(str(uploads / 'caps')) == 'none'
+
+
+@posix_only
 async def test_the_longest_matching_path_wins(authority_root: Path) -> None:
     root = authority_root
     ws = _authority_workspace(root, authority={'vendor': 'none', 'vendor/ours': 'user'})

@@ -325,10 +325,10 @@ def test_local_workspace_path_authority_is_deprecated(tmp_path: Path) -> None:
     assert deprecated.path_authority is None
     with pytest.raises(UserError, match='not both an `authority` mapping'):
         LocalWorkspace(root, authority={'.': 'none'}, path_authority={'trusted': 'operator'})
-    # A `path_authority` entry for the working directory itself keeps the lower level: `'.'` also covers every path no
-    # entry names, so the entry can't raise paths outside the working directory that `authority` covered.
+    # A `path_authority` entry for the working directory keeps naming only it, as `'./'`.
     with pytest.warns(PydanticAIDeprecationWarning):
-        assert LocalWorkspace(root, authority='none', path_authority={'.': 'operator'}).authority == {'.': 'none'}
+        legacy = LocalWorkspace(root, authority='none', path_authority={'.': 'operator'})
+    assert legacy.authority == {'.': 'none', './': 'operator'}
 
 
 class _InstructedWorkspace(LocalWorkspace[object]):

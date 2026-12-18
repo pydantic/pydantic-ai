@@ -53,9 +53,9 @@ def with_path_authority(
 ) -> Authority | dict[str, Authority]:
     """`authority` with the deprecated `path_authority` of `owner` merged in as one mapping, warning if it's passed.
 
-    Every key of `path_authority` keeps its level, and `authority` becomes `'.'`. When `path_authority` names `'.'` too,
-    the lower of the two is kept: `'.'` is also the level of every path no entry covers, so taking the entry would raise
-    paths outside the working directory that `authority` used to cover. Raises `UserError` when `authority`
+    Every key of `path_authority` keeps its level, and `authority` becomes `'.'`. A `'.'` key in `path_authority` was an
+    ordinary path, the working directory, so it becomes `'./'`, which names the same directory without being the special
+    `'.'` key: `authority` stays the level of the paths no entry covers, as before. Raises `UserError` when `authority`
     is a mapping already. `stacklevel` counts from the caller of this function, as `warnings.warn` does.
     """
     if path_authority is None:
@@ -72,7 +72,8 @@ def with_path_authority(
         PydanticAIDeprecationWarning,
         stacklevel=stacklevel + 1,
     )
-    return merge_path_authority([('.', authority), *path_authority.items()])
+    paths = [('./' if path == '.' else path, level) for path, level in path_authority.items()]
+    return merge_path_authority([('.', authority), *paths])
 
 
 def is_within(path: str, directory: str, *, sep: str = '/') -> bool:
