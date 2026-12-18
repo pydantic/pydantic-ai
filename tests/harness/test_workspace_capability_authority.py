@@ -52,6 +52,8 @@ def test_constructor_and_spec_take_authority(name: str) -> None:
     for function in (capability.__init__, *explicit_spec):
         parameters = inspect.signature(function).parameters
         assert {'authority', 'path_authority'} <= parameters.keys(), function
+        # The spec schema is built from this annotation, so a mapping must be one it accepts.
+        assert 'Mapping[str, Authority]' in str(parameters['authority'].annotation), function
 
 
 @pytest.mark.parametrize('name', CAPABILITIES)

@@ -123,7 +123,7 @@ class BedrockAgentCoreSandbox(AbstractCapability[AgentDepsT]):
         session_timeout: int = DEFAULT_SESSION_TIMEOUT,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
-        authority: Authority = 'operator',
+        authority: Authority | Mapping[str, Authority] = 'operator',
         path_authority: Mapping[str, Authority] | None = None,
     ) -> BedrockAgentCoreSandbox[Any]:
         """Build from an agent spec, naming the fields a spec can express.
