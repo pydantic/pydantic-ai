@@ -1107,7 +1107,8 @@ async def test_hook_unload_deactivates_once(when: str) -> None:
 
     @hooks.on.before_model_request
     async def before(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
-        if when != 'retry' and ctx.run_step == 2:
+        # Only as the second request is first prepared: a retry prepares it again.
+        if ctx.run_step == 2 and len(script.seen) == 1:
             ctx.unload_capability('refunds')
         return request_context
 
@@ -1116,7 +1117,6 @@ async def test_hook_unload_deactivates_once(when: str) -> None:
         ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
         if when == 'retry' and len(script.seen) == 2:
-            ctx.unload_capability('refunds')
             raise RetryModelRequest()
         return response
 
@@ -1128,7 +1128,7 @@ async def test_hook_unload_deactivates_once(when: str) -> None:
     else:
         await agent.run('hi')
         assert len(script.seen) == (3 if when == 'retry' else 2)
-    assert events == [('activate', 1), ('deactivate', 2 if when == 'retry' else 1)]
+    assert events == [('activate', 1), ('deactivate', 1)]
 
 
 async def test_hooks_and_model_settings_stop_applying_with_the_unload() -> None:
