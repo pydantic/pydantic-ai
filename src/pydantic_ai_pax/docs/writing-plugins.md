@@ -153,11 +153,11 @@ background naming, a rename in the `/resume` browser, or `host.sessions.rename` 
 conversation. `reason` is `title`, `new`, `resume`, or `fork`. For a fork, `fork_kind` is `full` when it
 kept the complete history or `truncated` when it kept a proper prefix; it is `None` for every other reason.
 Explicit new, resume, and fork operations fire even when the conversation ID and title stay unchanged.
-Repeated publication of an unchanged ID and title is suppressed.
+Only repeated title publication for an unchanged ID and title is suppressed.
 `title` is `None` until the first prompt is saved. A startup `--resume SESSION-ID`, a `--continue`
 that finds a session, `--session-id`, or `--fork-session` is applied before plugins load, so `on_session_start` already sees that
 conversation in `host.conversation`, and `SessionStart.conversation_chosen` says so; a session
-picked from the `--resume` browser arrives as this event. The event fires once per change,
+picked from the `--resume` browser arrives as this event. The event fires once per explicit operation or title change,
 never for a background `/fork`, and a name from background naming waits until no turn or
 command is running.
 
@@ -1261,9 +1261,10 @@ directory in this one instead, as confirming it in the `/resume` browser does: t
 in this directory, and the saved conversation keeps its original one. A conversation
 still running in another process is not taken over: the newest unarchived copy Pax made to
 continue it that no other process runs is resumed, else a new copy, and the notice says which.
-When the conversation or its title changed, every loaded plugin, the caller included, then
-receives `on_conversation_changed`; when the ID changed, the status row starts afresh.
-Resuming the conversation already held only shows its history again. An in-memory
+After every explicit resume, every loaded plugin, the caller included, receives
+`on_conversation_changed` with `reason='resume'`, even when the ID and title stayed unchanged.
+When the ID changed, the status row starts afresh. Resuming the conversation already held shows its history again
+and publishes that explicit resume event. An in-memory
 `Transcript` has nothing saved, so its `resume` raises `LookupError`.
 
 A captured `!command` runs locally or in the conversation's `/workspace` sandbox. It appends a

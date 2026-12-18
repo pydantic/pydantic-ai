@@ -301,7 +301,7 @@ class Conversation(Protocol):
         it. `allow_other_directory=True` continues a conversation saved in another directory in this one
         instead, as confirming it in the `/resume` browser does. A conversation still running in another
         process is not taken over: a fork of it is resumed, and the notice says so.
-        `on_conversation_changed` follows when the conversation or its title changed.
+        `on_conversation_changed` follows every explicit resume, including when the ID and title stay unchanged.
         """
         ...
 
@@ -1984,7 +1984,7 @@ class Plugin(Generic[SettingsT, DepsT]):
         """The turn finished."""
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
-        """The shell switched conversations, or the current one got a new title."""
+        """The shell changed conversation state, or the current one got a title; `event.reason` says which."""
 
     async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
         """A saved conversation was deleted, or a new conversation claimed an explicit unused ID."""
