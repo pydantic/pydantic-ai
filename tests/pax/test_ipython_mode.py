@@ -705,7 +705,9 @@ class TestIPythonCodeModeBehavior:
             await shell.close('exit')
 
     @pytest.mark.parametrize('workspace', ['read-only', 'path-policy'])
-    async def test_read_only_workspace_refuses_ipython_backend(self, tmp_path: Path, workspace: str) -> None:
+    async def test_a_workspace_that_refuses_commands_refuses_ipython_backend(
+        self, tmp_path: Path, workspace: str
+    ) -> None:
         script = _ScriptedRunner({'go': ['1 + 1']})
         # The kernel could read the files a path policy hides.
         plugin = (
