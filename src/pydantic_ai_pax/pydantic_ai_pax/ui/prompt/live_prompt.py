@@ -521,6 +521,10 @@ class LivePrompt:
                 self.feed(key, data)
         self.paint()
 
+    def _closes_on_escape(self) -> bool:
+        """Whether history search or shown suggestions take the next Esc before the turn does."""
+        return self.buffer.search is not None or bool(self._completions)
+
     def _interrupts_turn(self, key: str) -> bool:
         """Whether `key` (Ctrl+C or Esc) now cancels the running turn, with no edit or open overlay to take it first.
 
@@ -528,7 +532,7 @@ class LivePrompt:
         """
         return (
             self.interrupts.active
-            and not (key == 'escape' and (self.buffer.search is not None or self._completions))
+            and not (key == 'escape' and self._closes_on_escape())
             and self._editing is None
             and self.calibration.test is None
             and not self.delivery.active
@@ -1246,6 +1250,10 @@ class LivePrompt:
             # Esc stops the edit rather than interrupting, so the edit's keys replace the Esc hint.
             keys = self.working_keys()
             candidates = [[elapsed, *keys], keys, [stop_editing]]
+        elif self._closes_on_escape():
+            # Esc closes the search or suggestions first, so the Esc hint waits until they close.
+            keys = self.working_keys()
+            candidates = [[elapsed, *keys], keys]
         else:
             # Esc, unlike Ctrl+C, never counts toward the double press that quits.
             candidates = [[elapsed, interrupt]]

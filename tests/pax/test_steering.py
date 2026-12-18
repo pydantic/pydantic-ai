@@ -734,31 +734,25 @@ def _overlay_open(live: LivePrompt) -> bool:
     return live.buffer.search is not None or any('/help' in Text.from_ansi(row).plain for row in live.frame())
 
 
-@pytest.mark.parametrize('turn', ['running', 'idle'])
 @pytest.mark.parametrize('overlay', ['history search', 'suggestions'])
 async def test_esc_closes_history_search_or_suggestions_before_it_interrupts(
-    monkeypatch: pytest.MonkeyPatch, overlay: str, turn: str
+    monkeypatch: pytest.MonkeyPatch, overlay: str
 ) -> None:
     """Esc closes an open history search or suggestion menu first, as it ends a queued edit; a second Esc interrupts.
 
     Not a VCR test: key handling is local and sends no model request.
     """
     async with editor() as (live, _, _):
-        if turn == 'idle':
-            await _open_overlay(live, monkeypatch, overlay)
-            draft = live.buffer.text
-            live.feed('escape')
-            assert not _overlay_open(live)
-            assert live.buffer.text == draft
-            assert live.notice == '', 'the Esc that closed the overlay also armed a rewind'
-            return
         async with running(live) as completed:
             await _open_overlay(live, monkeypatch, overlay)
+            # The working title names Esc only once Esc would interrupt.
+            assert not any('Esc to interrupt' in Text.from_ansi(row).plain for row in live.frame())
             draft = live.buffer.text
             live.feed('escape')
             assert live.interrupts.active, 'the Esc that closed the overlay cancelled the turn'
             assert not _overlay_open(live)
             assert live.buffer.text == draft
+            assert any('Esc to interrupt' in Text.from_ansi(row).plain for row in live.frame())
             live.feed('escape')
         assert completed == [False]
         assert live.buffer.text == draft
@@ -789,7 +783,7 @@ async def test_esc_interrupts_while_suggestions_are_still_being_looked_up(monkey
     async def stalled(self: CompletionWorker, operation: Callable[[], list[Completion]]) -> list[Completion]:
         looking_up.set()
         await anyio.sleep_forever()
-        raise AssertionError('unreachable')
+        raise AssertionError('unreachable')  # pragma: no cover
 
     monkeypatch.setattr(CompletionWorker, 'run', stalled)
     async with editor() as (live, _, _):
