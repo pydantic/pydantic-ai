@@ -44,6 +44,7 @@ from pydantic_ai_harness.conversation_search import (
     SnapshotHistorySource,
     SqliteIndexedHistorySource,
     _fts,
+    _source,
 )
 from pydantic_ai_harness.conversation_search._fts import _Loaded, _SqliteSearchIndex  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.media import FileMediaStore
@@ -886,14 +887,14 @@ class TestStoredMessages:
             conn: sqlite3.Connection,
             shas: Sequence[str],
         ) -> dict[str, list[str]]:
-            if not pruned:
-                pruned.append(True)
-                # Another process prunes the run's snapshots, which releases their messages.
-                other = sqlite3.connect(database)
-                with other:
-                    other.execute("DELETE FROM snapshots WHERE run_id = 'r1'")
-                other.close()
-                assert _rows(database, 'SELECT COUNT(*) FROM snapshot_messages') == [(0,)]
+            monkeypatch.setattr(_fts._StoredRecords, 'words', original)  # pyright: ignore[reportPrivateUsage]
+            pruned.append(True)
+            # Another process prunes the run's snapshots, which releases their messages.
+            other = sqlite3.connect(database)
+            with other:
+                other.execute("DELETE FROM snapshots WHERE run_id = 'r1'")
+            other.close()
+            assert _rows(database, 'SELECT COUNT(*) FROM snapshot_messages') == [(0,)]
             return original(records, conn, shas)
 
         monkeypatch.setattr(_fts._StoredRecords, 'words', words)  # pyright: ignore[reportPrivateUsage]
@@ -904,21 +905,93 @@ class TestStoredMessages:
         assert 'No matches' in await _search(_toolset(SqliteStepStore(database=database)), 'crane')
         assert _rows(database, "SELECT COUNT(*) FROM conversation_search_messages WHERE run_id = 'r1'") == [(0,)]
 
+    async def test_keys_of_a_message_released_while_loading_are_not_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keys derived for a message the store releases before they are written leave no row behind."""
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the PLOVER note')], minute=1)
+        original = _SqliteSearchIndex._load  # pyright: ignore[reportPrivateUsage]
+
+        async def load(index: _SqliteSearchIndex, run_id: str, rerender: bool) -> _Loaded:
+            monkeypatch.setattr(_SqliteSearchIndex, '_load', original)
+            loaded = await original(index, run_id, rerender)
+            assert loaded.stored
+            # Another process prunes the run, which releases the message whose keys this load derived.
+            await _write(database, "DELETE FROM snapshots WHERE run_id = 'r1'")
+            return loaded
+
+        monkeypatch.setattr(_SqliteSearchIndex, '_load', load)
+
+        assert 'No matches' in await _search(_toolset(store), 'plover')
+        assert _rows(database, 'SELECT COUNT(*) FROM snapshot_messages') == [(0,)]
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_stored') == [(0,)]
+
+    def test_the_keys_fingerprint_is_the_same_on_every_call(self) -> None:
+        """A probe field defaulting to a random value or the current time would rebuild the index in every process."""
+        assert _fts._keys_fingerprint() == _fts._KEYS_FINGERPRINT  # pyright: ignore[reportPrivateUsage]
+
+    async def test_keys_are_derived_again_when_a_release_hashes_messages_differently(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keys kept from one release are derived again by a release that serializes messages differently.
+
+        A later run of the conversation stores its inherited messages again, stamped, so their keys are derived by
+        the new release. Kept keys from the old one would no longer match, and the inherited history would be found
+        twice.
+        """
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        question, answer = _user('the IGUANA question'), _reply('an answer')
+        await _seed_run(store, 'r1', [question, answer], conversation_id='c1', minute=1)
+        assert (await _search(_toolset(store, context_lines=0), 'iguana')).count('[run:') == 1
+        before = {row[0]: row[1] for row in _rows(database, 'SELECT sha256, hash FROM conversation_search_stored')}
+        assert len(before) == 2
+
+        class LaterRelease:
+            """`ModelMessagesTypeAdapter` as a release that serializes messages differently."""
+
+            def dump_json(self, messages: list[ModelMessage]) -> bytes:
+                return ModelMessagesTypeAdapter.dump_json(messages) + b' '
+
+        monkeypatch.setattr(_source, 'ModelMessagesTypeAdapter', LaterRelease())
+        fingerprint = _fts._keys_fingerprint()  # pyright: ignore[reportPrivateUsage]
+        assert fingerprint != _fts._KEYS_FINGERPRINT  # pyright: ignore[reportPrivateUsage]
+        format_version = _fts._FORMAT_VERSION.replace(_fts._KEYS_FINGERPRINT, fingerprint)  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(_fts, '_KEYS_FINGERPRINT', fingerprint)
+        monkeypatch.setattr(_fts, '_FORMAT_VERSION', format_version)
+        monkeypatch.setattr(_fts, '_RUN_FORMAT', f'{format_version}.{_fts._RECORD_VERSION}')  # pyright: ignore[reportPrivateUsage]
+        await _seed_run(
+            store,
+            'r2',
+            [replace(question, run_id='r2'), answer, _user('a follow-up')],
+            conversation_id='c1',
+            minute=2,
+        )
+
+        rendered = await _search(_toolset(SqliteStepStore(database=database), context_lines=0), 'iguana')
+
+        assert rendered.count('[run:') == 1
+        after = {row[0]: row[1] for row in _rows(database, 'SELECT sha256, hash FROM conversation_search_stored')}
+        assert before.keys() < after.keys()
+        assert all(after[sha256] != hash_ for sha256, hash_ in before.items())
+        assert _rows(database, "SELECT value FROM conversation_search_meta WHERE key = 'format'") == [(format_version,)]
+        assert _rows(database, 'SELECT DISTINCT format_version FROM conversation_search_runs') == [
+            (f'{format_version}.{_fts._RECORD_VERSION}',)  # pyright: ignore[reportPrivateUsage]
+        ]
+
 
 def _delta(
     database: Path, run_id: str, step_index: int, base_step: int, prefix_len: int, *, whole: bool = False
 ) -> None:
-    """Store a run's snapshot as `SqliteStepStore` keeps a delta of a newer one, whatever the store's own layout.
+    """Store a run's snapshot as `SqliteStepStore` keeps a delta of a newer one.
 
     Its first `prefix_len` messages are then its `base_step` snapshot's, and it keeps references only from there on.
     `whole` keeps every reference, as the store does for the newest `complete` snapshot it marked as a delta.
     """
     conn = sqlite3.connect(database)
     with conn:
-        columns = {row[1] for row in conn.execute('PRAGMA table_info(snapshots)')}
-        for column in ('base_seq', 'prefix_len'):
-            if column not in columns:
-                conn.execute(f'ALTER TABLE snapshots ADD COLUMN {column} INTEGER')
         seqs = dict(conn.execute('SELECT step_index, seq FROM snapshots WHERE run_id = ?', (run_id,)).fetchall())
         conn.execute(
             'UPDATE snapshots SET base_seq = ?, prefix_len = ? WHERE seq = ?',
@@ -1051,7 +1124,11 @@ class TestDeltaSnapshots:
             "DELETE FROM conversation_search_messages WHERE run_id = 'compacted' AND hash || ' ' || deltas IN "
             "(SELECT hash || ' ' || deltas FROM conversation_search_documents WHERE words LIKE '%mango%')",
         )
-        await _write(database, "UPDATE conversation_search_runs SET format_version = '4'")
+        await _write(
+            database,
+            'UPDATE conversation_search_runs SET format_version = ?',
+            (f'{_fts._FORMAT_VERSION}.1',),  # pyright: ignore[reportPrivateUsage]
+        )
         assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words LIKE '%mango%'") == [
             (0,)
         ]
