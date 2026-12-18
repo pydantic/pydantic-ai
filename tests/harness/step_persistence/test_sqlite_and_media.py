@@ -986,6 +986,105 @@ class TestSqliteStoresEachMessageOnce:
             assert snap.messages == history
             assert [s.messages for s in await store.list_snapshots(run_id=run_id)] == [history]
 
+    async def test_compact_inline_snapshots_stores_their_messages_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_store=None)
+        first, second = growing_histories(2)
+        instructed: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content='hi')], instructions='Follow the rules. ' * 500)
+        ]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r0', step_index=0, messages=second))
+        inline = {'r2': first, 'r3': second, 'r4': instructed}
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            # Rows as releases wrote them before messages were stored once, the first one unreadable.
+            conn.executemany(
+                'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+                [('r1', 0, '2026-01-01T00:00:00+00:00', 'not json')]
+                + [
+                    (run_id, 0, '2026-01-01T00:00:00+00:00', ModelMessagesTypeAdapter.dump_json(history).decode())
+                    for run_id, history in inline.items()
+                ],
+            )
+
+        with caplog.at_level(logging.WARNING):
+            assert await store.compact_inline_snapshots() == 3
+        assert 'whose history is not a JSON list' in caplog.text
+        assert await store.compact_inline_snapshots() == 0
+
+        with closing(sqlite3.connect(db)) as conn:
+            rows = dict(conn.execute('SELECT run_id, messages FROM snapshots').fetchall())
+        assert rows == {
+            'r0': json.dumps({'stored_messages': len(second)}),
+            'r1': 'not json',
+            **{run_id: json.dumps({'stored_messages': len(history)}) for run_id, history in inline.items()},
+        }
+        assert _count(db, 'snapshot_messages') == len(second) + 1
+        assert _count(db, 'snapshot_instructions') == 1
+        for run_id, history in {'r0': second, **inline}.items():
+            snap = await store.latest_snapshot(run_id=run_id)
+            assert snap is not None
+            assert snap.messages == history
+
+    async def test_compact_inline_snapshots_commits_each_row_alone(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_store=None)
+        (history,) = growing_histories(1)
+        await store.latest_snapshot(run_id='r1')
+        inline = ModelMessagesTypeAdapter.dump_json(history).decode()
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            conn.executemany(
+                'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+                [(run_id, 0, '2026-01-01T00:00:00+00:00', inline) for run_id in ('r1', 'r2')],
+            )
+            # Fails the second row's rewrite after its messages and references are written.
+            conn.execute(
+                'CREATE TRIGGER fail_rewrite BEFORE UPDATE ON snapshots '
+                "WHEN OLD.run_id = 'r2' BEGIN SELECT RAISE(ABORT, 'boom'); END"
+            )
+
+        with pytest.raises(sqlite3.IntegrityError, match='boom'):
+            await store.compact_inline_snapshots()
+
+        # The first row stays compacted; only the failed one rolled back, leaving no references of its own.
+        with closing(sqlite3.connect(db)) as conn:
+            rows = conn.execute('SELECT run_id, messages FROM snapshots ORDER BY seq').fetchall()
+            refs = conn.execute('SELECT DISTINCT snapshot_seq FROM snapshot_message_refs').fetchall()
+        assert rows == [('r1', json.dumps({'stored_messages': len(history)})), ('r2', inline)]
+        assert len(refs) == 1
+        assert _count(db, 'snapshot_messages') == len(history)
+
+    async def test_compact_inline_snapshots_on_a_caller_connection(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
+        db = tmp_path / 'runs.db'
+        conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        store = SqliteStepStore(connection=conn, media_store=None)
+        await store.latest_snapshot(run_id='r0')
+        row = 'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, 0, ?, ?)'
+        conn.executemany(row, [(run_id, '2026-01-01T00:00:00+00:00', '[]') for run_id in ('r1', 'r2')])
+
+        def prune_r1_first(statement: str) -> None:
+            # Another writer prunes `r1` between the scan finding it and its transaction.
+            if statement.startswith('SAVEPOINT'):
+                with closing(sqlite3.connect(db, isolation_level=None)) as other:
+                    other.execute("DELETE FROM snapshots WHERE run_id = 'r1'")
+
+        with closing(conn):
+            conn.set_trace_callback(prune_r1_first)
+            assert await store.compact_inline_snapshots() == 1
+            conn.set_trace_callback(None)
+            stored = [('r2', '{"stored_messages": 0}')]
+            assert conn.execute('SELECT run_id, messages FROM snapshots').fetchall() == stored
+            # Compaction joins a transaction the caller has open, so rolling that back keeps the row inline.
+            conn.execute(row, ('r3', '2026-01-01T00:00:00+00:00', '[]'))
+            conn.execute('BEGIN')
+            assert await store.compact_inline_snapshots() == 1
+            conn.execute('ROLLBACK')
+            assert conn.execute('SELECT run_id, messages FROM snapshots').fetchall() == [*stored, ('r3', '[]')]
+
     async def test_externalized_media_round_trips(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
         store = SqliteStepStore(database=db)
