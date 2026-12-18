@@ -8,6 +8,7 @@ import pytest
 
 from pydantic_ai import Agent, UnsupportedSettingWarning
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.profiles.moonshotai import moonshotai_model_profile
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 from pydantic_ai.settings import ModelSettings
 
@@ -148,8 +149,18 @@ def test_moonshotai_model_profile_thinking():
 
 def test_moonshotai_model_profile_sampling_params():
     """K3's fixed `temperature`/`top_p` are declared unsupported on the direct provider only, so the other hosts
-    that share the family profile keep sending them; non-K3 models declare nothing."""
+    that share the family profile keep sending them; non-K3 models declare nothing.
+
+    Unit (not VCR): a cassette records the wire round-trip, not the resolved profile, and our matchers aren't
+    body-sensitive, so a regression moving the declaration into the shared family profile could still replay an
+    existing recording green. A direct profile assertion is what catches it."""
     provider = MoonshotAIProvider(api_key='api-key')
+
+    # The shared family profile carries no such declaration for K3 ids, so gateway hosts keep sending both.
+    for model_name in ('kimi-k3', 'kimi-k3.1-pro'):
+        family_profile = moonshotai_model_profile(model_name)
+        assert family_profile is not None
+        assert 'openai_unsupported_model_settings' not in family_profile
 
     for model_name in ('kimi-k3', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'Kimi-K3'):
         profile = provider.model_profile(model_name)
@@ -241,7 +252,7 @@ async def test_moonshotai_thinking_request_fields(
     ],
 )
 async def test_moonshotai_k3_drops_fixed_sampling_params(
-    allow_model_requests: None, model_name: str, expected_sampling: dict[str, Any]
+    allow_model_requests: None, model_name: str, expected_sampling: dict[str, float]
 ):
     """Mocked transport, not VCR: there is no Moonshot API key to record with. Dropping the fixed sampling params
     must not reach the caller's mapping, which may serve other models."""
