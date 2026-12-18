@@ -271,8 +271,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
 
     summary_prompt: str = _DEFAULT_SUMMARY_PROMPT
     """Prompt template for `Summarize`. Must contain `{tool_name}` and `{output}`, which expands to the output
-    with framing tags in it escaped, `output` tags included, so the output cannot close the frame the template
-    puts it in."""
+    with framing tags and `<output>` tags escaped, so it cannot close the default template's `<output>` frame.
+    A custom template that frames `{output}` in a tag of its own should use `<output>` for the same guarantee."""
 
     serializer: Serializer | None = None
     """Render a structured (non-string, non-binary) return to the text that is measured,
