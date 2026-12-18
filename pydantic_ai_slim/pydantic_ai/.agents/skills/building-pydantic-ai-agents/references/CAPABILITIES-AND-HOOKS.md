@@ -267,7 +267,7 @@ Under durable execution, override `durable_traits()` to return a `DurableTraits`
 
 Assume a capability instance may outlive and be reused across runs, including concurrent ones. Mutating its fields from hooks, tools, dynamic callables, or other code executed during a run will therefore share state across sequential and concurrent runs.
 
-Before adding an instance field, classify it as immutable configuration, a deliberately shared concurrency-safe resource, or per-run state. Declare per-run state as a `ClassVar[CapabilityState[S]]` and read it with `self.<name>(ctx)`, typed `S`: the run holds the value, the first read creates it with the factory (called with no arguments), and each run gets its own. Don't keep it on `self`, don't copy the capability in `for_run()` to hold it, and don't key a dict by `ctx.run_id`. Keep `for_run()` for per-run configuration.
+Before adding an instance field, classify it as immutable configuration, a deliberately shared concurrency-safe resource, or per-run state. Declare per-run state as a `ClassVar[CapabilityState[S]]` and read it with `self.<name>(ctx)`, typed `S`: the run holds the value, the first read creates it with the factory (called with no arguments), and each run gets its own. To update state, return a fresh mutable object and change it in place. There's no setter. For direct hook tests, call `ctx.with_capability_state()` on a hand-built context and reuse the returned copy across calls. Don't keep state on `self`, don't copy the capability in `for_run()` to hold it, and don't key a dict by `ctx.run_id`. Keep `for_run()` for per-run configuration.
 
 ```python
 from __future__ import annotations

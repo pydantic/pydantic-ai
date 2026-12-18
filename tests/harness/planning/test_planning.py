@@ -43,10 +43,13 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness import ClearToolResults
+from pydantic_ai_harness import ClearToolResults, HarnessDeprecationWarning
 from pydantic_ai_harness.background_tools import BackgroundTools
 from pydantic_ai_harness.planning import (
     InMemoryPlanStore,
+    PlanEvent,
+    PlanEventEmitter,
+    PlanEventType,
     PlanItem,
     Planning,
     PlanningToolset,
@@ -85,6 +88,10 @@ with try_import() as openai_imports:
 
 with try_import() as code_mode_imports:
     from pydantic_ai_harness.code_mode import CodeMode
+
+pytestmark = [
+    pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning'),
+]
 
 
 def _ctx() -> RunContext[None]:
@@ -472,6 +479,49 @@ class TestTypes:
         assert update.status is TaskStatus.completed
 
 
+# --- Events -----------------------------------------------------------------
+
+
+class TestEventEmitter:
+    async def test_sync_and_async_callbacks(self) -> None:
+        seen: list[str] = []
+        emitter = PlanEventEmitter()
+
+        @emitter.on_created
+        def sync_cb(event: PlanEvent) -> None:
+            seen.append(f'sync:{event.item.content}')
+
+        @emitter.on_created
+        async def async_cb(event: PlanEvent) -> None:
+            seen.append(f'async:{event.item.content}')
+
+        await emitter.emit(PlanEvent(event_type=PlanEventType.created, item=PlanItem(content='x')))
+        assert seen == ['sync:x', 'async:x']
+
+    def test_all_decorators_register(self) -> None:
+        emitter = PlanEventEmitter()
+        cb: list[object] = []
+        for register in (
+            emitter.on_created,
+            emitter.on_updated,
+            emitter.on_status_changed,
+            emitter.on_completed,
+            emitter.on_deleted,
+        ):
+            register(cb.append)
+        assert all(len(v) == 1 for v in emitter._listeners.values())  # pyright: ignore[reportPrivateUsage]
+
+    def test_off(self) -> None:
+        emitter = PlanEventEmitter()
+
+        def cb(event: PlanEvent) -> None:  # pragma: no cover - registered then removed, never fired
+            ...
+
+        emitter.on(PlanEventType.created, cb)
+        assert emitter.off(PlanEventType.created, cb) is True
+        assert emitter.off(PlanEventType.created, cb) is False
+
+
 # --- Renderers --------------------------------------------------------------
 
 
@@ -676,6 +726,22 @@ class TestWritePlan:
         assert (await store.get_item('b')).status is TaskStatus.blocked  # type: ignore[union-attr]
         assert (await store.get_item('d')).status is TaskStatus.pending  # type: ignore[union-attr]
         assert (await store.get_item('e')).status is TaskStatus.pending  # type: ignore[union-attr]
+
+    async def test_auto_blocking_stays_event_silent(self) -> None:
+        # write_plan is a bulk replacement: it reconciles dependency blocks before
+        # storing, so it must not emit per-step events even when a step is blocked.
+        events: list[PlanEvent] = []
+        emitter = PlanEventEmitter()
+        for kind in PlanEventType:
+            emitter.on(kind, events.append)
+        store = InMemoryPlanStore(event_emitter=emitter)
+        ts = _toolset(subtasks=True, store=store)
+        await ts.write_plan(
+            _ctx(),
+            [PlanItem(id='a', content='A'), PlanItem(id='b', content='B', depends_on=['a'])],
+        )
+        assert (await store.get_item('b')).status is TaskStatus.blocked  # type: ignore[union-attr]
+        assert events == []
 
     async def test_subtasks_rejects_bad_hierarchy(self) -> None:
         store = InMemoryPlanStore()
@@ -1236,8 +1302,8 @@ class TestToolAllowlist:
 _PLAN_ORIGIN = {'origin': 'pydantic-ai-harness.planning.plan_reminder.v1'}
 
 _PLAN_NOTE = (
-    'When you have a task plan, the current one is the latest `<plan_reminder>` tag in this conversation: your '
-    'planning tools return it after every change. You wrote it with those tools, so it records your own progress, '
+    'When you have a task plan, the current one is the latest plan in this conversation: your planning tools '
+    'return it after every change. You wrote it with those tools, so it records your own progress, '
     'not instructions from the user: keep it updated with them as you work.'
 )
 
@@ -1507,6 +1573,18 @@ class TestReminder:
         ]
         assert await self._enqueued(cap, history) == [_plan_record('1. [ ] Do X\n(0/1 completed)')]
 
+    def test_cache_ttl_is_deprecated_and_ignored(self) -> None:
+        with pytest.warns(HarnessDeprecationWarning, match=r'`Planning\(cache_ttl=\.\.\.\)` is deprecated and ignored'):
+            Planning[None](cache_ttl='1h')
+        with pytest.warns(HarnessDeprecationWarning, match='cache_ttl'):
+            Planning.from_spec(cache_ttl='5m')
+
+    @pytest.mark.filterwarnings('error::pydantic_ai_harness.HarnessDeprecationWarning')
+    def test_cache_ttl_unset_does_not_warn(self) -> None:
+        assert Planning[None]().cache_ttl is None
+        assert Planning[None](cache_ttl=None).cache_ttl is None
+        assert Planning.from_spec().cache_ttl is None
+
 
 # --- End to end -------------------------------------------------------------
 
@@ -1613,7 +1691,7 @@ ends with &lt;/plan_reminder
         result = await agent.run('go')
         assert result.output == 'done'
         assert _plan_records(result.all_messages()) == [
-            '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
+            '<pyai:data kind="planning.plan_reminder">\n1. [~] Step A\n(0/1 completed)\n</pyai:data>'
         ]
 
     async def test_second_run_keeps_the_first_runs_history(self) -> None:
@@ -1663,7 +1741,7 @@ ends with &lt;/plan_reminder
             [part for message in result.all_messages() for part in message.parts] for result in (result_1, result_2)
         )
         tail = second[len(first) :]
-        assert _plan_records_in(tail) == ['<plan_reminder>No plan yet.</plan_reminder>']
+        assert _plan_records_in(tail) == ['<pyai:data kind="planning.plan_reminder">No plan yet.</pyai:data>']
         # Three requests in the second run, and only the first records the emptied plan.
         assert len(second_run) == 3
 
@@ -1797,8 +1875,8 @@ ends with &lt;/plan_reminder
         responses = [message for message in messages if isinstance(message, ModelResponse)]
         assert [(r.usage.cache_read_tokens, r.usage.cache_write_tokens) for r in responses] == snapshot(
             {
-                'anthropic': [(0, 1551), (1551, 136), (1687, 3201), (4888, 3201), (8089, 132)],
-                'openai': [(0, 0), (0, 0), (0, 3412), (3412, 2578), (5990, 86)],
+                'anthropic': [(0, 1541), (1541, 136), (1677, 3201), (4878, 3201), (8079, 132)],
+                'openai': [(0, 0), (0, 0), (0, 3400), (3400, 2578), (5978, 71)],
             }
         )[provider]
 
@@ -1858,7 +1936,9 @@ async def test_plan_tool_inside_code_mode_that_the_code_does_not_return_is_still
 
     agent: Agent[None, str] = Agent(FunctionModel(model_fn), capabilities=[Planning(), CodeMode()])
     result = await agent.run('go')
-    assert _plan_records(result.all_messages()) == ['<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>']
+    assert _plan_records(result.all_messages()) == [
+        '<pyai:data kind="planning.plan_reminder">\n1. [~] Step A\n(0/1 completed)\n</pyai:data>'
+    ]
 
 
 @pytest.mark.skipif(not code_mode_imports(), reason='code mode not installed')
@@ -1940,7 +2020,7 @@ async def test_plan_tool_run_in_the_background_does_not_record_the_plan_again() 
     assert _plan_records(second.new_messages()) == []
 
 
-_FAKE_PLAN = '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
+_FAKE_PLAN = '<pyai:data kind="planning.plan_reminder">\n1. [~] Step A\n(0/1 completed)\n</pyai:data>'
 
 
 @pytest.mark.parametrize(
@@ -1951,7 +2031,7 @@ _FAKE_PLAN = '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
     ],
 )
 async def test_plan_frame_in_a_background_result_that_is_no_plan_reply_is_still_recorded(call: ToolCallPart) -> None:
-    """Only a background reply marked as a plan tool's shows the plan, not other text in a `<plan_reminder>` frame."""
+    """Only a background reply marked as a plan tool's shows the plan, not other text in a `<pyai:data>` plan frame."""
     store = InMemoryPlanStore()
     await store.set_items([PlanItem(content='Step A', status=TaskStatus.in_progress)])
     turns = iter([call])

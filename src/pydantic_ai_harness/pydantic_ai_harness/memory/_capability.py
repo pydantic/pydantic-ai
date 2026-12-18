@@ -32,6 +32,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness._workspace import secondary_workspace
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.memory._file import FileMemoryStore
@@ -68,7 +69,7 @@ _DEFAULT_GUIDANCE = (
     'file when it looks relevant, or use `search_memory` to find relevant '
     'files. Keep memory curated -- update instead of duplicating, delete what turns out wrong. '
     'Never claim something was remembered or saved unless you actually called `write_memory` '
-    'in this turn. A later `<memory>` block for this memory supersedes its earlier ones.'
+    'in this turn. A later memory snapshot for this memory supersedes its earlier ones.'
 )
 
 
@@ -89,11 +90,12 @@ authority. Stores don't record which entries a user edited."""
 class MemorySnapshotPart(DataCapabilityPart[str], namespace='memory', name='snapshot', tag='memory'):
     """A snapshot of stored memory, as `Memory` records it in the conversation at the start of a run.
 
-    Memory is data the agent wrote in earlier runs, so it goes on the user channel in a `<memory>` frame, never in the
-    application's voice, with a note saying who wrote it: the agent, or, for a `FileMemoryStore` whose `MEMORY.md` is below
-    `'operator'` [authority][pydantic_ai.workspaces.Workspace.authority_of], that file's author. It goes in as stored:
-    text in it that looks like a framework frame, or opens or closes `<memory>`, gets a note naming that author, not
-    the application. Find snapshots in history by this type.
+    Memory is data the agent wrote in earlier runs, so it goes on the user channel in a
+    `<pyai:data kind="memory.snapshot">` frame, never in the application's voice, with a note saying who wrote it: the
+    agent, or, for a `FileMemoryStore` whose `MEMORY.md` is below `'operator'`
+    [authority][pydantic_ai.workspaces.Workspace.authority_of], that file's author. It goes in as stored: text in it
+    that looks like a framework frame, or opens or closes `<pyai:data>`, gets a note naming that author, not the
+    application. Find snapshots in history by this type.
     """
 
     scope_hash: str
@@ -107,6 +109,21 @@ WriteMetadataFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Mapping[str, s
 """Resolves the metadata recorded with one `write_memory` write, or `None` to record none."""
 
 
+@positional_args_deprecated(
+    'store',
+    'store_resolver',
+    'agent_name',
+    'namespace',
+    'inject_memory',
+    'max_tokens',
+    'max_lines',
+    'max_memory_size',
+    'max_search_results',
+    'max_search_result_chars',
+    'max_search_files',
+    'guidance',
+    'injection_errors',
+)
 @dataclass
 class Memory(AbstractCapability[AgentDepsT]):
     """Persistent agent memory across sessions.
@@ -136,7 +153,7 @@ class Memory(AbstractCapability[AgentDepsT]):
     heading: str = field(default='', kw_only=True)
     """Markdown heading for rendered guidance and the injected memory block,
     rendered as `## {heading}` when set. The default is empty: the block already
-    sits inside `<memory>` markers, so none is added. Set a distinct value per
+    sits inside its `<pyai:data>` frame, so none is added. Set a distinct value per
     instance when several `Memory` capabilities share one agent (for example
     `heading='Team notes'`) so the model can tell the blocks apart."""
 

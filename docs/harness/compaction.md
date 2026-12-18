@@ -204,7 +204,7 @@ async def show(ctx, event):
     print(f'{event.fraction:.0%}')
 ```
 
-Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` (`False` when the window is the fallback, so the percentage is a guess). `used_tokens` follows [the accounting above](#what-counts-toward-the-fraction). It measures before the history is compacted for a request, so a reading taken when compaction runs is the size that triggered it, until the next request. Pass `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an event listener streams every model request, so leave it off for a model that can't stream.
+Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` (`False` when the window is the fallback, so the percentage is a guess). `used_tokens` follows [the accounting above](#what-counts-toward-the-fraction). It measures before the history is compacted for a request, so a reading taken when compaction runs is the size that triggered it, until the next request. Pass `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an event listener streams every model request, so leave it off for a model that can't stream. `on_usage` still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
 
 ## Compacting outside a run: `compact_now`
 
@@ -227,7 +227,7 @@ async def compact_command(history: list[ModelMessage]) -> list[ModelMessage]:
     )
 ```
 
-It returns the `history` it was given when nothing was compacted. A `'manual'` compaction runs at any history size, a summary that fails raises, and `TieredCompaction` runs its tiers until one compacts, even when the history already fits its target. The strategy's `compact_messages` [span](#tracing) goes to the tracer of the instrumentation [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] set, or to `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own agent, which is instrumented as in a run. The span measures with the strategy's own `tokenizer`.
+It returns the `history` it was given when nothing was compacted. A `'manual'` compaction runs at any history size, a summary that fails raises, and `TieredCompaction` runs its tiers until one compacts, even when the history already fits its target. The strategy's `compact_messages` [span](#tracing) goes to the tracer of the instrumentation [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] set, or to `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own agent, which is instrumented as in a run. `tokenizer=` is deprecated and ignored: the span measures with the strategy's own `tokenizer`.
 
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to: ...", and `RelevanceCompaction` shows it to its judge with the task and passes it to its summarizer. Strategies that drop or blank content ignore it. It reaches every tier of a `TieredCompaction` and every strategy of a `FallbackCompaction`. A `focus` passed to `compact=`, `ctx.request_compaction()` or `CompactOnRequest`'s tool works the same way.
 
@@ -555,7 +555,7 @@ The summary is a [`CompactionPart`][pydantic_ai.messages.CompactionPart] in its 
 
 The strategy marks its own summaries, and their write time, in the part's model-invisible `metadata`, so a `CompactionPart` your application wrote is left alone. A history from an older release whose opening request holds summaries as system prompt parts starting `Summary of previous conversation:` keeps them in the standing system prompt, which every request still sends, until a reset drops them; the next summary is written fresh, not as an update of them.
 
-`summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system prompt; override it when the summarizer endpoint requires a fixed leading instruction.
+`summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in a future release). `instructions` sets the internal agent's static instructions, sent in the system prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
 The default `summary_prompt` asks for fixed section headings. Unless [`keep_user_messages`](#keeping-user-messages-keep_user_messages) or pinning keeps them, the summary is the only place older user instructions survive, so five sections ask for specific things:
 
@@ -762,7 +762,7 @@ To write your own, pass `notice=`, a function from a `ResetNotice` to the text:
 
 `default_reset_notice` renders the default text from the same facts.
 
-`restate` adds the state of the task after the notice: an async function of the `RunContext` that returns text, a `CurrentStatePart`, or `None` or an empty string to add nothing. It reaches the model in a `<current_state>` frame. Text is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in it that looks like a frame gets a note naming its author, as command output such as `git status` should. Return `CurrentStatePart(content=..., source=OperatorSource())` for text your application wrote itself, or another source for text from elsewhere. It runs as the `restate` durable operation of the stable default `id='reset_compaction'`, so a replay reuses the recorded result. An exception it raises fails the request, as any hook error does, also as a `TieredCompaction` tier; as a `FallbackCompaction` entry, one of its `fallback_on` errors moves on to the next entry.
+`restate` adds the state of the task after the notice: an async function of the `RunContext` that returns text, a `CurrentStatePart`, or `None` or an empty string to add nothing. It reaches the model in a `<pyai:data kind="reset_compaction.state">` frame. Text is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in it that looks like a frame gets a note naming its author, as command output such as `git status` should. Return `CurrentStatePart(content=..., source=OperatorSource())` for text your application wrote itself, or another source for text from elsewhere. It runs as the `restate` durable operation of the stable default `id='reset_compaction'`, so a replay reuses the recorded result. An exception it raises fails the request, as any hook error does, also as a `TieredCompaction` tier; as a `FallbackCompaction` entry, one of its `fallback_on` errors moves on to the next entry.
 
 Each notice records its number, and the next reset counts on from the highest number in the history, so the count continues in a run resumed from saved history, such as a [`StepPersistence`](step-persistence.md) snapshot. The work log records the same number in each entry's `context`. `result.conversation` holds the cleared messages too, so a run continued from it resets again on its first request, as the other strategies compact it again; pass `result.all_messages()` to carry the reset history and its cached prefix instead. The count starts over at `1` when no notice is in the history the run gets, such as a `ConversationStore.load(limit=...)` window that leaves it out, or history a UI client sends back, which carries no capability parts.
 
@@ -992,6 +992,8 @@ The recommended default is `TieredCompaction`; the other strategies below work s
 ::: pydantic_ai_harness.compaction.WarnNearLimits
 
 ::: pydantic_ai_harness.compaction.ReportContextUsage
+
+::: pydantic_ai_harness.compaction.ContextUsage
 
 ::: pydantic_ai_harness.compaction.pin
 

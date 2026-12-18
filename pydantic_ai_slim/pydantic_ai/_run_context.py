@@ -32,6 +32,7 @@ from pydantic_ai._instrumentation import DEFAULT_INSTRUMENTATION_VERSION
 from . import _utils, messages as _messages
 from ._appended_messages import AppendedMessages
 from ._cancel import current_run_clock
+from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
 from ._enqueue import (
@@ -62,7 +63,6 @@ _DurableOperationDispatch = Callable[
 
 if TYPE_CHECKING:
     from ._cancel import RunCancellation
-    from ._capability_state import CapabilityStateValues
     from .agent import Agent
     from .capabilities.abstract import AbstractCapability
     from .durable_exec._base import BaseDurabilityCapability
@@ -1347,6 +1347,17 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # consumer to drain the buffered event and dispatch it a second time.
         await dispatch_event_immediate(self, event)
 
+    def with_capability_state(self) -> RunContext[RunContextAgentDepsT]:
+        """Return a copy of a hand-built context with fresh capability state for testing hooks.
+
+        Reuse the returned context across calls that belong to one test run. Copies made with
+        [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] share its state. This doesn't run
+        activation or teardown hooks. An agent run already supplies its own state.
+        """
+        if self._run_state is not None:
+            raise UserError('This context already has capability state. Use a hand-built `RunContext` instead.')
+        return replace(self, _run_state=CapabilityStateValues())
+
     def attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
         """A copy of this context that acts as `capability`'s own, as the context its hooks receive during a run does.
 
@@ -1597,6 +1608,28 @@ class RunContext(Generic[RunContextAgentDepsT]):
                     return self.run_step, call_ids.index(tool_call_id)
         return None
 
+    def _enqueue_attribution(self) -> tuple[str | None, _messages.Authority]:
+        """The capability id what this context enqueues is stamped with, and the authority it's held to.
+
+        The id is `None` for the application's own content, which is held to `'operator'`. A capability that decides
+        what to say by the authority it will be heard with reads it here, so it agrees with what `enqueue` applies:
+        a wrapper such as `prefix_tools(...).with_authority(...)` is the owner of what the capability it wraps enqueues.
+        """
+        capability_id = self._calling_capability_id()
+        owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
+        if owner is None:
+            # A tool whose capability a refresh took out of the run while it ran is still held to its authority.
+            owner = self._dispatched_capability
+        # An app-facing callback capability, such as `Hooks`, runs the application's own functions: what they enqueue
+        # is the application's, as `emit` treats their events.
+        if owner is not None and owner._emits_app_events:  # pyright: ignore[reportPrivateUsage]
+            return None, 'operator'
+        if owner is None:
+            return capability_id, 'operator'
+        # A capability with no `id` of its own before the run has registered it, such as in its `for_run`: still held
+        # to its authority, and named by its class.
+        return capability_id or type(owner).__name__, owner._effective_authority  # pyright: ignore[reportPrivateUsage]
+
     def _queue_pending(
         self, pending: PendingMessage, *, stacklevel: int = 2, call_order: tuple[int, int] | None = None
     ) -> None:
@@ -1632,23 +1665,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
         Returns the capability's id, and what it built by hand that the stamping converted, if anything.
         """
-        capability_id = self._calling_capability_id()
-        owner = self._capability if self._capability is not None else self.capabilities.get(capability_id or '')
-        if owner is None:
-            # A tool whose capability a refresh took out of the run while it ran is still held to its authority.
-            owner = self._dispatched_capability
-        # An app-facing callback capability, such as `Hooks`, runs the application's own functions: what they enqueue
-        # is the application's, as `emit` treats their events.
-        if owner is not None and owner._emits_app_events:  # pyright: ignore[reportPrivateUsage]
-            capability_id = None
-        elif owner is not None and capability_id is None:
-            # A capability with no `id` of its own before the run has registered it, such as in its `for_run`: still
-            # held to its authority, and named by its class.
-            capability_id = type(owner).__name__
+        capability_id, ceiling = self._enqueue_attribution()
         # Read before stamping, which converts what a capability below operator authority built by hand.
         hand_built = None if capability_id is None else hand_built_capability_speech(pending.messages)
         if capability_id is not None:
-            ceiling: _messages.Authority = 'operator' if owner is None else owner._effective_authority  # pyright: ignore[reportPrivateUsage]
             # Stamped before it's queued: once queued, a run on another thread may deliver it at once, and it must
             # never reach the model with more authority than the capability has.
             pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)
