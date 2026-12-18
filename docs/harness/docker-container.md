@@ -278,7 +278,7 @@ To load specs saved before the rename, pass the deprecated `DockerSandbox` class
 
 ## Telemetry
 
-`DockerContainer` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` (`docker`) and `pydantic_ai.workspace.id` (the container's name) on the agent run span, and each command or file operation runs inside its tool call's span.
+`DockerContainer` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` (`docker`) and `pydantic_ai.workspace.id` (the container's name) on the agent run span, and each command or file operation is a [`workspace {operation}` span](../logfire.md#workspace-spans) under its tool call's span.
 
 ## API reference
 

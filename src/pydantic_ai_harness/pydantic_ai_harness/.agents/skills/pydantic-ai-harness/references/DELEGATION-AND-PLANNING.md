@@ -264,7 +264,8 @@ Gotchas:
 - `ctx.prompt` is still the task text, so the child's `InputGuardrail` screens it. Text an application steers in with
   `DelegationTasks.steer(task_id, text)` stays a user prompt; a `TaskAssignedEvent`/`TaskResumedEvent` listener can set
   `task_authority='user'` for text sent on the user's behalf. That covers its prompt alone; a `message_task` message carries
-  its own `TaskSteeredEvent.task_authority`, the delegate's setting.
+  its own `TaskSteeredEvent.task_authority`, which the start event's `steering_authority` sets (the delegate's setting
+  unless a listener raises it).
 - Earlier voices: `SubAgent(task_authority='user')`, `RemoteSubAgent(task_authority='user')`,
   `DynamicAgents(instructions_authority='operator', task_authority='user')`.
 
@@ -304,7 +305,9 @@ orchestrator = Agent(
   `veto()` the ones sent to a task, and answer a `TaskQuestionAskedEvent` by setting `answer`.
 - Remote agents: `TaskControl(remote_agents=[RemoteSubAgent(name=...)], transport=...)` (`SubAgentTransport`;
   `InMemoryTransport` in process), served by `SubAgentWorker(agents={name: agent}, transport=..., deps=...)`
-  in the other process. `accept_timeout=30.0` fails a task no worker picks up.
+  in the other process. `accept_timeout=30.0` fails a task no worker picks up. A task goes only to a worker that
+  applies task authority unless its `task_authority` and `steering_authority` are both `'user'`, so upgrade workers
+  before the delegating side: an older worker leaves every other task unaccepted.
 - `dynamic_agents=DynamicAgents(models=['fast'])` adds `create_agent`, with a vetoable
   `AgentCreatedEvent`; works with or without task control.
 - One `SubAgents` per agent may set `task_control` (or `dynamic_agents`). Don't use either with the deprecated
@@ -638,6 +641,29 @@ instead: `'all'`, names, metadata dict, or `lambda ctx, td: ...`; it replaces th
 annotation only counts if it checks it. `metadata={'background': 'optional'}` adds a `run_in_background`
 argument the model sets per call (your function never receives it; a tool with its own
 `run_in_background` parameter raises `UserError`).
+
+Pass `calls=RunningCalls()` (from `pydantic_ai_harness`) to let external code move a running foreground
+call to the background without restarting it; combine `tools=[]` and `model_facing=False` alongside
+`calls=...` for host- or user-driven backgrounding only (no model instructions, automatic backgrounding,
+or `run_in_background` schema arguments; `tools` still governs automatic backgrounding independently when
+non-empty). `calls.live(conversation_id=...)` returns `RunningCall` snapshots (`call_id`, `tool_name`,
+`backgrounded`, `run_id`) with a per-invocation `invocation` identity across concurrent runs and
+reused call IDs, `calls.background(call)` returns `True` only on the first accepted request, and
+`calls.cancel(call)` cancels a live backgrounded call (`False` for foreground, stale, foreign-handle,
+finished, or ineligible calls) and delivers a failed cancellation `BackgroundToolResultPart` in both drain and detach
+modes. A call is listed once its approval checks and `before_tool_execute` hooks have passed and the tool is about to
+run. Omit `on_complete` (drain mode, `on_end='drain'`) to keep the run open until
+backgrounded calls finish. Pass `RunningCalls(on_complete=...)` to detach backgrounded calls from
+the originating run (`on_end='detach'`) so the turn can end while the call keeps running; `on_complete`
+receives a `BackgroundCallCompletion` when it settles (including a failed `BackgroundToolResultPart`
+when cancelled), and `await calls.aclose(conversation_id=..., reason=...)` cancels and drains any
+remaining detached calls. Detach mode is meant for tools that do not depend on run-scoped resources: a
+detached call's handler chain stays in the originating run's scopes, so a run-entered toolset (for example
+an `MCPToolset` session), a toolset `for_run` copy's `__aexit__`, or a capability `wrap_run` cleanup (such
+as `Shell(persist_cwd=True)` clearing the run cwd) can close resources or fail the call once the run ends.
+Such failures complete through `on_complete` with a failed `BackgroundToolResultPart` (`outcome='failed'` for
+tool-signalled failures, or `outcome='error'` with `Tool failed with <ExceptionType>.` for unhandled
+exceptions), and the detached call's `background_tools execute` span stays parented to the ended run span.
 
 Gotchas:
 
