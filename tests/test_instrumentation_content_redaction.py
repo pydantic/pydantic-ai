@@ -230,7 +230,7 @@ async def test_workspace_identity_is_recorded_without_content(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if workspace_provider == 'windows':
+    if workspace_type is WindowsWorkspace:
         monkeypatch.setattr('pydantic_ai.workspaces.windows._on_windows', lambda: True)
     settings, exporter = redacted_setup(include_content=False)
     workspace = workspace_type(tmp_path)
