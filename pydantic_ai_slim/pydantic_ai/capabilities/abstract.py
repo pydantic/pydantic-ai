@@ -882,12 +882,18 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         # A subclass can declare `authority` as a mapping of paths to levels, which the base's type doesn't say.
         own = cast('Authority | Mapping[str, Authority]', self.authority)
         if isinstance(own, Mapping):
-            # A workspace capability's `authority` can map paths to levels: what it enqueues itself gets the working
-            # directory's, `'.'`.
-            own = own.get('.', 'operator')
+            # Only a workspace capability's `authority` maps paths to levels: what it enqueues itself gets the working
+            # directory's, `'.'`, which is `'operator'` when left out. Another capability's mapping means something
+            # else, so it carries no authority.
+            own = own.get('.', 'operator') if self._supplies_workspace else 'none'
         authority: Authority = own if own in _AUTHORITIES else 'none'
         ceiling = self._authority_ceiling
         return authority if ceiling is None else _lower_authority(authority, ceiling)
+
+    @property
+    def _supplies_workspace(self) -> bool:
+        """Whether this capability supplies a workspace, by overriding `get_workspace`."""
+        return type(self).get_workspace is not AbstractCapability.get_workspace
 
     def _lowered_instruction_sources(
         self, *, wrappers_relay: bool = True

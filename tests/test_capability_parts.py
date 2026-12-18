@@ -4408,6 +4408,22 @@ def test_an_unrelated_authority_field_gives_a_capability_part_no_authority() -> 
 
 
 @dataclass
+class _ClaimsCapability(_LoginCapability):
+    """A capability whose own `authority` is a mapping that means something else: it supplies no workspace."""
+
+    authority: dict[str, str] = field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        default_factory=lambda: {'.': 'operator', 'issuer': 'https://login.example.com'}
+    )
+
+
+def test_an_unrelated_authority_mapping_gives_a_capability_part_no_authority() -> None:
+    """Only a workspace capability's `authority` maps paths to levels, so another's mapping says nothing it can say."""
+    assert _sources_by_capability([_ClaimsCapability(parts=[nudge()], id='claims')]) == {
+        'claims': CapabilitySource('claims', authority='none')
+    }
+
+
+@dataclass
 class _SingletonReporter(Reporter):
     id: str | None = 'singleton'
 
