@@ -20,10 +20,10 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import NoOpTracer, Tracer
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ConversationTypeAdapter
 from pydantic_ai._utils import disable_threads
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Hooks, WrapModelRequestHandler
-from pydantic_ai.exceptions import ModelRetry, SkipModelRequest, UserError
+from pydantic_ai.exceptions import ModelRetry, SkipModelRequest, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     BinaryContent,
@@ -3090,9 +3090,10 @@ class TestInputGuardrailEnteringParts:
         assert 'SECRET' not in sent[0] and 'SECRET' not in repr(result.all_messages())
 
     async def test_a_lowered_system_prompt_is_screened_once_across_runs_that_continue_the_history(self) -> None:
-        """A run that continues the history the application kept screens only the system prompts new to it.
+        """A run that continues the conversation the application saved screens only the system prompts new to it.
 
-        Each turn the client sends a new system prompt of its own and one with the same text as before.
+        Each turn the client sends a new system prompt of its own and one with the same text as before. The
+        conversation is `result.conversation` saved and loaded back, which is what a store keeps.
         """
         seen, guard = self._guard()
         agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard, id='policy')])
@@ -3113,16 +3114,52 @@ class TestInputGuardrailEnteringParts:
             ]
             with pytest.warns(UserWarning, match='lowered'):
                 lowered = sanitize_messages(client, max_authority='user')
+            given = [*stored, *lowered]
+            before = copy.deepcopy(lowered)
             seen.clear()
-            result = await agent.run(f'question {turn}', message_history=[*stored, *lowered])
+            result = await agent.run(f'question {turn}', message_history=given)
             screened.append(sorted(seen))
-            stored = result.all_messages()
+            reloaded = ConversationTypeAdapter.validate_json(ConversationTypeAdapter.dump_json(result.conversation))
+            # Nothing lost or repeated, and the record of what was screened is kept with the conversation.
+            assert reloaded.messages == result.all_messages()
+            # The caller's messages are left as they were: the record is on copies.
+            assert lowered == before
+            stored = list(reloaded.messages)
 
         assert screened == [
             ['question 0', 'rule 0', 'same rule', 'shared rule'],
             ['question 1', 'rule 1', 'same rule', 'shared rule'],
             ['question 2', 'rule 2', 'same rule', 'shared rule'],
         ], 'one check for each new system prompt, none for those the history already held'
+
+    async def test_a_failed_runs_saved_conversation_keeps_the_record_of_what_was_screened(self) -> None:
+        """The conversation a failed run's error carries keeps the record too, so continuing it doesn't screen again."""
+        seen, guard = self._guard()
+        fail = True
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if fail:
+                raise UnexpectedModelBehavior('the model failed after the prompt was screened')
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard, id='policy')])
+        stamp = datetime(2026, 1, 1, tzinfo=UTC)
+        with pytest.warns(UserWarning, match='lowered'):
+            lowered = sanitize_messages(
+                [ModelRequest(parts=[SystemPromptPart('rule 0', timestamp=stamp)])], max_authority='user'
+            )
+        before = copy.deepcopy(lowered)
+        with pytest.raises(UnexpectedModelBehavior) as failed:
+            await agent.run('question 0', message_history=lowered)
+        assert sorted(seen) == ['question 0', 'rule 0']
+        assert failed.value.conversation is not None
+        reloaded = ConversationTypeAdapter.validate_json(ConversationTypeAdapter.dump_json(failed.value.conversation))
+        assert lowered == before
+
+        fail = False
+        seen.clear()
+        await agent.run('question 1', message_history=list(reloaded.messages))
+        assert sorted(seen) == ['question 1']
 
     async def test_a_client_cannot_mark_its_lowered_system_prompts_as_screened(self) -> None:
         """A history a client sends goes through `sanitize_messages`, which drops a record of screening it claims."""

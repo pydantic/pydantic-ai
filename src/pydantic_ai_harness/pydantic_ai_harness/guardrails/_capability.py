@@ -604,11 +604,12 @@ def _recorded_screened(messages: Sequence[ModelMessage], owner: str) -> set[_Scr
     return recorded - unrecorded
 
 
-def _record_screened(history: list[ModelMessage], owner: str, screened: set[_ScreeningKey]) -> None:
-    """Record on each request of `history` the lowered system prompts in it that `owner` has screened.
+def _record_screened(ctx: RunContext[Any], owner: str, screened: set[_ScreeningKey]) -> None:
+    """Record on each request of the run's history the lowered system prompts in it that `owner` has screened.
 
     A later run that continues the history then doesn't screen them again: they're in every request it sends.
     """
+    history = ctx.messages
     for index, message in enumerate(history):
         if not isinstance(message, ModelRequest):
             continue
@@ -626,9 +627,11 @@ def _record_screened(history: list[ModelMessage], owner: str, screened: set[_Scr
         # Stored as lists, the form a key takes in JSON, so a history read back compares equal.
         own = {**_own_record(message), owner: [list(key) for key in (*keys, *new)]}
         # A new message rather than a changed one, since the caller's `message_history` may hold this object.
-        history[index] = replace(
-            message, metadata={**metadata, _FRAMEWORK_METADATA_KEY: {**framework, _NAMESPACE_KEY: own}}
-        )
+        recorded = replace(message, metadata={**metadata, _FRAMEWORK_METADATA_KEY: {**framework, _NAMESPACE_KEY: own}})
+        history[index] = recorded
+        # And in the run's record of its history, which `result.conversation` is built from, so a conversation saved
+        # and continued doesn't screen the prompt again.
+        ctx._appended_messages.replace(message, recorded)  # pyright: ignore[reportPrivateUsage]
 
 
 def _own_record(message: ModelRequest) -> dict[str, Any]:
@@ -914,7 +917,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         try:
             await self._screen_new_parts(ctx, request_context)
         finally:
-            _record_screened(ctx.messages, owner, self._screened)
+            _record_screened(ctx, owner, self._screened)
 
     def _record_owner(self) -> str | None:
         """Whose record of screened lowered prompts this guard reads and writes, or `None` to keep none.
