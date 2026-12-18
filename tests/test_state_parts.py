@@ -1875,15 +1875,6 @@ async def test_a_hook_that_sends_only_the_first_request_keeps_its_recorded_state
     assert any('<state key="cart">milk</state>' in text for text in received.texts(-1))
 
 
-def test_a_capability_subclass_overriding_get_state_warns_in_realtime():
-    class Overriding(Capability[Any]):
-        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
-            return {'doc': 'The document.'}  # pragma: no cover
-
-    assert 'get_state' in Overriding(id='doc')._realtime_uncalled_hooks()  # pyright: ignore[reportPrivateUsage]
-    assert 'get_state' not in Capability[Any](id='plain')._realtime_uncalled_hooks()  # pyright: ignore[reportPrivateUsage]
-
-
 async def test_state_is_not_recorded_onto_a_resumed_suspended_response():
     """Resuming a turn a provider suspended sends nothing new, so no state is recorded for it.
 
@@ -3464,8 +3455,8 @@ async def test_an_unloaded_capabilitys_keys_and_an_id_less_capabilitys_enqueued_
         async def before_model_request(
             self, ctx: RunContext[Any], request_context: ModelRequestContext
         ) -> ModelRequestContext:
-            if ctx.run_step == 1:
-                ctx.enqueue(StatePart(key='note', content='Hello.'))
+            assert ctx.run_step == 1
+            ctx.enqueue(StatePart(key='note', content='Hello.'))
             return request_context
 
     first = await Agent(recording_model(Received()), capabilities=[Noting()]).run('One')
@@ -3512,10 +3503,10 @@ async def test_enqueueing_a_copy_of_a_source_less_history_statement_does_not_giv
             self, ctx: RunContext[Any], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             current = StatePart.current(ctx.messages, 'doc')
-            if ctx.run_step == 1 and current is not None:
-                ctx.enqueue(
-                    replace(current, content='Version two.') if copy else StatePart(key='doc', content='Version two.')
-                )
+            assert ctx.run_step == 1 and current is not None
+            ctx.enqueue(
+                replace(current, content='Version two.') if copy else StatePart(key='doc', content='Version two.')
+            )
             return request_context
 
     result = await Agent(recording_model(Received()), capabilities=[Relaying(id='relaying')]).run(
@@ -3566,10 +3557,10 @@ async def test_state_a_hook_enqueues_before_a_message_of_its_own_is_judged_with_
         async def before_model_request(
             self, ctx: RunContext[Any], request_context: ModelRequestContext
         ) -> ModelRequestContext:
-            if ctx.run_step == 1:
-                ctx.enqueue(StatePart(key='cart', content='from the hook', source=UserSource()))
-                ctx.enqueue(StatePart(key='page', content='checkout', source=UserSource()))
-                ctx.enqueue(ModelRequest(parts=[UserPromptPart('Separate.')]))
+            assert ctx.run_step == 1
+            ctx.enqueue(StatePart(key='cart', content='from the hook', source=UserSource()))
+            ctx.enqueue(StatePart(key='page', content='checkout', source=UserSource()))
+            ctx.enqueue(ModelRequest(parts=[UserPromptPart('Separate.')]))
             return request_context
 
     agent = Agent(recording_model(Received()), capabilities=[Enqueueing(id='enqueueing')])
@@ -3785,7 +3776,7 @@ async def test_operator_state_takes_the_route_of_an_instruction_change_on_gemini
     texts = [
         (str(step['type']), str(content['text']))
         for step in dumped
-        for content in cast(list[dict[str, Any]], step.get('content') or [])
+        for content in step.get('content') or []
         if 'text' in content
     ]
     [(state_step, state_text)] = [(kind, text) for kind, text in texts if 'context_diff id="state:account"' in text]

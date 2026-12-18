@@ -2664,13 +2664,19 @@ async def test_state_warns_that_a_session_does_not_collect_it() -> None:
         def get_state(self, ctx: RunContext[None]) -> dict[str, str]:
             return {'doc': 'The document.'}  # pragma: no cover
 
+    class Overriding(Capability[None]):
+        def get_state(self, ctx: RunContext[None]) -> dict[str, str]:
+            return {'doc': 'The document.'}  # pragma: no cover
+
     shop = Capability[None](id='shop')
 
     @shop.state(authority='user')
     def cart() -> str:
         return 'milk'  # pragma: no cover
 
-    agent = Agent[None, str](capabilities=[_Stated(), shop, Capability(id='plain')], deps_type=type(None))
+    agent = Agent[None, str](
+        capabilities=[_Stated(), Overriding(id='doc'), shop, Capability(id='plain')], deps_type=type(None)
+    )
 
     @agent.state(authority='user')
     def page() -> str:
@@ -2681,6 +2687,7 @@ async def test_state_warns_that_a_session_does_not_collect_it() -> None:
     assert sorted(str(warning.message) for warning in record) == sorted(
         [
             _uncalled_hooks_warning('`_Stated`', '`get_state`'),
+            _uncalled_hooks_warning("`Overriding` (id='doc')", '`get_state`'),
             _uncalled_hooks_warning("`Capability` (id='shop')", '`get_state`'),
             _uncalled_hooks_warning("`@agent.state` function for 'page'", '`get_state`'),
         ]
