@@ -347,6 +347,73 @@ async def test_persistence_plugin_uses_session_store(tmp_path: Path) -> None:
     assert not load_plugin(PersistencePlugin, bare).capabilities
 
 
+@pytest.mark.parametrize('released', [True, False])
+async def test_a_locked_save_as_a_turn_starts_is_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, released: bool
+) -> None:
+    """Other Pax sessions holding `sessions.db` past the busy timeout as a turn starts delay it, not fail it (#15367).
+
+    The running head marks the conversation busy, so the turn only fails, without running, once every attempt is locked.
+    """
+    database = tmp_path / 'sessions.db'
+    monkeypatch.setattr(conversations_store, '_BUSY_TIMEOUT_SECONDS', 0.01)
+    caplog.set_level(logging.INFO, logger='pydantic_ai_pax.runtime.session')
+    requests: list[str] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append('request')
+        yield 'done'
+
+    conversations = SqliteSessionStore(database=database)
+    session = Session(
+        Agent(FunctionModel(stream_function=model)), deps=None, conversations=conversations, workspace=tmp_path
+    )
+    await session.prompt('earlier')
+    earlier = session.messages
+
+    other = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
+    other.execute('BEGIN IMMEDIATE')
+    save = conversations.save
+    attempts = 0
+
+    async def save_then_release(
+        *, summary: ConversationSummary, messages: Sequence[ModelMessage]
+    ) -> ConversationSummary:
+        nonlocal attempts
+        attempts += 1
+        try:
+            return await save(summary=summary, messages=messages)
+        finally:
+            if released and other.in_transaction:
+                await anyio.to_thread.run_sync(other.execute, 'COMMIT')
+
+    monkeypatch.setattr(conversations, 'save', save_then_release)
+    try:
+        if released:
+            result = await session.prompt('hello')
+            assert result.output == 'done'
+        else:
+            with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+                await session.prompt('hello')
+    finally:
+        if other.in_transaction:
+            other.execute('COMMIT')
+        other.close()
+
+    retried = [r.getMessage() for r in caplog.records if r.getMessage().startswith('Could not save the running turn')]
+    saved = await conversations.get(conversation_id=session.summary.id)
+    if released:
+        # The locked running save, its retry, and the completed save.
+        assert attempts == 3 and len(requests) == 2
+        assert retried == ['Could not save the running turn yet; trying again: database is locked']
+        assert saved.summary.outcome == 'completed' and saved.messages == session.messages
+    else:
+        # Every running save locked, then the turn never ran and nothing else was saved.
+        assert attempts == 3 and len(requests) == 1
+        assert len(retried) == 2
+        assert saved.summary.outcome == 'completed' and saved.messages == earlier
+
+
 async def test_a_locked_save_of_a_finished_turn_does_not_fail_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
