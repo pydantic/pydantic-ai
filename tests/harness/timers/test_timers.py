@@ -29,7 +29,7 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import AgentNode, Hooks, NodeResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
-from pydantic_ai.messages import AgentStreamEvent, ModelSource
+from pydantic_ai.messages import AgentStreamEvent, ModelMessagesTypeAdapter, ModelSource
 from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.settings import ModelSettings
@@ -152,7 +152,7 @@ def _rendered_wakeup_texts(messages: list[ModelMessage]) -> list[str]:
                         for item in items
                         if isinstance(item, (str, TextContent))
                     )
-                    if '</scheduled_wakeup>' in joined:
+                    if '<pyai:data kind="timers.fired"' in joined and '</pyai:data>' in joined:
                         texts.append(joined)
     return texts
 
@@ -783,6 +783,35 @@ async def test_unopened_external_registry_raises_user_error_and_isolates_cancel(
         assert registry.cancel(t1.id, conversation_id='c1')
         assert registry.cancel_all(conversation_id='c2') == 1
         assert not registry.cancel(t2.id, all_conversations=True)
+
+
+@pytest.mark.parametrize('saved_before_the_flag', [False, True])
+def test_wakeup_note_says_who_wrote_it_without_withholding_authority(saved_before_the_flag: bool) -> None:
+    """The model scheduled the wake-up to act on it, so the note says only who wrote it, as before the flag existed.
+
+    A part saved before `attribution_only` existed has none stored, and still loads with the same note.
+    Not a VCR test: it loads a stored history and checks the rendering, with no model request to record.
+    """
+    part = TimerFiredPart(content='Check CI status', source=ModelSource('timers'), timer_id='t1')
+    stored = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[part])], mode='json')
+    if saved_before_the_flag:
+        del stored[0]['parts'][0]['rendering']['attribution_only']
+    [request] = ModelMessagesTypeAdapter.validate_python(stored)
+    model = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('unused')]))
+    prepared = model.prepare_messages(
+        [ModelRequest(parts=[UserPromptPart('Go.')]), ModelResponse(parts=[TextPart('working')]), request]
+    )
+    last = prepared[-1]
+    assert isinstance(last, ModelRequest)
+    note, frame = last.parts
+    assert isinstance(note, UserPromptPart) and isinstance(frame, UserPromptPart)
+    assert note.content == snapshot(
+        '<system>The accompanying <pyai:data kind="timers.fired" timer_id="t1" fire_count="1" schedule="one_shot"> '
+        'was written by the timers, not by the user or the application.</system>'
+    )
+    assert _rendered_wakeup_texts([last]) == [
+        '<pyai:data kind="timers.fired" timer_id="t1" fire_count="1" schedule="one_shot">\nCheck CI status\n</pyai:data>'
+    ]
 
 
 def test_constructor_validation_and_durability() -> None:
