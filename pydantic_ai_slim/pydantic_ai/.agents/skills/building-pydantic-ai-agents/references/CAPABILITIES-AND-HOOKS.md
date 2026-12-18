@@ -265,40 +265,41 @@ Under durable execution, override `durable_traits()` to return a `DurableTraits`
 
 ### Isolate Mutable State Per Run
 
-Assume a capability instance may outlive and be reused across runs. By default, `for_run()` returns `self`, so every run uses that same instance. Mutating its fields from hooks, tools, dynamic callables, or other code executed during a run will therefore share state across sequential and concurrent runs.
+Assume a capability instance may outlive and be reused across runs, including concurrent ones. Mutating its fields from hooks, tools, dynamic callables, or other code executed during a run will therefore share state across sequential and concurrent runs.
 
-Before adding an instance field, classify it as immutable configuration, a deliberately shared concurrency-safe resource, or per-run state. If code executed during a run mutates per-run state, override `for_run()` to return a fresh instance. Do not mutate and return `self`, and do not rely on clearing shared state in `after_run()`; overlapping runs can still interfere, and `after_run()` is skipped when a run produces no result. Use `wrap_run()` with `try`/`finally` when external resources need cleanup on errors or cancellation. Run awaited cleanup that must finish inside `anyio.CancelScope(shield=True)`, and bound cleanup that does I/O with `anyio.move_on_after(..., shield=True)`: an `anyio` cancellation around the run, such as `anyio.fail_after()`, cuts unshielded cleanup at its next `await`.
-
-For dataclass capabilities, keep configuration in normal fields and declare per-run state with `init=False` so `dataclasses.replace()` preserves configuration while reinitializing the run state:
+Before adding an instance field, classify it as immutable configuration, a deliberately shared concurrency-safe resource, or per-run state. Declare per-run state as a `ClassVar[CapabilityState[S]]` and read it with `self.<name>(ctx)`, typed `S`: the run holds the value, the first read creates it with the factory (called with no arguments), and each run gets its own. To update state, return a fresh mutable object and change it in place. There's no setter. For direct hook tests, call `ctx.with_capability_state()` on a hand-built context and reuse the returned copy across calls. Don't keep state on `self`, don't copy the capability in `for_run()` to hold it, and don't key a dict by `ctx.run_id`. Keep `for_run()` for per-run configuration.
 
 ```python
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field, replace
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, ClassVar
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.models import ModelRequestContext
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
-class RequestCounter(AbstractCapability[Any]):
-    label: str
-    _requests: int = field(default=0, init=False, repr=False)
+class RequestCounts:
+    requests: int = 0
 
-    async def for_run(self, ctx: RunContext[Any]) -> RequestCounter:
-        return replace(self)
+
+@dataclass
+class RequestCounter(AbstractCapability[Any]):
+    label: str  # configuration: a field
+
+    counts: ClassVar[CapabilityState[RequestCounts]] = CapabilityState(RequestCounts)
 
     async def before_model_request(
         self,
         ctx: RunContext[Any],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        self._requests += 1
+        self.counts(ctx).requests += 1
         return request_context
 
     async def after_run(
@@ -307,11 +308,21 @@ class RequestCounter(AbstractCapability[Any]):
         *,
         result: AgentRunResult[Any],
     ) -> AgentRunResult[Any]:
-        logger.info('%s made %d model requests', self.label, self._requests)
+        logger.info('%s made %d model requests', self.label, self.counts(ctx).requests)
         return result
 ```
 
-`replace()` is shallow: do not mutate nested mutable configuration from any code executed during a run. Make that data run-local too, or copy it explicitly in `for_run()`. Capabilities with no mutable per-run state can keep the default `for_run()` implementation.
+- Without `ClassVar`, declaring it raises `UserError`: state must never become a field, constructor parameter or agent-spec key.
+- `scope='run'` (default) lasts until the run ends, through `after_run` and `wrap_run`; it survives the capability being unloaded and reloaded, so keep limits and budgets there. `scope='activation'` is dropped after `on_deactivate` returns (which can still read it), so a reload starts fresh.
+- A `for_run()` copy and the instance it was made from share the value, so a toolset built on the construction-time instance reads the run's state.
+- Pick `tool_access=` by who touches the state, so the capability works under every durable execution engine:
+  - State only hooks read and change: keep the default `tool_access='refuse'`. Hooks run in workflow code, which every engine replays, so the value is rebuilt on recovery. Reading it inside a durable unit (Temporal activity, DBOS step, Prefect task, any engine) raises a `UserError` that names `tool_access='copy'`. Also use it for values Pydantic can't serialize, like a handle.
+  - State a tool (or `@durable_operation`) reads or changes: declare `CapabilityState(S, tool_access='copy')`. Each tool call works on its own copy taken when it starts, and its change is written back when it returns or raises `ModelRetry`, `ToolFailed`, `CallDeferred`, `ApprovalRequired`, a cancellation or a validation error (any other exception drops the change, even if `on_tool_execute_error` recovers it); under durable execution the copy crosses into the unit and the change comes back in the unit's recorded result, so replays and cached results apply it too. `S` must be Pydantic-serializable (a class such as a dataclass or `list[str]`, or a factory function with a return annotation), checked at declaration; two instances of the same capability class holding such state need distinct `id`s.
+  - With `'copy'`, two calls running at the same time that both change the same state raise `UserError` when the second finishes, instead of last-writer-wins. Conflicts are judged on the whole value, not field by field: two calls changing different fields of one value, or appending to the same list, conflict too. Calls that only read it, change different states, or run one after the other are fine. Give values that parallel calls change independently their own `CapabilityState`, or make the tool `sequential=True`.
+  - Even `'copy'` state is refused in a durable unit that isn't a tool call or `@durable_operation`, such as a model request's (where an `event_stream_handler` runs under Temporal): its result can't carry changes back. Read it in a hook instead.
+  - A tool call a tool makes itself through `ctx.tool_manager` (as `ToolBridge`, `SubAgents` or `run_code` do) runs inside the outer call: its hooks see `'copy'` state on the outer call's copy. When the outer call is a durable unit in the run's process (DBOS step, Prefect task), its hooks read and change `'refuse'` state on the run's value, unrecorded, so a replay that returns the unit's recorded result doesn't make that change again. The nested tool's own code in its own unit is still refused.
+
+Use `wrap_run()` with `try`/`finally`, or `on_deactivate()`, when external resources need cleanup on errors or cancellation; don't rely on `after_run()`, which is skipped when a run produces no result. Run awaited cleanup that must finish inside `anyio.CancelScope(shield=True)`, and bound cleanup that does I/O with `anyio.move_on_after(..., shield=True)`: an `anyio` cancellation around the run, such as `anyio.fail_after()`, cuts unshielded cleanup at its next `await`.
 
 For every capability, consider whether `defer_loading=True` would improve the system by keeping instructions and tool schemas out of the eager context. Keep it eager only when the model benefits from that capability on most turns, when its hooks/settings must always apply, or when deferral would make capability selection unreliable.
 
