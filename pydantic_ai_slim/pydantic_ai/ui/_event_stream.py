@@ -75,6 +75,7 @@ from ._utils import (
     client_tool_availability_delta,
     client_tool_return,
     record_tool_ui_visibility,
+    record_unloaded_tool_ui_visibilities,
     return_ui_visibility,
     ui_visibility_of,
     warn_client_held_history_with_hidden_tools,
@@ -819,8 +820,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                     return None
                 return event if part is event.part else replace(event, part=part)
             case CapabilityLoadDeltaEvent():
-                for tool_def in event.part.tool_defs:
-                    record_tool_ui_visibility(self._tool_ui_visibilities, tool_def.name, tool_def.ui_visibility)
+                record_unloaded_tool_ui_visibilities(self._tool_ui_visibilities, event.part)
                 return event
             case ToolAvailabilityDeltaEvent():
                 # A `'private'` tool's name is no more the client's than its calls: neither its reveal nor its removal.

@@ -299,10 +299,33 @@ def record_tool_ui_visibility(
         visibility_by_tool_name[tool_name] = visibility
 
 
+def record_unloaded_tool_ui_visibilities(
+    visibility_by_tool_name: dict[str, ToolUIVisibility], part: CapabilityLoadDeltaPart
+) -> None:
+    """Record the `ui_visibility` an unload's record keeps for its tools: stored definitions, or a `prepare_tools` change."""
+    record = part._prepared_tools  # pyright: ignore[reportPrivateUsage]
+    if record is None:
+        return
+    for definition in record.definitions:
+        name = definition.get('name')
+        if isinstance(name, str):
+            record_tool_ui_visibility(visibility_by_tool_name, name, _ui_visibility(definition.get('ui_visibility')))
+    for name, fields in record.changed.items():
+        record_tool_ui_visibility(visibility_by_tool_name, name, _ui_visibility(fields.get('ui_visibility')))
+
+
+def _ui_visibility(value: object) -> ToolUIVisibility | None:
+    match value:
+        case 'public' | 'redacted' | 'private':
+            return value
+        case _:
+            return None
+
+
 def tool_ui_visibilities(messages: Sequence[ModelMessage]) -> dict[str, ToolUIVisibility]:
     """The `ui_visibility` stamps `messages` hold for each function tool, by name.
 
-    Read from its calls and returns, and from the tool definitions an unloaded capability's record keeps. A tool
+    Read from its calls and returns, and from what an unloaded capability's record keeps of its tools. A tool
     stamped `'private'` anywhere is `'private'`, so every availability record naming it is hidden alike.
     """
     visibility_by_tool_name: dict[str, ToolUIVisibility] = {}
@@ -311,8 +334,7 @@ def tool_ui_visibilities(messages: Sequence[ModelMessage]) -> dict[str, ToolUIVi
             if isinstance(part, (ToolCallPart, ToolReturnPart)):
                 record_tool_ui_visibility(visibility_by_tool_name, part.tool_name, part.ui_visibility)
             elif isinstance(part, CapabilityLoadDeltaPart):
-                for tool_def in part.tool_defs:
-                    record_tool_ui_visibility(visibility_by_tool_name, tool_def.name, tool_def.ui_visibility)
+                record_unloaded_tool_ui_visibilities(visibility_by_tool_name, part)
     return visibility_by_tool_name
 
 
