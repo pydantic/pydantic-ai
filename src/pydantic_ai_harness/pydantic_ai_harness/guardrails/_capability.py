@@ -588,7 +588,19 @@ def _recorded_screened(messages: Sequence[ModelMessage], owner: str) -> set[_Scr
     Only a history the application kept holds the record: `sanitize_messages` drops the reserved namespace from a
     client's messages, so a client can't mark the prompts it sends as screened.
     """
-    return {key for message in messages if isinstance(message, ModelRequest) for key in _recorded_keys(message, owner)}
+    recorded: set[_ScreeningKey] = set()
+    unrecorded: set[_ScreeningKey] = set()
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        keys = set(_recorded_keys(message, owner))
+        recorded |= keys
+        unrecorded |= {
+            key for part in message.parts if _is_lowered_part(part) and (key := _screening_key(part)) not in keys
+        }
+    # A record covers only the request it's on: another occurrence of the same prompt, such as one a client sent
+    # again with the same text and timestamp, has none, so it's screened.
+    return recorded - unrecorded
 
 
 def _record_screened(history: list[ModelMessage], owner: str, screened: set[_ScreeningKey]) -> None:

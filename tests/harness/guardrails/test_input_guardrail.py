@@ -2625,6 +2625,13 @@ class _EnqueueBeforeFirstRequest(AbstractCapability[Any]):
         return request_context
 
 
+class _InnermostEnqueuer(_EnqueueBeforeFirstRequest):
+    """Also sits innermost, like `InputGuardrail`, so its hook can run after the guard's."""
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='innermost')
+
+
 class TestInputGuardrailEnteringParts:
     """Input guardrails screen every part at `'user'` authority that enters a model request, each once."""
 
@@ -3091,6 +3098,8 @@ class TestInputGuardrailEnteringParts:
                     parts=[
                         SystemPromptPart(f'rule {turn}', timestamp=stamp),
                         SystemPromptPart('shared rule', timestamp=stamp),
+                        # The same text and timestamp every turn: each turn's is still a new occurrence.
+                        SystemPromptPart('same rule', timestamp=datetime(2026, 1, 1, tzinfo=UTC)),
                     ]
                 )
             ]
@@ -3102,9 +3111,9 @@ class TestInputGuardrailEnteringParts:
             stored = result.all_messages()
 
         assert screened == [
-            ['question 0', 'rule 0', 'shared rule'],
-            ['question 1', 'rule 1', 'shared rule'],
-            ['question 2', 'rule 2', 'shared rule'],
+            ['question 0', 'rule 0', 'same rule', 'shared rule'],
+            ['question 1', 'rule 1', 'same rule', 'shared rule'],
+            ['question 2', 'rule 2', 'same rule', 'shared rule'],
         ], 'one check for each new system prompt, none for those the history already held'
 
     async def test_a_client_cannot_mark_its_lowered_system_prompts_as_screened(self) -> None:
@@ -3149,6 +3158,29 @@ class TestInputGuardrailEnteringParts:
 
         assert seen == ['hello', 'FORBIDDEN: queued while the request was prepared']
         assert calls == 0 and result.output == 'no'
+
+    @pytest.mark.parametrize('enqueuer_first', [True, False])
+    async def test_a_message_another_innermost_hook_queues_never_reaches_the_model_unscreened(
+        self, enqueuer_first: bool
+    ) -> None:
+        """Queued by a hook that runs after the guard's, it waits for the next request, which screens it."""
+        seen, guard = self._guard()
+        sent: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(repr(messages))
+            return ModelResponse(parts=[TextPart('sent')])
+
+        guardrail = InputGuardrail[Any](guard=guard)
+        enqueuer = _InnermostEnqueuer()
+        capabilities = [enqueuer, guardrail] if enqueuer_first else [guardrail, enqueuer]
+        agent = Agent(FunctionModel(respond), capabilities=capabilities)
+
+        result = await agent.run('hello')
+
+        assert 'FORBIDDEN: queued while the request was prepared' in seen
+        assert not any('FORBIDDEN' in request for request in sent)
+        assert result.output == 'no'
 
     async def test_a_queued_message_sharing_the_prompts_timestamp_is_still_screened(self) -> None:
         seen, guard = self._guard()

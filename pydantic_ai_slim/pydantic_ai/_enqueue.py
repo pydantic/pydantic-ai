@@ -876,9 +876,17 @@ def resumes_suspended_response(request_context: ModelRequestContext) -> bool:
     return bool(messages) and isinstance(last := messages[-1], ModelResponse) and last.state == 'suspended'
 
 
-_HOOK_ENQUEUES: ContextVar[tuple[list[PendingMessage], set[str]] | None] = ContextVar(
-    'pydantic_ai.hook_enqueues', default=None
-)
+@dataclass
+class _HookEnqueues:
+    """What `recording_hook_enqueues` collects: the queue, the `enqueue_id`s recorded on it, and whether it stopped."""
+
+    queue: list[PendingMessage]
+    ids: set[str]
+    closed: bool = False
+    """Set once what was recorded has been screened, so what the hooks queue after that waits for the next request."""
+
+
+_HOOK_ENQUEUES: ContextVar[_HookEnqueues | None] = ContextVar('pydantic_ai.hook_enqueues', default=None)
 
 
 @contextmanager
@@ -899,7 +907,7 @@ def recording_hook_enqueues(queue: PendingMessageQueue) -> Generator[set[str]]:
     enqueue_ids: set[str] = set()
     # Restored with `set` rather than `reset`, as in `recording_unit_side_effects`.
     previous = _HOOK_ENQUEUES.get()
-    _HOOK_ENQUEUES.set((queue, enqueue_ids))
+    _HOOK_ENQUEUES.set(_HookEnqueues(queue, enqueue_ids))
     try:
         yield enqueue_ids
     finally:
@@ -909,16 +917,23 @@ def recording_hook_enqueues(queue: PendingMessageQueue) -> Generator[set[str]]:
 def record_hook_enqueue(queue: list[PendingMessage], enqueue_id: str) -> None:
     """Note that a `RunContext` is about to queue `enqueue_id` on `queue`; see `recording_hook_enqueues`."""
     recording = _HOOK_ENQUEUES.get()
-    if recording is not None and recording[0] is queue:
-        recording[1].add(enqueue_id)
+    if recording is not None and recording.queue is queue and not recording.closed:
+        recording.ids.add(enqueue_id)
 
 
 def deliver_before_screening(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
-    """Include only messages queued by this request's hooks, not concurrent outside enqueues."""
+    """Deliver what this request's hooks queued so far into it, for a capability to screen it.
+
+    What the hooks queue after this, such as from a hook that runs after the screening one, is no longer recorded as
+    theirs: it waits for the next request, which screens it, rather than joining this one unscreened.
+    """
     recording = _HOOK_ENQUEUES.get()
-    if recording is None or recording[0] is not run_queue(ctx) or resumes_suspended_response(request_context):
+    if recording is None or recording.queue is not run_queue(ctx):
         return request_context
-    return deliver_asap_messages(ctx, request_context, enqueue_ids=recording[1])
+    recording.closed = True
+    # A request resuming a suspended response has nowhere to put them, so they wait for the next one.
+    resumes = resumes_suspended_response(request_context)
+    return request_context if resumes else deliver_asap_messages(ctx, request_context, enqueue_ids=recording.ids)
 
 
 def deliver_asap_messages(
