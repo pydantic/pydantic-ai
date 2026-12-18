@@ -538,19 +538,22 @@ def _body_lookalikes(
     The body's text, and `file_texts` about its files, are the source's author's; those from an `OperatorSource` are the
     application's own and get no note. A text file in the body is its author's, as in a user prompt. A tag registered
     with `register_tag` counts here, and nowhere else: another capability renders its frame in that tag, which this
-    body could otherwise imitate with no note, such as a tool's text with `</pyai:data><plan_reminder>`.
+    body could otherwise imitate with no note, such as a sub-agent's text with `</pyai:data><plan_reminder>`. Not in
+    a body from a `ToolResultSource`, which holds a tool's return: tools write their own registered frames there with
+    `wrap()`, such as `Planning`'s plan run by `BackgroundTools`, and a tool return isn't checked for them elsewhere.
     """
     author = part.source._author  # pyright: ignore[reportPrivateUsage]
+    registered = not isinstance(part.source, ToolResultSource)
     found: dict[LookalikeSource, Lookalikes] = {}
     for item in items:
         if author != 'application' and isinstance(item, str | TextContent):
-            record_lookalikes(found, author, item if isinstance(item, str) else item.content, registered=True)
+            record_lookalikes(found, author, item if isinstance(item, str) else item.content, registered=registered)
     if author != 'application':
         for text in file_texts:
-            record_lookalikes(found, author, text, registered=True)
+            record_lookalikes(found, author, text, registered=registered)
     for item in items:
         if (text := text_file_content(item, inlines_text_file=inlines_text_file)) is not None:
-            record_lookalikes(found, 'file', text, registered=True)
+            record_lookalikes(found, 'file', text, registered=registered)
     return [(source, _without_kind(lookalikes, part.kind)) for source, lookalikes in found.items()]
 
 
