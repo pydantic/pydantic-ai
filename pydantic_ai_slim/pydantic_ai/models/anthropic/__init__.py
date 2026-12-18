@@ -1525,10 +1525,16 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             self,
             model_settings,
             model_request_parameters,
-            supports_strict_tools=lambda: self.profile.get('supports_json_schema_output', False),
+            supports_strict_tools=self._sends_strict_tools,
             sent_tools=lambda settings, params: self._tool_choice_declarations(
                 cast(AnthropicModelSettings, settings or {}), params
             )[0].values(),
+        )
+
+    def _sends_strict_tools(self) -> bool:
+        """Whether a tool with `strict=True` is sent with `strict`."""
+        return self.profile.get('supports_json_schema_output', False) and self.profile.get(
+            'anthropic_supports_strict_tool_definition', True
         )
 
     def _warn_lossy_strict_tools(
@@ -1548,7 +1554,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         transformer = self.profile.get('json_schema_transformer')
         if (
             PREPARE_WARNINGS_SUPPRESSED.get()
-            or not self.profile.get('supports_json_schema_output', False)
+            or not self._sends_strict_tools()
             or transformer is None
             or not issubclass(transformer, AnthropicJsonSchemaTransformer)
         ):
@@ -4552,7 +4558,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             'description': f.description or '',
             'input_schema': f.parameters_json_schema,
         }
-        if f.strict and self.profile.get('supports_json_schema_output', False):
+        if f.strict and self._sends_strict_tools():
             tool_param['strict'] = f.strict
         if model_settings.get('anthropic_eager_input_streaming'):
             tool_param['eager_input_streaming'] = True

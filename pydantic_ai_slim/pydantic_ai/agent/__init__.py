@@ -3089,7 +3089,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             capabilities: The capabilities to use instead of the agent's configured capabilities. When set,
                 these replace (not merge with) the agent's existing capabilities. To add to the existing
                 set, include them explicitly:
-                `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.
+                `agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`.
+                Build the list from `effective_root_capability` rather than `root_capability`, so a nested
+                override keeps the capabilities and hooks of the override it sits inside.
                 On an agent with a durability capability, build the list this way: a list without the bound
                 durability capability raises a `UserError`, and inside a durable workflow or flow, the
                 capabilities the list adds follow the rules for capabilities passed to a run.
@@ -4166,18 +4168,23 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     ) -> tuple[CombinedCapability[AgentDepsT], frozenset[int]]:
         """Build the root capability `override(capabilities=...)` installs, binding only what the agent hasn't bound.
 
-        Items taken from `root_capability.capabilities` are bound to this agent already, so they pass through;
-        every other item goes through `for_agent`, and so does anything it holds. The agent's own capabilities
-        validate the leaves that pass through, before anything is bound: a durability capability reached any
-        other way would be bound again and register its durable units a second time.
+        Items taken from `root_capability.capabilities`, or from the `capabilities` of an enclosing override's
+        `effective_root_capability`, are bound to this agent already, so they pass through; every other item goes
+        through `for_agent`, and so does anything it holds. The agent's own capabilities validate the leaves that
+        pass through, before anything is bound: a durability capability reached any other way would be bound
+        again and register its durable units a second time.
 
-        Also returns the ids of the infrastructure capabilities injected for what the list leaves out.
+        Also returns the ids of the infrastructure capabilities injected for what the list leaves out, including
+        those the enclosing override injected, which a nested list built from its tree passes through.
         """
         override_caps = wrap_capability_funcs(capabilities)
         supplied = len(override_caps)
         _inject_auto_capabilities(override_caps)
         _reject_second_of_a_kind(override_caps)
+        outer = self._override_root_capability.get()
         configured = {id(capability) for capability in self._root_capability.capabilities}
+        if outer is not None:
+            configured.update(id(capability) for capability in outer.value[0].capabilities)
         _reject_under_a_new_engine(
             override_caps, unbound=[capability for capability in override_caps if id(capability) not in configured]
         )
@@ -4196,6 +4203,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         ]
         # `_inject_auto_capabilities` appends, so the injected items are the tail.
         injected = frozenset(id(leaf) for capability in bound[supplied:] for leaf in leaf_capabilities(capability))
+        if outer is not None:
+            injected |= outer.value[1]
         return CombinedCapability(bound), injected
 
     def _bind_run_capabilities(
@@ -4728,6 +4737,17 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     def root_capability(self) -> CombinedCapability[AgentDepsT]:
         """The root capability of the agent, containing all registered capabilities."""
         return self._root_capability
+
+    @property
+    def effective_root_capability(self) -> CombinedCapability[AgentDepsT]:
+        """The root capability a run started here would use.
+
+        This is the tree of the innermost [`override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override]
+        active in this context, or [`root_capability`][pydantic_ai.agent.AbstractAgent.root_capability] when none is.
+        It doesn't include capabilities passed to a single run, which are read from its
+        [`RunContext`][pydantic_ai.tools.RunContext].
+        """
+        return self._effective_root_capability()
 
     def _overridden(self) -> bool:
         return self._override_active.get()
@@ -6359,7 +6379,7 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
         patch_id
         for leaf in leaves
         for patch_id in leaf.durable_traits().replay_patches
-        if leaf._needs_replay_patch(patch_id)  # pyright: ignore[reportPrivateUsage]
+        if leaf._needs_replay_patch(ctx, patch_id)  # pyright: ignore[reportPrivateUsage]
     ]
     if not patch_ids:
         return
