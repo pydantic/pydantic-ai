@@ -566,7 +566,7 @@ class TestServer:
             assert reply['delivery']['reason'] == 'unknown sender'
             assert await inbox.pending() == []
 
-    async def test_a_sender_whose_process_is_gone_is_refused(
+    async def test_a_sender_whose_socket_answers_an_invalid_frame_is_refused(
         self, network: LocalSocketPeerNetwork, group: Path
     ) -> None:
         write_record(group, DEAD_ID)
@@ -588,7 +588,9 @@ class TestServer:
             assert reply['delivery']['reason'] == 'unknown sender'
             assert await inbox.pending() == []
 
-    async def test_a_sender_with_an_unusable_pid_is_refused(self, network: LocalSocketPeerNetwork, group: Path) -> None:
+    async def test_a_sender_with_a_huge_pid_is_refused_when_its_socket_answers_garbage(
+        self, network: LocalSocketPeerNetwork, group: Path
+    ) -> None:
         write_record(group, DEAD_ID, pid=2**70)
         async with serve_raw(group, DEAD_ID, b'garbage'), self.member(network, group) as (path, _, bob_id):
             reply = json.loads(await request(path, send_frame(peer_message(bob_id, DEAD_ID))))
