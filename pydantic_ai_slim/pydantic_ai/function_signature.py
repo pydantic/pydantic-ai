@@ -743,8 +743,18 @@ def _build_params_from_schema(
         return {**required_params, **optional_params}
 
     # True and {} both normalize to {} here, which the walker renders as _ANY.
+    # A type's name is its identity in `referenced_types`, and a `$ref` finds its def by name. The extra values are
+    # walked from a path whose type name starts no name taken so far, so a type generated for them is never taken
+    # for one a named property generated. The digits added outnumber those that follow the prefix in any taken name.
+    prefix = _path_to_typename(tool_name, 'additionalProperties')
+    tails = [name[len(prefix) :] for name in (*referenced_types, *defs) if name.startswith(prefix)]
+    digits = max((len(tail) - len(tail.lstrip('0123456789')) for tail in tails), default=-1) + 1
     kwargs_type = _schema_to_type_expr(
-        _normalize_schema_node(additional_properties), defs, referenced_types, tool_name, 'additionalProperties'
+        _normalize_schema_node(additional_properties),
+        defs,
+        referenced_types,
+        tool_name,
+        'additionalProperties' + '2' * digits,
     )
 
     taken_names = {param.name for params in (required_params, optional_params) for param in params.values()}

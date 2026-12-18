@@ -2552,3 +2552,194 @@ def test_from_schema_top_level_additional_properties_variadic_only(additional_pr
     rendered = signature.render('...', name='search')
     assert rendered == expected + '\n    ...'
     ast.parse(rendered)
+
+
+def _render_with_type_definitions(schema: dict[str, Any]) -> str:
+    signature = FunctionSignature.from_schema(name='search', parameters_schema=schema)
+    conflicting = FunctionSignature.get_conflicting_type_names([signature])
+    return '\n\n'.join(
+        [
+            *FunctionSignature.render_type_definitions([signature], conflicting),
+            signature.render('...', name='search'),
+        ]
+    )
+
+
+def test_from_schema_top_level_additional_properties_name_collision_with_property() -> None:
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'additionalProperties': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
+        },
+        'additionalProperties': {'type': 'object', 'properties': {'y': {'type': 'integer'}}},
+    }
+    rendered = _render_with_type_definitions(schema)
+    assert rendered == snapshot("""\
+class SearchAdditionalproperties(TypedDict):
+    x: NotRequired[str]
+
+class SearchAdditionalproperties2(TypedDict):
+    y: NotRequired[int]
+
+def search(*, additionalProperties: SearchAdditionalproperties | None = None, **kwargs: SearchAdditionalproperties2) -> Any:
+    ...\
+""")
+    ast.parse(rendered)
+
+
+def test_from_schema_top_level_additional_properties_nested_prefix_collision() -> None:
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'additionalProperties': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
+            'additionalProperties2.y': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
+        },
+        'additionalProperties': {
+            'type': 'object',
+            'properties': {'y': {'type': 'object', 'properties': {'w': {'type': 'integer'}}}},
+        },
+    }
+    rendered = _render_with_type_definitions(schema)
+    assert rendered == snapshot("""\
+class SearchAdditionalproperties(TypedDict):
+    x: NotRequired[str]
+
+class SearchAdditionalproperties2Y(TypedDict):
+    x: NotRequired[str]
+
+class SearchAdditionalproperties22(TypedDict):
+    y: NotRequired[SearchAdditionalproperties22Y]
+
+class SearchAdditionalproperties22Y(TypedDict):
+    w: NotRequired[int]
+
+def search(*, additionalProperties: SearchAdditionalproperties | None = None, additionalProperties2_y: SearchAdditionalproperties2Y | None = None, **kwargs: SearchAdditionalproperties22) -> Any:
+    ...\
+""")
+    ast.parse(rendered)
+
+
+def test_from_schema_top_level_additional_properties_array_items_collision() -> None:
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'additionalPropertiesItem': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
+        },
+        'additionalProperties': {
+            'type': 'array',
+            'items': {'type': 'object', 'properties': {'y': {'type': 'integer'}}},
+        },
+    }
+    rendered = _render_with_type_definitions(schema)
+    assert rendered == snapshot("""\
+class SearchAdditionalpropertiesitem(TypedDict):
+    x: NotRequired[str]
+
+class SearchAdditionalproperties2item(TypedDict):
+    y: NotRequired[int]
+
+def search(*, additionalPropertiesItem: SearchAdditionalpropertiesitem | None = None, **kwargs: list[SearchAdditionalproperties2item]) -> Any:
+    ...\
+""")
+    ast.parse(rendered)
+
+
+def test_from_schema_top_level_additional_properties_def_name_collision() -> None:
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'a': {'type': 'string'}},
+        'additionalProperties': {
+            'type': 'object',
+            'properties': {'c': {'$ref': '#/$defs/SearchAdditionalproperties'}},
+        },
+        '$defs': {'SearchAdditionalproperties': {'enum': ['r', 'g']}},
+    }
+    rendered = _render_with_type_definitions(schema)
+    assert rendered == snapshot("""\
+class SearchAdditionalproperties2(TypedDict):
+    c: NotRequired[Literal['r', 'g']]
+
+def search(*, a: str | None = None, **kwargs: SearchAdditionalproperties2) -> Any:
+    ...\
+""")
+    ast.parse(rendered)
+
+
+def test_from_schema_top_level_additional_properties_inline_object_no_collision() -> None:
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'a': {'type': 'string'}},
+        'additionalProperties': {'type': 'object', 'properties': {'y': {'type': 'integer'}}},
+    }
+    rendered = _render_with_type_definitions(schema)
+    assert rendered == snapshot("""\
+class SearchAdditionalproperties(TypedDict):
+    y: NotRequired[int]
+
+def search(*, a: str | None = None, **kwargs: SearchAdditionalproperties) -> Any:
+    ...\
+""")
+    ast.parse(rendered)
+
+
+_ADDITIONAL_PROPERTIES_COLLISION_SCHEMAS: list[dict[str, Any]] = [
+    {
+        'type': 'object',
+        'properties': {
+            'additionalProperties': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
+        },
+        'additionalProperties': {'type': 'object', 'properties': {'y': {'type': 'integer'}}},
+    },
+    {
+        'type': 'object',
+        'properties': {
+            'additionalProperties': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
+            'additionalProperties2.y': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
+        },
+        'additionalProperties': {
+            'type': 'object',
+            'properties': {'y': {'type': 'object', 'properties': {'w': {'type': 'integer'}}}},
+        },
+    },
+    {
+        'type': 'object',
+        'properties': {
+            'additionalPropertiesItem': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
+        },
+        'additionalProperties': {
+            'type': 'array',
+            'items': {'type': 'object', 'properties': {'y': {'type': 'integer'}}},
+        },
+    },
+    {
+        'type': 'object',
+        'properties': {'a': {'type': 'string'}},
+        'additionalProperties': {
+            'type': 'object',
+            'properties': {'c': {'$ref': '#/$defs/SearchAdditionalproperties'}},
+        },
+        '$defs': {'SearchAdditionalproperties': {'enum': ['r', 'g']}},
+    },
+    {
+        'type': 'object',
+        'properties': {'kwargs': {'type': 'string'}, 'kwargs_': {'type': 'integer'}},
+        'additionalProperties': {'type': 'boolean'},
+    },
+]
+
+
+@pytest.mark.parametrize('schema', _ADDITIONAL_PROPERTIES_COLLISION_SCHEMAS)
+def test_from_schema_top_level_additional_properties_named_params_unchanged(schema: dict[str, Any]) -> None:
+    with_extra = FunctionSignature.from_schema(name='search', parameters_schema=deepcopy(schema))
+    without_extra_schema = deepcopy(schema)
+    del without_extra_schema['additionalProperties']
+    without_extra = FunctionSignature.from_schema(name='search', parameters_schema=without_extra_schema)
+
+    def named_params(signature: FunctionSignature) -> list[tuple[str, str, str, str | None]]:
+        return [
+            (param.name, param.kind, str(param.type), param.default)
+            for param in signature.params.values()
+            if param.kind == 'param'
+        ]
+
+    assert named_params(with_extra) == named_params(without_extra)

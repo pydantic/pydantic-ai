@@ -29,6 +29,7 @@ import pytest
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 from inline_snapshot import snapshot
 from pydantic import BaseModel, TypeAdapter, create_model
+from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import SchemaValidator, core_schema
 from pydantic_monty import (
     NOT_HANDLED,
@@ -5443,13 +5444,13 @@ class TestDynamicCatalog:
         assert instructions.dynamic is True
 
     async def test_code_mode_catalog_top_level_additional_properties_kwargs(self) -> None:
-        json_schema: dict[str, Any] = {
+        json_schema: JsonSchemaValue = {
             'type': 'object',
             'properties': {'a': {'type': 'string'}},
             'additionalProperties': {'type': 'integer'},
         }
 
-        def _search(a: str, **kwargs: int) -> Any:
+        def _search(a: str, **kwargs: int) -> None:
             # Only the signature reaches the model here.
             return None  # pragma: no cover
 
@@ -5462,6 +5463,27 @@ class TestDynamicCatalog:
         assert isinstance(instructions, InstructionPart)
         catalog_lines = [line for line in instructions.content.splitlines() if 'def search' in line]
         assert catalog_lines == snapshot(['async def search(*, a: str | None = None, **kwargs: int) -> Any:'])
+
+    async def test_run_code_delivers_top_level_additional_properties_kwarg(self) -> None:
+        received: dict[str, Any] = {}
+        json_schema: JsonSchemaValue = {
+            'type': 'object',
+            'properties': {'a': {'type': 'string'}},
+            'additionalProperties': {'type': 'integer'},
+        }
+
+        def _search(a: str, **kwargs: int) -> dict[str, Any]:
+            received.update(kwargs)
+            return {'a': a, **kwargs}
+
+        tool = Tool.from_schema(function=_search, name='search', description='A search.', json_schema=json_schema)
+        wrapper = CodeMode[object]().get_wrapper_toolset(FunctionToolset([tool]))
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        tools = await wrapper.get_tools(ctx)
+        result = await wrapper.call_tool('run_code', {'code': "await search(a='x', limit=3)"}, ctx, tools['run_code'])
+        assert received == {'limit': 3}
+        assert result.metadata['tool_calls']['pyd_ai_code_mode__1'].args == {'a': 'x', 'limit': 3}
 
     async def test_get_instructions_appends_to_upstream_string(self) -> None:
         class _UpstreamToolset(FunctionToolset[object]):
