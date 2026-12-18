@@ -351,7 +351,7 @@ async def test_entries_the_client_does_not_trust(skills_dir: Path):
     )
 
 
-async def test_server_tool_named_load_skill(skills_dir: Path):
+async def test_server_tool_named_load_mcp_skill(skills_dir: Path):
     server = skills_server(SkillsDirectoryProvider(roots=skills_dir, experimental_skills=True))
 
     @server.tool
