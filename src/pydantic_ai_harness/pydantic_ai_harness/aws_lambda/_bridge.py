@@ -737,7 +737,7 @@ def _schedule_step_operation(
     try:
         # Creating the task inside `step_context` makes it the task's context.
         task: asyncio.Task[T] = step_context.run(lambda: loop.create_task(_run_operation(operation)))
-    except BaseException as exc:  # pragma: lax no cover - runs when task creation fails, as under some test orders
+    except BaseException as exc:  # pragma: lax no cover - runs in some full coverage runs, not others
         result.set_exception(exc)
         return
     task.add_done_callback(lambda finished: _forward(finished, result))
