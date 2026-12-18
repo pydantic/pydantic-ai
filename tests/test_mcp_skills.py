@@ -5,6 +5,7 @@ The tests use an in-process FastMCP server that publishes a skills directory thr
 
 from __future__ import annotations
 
+import base64
 import sys
 from pathlib import Path
 from typing import Any
@@ -209,17 +210,38 @@ async def test_server_error_reading_a_file(server: FastMCP, skills_dir: Path):
         await Agent(FunctionModel(respond), toolsets=[toolset]).run('Go.')
 
 
+CHANGED = "The skill `pdf-processing` changed on the server. Load it again with `path` 'SKILL.md'."
+
+
 @pytest.mark.parametrize(
-    'contents',
+    'contents,expected',
     [
-        pytest.param([], id='no-item'),
-        pytest.param([{'uri': 'skill://pdf-processing/logo.png', 'blob': 'not base64!'}], id='bad-base64'),
+        pytest.param([], CHANGED, id='no-item'),
+        pytest.param([{'uri': 'skill://pdf-processing/logo.png', 'blob': 'not base64!'}], CHANGED, id='bad-base64'),
+        pytest.param(
+            [{'uri': 'skill://pdf-processing/logo.png', 'blob': base64.encodebytes(LOGO * 10).decode()}],
+            CHANGED,
+            id='other-bytes',
+        ),
+        pytest.param(
+            [
+                {
+                    'uri': 'skill://pdf-processing/logo.png',
+                    'blob': base64.encodebytes(LOGO).decode(),
+                    'mimeType': 'image/png',
+                }
+            ],
+            BinaryContent(LOGO, media_type='image/png'),
+            id='line-wrapped-base64',
+        ),
     ],
 )
-async def test_malformed_read_is_refused(server: FastMCP, monkeypatch: pytest.MonkeyPatch, contents: list[Any]):
-    """A read the server answers with no item or bad base64 is treated as a changed file.
+async def test_reads_a_fastmcp_server_does_not_send(
+    server: FastMCP, monkeypatch: pytest.MonkeyPatch, contents: list[Any], expected: Any
+):
+    """A read answered with no item, bad base64 or other bytes is refused; line-wrapped base64 is accepted.
 
-    A unit-level patch: a FastMCP server always sends one well-formed item, so only a broken server produces this.
+    A unit-level patch: a FastMCP server always sends one unwrapped item, so only other servers send these.
     """
     toolset = MCPToolset(server, include_skills=True)
     original = toolset.client.read_resource
@@ -232,9 +254,7 @@ async def test_malformed_read_is_refused(server: FastMCP, monkeypatch: pytest.Mo
     monkeypatch.setattr(toolset.client, 'read_resource', read_resource)
     calls = ({'skill': 'pdf-processing'}, {'skill': 'pdf-processing', 'path': 'logo.png'})
     result = await Agent(calls_then_text(*calls), toolsets=[toolset]).run('Go.')
-    assert tool_results(result.all_messages())[1] == snapshot(
-        "The skill `pdf-processing` changed on the server. Load it again with `path` 'SKILL.md'."
-    )
+    assert tool_results(result.all_messages())[1] == expected
 
 
 async def test_new_run_reads_files_of_skill_loaded_in_history(server: FastMCP):
