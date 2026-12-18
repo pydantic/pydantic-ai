@@ -11,7 +11,7 @@ import socket
 import stat
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -34,7 +34,6 @@ from pydantic_ai_harness.peers import (
     PeerSender,
     read_peer_message,
 )
-from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Unix sockets and POSIX modes')
@@ -318,24 +317,11 @@ class TestLocalSocketPeerNetwork:
             with pytest.raises(LookupError):
                 await alice.send(DEAD_ID, 'hi', key='k', reply_to='x' * 110_000)
 
-    async def test_a_departing_peer_refuses_a_message_still_in_flight(
-        self, group: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_a_departing_peer_refuses_a_message_still_in_flight(self, group: Path) -> None:
         network = LocalSocketPeerNetwork(group, timeout=5)
         inbox = LocalPeerInbox()
         replies: list[bytes] = []
-        accepted = asyncio.Event()
         proceed = asyncio.Event()
-
-        from pydantic_ai_harness.peers._socket import _Member  # pyright: ignore[reportPrivateUsage]
-
-        serve = _Member.serve
-
-        async def spy(member: _Member, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            accepted.set()
-            await serve(member, reader, writer)
-
-        monkeypatch.setattr('pydantic_ai_harness.peers._socket._Member.serve', spy)
 
         async def late_send(
             reader: asyncio.StreamReader, writer: asyncio.StreamWriter, sender_id: str, recipient_id: str
@@ -347,15 +333,18 @@ class TestLocalSocketPeerNetwork:
 
         async with network.join(handle='alice') as alice:
             sender_id = next(p.stem for p in sockets(group))
-            async with network.join(handle='bob', inbox=inbox):
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(network.join(handle='bob', inbox=inbox))
                 bob_id = await only_peer(alice)
-                accepted.clear()  # The listing probe above already served one of bob's connections.
                 reader, writer = await asyncio.open_unix_connection(str(group / f'{bob_id}.sock'))
+                await asyncio.sleep(0)  # Let the server accept callback queued by the connect run.
                 late = asyncio.create_task(late_send(reader, writer, sender_id, bob_id))
-                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    await accepted.wait()
+                # The exit task runs first: join marks the peer closed synchronously, then waits for this
+                # connection, so the late frame is answered as a refusal instead of reaching the inbox.
+                leaving = asyncio.create_task(stack.aclose())
                 proceed.set()
-            await late
+                await late
+                await leaving
         assert json.loads(replies[0])['delivery']['reason'] == 'not a recipient'
         assert await inbox.pending() == []
 
