@@ -463,6 +463,25 @@ def _share_prefix(conn: sqlite3.Connection, seq: int, run_id: str, parent_seq: i
         )
 
 
+_INLINE_HISTORY = "substr(messages, 1, 1) != '{'"
+"""Matches the snapshot rows written before messages were stored once, which hold the history's JSON list."""
+
+
+def _compact_snapshot(conn: sqlite3.Connection, seq: int, history: str) -> bool:
+    """Move snapshot `seq`'s inline `history` to stored messages; whether it did."""
+    try:
+        messages = _OBJECT_LIST_ADAPTER.validate_json(history)
+    except ValidationError:
+        _logger.warning('Skipping snapshot %d, whose history is not a JSON list', seq)
+        return False
+    _store_messages(conn, seq, messages)
+    conn.execute(
+        'UPDATE snapshots SET messages = ? WHERE seq = ?',
+        (json.dumps(_StoredMessages(stored_messages=len(messages))), seq),
+    )
+    return True
+
+
 @contextmanager
 def _atomically(conn: sqlite3.Connection, *, store_owned: bool, begin: str = 'BEGIN') -> Generator[None]:
     """Run the statements inside as one transaction, so they apply, and are read, all together.
@@ -1864,6 +1883,31 @@ class SqliteStepStore:
             'ORDER BY seq DESC LIMIT 1))',
             (run_id, run_id, self._max_snapshots_per_run, run_id),
         )
+
+    async def compact_inline_snapshots(self) -> int:
+        """Store the history of snapshots written before pydantic-ai-harness 0.58 once, as newer snapshots do; return how many.
+
+        Each row is rewritten in its own short transaction, so other writers keep going, and a row
+        whose history doesn't parse is left as it is. SQLite keeps the freed space until `VACUUM`.
+        """
+        return await anyio.to_thread.run_sync(self._sync_compact_inline_snapshots)
+
+    def _sync_compact_inline_snapshots(self) -> int:
+        compacted = seq = 0
+        next_sql = f'SELECT seq FROM snapshots WHERE seq > ? AND {_INLINE_HISTORY} ORDER BY seq LIMIT 1'
+        with self._connect() as conn:
+            # Found outside the write transaction, so scanning for rows doesn't hold up other writers.
+            while (row := conn.execute(next_sql, (seq,)).fetchone()) is not None:
+                (seq,) = row
+                with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
+                    # Unless it was pruned or compacted since.
+                    if (
+                        inline := conn.execute(
+                            f'SELECT messages FROM snapshots WHERE seq = ? AND {_INLINE_HISTORY}', (seq,)
+                        ).fetchone()
+                    ) is not None:
+                        compacted += _compact_snapshot(conn, seq, inline[0])
+        return compacted
 
     async def latest_snapshot(self, *, run_id: str, include_interrupted: bool = False) -> ContinuableSnapshot | None:
         row = await anyio.to_thread.run_sync(self._sync_load_latest_snapshot, run_id, include_interrupted)
