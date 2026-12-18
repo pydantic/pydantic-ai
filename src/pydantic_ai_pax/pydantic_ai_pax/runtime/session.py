@@ -3046,26 +3046,12 @@ class Session(Generic[DepsT, OutputT]):
                     await self._checkpoint.clear()
                     return result
                 except get_cancelled_exc_class() as cancelled:
-                    self._close_steering()
                     # Core captures partial responses and tool results during cleanup.
                     # If cancellation precedes graph startup, retain at least the prompt.
-                    self._messages = messages or [*previous, *submitted]
-                    self._mark_interrupted()
-                    try:
-                        with move_on_after(5, shield=True):
-                            await self._save_turn(outcome='cancelled')
-                    except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
-                        cancelled.add_note(f'Could not save cancelled turn: {exc}')
-                        logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+                    await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted])
                     raise
                 except Exception as exc:
-                    self._close_steering()
-                    self._report_setup_errors(exc)
-                    await self._checkpoint.clear()
-                    if self.conversations is not None:
-                        self._messages = messages or self._messages
-                        self._mark_interrupted()
-                        await self._save_turn(outcome='failed')
+                    await self._save_failed_turn(exc, messages)
                     raise
         finally:
             # Name held steering for close while pending and the last run context are still
@@ -3074,6 +3060,28 @@ class Session(Generic[DepsT, OutputT]):
             self.steering_reported = bool(
                 self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
             )
+
+    async def _save_cancelled_turn(self, cancelled: BaseException, messages: list[ModelMessage]) -> None:
+        """Save a cancelled turn as `cancelled`, noting on `cancelled` a save failure instead of raising it."""
+        self._close_steering()
+        self._messages = messages
+        self._mark_interrupted()
+        try:
+            with move_on_after(5, shield=True):
+                await self._save_turn(outcome='cancelled')
+        except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
+            cancelled.add_note(f'Could not save cancelled turn: {exc}')
+            logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+
+    async def _save_failed_turn(self, exc: Exception, messages: list[ModelMessage]) -> None:
+        """Report a failed turn's setup errors and save it as `failed` when the session persists conversations."""
+        self._close_steering()
+        self._report_setup_errors(exc)
+        await self._checkpoint.clear()
+        if self.conversations is not None:
+            self._messages = messages or self._messages
+            self._mark_interrupted()
+            await self._save_turn(outcome='failed')
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
         """The bound fallback's reselect token when an override run names part of its selection.
