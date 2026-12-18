@@ -406,8 +406,10 @@ Where the tracer comes from:
 - Record from `before_run` or the tool and model request hooks. `for_run` runs before the run's tracing
   settings are final and before its `invoke_agent` span opens, so it can use a tracer or content setting
   the run then drops. In a realtime session, `before_run` also runs before the session span opens.
-  `Skills` records the skills its scan skips from `for_run`, where it reads them, because a
-  capability it adds to the run would also have to be one a per-step `DynamicCapability` accepts.
+  `Skills` is a known exception, not a pattern to copy: it records the skills its scan skips from
+  `for_run`, where it reads them, so these records sit outside the run's `invoke_agent` span. Recording
+  them later would mean `Skills` adding a capability to the run, and that capability would still have to
+  pass the checks a per-step `DynamicCapability` makes on what it returns, since one can return `Skills`.
 - Replayed work is not exported twice only on Temporal, and only from `wrap_run` on. DBOS and Prefect
   don't report replay to these helpers.
 
