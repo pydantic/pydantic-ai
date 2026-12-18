@@ -115,6 +115,8 @@ print(result.output)
 
 Claude Code runs the search itself, so it counts against your plan's usage. Each search and its result come back as a [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] and a [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] named `web_search`, as with the [`anthropic` provider](anthropic.md), but a result has only the title and URL of each link. Claude Code also gives the model a summary of the pages, which the session keeps; history sent to a new Claude Code process carries the links only. `allowed_domains`, `blocked_domains`, `max_uses` or `external_web_access=False`, on the capability or a `WebSearchTool`, raises a `UserError`, as Claude Code takes none of them from a request. [`WebFetchTool`][pydantic_ai.native_tools.WebFetchTool] isn't supported, as Claude Code would fetch the page from your machine, so the [`WebFetch`](../capabilities/web-fetch.md) capability needs its local fallback, `WebFetch(local=True)`.
 
+If you continue the conversation with the [`anthropic` provider](anthropic.md), Pydantic AI sends Claude Code's answer and replays its thinking as plain text, but omits the web search calls and results.
+
 ## What Claude Code adds to the request
 
 With your instructions as its system prompt, Claude Code still adds:
