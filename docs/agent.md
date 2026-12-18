@@ -968,7 +968,7 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 Externally cancelling the consuming task works here too: the background run tears down, the propagating `CancelledError` carries the run state for `from_cancellation()`, and the handle's `all_messages()` and `usage` remain accessible afterwards.
 
-To request cancellation from a tool, an `event_stream_handler`, or a capability hook, call [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel]. This requests first-party cancellation, so the run ends with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] rather than an external `CancelledError`. `cancel()` itself returns normally — the cancellation is delivered at the calling code's next `await`, and the tool's return value is discarded either way (a tool that returns without awaiting finishes normally) — so a tool can still run cleanup after requesting it:
+To request cancellation from a tool, an `event_stream_handler`, or a capability hook, call [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel]. This requests first-party cancellation, so the run ends with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] rather than an external `CancelledError`. `cancel()` itself returns normally — the cancellation is delivered at the calling code's next `await`, and the tool's return value is discarded whether or not it awaits again. A tool or hook that returns without awaiting still stops the model request or tool call that would come next, so a tool can still run cleanup after requesting it:
 
 ```python {title="run_cancel_from_tool.py"}
 from pydantic_ai import Agent, RunCancelled, RunContext
