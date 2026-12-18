@@ -188,7 +188,7 @@ def _decoded(
     if isinstance(content, mcp_types.TextResourceContents):
         return content.text, content.text.encode()
     try:
-        return None, base64.b64decode(content.blob, validate=True)
+        return None, base64.b64decode(content.blob)
     except binascii.Error:
         return None, None
 
