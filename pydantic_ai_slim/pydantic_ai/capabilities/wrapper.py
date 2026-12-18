@@ -318,7 +318,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         return new_self
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        new_wrapped = await self.wrapped._for_run_keeping_authority(ctx)
+        # When the run knows the wrapped capability only as this wrapper, its `for_run` runs as the wrapper's code, as
+        # its hooks do.
+        new_wrapped = await self.wrapped._for_run_keeping_authority(ctx, attribute=self._registers_wrapped())
         if new_wrapped is self.wrapped:
             return self
         new_self = replace_no_init(self, wrapped=new_wrapped)
@@ -363,11 +365,23 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         if type(self).get_instructions is not WrapperCapability.get_instructions:
             relayed = self.wrapped._collect_instructions()
-            return self._attribute_container_instructions(normalize_instructions(self.get_instructions()), relayed)
-        # Pass through the wrapped capability's own attribution: a wrapper adopts the id of the
-        # capability it wraps, but a wrapper over a container has none to adopt and would
-        # otherwise flatten every leaf's contribution into one unaddressable part.
-        return self.wrapped._collect_instructions()
+            collected = self._attribute_container_instructions(normalize_instructions(self.get_instructions()), relayed)
+        else:
+            # Pass through the wrapped capability's own attribution: a wrapper adopts the id of the
+            # capability it wraps, but a wrapper over a container has none to adopt and would
+            # otherwise flatten every leaf's contribution into one unaddressable part.
+            collected = self.wrapped._collect_instructions()
+        if self._registers_wrapped():
+            return collected
+        # The run knows the wrapped capability only as this wrapper, so its instruction functions run as the wrapper's
+        # code, as its hooks do. Only the context they get changes: their parts keep the wrapped capability's ids.
+        return [replace(sourced, owner=self) if sourced.owner is self.wrapped else sourced for sourced in collected]
+
+    def _registers_wrapped(self) -> bool:
+        """Whether the run registers `wrapped` in `capabilities` itself, rather than only as this wrapper."""
+        registered: list[AbstractCapability[AgentDepsT]] = []
+        self.apply(registered.append)
+        return any(capability is self.wrapped for capability in registered)
 
     def _lowered_instruction_sources(
         self, *, wrappers_relay: bool = True

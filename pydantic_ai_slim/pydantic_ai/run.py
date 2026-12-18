@@ -957,9 +957,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             )
         if isinstance(event, _messages.CapabilityEvent):
             raise exceptions.UserError(
-                'Capability events belong to capabilities and can only be emitted from a capability hook or '
-                'capability-contributed tool. Application code should emit a `CustomEvent`; it can re-emit a '
-                'received capability event as one.'
+                'Capability events belong to capabilities and can only be emitted from a capability hook, '
+                "capability-contributed tool or capability's wrapper toolset. Application code should emit a "
+                '`CustomEvent`; it can re-emit a received capability event as one.'
             )
         self._graph_run.state.event_stream_buffer.append(event)
         return event

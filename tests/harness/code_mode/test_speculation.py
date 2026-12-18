@@ -44,6 +44,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
+from pydantic_ai.toolsets._capability_owned import capability_wrapper_toolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -198,6 +199,39 @@ class TestSpeculation:
         assert capability.speculation_stats.launched == 1
         assert capability.speculation_stats.adopted == 1
         assert capability.speculation_stats.evicted == 0
+
+    async def test_launched_tool_is_attributed_as_its_cold_call_is(self):
+        """A launched application tool isn't attributed to `CodeMode`, whose stream hook launched it.
+
+        Not a VCR test: attribution is in-process run state, which a recorded provider exchange doesn't carry.
+        """
+        log = ToolLog()
+        seen: dict[str, str | None] = {}
+
+        active: dict[str, bool | None] = {}
+
+        async def lookup(ctx: RunContext[None], query: str) -> str:
+            seen[query] = ctx.attributed_capability_id
+            active[query] = ctx.capability_active
+            if query == 'launched':
+                # Only a launch during streaming gets the stream hook's `CodeMode` context.
+                assert not log.streaming_done
+            return query
+
+        capability = CodeMode[None](speculate=['lookup'])
+        # `side_effect` isn't speculated, so nothing after it launches: the second `lookup` runs cold.
+        code = padded(
+            'a = await lookup(query="launched")\nb = await side_effect(payload="x")\nc = await lookup(query="cold")'
+        )
+        agent = build_agent(log, code, capability, tools=[Tool(lookup)])
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert capability.speculation_stats.launched == 1
+        assert capability.speculation_stats.adopted == 1
+        assert seen == {'launched': None, 'cold': None}
+        assert active == {'launched': None, 'cold': None}
 
     async def test_a_launched_call_sees_its_cell_as_streamed_so_far(self):
         seen: list[RunningCell | None] = []
@@ -407,7 +441,8 @@ async def prepared_toolset(
 
     The buffer and the capability registry are what let `run_code` and the stream hook emit
     capability events outside a real run; the tool manager is what routes the stream hook to
-    the toolset.
+    the toolset. The wrapper toolset is installed as the run installs it, run as the capability's
+    own code, so `run_code` is attributed to the capability.
     """
     buffer: list[AgentStreamEvent] = []
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), _event_stream_buffer=buffer)
@@ -418,8 +453,8 @@ async def prepared_toolset(
     ctx._in_flight = registry  # pyright: ignore[reportPrivateUsage]
     run_capability = await capability.for_run(ctx)
     ctx.capabilities = {'code_mode': run_capability}
-    root = run_capability.get_wrapper_toolset(FunctionToolset[None](tools=tools))
-    assert isinstance(root, CodeModeToolset)
+    root = capability_wrapper_toolset(run_capability, FunctionToolset[None](tools=tools))
+    assert root is not None
     try:
         async with root:
             manager = await ToolManager(toolset=root).for_run_step(ctx)
@@ -434,7 +469,8 @@ async def prepared_toolset(
 
 
 async def observe(capability: CodeMode[None], ctx: RunContext[None], events: Sequence[AgentStreamEvent]) -> None:
-    async for _ in capability.wrap_run_event_stream(ctx, stream=_PlainEventStream(events)):
+    """Call the stream hook with the context a run gives a capability's hooks."""
+    async for _ in capability.wrap_run_event_stream(ctx.attributed_to(capability), stream=_PlainEventStream(events)):
         pass
 
 
@@ -895,7 +931,8 @@ class TestSpeculationEdgeCases:
             ctx,
             _run_code,
         ):
-            seen = [e async for e in run_capability.wrap_run_event_stream(ctx, stream=_PlainEventStream(events))]
+            hook_ctx = ctx.attributed_to(run_capability)
+            seen = [e async for e in run_capability.wrap_run_event_stream(hook_ctx, stream=_PlainEventStream(events))]
             # Wrapped events pass through unmodified and in order.
             assert seen == events
             # 34 identical literal calls stream past; the def bodies (top-level and nested), the

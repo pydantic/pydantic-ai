@@ -49,7 +49,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
-from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
+from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset, capability_wrapper_toolset
 from pydantic_ai.toolsets._deferred_wrapper import DeferredWrapperToolset, WrappedToolsMarker
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
@@ -680,12 +680,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         wrapped = toolset
         any_wrapped = False
         for capability in reversed(self._dispatch):
+            # A group member is itself to its wrapper, as to its hooks.
+            member = capability.wrapped if isinstance(capability, _GroupMember) else capability
             if capability.defer_loading is True and _gates_deferred_wrappers.get():
                 # Unlike a wrapper model, a deferred capability's wrapper keeps applying before it loads: one that
                 # hides or guards the agent's tools must not stop doing so. The gate keeps the tools it adds hidden
                 # until the load, or skips a wrapper that only moves the agent's tools behind its own.
                 marker = WrappedToolsMarker(wrapped)
-                result = capability.get_wrapper_toolset(marker)
+                result = capability_wrapper_toolset(member, marker)
                 if result is not None:
                     result = DeferredWrapperToolset(
                         result,
@@ -694,7 +696,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                         skip_until_loaded=capability._wrapper_toolset_only_relocates_tools,
                     )
             else:
-                result = capability.get_wrapper_toolset(wrapped)
+                result = capability_wrapper_toolset(member, wrapped)
             if result is not None:
                 wrapped = result
                 any_wrapped = True

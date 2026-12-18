@@ -75,7 +75,7 @@ except ImportError:  # pragma: lax no cover
 
 import pydantic_ai_harness
 from pydantic_ai import Agent, RunContext, Tool, ToolDefinition
-from pydantic_ai.capabilities import Capability, DynamicCapability, HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, Capability, DynamicCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning, ToolFailed, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     Authority,
@@ -88,6 +88,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets.function import FunctionToolset
@@ -863,6 +864,44 @@ plan_mode_code_mode_agent = Agent(
 )
 
 
+_run_code_attributions: list[tuple[str | None, str]] = []
+"""`run_code`'s stamped `capability_id` and `CodeMode`'s run id, for each request the workflow code made or replayed."""
+_run_code_ids_sent: list[str | None] = []
+"""`run_code`'s `capability_id` in each request the model activity got."""
+
+
+def _attribution_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    """Model that adds once in `run_code`, then answers."""
+    _run_code_ids_sent.append(next(td.capability_id for td in info.function_tools if td.name == 'run_code'))
+    if _run_code_returns(messages):
+        return ModelResponse(parts=[TextPart(content='done')])
+    return ModelResponse(
+        parts=[ToolCallPart(tool_name='run_code', args={'code': 'await add(a=3, b=4)'}, tool_call_id='attr_tc_1')]
+    )
+
+
+@dataclasses.dataclass
+class _RunCodeAttributionProbe(AbstractCapability[object]):
+    """Records, in the workflow, the `capability_id` stamped on `run_code` and the run id `CodeMode` has."""
+
+    async def before_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        [code_mode_id] = [run_id for run_id, cap in ctx.capabilities.items() if isinstance(cap, CodeMode)]
+        function_tools = request_context.model_request_parameters.function_tools
+        stamped = next(td.capability_id for td in function_tools if td.name == 'run_code')
+        _run_code_attributions.append((stamped, code_mode_id))
+        return request_context
+
+
+attribution_code_mode_agent = Agent(
+    FunctionModel(_attribution_model),
+    name='code_mode_temporal_attribution_agent',
+    toolsets=[FunctionToolset(tools=[add], id='math')],
+    capabilities=[_RunCodeAttributionProbe(), CodeMode(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
 def fetch_page() -> ToolReturn:
     """Fetch a page."""
     return ToolReturn(return_value='ok', content='page text')
@@ -910,6 +949,7 @@ AGENTS = {
         *module_agents.values(),
         approval_code_mode_agent,
         plan_mode_code_mode_agent,
+        attribution_code_mode_agent,
         *framing_agents.values(),
     ]
 }
@@ -1116,6 +1156,27 @@ async def test_code_mode_runs_in_temporal_workflow(client: Client) -> None:
     history = await _history(client, workflow_id)
     # A local sandbox keeps every turn in the workflow.
     assert 'monty_turn' not in _activity_types(history)
+
+
+async def test_run_code_is_attributed_to_code_mode_in_the_workflow_and_on_replay(
+    client: Client, workflow_id: str
+) -> None:
+    """`run_code` is stamped with `CodeMode`'s run id in the workflow, and again when the history replays."""
+    _run_code_attributions.clear()
+    _run_code_ids_sent.clear()
+
+    assert await _run(client, workflow_id, attribution_code_mode_agent) == 'done'
+    ran = list(_run_code_attributions)
+    _run_code_attributions.clear()
+    await _history(client, workflow_id)
+    replayed = list(_run_code_attributions)
+
+    for attributions in (ran, replayed):
+        assert len(attributions) == 2
+        for stamped, code_mode_id in attributions:
+            assert stamped == code_mode_id
+    # The model activity got the id the workflow stamped.
+    assert _run_code_ids_sent == [stamped for stamped, _ in ran]
 
 
 @pytest.mark.parametrize(
