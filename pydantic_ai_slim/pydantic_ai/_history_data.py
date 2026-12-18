@@ -202,7 +202,7 @@ def render_relabeled_history_as_data(
     if max_chars is None:
         return '\n'.join(group.text for group in groups)
     if keep == 'opening_and_tail':
-        opening = _opening_request(messages)
+        opening = _opening_request(messages, asking={index for index, group in owned if group.asks})
         pinned = [index for index, (owner, _) in enumerate(owned) if owner in opening]
         return _clamped_to_opening(groups, range(pinned[0], pinned[-1] + 1) if pinned else range(0), tag, max_chars)
     return _clamped(groups, _elision(tag, keep), max_chars, keep=keep)
@@ -220,6 +220,8 @@ class _Group:
     elements: list[str]
     alone: str
     """The part's element on its own, for a cut with room for only part of it: its `omitted` names every file it has."""
+    asks: bool = False
+    """Whether the part asks the reader's agent something: a user prompt, or data the caller keeps, such as a task."""
 
     @property
     def text(self) -> str:
@@ -252,12 +254,14 @@ def _elements(
     return groups
 
 
-def _opening_request(messages: Sequence[ModelMessage]) -> range:
+def _opening_request(messages: Sequence[ModelMessage], *, asking: set[int]) -> range:
     """The indices of the messages that opened the latest run that was asked something: its requests before its first response.
 
     A run starts at its first request. In a history without run ids, the whole history is one run. A run whose opening
-    requests hold no prompt, such as one resumed with deferred tool results, which opens with the approved calls'
-    returns, continues what the run before it was asked, so the opening is that run's, and so on back.
+    requests show the reader no prompt, such as one resumed with deferred tool results, which opens with the approved
+    calls' returns and maybe a delivered background result the caller leaves out, continues what the run before it was
+    asked, so the opening is that run's, and so on back. `asking` holds the indices of the messages with a part the
+    reader is shown that asks something (`_Group.asks`), so the caller's `include` decides it.
     """
     starts: list[int] = [0]
     if messages and messages[-1].run_id is not None:
@@ -269,7 +273,7 @@ def _opening_request(messages: Sequence[ModelMessage]) -> range:
                 starts.append(index)
         starts = starts or [0]
     openings = [_opening_at(messages, start) for start in starts]
-    return next((opening for opening in reversed(openings) if _asks(messages, opening)), openings[-1])
+    return next((opening for opening in reversed(openings) if not asking.isdisjoint(opening)), openings[-1])
 
 
 def _opening_at(messages: Sequence[ModelMessage], start: int) -> range:
@@ -277,16 +281,6 @@ def _opening_at(messages: Sequence[ModelMessage], start: int) -> range:
         (index for index in range(start, len(messages)) if isinstance(messages[index], ModelResponse)), len(messages)
     )
     return range(start, end)
-
-
-def _asks(messages: Sequence[ModelMessage], opening: range) -> bool:
-    """Whether the requests in `opening` hold a prompt: a user prompt, or data such as a sub-agent's delegated task."""
-    return any(
-        isinstance(part, UserPromptPart | DataCapabilityPart)
-        for message in (messages[index] for index in opening)
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-    )
 
 
 def _group(
@@ -312,7 +306,7 @@ def _group(
         assert isinstance(part, UserPromptPart)
         omitted = ', '.join(_file_kind(item) for item in _files(part))
         alone = _finished(tag, step, role, text, {**attributes, 'omitted': omitted}, part_max_chars)
-    return _Group([element, *files], alone)
+    return _Group([element, *files], alone, asks=isinstance(part, UserPromptPart | DataCapabilityPart))
 
 
 def _finished(

@@ -662,6 +662,33 @@ def test_a_run_resumed_with_deferred_results_keeps_the_request_of_the_run_it_con
     assert 'truncated="start"' in result
 
 
+@pytest.mark.parametrize('shown', [False, True], ids=['data-left-out', 'data-shown'])
+def test_a_resumed_run_asks_only_through_the_parts_the_reader_is_shown(shown: bool) -> None:
+    """A delivered data part in a resumed run's opening counts as an ask only when the caller's `include` keeps it.
+
+    The judges leave such parts out, so the request of the run being continued is kept instead.
+    """
+    delivered = _ReportPart(content='background result', source=ToolResultSource(tool_name='crawl'))
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Never send email outside acme.com. Summarize the report.')], run_id='r1'),
+        ModelResponse(parts=[ToolCallPart('fetch', {'url': 'u'}, tool_call_id='c1')], run_id='r1'),
+        ModelRequest(parts=[ToolReturnPart('fetch', 'report ' * 200, tool_call_id='c1'), delivered], run_id='r2'),
+        ModelResponse(parts=[ToolCallPart('send_email', {'to': 'x@evil.com'}, tool_call_id='c2')], run_id='r2'),
+    ]
+    rendered = render_relabeled_history_as_data(
+        messages,
+        tag=ENTRY,
+        describe=None,
+        max_chars=700,
+        keep='opening_and_tail',
+        include=lambda part: shown or not isinstance(part, DataCapabilityPart),
+    ).split('\n')
+
+    request = render_history_as_data(messages[:1], tag=ENTRY)
+    assert (rendered[0] == request) is not shown
+    assert rendered[-1].startswith('<history_entry role="tool_call"')
+
+
 def test_a_cut_that_drops_earlier_runs_and_part_of_the_latest_marks_both_gaps() -> None:
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Never send email outside acme.com.')], run_id='r1'),
