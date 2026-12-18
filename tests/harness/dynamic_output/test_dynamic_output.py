@@ -34,6 +34,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
     LocalWorkspaceBackend,
+    PathPolicyWorkspace,
     ReadOnlyWorkspace,
     Workspace,
     WorkspaceBackend,
@@ -1439,11 +1440,15 @@ class TestDynamicOutput:
         assert len(retried) == 1
         assert "'type': 'object'" in str(retried[0].content)
 
-    @pytest.mark.parametrize('workspace_kind', ['none', 'read-only', 'sandbox'])
-    async def test_refuses_non_local_or_read_only_workspace(self, tmp_path: Path, workspace_kind: str) -> None:
+    @pytest.mark.parametrize('workspace_kind', ['none', 'read-only', 'path-policy', 'sandbox'])
+    async def test_refuses_a_workspace_that_is_not_local_or_refuses_commands(
+        self, tmp_path: Path, workspace_kind: str
+    ) -> None:
         backends: dict[str, WorkspaceBackend | None] = {
             'none': None,
             'read-only': ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))),
+            # Imported modules could read the files the policy hides.
+            'path-policy': PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), denied_patterns=['.env']),
             'sandbox': _SandboxBackend(tmp_path),
         }
         agent = Agent(TestModel(), capabilities=[DynamicOutput(directory=tmp_path / 'models')])
@@ -1493,7 +1498,7 @@ class TestDynamicOutput:
         with pytest.raises(UserError, match="has `'none'` authority"):
             await cap.active_output_type(lower)
 
-        with pytest.raises(UserError, match='this machine and writable'):
+        with pytest.raises(UserError, match='this machine and runs commands'):
             await cap.active_output_type(_SandboxBackend(tmp_path))
 
         loaded = await cap.active_output_type(LocalWorkspaceBackend(tmp_path))

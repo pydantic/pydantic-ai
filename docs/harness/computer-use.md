@@ -130,7 +130,7 @@ A Gemini agent without a way to resolve the approval fails at the first flagged 
     though no person saw it. On Gemini, give the `ApprovalReviewer` a `tools` list that excludes `computer`, so flagged
     actions still reach a person.
 
-A read-only workspace gets no `computer` tool, since actions on the screen can change anything the workspace holds.
+A workspace that refuses commands, such as a read-only one or one with path patterns, gets no `computer` tool, since actions on the screen can read and change anything the workspace holds.
 
 ## Events
 

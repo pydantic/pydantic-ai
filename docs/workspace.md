@@ -430,11 +430,87 @@ agent = Agent('{{ anthropic:medium }}', capabilities=[LocalWorkspace('.', read_o
 
 A refused change raises [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 Commands are refused too, because a command can change files. A capability can check
-[`ctx.workspace.read_only`][pydantic_ai.workspaces.Workspace.read_only] to leave its write tools out.
+[`ctx.workspace.read_only`][pydantic_ai.workspaces.Workspace.read_only] to leave its write tools out, and
+[`ctx.workspace.refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] to leave its command tools out.
 
 For a single run, pass `workspace=ReadOnlyWorkspace(...)`, as the
 [reviewer above](#hand-the-workspace-to-another-agent) does. For a policy of your own, see
 [Wrapping a workspace](workspace-custom.md#wrapping-a-workspace).
+
+## Hiding and protecting paths
+
+[`PathPolicyWorkspace`][pydantic_ai.workspaces.PathPolicyWorkspace] applies glob patterns, relative to the
+working directory, to the file methods of `Workspace`, so it limits which paths tools can see, read and write
+through `ctx.workspace`:
+
+```python {title="path_policy.py"}
+from pydantic_ai.workspaces import LocalWorkspaceBackend, PathPolicyWorkspace, Workspace
+
+workspace = PathPolicyWorkspace(
+    Workspace(LocalWorkspaceBackend('~/projects/current')),
+    denied_patterns=['**/.env', '**/*.pem', 'secrets'],
+    read_only_patterns=['vendor'],
+)
+```
+
+Pass it to a run with `agent.run(..., workspace=workspace)`, as the
+[reviewer above](#hand-the-workspace-to-another-agent) does with `ReadOnlyWorkspace`.
+
+- `denied_patterns` paths are left out of listings, `exists` says `False` for them, and every other file
+  method except [`realpath`][pydantic_ai.workspaces.Workspace.realpath], which reads no file, raises
+  `PermissionError`.
+- With `allowed_patterns`, a file that matches none of them is treated as denied. Reading a directory is not
+  checked against them, so the way to an allowed file stays listable, but making or removing one is. A path
+  outside the working directory is matched as its absolute path, with its leading `/` or drive, so only
+  patterns starting with `**/` or `*` reach it: `**/*.py` also allows Python files elsewhere, while
+  `src/**/*.py` doesn't allow `/src/x.py`. A pattern can't be absolute or start with `~`: `/secrets` raises
+  `UserError`, as it would never match inside the working directory.
+- `read_only_patterns` paths can be read, but changing them raises
+  [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
+
+The patterns work like the arguments of the same names on the harness [`FileSystem`](harness/filesystem.md),
+and they apply to every tool and capability that uses the file methods of `ctx.workspace`, not only to one
+toolset. A path is checked as written and as it resolves when the call is made; a listing can still show a
+link's own name, and removing or moving a link also checks where it leads, which for a link to a directory
+means every path under that directory. While any pattern is set, commands are refused, since a command can
+read any file, and [`refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] is `True`, so tools
+that run commands, such as the harness `Shell` and `ComputerUse`, are left out. For the same reason the harness
+`CapabilityCreation` and `DynamicOutput`, and Pax's IPython code mode, which run model-written Python on this
+machine, raise `UserError`, and Pax's Monty code mode doesn't mount the working directory. With a sandbox
+wrapper such as the harness [`BubblewrappedWorkspace`](harness/bubblewrap-sandbox.md), put the policy outside
+the sandbox, so its checks apply to the sandboxed file methods:
+`HideSecrets(BubblewrappedWorkspace(LocalWorkspace('.')))` with the capability below.
+
+This limits what tools can do through the workspace; it is not a sandbox. It doesn't cover:
+
+- `ctx.workspace.backend`, which reaches the backend directly and skips every wrapper.
+- Workspaces built for other agents, such as a harness `SubAgents` delegation with its own working
+  directory: wrap those separately.
+- Symlinks on a backend that can neither resolve paths nor run commands, where `realpath` only normalizes
+  the text, so a link isn't followed when it is checked.
+
+Under [durable execution](#durable-execution), each step rebuilds the workspace from the agent's
+capability, so wrap it there, as [Settings belong on the capability](#settings-belong-on-the-capability)
+explains:
+
+```python {title="path_policy_capability.py"}
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import LocalWorkspace, WrapperCapability
+from pydantic_ai.workspaces import PathPolicyWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
+
+
+class HideSecrets(WrapperCapability[object]):
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        workspace = super().get_workspace(ctx, ref=ref)
+        if workspace is None:
+            return None
+        if not isinstance(workspace, Workspace):
+            workspace = Workspace(workspace)
+        return PathPolicyWorkspace(workspace, denied_patterns=['**/.env', 'secrets'])
+
+
+agent = Agent('{{ anthropic:medium }}', capabilities=[HideSecrets(LocalWorkspace('.'))])
+```
 
 ## Choosing a run's workspace
 
@@ -578,8 +654,8 @@ Anything you wrap around a workspace for one run would be dropped, so:
 
 - Put policy on the capability, such as `LocalWorkspace(..., read_only=True)` or
   `LocalWorkspace(..., authority='none')`.
-- A `ReadOnlyWorkspace(...)` or `AuthorityWorkspace(...)` passed to the run raises `UserError`, unless the
-  capability already applies the same policy.
+- A `ReadOnlyWorkspace(...)`, `AuthorityWorkspace(...)` or `PathPolicyWorkspace(...)` passed to the run
+  raises `UserError`, unless the capability already applies the same policy.
 - A live workspace passed to the run that has no ref yet raises `UserError`. A previous `result.workspace`
   without a ref is the exception: it starts a fresh workspace.
 - A workspace capability passed to the run raises `UserError` if it selects a different kind of workspace

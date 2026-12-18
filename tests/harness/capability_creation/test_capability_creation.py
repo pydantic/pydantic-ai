@@ -31,6 +31,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
     LocalWorkspaceBackend,
+    PathPolicyWorkspace,
     ReadOnlyWorkspace,
     Workspace,
     WorkspaceBackend,
@@ -1235,13 +1236,15 @@ class TestEndToEnd:
         assert [call.tool_name for call in result.output.approvals] == ['author_capability']
         assert list(tmp_path.iterdir()) == []
 
-    @pytest.mark.parametrize('workspace', ['none', 'read-only', 'sandbox'])
-    async def test_refuses_a_workspace_that_is_not_this_machine_and_writable(
+    @pytest.mark.parametrize('workspace', ['none', 'read-only', 'path-policy', 'sandbox'])
+    async def test_refuses_a_workspace_that_is_not_this_machine_or_refuses_commands(
         self, tmp_path: Path, workspace: str
     ) -> None:
         backends: dict[str, WorkspaceBackend | None] = {
             'none': None,
             'read-only': ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))),
+            # Authored code could read the files the policy hides.
+            'path-policy': PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), denied_patterns=['.env']),
             'sandbox': _Sandbox(tmp_path),
         }
         agent = Agent(TestModel(), capabilities=[CapabilityCreation(directory=tmp_path)])

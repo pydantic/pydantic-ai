@@ -53,7 +53,8 @@ from pydantic_ai.toolsets import (
     FunctionToolset,
     WrapperToolset,
 )
-from pydantic_ai.workspaces import Workspace
+from pydantic_ai.workspaces import PathPolicyWorkspace, Workspace
+from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._typeguards import is_tool_return
 from pydantic_ai_harness.code_mode import (
     FOLD_INTO_CODE_MODE,
@@ -426,9 +427,16 @@ async def _workspace_mount(workspace: Workspace, mode: _MountMode | None) -> Mou
     """The run's working directory at its real path, when `mode` allows a mount and the workspace is local.
 
     A sandbox plugin's workspace lives elsewhere, so a host mount would hand `pathlib` a different
-    filesystem than the one the file tools act on. A read-only workspace is mounted read-only.
+    filesystem than the one the file tools act on. A read-only workspace is mounted read-only. One that refuses
+    commands for another reason, or has a `PathPolicyWorkspace` layer, read-only or not, isn't mounted: `pathlib`
+    would skip its checks.
     """
-    if mode is None or not is_local(workspace):
+    if (
+        mode is None
+        or not is_local(workspace)
+        or (workspace.refuses_commands and not workspace.read_only)
+        or any(issubclass(layer, PathPolicyWorkspace) for layer in workspace_layers(workspace))
+    ):
         return None
     directory = await workspace.working_dir()
     return MountDir(virtual_path=directory, host_path=directory, mode='read-only' if workspace.read_only else mode)

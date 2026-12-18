@@ -1,9 +1,9 @@
-"""The allow, deny, and read-only glob patterns that gate every filesystem tool path."""
+"""The allow, deny, and read-only glob patterns that gate workspace paths, for `PathPolicyWorkspace` and the harness `FileSystem`."""
 
 from __future__ import annotations
 
 import fnmatch
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 
@@ -34,9 +34,18 @@ def first_matching_pattern(path: str, patterns: Sequence[str]) -> str | None:
     filesystem this only protects more. It is exact for literal text; a `?` or `[...]` can still miss a
     name whose case folding changes its length, such as `SS` for `ß` on APFS.
     """
-    parts = path.split('/')
-    paths = ['/'.join(parts[:end]) for end in range(1, len(parts) + 1)]
-    return next((p for p in patterns if any(matches(c, p, ignore_case=True) for c in paths)), None)
+    if not patterns:
+        return None
+    return next((p for p in patterns if any(matches(c, p, ignore_case=True) for c in _ancestors(path))), None)
+
+
+def _ancestors(path: str) -> Iterator[str]:
+    """Yield `a`, `a/b`, `a/b/c` for `a/b/c`, one at a time so a long path is never copied all at once."""
+    end = path.find('/')
+    while end != -1:
+        yield path[:end]
+        end = path.find('/', end + 1)
+    yield path
 
 
 @dataclass(frozen=True)

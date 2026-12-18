@@ -167,8 +167,9 @@ work under all three.
 `CapabilityCreation` imports model-written Python into the agent's own process, on this
 machine. A run therefore refuses to start unless its
 [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/) is a writable `LocalWorkspace`: next to a
-sandbox the model's code would run outside the sandbox, and a read-only workspace promises the
-model that it changes nothing.
+sandbox the model's code would run outside the sandbox, a read-only workspace promises the
+model that it changes nothing, and the code could read the files a `PathPolicyWorkspace` with patterns
+hides.
 
 `directory` must hold only code the operator wrote or this capability authored, not a cloned
 repository or a user's upload. A run therefore also refuses to start unless

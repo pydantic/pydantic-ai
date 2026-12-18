@@ -144,7 +144,7 @@ The wrapped workspace must run commands without a controlling terminal. Otherwis
     - E2B and Modal do so only when the image has `setsid`.
     - Jobs detached into their own session keep running everywhere.
 - The seccomp filter covers x86_64 and aarch64 hosts. A 32-bit program in the wrapper is stopped when it makes a system call.
-- A read-only wrapped workspace runs no commands, so its files are read from the host directly.
+- A read-only wrapped workspace runs no commands, so its files are read from the host directly. A [`PathPolicyWorkspace`](https://pydantic.dev/docs/ai/workspace/#hiding-and-protecting-paths) with patterns refuses commands too, so it goes outside the sandbox, `PathPolicyWorkspace(BubblewrapWorkspace(...))`; inside it raises `UserError`.
 
 ## Telemetry
 
