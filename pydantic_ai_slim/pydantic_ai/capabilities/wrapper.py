@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from pydantic import ValidationError
 
@@ -47,9 +47,8 @@ from .abstract import (
     WrapRunHandler,
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
-    _history_processed,  # pyright: ignore[reportPrivateUsage]
-    _history_processing,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+    _ModelRequestHook,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -60,6 +59,7 @@ if TYPE_CHECKING:
     from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, ModelResolutionContext
     from pydantic_ai.output import OutputContext
     from pydantic_ai.run import AgentRunResult
+    from pydantic_ai.settings import ModelSettings
 
 
 def _registers_children(wrapped: AbstractCapability[Any], collected: Sequence[AbstractCapability[Any]]) -> bool:
@@ -122,6 +122,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # name, so it derived the id from the same source. One given an `id` chose it, even an id
         # that happens to equal the wrapped capability's.
         return self.wrapped._derived_id_source() if self._adopted_wrapped_id else None
+
+    def _id_is_content(self) -> bool:
+        # Likewise, an adopted `id` is content when the wrapped capability's is.
+        return self._adopted_wrapped_id and self.wrapped._id_is_content()
 
     def apply(self, visitor: Callable[[AbstractCapability[AgentDepsT]], None]) -> None:
         visitor(self)
@@ -285,11 +289,25 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # `CustomEvent`s.
         return self.wrapped._emits_app_events
 
+    def _runs_app_callbacks(self, hook: _ModelRequestHook) -> bool:
+        # Only a hook the wrapper hands on runs the application's functions: an override of its own is its code, held to
+        # its authority, even around `Hooks`.
+        return getattr(type(self), hook) is getattr(WrapperCapability, hook) and self.wrapped._runs_app_callbacks(hook)
+
     @property
     def _effective_authority(self) -> Authority:
         # What the wrapped capability enqueues may reach `RunContext.enqueue` through the wrapper, so the wrapper
         # carries the lower of its own authority and the wrapped one's: wrapping never raises a capability's authority.
         return _lower_authority(super()._effective_authority, self.wrapped._effective_authority)
+
+    def with_authority(self, authority: Authority) -> Self:
+        """Return a copy whose wrapped capability, and so everything it holds and enqueues, carries no more than `authority`.
+
+        The wrapper delegates to `wrapped`, and a container it wraps dispatches each of its children on its own, so the
+        ceiling is set on the whole subtree as well as on the wrapper. Each keeps the lower of its own authority and
+        `authority`.
+        """
+        return replace_no_init(super().with_authority(authority), wrapped=self.wrapped.with_authority(authority))
 
     def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> AbstractCapability[AgentDepsT]:
         new_wrapped = self.wrapped._keep_authority(self.wrapped.for_agent(agent))
@@ -327,6 +345,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _durable_container_spec(self) -> DurabilityEngineSpec | None:
         return self.wrapped._durable_container_spec()
 
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        return self.wrapped._needs_replay_patch(ctx, patch_id)
+
     def durable_traits(self) -> DurableTraits:
         # `safe_at_runtime` covers what the wrapper itself contributes, so a wrapper that is safe overrides this.
         return replace(self.wrapped.durable_traits(), safe_at_runtime=False)
@@ -348,16 +369,35 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         # otherwise flatten every leaf's contribution into one unaddressable part.
         return self.wrapped._collect_instructions()
 
-    def _lowered_instruction_sources(self) -> list[_LoweredInstructionSource[AgentDepsT]]:
-        # A wrapper at operator authority passes its wrapped capability's instructions along, so any below it are the
-        # wrapped tree's. One that took `get_instructions` over decides what they say instead, but not what their
-        # toolsets say, which is still stated.
-        if self.defer_loading is True or self._effective_authority != 'operator':
+    def _lowered_instruction_sources(
+        self, *, wrappers_relay: bool = True
+    ) -> list[_LoweredInstructionSource[AgentDepsT]]:
+        # A wrapper passes its wrapped capability's instructions along, so any below operator authority are the wrapped
+        # tree's. Below operator itself, the wrapper states what it relays and the toolsets it owns as its own block,
+        # which stands in for the wrapped capability's; the wrapped tree's other lowered capabilities, such as a
+        # container's children, which the relay leaves out, each state their own. One that took `get_instructions` over
+        # decides what they say instead, but not what their toolsets say, which is still stated.
+        if not wrappers_relay and (
+            self.defer_loading is True or (self._authority_ceiling is None and self._effective_authority != 'operator')
+        ):
+            # Before it relayed them, a wrapper below operator authority stated only its own block, and a deferred one
+            # nothing, not even once loaded and whatever lowered it, so a run recorded then left out what the wrapped
+            # tree's lowered capabilities say, and replays that way.
             return super()._lowered_instruction_sources()
-        sources = self.wrapped._lowered_instruction_sources()
-        if type(self).get_instructions is WrapperCapability.get_instructions:
-            return sources
-        return self._replace_lowered_instructions(sources)
+        sources = [
+            source
+            for source in self.wrapped._lowered_instruction_sources(wrappers_relay=wrappers_relay)
+            if source.capability is not self.wrapped
+        ]
+        if type(self).get_instructions is not WrapperCapability.get_instructions:
+            sources = self._replace_lowered_instructions(sources)
+        sources = [*super()._lowered_instruction_sources(), *sources]
+        if self.defer_loading is True:
+            # Like a deferred group's members, the wrapped tree's lowered capabilities stay classified as lowered, so
+            # loading the wrapper never promotes their text to its authority, but each states its block only once
+            # the wrapper is loaded.
+            return [replace(source, gate=self) for source in sources]
+        return sources
 
     def get_model_settings(self) -> AgentModelSettings[AgentDepsT] | None:
         return self.wrapped.get_model_settings()
@@ -386,6 +426,14 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         model_id: KnownModelName | str,
     ) -> Model | None:
         return await self.wrapped.resolve_model_id(ctx, model_id=model_id)
+
+    async def resolve_model_settings(
+        self,
+        ctx: ModelResolutionContext[AgentDepsT],
+        *,
+        model: Model,
+    ) -> ModelSettings | None:
+        return await self.wrapped.resolve_model_settings(ctx, model=model)
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         return self.wrapped.get_toolset()
@@ -459,6 +507,12 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         await self.wrapped.before_run(ctx)
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        await self.wrapped.on_activate(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        await self.wrapped.on_deactivate(ctx)
 
     async def after_run(
         self,
@@ -546,24 +600,21 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
         return await self.wrapped.process_history(ctx, messages)
 
-    async def _before_model_request_step(
+    async def _process_history_step(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         if type(self).process_history is WrapperCapability.process_history:
-            # The wrapped capabilities' steps run where `before_model_request` delegates to them, so a wrapper that
-            # overrides only `before_model_request` keeps their processing where its `super()` call is.
-            with _history_processing(done=False):
-                return await self.before_model_request(ctx, request_context)
-        # A wrapper that processes the history itself runs its own `process_history`, then `before_model_request`.
-        return await super()._before_model_request_step(ctx, request_context)
+            # The wrapped capability's step runs here, so a wrapper that overrides only `before_model_request`
+            # leaves its history processing where it is.
+            return await self.wrapped._process_history_step(ctx, request_context)
+        # A wrapper that processes the history itself runs its own `process_history`.
+        return await super()._process_history_step(ctx, request_context)
 
     async def before_model_request(
         self,
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        if type(self).process_history is WrapperCapability.process_history and not _history_processed.get():
-            return await self.wrapped._before_model_request_step(ctx, request_context)
         return await self.wrapped.before_model_request(ctx, request_context)
 
     async def prepare_model_request(

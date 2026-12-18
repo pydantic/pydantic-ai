@@ -231,7 +231,7 @@ agent = Agent('{{ anthropic:large }}', deps_type=User, capabilities=[UsersAgentC
 
 - boto3 falls back to its default chain, your own account, when a session gets no credentials, so check for them first, as above, or a user without them runs on that account.
 - Stop a user's session with that user's credentials: `await BedrockAgentCoreSandbox(session=session).destroy(ref)`. With another account's credentials, the session isn't found and `destroy` returns without an error, so the session keeps billing until `session_timeout` runs out.
-- Under [Temporal](../durable_execution/temporal.md), `deps` are stored in the workflow's history. Put a user ID there instead, and look the credentials up on the worker.
+- Under [Temporal](temporal.md), `deps` are stored in the workflow's history. Put a user ID there instead, and look the credentials up on the worker.
 
 ## Configuration
 
@@ -309,7 +309,7 @@ Removing a capability while workflows using it are still running changes their r
 
 ## Telemetry
 
-`BedrockAgentCoreSandbox` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records the session on the agent run span as `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and each command or file operation a tool makes runs inside that tool call's span; operations at run start, such as `RepoContext` loading repo instructions, run in the agent run span. Starting a session also logs `Started AgentCore Code Interpreter session <id>` at INFO on the `pydantic_ai_harness.bedrock_agentcore_sandbox._backend` logger, so the id is on record even if the run ends before it is stored.
+`BedrockAgentCoreSandbox` records starting its session as a `workspace create` span, under the call that needed it ([workspace spans](../logfire.md#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](../capabilities/instrumentation.md) records the session on the agent run span as `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and each command or file operation a tool makes runs inside that tool call's span; operations at run start, such as `RepoContext` loading repo instructions, run in the agent run span. Starting a session also logs `Started AgentCore Code Interpreter session <id>` at INFO on the `pydantic_ai_harness.bedrock_agentcore_sandbox._backend` logger, so the id is on record even if the run ends before it is stored.
 
 ## API reference
 

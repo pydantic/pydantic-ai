@@ -94,6 +94,7 @@ class _Skill(AbstractCapability[AgentDepsT]):
     """
 
     def __init__(self, skill: SkillDefinition) -> None:
+        # The name comes from a directory in the workspace, so a trace records it only with content.
         self.id = skill.name
         # Continuation lines are indented so a multiline description doesn't read as separate catalog entries.
         self.description = catalog_description(skill).replace('\n', '\n  ')
@@ -102,6 +103,9 @@ class _Skill(AbstractCapability[AgentDepsT]):
 
     def get_instructions(self) -> str:
         return self.instructions
+
+    def _id_is_content(self) -> bool:
+        return True
 
 
 @dataclass(init=False, repr=False)
@@ -140,6 +144,8 @@ class Skills(AbstractCapability[AgentDepsT]):
     and no limit on how much it reads. Those limits apply only to `Coder`'s bundled default discovery, which
     confines libraries inside the working directory and limits how many skills and bytes one load reads.
     """
+
+    telemetry_namespace = 'skills'
 
     directories: tuple[str | Path, ...]
     """Skill-library paths in the workspace, read at the start of each run."""
@@ -470,9 +476,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         scanner = entry.source.scanner
         scanned = text[max(0, offset - _SCAN_OVERLAP) : end + _SCAN_OVERLAP]
         if scanner is not None and (scan := scanner.scan(scanned, source=f'skill:{skill}/{path}')).flagged:
-            record_flagged(
-                ctx.tracer, scan, artifact='skill', action='withheld', include_content=ctx.trace_include_content
-            )
+            record_flagged(ctx, self, scan, action='withheld')
             raise ModelRetry(f'{path!r} in skill {skill!r} was withheld: an artifact scan flagged it.')
         if end >= len(text):
             return window
@@ -576,16 +580,13 @@ class Skills(AbstractCapability[AgentDepsT]):
     def _report_skipped(
         self, ctx: RunContext[AgentDepsT], entries: dict[str, _Entry], skipped: tuple[SkippedSkill, ...]
     ) -> None:
-        """Record each flagged skill on the run's trace and warn about each skipped `SKILL.md` or library path."""
+        """Record each flagged skill and warn about each skipped `SKILL.md` or library path.
+
+        From `for_run`, where the libraries are read: before the run's span opens, so each record is outside it.
+        """
         for entry in skipped:
             if entry.scan is not None:
-                record_flagged(
-                    ctx.tracer,
-                    entry.scan,
-                    artifact='skill',
-                    action='skipped',
-                    include_content=ctx.trace_include_content,
-                )
+                record_flagged(ctx, self, entry.scan, action='skipped')
         advice = self._advice(tuple(entry.skill for entry in entries.values()))
         for message in (*(entry.message for entry in skipped), *advice):
             warnings.warn(message, UserWarning, stacklevel=3)
