@@ -200,6 +200,13 @@ Nothing tests that a job with a read-only token and no secret calls `$/`.
 
 zizmor's `self-repository` audit, which asks for `$/` everywhere, is off in `.github/zizmor.yml`.
 
+# Every hand-written `setup-uv` call pins uv's version
+
+Pin every hand-written `astral-sh/setup-uv` call with `version: "0.13.7"`, the same value in each, so a uv released
+that day cannot break CI (0.14.0 fails `uv run --script` on a script with no lockfile under `UV_FROZEN=1`). gh-aw's compiled
+`*.lock.yml` files install uv through gh-aw, set no `UV_FROZEN`, and stay as generated.
+`.github/actions/setup-uv/action.yml` holds the grep that finds every pin.
+
 # Scripts' Python dependencies install from a hash-locked file
 
 To add a package a script needs, add it to `.github/scripts/requirements.in`, recompile

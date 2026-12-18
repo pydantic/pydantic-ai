@@ -398,9 +398,9 @@ Prefer it to `any(s.exhausted for s in await limits.status(...))`: `status` omit
 
 For a ceiling on one run, or on a whole conversation carried with `conversation=`, Pydantic AI's own [`UsageLimits`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits) works in-process with no store, and adds input-token limits (cumulative and per request) that `SpendLimits` lacks. `Budget(window='run')` instead counts only what each run adds, even when the run continues a conversation. Use `Budget(tokens=..., window='run')` when the same configuration also needs a longer window, a tenant scope, or a counter shared between processes.
 
-## Tracing
+## Telemetry
 
-A refusal emits a `spend budget exhausted` span with `spend.budget` and `spend.window`. Accrual emits nothing: a span per model request would double a trace without recording a decision. `spend.scope` is attached only when `RunContext.trace_include_content` is set, since a scope is usually a tenant or user id and traces have a wider audience than the application.
+A refusal emits a `spend budget exhausted` span with `pydantic_ai.spend.budget`, `pydantic_ai.spend.window`, and the ceiling that refused, with a key per unit so each has one type: `pydantic_ai.spend.limit_usd` and `pydantic_ai.spend.spent_usd` as floats, or `pydantic_ai.spend.limit_tokens` and `pydantic_ai.spend.spent_tokens` as integers. When both ceilings of one budget are reached, its dollar one is checked first and is the one recorded. Accrual emits nothing: a span per model request would double a trace without recording a decision. `pydantic_ai.spend.scope` is attached only when `RunContext.trace_include_content` is set, since a scope is usually a tenant or user id and traces have a wider audience than the application.
 
 ## Specs
 
