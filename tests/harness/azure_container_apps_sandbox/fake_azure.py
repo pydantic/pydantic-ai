@@ -16,16 +16,22 @@ from __future__ import annotations
 import errno
 import os
 import signal
+import stat
 import subprocess
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import anyio
 from azure.containerapps.sandbox.aio import SandboxClient, SandboxGroupClient
 from azure.containerapps.sandbox.models import DirListing, ExecResult, FileInfo, Sandbox
-from azure.core.exceptions import ClientAuthenticationError, HttpResponseError, ResourceNotFoundError
+from azure.core.exceptions import (
+    ClientAuthenticationError,
+    HttpResponseError,
+    ResourceNotFoundError,
+    ServiceRequestError,
+)
 
 __all__ = ('FakeAzure', 'FakeCredential', 'FakeGroupClient', 'FakeSandboxClient', 'FakeSandboxState')
 
@@ -237,7 +243,7 @@ class FakeSandboxClient(SandboxClient):
     async def write_file(
         self,
         path: str,
-        content: str | bytes,
+        content: str | bytes | IO[bytes],
         *,
         create_dirs: bool = True,
         mode: str | None = None,
@@ -246,7 +252,19 @@ class FakeSandboxClient(SandboxClient):
     ) -> None:
         await anyio.lowlevel.checkpoint()
         self._running('write_file')
-        data = content.encode() if isinstance(content, str) else content
+        data = (
+            content.encode() if isinstance(content, str) else content if isinstance(content, bytes) else content.read()
+        )
+        if Path(path).is_symlink():
+            # The service refuses a write whose last component is a symlink, dangling or not.
+            raise http_error(
+                400,
+                f'gRPC error writing file {path}: invalid path: failed to create file {path}: '
+                'too many levels of symbolic links',
+            )
+        if Path(path).exists() and not Path(path).is_file() and not Path(path).is_dir():
+            # A FIFO or a device: the service drops the connection instead of answering.
+            raise ServiceRequestError('Server disconnected')
         try:
             if create_dirs:
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -280,7 +298,8 @@ def _info(path: Path) -> FileInfo:
         name=path.name,
         path=str(path),
         size=status.st_size,
-        mode=status.st_mode,
+        # The permission bits only, as the service reports them: a FIFO or a device reads as a regular file.
+        mode=stat.S_IMODE(status.st_mode),
         is_directory=not link and path.is_dir(),
         is_symbolic_link=link,
         symbolic_link_target=os.readlink(path) if link else None,

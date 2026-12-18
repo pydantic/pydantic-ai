@@ -1,8 +1,10 @@
 """An Azure Container Apps sandbox behind Pydantic AI's `WorkspaceBackend` protocol.
 
 SDK behavior read 2026-12-17 from the source of `azure-containerapps-sandbox` 1.0.0b2
-(https://pypi.org/project/azure-containerapps-sandbox/), API version `2026-09-01-preview`. None of it has been
-checked against a live sandbox group yet; re-check each point there before relying on it, and record the date:
+(https://pypi.org/project/azure-containerapps-sandbox/), API version `2026-09-01-preview`, and checked on 2026-12-17
+and 2026-12-18 against a live sandbox group in swedencentral, where `WorkspaceBackendSuite` passes except for two
+rules that skip there (root bypasses file permissions, and the backend has no `SupportsRealpath`). Re-check a point
+there before relying on it, and record the date:
 
 - `SandboxGroupClient.create_sandbox` returns on the service's HTTP 201, before the sandbox runs. A sandbox starts
   from exactly one of a public image (`disk`, `'ubuntu'` by default), a private one (`disk_id`), or a snapshot
@@ -13,21 +15,29 @@ checked against a live sandbox group yet; re-check each point there before relyi
 - `SandboxClient.exec(command, working_directory=)` runs a shell command line and answers with its exit code, stdout
   and stderr as text once it exits. It takes no timeout, environment, or stdin, and nothing can cancel it, so commands
   here run detached and are stopped with a second `exec` (see `AzureContainerAppsSandboxBackend.run`).
-- The file API (`read_file`, `write_file`, `stat_file`, `list_files`, `delete_file`, `mkdir`) moves bytes, and
-  `stat_file` reports `is_directory`, `is_symbolic_link`, `symbolic_link_target` and a Unix `mode`.
+- The file API (`read_file`, `write_file`, `stat_file`, `list_files`, `delete_file`, `mkdir`) moves bytes.
+  `stat_file` and `list_files` describe a symlink itself (`is_symbolic_link`, `symbolic_link_target`), not what it
+  points to, and their `mode` holds the permission bits only: a FIFO or a device reads as a regular file, size 0.
+  `read_file` on a FIFO waits for a writer. `write_file` on one ends with the service dropping the connection, which
+  the SDK raises as `ServiceRequestError`, so a failed write asks the shell whether the path is a regular file.
+- `write_file` refuses a path whose last component is a symlink, dangling or not, with HTTP 400 "too many levels of
+  symbolic links", so a write through a link is retried on the path the shell resolves.
 - Every call maps HTTP 401 and 403 to `ClientAuthenticationError` and 404 to `ResourceNotFoundError`, both
   `HttpResponseError` subclasses from `azure-core`; other statuses arrive as `HttpResponseError` with `status_code`.
 - The SDK runs on asyncio only: its transport is aiohttp and `ensure_running` uses `asyncio.timeout`.
+
+Observed on the live group, not in the source: on the `ubuntu` image, `exec` runs as `root` (`id -u` prints 0), and
+the file API has root's access too (`read_file` returns a file whose mode is 000).
 """
 
 from __future__ import annotations
 
 import base64
+import io
 import logging
 import os
 import posixpath
 import shlex
-import stat as stat_module
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
@@ -74,7 +84,12 @@ __all__ = ('AzureContainerAppsSandboxBackend',)
 try:
     from azure.containerapps.sandbox import endpoint_for_region
     from azure.containerapps.sandbox.aio import SandboxClient, SandboxGroupClient
-    from azure.core.exceptions import ClientAuthenticationError, HttpResponseError, ResourceNotFoundError
+    from azure.core.exceptions import (
+        ClientAuthenticationError,
+        HttpResponseError,
+        ResourceNotFoundError,
+        ServiceRequestError,
+    )
     from azure.identity.aio import DefaultAzureCredential
 except ImportError as _import_error:
     raise ImportError(
@@ -169,6 +184,7 @@ _PATH_ERRORS: tuple[tuple[str, type[OSError]], ...] = (
     ('permission denied', PermissionError),
     ('not a directory', NotADirectoryError),
     ('is a directory', IsADirectoryError),
+    ('too many levels of symbolic links', OSError),
 )
 
 
@@ -269,8 +285,9 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
 
     The service cannot cancel a command or bound its run time, so each command runs detached, in a session of its own
     with stdin at EOF and its output in files under `/tmp`, and the backend polls until it exits. A timeout or
-    cancellation stops its process group with another command. The image needs a POSIX `sh`, `env`, `setsid`,
-    `base64`, `tail`, `head` and `wc`, which `ubuntu` has.
+    cancellation stops its process group with another command. The image needs a POSIX `sh` with the usual tools
+    (`env`, `base64`, `head`, `tail`, `wc`, `dirname`, `mkdir`, `rm` and others), plus `setsid` and GNU `readlink`,
+    which `ubuntu` has.
 
     The Azure SDK runs every request on asyncio, so under Trio every operation raises `UserError`.
 
@@ -701,8 +718,9 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
             info = await self._resolve(sandbox, path)
             if info.is_directory:
                 raise IsADirectoryError(f'Is a directory in the Azure Container Apps sandbox: {path!r}')
-            if stat_module.S_IFMT(info.mode) not in (0, stat_module.S_IFREG):
-                # A FIFO without a writer would keep the read waiting.
+            # The file API reports no file type, and a FIFO or a device reads as an empty file: reading a FIFO would
+            # wait for a writer, and `/dev/zero` would never end. Only the shell can tell them from an empty file.
+            if info.size == 0 and (await self._exec(sandbox, f'[ -f {shlex.quote(path)} ]')).exit_code != 0:
                 raise OSError(f'Not a regular file in the Azure Container Apps sandbox: {path!r}')
             return await self._call(sandbox, path, lambda: sandbox.read_file(path))
 
@@ -710,26 +728,54 @@ class AzureContainerAppsSandboxBackend(WorkspaceBackend, SupportsCommands, Suppo
         async with self._operation():
             sandbox = await self._acquire()
             try:
-                await self._call(sandbox, path, lambda: sandbox.write_file(path, data, create_dirs=True))
-            except (OSError, WorkspaceError):
-                # The file API's wording is not a contract: a directory in the way, or a file where a parent directory
-                # should be, is told by the shell, as the local backend reports it. Other failures keep their mapping.
-                if (cause := await self._write_failure(sandbox, path)) is not None:
-                    raise cause from None
+                await self._write(sandbox, path, data)
+                return
+            except (OSError, WorkspaceError, ServiceRequestError):
+                # The file API's wording is not a contract: a directory in the way, a file where a parent directory
+                # should be, or a FIFO or a device (whose write ends with the service dropping the connection) is told
+                # by the shell, as the local backend reports it. Other failures, a real network error among them, keep
+                # their mapping.
+                cause = await self._write_failure(sandbox, path, shown=path)
+                if not isinstance(cause, str):
+                    if cause is not None:
+                        raise cause from None
+                    raise
+            # A symlink as the last component, which the file API refuses to write through: write where it leads, as
+            # a local write does, once (`readlink -m` resolves every link it can, and a loop is left to fail). Its
+            # errors name the path the caller gave.
+            try:
+                await self._write(sandbox, cause, data, shown=path)
+            except (OSError, WorkspaceError, ServiceRequestError):
+                failure = await self._write_failure(sandbox, cause, shown=path)
+                if isinstance(failure, OSError):
+                    raise failure from None
                 raise
 
-    async def _write_failure(self, sandbox: SandboxClient, path: str) -> OSError | None:
+    async def _write(self, sandbox: SandboxClient, path: str, data: bytes, *, shown: str | None = None) -> None:
+        # Streamed: aiohttp warns that sending a large `bytes` body at once can hold up the event loop. The SDK's
+        # annotation says `str | bytes`, but it passes any other body to the generated operation, which takes a stream.
+        body = io.BytesIO(data)
+        await self._call(sandbox, shown or path, lambda: sandbox.write_file(path, body, create_dirs=True))  # pyright: ignore[reportArgumentType]
+
+    async def _write_failure(self, sandbox: SandboxClient, path: str, *, shown: str) -> OSError | str | None:
+        """Why writing `path` failed, as the local backend reports it for `shown`, or the path a symlink resolves to."""
         quoted = shlex.quote(path)
         result = await self._exec(
             sandbox,
             f'p={quoted}; [ -d "$p" ] && exit 21; d=$(dirname -- "$p"); '
             'while [ "$d" != / ] && [ "$d" != . ]; do [ -e "$d" ] && { [ -d "$d" ] || exit 20; break; }; '
-            'd=$(dirname -- "$d"); done; exit 0',
+            'd=$(dirname -- "$d"); done; [ -e "$p" ] && [ ! -f "$p" ] && exit 23; '
+            # `-m` resolves a dangling link too, to the file a write would create; a loop fails and keeps the error.
+            '[ -L "$p" ] && t=$(readlink -m -- "$p") && { printf %s "$t"; exit 22; }; exit 0',
         )
         if result.exit_code == 21:
-            return IsADirectoryError(f'Is a directory in the Azure Container Apps sandbox: {path!r}')
+            return IsADirectoryError(f'Is a directory in the Azure Container Apps sandbox: {shown!r}')
         if result.exit_code == 20:
-            return NotADirectoryError(f'Not a directory in the Azure Container Apps sandbox: {path!r}')
+            return NotADirectoryError(f'Not a directory in the Azure Container Apps sandbox: {shown!r}')
+        if result.exit_code == 23:
+            return OSError(f'Not a regular file in the Azure Container Apps sandbox: {shown!r}')
+        if result.exit_code == 22 and result.stdout:
+            return result.stdout
         return None
 
     async def stat(self, path: str) -> FileEntry:

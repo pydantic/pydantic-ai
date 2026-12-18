@@ -87,9 +87,9 @@ To come back without the message history, store `result.workspace.ref` and pass 
 
 The service runs a command as one request that answers when it exits, and takes no timeout and no way to stop it. So each command runs detached: it starts in a session of its own, with stdin at EOF and its output in files under `/tmp`, and the backend asks every 10 seconds or less whether it has exited, then reads its output. On a timeout or cancellation, another command stops the command's process group, and the timeout error carries up to the last 4 KiB of each stream. A command whose combined output passes 10 MiB raises `WorkspaceOutputLimitError`, with the first 64 KiB of each stream; redirect large output to a file instead. A background process the command starts doesn't hold up its result.
 
-The image needs `/bin/sh`, `env`, `setsid`, `base64`, `head`, `tail` and `wc`, which `ubuntu` has. Stopping a command on timeout or cancellation needs `setsid`, so on an image without it every command raises `WorkspaceError` before it starts.
+The image needs `/bin/sh` with the usual tools (`env`, `base64`, `head`, `tail`, `wc`, `dirname`, `mkdir`, `rm` and others), plus `setsid` and GNU `readlink`, which `ubuntu` has. Stopping a command on timeout or cancellation needs `setsid`, so on an image without it every command raises `WorkspaceError` before it starts.
 
-File reads, writes, stats and listings use the sandbox group's file API, and follow symlinks. Making a directory, removing a path and checking that one exists run as short shell commands.
+File reads, writes, stats and listings use the sandbox group's file API, and follow symlinks. The file API refuses a write whose last component is a symlink, dangling or not, so such a write is repeated on the path the shell resolves the link to. It also can't tell an empty file from a FIFO or a device, so reading an empty file takes one more short command, and reading or writing a FIFO or a device raises `OSError`. A write to one takes a while to fail, because the service only drops the connection. Making a directory, removing a path and checking that one exists run as short shell commands. On the `ubuntu` image, commands run as `root`, and file operations have root's access.
 
 See [Workspaces](https://pydantic.dev/docs/ai/core-concepts/workspace/) for more.
 

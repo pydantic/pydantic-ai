@@ -310,6 +310,54 @@ class TestFiles:
             await backend.read_bytes(str(fake_azure.root / 'missing'))
         await backend.aclose()
 
+    async def test_an_empty_file_reads_as_empty(self, fake_azure: FakeAzure) -> None:
+        # The file API reports no file type, so an empty file is told from a FIFO or a device by the shell.
+        (fake_azure.root / 'empty').write_bytes(b'')
+        backend = AzureContainerAppsSandboxBackend()
+        assert await backend.read_bytes(str(fake_azure.root / 'empty')) == b''
+        await backend.aclose()
+
+    async def test_reading_a_device_is_an_os_error(self, fake_azure: FakeAzure) -> None:
+        backend = AzureContainerAppsSandboxBackend()
+        with pytest.raises(OSError, match='Not a regular file'):
+            await backend.read_bytes('/dev/zero')
+        await backend.aclose()
+
+    async def test_a_write_through_a_dangling_link_creates_its_target(self, fake_azure: FakeAzure) -> None:
+        # The file API refuses every symlink; a local write through a dangling one creates the file it names.
+        (fake_azure.root / 'link').symlink_to(fake_azure.root / 'new' / 'target')
+        backend = AzureContainerAppsSandboxBackend()
+        await backend.write_bytes(str(fake_azure.root / 'link'), b'data')
+        assert (fake_azure.root / 'new' / 'target').read_bytes() == b'data'
+        assert (fake_azure.root / 'link').is_symlink()
+        await backend.aclose()
+
+    async def test_a_failed_write_through_a_link_names_the_link(self, fake_azure: FakeAzure) -> None:
+        (fake_azure.root / 'file').write_bytes(b'')
+        link = fake_azure.root / 'link'
+        link.symlink_to(fake_azure.root / 'file' / 'child')
+        backend = AzureContainerAppsSandboxBackend()
+        with pytest.raises(NotADirectoryError) as raised:
+            await backend.write_bytes(str(link), b'data')
+        assert repr(str(link)) in str(raised.value)
+        await backend.aclose()
+
+    async def test_writing_a_fifo_is_an_os_error(self, fake_azure: FakeAzure) -> None:
+        # The service drops the connection; only the shell can say why.
+        os.mkfifo(fake_azure.root / 'fifo')
+        backend = AzureContainerAppsSandboxBackend()
+        with pytest.raises(OSError, match='Not a regular file'):
+            await backend.write_bytes(str(fake_azure.root / 'fifo'), b'data')
+        await backend.aclose()
+
+    async def test_a_write_to_a_symlink_loop_is_an_os_error(self, fake_azure: FakeAzure) -> None:
+        (fake_azure.root / 'a').symlink_to(fake_azure.root / 'b')
+        (fake_azure.root / 'b').symlink_to(fake_azure.root / 'a')
+        backend = AzureContainerAppsSandboxBackend()
+        with pytest.raises(OSError, match='too many levels of symbolic links'):
+            await backend.write_bytes(str(fake_azure.root / 'a'), b'data')
+        await backend.aclose()
+
     async def test_a_404_from_a_deleted_sandbox_is_unavailable(self, fake_azure: FakeAzure) -> None:
         backend = AzureContainerAppsSandboxBackend()
         sandbox = await backend.get_sandbox()
