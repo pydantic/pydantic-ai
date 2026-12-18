@@ -474,7 +474,8 @@ toolset. A path is checked as written and as it resolves when the call is made; 
 link's own name, and removing or moving a link also checks where it leads. While any pattern is set,
 commands are refused, since a command can read any file, and
 [`refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] is `True`, so tools that run
-commands, such as the harness `Shell`, are left out. With a sandbox wrapper such as the harness
+commands, such as the harness `Shell`, are left out. For the same reason the harness `CapabilityCreation` and
+`DynamicOutput`, which import model-written Python into the agent process, raise `UserError`. With a sandbox wrapper such as the harness
 [`BubblewrappedWorkspace`](harness/bubblewrap-sandbox.md), put the policy outside the sandbox, so its checks
 apply to the sandboxed file methods: `HideSecrets(BubblewrappedWorkspace(LocalWorkspace('.')))` with the
 capability below.
