@@ -410,11 +410,26 @@ Which capabilities change their output for an untrusted folder depends on their 
 workspace authority. Today `repo_context` keeps the walk-up `AGENTS.md` files out of the
 instructions: it names the folder's own file there for the model to read with its file tools,
 sends the ones above it as the repository's data, and marks the ones it surfaces as the agent
-works in a subfolder. Agent Skills, your own skill
-folders included, stay out of the skill catalog: the model lists them with `list_skills` and
-reads one with `load_skill`, as tool output, and a skill's `/command` sends it after your command
-line as the repository's data. The read-only Review specialist keeps the authority
-for the directory it is sent to. Agent folders are not loaded while the folder is untrusted.
+works in a subfolder. Agent Skills from the folder stay out of the skill catalog: the model lists
+them with `list_skills` and reads one with `load_skill`, as tool output, and a skill's `/command` sends it
+after your command line as the repository's data.
+
+Your own files in your home folder stay yours, whatever folder you work in: your `~` skill folders
+(`skill_folders` entries starting with `~/`, `~/.agents/skills` and `~/.claude/skills` by default),
+your personal agent folders (`~/.agents/agents`, `~/.claude/agents`, `~/.codex/agents` for each
+`agent_folders` name, and any `agent_folders` entry starting with `~/`), your instruction files in
+your home folder (`~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
+Codex's `~/.codex/AGENTS.override.md`. Pax names exactly these in the `LocalWorkspace`'s
+`path_authority` at `'operator'`, so your home skills are in the catalog and your home instruction
+files are in the instructions. The folders between the repository and your home are not on that
+list: their instruction files are still the repository's. The same holds for `pax acp`, with the
+settings of the `coder` plugin it loaded (the stock defaults when it loaded none). In your home
+folder itself, an untrusted session therefore treats these files as yours too. A file of yours
+inside a `workspace.untrusted_paths` entry, a dependency folder or a git submodule (see below) gets
+no authority, as it would in a trusted folder. A `/workspace` conversation does not keep these files
+yours: its workspace is a copy of the folder, and takes only the folder's trust. The read-only
+Review specialist keeps the authority for the directory it is sent to. The folder's own agent folders are
+not loaded while it is untrusted; your personal ones are.
 
 Pax uses the session folder, not the sandbox workspace, to set the maximum authority
 for project MCP servers, even in a `/workspace` conversation. The same cap applies to
@@ -917,8 +932,11 @@ list you save.
 Missing files are skipped, identical targets or contents load once, and `self`
 delegates carry the same global instructions with `repo_context`. While the
 `repo_context` plugin is loaded with `global_files` on, these files receive
-`'operator'` authority on Pax's local workspace even in untrusted folders
-(skipping any entry that resolves to the workspace or one of its ancestors). Set
+`'operator'` authority on Pax's local workspace even in untrusted folders. An entry gets
+none when it resolves to the workspace or one of its ancestors, or when it sits inside a
+`workspace.untrusted_paths` entry, a dependency folder or a git submodule. Outside your home
+folder, an entry inside or linking into the workspace, its repository root, or the folder
+you answered No for gets none either. Set
 `repo_context.global_file_paths` to `[]` or set `{"global_files": false}` on the
 `repo_context` plugin to turn them off. `pax acp` honors saved
 `repo_context.global_file_paths` and saved `repo_context` plugin opt-outs on
