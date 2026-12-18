@@ -31,6 +31,7 @@ from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspac
 from ._toolset import (
     CompactionRequestGuard,
     DispatchSnapshots,
+    UnitCapabilityState,
     compaction_request_not_supported_message,
     validation_context_from_agent,
 )
@@ -412,6 +413,10 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # runs in the unit reads its tool's own retry count.
         if tool_name_path := ctx._tool_name_path:
             serialized['_tool_name_path'] = tool_name_path
+        # The serialized `tool_access='copy'` capability state, which the unit works on a copy of. Left out when there
+        # is none, so payloads of runs that don't use it are unchanged.
+        if (run_state := ctx._run_state) is not None and (capability_state := run_state.snapshot()):
+            serialized['_capability_state'] = capability_state
         # Carried only in a traced run, so an untraced run's payload doesn't change: span creation in the unit reads
         # them, and nothing else may, as their ids differ on every attempt and replay.
         if (run_span := ctx.instrumentation.run_span) is not None:
@@ -457,7 +462,8 @@ class DurableRunContext(RunContext[AgentDepsT]):
         model stream inside the unit. The workspace is rebuilt from its serialized
         [`WorkspaceRef`][pydantic_ai.workspaces.WorkspaceRef], and `pending_messages` and `_compaction_requests` get
         guards so `ctx.enqueue()` and `ctx.request_compaction()` raise the shared explanations worded with
-        `engine_spec`'s nouns.
+        `engine_spec`'s nouns. A [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] declared with
+        `tool_access='copy'` reads a copy of the value serialized at dispatch, and any other raises the same way.
         `ctx.validation_context` is rebuilt from the agent's `validation_context` setting the first
         time it's read.
         """
@@ -476,6 +482,15 @@ class DurableRunContext(RunContext[AgentDepsT]):
         ctx.__dict__['_compaction_requests'] = CompactionRequestGuard(
             compaction_request_not_supported_message(engine_spec.durable_unit_noun, engine_spec.durable_container_noun)
         )
+        # Capability state stays in the container's memory: the unit works on copies of the `tool_access='copy'`
+        # state serialized at dispatch, and reading any other state explains why it can't, rather than the field
+        # guard's advice to carry the field.
+        ctx.__dict__['_run_state'] = UnitCapabilityState(
+            ctx.__dict__.pop('_capability_state', None) or {},
+            engine_spec.durable_unit_noun,
+            engine_spec.durable_container_noun,
+        )
+        ctx._expose_field('_run_state')
         return ctx
 
 
