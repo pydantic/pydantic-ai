@@ -88,7 +88,7 @@ dataset = Dataset(
         # Matches expected output
         EqualsExpected(),
 
-        # Output should contain capital letters
+        # Check for the literal uppercase H
         Contains(value='H', evaluation_name='has_capitals'),
 
         # Should be fast (under 1ms)
@@ -139,36 +139,7 @@ if __name__ == '__main__':
         """
 ```
 
-## Expected Output
-
-```
-                        Evaluation Summary: to_title_case
-┏━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━┓
-┃ Case ID           ┃ Inputs               ┃ Outputs               ┃ Assertions ┃ Duration ┃
-┡━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━┩
-│ basic_lowercase   │ hello world          │ Hello World           │ ✔✔✔✔       │      <1ms│
-├───────────────────┼──────────────────────┼───────────────────────┼────────────┼──────────┤
-│ basic_uppercase   │ HELLO WORLD          │ Hello World           │ ✔✔✔✔       │      <1ms│
-├───────────────────┼──────────────────────┼───────────────────────┼────────────┼──────────┤
-│ mixed_case        │ HeLLo WoRLd          │ Hello World           │ ✔✔✔✔       │      <1ms│
-├───────────────────┼──────────────────────┼───────────────────────┼────────────┼──────────┤
-│ empty_string      │                      │                       │ ✔✔✗✔       │      <1ms│
-├───────────────────┼──────────────────────┼───────────────────────┼────────────┼──────────┤
-│ single_word       │ hello                │ Hello                 │ ✔✔✔✔       │      <1ms│
-├───────────────────┼──────────────────────┼───────────────────────┼────────────┼──────────┤
-│ with_punctuation  │ hello, world!        │ Hello, World!         │ ✔✔✔✔       │      <1ms│
-├───────────────────┼──────────────────────┼───────────────────────┼────────────┼──────────┤
-│ with_numbers      │ hello 123 world      │ Hello 123 World       │ ✔✔✔✔       │      <1ms│
-├───────────────────┼──────────────────────┼───────────────────────┼────────────┼──────────┤
-│ apostrophes       │ don't stop believin' │ Don'T Stop Believin'  │ ✔✔✔✔       │      <1ms│
-├───────────────────┼──────────────────────┼───────────────────────┼────────────┼──────────┤
-│ Averages          │                      │                       │ 96.9% ✔    │      <1ms│
-└───────────────────┴──────────────────────┴───────────────────────┴────────────┴──────────┘
-
-✅ All tests passed!
-```
-
-Note: The `empty_string` case has one failed assertion (`has_capitals`) because an empty string contains no capital letters.
+The example output above reports failed assertions even though each case returns its expected value. The `has_capitals` check looks for the literal `H`, so it fails for the empty string and `Don'T Stop Believin'`. The `MaxDuration` result depends on how long each case takes.
 
 ## Saving and Loading
 
