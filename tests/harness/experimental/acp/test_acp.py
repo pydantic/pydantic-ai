@@ -1797,7 +1797,13 @@ class TestPermission:
 
             return local
 
-        targets = iter([0, 1, 0])
+        # CombinedToolset requires unique names before folding, so expose one server per turn.
+        servers = {name: server(name) for name in ('one', 'two')}
+        bridges: list[str] = []
+
+        class SelectedServer(AbstractCapability[None]):
+            async def for_run(self, ctx: RunContext[None]) -> Capability[None]:
+                return MCP(local=servers[target], id=target).with_authority('none')
 
         async def stream(
             messages: list[ModelMessage], info: AgentInfo
@@ -1805,11 +1811,11 @@ class TestPermission:
             if _has_tool_return(messages):
                 yield 'done'
             else:
-                bridges = [tool.name for tool in info.function_tools if tool.name.startswith('call_mcp_')]
-                assert len(bridges) == 2
+                (bridge,) = [tool.name for tool in info.function_tools if tool.name.startswith('call_mcp_')]
+                bridges.append(bridge)
                 yield {
                     0: DeltaToolCall(
-                        name=bridges[next(targets)],
+                        name=bridge,
                         json_args=json.dumps({'tool_name': 'add', 'args_json': '{"a":1,"b":2}'}),
                     )
                 }
@@ -1817,8 +1823,7 @@ class TestPermission:
         agent = Agent(
             FunctionModel(stream_function=stream),
             capabilities=[
-                MCP(local=server('one'), id='one').with_authority('none'),
-                MCP(local=server('two'), id='two').with_authority('none'),
+                SelectedServer(),
                 Permissions(rules=[PermissionRule('ask')]),
             ],
         )
@@ -1826,7 +1831,7 @@ class TestPermission:
         async with wire_agent(PydanticAIACPAgent(agent), client) as (conn, _):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
             session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
-            for count in (1, 2, 2):
+            for target, count in [('one', 1), ('two', 2), ('one', 2)]:
                 result = await conn.prompt(
                     session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='add')]
                 )
@@ -1834,8 +1839,8 @@ class TestPermission:
                 assert len(client.permission_requests) == count
                 assert client.permission_requests[-1].title == 'add'
                 assert client.permission_requests[-1].raw_input == {'a': 1, 'b': 2}
-        assert len(executed) == 2
-        assert executed[0] == executed[1]
+        assert bridges[0] == bridges[2] != bridges[1]
+        assert executed == ['one', 'one']
 
     async def test_allow_always_skips_the_prompt_on_later_turns(self) -> None:
         executed: list[str] = []
