@@ -27,6 +27,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from itertools import chain
 from typing import TypeVar
 
@@ -35,13 +36,29 @@ import anyio.to_thread
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    AgentInstructionSource,
+    BinaryContent,
+    FilePart,
+    ImageUrl,
     InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionId,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
+    ModelResponse,
     ModelResponsePart,
+    NativeToolCallPart,
+    NativeToolReturnPart,
+    RetryFeedbackPart,
+    RetryInfo,
+    SystemPromptPart,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
@@ -63,18 +80,60 @@ T = TypeVar('T')
 
 _logger = logging.getLogger(__name__)
 
-_FORMAT_VERSION = '4'
+
+def _keys_fingerprint() -> str:
+    """A digest of the keys `message_hash`, `part_hashes` and `delta_keys` give fixed messages of every part kind.
+
+    The keys hash each message's serialization, which a pydantic-ai release can change. Keys derived before and
+    after such a change would not match, so inherited history would count as new and be found twice.
+    """
+    at = datetime(2000, 1, 1, tzinfo=UTC)
+    data = BinaryContent(data=b'probe', media_type='image/png')
+    probes: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                SystemPromptPart(content='probe', timestamp=at),
+                UserPromptPart(content=['probe', data, ImageUrl(url='https://example.com/probe.png')], timestamp=at),
+                ToolReturnPart(tool_name='probe', content={'probe': 1}, tool_call_id='probe', timestamp=at),
+                RetryFeedbackPart(content='probe', retry=RetryInfo('model_retry'), timestamp=at),
+                InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='probe'), content='probe'),
+            ]
+        ),
+        ModelResponse(
+            parts=[
+                TextPart(content='probe'),
+                ThinkingPart(content='probe', signature='probe'),
+                ToolCallPart(tool_name='probe', args={'probe': 1}, tool_call_id='probe'),
+                NativeToolCallPart(tool_name='probe', args={'probe': 1}, tool_call_id='probe', provider_name='probe'),
+                NativeToolReturnPart(
+                    tool_name='probe', content={'probe': 1}, tool_call_id='probe', provider_name='probe', timestamp=at
+                ),
+                FilePart(content=data),
+            ],
+            model_name='probe',
+            timestamp=at,
+        ),
+    ]
+    keys = [[message_hash(probe), *part_hashes(probe), *delta_keys(probe)] for probe in probes]
+    return hashlib.sha256(json.dumps(keys).encode()).hexdigest()[:16]
+
+
+_KEYS_FINGERPRINT = _keys_fingerprint()
+"""Computed at import, so a release that serializes messages differently has another `_FORMAT_VERSION`."""
+
+_FORMAT_VERSION = f'4-{_KEYS_FINGERPRINT}'
 """Stored with each indexed run and in `conversation_search_meta`; a change rebuilds the index.
 
-Bump it when the rows, the rendering, the tokenizer or the dedup keys change. It deliberately leaves out the package
+Bump the number when the rows, the rendering, the tokenizer or the dedup keys change. It leaves out the package
 versions: each stored message's keys are derived once and kept, so processes on different releases sharing a
-database read the same keys instead of re-indexing each other's runs.
+database read the same keys instead of re-indexing each other's runs. It holds `_KEYS_FINGERPRINT` instead, so a
+release that changes the keys a message gets clears the kept keys and derives them again, once.
 """
 
 _RECORD_VERSION = '2'
-"""How a run's record is rebuilt from the store's snapshots; a change re-indexes every run, keeping stored keys and words.
+"""How a run's record is rebuilt from the store's snapshots; a change re-indexes every run, keeping stored keys.
 
-Bump it when the rebuild changes but a stored message's keys and words do not. Version 2 reads snapshots that
+Bump it when the rebuild changes but a stored message's keys do not. Version 2 reads snapshots that
 `SqliteStepStore` keeps as deltas of newer ones, which version 1 skipped, so a run it indexed could miss messages.
 """
 
@@ -813,12 +872,13 @@ class _Loaded:
 
 
 def _store_derived(conn: sqlite3.Connection, derived: Sequence[tuple[str, _Keys, list[str]]]) -> None:
-    """Keep each stored message's derived keys, unless another process already did."""
+    """Keep each stored message's derived keys, unless another process already did or the store released it."""
     conn.executemany(
-        'INSERT OR IGNORE INTO conversation_search_stored '
-        '(sha256, hash, parts, deltas, consumed, artifacts) VALUES (?, ?, ?, ?, ?, ?)',
+        # A message released since it was read would leave keys behind that its delete trigger already missed.
+        'INSERT OR IGNORE INTO conversation_search_stored (sha256, hash, parts, deltas, consumed, artifacts) '
+        'SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM snapshot_messages WHERE sha256 = ?)',
         [
-            (sha256, keys.hash, ' '.join(keys.parts), ' '.join(keys.deltas), keys.consumed, keys.artifacts)
+            (sha256, keys.hash, ' '.join(keys.parts), ' '.join(keys.deltas), keys.consumed, keys.artifacts, sha256)
             for sha256, keys, _ in derived
         ],
     )
