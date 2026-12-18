@@ -646,7 +646,9 @@ The judge sees the current task (the first and latest user prompts, plus the com
 [`focus`](#compacting-outside-a-run-compact_now), if any), the recent conversation, and the step with its tool results. A step longer than
 `judge_step_tokens` (default 2,000) has each tool result cut, after escaping, to the length at which
 it fits; the task and recent conversation are each clamped to `judge_context_tokens` (default 500),
-the conversation by leaving out its oldest elements whole. These defaults fit the 8,192-token input
+the conversation by leaving out its oldest elements (and cutting the newest one from its start if it
+alone doesn't fit); a step that still doesn't fit with its tool results cut loses elements from its
+middle. These defaults fit the 8,192-token input
 of small local decision models, since code and JSON take about twice the tokens the
 ~4-characters-per-token estimate suggests. The step and the conversation are rendered by
 [`render_history_as_data`](https://pydantic.dev/docs/ai/capabilities/custom/#handing-a-conversation-to-another-model),
