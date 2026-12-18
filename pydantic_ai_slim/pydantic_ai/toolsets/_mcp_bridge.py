@@ -31,10 +31,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, NotRequired
 
-from pydantic_core import SchemaValidator, core_schema
+from pydantic_core import PydanticCustomError, SchemaValidator, core_schema
 from typing_extensions import TypedDict
 
 from .._instructions import normalize_toolset_instruction_parts
+from .._json_schema_validation import json_schema_validator
 from .._run_context import AgentDepsT, RunContext
 from .._usage_reservations import ToolCallReservation, reserved_tool_calls
 from .._utils import is_str_dict, json_nesting_exceeds
@@ -392,17 +393,20 @@ def _check_server_schema(name: str, tool: ToolsetTool[Any], arguments: dict[str,
     """Check `arguments` against an MCP server tool's input schema, which its permissive validator accepts as-is.
 
     A native MCP call leaves this to the server. Behind the bridge, an approval can be asked before the call reaches
-    it, so an invalid call is retried first rather than approved.
+    it, so an invalid call is retried first rather than approved. The schema is the server's, so it's checked as
+    `StructuredDict(validate=True)` checks one: references resolve only inside the schema, never over the network,
+    and patterns run in linear time. A schema that can't be checked that way is left to the server, as natively.
     """
     mcp = sys.modules.get('pydantic_ai.mcp')
     if mcp is None or tool.args_validator is not mcp.TOOL_SCHEMA_VALIDATOR:
         return
-    import jsonschema
-
     try:
-        jsonschema.validate(arguments, tool.tool_def.parameters_json_schema)
-    except jsonschema.ValidationError as e:
-        raise ModelRetry(f"The arguments for {name!r} don't fit its input schema: {e.message}") from e
+        json_schema_validator(tool.tool_def.parameters_json_schema)(arguments)
+    except UserError:
+        return
+    except PydanticCustomError as e:
+        problems = (e.context or {}).get('problems', e.message())
+        raise ModelRetry(f"The arguments for {name!r} don't fit its input schema: {problems}") from e
 
 
 def project_bridge_call(
