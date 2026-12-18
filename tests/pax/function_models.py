@@ -23,7 +23,10 @@ def _states_working_directory(part: ModelRequestPart) -> bool:
     if not isinstance(part, UserPromptPart) or isinstance(part.content, str):
         return False
     text = ''.join(item.content for item in part.content if isinstance(item, TextContent))
-    return text.startswith('<capability_instructions>The working directory is ')
+    return text.startswith(
+        '<pyai:data kind="pydantic_ai.capability_instructions" capability="announce_working_directory">'
+        'The working directory is '
+    )
 
 
 def without_working_directory(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
