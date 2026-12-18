@@ -6,6 +6,8 @@ description: "Use tools from third-party libraries such as LangChain and from MC
 
 Pydantic AI supports integration with various third-party tool libraries, allowing you to leverage existing tool ecosystems in your agents. Third-party tools are also available as [capabilities](capabilities/third-party.md) — see [Extensibility](extensibility.md) for the full ecosystem.
 
+- [pydantic-ai-desearch](https://pypi.org/project/pydantic-ai-desearch/) provides a toolset for Desearch web search.
+
 ## MCP Tools {#mcp-tools}
 
 See the [MCP Client](./mcp/client.md) documentation for how to use MCP servers with Pydantic AI as [toolsets](toolsets.md).
