@@ -1779,6 +1779,7 @@ class TestPermission:
             *persisted_updates,
         ]
 
+    @pytest.mark.moves_cache_prefix(reason='Switching MCP servers between turns changes the bridge tool name.')
     async def test_remembered_mcp_approval_is_scoped_to_one_server(self, tmp_path: Path) -> None:
         pytest.importorskip('fastmcp')
         from fastmcp import FastMCP
