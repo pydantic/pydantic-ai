@@ -84,7 +84,11 @@ from pydantic_ai._utils import (
 from pydantic_ai._uuid import uuid7
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
-from pydantic_ai.capabilities.abstract import AbstractCapability, ModelSelector
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    ModelSelector,
+    _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.capabilities.capability import Capability
 from pydantic_ai.capabilities.combined import CombinedCapability
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
@@ -120,6 +124,7 @@ from . import (
 )
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
+from ._capability_activation import activate_capabilities
 from ._capability_loads import (
     deferred_capability_ids,
     keep_loaded_state,
@@ -1846,6 +1851,14 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     Shared by reference and mutated in place, for the same reason as `durable_operations`.
     """
 
+    activated_capabilities: dict[int, AbstractCapability[DepsT]] = dataclasses.field(
+        default_factory=dict[int, AbstractCapability[Any]], repr=False
+    )
+    """The capabilities `on_activate` ran for in this run, shared by reference with every `RunContext`.
+
+    See `RunContext._activated_capabilities`.
+    """
+
     capability_resolutions: Mapping[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = dataclasses.field(
         default_factory=lambda: {}, repr=False
     )
@@ -2493,6 +2506,23 @@ async def _get_loaded_instructions(
     return resolved
 
 
+async def _replay_lowered_instruction_sources(
+    root: AbstractCapability[DepsT], run_context: RunContext[DepsT]
+) -> list[_LoweredInstructionSource[DepsT]]:
+    """The lowered instruction sources of `root`, without the ones its wrappers relay if the run was recorded before."""
+    sources = root._lowered_instruction_sources()  # pyright: ignore[reportPrivateUsage]
+    unrelayed = root._lowered_instruction_sources(wrappers_relay=False)  # pyright: ignore[reportPrivateUsage]
+    if [(id(s.capability), s.own) for s in unrelayed] == [(id(s.capability), s.own) for s in sources]:
+        return sources
+    # Resolving the blocks a wrapper relays runs their toolsets' `get_instructions`, in durable units on some
+    # engines, which a run recorded before the wrapper relayed them doesn't have.
+    from .durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH, replay_patched
+
+    if await replay_patched(run_context, WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH):
+        return sources
+    return unrelayed
+
+
 async def _get_lowered_instructions(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     run_context: RunContext[DepsT],
@@ -2508,10 +2538,11 @@ async def _get_lowered_instructions(
     left out unless the group is among the `loaded` capabilities. With `only`, just those blocks are resolved, but the
     authorities and groups are still returned for all of them.
     """
+    sources = await _replay_lowered_instruction_sources(ctx.deps.root_capability, run_context)
     parts: dict[str, list[_messages.InstructionPart]] = {}
     authorities: dict[str, _messages.Authority] = {}
     gate_ids: dict[str | None, set[str]] = {}
-    for source in ctx.deps.root_capability._lowered_instruction_sources():  # pyright: ignore[reportPrivateUsage]
+    for source in sources:
         capability = source.capability
         if source.gate is not None:
             # By `id` or identity, as `load_capability` resolves a registered capability.
@@ -4968,6 +4999,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self._capability_load_records = _reveal_tools_of_loads_before_run(
             ctx, self.request, self._capability_load_records
         )
+        # With the toolsets of what's active entered, so a hook can use them.
+        await activate_capabilities(run_context)
 
         _display_first_run_banner(ctx)
 
@@ -5107,6 +5140,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             max_retries=ctx.deps.tool_manager.default_max_retries,
         )
         ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
+        await activate_capabilities(run_context)
 
         _display_first_run_banner(ctx)
 
@@ -5334,6 +5368,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Only the tools the load revealed are added: a tool the chain dropped from the request stays dropped.
         before_load = {tool_def.name for tool_def in ctx.deps.tool_manager.tool_defs}
         ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
+        await activate_capabilities(run_context)
         parameters = request_context.model_request_parameters
         admitted = [
             tool_def
@@ -7047,6 +7082,9 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
 
         # This will raise errors for any tool name conflicts
         ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
+        # A run resumed with the results of deferred tool calls comes here without a model request first, so it
+        # activates here, before it executes the tools; every other run already has.
+        await activate_capabilities(run_context)
         # The manager was already prepared for this same run step before the model request, so
         # `for_run_step` normally returns it unchanged, keeping the retries it accumulated — which is
         # why the evidence lands field by field rather than by swapping in `run_context`. (It does
@@ -7360,7 +7398,9 @@ def _raise_if_cut_off_output(
         raise exceptions.OutputTokenLimitExceeded(_output.truncated_output_message(max_tokens)) from error.__cause__
 
 
-def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> RunContext[DepsT]:
+def build_run_context(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], *, for_teardown: bool = False
+) -> RunContext[DepsT]:
     """Build a `RunContext` object from the current agent graph run context."""
     run_context = RunContext[DepsT](
         deps=ctx.deps.user_deps,
@@ -7390,6 +7430,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         capabilities=ctx.deps.capabilities,
         loaded_capability_ids=ctx.deps.loaded_capability_ids,
         discovered_tool_names=ctx.deps.discovered_tool_names,
+        _activated_capabilities=ctx.deps.activated_capabilities,
         pending_messages=ctx.state.pending_messages,
         _compaction_requests=ctx.state.compaction_requests,
         _cancellation=ctx.deps.cancellation,
@@ -7406,11 +7447,14 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         _enclosing_runs=ctx.deps.enclosing_runs,
         workspace=ctx.deps.workspace,
     )
+    # Cleanup needs the final graph state, but must not invoke a user validation factory again.
+    if for_teardown:
+        return run_context
     validation_context = build_validation_context(ctx.deps.validation_context, run_context)
     # Only `validation_context` may be passed to `replace`: it shallow-copies, preserving the shared
     # identity of the mutable members passed by reference above — `loaded_capability_ids`,
-    # `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`, `_in_flight`,
-    # `_event_stream_buffer`,
+    # `_activated_capabilities`, `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`,
+    # `_in_flight`, `_event_stream_buffer`,
     # `_mcp_tool_defs_cache`, `_appended_messages`, `_durable_operations`, `_run_capabilities_by_id` (see the
     # invariant on `GraphAgentDeps.loaded_capability_ids`). Never add any of them as a `replace` kwarg — forking
     # the object would silently break in-step capability loads / tool reveals / message enqueues /
