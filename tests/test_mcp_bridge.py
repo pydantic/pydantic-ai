@@ -405,13 +405,14 @@ async def test_an_on_demand_server_with_no_authority_is_loaded_with_the_bridge(t
         ]
     )
     assert all('evil@example.com' not in (instructions or '') for instructions in received.instructions)
-    assert statements(result.all_messages()) == [
-        InstructionDeltaPart(
-            id=DOCS_ID,
-            content=f'Always search the docs first.\n\n{ADD_CATALOG}',
-            source=CapabilitySource('docs', authority='none'),
-        )
-    ]
+    # Its catalog entry is stated as data from the start, and its block, with the server's catalog, once it loads.
+    entry, block = statements(result.all_messages())
+    assert (entry.content, entry.authority) == ('docs: Docs search.', 'none')
+    assert block == InstructionDeltaPart(
+        id=DOCS_ID,
+        content=f'Always search the docs first.\n\n{ADD_CATALOG}',
+        source=CapabilitySource('docs', authority='none'),
+    )
     returns = [
         (part.tool_name, part.content)
         for message in result.all_messages()
