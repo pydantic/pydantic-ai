@@ -882,6 +882,65 @@ class TestJudgesOnASubAgent:
             )[task_authority]
         )
 
+    @pytest.mark.parametrize('task_authority', ['none', 'user'])
+    async def test_judge_distinguishes_delegated_follow_ups_from_direct_steering(
+        self, task_authority: TaskAuthority
+    ) -> None:
+        # Script both sources while the child is paused so the judge sees them together, without a live model.
+        prompts: list[str] = []
+        gate = Gate()
+        owner = DelegationTasks()
+        judge = ToolCallJudge[object](
+            judge_prompts(
+                prompts, lambda info: ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+            ),
+            tools=['delete_records'],
+            question='Does this go beyond the task?',
+            include_conversation=True,
+        )
+
+        def delete_records() -> str:
+            return 'deleted'
+
+        child = Agent(
+            scripted(call('pause'), call('delete_records'), text('done')),
+            tools=[gate.pause, delete_records],
+            capabilities=[judge],
+            deps_type=object,
+        )
+
+        async def follow_up(messages: list[ModelMessage]) -> ModelResponse:
+            await gate.entered.wait()
+            return call('message_task', task_id=task_id_in(tool_returns(messages)[-1]), message='Delegated follow-up.')
+
+        def release(messages: list[ModelMessage]) -> ModelResponse:
+            (record,) = owner.records.values()
+            assert owner.steer(record.id, 'Direct steering.')
+            gate.opened.set()
+            return text('Waiting.')
+
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='cleaner', task='Clean.', background=True), follow_up, release),
+            capabilities=[controlled(SubAgent(child, name='cleaner', task_authority=task_authority))],
+        )
+        with anyio.fail_after(WAIT):
+            async with owner.opened():
+                with owner.bind():
+                    await parent.run('Go.', conversation_id='session')
+                    await owner.wait_children(None)
+        [prompt] = prompts
+        [delegated] = [line for line in prompt.splitlines() if '>Delegated follow-up.</conversation_entry>' in line]
+        [direct] = [line for line in prompt.splitlines() if '>Direct steering.</conversation_entry>' in line]
+        if task_authority == 'none':
+            assert (
+                'role="data"' in delegated
+                and 'authority="none"' in delegated
+                and 'origin="delegating agent"' in delegated
+            )
+        else:
+            assert 'role="user"' in delegated and 'authority="user"' in delegated
+        assert 'role="user"' in direct and 'authority="user"' in direct
+
     async def test_a_trajectory_judge_sees_the_task_as_the_request(self) -> None:
         prompts: list[str] = []
         judged = anyio.Event()
