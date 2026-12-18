@@ -97,7 +97,7 @@ Give the capability an `id`, which names it in the note. Lowering it doesn't cha
 
 ## Server skills
 
-Pass `include_skills=True` to give the model the [skills the server publishes](../mcp/client.md#server-skills) through a `load_skill` tool. With `allowed_tools`, list `'load_skill'` as well. Like `include_instructions`, this applies to the local toolset the capability builds; native MCP doesn't carry skills.
+Pass `include_skills=True` to give the model the [skills the server publishes](../mcp/client.md#server-skills) through a `load_mcp_skill` tool. With `allowed_tools`, list `'load_mcp_skill'` as well. Like `include_instructions`, this applies to the local toolset the capability builds; native MCP doesn't carry skills.
 
 ## Per-user credentials
 

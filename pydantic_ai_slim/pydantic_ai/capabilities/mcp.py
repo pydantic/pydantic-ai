@@ -96,10 +96,10 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
     """
 
     include_skills: bool = False
-    """Whether to give the model the skills the server publishes, through a `load_skill` tool.
+    """Whether to give the model the skills the server publishes, through a `load_mcp_skill` tool.
 
     Off by default. See [`MCPToolset.include_skills`][pydantic_ai.mcp.MCPToolset.include_skills].
-    With `allowed_tools`, list `'load_skill'` too.
+    With `allowed_tools`, list `'load_mcp_skill'` too.
 
     Applies to the local toolset the capability builds, like `include_instructions`. Native MCP doesn't
     carry skills.

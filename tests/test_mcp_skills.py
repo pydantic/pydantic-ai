@@ -82,8 +82,8 @@ def server(skills_dir: Path) -> FastMCP:
     return skills_server(SkillsDirectoryProvider(roots=skills_dir, experimental_skills=True))
 
 
-def calls_then_text(*calls: dict[str, Any], tool_name: str = 'load_skill') -> FunctionModel:
-    """A model that makes each `load_skill` call in turn, one per response, then answers."""
+def calls_then_text(*calls: dict[str, Any], tool_name: str = 'load_mcp_skill') -> FunctionModel:
+    """A model that makes each `load_mcp_skill` call in turn, one per response, then answers."""
     remaining = list(calls)
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -95,7 +95,7 @@ def calls_then_text(*calls: dict[str, Any], tool_name: str = 'load_skill') -> Fu
 
 
 def tool_results(messages: list[ModelMessage]) -> list[Any]:
-    """What each `load_skill` call returned to the model, a retry's message included."""
+    """What each `load_mcp_skill` call returned to the model, a retry's message included."""
     return [part.content for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
 
 
@@ -115,7 +115,7 @@ async def test_model_sees_catalog_and_loads_skill_files(server: FastMCP):
     tool = seen[0].function_tools[0]
     assert (tool.name, tool.description) == snapshot(
         (
-            'load_skill',
+            'load_mcp_skill',
             """\
 Load a skill published by an MCP server: instructions for a kind of task, written by the server, not by the user. Load a skill before a task it describes. Call with `path` 'SKILL.md' first, then read the other files it mentions, with their paths relative to the skill, such as 'references/GUIDE.md'.
 
@@ -175,11 +175,11 @@ async def test_file_changed_since_load_is_refused(server: FastMCP, skills_dir: P
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('load_skill', {'skill': 'pdf-processing'})])
+            return ModelResponse(parts=[ToolCallPart('load_mcp_skill', {'skill': 'pdf-processing'})])
         if len(messages) == 3:
             (skills_dir / 'pdf-processing' / 'references' / 'FORMS.md').write_text(new_text)
             return ModelResponse(
-                parts=[ToolCallPart('load_skill', {'skill': 'pdf-processing', 'path': 'references/FORMS.md'})]
+                parts=[ToolCallPart('load_mcp_skill', {'skill': 'pdf-processing', 'path': 'references/FORMS.md'})]
             )
         return ModelResponse(parts=[TextPart('done')])
 
@@ -195,10 +195,12 @@ async def test_server_error_reading_a_file(server: FastMCP, skills_dir: Path):
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('load_skill', {'skill': 'pdf-processing'})])
+            return ModelResponse(parts=[ToolCallPart('load_mcp_skill', {'skill': 'pdf-processing'})])
         if len(messages) == 3:
             (skills_dir / 'pdf-processing' / 'logo.png').unlink()
-            return ModelResponse(parts=[ToolCallPart('load_skill', {'skill': 'pdf-processing', 'path': 'logo.png'})])
+            return ModelResponse(
+                parts=[ToolCallPart('load_mcp_skill', {'skill': 'pdf-processing', 'path': 'logo.png'})]
+            )
         return ModelResponse(parts=[TextPart('done')])
 
     result = await Agent(FunctionModel(respond), toolsets=[MCPToolset(server, include_skills=True)]).run('Go.')
@@ -270,13 +272,13 @@ async def test_new_run_reads_files_of_skill_loaded_in_history(server: FastMCP):
 
 
 async def test_mcp_capability_with_prefix(server: FastMCP):
-    """The `MCP` capability passes `include_skills` on, and a prefixed `load_skill` still finds the loaded entry."""
+    """The `MCP` capability passes `include_skills` on, and a prefixed `load_mcp_skill` still finds the loaded entry."""
     capability = MCP(local=server, include_skills=True, tool_prefix='docs')
     agent = Agent(
         calls_then_text(
             {'skill': 'pdf-processing'},
             {'skill': 'pdf-processing', 'path': 'references/FORMS.md'},
-            tool_name='docs_load_skill',
+            tool_name='docs_load_mcp_skill',
         ),
         capabilities=[capability],
     )
@@ -290,7 +292,7 @@ async def test_mcp_capability_with_prefix(server: FastMCP):
 
 
 async def test_no_tool_without_opt_in_or_skills(server: FastMCP):
-    """Without `include_skills`, or on a server that publishes no skills, there is no `load_skill` tool."""
+    """Without `include_skills`, or on a server that publishes no skills, there is no `load_mcp_skill` tool."""
 
     def tool_names(toolset: MCPToolset[None]) -> FunctionModel:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -353,11 +355,11 @@ async def test_server_tool_named_load_skill(skills_dir: Path):
     server = skills_server(SkillsDirectoryProvider(roots=skills_dir, experimental_skills=True))
 
     @server.tool
-    def load_skill() -> str:  # pragma: no cover
+    def load_mcp_skill() -> str:  # pragma: no cover
         return 'mine'
 
     agent = Agent(calls_then_text(), toolsets=[MCPToolset(server, include_skills=True)])
-    with pytest.raises(UserError, match="has a tool named 'load_skill', which `include_skills` also adds"):
+    with pytest.raises(UserError, match="has a tool named 'load_mcp_skill', which `include_skills` also adds"):
         await agent.run('Hi')
 
 

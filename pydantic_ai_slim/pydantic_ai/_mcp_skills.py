@@ -1,6 +1,6 @@
 """Skills an MCP server publishes through the Skills extension (SEP-2640), loaded with one tool.
 
-The model sees the server's skills, one line each, in the description of a `load_skill` tool. Calling it with a
+The model sees the server's skills, one line each, in the description of a `load_mcp_skill` tool. Calling it with a
 skill's `SKILL.md` loads the skill: Pydantic AI fetches the file, checks it against the skill's entry from
 `skills/get`, and keeps that entry in the tool result's metadata. Later calls read the skill's other files, and only
 the files that entry lists, each checked against its size and SHA-256 digest.
@@ -31,9 +31,9 @@ if TYPE_CHECKING:
     from .mcp import MCPToolset
 
 SKILLS_EXTENSION_ID = 'io.modelcontextprotocol/skills'
-SKILL_TOOL_NAME = 'load_skill'
+SKILL_TOOL_NAME = 'load_mcp_skill'
 SKILL_TOOL_METADATA_KEY = 'pydantic_ai_mcp_skills'
-"""Marks the `load_skill` tool definition, and holds the loaded skill's entry on its `SKILL.md` result."""
+"""Marks the `load_mcp_skill` tool definition, and holds the loaded skill's entry on its `SKILL.md` result."""
 
 _FRONTMATTER = re.compile(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)', re.DOTALL)
 
@@ -79,7 +79,7 @@ async def list_skills(toolset: MCPToolset[Any]) -> list[Skill]:
 
 
 def skill_tool_def(skills: Sequence[Skill]) -> ToolDefinition:
-    """The `load_skill` tool, with one line per skill in its description."""
+    """The `load_mcp_skill` tool, with one line per skill in its description."""
     catalog = '\n'.join(f'- `{skill_key(skill.uri)}`: {skill.frontmatter.description}' for skill in skills)
     return ToolDefinition(
         name=SKILL_TOOL_NAME,
@@ -106,7 +106,7 @@ def skill_tool_def(skills: Sequence[Skill]) -> ToolDefinition:
 async def load_skill_file(
     toolset: MCPToolset[Any], ctx: RunContext[Any], args: dict[str, Any]
 ) -> str | messages.BinaryContent | messages.ToolReturn:
-    """Answer a `load_skill` call: load a skill's `SKILL.md`, or read another file of a loaded skill.
+    """Answer a `load_mcp_skill` call: load a skill's `SKILL.md`, or read another file of a loaded skill.
 
     Raises:
         ModelRetry: If the skill or file doesn't exist, the skill isn't loaded yet, or a file doesn't match the

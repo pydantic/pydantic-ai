@@ -913,7 +913,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """
 
     include_skills: bool
-    """Whether to give the model the skills the server publishes, through a `load_skill` tool.
+    """Whether to give the model the skills the server publishes, through a `load_mcp_skill` tool.
 
     Off by default. Servers publish skills through the MCP [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview),
     which needs FastMCP 4.1.2 or later, a server on MCP protocol revision `2026-07-28` or later, and the
@@ -1059,7 +1059,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             include_instructions: Whether to include the server's instructions in the agent's
                 instructions. See
                 [`MCPToolset.include_instructions`][pydantic_ai.mcp.MCPToolset.include_instructions].
-            include_skills: Whether to give the model the server's skills through a `load_skill` tool. See
+            include_skills: Whether to give the model the server's skills through a `load_mcp_skill` tool. See
                 [`MCPToolset.include_skills`][pydantic_ai.mcp.MCPToolset.include_skills]. A `fastmcp.Client`
                 passed as `client` must be built with `extensions=[SkillsClientExtension()]` from `fastmcp.skills`.
             include_return_schema: Whether to include return schemas in tool definitions. See
