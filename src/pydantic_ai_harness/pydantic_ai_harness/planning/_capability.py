@@ -90,8 +90,8 @@ class Planning(AbstractCapability[AgentDepsT]):
     -- when `enable_subtasks` is set -- `add_subtask`, `set_dependency`,
     `get_available_tasks`); `tools` narrows that surface to an allowlist.
 
-    Every tool that changes the plan returns the whole plan in a `<pyai:data kind="planning.plan_reminder">`
-    frame, so the latest plan is always in the conversation already, on the tool result channel rather than in
+    Every tool that changes the plan returns the whole plan in a `<plan_reminder>` tag, so the
+    latest plan is always in the conversation already, on the tool result channel rather than in
     system voice, and a fixed note in the instructions says which plan is current. Only when the
     latest plan the model can see differs from the store's (after compaction, in a run started
     without it, or after an outside change) does `Planning` record the plan in the history on the
@@ -238,9 +238,9 @@ class Planning(AbstractCapability[AgentDepsT]):
         `tools` excludes them all, and the subtask/dependency workflow is added
         under `enable_subtasks` -- so the model is not told about tools it lacks.
 
-        While `inject` is set, a fixed note follows the guidance, saying which plan in the
-        conversation is current. It's framework text, so it sits in the instructions, while
-        the plan the model wrote stays in the tool results.
+        While `inject` is set, a fixed note follows the guidance, saying what the
+        `<plan_reminder>` tag the plan tools return holds. It's framework text, so it
+        sits in the instructions, while the plan the model wrote stays in the tool results.
         """
         parts: list[str] = []
         if self.guidance is not None:
@@ -398,7 +398,7 @@ def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
                 case _:
                     continue
             if plan is not None:
-                return _current_frame(plan)
+                return plan
     return None
 
 
@@ -419,17 +419,6 @@ def _awaited_background_replies(messages: Sequence[ModelMessage], plan_calls: se
             ):
                 pending.add(part.tool_call_id)
     return pending
-
-
-_LEGACY_PLAN_PREFIX = '<plan_reminder>\n'
-_LEGACY_PLAN_SUFFIX = '\n</plan_reminder>'
-
-
-def _current_frame(plan: str) -> str:
-    """`plan` in the current frame: an earlier version's `<plan_reminder>` frame reframed, anything else as is."""
-    if plan.startswith(_LEGACY_PLAN_PREFIX) and plan.endswith(_LEGACY_PLAN_SUFFIX):
-        return frame_plan_text(plan.removeprefix(_LEGACY_PLAN_PREFIX).removesuffix(_LEGACY_PLAN_SUFFIX))
-    return plan
 
 
 def _plan_from_metadata(metadata: object, content: object) -> str | None:
@@ -483,7 +472,7 @@ def _recorded_plan(content: Sequence[UserContent]) -> str | None:
     """The plan an earlier version of `Planning` recorded as user text in `content`, found by its metadata."""
     return next(
         (
-            _current_frame(item.content)
+            item.content
             for item in reversed(content)
             if isinstance(item, TextContent)
             and is_str_dict(item.metadata)

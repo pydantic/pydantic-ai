@@ -2147,13 +2147,8 @@ class TestEndToEnd:
         last = captured['messages'][-1]
         assert isinstance(last, ModelRequest)
         tool_return = last.parts[0]
-        assert isinstance(tool_return, ToolReturnPart) and '<pyai:data kind="planning.plan_reminder">' in str(
-            tool_return.content
-        )
-        # Core notes the frame in the tool result as a copy, then the reminder follows it.
-        contents = [getattr(part, 'content', None) for part in last.parts[1:]]
-        assert contents[-1] == '<system>stay focused</system>'
-        assert 'contains a <pyai:data>' in str(contents[0])
+        assert isinstance(tool_return, ToolReturnPart) and '<plan_reminder>' in str(tool_return.content)
+        assert [getattr(part, 'content', None) for part in last.parts[1:]] == ['<system>stay focused</system>']
         # The reminders are kept in history as request-scoped prompts; `Planning` records nothing of its own.
         history = result.all_messages()
         assert 'done' in _all_text(history)

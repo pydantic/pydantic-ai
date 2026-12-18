@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Generic
 import anyio
 from pydantic import BaseModel
 
-from pydantic_ai._framing import CAPABILITY_DATA_TAG, wrap as _data_wrap
+from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolFuncContext
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
@@ -148,19 +148,22 @@ A plan tool's `ToolReturnPart` carries `{'origin': PLAN_ORIGIN, 'plan': <framed 
 finds the latest plan in the conversation by this metadata and that type, never by text.
 """
 
+_PLAN_REMINDER_TAG = register_tag('plan_reminder')
+"""The frame the plan is shown in. Registered, so core's own data frames escape it too."""
+
 
 def framed_plan(items: list[PlanItem]) -> str:
-    """The plan rendered in its `<pyai:data kind="planning.plan_reminder">` frame, as a plan tool returns it."""
+    """The plan rendered in its `<plan_reminder>` frame, as a plan tool returns it."""
     return frame_plan_text(render_plan(items))
 
 
 def frame_plan_text(plan: str) -> str:
-    """A rendered plan in its `<pyai:data kind="planning.plan_reminder">` frame, as a plan tool returns it.
+    """A rendered plan in its `<plan_reminder>` frame, as a plan tool returns it.
 
-    The steps are written by the model, so the `<` of every opening or closing `pyai:data` tag and of every other
+    The steps are written by the model, so the `<` of every opening or closing `plan_reminder` tag and of every other
     framing tag is escaped as `&lt;`.
     """
-    return _data_wrap(CAPABILITY_DATA_TAG, f'\n{plan}\n', kind='planning.plan_reminder')
+    return wrap(_PLAN_REMINDER_TAG, f'\n{plan}\n')
 
 
 class _PlanReply(str):
