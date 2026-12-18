@@ -458,7 +458,6 @@ class NestedUsage:
         current = nested_usage(ctx, uncounted=uncounted)
         spent = self.spent
         if already_counted_requests:
-            spent = copy.deepcopy(spent)
             spent.requests -= already_counted_requests
             current.baseline.requests -= already_counted_requests
         current.usage.incr(spent)

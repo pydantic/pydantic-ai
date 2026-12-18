@@ -679,10 +679,11 @@ instance by task and step content, so a later compaction with the same task judg
 on judge requests, and because the judge agent is built once at construction, changing
 `judge_capabilities` afterward has no effect. A compaction's judge requests count as one request
 against a `UsageLimits` request limit, checked before any is sent and reserved against the run's
-`RunUsage` while the judges run, so runs sharing that usage can't send more requests than
-`request_limit` allows, plus each further request a judge makes, such as a retry, once it's made;
-their tokens are the compaction's usage, added to run usage
-and checked against token and cost limits. Like `SummarizingCompaction`, it declines an automatic
+`RunUsage` while the judges run, so runs sharing that usage count it against `request_limit`
+meanwhile, plus each further request a judge makes, such as a retry, once it's made — a judge's
+retry is not reserved while it runs, so sharing runs can still send past `request_limit` while
+one is in flight; their tokens are the compaction's usage, added to run usage and checked
+against token and cost limits. Like `SummarizingCompaction`, it declines an automatic
 compaction (any reason but `'manual'` or `'context_overflow'`) whose judge or summary request would
 leave no request after the one it precedes under `request_limit`, recording
 `compaction.skipped='request_limit'`. A long history's first compaction sends many judge requests,
@@ -1300,7 +1301,9 @@ cost are the compaction's `CompactionResult.usage`, which Pydantic AI adds to th
 checks against its token and cost limits. The nested summary run inherits the parent usage limits,
 with a finite request limit reduced by one so it can't spend the slot approved for the pending
 parent request. While a summary request is in flight it is reserved against the run's `RunUsage`,
-so runs sharing that usage can't send more requests than `request_limit` allows. On an automatic
+so runs sharing that usage count it against `request_limit`; a retry of the summary request is not
+reserved separately, so sharing runs can still send past `request_limit` while a summary retry is
+in flight. On an automatic
 compaction (any reason but `'manual'` or `'context_overflow'`), a summary that would leave no request after the one
 it precedes under `request_limit` isn't written: running out of requests means wrapping up, not
 summarizing. The strategy then leaves the request to the next capability and records

@@ -1139,16 +1139,19 @@ async def _run_reserved_summary_request(
     *,
     run_settings: Callable[[RunContext[None]], ModelSettings] | None,
     event_stream_handler: EventStreamHandler[object] | None,
-) -> AgentRunResult[str]:
+) -> tuple[AgentRunResult[str], int]:
     """Run one summary request on *usage*'s copy, reserved against the shared usage while it runs.
 
     The nested run counts in a deepcopy other runs can't see, so the request is reserved against `ctx.usage`
-    for the run's duration, and counted in `ctx.usage.requests` as soon as it completes, with no `await`
-    before the reservation is released: a chunked summary's earlier chunks then stay counted while later
-    ones run, instead of surfacing only at settle. The limits are taken before the reservation, so the
-    nested run's check doesn't subtract this request's own reservation.
+    for the run's duration. With a `request_limit` set it is also counted in `ctx.usage.requests` as soon as
+    it completes, with no `await` before the reservation is released, and returned as the second value: a
+    chunked summary's earlier chunks then stay counted while later ones run, instead of surfacing only at
+    settle. Without a `request_limit` nothing can be exceeded, so it is counted only at settle, as before.
+    The limits are taken before the reservation, so the nested run's check doesn't subtract this request's
+    own reservation.
     """
     limits = request_step_usage_limits(ctx)
+    counts_early = ctx.usage_limits is not None and ctx.usage_limits.request_limit is not None
     before = usage.usage.requests
     with reserved_request(ctx):
         with second_model_prompt():
@@ -1160,8 +1163,9 @@ async def _run_reserved_summary_request(
                 usage_limits=limits,
                 event_stream_handler=event_stream_handler,
             )
-        ctx.usage.requests += usage.usage.requests - before
-    return result
+        counted = usage.usage.requests - before if counts_early else 0
+        ctx.usage.requests += counted
+    return result, counted
 
 
 async def write_summary(
@@ -1258,8 +1262,7 @@ async def write_summary(
             prompt, start = requests.next(start, summary)
             if calls:
                 usage = usage.following(ctx, uncounted=uncounted_usage, already_counted_requests=counted_requests)
-            before = usage.usage.requests
-            result = await _run_reserved_summary_request(
+            result, counted = await _run_reserved_summary_request(
                 agent,
                 prompt,
                 ctx,
@@ -1267,7 +1270,7 @@ async def write_summary(
                 run_settings=run_settings,
                 event_stream_handler=summarizer.event_stream_handler,
             )
-            counted_requests += usage.usage.requests - before
+            counted_requests += counted
             summary = result.output
             calls += 1
             if start == len(messages):

@@ -490,3 +490,35 @@ async def test_each_chunk_is_checked_against_what_the_run_spent_meanwhile() -> N
     with pytest.raises(UsageLimitExceeded, match='request_limit'):
         await _compaction(summarizer).compact_history(ctx, request)
     assert len(summarizer.prompts) == 1
+
+
+class _RecordingSummarizer(_Summarizer):
+    """A summarizer that records the shared usage's request count at each of its requests."""
+
+    def __init__(self, usage: RunUsage) -> None:
+        self.usage = usage
+        self.seen: list[int] = []
+        super().__init__()
+
+    def _summarize(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        self.seen.append(self.usage.requests)
+        return super()._summarize(messages, info)
+
+
+async def test_chunks_are_not_counted_early_without_a_request_limit() -> None:
+    """With no `request_limit`, finished chunks count in `usage.requests` only at settle, as before."""
+    usage = RunUsage()
+    summarizer = _RecordingSummarizer(usage)
+    model = TestModel()
+    ctx = RunContext[None](deps=None, model=model, usage=usage)
+    request = CompactionRequest(
+        reason='manual',
+        messages=_turns(12),
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
+    )
+
+    await _compaction(summarizer).compact_history(ctx, request)
+
+    assert len(summarizer.seen) > 1
+    assert summarizer.seen == [0] * len(summarizer.seen)
+    assert usage.requests == len(summarizer.seen)
