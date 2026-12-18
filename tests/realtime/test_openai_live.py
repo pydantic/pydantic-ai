@@ -195,6 +195,7 @@ def test_profile(model: OpenAILiveModel) -> None:
         supports_text_output=False,
         supports_session_seeding=True,
         supports_system_messages=True,
+        supports_context_input=True,
         supports_seeding_images=False,
         supports_seeding_audio=False,
         supports_appending_voice_instructions=True,

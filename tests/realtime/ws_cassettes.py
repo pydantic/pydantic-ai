@@ -105,7 +105,7 @@ def _is_audio_send(frame: dict[str, Any]) -> bool:
 # Value patterns that must never land in a cassette (API keys / bearer tokens). Belt-and-braces:
 # keys travel in connection headers / the URL, not in frames, but a provider could echo one back.
 _SECRET_RE = re.compile(
-    r'(sk-[A-Za-z0-9_\-]{8,}|(?<![A-Za-z0-9])sk_[A-Za-z0-9]{20,}|ek_[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{10,}|xai-[A-Za-z0-9_\-]{8,}|Bearer\s+\S+)'
+    r'(sk-[A-Za-z0-9_\-]{8,}|(?<![A-Za-z0-9])sk_[A-Za-z0-9]{20,}|ek_[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{10,}|xai-[A-Za-z0-9_\-]{8,}|Bearer\s+\S+|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})'
 )
 _SECRET_PLACEHOLDER = '<scrubbed>'
 
@@ -120,6 +120,7 @@ _SECRET_ENV_VARS = (
     'GOOGLE_API_KEY',
     'XAI_API_KEY',
     'ELEVENLABS_API_KEY',
+    'FISH_API_KEY',
 )
 
 
@@ -267,8 +268,8 @@ def realtime_cassette_plan(*, cassette_exists: bool, record_mode: str | None) ->
     return 'replay' if cassette_exists else 'error_missing'
 
 
-def _scrub(value: Any) -> Any:
-    """Recursively redact secret-looking strings and internal provider config from a frame."""
+def scrub_cassette_value(value: Any) -> Any:
+    """Recursively redact secret-looking strings and internal provider config from a cassette value."""
     if isinstance(value, str):
         value = _SECRET_RE.sub(_SECRET_PLACEHOLDER, value)
         for secret in _configured_secret_values():
@@ -277,7 +278,7 @@ def _scrub(value: Any) -> Any:
     if isinstance(value, dict):
         scrubbed: dict[str, Any] = {}
         for key, item in cast('dict[str, Any]', value).items():
-            item = _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else _scrub(item)
+            item = _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else scrub_cassette_value(item)
             # A Google Cloud project id or number is often recognizable only next to its key.
             if isinstance(item, str | int):
                 # The key can name a project too, so take both back from the scrubbed pair.
@@ -287,7 +288,7 @@ def _scrub(value: Any) -> Any:
             scrubbed[key] = item
         return scrubbed
     if isinstance(value, list):
-        return [_scrub(item) for item in cast('list[Any]', value)]
+        return [scrub_cassette_value(item) for item in cast('list[Any]', value)]
     return value
 
 
@@ -436,7 +437,7 @@ class ReplayWebSocket:
 
     async def send(self, message: str | bytes) -> None:
         text = message.decode('utf-8') if isinstance(message, bytes) else message
-        actual = _truncate_audio(self._normalizer.normalize(_scrub(json.loads(text))))
+        actual = _truncate_audio(self._normalizer.normalize(scrub_cassette_value(json.loads(text))))
         async with self._condition:
             if actual.get('type') in _SESSION_END_TYPES:
                 self._take_next_send_ahead_of_unread_frames()
@@ -682,7 +683,7 @@ class RecordingWebSocket:
 
     async def send(self, message: str | bytes) -> None:
         text = message.decode('utf-8') if isinstance(message, bytes) else message
-        data = _truncate_audio(self._normalizer.normalize(_scrub(json.loads(text))))
+        data = _truncate_audio(self._normalizer.normalize(scrub_cassette_value(json.loads(text))))
         self._cassette.interactions.append(CassetteMessage(direction='sent', data=data, at=self._cassette.elapsed()))
         await self._ws.send(message)
 
@@ -696,7 +697,7 @@ class RecordingWebSocket:
             self._record_close(e, ok=False)
             raise
         text = raw.decode('utf-8') if isinstance(raw, bytes) else raw
-        data = _truncate_audio(_scrub(json.loads(text)))
+        data = _truncate_audio(scrub_cassette_value(json.loads(text)))
         self._cassette.interactions.append(
             CassetteMessage(direction='received', data=data, at=self._cassette.elapsed())
         )
@@ -722,7 +723,7 @@ class RecordingWebSocket:
         self._cassette.interactions.append(
             CassetteClose(
                 code=close.code if close is not None else 1000,
-                reason=_scrub(close.reason) if close is not None else '',
+                reason=scrub_cassette_value(close.reason) if close is not None else '',
                 ok=ok,
                 at=self._cassette.elapsed(),
             )

@@ -21,17 +21,17 @@ the conversation comes out as ordinary `ModelMessage` history that a standard ru
   transcripts, tool calls, usage) with lifecycle events (`lifecycle.py`) that say which response, spoken turn and
   input each one is about.
 - **Lifecycle source.** A protocol that identifies its responses and items translates them directly
-  (`_openai_lifecycle.py`). One that doesn't (Gemini Live, GPT-Live, ElevenLabs Agents) uses a subclass of
-  `InferredLifecycle` (`_inferred_lifecycle.py`).
+  (`_openai_lifecycle.py`). One that doesn't (Gemini Live, GPT-Live, ElevenLabs Agents, Fish Audio Agents) uses a
+  subclass of `InferredLifecycle` (`_inferred_lifecycle.py`).
 - **`SessionCore`** (`_core.py`) is synchronous and does no I/O. Events and commands go in through `apply()`;
   history, usage and reply obligations are its state, and `Effect`s come out.
 - **`RealtimeSession`** (`_session.py`) does the I/O around it: the receive pump, sends, the tool loop, audio
   taps, limits and spans. It applies a frame whole before streaming any of it.
 - **Configuration.** `settings.py` holds the settings, `profiles.py` the `RealtimeModelProfile` flags;
-  per-provider values live in `pydantic_ai/profiles/{openai,google,grok,elevenlabs}.py`.
+  per-provider values live in `pydantic_ai/profiles/{openai,google,grok,elevenlabs,fishaudio}.py`.
 - **Providers.** `openai.py` with `_openai_protocol.py`, reused by `azure.py`, `xai.py` and `elevenlabs.py`
   (Eleven Realtime); `openai_live.py` (GPT-Live, a different protocol, routed by model name inside the `openai`
-  prefix); `google.py`; `elevenlabs_agents.py`.
+  prefix); `google.py`; `elevenlabs_agents.py`; `fishaudio_agents.py` (Fish Audio Hosted Voice Agents).
 
 ### Where providers differ
 
@@ -41,9 +41,10 @@ the conversation comes out as ordinary `ModelMessage` history that a standard ru
 | Gemini Live | inferred | resumes with a handle, or replays local history without one (#11074) | the server |
 | GPT-Live | inferred, replies ended by output timing | re-attaches a sideband (#11070), forks a stored session, or replays (#9401) | the connection, once a delegated round's results are in |
 | ElevenLabs Agents | inferred | can't reconnect: the session ends | the server |
+| Fish Audio Agents | inferred | can't reconnect: the session ends | the server |
 
-Without a `reconnect` policy, a dropped connection ends the session on every provider. Only ElevenLabs Agents marks a
-live tool result as failed on the wire; elsewhere the model learns of it from the text.
+Without a `reconnect` policy, a dropped connection ends the session on every provider. Only ElevenLabs Agents and
+Fish Audio Agents mark a live tool result as failed on the wire; elsewhere the model learns of it from the text.
 
 ## Invariants and decided rules
 
@@ -110,9 +111,12 @@ live tool result as failed on the wire; elsewhere the model learns of it from th
 ### Provider adapters
 
 - Parse provider frames through typed models, never ad-hoc `dict` access. OpenAI-protocol event types come from the
-  OpenAI SDK, Gemini's from `google-genai`, and ElevenLabs Agents', which has no SDK here, from local Pydantic models.
+  OpenAI SDK, Gemini's from `google-genai`, and ElevenLabs Agents' and Fish Audio Agents', which have no SDK here, from
+  local Pydantic models.
 - Azure, xAI and Eleven Realtime reuse the OpenAI codec. Fix a protocol bug in `_openai_protocol.py` or `openai.py`
-  when all of them have it; put real divergence in the provider's own module.
+  when all of them have it; put real divergence in the provider's own module. Hosted-agent REST adapters
+  (`elevenlabs_agents.py`, `fishaudio_agents.py`) share REST error mapping, override helpers, and tool reconciliation
+  utilities in `_rest.py`.
 - Capability differences go through `RealtimeModelProfile` flags (defaults → provider → user `profile=`), never
   `isinstance` or provider-name checks at use sites. A branch on a flag needs a test on each side of it.
 - Connect and handshake failures become `ModelAPIError` / `ModelHTTPError`. A recoverable error in a session becomes
@@ -167,7 +171,9 @@ All under `tests/realtime/`.
   ([tests/AGENTS.md](../../../tests/AGENTS.md)).
 
 Cassettes in `cassettes/` hold raw frames with secrets scrubbed and audio truncated. Record with
-`uv run --env-file .env pytest --record-mode=rewrite <test>`. Docs examples run against the scripted connection in
+`uv run --env-file .env pytest --record-mode=rewrite <test>`. Fish Audio LiveKit transport cassettes use
+`tests/realtime/livekit_cassettes.py` under the `_and_http` subdirectory (marked by a top-level `local_identity:` key
+so WebSocket conformance skips them). Docs examples run against the scripted connection in
 `tests/test_examples.py`; an agent that defines a `check_availability` tool gets the quickstart's scripted
 conversation, so don't use that tool name elsewhere.
 

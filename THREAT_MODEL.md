@@ -131,7 +131,9 @@ Retained session audio and images are capped by default, and the caps can be rem
 
 `append_voice_instructions()` gives GPT-Live's voice model instructions in the application's voice, whatever text it is given. A phone bridge's webhook and media stream take requests from anyone who can reach them; the library does not verify Twilio's signatures.
 
-Canonical guidance: [realtime deployment](docs/realtime/deployment.md), [steering GPT-Live's voice](docs/realtime/openai.md#voice-instructions), [seeding a session](docs/realtime/history.md#seeding-a-session), [retaining audio](docs/realtime/history.md#retaining-audio), and [realtime usage and limits](docs/realtime/observability.md#usage-and-limits).
+`FishAudioAgentsRealtimeModel` joins a Fish Audio LiveKit room using a session-scoped LiveKit join token; Fish Audio's session response does not identify the agent participant, so the transport pins the first remote `PARTICIPANT_KIND_AGENT` participant for the session across inbound data packets, attributes, audio tracks, and remote `lk.transcription` streams, drops frames from any unpinned, non-agent, or unattributed participant, and targets outbound `client-event` data packets to that pinned identity (`destination_identities`). Because any holder of a room token with agent-kind grants could drive tool calls, authorize every local client tool in trusted dependencies.
+
+Canonical guidance: [realtime deployment](docs/realtime/deployment.md), [Fish Audio Agents](docs/realtime/fishaudio.md), [steering GPT-Live's voice](docs/realtime/openai.md#voice-instructions), [seeding a session](docs/realtime/history.md#seeding-a-session), [retaining audio](docs/realtime/history.md#retaining-audio), and [realtime usage and limits](docs/realtime/observability.md#usage-and-limits).
 
 ### Google Interactions history
 

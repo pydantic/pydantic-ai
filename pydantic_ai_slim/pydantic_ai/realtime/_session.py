@@ -326,6 +326,7 @@ _FULL_PROFILE = RealtimeModelProfile(
     supports_interruption=True,
     supports_output_truncation=True,
     supports_session_seeding=True,
+    supports_context_input=True,
     supports_tool_updates=True,
     supported_native_tools=SUPPORTED_NATIVE_TOOLS,
     audio_input_sample_rate=DEFAULT_AUDIO_SAMPLE_RATE,
@@ -919,6 +920,7 @@ class RealtimeSession:
         self._instruction_refresh_lock = Lock()
         self._instruction_refresh: asyncio.Task[None] | None = None
         self._warned_unaddressable_instructions = False
+        self._warned_undelivered_instructions = False
         self._metadata = metadata
         self._agent_description = agent_description
         # All OTel span state and construction lives on the helper; the session hands it the static
@@ -1240,6 +1242,8 @@ class RealtimeSession:
                 )
             if not statements and not update.parts:
                 return
+            if self._skip_undelivered_instruction_change():
+                return
             request = self._new_request([*statements, *update.parts])
             text = self._render_instruction_change(history, request)
             instruction_frame: RealtimeInput = (
@@ -1249,6 +1253,21 @@ class RealtimeSession:
             )
             await self._send_frame(instruction_frame, request=request)
             self._instruction_changes.append(request)
+
+    def _skip_undelivered_instruction_change(self) -> bool:
+        """Warn once and skip a mid-session instruction refresh when the model has no context-only channel."""
+        if self._profile.get('supports_context_input', True):
+            return False
+        if not self._warned_undelivered_instructions:
+            self._warned_undelivered_instructions = True
+            warnings.warn(
+                'Instructions changed during a realtime session, but this model cannot accept mid-session '
+                'context updates without triggering a response, so the model keeps the instructions the '
+                'session opened with.',
+                UserWarning,
+                stacklevel=1,
+            )
+        return True
 
     async def __aenter__(self) -> RealtimeSession:
         if self._entered or self._closed:
@@ -2032,6 +2051,16 @@ class RealtimeSession:
             for item in content:
                 await self.send(item)
         else:
+            if (
+                respond
+                and not self._profile.get('supports_context_input', True)
+                and any(isinstance(item, (str, SystemPromptPart)) for item in content[:-1])
+            ):
+                raise UserError(
+                    'This model does not support non-responding context (`respond=False`), so `send([...], respond=True)` '
+                    'cannot send earlier items without a response; omit `respond` (`respond=None`) to send each item '
+                    'as its own turn, or combine text items into one `send(...)` call.'
+                )
             for index, item in enumerate(content):
                 await self.send(item, respond=respond if index == len(content) - 1 else False)
 
@@ -2039,6 +2068,10 @@ class RealtimeSession:
         self, content: str, *, respond: bool, parts: list[ModelRequestPart] | None = None
     ) -> ModelRequest:
         """Send *content* as a text turn, recording *parts* for it when given, else one `UserPromptPart`."""
+        if not respond and not self._profile.get('supports_context_input', True):
+            raise UserError(
+                'This model does not support non-responding context (`respond=False`); send text with `respond=True` instead.'
+            )
         # (History records plain text, not what marks it for the connection.)
         request = self._new_request(parts if parts is not None else [UserPromptPart(content=str(content))])
         if isinstance(content, SystemPromptText) and not self._profile.get('supports_system_messages', False):

@@ -89,6 +89,7 @@ google-realtime = ["pydantic-ai-slim[google-realtime]=={{ version }}"]
 xai-realtime = ["pydantic-ai-slim[xai-realtime]=={{ version }}"]
 elevenlabs-agents-realtime = ["pydantic-ai-slim[elevenlabs-agents-realtime]=={{ version }}"]
 elevenlabs-realtime = ["pydantic-ai-slim[elevenlabs-realtime]=={{ version }}"]
+fishaudio-agents-realtime = ["pydantic-ai-slim[fishaudio-agents-realtime]=={{ version }}"]
 
 [project.urls]
 Homepage = "https://pydantic.dev/docs/ai/"
