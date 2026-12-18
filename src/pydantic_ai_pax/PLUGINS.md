@@ -1454,7 +1454,7 @@ settings using the former import paths are redirected to the new modules.
 |---|---|---|---|
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": false, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions; `pax`'s own agent turns on `sub_agents` |
-| `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
+| `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{"questions": true, "question_timeout_seconds": null}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
@@ -1949,9 +1949,14 @@ it. See [Keyboard setup](docs/reference.md#keyboard-setup).
 Drag over the question, its header, or an option, or double- or triple-click one, to
 select text; releasing copies it to the clipboard without choosing an answer. Transcript
 text remains selectable too.
-`/plugins disable ask_user` takes the tool away, and a session without a terminal, such as
-`pax --web` or piped output, never gets it. While the [`web` plugin](#web-this-session-in-your-browser)
-is loaded, it asks the questions instead, in the browser and this picker at once.
+`/plugins disable ask_user` takes the tool away and the approval picker with it, and a session
+without a terminal, such as `pax --web` or piped output, never gets the tool. Settings: `questions`
+(default `true`; `false` keeps the approval picker but offers no `ask_user_question`, for a session
+nobody watches) and `question_timeout_seconds` (default empty, wait for an answer; harness
+`AskUser.timeout`, per `ask_user_question` call, which never applies to approvals). They apply to
+this picker only: while the [`web` plugin](#web-this-session-in-your-browser) is loaded, it asks the
+questions instead, in the browser and this picker at once, and its own `ask_user` setting decides
+whether the model may ask.
 
 The same picker asks about the calls [`/permissions`](docs/reference.md#permissions) holds: the plugin also binds
 `runtime/permissions.py`'s `approval_handler`, an `ApprovalHandler` (a core `HandleDeferredToolCalls`) whose handler
