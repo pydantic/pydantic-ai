@@ -227,7 +227,8 @@ def prepare_directory(directory: Path) -> None:
     with suppress(FileExistsError):  # Not a directory: the check below reports it.
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+    mode = stat.S_IMODE(info.st_mode) & ~stat.S_ISGID  # Linux hands a setgid parent's bit to a new directory.
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or mode != 0o700:
         raise UserError(f'Peer directory {directory} must be a directory only this user can access (mode 0700).')
 
 

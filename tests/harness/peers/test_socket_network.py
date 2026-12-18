@@ -380,6 +380,12 @@ class TestLocalSocketPeerNetwork:
         async with LocalSocketPeerNetwork(fresh).join(handle='alice'):
             assert stat.S_IMODE(fresh.lstat().st_mode) == 0o700
 
+    async def test_a_directory_created_under_a_setgid_parent_is_accepted(self, group: Path) -> None:
+        group.chmod(0o2700)
+        fresh = group / 'peers'
+        async with LocalSocketPeerNetwork(fresh).join(handle='alice'):
+            assert stat.S_IMODE(fresh.lstat().st_mode) & 0o777 == 0o700
+
     @pytest.mark.parametrize('mode', [0o750, 0o705, 0o777, 0o500, 0o600, 0o100, 0o300])
     async def test_a_directory_others_can_open_is_refused(self, group: Path, mode: int) -> None:
         group.chmod(mode)
