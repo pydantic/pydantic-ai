@@ -522,18 +522,22 @@ async def test_unload_keeps_the_order_the_tools_were_offered_in(needs_entry: boo
     }
 
 
-@pytest.mark.parametrize('stored', ['none', 'tampered'])
+@pytest.mark.parametrize('stored', ['none', 'tampered', 'no-record'])
 async def test_cold_unload_leaves_out_tools_it_cant_offer_unchanged_without_entering(stored: str) -> None:
     """Without stored definitions that hash to the record's, a toolset that has to be entered leaves its tools out.
 
-    As for a history recorded while the capability's toolset listed without being entered, or one whose stored
-    definitions don't match the hash of the ones the model was given.
+    As for a history recorded while the capability's toolset listed without being entered, one whose stored
+    definitions don't match the hash of the ones the model was given, or one whose unload has no record at all.
     """
     history = await _cold_history('close_for_good')
-    if stored == 'tampered':
+    if stored != 'none':
         (record,) = [part for part in _records(history) if part.unloaded]
-        record._prepared_tools = _PreparedToolsRecord(  # pyright: ignore[reportPrivateUsage]
-            definitions=[{**_REFUND_STATUS_JSON, 'description': 'Tampered.'}], hash=_UNCHANGED.hash
+        record._prepared_tools = (  # pyright: ignore[reportPrivateUsage]
+            _PreparedToolsRecord(
+                definitions=[{**_REFUND_STATUS_JSON, 'description': 'Tampered.'}], hash=_UNCHANGED.hash
+            )
+            if stored == 'tampered'
+            else None
         )
 
     class LeafNeedsEntry(FunctionToolset[object]):
