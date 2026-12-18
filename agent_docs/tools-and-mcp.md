@@ -92,7 +92,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - `MCPToolset` leaves server instructions off by default, because the model reads them with the application's (`'operator'`) authority. With an `id` they use `on_change='append'` (#4123, #10791). The `MCP` capability includes them by default, at the capability's authority, which `with_authority()` lowers (#14457).
 - Sampling on a kept-alive stdio session runs in the run that is making requests when there is exactly one (#15398).
 - A tool whose `_meta.ui.visibility` omits `'model'` is not listed to the model; `call_tool_for_app()` refuses a tool that omits `'app'` (#9862, #10190). The MCP Apps record rides on `ToolReturnPart.metadata['mcp_app']` with no opt-in flag (#10179).
-- `MCPToolset(include_skills=True)` is off by default. Skill files reach the model only as `load_skill` tool results, never as instructions. A file other than `SKILL.md` is read only if the entry kept on the `SKILL.md` result's `ToolReturnPart.metadata['pydantic_ai_mcp_skills']` lists it, and only when its size and SHA-256 digest match; `"dynamic"` skills are not offered.
+- `MCPToolset(include_skills=True)` is off by default. Skill files reach the model as `load_skill` tool results, not as instructions. A file other than `SKILL.md` is read only if the entry kept on the `SKILL.md` result's `ToolReturnPart.metadata['pydantic_ai_mcp_skills']` lists it, and only when its size and SHA-256 digest match; `"dynamic"` skills are not offered.
 - `load_mcp_toolsets()` ignores unknown config keys and never honours them (#1374).
 - Removed v1 names (`MCPServerStdio`, `MCPServerSSE`, `MCPServerStreamableHTTP`, `MCPServerHTTP`, `load_mcp_servers`) raise with a pointer to the replacement (#12035).
 

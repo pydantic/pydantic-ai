@@ -11,6 +11,7 @@ Spec: https://modelcontextprotocol.io/seps/2640-skills-extension
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import posixpath
 import re
@@ -18,13 +19,14 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urlsplit
 
+from fastmcp.exceptions import McpError
 from mcp import types as mcp_types
 
 from . import exceptions, messages
 from .tools import RunContext, ToolDefinition
 
 if TYPE_CHECKING:
-    from fastmcp.skills import Skill
+    from fastmcp.skills import Skill, SkillResource
 
     from .mcp import MCPToolset
 
@@ -68,12 +70,12 @@ async def list_skills(toolset: MCPToolset[Any]) -> list[Skill]:
 
     A skill whose files are "dynamic" can't be checked against digests, and the spec lets clients decline to load it.
     """
-    extensions = toolset.capabilities.extensions or {}
-    if SKILLS_EXTENSION_ID not in extensions:
-        return []
     async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
+        if SKILLS_EXTENSION_ID not in (toolset.capabilities.extensions or {}):
+            return []
         skills = await toolset.client.list_skills()
-    return [skill for skill in skills if isinstance(skill.resources, list)]
+    # Sorted, so the tool description doesn't change when the server lists the same skills in another order.
+    return sorted((skill for skill in skills if isinstance(skill.resources, list)), key=lambda s: skill_key(s.uri))
 
 
 def skill_tool_def(skills: Sequence[Skill]) -> ToolDefinition:
@@ -101,30 +103,70 @@ def skill_tool_def(skills: Sequence[Skill]) -> ToolDefinition:
     )
 
 
-async def load_skill_file(toolset: MCPToolset[Any], ctx: RunContext[Any], args: dict[str, Any]) -> Any:
+async def load_skill_file(
+    toolset: MCPToolset[Any], ctx: RunContext[Any], args: dict[str, Any]
+) -> str | messages.BinaryContent | messages.ToolReturn:
     """Answer a `load_skill` call: load a skill's `SKILL.md`, or read another file of a loaded skill.
 
     Raises:
         ModelRetry: If the skill or file doesn't exist, the skill isn't loaded yet, or a file doesn't match the
-            entry it was loaded from, which means the skill changed on the server.
+            entry it was loaded from, which means the skill changed on the server, or the server returns an
+            error.
+        McpError: If the server returns an error and the toolset's `tool_error_behavior` is `'error'`.
     """
+    try:
+        return await _load_skill_file(toolset, ctx, args)
+    except McpError as e:
+        if toolset.tool_error_behavior == 'error':
+            raise
+        raise exceptions.ModelRetry(f'The server returned an error: {e}') from e
+
+
+async def _load_skill_file(
+    toolset: MCPToolset[Any], ctx: RunContext[Any], args: dict[str, Any]
+) -> str | messages.BinaryContent | messages.ToolReturn:
     key: str = args['skill']
     path = posixpath.normpath(args.get('path') or 'SKILL.md')
     if path.startswith(('/', '../')) or path in ('.', '..'):
         raise exceptions.ModelRetry(f'`path` must be a file inside the skill, relative to it; got {path!r}.')
 
-    if path == 'SKILL.md':
-        listed = next((skill for skill in await list_skills(toolset) if skill_key(skill.uri) == key), None)
-        if listed is None:
-            raise exceptions.ModelRetry(f'The server has no skill `{key}` anymore.')
-        # Loading starts from the skill's current entry, which the other files of the skill are then read against.
-        async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
-            entry = await toolset.client.get_skill(listed.uri)
-    else:
+    entry = await _entry(toolset, ctx, key, path)
+    resource = _listed_file(entry, key, path)
+
+    async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
+        contents = await toolset.client.read_resource(resource.uri)
+    text, data = _decoded(contents)
+    if data is None or len(data) != resource.size or f'sha256:{hashlib.sha256(data).hexdigest()}' != resource.digest:
+        raise exceptions.ModelRetry(f"The skill `{key}` changed on the server. Load it again with `path` 'SKILL.md'.")
+
+    if path != 'SKILL.md':
+        if text is not None:
+            return text
+        return messages.BinaryContent(data, media_type=contents[0].mime_type or 'application/octet-stream')
+    if text is None or _frontmatter(text) != entry.frontmatter.root:
+        raise exceptions.ModelRetry(f'The `SKILL.md` of `{key}` does not match its entry on the server.')
+    return messages.ToolReturn(
+        return_value=text,
+        metadata={SKILL_TOOL_METADATA_KEY: entry.model_dump(mode='json', by_alias=True, exclude_none=True)},
+    )
+
+
+async def _entry(toolset: MCPToolset[Any], ctx: RunContext[Any], key: str, path: str) -> Skill:
+    """The entry to read `path` against: the server's current one for `SKILL.md`, else the one loaded earlier."""
+    if path != 'SKILL.md':
         entry = _held_entry(ctx, key)
         if entry is None:
             raise exceptions.ModelRetry(f"Load the skill first, with `skill` '{key}' and `path` 'SKILL.md'.")
+        return entry
+    listed = next((skill for skill in await list_skills(toolset) if skill_key(skill.uri) == key), None)
+    if listed is None:
+        raise exceptions.ModelRetry(f'The server has no skill `{key}` anymore.')
+    async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
+        return await toolset.client.get_skill(listed.uri)
 
+
+def _listed_file(entry: Skill, key: str, path: str) -> SkillResource:
+    """The entry's listing of `path`, with the size and digest the file must have."""
     if not isinstance(entry.resources, list):
         # A "dynamic" skill has no file list to check its files against, and the spec lets clients decline it.
         raise exceptions.ModelRetry(f'The skill `{key}` has no fixed list of files, so it cannot be loaded.')
@@ -133,26 +175,22 @@ async def load_skill_file(toolset: MCPToolset[Any], ctx: RunContext[Any], args: 
     resource = files.get(path)
     if resource is None:
         raise exceptions.ModelRetry(f'The skill `{key}` has no file {path!r}. Its files are: {", ".join(files)}.')
+    return resource
 
-    async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
-        (content,) = await toolset.client.read_resource(resource.uri)
+
+def _decoded(
+    contents: Sequence[mcp_types.TextResourceContents | mcp_types.BlobResourceContents],
+) -> tuple[str | None, bytes | None]:
+    """A file's text, if it's text, and its bytes, or no bytes unless the server sent exactly one valid item."""
+    if len(contents) != 1:
+        return None, None
+    (content,) = contents
     if isinstance(content, mcp_types.TextResourceContents):
-        text = content.text
-        data = text.encode()
-    else:
-        text = None
-        data = base64.b64decode(content.blob)
-    if len(data) != resource.size or f'sha256:{hashlib.sha256(data).hexdigest()}' != resource.digest:
-        raise exceptions.ModelRetry(f"The skill `{key}` changed on the server. Load it again with `path` 'SKILL.md'.")
-
-    if path != 'SKILL.md':
-        return text if text is not None else messages.BinaryContent(data, media_type=content.mime_type or '')
-    if text is None or _frontmatter(text) != entry.frontmatter.root:
-        raise exceptions.ModelRetry(f'The `SKILL.md` of `{key}` does not match its entry on the server.')
-    return messages.ToolReturn(
-        return_value=text,
-        metadata={SKILL_TOOL_METADATA_KEY: entry.model_dump(mode='json', by_alias=True, exclude_none=True)},
-    )
+        return content.text, content.text.encode()
+    try:
+        return None, base64.b64decode(content.blob, validate=True)
+    except binascii.Error:
+        return None, None
 
 
 def _held_entry(ctx: RunContext[Any], key: str) -> Skill | None:
@@ -186,7 +224,7 @@ def _held_entry(ctx: RunContext[Any], key: str) -> Skill | None:
     return None
 
 
-def _frontmatter(text: str) -> Any:
+def _frontmatter(text: str) -> object:
     import yaml
 
     match = _FRONTMATTER.match(text.removeprefix('\ufeff'))

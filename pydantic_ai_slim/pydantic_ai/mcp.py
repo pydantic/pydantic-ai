@@ -90,9 +90,15 @@ else:
 # after mcp imports so any import error maps to this file, not _mcp.py
 from . import _mcp, _run_user, _usage_attribution, _utils, exceptions, messages, models
 from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult, app_resource_uri
-from ._mcp_skills import SKILL_TOOL_METADATA_KEY, SKILL_TOOL_NAME, list_skills, load_skill_file, skill_tool_def
-from ._mcp_skills import skills_client_extensions as _skills_client_extensions
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
+from ._mcp_skills import (
+    SKILL_TOOL_METADATA_KEY,
+    SKILL_TOOL_NAME,
+    list_skills,
+    load_skill_file,
+    skill_tool_def,
+    skills_client_extensions as _skills_client_extensions,
+)
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from ._usage_reservations import RequestReservation

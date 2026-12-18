@@ -461,13 +461,15 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 
 The model gets one `load_skill` tool. Its description lists each skill's name and description, so the model knows what's there without loading any of them. Calling it with a skill's name returns that skill's `SKILL.md`, and calling it again with a `path`, such as `references/FORMS.md`, returns another file of the skill. Files are fetched only when the model asks for them.
 
-Each file is checked before the model sees it:
+Pydantic AI checks each file before returning it:
 
 - A file is read only after its skill's `SKILL.md` was loaded, and only if the skill's entry listed it then. The entry is kept in the metadata of the `SKILL.md` tool result, so a later run on the same message history can still read the skill's files.
 - A file's size and SHA-256 digest must match the entry. If the skill changed on the server since it was loaded, the model is asked to load it again.
 - A skill whose files the server lists as `"dynamic"` can't be checked this way, so it isn't offered.
 
-The server writes the skills, so the model receives them as tool results, never as instructions, and the tool description tells the model they come from the server. A skill's `allowed-tools` field is ignored.
+The server writes the skills, so they reach the model as tool results, not as instructions, and the tool description says they come from the server. These checks confirm a file is the one the server listed, not that following it is safe. A skill's `allowed-tools` field is ignored.
+
+Each toolset with skills adds a tool named `load_skill`, so give each such server a [`tool_prefix`](#tool-prefixes-to-avoid-naming-conflicts) when an agent uses more than one. Reading files other than `SKILL.md` needs the run's message history, which [Temporal](../harness/temporal.md) activities don't carry, so under Temporal only `SKILL.md` can be loaded.
 
 Skills need FastMCP 4.1.2 or later, a server on MCP protocol revision `2026-07-28` or later, and PyYAML, all installed by the `mcp-skills` optional group: `pip install "pydantic-ai-slim[mcp-skills]"`. If you pass your own `fastmcp.Client`, build it with `extensions=[SkillsClientExtension()]` from `fastmcp.skills`. A server that publishes no skills gets no `load_skill` tool. The [`MCP`](../capabilities/mcp.md) capability takes `include_skills` too.
 
