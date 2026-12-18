@@ -1496,7 +1496,7 @@ class TestDynamicOutput:
         with pytest.raises(UserError, match="has `'none'` authority"):
             await cap.active_output_type(lower)
 
-        with pytest.raises(UserError, match='this machine and writable'):
+        with pytest.raises(UserError, match='this machine and runs commands'):
             await cap.active_output_type(_SandboxBackend(tmp_path))
 
         loaded = await cap.active_output_type(LocalWorkspaceBackend(tmp_path))
