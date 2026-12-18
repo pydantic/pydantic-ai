@@ -13,6 +13,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import typing
 import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
@@ -46,6 +47,7 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_rank, check_query, clip, tokenize
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_texts
+from pydantic_ai_harness._warn import warn_default_changed
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatches,
@@ -132,6 +134,13 @@ specified, to check first if it names someone or something there's history with.
 before acting, which costs more per task, and the tool description then drops its "information is still in
 the current conversation context" reason not to search.
 """
+
+SCOPE_DEFAULT_CHANGE_IMPACT = (
+    "Searches are now limited to the calling run's conversation instead of every run in the store, "
+    'so a caller relying on the old default stops seeing other conversations without an error. '
+    'This transitional warning will be removed in the next breaking release; the conversation-scoped default will remain.'
+)
+"""Why the `scope` default change matters, for the deprecation warning both public entry points emit."""
 
 _EXCERPT_CHARS = 500
 """Display cap for conversational text: prompts, replies, tool returns, retries, transcripts."""
@@ -391,6 +400,24 @@ def _searched_note(searched: int, total: int) -> str:
     return f'the newest {searched} of {total} persisted messages; older messages were not searched'
 
 
+def _construction_stacklevel() -> int:
+    """The `warn_default_changed` stacklevel that reaches the code constructing the toolset.
+
+    Called from `ConversationSearchToolset.__init__`. Constructing through a subscripted
+    generic (`ConversationSearchToolset[Deps](...)`) adds a `typing` frame between `__init__`
+    and that code, which a fixed level would blame instead.
+    """
+    # 1 is `warn_default_changed`, 2 is `__init__`, 3 is whatever called `__init__`.
+    level = 3
+    frame = inspect.currentframe()
+    caller = frame.f_back.f_back if frame is not None and frame.f_back is not None else None
+    while caller is not None and caller.f_code.co_filename == typing.__file__:
+        level += 1
+        caller = caller.f_back
+    del frame, caller
+    return level
+
+
 def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: float) -> None:
     """Raise if an option that only configures the scan was set for a `SearchableHistorySource`."""
     scan_options = (
@@ -415,10 +442,24 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         context_lines: int,
         bm25_k1: float = DEFAULT_BM25_K1,
         bm25_b: float = DEFAULT_BM25_B,
-        scope: SearchScope = 'conversation',
+        scope: SearchScope | None = None,
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
         search_when: SearchWhen = 'when_needed',
     ) -> None:
+        # `None` means the caller did not choose. It resolves to `conversation` and warns once
+        # here, for the same reason `ConversationSearch` does: this default was `all`, and the
+        # change is invisible to a store-wide caller who keeps working with a narrower corpus.
+        # `ConversationSearch` always passes a resolved scope, so it never double-warns.
+        if scope is None:
+            warn_default_changed(
+                owner='ConversationSearchToolset',
+                option='scope',
+                old='all',
+                new='conversation',
+                impact=SCOPE_DEFAULT_CHANGE_IMPACT,
+                stacklevel=_construction_stacklevel(),
+            )
+            scope = 'conversation'
         super().__init__(id=tool_id)
         check_scope(scope)
         check_search_when(search_when)
