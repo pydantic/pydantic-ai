@@ -39,7 +39,7 @@ from pydantic_ai.models import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.profiles import ModelProfile, ToolAdditionMode, ToolDeferralMode
-from pydantic_ai.tool_manager import _TOOL_WITHDRAWN_REFUSAL
+from pydantic_ai.tool_manager import _TOOL_WITHDRAWN_REFUSAL  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
@@ -108,7 +108,7 @@ def _prepare_tools_agent(model: Model, state: UsedUp) -> Agent[None, str]:
     async def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return [tool_def for tool_def in tool_defs if tool_def.name != 'spent' or not state.used]
 
-    agent = Agent(model, capabilities=[PrepareTools(prepare)])
+    agent = Agent(model, deps_type=type(None), capabilities=[PrepareTools(prepare)])
     agent.tool_plain(name='keep')(lambda: 'kept')
     agent.tool_plain(name='spent')(state.spent)
     return agent
@@ -120,7 +120,7 @@ def _tool_prepare_agent(model: Model, state: UsedUp) -> Agent[None, str]:
     async def only_until_used(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition | None:
         return None if state.used else tool_def
 
-    agent = Agent(model)
+    agent = Agent(model, deps_type=type(None))
     agent.tool_plain(name='keep')(lambda: 'kept')
     agent.tool_plain(name='spent', prepare=only_until_used)(state.spent)
     return agent
@@ -130,7 +130,7 @@ def _dynamic_toolset_agent(model: Model, state: UsedUp) -> Agent[None, str]:
     """A dynamic toolset stops returning `spent` once it has been used."""
     spent = FunctionToolset[None]()
     spent.add_function(state.spent, name='spent')
-    agent = Agent(model)
+    agent = Agent(model, deps_type=type(None))
     agent.tool_plain(name='keep')(lambda: 'kept')
 
     @agent.toolset
@@ -158,7 +158,7 @@ class _HideFromRequest(AbstractCapability[None]):
 
 
 def _request_hook_agent(model: Model, state: UsedUp) -> Agent[None, str]:
-    agent = Agent(model, capabilities=[_HideFromRequest(state)])
+    agent = Agent(model, deps_type=type(None), capabilities=[_HideFromRequest(state)])
     agent.tool_plain(name='keep')(lambda: 'kept')
     agent.tool_plain(name='spent')(state.spent)
     return agent
@@ -344,7 +344,7 @@ async def test_withdrawn_tool_that_comes_back_is_a_newcomer():
     async def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return [tool_def for tool_def in tool_defs if tool_def.name != 'spent' or not hidden['spent']]
 
-    agent = Agent(model, capabilities=[PrepareTools(prepare)])
+    agent = Agent(model, deps_type=type(None), capabilities=[PrepareTools(prepare)])
 
     @agent.tool_plain
     def toggle() -> str:
@@ -358,7 +358,7 @@ async def test_withdrawn_tool_that_comes_back_is_a_newcomer():
     assert _deltas(result.all_messages()) == [_REMOVED, ToolAvailabilityDeltaPart(tools_added=['spent'])]
     assert _returns(result.all_messages(), 'spent') == ['used up']
     # Once back, it travels as a newcomer on every later request, so `tools` doesn't move again.
-    assert [params.tool_visibility.get('spent') for params in script.params] == snapshot(
+    assert [(params.tool_visibility or {}).get('spent') for params in script.params] == snapshot(
         ['visible', None, 'via_history', 'via_history']
     )
 
@@ -526,7 +526,7 @@ async def test_a_withdrawn_deferred_tool_that_comes_back_is_revealed_again_and_r
         ]
         return ModelResponse(parts=[calls[step]]) if step < len(calls) else ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[PrepareTools(prepare)])
+    agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[PrepareTools(prepare)])
 
     @agent.tool_plain
     def toggle() -> str:
@@ -556,7 +556,7 @@ def _unlocking_agent(model: Model, *, defines_extra: bool = True) -> Agent[None,
     async def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return [tool_def for tool_def in tool_defs if tool_def.name != 'extra' or unlocked['extra']]
 
-    agent = Agent(model, capabilities=[PrepareTools(prepare)])
+    agent = Agent(model, deps_type=type(None), capabilities=[PrepareTools(prepare)])
 
     @agent.tool_plain
     def unlock() -> str:

@@ -6512,6 +6512,7 @@ class WithdrawnToolWorkflow:
         return await spent_returns(_withdrawn_tool_agent)
 
 
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 @pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
 async def test_durability_refuses_a_call_to_a_withdrawn_still_defined_tool_behind_a_patch(
     client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool

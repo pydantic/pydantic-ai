@@ -317,11 +317,13 @@ def record_unloaded_tool_ui_visibilities(
 
 
 def _ui_visibility(value: object) -> ToolUIVisibility | None:
-    match value:
-        case 'public' | 'redacted' | 'private':
-            return value
-        case _:
-            return None
+    if value == 'public':
+        return 'public'
+    if value == 'redacted':
+        return 'redacted'
+    if value == 'private':
+        return 'private'
+    return None
 
 
 def tool_ui_visibilities(messages: Sequence[ModelMessage]) -> dict[str, ToolUIVisibility]:

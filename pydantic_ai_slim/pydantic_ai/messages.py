@@ -8185,7 +8185,7 @@ def _with_framework_marks(metadata: dict[str, Any] | None, marks: dict[str, Any]
     return {**(metadata or {}), _PYDANTIC_AI_METADATA_KEY: marks} if marks else metadata
 
 
-def _names_client_tools(message: ModelMessage) -> bool:
+def _names_client_tools(message: ModelMessage) -> bool:  # pyright: ignore[reportUnusedFunction]
     """Whether `message` came from untrusted history and reveals tools. See `_CLIENT_TOOL_EVIDENCE_KEY`."""
     namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
     return _utils.is_str_dict(namespace) and namespace.get(_CLIENT_TOOL_EVIDENCE_KEY) is True

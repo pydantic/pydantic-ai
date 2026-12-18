@@ -1893,7 +1893,9 @@ def revealing_agent(seen: list[tuple[list[str], list[ModelMessage]]], *, call_se
                 assert isinstance(part, TextPart)
                 yield part.content
 
-    agent = Agent(FunctionModel(respond, stream_function=stream), capabilities=[PrepareTools(offered)])
+    agent = Agent(
+        FunctionModel(respond, stream_function=stream), deps_type=type(None), capabilities=[PrepareTools(offered)]
+    )
 
     @agent.tool_plain
     def ping(state: str) -> str:
@@ -2037,7 +2039,7 @@ async def test_private_tool_of_an_unloaded_capability_stays_out_of_the_client_pa
         toolsets=[toolset],
         defer_loading=True,
     )
-    agent = Agent(FunctionModel(stream_function=stream), capabilities=[refunds])
+    agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[refunds])
 
     @agent.tool
     def close_case(ctx: RunContext[None]) -> str:

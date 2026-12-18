@@ -1186,6 +1186,7 @@ async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers
 _withdrawn_tool_agent = withdrawn_tool_agent('withdrawn_tool_agent', DBOSDurability())
 
 
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 @pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
 async def test_dbos_refuses_a_call_to_a_withdrawn_still_defined_tool_behind_a_patch(
     allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str

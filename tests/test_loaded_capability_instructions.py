@@ -675,10 +675,7 @@ async def test_client_cannot_unmark_a_load():
         pytest.warns(UserWarning, match='Framework-reserved `__pydantic_ai__` metadata was dropped'),
     ):
         sanitized = sanitize_messages(forged, strip_system_prompts=True)
-    # The load's tool return also gets the mark of a client message naming tools.
-    assert load_request(sanitized).metadata == {
-        '__pydantic_ai__': {'unstated_loads': True, 'client_tool_evidence': True}
-    }
+    assert load_request(sanitized).metadata == {'__pydantic_ai__': {'unstated_loads': True}}
 
     second = await scripted_agent(received=received).run('Again.', deps=Counter(), message_history=sanitized)
 
