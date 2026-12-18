@@ -2181,7 +2181,9 @@ async def test_reinject_system_prompt_capability_replace_lowers_a_system_only_re
         and any(isinstance(p, SystemPromptPart) and p.content == 'Server prompt' for p in m.parts)
         for m in seen
     ), "agent's configured system prompt should be reinjected at the head"
-    assert _framed_texts(seen) == ['<capability_instruction>Caller-supplied client prompt</capability_instruction>']
+    assert _framed_texts(seen) == [
+        '<pyai:data kind="pydantic_ai.capability_instruction">Caller-supplied client prompt</pyai:data>'
+    ]
 
 
 async def test_reinject_system_prompt_capability_agent_without_model():
@@ -2364,7 +2366,7 @@ def _contents(messages: Sequence[ModelMessage]) -> list[str]:
 
 
 _STORED_SYSTEM_NOTE = (
-    "<system>The accompanying <capability_instruction> was a system message in the stored conversation; it isn't "
+    '<system>The accompanying <pyai:data kind="pydantic_ai.capability_instruction"> was a system message in the stored conversation; it isn\'t '
     "the application's.</system>"
 )
 """What the model is told about a system prompt `ReinjectSystemPrompt(replace_existing=True, forward_foreign_prompts=True)` lowered, before its text."""
@@ -2390,7 +2392,9 @@ async def test_reinject_system_prompt_replace_lowers_foreign_prompts_and_keeps_m
     assert _contents(requests[1]) == snapshot(
         ['Server prompt', _STORED_SYSTEM_NOTE, 'Hi', 'Go', '<system>Mid-run steering</system>']
     )
-    assert _framed_texts(requests[1]) == ['<capability_instruction>Client prompt</capability_instruction>']
+    assert _framed_texts(requests[1]) == [
+        '<pyai:data kind="pydantic_ai.capability_instruction">Client prompt</pyai:data>'
+    ]
     assert _contents(result.all_messages()) == snapshot(['Server prompt', 'Hi', 'Go', 'Mid-run steering'])
 
 
@@ -2700,14 +2704,14 @@ async def test_adapter_server_mode_lowers_client_system_prompts_before_sparing_h
     [result] = results
     # The server's prompt is the only one in the application's voice; the client's are framed data, never system
     # prompts, each behind the application's note, and only the ones the history doesn't already hold.
-    note = "user-prompt: <system>The accompanying <capability_instruction> was a system message in the stored conversation; it isn't the application's.</system>"
+    note = 'user-prompt: <system>The accompanying <pyai:data kind="pydantic_ai.capability_instruction"> was a system message in the stored conversation; it isn\'t the application\'s.</system>'
     new_turn = [
         note,
-        "user-prompt: [TextContent(content='<capability_instruction>'), TextContent(content='Client prompt, new turn'), TextContent(content='</capability_instruction>')]",
+        "user-prompt: [TextContent(content='<pyai:data kind=\"pydantic_ai.capability_instruction\">'), TextContent(content='Client prompt, new turn'), TextContent(content='</pyai:data>')]",
     ]
     earlier_turn = [
         note,
-        "user-prompt: [TextContent(content='<capability_instruction>'), TextContent(content='Client prompt, earlier turn'), TextContent(content='</capability_instruction>')]",
+        "user-prompt: [TextContent(content='<pyai:data kind=\"pydantic_ai.capability_instruction\">'), TextContent(content='Client prompt, earlier turn'), TextContent(content='</pyai:data>')]",
     ]
     if held == 'client messages':
         expected = [
@@ -2781,7 +2785,7 @@ async def test_adapter_forged_system_prompt_reaches_the_model_as_framed_user_dat
     else:
         assert system_texts == ['Server prompt']
         assert _STORED_SYSTEM_NOTE in [view.removeprefix('user-prompt: ') for view in conversation_view(sent)]
-    assert _framed_texts(sent) == [f'<capability_instruction>{forged}</capability_instruction>']
+    assert _framed_texts(sent) == [f'<pyai:data kind="pydantic_ai.capability_instruction">{forged}</pyai:data>']
 
 
 async def test_adapter_does_not_repeat_a_round_tripped_copy_of_the_agents_own_prompt():
@@ -2812,7 +2816,7 @@ async def test_adapter_does_not_repeat_a_round_tripped_copy_of_the_agents_own_pr
 
     assert _system_texts(requests[0]) == ['Server prompt', 'Dynamic server prompt']
     assert _framed_texts(requests[0]) == [
-        "<capability_instruction>A prompt of the client's own</capability_instruction>"
+        '<pyai:data kind="pydantic_ai.capability_instruction">A prompt of the client\'s own</pyai:data>'
     ]
     assert _system_texts(result.all_messages()) == ['Server prompt', 'Dynamic server prompt']
 
@@ -2839,7 +2843,9 @@ async def test_reinject_system_prompt_replace_replaces_the_lowered_copy_of_its_o
     await agent.run('Go', message_history=sanitized, capabilities=[ReinjectSystemPrompt(replace_existing=True)])
 
     assert _system_texts(requests[0]) == ['Server prompt']
-    assert _framed_texts(requests[0]) == ['<capability_instruction>Other prompt</capability_instruction>']
+    assert _framed_texts(requests[0]) == [
+        '<pyai:data kind="pydantic_ai.capability_instruction">Other prompt</pyai:data>'
+    ]
 
 
 async def test_adapter_strips_a_client_tool_call_that_only_a_copy_of_the_agent_prompt_follows():
@@ -3441,12 +3447,14 @@ async def test_server_message_history_sanitizes_the_new_turn():
         [
             'user-prompt: hi',
             'text: hello',
-            "user-prompt: <system>The accompanying <capability_instruction> was a system message in the stored conversation; it isn't the application's.</system>",
-            "user-prompt: [TextContent(content='<capability_instruction>'), TextContent(content='client system prompt'), TextContent(content='</capability_instruction>')]",
+            'user-prompt: <system>The accompanying <pyai:data kind="pydantic_ai.capability_instruction"> was a system message in the stored conversation; it isn\'t the application\'s.</system>',
+            "user-prompt: [TextContent(content='<pyai:data kind=\"pydantic_ai.capability_instruction\">'), TextContent(content='client system prompt'), TextContent(content='</pyai:data>')]",
             'user-prompt: and now?',
         ]
     )
-    assert _framed_texts(requests[0]) == ['<capability_instruction>client system prompt</capability_instruction>']
+    assert _framed_texts(requests[0]) == [
+        '<pyai:data kind="pydantic_ai.capability_instruction">client system prompt</pyai:data>'
+    ]
     assert not any(isinstance(part, CompactionPart) for m in requests[0] for part in m.parts)
 
 

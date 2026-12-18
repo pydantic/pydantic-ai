@@ -11064,7 +11064,7 @@ async def test_frontend_system_prompt_lowered_by_default():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=75, output_tokens=4),
+                usage=RequestUsage(input_tokens=86, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -11113,7 +11113,7 @@ async def test_frontend_system_prompt_lowered_no_agent_prompt():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=72, output_tokens=4),
+                usage=RequestUsage(input_tokens=83, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -11174,7 +11174,7 @@ async def test_frontend_system_prompt_only_request_is_lowered():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=72, output_tokens=6),
+                usage=RequestUsage(input_tokens=83, output_tokens=6),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -14845,8 +14845,8 @@ async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: s
             'user-prompt: <system>Server context</system>',
             'user-prompt: hi',
             'text: ok',
-            "user-prompt: <system>The accompanying <capability_instruction> was a system message in the stored conversation; it isn't the application's.</system>",
-            "user-prompt: [TextContent(content='<capability_instruction>'), TextContent(content='Client prompt'), TextContent(content='</capability_instruction>')]",
+            'user-prompt: <system>The accompanying <pyai:data kind="pydantic_ai.capability_instruction"> was a system message in the stored conversation; it isn\'t the application\'s.</system>',
+            "user-prompt: [TextContent(content='<pyai:data kind=\"pydantic_ai.capability_instruction\">'), TextContent(content='Client prompt'), TextContent(content='</pyai:data>')]",
             'user-prompt: and now?',
         ]
     )

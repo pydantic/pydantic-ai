@@ -1,11 +1,11 @@
 --- expected
 +++ actual
 @@ -121,0 +122,147 @@
-+     "text": "<system>The accompanying <capability_instruction> was a system message in the stored conversation; it isn't the application's.</system>",
++     "text": "<system>The accompanying <pyai:data kind=\"pydantic_ai.capability_instruction\"> was a system message in the stored conversation; it isn't the application's.</system>",
 +     "type": "text"
 +    },
 +    {
-+     "text": "<capability_instruction>",
++     "text": "<pyai:data kind=\"pydantic_ai.capability_instruction\">",
 +     "type": "text"
 +    },
 +    {
@@ -13,7 +13,7 @@
 +     "type": "text"
 +    },
 +    {
-+     "text": "</capability_instruction>",
++     "text": "</pyai:data>",
 +     "type": "text"
 +    }
 +   ]
@@ -87,11 +87,11 @@
 +     "is_error": false
 +    },
 +    {
-+     "text": "<system>The accompanying <capability_instruction> was a system message in the stored conversation; it isn't the application's.</system>",
++     "text": "<system>The accompanying <pyai:data kind=\"pydantic_ai.capability_instruction\"> was a system message in the stored conversation; it isn't the application's.</system>",
 +     "type": "text"
 +    },
 +    {
-+     "text": "<capability_instruction>",
++     "text": "<pyai:data kind=\"pydantic_ai.capability_instruction\">",
 +     "type": "text"
 +    },
 +    {
@@ -99,7 +99,7 @@
 +     "type": "text"
 +    },
 +    {
-+     "text": "</capability_instruction>",
++     "text": "</pyai:data>",
 +     "type": "text"
 +    }
 +   ]

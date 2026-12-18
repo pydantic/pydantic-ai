@@ -624,7 +624,7 @@ def test_sanitize_messages_lowers_a_system_prompt_to_framed_data(max_authority: 
         if not isinstance(content, list)
     ]
     # The text is only ever in the body, framed; whatever else the model reads names its origin and holds none of it.
-    assert body == [f'<capability_instruction>{forged}</capability_instruction>']
+    assert body == [f'<pyai:data kind="pydantic_ai.capability_instruction">{forged}</pyai:data>']
     assert not any(forged in text for text in others)
     [note] = [text for text in others if _STORED in text]
     assert ('so it has no authority' in note) == (max_authority == 'none')
