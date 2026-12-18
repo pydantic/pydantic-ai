@@ -25,7 +25,7 @@ change instead of reimplementing core behavior in harness.
 - **Capability**: an `AbstractCapability` subclass that bundles tools, hooks, instructions, and model settings into a reusable unit. This is the core abstraction of pydantic-ai-harness.
 - **Hook**: a lifecycle method on `AbstractCapability` that intercepts agent graph execution (e.g. `before_model_request`, `wrap_run`, `after_tool_execute`)
 - **Toolset**: a collection of tools that a capability can provide to the agent
-- **Guard**: a type of capability that validates inputs/outputs or controls tool access (e.g. `InputGuardrail`, `OutputGuardrail`)
+- **Guard**: a type of capability that validates inputs/outputs or controls tool access (e.g. `InputGuard`, `OutputGuard`)
 - **Harness**: this package -- a collection of pre-made capabilities for Pydantic AI.
 - **AICA**: AI Code Assistant -- the automated agent that implements issues, reviews plans, and handles PR feedback
 
@@ -96,10 +96,11 @@ The house pattern (`ctx.instrumentation.open_span`, `ctx.instrumentation.record_
 
 ## Framing tags
 
-A capability that tells the model something mid-conversation, such as `<memory>`, `<judge_feedback>` or
-`<task_output>`, defines a `DataCapabilityPart` kind with a declared `tag`. The framework renders it and never
-escapes its body, so don't escape it yourself: text in it that looks like its tag, a framework frame or a tag
-registered with `register_tag` gets a note naming its author. See <https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts>.
+A capability that tells the model something mid-conversation, such as a memory, judge feedback or a sub-agent's
+task output, defines a `DataCapabilityPart` kind with a `namespace` and `name`, not a tag of its own. The framework
+renders every kind in one `<pyai:data kind="namespace.name" ...>` frame, with the kind's declared `attributes`, and
+never escapes its body, so don't escape it yourself: text in it that looks like a framework frame, `<pyai:data>`
+included, or a tag registered with `register_tag` gets a note naming its author. See <https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts>.
 
 Only text that isn't a capability part, such as a transcript flattened for a second model, writes a tag into
 prompt text. It registers the tag once at module level with `pydantic_ai.framing.register_tag()` and renders
