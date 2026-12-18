@@ -3146,6 +3146,16 @@ class TestInputGuardrailEnteringParts:
 
         assert seen.count('client rule') == 2, 'not screened again in the history the application kept'
 
+    async def test_the_hook_called_outside_a_runs_request_hooks_screens_the_request_as_it_is(self) -> None:
+        """A wrapper can call the hook itself; with no hook enqueues being recorded, there's nothing to deliver first."""
+        seen, guard = self._guard()
+        ctx, request_context = _build_ctx_and_req(prompt=None, messages=[])
+        request_context.messages = [ModelRequest(parts=[UserPromptPart('queued words')])]
+
+        result = await InputGuardrail[object](guard=guard).before_model_request(ctx, request_context)
+
+        assert result is request_context and seen == ['queued words']
+
     async def test_a_record_that_isnt_one_is_ignored(self) -> None:
         seen, guard = self._guard()
         agent = Agent(TestModel(custom_output_text='ok'), capabilities=[InputGuardrail(guard=guard, id='policy')])
