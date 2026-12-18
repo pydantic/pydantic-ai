@@ -192,7 +192,11 @@ def percent_decode_json_pointer_token(token: str) -> str:
     name's `%XX` literally keeps resolving. The pointer is split on `/` before its tokens are decoded, so that `%2F`
     stays part of a member name, as it does in a `$defs` name `definition_key()` decodes whole.
     """
-    return _unescape_json_pointer_token(unquote(token))
+    try:
+        return _unescape_json_pointer_token(unquote(token, errors='strict'))
+    except UnicodeDecodeError:
+        # `%XX` bytes that are not UTF-8 name no member: the token is read as written.
+        return _unescape_json_pointer_token(token)
 
 
 def _json_pointer_path(ref: str) -> str:
@@ -200,7 +204,7 @@ def _json_pointer_path(ref: str) -> str:
     return '.'.join(_unescape_json_pointer_token(token) for token in ref.split('/')[1:])
 
 
-def resolve_json_pointer(schema: JsonSchema, ref: str) -> JsonSchema | None:
+def resolve_json_pointer(schema: JsonSchema, ref: str, *, as_written: bool = False) -> JsonSchema | None:
     """The schema object a local JSON-pointer `$ref` (RFC 6901) like `#/properties/from` points at, if any.
 
     Not every producer collects shared subschemas into `$defs`: `zod-to-json-schema`, which the MCP
@@ -212,8 +216,13 @@ def resolve_json_pointer(schema: JsonSchema, ref: str) -> JsonSchema | None:
     for raw_token in ref.split('/')[1:]:
         token = _unescape_json_pointer_token(raw_token)
         if isinstance(node, dict):
-            node = node[token] if token in node else node.get(percent_decode_json_pointer_token(raw_token))
-        elif isinstance(node, list) and token in map(str, range(len(node))):
+            if token not in node and not as_written:
+                token = percent_decode_json_pointer_token(raw_token)
+            node = node.get(token)
+        elif isinstance(node, list) and (
+            token in (indices := list(map(str, range(len(node)))))
+            or (not as_written and (token := percent_decode_json_pointer_token(raw_token)) in indices)
+        ):
             # An RFC 6901 array index is written in canonical decimal: ASCII digits, no leading zero.
             node = node[int(token)]
         else:
@@ -233,9 +242,11 @@ def definition_key(ref: str, names: Container[str]) -> str:
     decoded, if `names` has that. Otherwise the name as written, which names the `$ref` in the error for a dangling one.
     """
     name = definition_name(ref)
-    if name in names:
+    token = ref.removeprefix('#/$defs/')
+    if name in names or token == ref or '/' in token:
+        # As written: a name that exists, a `$ref` that is not into `$defs`, or a pointer past the name.
         return name
-    decoded = percent_decode_json_pointer_token(ref.removeprefix('#/$defs/'))
+    decoded = percent_decode_json_pointer_token(token)
     return decoded if decoded in names else name
 
 
@@ -436,7 +447,7 @@ class JsonSchemaTransformer(ABC):
         self._inlined.count = 0
         walked = self._walk_schema()
         if self.prefer_inlined_defs and any(
-            resolve_json_pointer(walked, ref) is None for ref in definition_refs(walked)
+            resolve_json_pointer(walked, ref, as_written=True) is None for ref in definition_refs(walked)
         ):
             return self._walk_with_unwalked_refs_written_out(walked)
         return walked
@@ -527,7 +538,7 @@ class JsonSchemaTransformer(ABC):
         pending: list[JsonSchema] = [handled, *defs.values()]
         while pending:
             for ref in definition_refs(pending.pop()):
-                if (name := definition_key(ref, kept)) in kept and name not in defs:
+                if (name := definition_key(ref, self.defs)) in kept and name not in defs:
                     defs[name] = kept[name]
                     pending.append(kept[name])
 

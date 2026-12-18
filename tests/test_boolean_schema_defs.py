@@ -172,6 +172,20 @@ def test_openai_boolean_root_defs_escaped_names(name: str, reference: str, defin
     assert schema == original
 
 
+@pytest.mark.parametrize('strict', [True, None, False])
+def test_openai_root_ref_outside_defs_is_not_a_definition_name(strict: bool | None):
+    """A root `$ref` that does not start with `#/$defs/` is not read as a definition name, decoded or not.
+
+    `#/%24defs/R` points at the definition `R`; the unrelated definition literally named `#/$defs/R` (here
+    `false`) must not make the root a boolean `false` schema. Unit test: the walker prepares the request locally.
+    """
+    schema: JsonSchema = {'$ref': '#/%24defs/R', '$defs': {'R': True, '#/$defs/R': False}}
+    original = deepcopy(schema)
+
+    assert OpenAIJsonSchemaTransformer(schema, strict=strict).walk() == {'$defs': {'R': True, '#/$defs/R': False}}
+    assert schema == original
+
+
 @pytest.mark.parametrize('decoy_definition', [True, False])
 @pytest.mark.parametrize(
     'name,reference,encoded_name',

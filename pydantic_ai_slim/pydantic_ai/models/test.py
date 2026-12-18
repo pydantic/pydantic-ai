@@ -544,6 +544,9 @@ class _JsonSchemaTestData:
         self.schema = schema
         self.defs = schema.get('$defs', {})
         self.seed = seed
+        # Targets of `$ref`s whose generation is in progress, by identity. A `$ref` that reaches one of them again
+        # (through a required property or an `allOf` member) would generate forever, so generation stops there.
+        self._active_targets: set[int] = set()
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
@@ -561,9 +564,23 @@ class _JsonSchemaTestData:
         elif examples := schema.get('examples'):
             return examples[self.seed % len(examples)]
         elif _utils.is_list(all_of := schema.get('allOf')) and all_of:
-            return self._gen_any(self._merge_all_of(schema, all_of))
+            merged, resolved = self._merge_all_of(schema, all_of)
+            pushed = resolved - self._active_targets
+            self._active_targets |= pushed
+            try:
+                return self._gen_any(merged)
+            finally:
+                self._active_targets -= pushed
         elif ref := schema.get('$ref'):
-            return self._gen_any(self._resolve_ref(ref))
+            target = self._resolve_ref(ref)
+            if id(target) in self._active_targets:
+                # A `$ref` to a definition whose generation is already in progress: generate as for no schema.
+                return self._char()
+            self._active_targets.add(id(target))
+            try:
+                return self._gen_any(target)
+            finally:
+                self._active_targets.discard(id(target))
         elif any_of := schema.get('anyOf'):
             return self._gen_any(any_of[self.seed % len(any_of)])
         elif schema.get('oneOf') and 'type' not in schema:
@@ -601,18 +618,20 @@ class _JsonSchemaTestData:
             return target
         return self.defs[name]
 
-    def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> dict[str, Any]:
+    def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> tuple[dict[str, Any], set[int]]:
         """`schema` without `allOf`, with each member's keywords added.
 
         `properties` and `required` are combined, a property two of them declare gets both schemas as an `allOf`, and a
-        bound takes the tighter value; any other keyword the schema or an earlier member has keeps its value.
+        bound takes the tighter value; any other keyword the schema or an earlier member has keeps its value. The
+        identities of the `$ref` targets merged in are returned with it, so the caller can hold them as being
+        generated while it generates the merged schema.
         """
         merged = {key: value for key, value in schema.items() if key != 'allOf'}
         # A member's own `allOf`, `$ref` and the `anyOf` member the seed picks are merged as members too, and each `$ref`
         # once, so a cycle ends. Copied into `merged`, a `$ref` or `anyOf` would drive generation and drop its `type`.
-        members, seen = list(all_of), set[str]()
+        members, seen, resolved = list(all_of), set[str](), set[int]()
         while members:
-            if (member := self._all_of_member(members.pop(0), seen)) is None:
+            if (member := self._all_of_member(members.pop(0), seen, resolved)) is None:
                 continue
             if _utils.is_list(nested := member.get('allOf')):
                 members.extend(nested)
@@ -621,7 +640,7 @@ class _JsonSchemaTestData:
             if _utils.is_list(any_of := member.get('anyOf')) and any_of:
                 members.append(any_of[self.seed % len(any_of)])
             self._merge_keywords(merged, member)
-        return merged
+        return merged, resolved
 
     @staticmethod
     def _merge_keywords(merged: dict[str, Any], member: dict[str, Any]) -> None:
@@ -642,11 +661,12 @@ class _JsonSchemaTestData:
             elif key not in ('allOf', 'anyOf', '$ref'):
                 merged.setdefault(key, value)
 
-    def _all_of_member(self, member: object, seen: set[str]) -> dict[str, Any] | None:
+    def _all_of_member(self, member: object, seen: set[str], resolved: set[int]) -> dict[str, Any] | None:
         """An `allOf` member with its `$ref` resolved, or `None` for one with nothing to merge.
 
-        That's a boolean, a `$ref` already merged, and one that isn't a string or points at nothing or at a boolean,
-        which `allOf` adds no keywords from, as when `allOf` was ignored.
+        That's a boolean, a `$ref` already merged, a `$ref` to a definition whose generation is already in
+        progress, and one that isn't a string or points at nothing or at a boolean, which `allOf` adds no keywords
+        from, as when `allOf` was ignored. A target merged in has its identity added to `resolved`.
         """
         if not _utils.is_str_dict(member):
             return None
@@ -662,6 +682,9 @@ class _JsonSchemaTestData:
             return None
         if not _utils.is_str_dict(target):
             return None
+        if id(target) in self._active_targets:
+            return None
+        resolved.add(id(target))
         return {**target, **{key: value for key, value in member.items() if key != '$ref'}}
 
     def _one_of_gen(self, schema: dict[str, Any]) -> Any:
@@ -677,11 +700,22 @@ class _JsonSchemaTestData:
         discriminator = schema.get('discriminator')
         if _utils.is_str_dict(discriminator) and (tag := discriminator.get('propertyName')):
             required = [*required, tag]
+        resolved: int | None = None
         if required:
             if ref := member.get('$ref'):
-                member = self._resolve_ref(ref)
+                target = self._resolve_ref(ref)
+                if id(target) in self._active_targets:
+                    return self._char()
+                resolved = id(target)
+                member = target
             member = {**member, 'required': [*member.get('required', []), *required]}
-        return self._gen_any(member)
+        if resolved is None:
+            return self._gen_any(member)
+        self._active_targets.add(resolved)
+        try:
+            return self._gen_any(member)
+        finally:
+            self._active_targets.discard(resolved)
 
     def _object_gen(self, schema: dict[str, Any]) -> dict[str, Any]:
         """Generate data for a JSON Schema object."""

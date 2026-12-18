@@ -800,6 +800,30 @@ def test_json_pointer_ref_tool_args(name: str, ref: str, expected: list[dict[str
     assert calls == expected
 
 
+@pytest.mark.parametrize('ref', ['#/$defs/a%20b', '#/$defs/a b'])
+def test_json_schema_test_data_self_referencing_all_of_terminates(ref: str) -> None:
+    """A definition that requires a property `allOf` itself generates a value instead of recursing forever.
+
+    Spelled percent-encoded, the `$ref` did not resolve and generation proceeded as if the `allOf` member were
+    absent; spelled as written it recursed without bound. Generation resolves the `$ref` in both spellings and
+    stops where it would enter the same definition again.
+    """
+    schema = {
+        'type': 'object',
+        'properties': {'v': {'allOf': [{'$ref': ref}]}},
+        'required': ['v'],
+        '$defs': {
+            'a b': {
+                'type': 'object',
+                'properties': {'p': {'allOf': [{'$ref': ref}]}},
+                'required': ['p'],
+            }
+        },
+    }
+
+    assert _JsonSchemaTestData(schema).generate() == {'v': {'p': 'a'}}
+
+
 def test_list_form_items_tool_args() -> None:
     """A tool schema spelling a tuple as a draft-7 `items` list gets one generated value per element, up to `maxItems`.
 

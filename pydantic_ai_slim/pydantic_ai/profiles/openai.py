@@ -1255,7 +1255,7 @@ class _GptOssInlineDefsJsonSchemaTransformer(InlineDefsJsonSchemaTransformer):
 
     def walk(self) -> JsonSchema:
         inlined = super().walk()
-        if any(resolve_json_pointer(inlined, ref) is None for ref in _refs(inlined)):
+        if any(resolve_json_pointer(inlined, ref, as_written=True) is None for ref in _refs(inlined)):
             return self.schema
         return inlined
 

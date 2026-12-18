@@ -33,6 +33,7 @@ import pytest
 
 from pydantic_ai import ModelDeprecation
 from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import (
     SUPPORTED_NATIVE_TOOLS,
     AdvisorTool,
@@ -1452,6 +1453,28 @@ def test_gpt_oss_inline_defs_without_openai_rewrite():
             },
         },
     }
+    literal_percent_beside_recursive: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'x': {'$ref': '#/$defs/aAb'},
+            'y': {'not': {'$ref': '#/$defs/a%41b'}},
+        },
+        '$defs': {
+            'a%41b': {'type': 'string'},
+            'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+        },
+    }
+    unreachable_literal_percent: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'x': {'$ref': '#/$defs/aAb'},
+            'y': {'type': ['object', 'null'], 'properties': {'f': {'$ref': '#/$defs/a%41b'}}},
+        },
+        '$defs': {
+            'a%41b': {'type': 'string'},
+            'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+        },
+    }
     for profile in (
         BedrockProvider.model_profile('openai.gpt-oss-120b-1:0'),
         HuggingFaceProvider.model_profile('openai/gpt-oss-120b'),
@@ -1485,6 +1508,42 @@ def test_gpt_oss_inline_defs_without_openai_rewrite():
                 '$ref': '#/$defs/10%Cash',
             }
         )
+        # The unwalked `$ref` to the literal `a%41b` definition keeps its target, as before percent-decoding: the
+        # recursive `aAb` it also decodes to is a different definition.
+        assert transformer(literal_percent_beside_recursive).walk() == snapshot(
+            {
+                '$defs': {
+                    'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+                    'root': {
+                        'type': 'object',
+                        'properties': {
+                            'x': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+                            'y': {'not': {'type': 'string'}},
+                        },
+                    },
+                },
+                '$ref': '#/$defs/root',
+            }
+        )
+        # A `$ref` under a `type` list that names a literal `%XX` definition also keeps the schema as written.
+        assert transformer(unreachable_literal_percent).walk() == unreachable_literal_percent
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+def test_gpt_oss_strict_untyped_array_behind_percent_encoded_ref():
+    """A percent-encoded `$ref` to an untyped array gets the same strict rejection as the name as written.
+
+    Before percent-decoding the encoded spelling raised `Could not find $ref definition`; now that it resolves,
+    strict mode rejects the array it points at, exactly as it rejects the raw spelling.
+    """
+    for ref in ('#/$defs/a%20b', '#/$defs/a b'):
+        schema: dict[str, Any] = {
+            'type': 'object',
+            'properties': {'y': {'$ref': ref}},
+            '$defs': {'a b': {'type': 'array'}},
+        }
+        with pytest.raises(UserError, match='OpenAI strict mode requires array items to have a type'):
+            _GptOssJsonSchemaTransformer(schema, strict=True).walk()
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
