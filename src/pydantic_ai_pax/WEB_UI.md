@@ -28,7 +28,7 @@ The header shows where the session works.
 turn, a background `/fork`, or a delegated task runs in it. `pax --web --resume ID` starts in that
 session's directory. A session left idle for an hour, with nothing running or queued and no browser
 watching it (a page watches the last five sessions it showed), closes, except the one Pax started
-with; it stays saved, and clicking it resumes it. The launch directory's `.env` stays loaded.
+with; it stays saved, and clicking it resumes it. The launch directory's `.env`, if Pax loaded it, stays loaded.
 
 The sidebar lists the sessions `/resume` shows. **Projects** groups them by project (the Git
 repository, named after its main checkout's folder, with as much of its path as tells apart projects
