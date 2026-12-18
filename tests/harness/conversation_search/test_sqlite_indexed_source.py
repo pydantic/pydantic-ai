@@ -47,7 +47,13 @@ from pydantic_ai_harness.conversation_search import (
 )
 from pydantic_ai_harness.conversation_search._fts import _Loaded, _SqliteSearchIndex  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.media import FileMediaStore
-from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord, SqliteStepStore
+from pydantic_ai_harness.step_persistence import (
+    ContinuableSnapshot,
+    InMemoryStepStore,
+    RunRecord,
+    SnapshotState,
+    SqliteStepStore,
+)
 
 
 def _user(content: str) -> ModelRequest:
@@ -943,13 +949,12 @@ async def _seed_deltas(store: InMemoryStepStore | SqliteStepStore) -> None:
     )
     start, settled, go_on = _user('the start'), _response('a settled reply'), _user('go on')
     await store.register_run(RunRecord(run_id='interrupted', conversation_id='c2', started_at=_started(2)))
-    for step_index, (messages, state) in enumerate(
-        (
-            ([start, _response('a PELICAN draft')], 'complete'),
-            ([start, settled, go_on], 'interrupted'),
-            ([start, settled, go_on, _response('done')], 'complete'),
-        )
-    ):
+    steps: list[tuple[list[ModelMessage], SnapshotState]] = [
+        ([start, _response('a PELICAN draft')], 'complete'),
+        ([start, settled, go_on], 'interrupted'),
+        ([start, settled, go_on, _response('done')], 'complete'),
+    ]
+    for step_index, (messages, state) in enumerate(steps):
         await store.save_snapshot(
             ContinuableSnapshot(run_id='interrupted', step_index=step_index, messages=messages, state=state)
         )

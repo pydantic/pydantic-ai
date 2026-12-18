@@ -835,6 +835,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     **dict.fromkeys(
         [
             'pydantic_ai.conversation_store.ConversationStore._sent_as_cleaned.<locals>.cleaned_from',
+            'pydantic_ai_harness.conversation_search._fts._StoredRecords._decode',
             'pydantic_ai_harness.conversation_search._source._without_held_parts',
             'pydantic_ai_harness.conversation_search._source.without_compaction_artifacts',
         ],
