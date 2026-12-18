@@ -6047,9 +6047,10 @@ class TestSurvivingPartsArePinned:
             _user('go'),
         ]
 
-        result = await compacted(compaction, history)
+        # The strategy's own output, before core adds surviving parts again, so this fails if the strategy drops them.
+        result = await handled(compaction, history)
 
-        # The superseded `a1` is dropped, and core finds the kept ones in place, so it adds neither again.
+        # The superseded `a1` is dropped, and the latest of each key is kept right after the compaction part.
         assert _boards(result) == ['a: a2', 'b: b1']
         assert [len(_boards([message])) for message in result] == [0, 2, 0]
         assert isinstance(result[0], ModelRequest) and isinstance(result[0].parts[0], CompactionPart)
