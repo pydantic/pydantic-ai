@@ -10,6 +10,7 @@ import anyio
 from pydantic import TypeAdapter
 
 from pydantic_ai._capability_activation import activate_capabilities, roll_back_activation
+from pydantic_ai._capability_state import outside_tool_call_scope
 from pydantic_ai._deferred_capabilities import (
     CAPABILITY_LOAD_KIND,
     LoadCapabilityArgs,
@@ -188,7 +189,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         # they treat as authoritative over user and tool-output pressure. They're never in both places, which
         # made models treat them as tool output again. A realtime session has no channel for those parts, so
         # the instructions still ride the return there.
-        prepared = await self._enter_toolsets(capability, capability_id, ctx)
+        with outside_tool_call_scope():
+            prepared = await self._enter_toolsets(capability, capability_id, ctx)
         message = LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id)
         result: LoadCapabilityReturn = {'message': message}
         if ctx.realtime:

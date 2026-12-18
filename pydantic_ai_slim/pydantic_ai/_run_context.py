@@ -32,6 +32,7 @@ from pydantic_ai._instrumentation import DEFAULT_INSTRUMENTATION_VERSION
 from . import _utils, messages as _messages
 from ._appended_messages import AppendedMessages
 from ._cancel import current_run_clock
+from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
 from ._deferred_capabilities import is_deferred
@@ -618,6 +619,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     What guarantees each is deactivated exactly once. Shared by reference by every copy of the run's context, like
     `loaded_capability_ids`.
+    """
+
+    _run_state: CapabilityStateValues | None = field(default=None, repr=False)
+    """The run's [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] values, for internal use only.
+
+    Shared by reference by every copy of the run's context, like `_activated_capabilities`. `None` outside a run, and
+    inside a durable unit a `UnitCapabilityState` that works on a copy of `tool_access='copy'` state and refuses the
+    rest.
     """
 
     _capability: AbstractCapability[RunContextAgentDepsT] | None = field(default=None, repr=False)
@@ -1338,6 +1347,17 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # An `await` inserted between the two would open a window for a concurrent stream
         # consumer to drain the buffered event and dispatch it a second time.
         await dispatch_event_immediate(self, event)
+
+    def with_capability_state(self) -> RunContext[RunContextAgentDepsT]:
+        """Return a copy of a hand-built context with fresh capability state for testing hooks.
+
+        Reuse the returned context across calls that belong to one test run. Copies made with
+        [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] share its state. This doesn't run
+        activation or teardown hooks. An agent run already supplies its own state.
+        """
+        if self._run_state is not None:
+            raise UserError('This context already has capability state. Use a hand-built `RunContext` instead.')
+        return replace(self, _run_state=CapabilityStateValues())
 
     def attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
         """A copy of this context that acts as `capability`'s own, as the context its hooks receive during a run does.
