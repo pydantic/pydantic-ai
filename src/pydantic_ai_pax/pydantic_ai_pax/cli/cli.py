@@ -686,9 +686,10 @@ def _launch_error(parser: argparse.ArgumentParser, exc: Exception, *, store: 'Se
         )
         lines: list[str] = []
         for key, why in invalid.items():
-            reset = [prog, *database, 'config', 'reset', key]
-            command = _shell_command(reset) or ' '.join(reset)
-            lines.append(f'{prog}: saved setting {key} is invalid: {why.rstrip(".")}. Run `{command}` to fix it.\n')
+            # A path no quoting carries intact gets no command to paste, as a resume command does not.
+            command = _shell_command([prog, *database, 'config', 'reset', key])
+            fix = f' Run `{command}` to fix it.' if command is not None else ''
+            lines.append(f'{prog}: saved setting {key} is invalid: {why.rstrip(".")}.{fix}\n')
         parser.exit(2, ''.join(lines))
     parser.error(str(exc))
 

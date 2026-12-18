@@ -170,6 +170,22 @@ def test_cli_names_each_rejected_saved_setting_and_how_to_clear_it(
     assert SettingsStore(path).overrides() == {'model': 'test'}
 
 
+def test_cli_names_a_rejected_saved_setting_without_a_command_it_cannot_quote(
+    tmp_path: Path, run_cli: CliRunner
+) -> None:
+    """A database path no shell quoting carries intact gets no reset command to paste, only the setting's name."""
+    folder = tmp_path / "it's"
+    folder.mkdir()
+    path = folder / 'config.db'
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('PRAGMA user_version = 1')
+        connection.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+        connection.execute("INSERT INTO settings VALUES ('run.request_limit', '0')")
+    result = run_cli('--database', str(path), 'config', 'show', cwd=tmp_path)
+    assert result.returncode == 2, result.stderr
+    assert result.stderr == 'pax: saved setting run.request_limit is invalid: Input should be greater than 0.\n'
+
+
 @pytest.mark.parametrize(
     'args',
     [
