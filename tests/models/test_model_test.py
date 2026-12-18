@@ -824,6 +824,34 @@ def test_json_schema_test_data_self_referencing_all_of_terminates(ref: str) -> N
     assert _JsonSchemaTestData(schema).generate() == {'v': {'p': 'a'}}
 
 
+def test_json_schema_test_data_nested_all_of_in_referenced_definition() -> None:
+    """An `allOf` member that is a `$ref` to a definition with its own `allOf` merges the nested members too."""
+    schema = {
+        'type': 'object',
+        'properties': {'v': {'allOf': [{'$ref': '#/$defs/B'}]}},
+        'required': ['v'],
+        '$defs': {'B': {'allOf': [{'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']}]}},
+    }
+
+    assert _JsonSchemaTestData(schema).generate() == {'v': {'x': 'a'}}
+
+
+def test_json_schema_test_data_cyclic_one_of_terminates() -> None:
+    """A required property whose `oneOf` member `$ref`s the definition being generated stops at the cycle."""
+    schema = {
+        '$ref': '#/$defs/D',
+        '$defs': {
+            'D': {
+                'type': 'object',
+                'properties': {'p': {'oneOf': [{'$ref': '#/$defs/D'}], 'required': ['x']}},
+                'required': ['p'],
+            }
+        },
+    }
+
+    assert _JsonSchemaTestData(schema).generate() == {'p': 'a'}
+
+
 def test_list_form_items_tool_args() -> None:
     """A tool schema spelling a tuple as a draft-7 `items` list gets one generated value per element, up to `maxItems`.
 
