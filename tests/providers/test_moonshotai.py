@@ -240,27 +240,36 @@ async def test_moonshotai_thinking_request_fields(
 
 
 @pytest.mark.parametrize(
-    ('model_name', 'expected_sampling'),
+    ('model_name', 'extra_body', 'expected_sampling'),
     [
         # Kimi K3 fixes `temperature` at 1.0 and `top_p` at 0.95 and rejects any other value (Moonshot's model
         # parameter reference), so the direct provider's profile declares both unsupported and the drop path omits
         # them. The drop is silent: both are tuning knobs, not guarantees.
-        pytest.param('kimi-k3', {}, id='k3'),
-        pytest.param('kimi-k3.1-pro', {}, id='k3.1-pro'),
+        pytest.param('kimi-k3', None, {}, id='k3'),
+        pytest.param('kimi-k3.1-pro', None, {}, id='k3.1-pro'),
+        # The drop reads `ModelSettings` keys only, so a value the caller put in `extra_body` is still sent.
+        pytest.param('kimi-k3', {'temperature': 0.5}, {'temperature': 0.5}, id='k3-extra-body'),
         # The declaration is K3-scoped: a non-K3 Moonshot model keeps receiving both.
-        pytest.param('kimi-k2.5', {'temperature': 0.2, 'top_p': 0.9}, id='k2.5'),
+        pytest.param('kimi-k2.5', None, {'temperature': 0.2, 'top_p': 0.9}, id='k2.5'),
     ],
 )
 async def test_moonshotai_k3_drops_fixed_sampling_params(
-    allow_model_requests: None, model_name: str, expected_sampling: dict[str, float]
+    allow_model_requests: None,
+    model_name: str,
+    extra_body: dict[str, float] | None,
+    expected_sampling: dict[str, float],
 ):
-    """Mocked transport, not VCR: there is no Moonshot API key to record with. Dropping the fixed sampling params
-    must not reach the caller's mapping, which may serve other models."""
+    """Mocked transport, not VCR: the claim is about the outbound body the request builds, which our cassette
+    matchers don't compare, so a replayed recording would stay green if the fields came back. Dropping the fixed
+    sampling params must not reach the caller's mapping, which may serve other models."""
     settings: ModelSettings = {'temperature': 0.2, 'top_p': 0.9}
+    if extra_body is not None:
+        settings['extra_body'] = extra_body
+    caller_settings = dict(settings)
 
     with warnings.catch_warnings():
         warnings.simplefilter('error', UnsupportedSettingWarning)
         body = await _request_body(model_name, settings)
 
     assert {key: body[key] for key in ('temperature', 'top_p') if key in body} == expected_sampling
-    assert settings == {'temperature': 0.2, 'top_p': 0.9}
+    assert settings == caller_settings

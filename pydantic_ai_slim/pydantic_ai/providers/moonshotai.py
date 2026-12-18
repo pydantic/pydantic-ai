@@ -95,16 +95,10 @@ class MoonshotAIProvider(_OpenAISDKProvider):
             ),
         )
         if model_name.lower().startswith('kimi-k3'):
-            # Moonshot's Model Parameter Reference fixes `temperature` at 1.0 and `top_p` at 0.95 for the K3 series
-            # and says passing any other value returns an error, so do not pass it explicitly
-            # (https://platform.kimi.ai/docs/api/models-overview). Documented by Moonshot; the outgoing fields were
-            # reproduced in https://github.com/pydantic/pydantic-ai/issues/15930, but the rejection wasn't observed
-            # live. The drop is declared here, not in `moonshotai_model_profile`, because that family profile is also
-            # routed through OpenRouter, Heroku, Bedrock and other gateways whose parameter handling hasn't been
-            # verified. `n` has no `ModelSettings` field (the chat path forwards it only via `extra_body`), and
-            # `presence_penalty`/`frequency_penalty` are left out to stay within #15930's reproduced
-            # `temperature`/`top_p` scope without live API verification; logprobs are documented supported, so
-            # `SAMPLING_PARAMS` is not reused.
+            # Moonshot fixes `temperature` at 1.0 and `top_p` at 0.95 for the K3 series and returns an error for any
+            # other value (https://platform.kimi.ai/docs/api/models-overview). Declared here, not in
+            # `moonshotai_model_profile`: that family profile is also routed through gateways whose parameter
+            # handling hasn't been verified.
             reasoning_profile['openai_unsupported_model_settings'] = ('temperature', 'top_p')
         if thinking_false_body is not None:
             reasoning_profile['openai_chat_thinking_false_body'] = thinking_false_body
