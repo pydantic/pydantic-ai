@@ -674,6 +674,7 @@ A definition file at `'user'` authority, such as one in the user's own workspace
 - Its name and description are listed in the parent's conversation as framed data on the user channel attributed to the user's file, rather than in the parent's instructions. The instructions' listing points at them instead.
 - Its body goes in the sub-agent's own conversation, framed the same way, rather than in the sub-agent's instructions. In a delegated run it follows the task, which arrives as the delegating agent's message; when the request holds a user prompt, it comes before that prompt.
 - Its name is only the name it's delegated by, not the `name` of the agent it builds, since tracing records an agent's `name` even without content. Telemetry records it only as content, like a created agent's.
+- It never displaces a definition at `'operator'` authority: when both define the same name, the `'operator'` one wins, whichever folder each is in, and this one is skipped with a warning.
 - Its `tools` aren't passed to the `tool_resolver`, whose toolsets are for the operator's definitions: the sub-agent has no tools of its own, and a definition that names any triggers a warning when a resolver is configured.
 
 Realtime sessions don't call `before_model_request`, so a session leaves these user-level definitions out, with a warning: its instructions and delegation tool don't mention them.
@@ -766,7 +767,7 @@ SubAgents(agent_folders='agents', tool_resolver=resolve)
 
 ### Precedence
 
-When a name appears in more than one source, the higher-precedence one wins and the others are skipped with a warning: explicit `agents` first; then, for convention discovery, the workspace's `.agents/`, `.claude/`, and `.codex/` folders in that order, or, for a path sequence, earlier folders first. A duplicate name within the explicit `agents` is an error.
+When a name appears in more than one source, the higher-precedence one wins and the others are skipped with a warning: explicit `agents` first; then, for convention discovery, the workspace's `.agents/`, `.claude/`, and `.codex/` folders in that order, or, for a path sequence, earlier folders first, except that a definition at `'operator'` authority always wins over one at `'user'`. A duplicate name within the explicit `agents` is an error.
 
 ## Notes
 
