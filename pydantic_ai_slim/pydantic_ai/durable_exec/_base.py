@@ -412,6 +412,15 @@ COMPACTED_SIZE_PATCH = 'pydantic_ai:compacted_size'
 The record changes the token estimate of a history reloaded after it, so a run recorded before it replays without one.
 """
 
+DEFERRED_WRAPPER_GATE_PATCH = 'pydantic_ai:deferred_wrapper_gate'
+"""Patch ID marking durable histories in which a deferred capability's wrapper toolset is gated on its load.
+
+A history recorded before offered the tools such a wrapper adds before the load, and applied a wrapper that only
+relocates the agent's tools (code mode, a tool bridge), so its recorded tool calls and model requests follow from
+those tools. A run recorded before replays with the wrapper applied as is. Asked once a run's capabilities are
+resolved, and only when one of them is a deferred capability that can wrap the toolset.
+"""
+
 REFUSE_OUTPUT_WHILE_PENDING_PATCH = 'pydantic_ai:refuse_output_while_pending'
 """Patch ID marking durable histories in which an output tool call is refused while work runs or content is queued.
 
