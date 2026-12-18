@@ -5,8 +5,6 @@ import warnings
 from abc import ABC
 from collections import Counter
 from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Generator, Mapping, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime
 from itertools import chain
@@ -289,24 +287,6 @@ class _LoweredInstructionSource(Generic[AgentDepsT]):
     """The deferred group holding the block back: it is stated only once that group is loaded."""
 
 
-_history_processed: ContextVar[bool] = ContextVar('pydantic_ai.capabilities.history_processed', default=False)
-"""Whether the request step's `before_model_request` phase is running after its history was already processed.
-
-Set by a step that ran `process_history` itself (a capability's own, or a container's that overrides it), so the
-default `before_model_request` of a container under it dispatches only its children's `before_model_request`, rather
-than their full steps, which would process the history a second time.
-"""
-
-
-@contextmanager
-def _history_processing(*, done: bool) -> Generator[None]:
-    token = _history_processed.set(done)
-    try:
-        yield
-    finally:
-        _history_processed.reset(token)
-
-
 @dataclass(frozen=True)
 class _StateSource(Generic[AgentDepsT]):
     """The state one capability states this request, with the authority it states it at."""
@@ -500,13 +480,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     and would only mistake for one of their own.
     """
 
-    def _needs_replay_patch(self, patch_id: str) -> bool:
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
         """Whether this run can use a declared patch. Checked before concurrent `for_run` hooks.
 
         Internal, in-tree only. The agent asks it before `for_run` to decide which declared patches to ask the engine,
         and a capability may ask it again in its own `for_run`, so both calls must give the same answer: the first
-        ask for a patch has to come at the same point on every execution. Base it on configuration, not on state
-        that changes during the run.
+        ask for a patch has to come at the same point on every execution. Base it on what stays fixed for the run,
+        like the configuration and what `ctx.durability` says the engine does, not on state that changes during it.
         """
         return True
 
@@ -1874,7 +1854,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Rewrite the message history before it's sent to the model, or return `messages` unchanged.
 
         Called inside `wrap_model_request` once per request step, before any attempt at the model call, with the
-        messages the request would send. What it returns is sent, and replaces the run's message history: later
+        persisted history plus the new request. What it returns is sent, and replaces the run's message history: later
         requests, [`all_messages()`][pydantic_ai.agent.AgentRunResult.all_messages] and the hooks after it start from
         it. Use it to filter, redact or trim the history. To change only what one request sends, use
         [`before_model_request`][pydantic_ai.capabilities.AbstractCapability.before_model_request] or
@@ -1882,9 +1862,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] implements this hook with a history processor
         function.
 
-        Each capability's `process_history` runs right before its own `before_model_request`, in capability order,
-        so it gets the messages the capabilities ahead of it left, and the capabilities after it get its result.
-        Every attempt of the step, such as each model [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] tries,
+        Every capability's `process_history` runs, in capability order, before any capability's
+        `before_model_request`, so it gets the messages the capabilities ahead of it left, and the capabilities after
+        it get its result. It never sees a message a `before_model_request` hook added for this request only, which
+        also means it can't persist one. Every attempt of the step, such as each model [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] tries,
         is sent the same processed history, and the next step processes the history again, as it then stands.
         A [realtime session](../realtime/capabilities.md#processing-seeded-history), which has no request steps, runs
         it once over the history it's seeded with, before it connects.
@@ -1896,32 +1877,52 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         step's first attempt. A compaction keeps the standing system prompt of the history it's given ahead of its
         summary, so a processor that drops or reorders the leading system prompt changes what it keeps.
 
+        While it runs for a request step, `ctx.model`, `ctx.model_settings` and the read-only
+        `ctx.model_request_parameters` describe the request as it enters the step. (When a realtime session processes
+        the history it was seeded with, `ctx.model_request_parameters` is `None` and `ctx.model_settings` holds the
+        session's [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeModelSettings].) `ctx.model` is the model the
+        run or [`get_model`][pydantic_ai.capabilities.AbstractCapability.get_model] selected for the step, or the one a
+        [`wrap_model_request`][pydantic_ai.capabilities.AbstractCapability.wrap_model_request] hook set on
+        `request_context`. It isn't a model that a later swap picks: not one a `before_model_request` hook assigns,
+        since that runs after every `process_history`, and not the model that serves an attempt, which is chosen per
+        attempt, after the step's hooks. A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is therefore
+        `ctx.model` itself, not the model it falls back to, and neither
+        [`get_wrapper_model`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_model] nor a
+        [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] to another model has been applied. Work that
+        depends on the serving model belongs in
+        [`prepare_model_request`][pydantic_ai.capabilities.AbstractCapability.prepare_model_request].
+
         Return new message and part objects for what you change, for instance with `dataclasses.replace`, rather than
         mutating the ones the history holds. Under durable execution this runs in workflow code, like
         `before_model_request`, so it runs again on replay and has to be deterministic. For I/O, such as a model
         that summarizes, decorate the hook itself with
         [`durable_operation`][pydantic_ai.capabilities.durable_operation], which makes it one durable unit per step,
-        or call a `durable_operation` from it.
+        or call a `durable_operation` from it. A decorated hook's `ctx` is the one the unit gets: an engine that
+        serializes the run context into the unit, such as Temporal, carries neither `ctx.model_settings` nor
+        `ctx.model_request_parameters`, and reading them raises a [`UserError`][pydantic_ai.exceptions.UserError].
+        To use them there, read them in an undecorated hook and pass what the work needs to a `durable_operation`
+        it calls.
         """
         return messages
 
-    async def _before_model_request_step(
+    async def _process_history_step(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        """This capability's part of a request step's before-chain: `process_history`, then `before_model_request`.
+        """This capability's part of a request step's history pass: `process_history` and its write-back.
 
         The processed history is what the request sends, and is written back to the run's history before the next
-        hook runs, so the attempts and their compaction see it. Containers run their children's steps in order.
+        capability's `process_history` runs, so the attempts and their compaction see it. Containers run their
+        children's steps in order. The `before_model_request` pass follows once every capability has processed the
+        history.
         """
-        if self._has_process_history:
-            previous = request_context.messages
-            messages = await _process_history_held(self, ctx, list(previous))
-            request_context.messages = messages.copy()
-            ctx.messages[:] = messages
-            # This capability's own `before_model_request` may still append to history the deprecated way.
-            keep_mirroring(previous, request_context)
-        with _history_processing(done=True):
-            return await self.before_model_request(ctx, request_context)
+        # Containers and wrappers only reach here for a capability that has its own `process_history`.
+        previous = request_context.messages
+        messages = await _process_history_held(self, ctx, list(previous))
+        request_context.messages = messages.copy()
+        ctx.messages[:] = messages
+        # A `before_model_request` may still append to history the deprecated way.
+        keep_mirroring(previous, request_context)
+        return request_context
 
     async def before_model_request(
         self,
@@ -1932,8 +1933,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Can modify the model, request-only messages, settings, and parameters. Persistent history
         changes must be made through [`RunContext.messages`][pydantic_ai.tools.RunContext.messages], or by
-        [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history], which runs right before
-        this hook.
+        [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history], which runs for every
+        capability before this hook runs for any.
         [`model_request_parameters.instruction_parts`][pydantic_ai.models.ModelRequestParameters.instruction_parts]
         is the source of truth for instructions: rewriting them changes what the model receives.
 
