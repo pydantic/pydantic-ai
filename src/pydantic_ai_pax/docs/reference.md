@@ -4212,8 +4212,10 @@ for the lock, so it can delay a tool result or a cancel by up to 30 seconds; one
 still locked out then is skipped instead of failing the turn. Resume then uses an
 earlier checkpoint, and a tool whose completion was skipped is listed under
 unknown effects. Saving the conversation waits up to 30 seconds too. If it is
-still locked out when a turn ends, the turn still finishes, and Pax saves it with
-your next prompt, before switching conversations, or when the session closes.
+locked out as a turn starts, Pax tries twice more before the turn fails, so the
+prompt can wait up to 90 seconds before it runs. If it is still locked out when
+a turn ends, the turn still finishes, and Pax saves it with your next prompt,
+before switching conversations, or when the session closes.
 A [sandbox](#sandboxes-workspace) run reads its saved trust there too, and stops
 if it is still locked out.
 

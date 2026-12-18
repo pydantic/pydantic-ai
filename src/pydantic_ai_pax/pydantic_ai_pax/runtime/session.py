@@ -286,6 +286,10 @@ class SessionStepStore(SqliteStepStore):
         await _unless_locked('tool effect', super().record_tool_effect(record))
 
 
+_RUNNING_SAVE_ATTEMPTS = 3
+"""How many times a turn tries to save its running head, each waiting out the store's busy timeout, before it fails."""
+
+
 async def _unless_locked(
     kind: Literal['run', 'step event', 'step checkpoint', 'tool effect'], write: Awaitable[None]
 ) -> None:
@@ -2836,12 +2840,31 @@ class Session(Generic[DepsT, OutputT]):
         if self.summary.revision == 0:
             candidate = replace(candidate, title=_first_title(text))
         accepted: list[ModelMessage] = [*previous, *submitted]
-        self.summary = await self.conversations.save(
-            summary=await self._with_checkout(replace(candidate, outcome='running')), messages=accepted
+        self.summary = await self._save_running_head(
+            await self._with_checkout(replace(candidate, outcome='running')), accepted
         )
         # `accepted` holds every earlier turn, one left unsaved by a locked database included.
         self._unsaved_turn = False
         self._messages = accepted
+
+    async def _save_running_head(
+        self, summary: ConversationSummary, messages: Sequence[ModelMessage]
+    ) -> ConversationSummary:
+        """Save the running head, trying again while other Pax sessions keep `sessions.db` locked past the busy timeout.
+
+        Nothing has run yet, so waiting longer costs only time, while failing leaves the prompt unrun.
+        The head marks the conversation busy, so a turn never runs without it.
+        """
+        assert self.conversations is not None
+        for _ in range(_RUNNING_SAVE_ATTEMPTS - 1):
+            try:
+                return await self.conversations.save(summary=summary, messages=messages)
+            except sqlite3.OperationalError as exc:
+                if not is_lock_error(exc):
+                    raise
+                # Below `WARNING`, so `logging` does not print it over the live display.
+                logging.getLogger(__name__).info('Could not save the running turn yet; trying again: %s', exc)
+        return await self.conversations.save(summary=summary, messages=messages)
 
     async def prompt(
         self,
