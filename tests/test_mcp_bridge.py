@@ -36,7 +36,15 @@ from pydantic_ai.capabilities import (
     WrapToolExecuteHandler,
 )
 from pydantic_ai.durable_exec import durable_unit_scope
-from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    ModelRetry,
+    ToolFailed,
+    ToolRetryError,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
@@ -56,7 +64,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolUIVisibility
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 
@@ -278,10 +286,17 @@ async def test_every_adapter_sends_the_catalog_on_the_user_channel(case: MapperC
             '`args_json` is nested more than 64 levels deep.',
             id='deep',
         ),
+        ('add', '{}', "The arguments for 'add' don't fit its input schema: 'a' is a required property"),
+        (
+            'add',
+            '{"a": "not-an-int", "b": 2}',
+            "The arguments for 'add' don't fit its input schema: 'not-an-int' is not of type 'integer'",
+        ),
     ],
 )
-@pytest.mark.parametrize('wildcard', [False, True])
-async def test_a_bad_bridge_call_asks_the_model_to_retry(tool_name: str, args_json: str, error: str, wildcard: bool):
+@pytest.mark.parametrize('approval', ['none', 'every-tool', 'tool'])
+async def test_a_bad_bridge_call_asks_the_model_to_retry(tool_name: str, args_json: str, error: str, approval: str):
+    """An invalid call is retried before any approval is asked, by a rule matching every tool or by the tool's own."""
     server = FastMCP('docs')
     executed: list[bool] = []
 
@@ -293,7 +308,11 @@ async def test_a_bad_bridge_call_asks_the_model_to_retry(tool_name: str, args_js
     agent = scripted_agent(server, bridge_call(tool_name, args_json), received=Received(), lowered=True)
     result = await agent.run(
         'hi',
-        capabilities=[Permissions(rules=[PermissionRule('ask')])] if wildcard else [],
+        capabilities={
+            'none': [],
+            'every-tool': [Permissions(rules=[PermissionRule('ask')])],
+            'tool': [PrepareTools(mark_add_as_needing_approval)],
+        }[approval],
         output_type=[str, DeferredToolRequests],
     )
     assert result.output == 'Done.'
@@ -704,8 +723,11 @@ class DoubleA(AbstractCapability[None]):
         return {**args, 'a': args['a'] * 10} if call.tool_name == 'add' else args
 
 
-async def test_a_deferred_bridge_call_presents_the_validated_arguments():
-    agent, _ = bridged_run(DoubleA(), PrepareTools(mark_add_as_needing_approval))
+@pytest.mark.parametrize('every_tool', [False, True], ids=['tool', 'every-tool'])
+async def test_a_deferred_bridge_call_presents_the_validated_arguments(every_tool: bool):
+    """With the server tool's approval, or with a rule matching every tool that defers the bridge call first."""
+    approval = Permissions(rules=[PermissionRule('ask')]) if every_tool else PrepareTools(mark_add_as_needing_approval)
+    agent, _ = bridged_run(DoubleA(), approval)
     pending = await agent.run('hi', output_type=[str, DeferredToolRequests])
     requests = pending.output
     assert isinstance(requests, DeferredToolRequests)
@@ -716,6 +738,149 @@ async def test_a_deferred_bridge_call_presents_the_validated_arguments():
         message_history=pending.all_messages(), deferred_tool_results=requests.build_results(approve_all=True)
     )
     assert [part.content for part in tool_returns(resumed.all_messages())] == [12]
+
+
+@dataclass
+class RejectA(AbstractCapability[None]):
+    """Rejects the server tool's arguments in a validation hook."""
+
+    async def after_tool_validate(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        if call.tool_name == 'add':
+            raise ModelRetry('`a` must be even.')
+        return args
+
+
+async def test_a_hook_rejection_is_retried_before_a_rule_for_every_tool_asks():
+    agent, received = bridged_run(RejectA(), Permissions(rules=[PermissionRule('ask')]))
+    result = await agent.run('hi', output_type=[str, DeferredToolRequests])
+    assert result.output == 'Done.'
+    retries = [
+        (part.tool_name, str(part.content))
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+    ]
+    assert [(name, content[: len('`a` must be even.')]) for name, content in retries] == [
+        ('call_mcp_46b42b42_tool', '`a` must be even.')
+    ]
+    assert len(received.messages) == 2
+
+
+@pytest.mark.parametrize('every_tool', [False, True], ids=['tool', 'every-tool'])
+async def test_an_inline_handler_is_asked_about_the_server_call(every_tool: bool):
+    asked: list[tuple[str, object, object]] = []
+
+    def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        asked.extend(
+            (call.tool_name, call.args, requests.validated_args[call.tool_call_id]) for call in requests.approvals
+        )
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    approval = Permissions(rules=[PermissionRule('ask')]) if every_tool else PrepareTools(mark_add_as_needing_approval)
+    agent, _ = bridged_run(DoubleA(), approval, HandleDeferredToolCalls(handler))
+    result = await agent.run('hi')
+    assert asked == [('add', {'a': 1, 'b': 2}, {'a': 10, 'b': 2})]
+    assert [part.content for part in tool_returns(result.all_messages())] == [12]
+
+
+@dataclass
+class AskBridge(AbstractCapability[None]):
+    """Asks about every bridge call, from a validation hook or before it runs, as a rule for every tool can."""
+
+    stage: str = 'execute'
+
+    def _ask(self, ctx: RunContext[None], call: ToolCallPart) -> None:
+        if call.tool_name.startswith('call_mcp_') and not ctx.tool_call_approved:
+            raise ApprovalRequired()
+
+    async def after_tool_validate(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        if self.stage == 'validate':
+            self._ask(ctx, call)
+        return args
+
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        if self.stage == 'execute':
+            self._ask(ctx, call)
+        return args
+
+
+@pytest.mark.parametrize('stage', ['validate', 'execute'])
+@pytest.mark.parametrize('rejected', [False, True], ids=['valid', 'rejected'])
+async def test_a_bridge_call_deferred_before_it_runs_is_validated_as_the_server_call(stage: str, rejected: bool):
+    """A deferral of the bridge call itself asks about the server tool's validated arguments, or retries first."""
+    agent, _ = bridged_run(RejectA() if rejected else DoubleA(), AskBridge(stage))
+    result = await agent.run('hi', output_type=[str, DeferredToolRequests])
+    if rejected:
+        assert result.output == 'Done.'
+        assert [part.outcome for part in tool_returns(result.all_messages())] == ['retried']
+    else:
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [(call.tool_name, call.args) for call in result.output.approvals] == [('add', {'a': 1, 'b': 2})]
+        assert result.output.validated_args == {'call': {'a': 10, 'b': 2}}
+
+
+@pytest.mark.parametrize('stage', ['validate', 'execute'])
+@pytest.mark.parametrize('wrap', [True, False])
+async def test_a_bridge_call_made_through_handle_call_is_asked_about_as_the_server_call(stage: str, wrap: bool):
+    """Code that runs a bridge call through the tool manager, as a sandbox does, gets the same projected request."""
+    asked: list[tuple[str, object, object]] = []
+    errors: list[str] = []
+
+    def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        asked.extend(
+            (call.tool_name, call.args, requests.validated_args[call.tool_call_id]) for call in requests.approvals
+        )
+        return requests.build_results(approve_all=True)
+
+    async def relay(ctx: RunContext[None], a: int) -> object:
+        """Add through the bridge."""
+        assert ctx.tool_manager is not None
+        args_json = json.dumps({'a': a, 'b': 2})
+        call = ToolCallPart(
+            'call_mcp_46b42b42_tool', {'tool_name': 'add', 'args_json': args_json}, tool_call_id='inner'
+        )
+        try:
+            return await ctx.tool_manager.handle_call(call, wrap_validation_errors=wrap)
+        except (ModelRetry, ToolRetryError) as e:
+            errors.append(type(e).__name__)
+            return 'rejected'
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('relay', {'a': 3 if wrap else 1}, tool_call_id='call')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    capability = MCP(local=docs_server(), id='docs').with_authority('none')
+    hook = DoubleA() if wrap else RejectA()
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        tools=[relay],
+        capabilities=[capability, hook, AskBridge(stage), HandleDeferredToolCalls(handler)],
+    )
+    result = await agent.run('hi')
+    if wrap:
+        assert asked == [('add', {'a': 3, 'b': 2}, {'a': 30, 'b': 2})]
+        assert [part.content for part in tool_returns(result.all_messages())] == [32]
+    else:
+        assert asked == []
+        assert errors == ['ModelRetry']
+
+
+async def test_a_bound_approval_cannot_override_the_arguments():
+    agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval))
+    pending = await agent.run('hi', output_type=[str, DeferredToolRequests])
+    assert isinstance(pending.output, DeferredToolRequests)
+    results = pending.output.build_results(approvals={'call': ToolApproved(override_args={'a': 10, 'b': 2})})
+    with pytest.raises(UserError, match='Approval does not match'):
+        await agent.run(message_history=pending.all_messages(), deferred_tool_results=results)
 
 
 async def test_a_callable_local_tool_runs_through_the_bridge():
