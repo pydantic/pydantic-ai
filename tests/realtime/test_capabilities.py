@@ -45,6 +45,7 @@ from pydantic_ai.capabilities import (
     WebSearch,
     WrapperCapability,
 )
+from pydantic_ai.capabilities._deferred_capability_loader import LOWERED_CATALOG_ENTRIES_LINE
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     AgentNode,
@@ -523,6 +524,44 @@ async def test_deferred_instruction_capability_loads_through_the_tool() -> None:
     assert isinstance(result_part, ToolReturnPart)
     assert result_part.tool_name == 'load_capability'
     assert 'Speak like a pirate at all times.' in str(result_part.content)
+
+
+async def test_lowered_deferred_capability_is_left_out_of_the_catalog_but_loads_by_id() -> None:
+    """A deferred capability below operator authority isn't in a session's catalog, and still loads by its id.
+
+    A session has no channel for its catalog entry as data, so the model only learns the id elsewhere.
+    """
+
+    class Pirate(AbstractCapability[None]):
+        id = 'pirate'
+        defer_loading = True
+        authority = 'none'
+
+        def get_description(self) -> str:
+            return 'Talk like a pirate.'
+
+        def get_instructions(self) -> str | None:
+            return 'Speak like a pirate at all times.'
+
+    agent = Agent()
+    model = _RecordingModel(
+        connection_events=[
+            ToolCall(tool_call_id='tc_1', tool_name='load_capability', args='{"id": "pirate"}'),
+            ResponseDone(),
+        ],
+    )
+    events = await _drain(agent, model, capabilities=[Pirate()])
+
+    assert model.instructions is not None
+    assert 'pirate' not in model.instructions
+    assert 'Talk like a pirate.' not in model.instructions
+    # Nor does the catalog point the model at entries stated as data, which a session doesn't send.
+    assert LOWERED_CATALOG_ENTRIES_LINE not in model.instructions
+    assert model.tools is not None
+    assert any(tool.name == 'load_capability' for tool in model.tools)
+    result_event = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+    assert isinstance(result_event.part, ToolReturnPart)
+    assert "Capability 'pirate' loaded." in str(result_event.part.content)
 
 
 async def test_load_capability_from_tool_is_rejected_in_a_session() -> None:
