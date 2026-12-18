@@ -1289,8 +1289,19 @@ def test_inline_defs_dangling_ref_raises(ref: str):
 
 
 @pytest.mark.parametrize('name', ['10%Cash', '50%off', 'a%20b'])
-@pytest.mark.parametrize('keyword', ['properties', 'not'])
-def test_inline_defs_resolves_a_name_with_percent_as_written(name: str, keyword: str):
+@pytest.mark.parametrize(
+    'keyword,expected',
+    [
+        ('properties', snapshot({'type': 'object', 'properties': {'a': {'const': 'x'}}, 'required': ['a']})),
+        (
+            'not',
+            snapshot(
+                {'type': 'object', 'properties': {'a': {'type': 'string', 'not': {'const': 'x'}}}, 'required': ['a']}
+            ),
+        ),
+    ],
+)
+def test_inline_defs_resolves_a_name_with_percent_as_written(name: str, keyword: str, expected: JsonSchema):
     """A `$defs` name that holds a `%` is matched as written, as providers match it, also under a keyword the walk skips.
 
     `10%Cash` is no valid escape and `a%20b` is one for `a b`: the name as written is looked up first, so both resolve.
@@ -1307,8 +1318,7 @@ def test_inline_defs_resolves_a_name_with_percent_as_written(name: str, keyword:
 
     result = InlineDefsJsonSchemaTransformer(schema).walk()
 
-    expected_field = {'const': 'x'} if keyword == 'properties' else {'type': 'string', 'not': {'const': 'x'}}
-    assert result == {'type': 'object', 'properties': {'a': expected_field}, 'required': ['a']}
+    assert result == expected
 
 
 def test_inline_defs_unwalked_ref_to_literal_percent_name_beside_recursive_def():
@@ -1332,19 +1342,21 @@ def test_inline_defs_unwalked_ref_to_literal_percent_name_beside_recursive_def()
 
     result = InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
 
-    assert result == {
-        '$defs': {
-            'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
-            'root': {
-                'type': 'object',
-                'properties': {
-                    'x': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
-                    'y': {'not': {'type': 'string'}},
+    assert result == snapshot(
+        {
+            '$defs': {
+                'aAb': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+                'root': {
+                    'type': 'object',
+                    'properties': {
+                        'x': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/aAb'}}},
+                        'y': {'not': {'type': 'string'}},
+                    },
                 },
             },
-        },
-        '$ref': '#/$defs/root',
-    }
+            '$ref': '#/$defs/root',
+        }
+    )
 
 
 def test_inline_defs_unwalked_nested_pointer_is_not_a_definition_name():
@@ -1366,10 +1378,9 @@ def test_inline_defs_unwalked_nested_pointer_is_not_a_definition_name():
         },
     }
 
-    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == {
-        'type': 'object',
-        'properties': {'x': {'type': 'object'}, 'y': {'not': {'type': 'integer'}}},
-    }
+    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == snapshot(
+        {'type': 'object', 'properties': {'x': {'type': 'object'}, 'y': {'not': {'type': 'integer'}}}}
+    )
 
 
 def test_inline_defs_percent_ref_with_invalid_utf8_bytes_names_no_definition():
@@ -1398,12 +1409,14 @@ def test_inline_defs_resolves_percent_encoded_array_index():
         'x': [{'const': 'ok'}],
     }
 
-    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == {
-        'type': 'object',
-        'properties': {'value': {'const': 'ok'}},
-        'required': ['value'],
-        'x': [{'const': 'ok'}],
-    }
+    assert InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk() == snapshot(
+        {
+            'type': 'object',
+            'properties': {'value': {'const': 'ok'}},
+            'required': ['value'],
+            'x': [{'const': 'ok'}],
+        }
+    )
 
     schema['properties'] = {'value': {'$ref': '#/x/%30%30'}}
     with pytest.raises(UserError, match=r'^Could not find \$ref definition for #/x/%30%30$'):

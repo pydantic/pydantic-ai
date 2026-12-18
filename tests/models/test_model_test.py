@@ -807,6 +807,8 @@ def test_json_schema_test_data_self_referencing_all_of_terminates(ref: str) -> N
     Spelled percent-encoded, the `$ref` did not resolve and generation proceeded as if the `allOf` member were
     absent; spelled as written it recursed without bound. Generation resolves the `$ref` in both spellings and
     stops where it would enter the same definition again.
+
+    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
     """
     schema = {
         'type': 'object',
@@ -830,6 +832,8 @@ def test_json_schema_test_data_all_of_reuse_is_not_recursion() -> None:
     Merging a definition's keywords into the root is not generating that definition as a value, so a property
     whose `$ref` (or own `allOf`) points at the same definition generates it once, as generation did before
     the cycle bound.
+
+    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
     """
     schema = {
         'type': 'object',
@@ -856,6 +860,8 @@ def test_json_schema_test_data_all_of_cycle_through_items_terminates() -> None:
 
     The cycle reaches the same `items` schema again through a non-property keyword, which no inherited
     property tracks, so generation stops where it would re-enter that schema.
+
+    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
     """
     schema = {
         'type': 'object',
@@ -874,7 +880,10 @@ def test_json_schema_test_data_all_of_cycle_through_items_terminates() -> None:
 
 
 def test_json_schema_test_data_nested_all_of_in_referenced_definition() -> None:
-    """An `allOf` member that is a `$ref` to a definition with its own `allOf` merges the nested members too."""
+    """An `allOf` member that is a `$ref` to a definition with its own `allOf` merges the nested members too.
+
+    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
+    """
     schema = {
         'type': 'object',
         'properties': {'v': {'allOf': [{'$ref': '#/$defs/B'}]}},
@@ -886,7 +895,10 @@ def test_json_schema_test_data_nested_all_of_in_referenced_definition() -> None:
 
 
 def test_json_schema_test_data_cyclic_one_of_terminates() -> None:
-    """A required property whose `oneOf` member `$ref`s the definition being generated stops at the cycle."""
+    """A required property whose `oneOf` member `$ref`s the definition being generated stops at the cycle.
+
+    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
+    """
     schema = {
         '$ref': '#/$defs/D',
         '$defs': {

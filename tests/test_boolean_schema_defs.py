@@ -16,6 +16,8 @@ from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 from pydantic_ai.profiles.qwen import qwen_model_profile
 from pydantic_ai.tools import ToolDefinition
 
+from ._inline_snapshot import snapshot
+
 
 @pytest.mark.parametrize('transformer', [InlineDefsJsonSchemaTransformer, GoogleOpenAPISchemaTransformer])
 @pytest.mark.parametrize('definition', [True, False])
@@ -182,7 +184,9 @@ def test_openai_root_ref_outside_defs_is_not_a_definition_name(strict: bool | No
     schema: JsonSchema = {'$ref': '#/%24defs/R', '$defs': {'R': True, '#/$defs/R': False}}
     original = deepcopy(schema)
 
-    assert OpenAIJsonSchemaTransformer(schema, strict=strict).walk() == {'$defs': {'R': True, '#/$defs/R': False}}
+    assert OpenAIJsonSchemaTransformer(schema, strict=strict).walk() == snapshot(
+        {'$defs': {'R': True, '#/$defs/R': False}}
+    )
     assert schema == original
 
 
