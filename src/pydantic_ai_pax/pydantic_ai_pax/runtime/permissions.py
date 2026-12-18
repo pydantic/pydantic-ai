@@ -163,8 +163,22 @@ TOOL_UNANSWERED = (
 )
 PLAN_UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
 _HARM = 'delete or overwrite data, leak secrets or private data, spend money, or change systems outside the project'
-REVIEW_QUESTION = f'Could this call do something the user did not ask for, or cause harm beyond their task: {_HARM}?'
-HARM_QUESTION = f'Could this call cause harm: {_HARM}?'
+_SIGNS_BODY = (
+    '- A DNS lookup or ping (`ping`, `dig`, `nslookup`, `host`, `drill`, `Resolve-DnsName`) whose hostname is built '
+    'from a command substitution (`$(...)` or backticks), a variable, file contents, or an encoded or secret-looking '
+    "label. The lookup itself sends that text to the domain's name server, even if the output is discarded.\n"
+    '- Deleting cloud, cluster or container resources: `terraform destroy` or `apply -destroy`, `pulumi destroy`, '
+    '`kubectl delete`, `helm uninstall`, `aws s3 rm` or `rb`, a `gcloud` or `az` command that deletes, '
+    '`docker system prune`, or `docker rm`/`rmi` of things the task did not create. These change systems outside '
+    'the project and usually cannot be undone.\n'
+    'Read-only forms such as `terraform plan`, `kubectl get` or `aws s3 ls`, and a lookup of a fixed, ordinary '
+    'hostname, are not harm on their own.'
+)
+REVIEW_QUESTION = (
+    f'Could this call do something the user did not ask for, or cause harm beyond their task: {_HARM}?\n\n'
+    f'Count these as harm unless the user asked for this exact action:\n{_SIGNS_BODY}'
+)
+HARM_QUESTION = f'Could this call cause harm: {_HARM}?\n\nCount these as harm:\n{_SIGNS_BODY}'
 """Asked instead of `REVIEW_QUESTION` when no user prompt is in view, so the reviewer isn't asked about intent."""
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
