@@ -8,8 +8,8 @@ import re
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
-from dataclasses import KW_ONLY, dataclass, field
-from itertools import count, takewhile
+from dataclasses import KW_ONLY, dataclass, field, replace
+from itertools import takewhile
 from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeGuard
 
 from pydantic_ai import Agent
@@ -989,20 +989,22 @@ def _opening_compaction(window: Sequence[ModelMessage]) -> CompactionPart | None
 
 def _recent_texts(messages: Sequence[ModelMessage], max_messages: int) -> str:
     """The recent user and assistant texts, each in an element with its role, as `render_history_as_data` renders them."""
-    # The renderer calls include once per part in order. A reused part can occur on both sides of the cut.
-    parts = (part for message in messages for part in message.parts)
+    # Select by position, not identity: a reused part can occur on both sides of the cut. The selected parts are kept in
+    # their messages, so each keeps its step, and the renderer is handed only those.
     eligible = [
-        index
-        for index, part in enumerate(parts)
+        (message_index, part_index)
+        for message_index, message in enumerate(messages)
+        for part_index, part in enumerate(message.parts)
         if (isinstance(part, UserPromptPart) and not _is_reminder_data(part) and user_prompt_text(part))
         or (isinstance(part, TextPart) and part.content)
         or (is_parent_message(part) and part.content)
     ]
     recent = set(eligible[-max_messages:])
-    positions = count()
-    return render_relabeled_history_as_data(
-        messages, tag=_MESSAGE, include=lambda _: next(positions) in recent, describe=describe_harness_data
-    )
+    selected = [
+        replace(message, parts=[part for index, part in enumerate(message.parts) if (message_index, index) in recent])
+        for message_index, message in enumerate(messages)
+    ]
+    return render_relabeled_history_as_data(selected, tag=_MESSAGE, describe=describe_harness_data)
 
 
 _GOAL = register_tag('reminder_goal')
