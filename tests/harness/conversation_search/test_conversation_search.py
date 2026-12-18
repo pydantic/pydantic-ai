@@ -15,7 +15,9 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
+import anyio.lowlevel
 import pytest
 from inline_snapshot import snapshot
 from pydantic_core import ErrorDetails
@@ -63,6 +65,7 @@ from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, summar
 from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
     ConversationSearchToolset,
+    HistoryMatch,
     HistorySource,
     SearchableHistorySource,
     SearchScope,
@@ -70,6 +73,7 @@ from pydantic_ai_harness.conversation_search import (
     SnapshotHistorySource,
     SnapshotStore,
     SqliteIndexedHistorySource,
+    _toolset as conversation_search_toolset,
 )
 from pydantic_ai_harness.conversation_search._source import message_hash
 from pydantic_ai_harness.step_persistence import (
@@ -86,6 +90,7 @@ from pydantic_ai_harness.system_reminders import ReminderPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.conftest import legacy_retry_prompt_part
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness._recording_durability import RecordingDurability
 from tests.harness.compaction._compact import CompactPastMessages
 
 
@@ -1560,8 +1565,166 @@ def _tool_returns(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
+def _search_mango(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'mango'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def _search_results(durability: RecordingDurability) -> list[object]:
+    """The value the engine journaled for each `search` operation, without its usage delta."""
+    values: list[object] = []
+    for name, result in durability.results:
+        if name.endswith('__capability__conversation_search.search'):
+            assert isinstance(result, dict)
+            values.append(cast(dict[str, object], result)['value'])
+    return values
+
+
+class _YieldingSource(_StubSource):
+    """A `_StubSource` that yields to the event loop on each read, as a real store's thread call does."""
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        await anyio.lowlevel.checkpoint()
+        return await super().run_history(run_id=run_id)
+
+
 class TestSearchBounds:
     """Ranking runs on the event loop, so the query and the scanned corpus are both bounded."""
+
+    async def test_a_search_past_its_deadline_stops_without_reading_as_a_miss(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A search that runs out of time returns a result instead of hanging, and says it isn't a miss."""
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        assert await _search(source, 'mango') == snapshot(
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            "The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+
+    async def test_a_run_search_past_its_deadline_does_not_suggest_narrowing_to_a_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A search already narrowed to one run is told that run is too large, not to pass `run_id` again."""
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        assert await _search(source, 'mango', run_id='r1') == snapshot(
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            "This run's history is too large to search in full."
+        )
+
+    async def test_a_searchable_source_past_its_deadline_says_the_search_did_not_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When a searchable source's own search runs out of time, the corpus size isn't the reason given."""
+
+        class _YieldingIndex:
+            async def search(
+                self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+            ) -> list[HistoryMatch]:
+                await anyio.lowlevel.checkpoint()
+                return []  # pragma: no cover
+
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        assert await _search(_YieldingIndex(), 'mango', max_scanned_messages=2_000) == snapshot(
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            'The history search did not answer in time.'
+        )
+
+    async def test_a_search_after_one_that_stopped_finds_its_matches(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        toolset: ConversationSearchToolset[None] = ConversationSearchToolset(
+            source, tool_id='conversation-search', max_matches=10, context_lines=5, scope='all'
+        )
+        with monkeypatch.context() as patched:
+            patched.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+            stopped = await toolset.search_conversation_history(_run_context(), 'mango')
+        assert stopped.startswith('The search stopped after 0 seconds')
+        rendered = await toolset.search_conversation_history(_run_context(), 'mango')
+        assert 'mango answer' in rendered
+
+    async def test_a_source_error_is_not_reported_as_a_stopped_search(self) -> None:
+        class _FailingSource(_StubSource):
+            async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+                raise RuntimeError('store unavailable')
+
+        with pytest.raises(RuntimeError, match='store unavailable'):
+            await _search(_FailingSource({'r1': []}), 'mango')
+
+    async def test_a_search_cancelled_from_outside_is_not_reported_as_stopped(self) -> None:
+        """Only the search's own deadline turns into a result; a caller's cancellation still cancels."""
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        returned: str | None = None
+        with anyio.move_on_after(0) as outer:
+            returned = await _search(source, 'mango')
+        assert outer.cancelled_caught
+        assert returned is None
+
+    async def test_a_durable_search_past_its_deadline_journals_the_stopped_result(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """On an engine that runs tools inline, the deadline runs inside the `search` operation, which records it."""
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        agent: Agent[None, str] = Agent(
+            FunctionModel(_search_mango),
+            name='searcher',
+            capabilities=[ConversationSearch(source, scope='all'), RecordingDurability()],
+        )
+
+        result = await agent.run('find it')
+
+        stopped = (
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            "The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+        assert _tool_returns(result.all_messages()) == [stopped]
+        bound = RecordingDurability.from_agent(agent)
+        assert bound is not None
+        assert _search_results(bound) == [stopped]
+
+    async def test_a_replayed_stopped_search_returns_the_journaled_result(self) -> None:
+        """Replay returns what the recorded model request saw, even though the source would now answer at once."""
+
+        class _UnreadableSource(_StubSource):
+            async def list_runs(self) -> list[RunRecord]:
+                raise AssertionError('a replayed search must not read the store')  # pragma: no cover
+
+        stopped = (
+            'The search stopped after 60 seconds without finishing, so this is not evidence that nothing matches. '
+            "The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+        agent: Agent[None, str] = Agent(
+            FunctionModel(_search_mango),
+            name='searcher',
+            capabilities=[
+                ConversationSearch(_UnreadableSource({'r1': [_user('mango answer')]}), scope='all'),
+                RecordingDurability(
+                    journal={'searcher__capability__conversation_search.search': {'value': stopped, 'usage_delta': {}}}
+                ),
+            ],
+        )
+
+        result = await agent.run('find it')
+
+        assert _tool_returns(result.all_messages()) == [stopped]
+
+    async def test_a_durable_search_in_time_journals_its_matches(self) -> None:
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        agent: Agent[None, str] = Agent(
+            FunctionModel(_search_mango),
+            name='searcher',
+            capabilities=[ConversationSearch(source, scope='all'), RecordingDurability()],
+        )
+
+        result = await agent.run('find it')
+
+        [returned] = _tool_returns(result.all_messages())
+        assert 'mango answer' in returned
+        bound = RecordingDurability.from_agent(agent)
+        assert bound is not None
+        assert _search_results(bound) == [returned]
 
     async def test_an_over_long_query_is_retried(self) -> None:
         store = InMemoryStepStore()
