@@ -197,6 +197,16 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # the same `timeout=` has the same deadline and still hits. Projected only when set, so the
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
+        # A tool reads `tool_access='copy'` capability state from a copy of these values, and its recorded result
+        # carries its change against them, so a task that started from other values must not replay it. The values list
+        # each set's items sorted, so a retry on a worker that iterates a set in another order still hits. Projected
+        # only when there are any, so other keys are unchanged.
+        **(
+            {'_capability_state': capability_state}
+            if (run_state := value._run_state) is not None  # pyright: ignore[reportPrivateUsage]
+            and (capability_state := run_state.snapshot())
+            else {}
+        ),
         # A tool reading `user_id` must not replay a result computed for another user. Projected only
         # when set, so the keys of runs without one are unchanged.
         **({'user_id': value.user_id} if value.user_id is not None else {}),
