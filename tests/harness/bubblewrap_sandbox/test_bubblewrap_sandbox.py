@@ -653,20 +653,22 @@ async def test_read_only_inside_the_sandbox_still_refuses_commands(tmp_path: Pat
         await workspace.write_text('notes.txt', 'changed')
 
 
-async def test_a_path_policy_inside_the_sandbox_is_applied_to_file_methods(tmp_path: Path) -> None:
-    policy = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), denied_patterns=('.env',))
-    workspace = BubblewrapWorkspace(policy)
-    (tmp_path / '.env').write_text('TOKEN=1')
+async def test_a_path_policy_goes_outside_the_sandbox(tools: FakeRemoteTools, tmp_path: Path) -> None:
+    inner = Workspace(LocalWorkspaceBackend(tmp_path))
+    with pytest.raises(UserError, match='Put that wrapper outside the sandbox'):
+        BubblewrapWorkspace(PathPolicyWorkspace(inner, denied_patterns=('.env',)))
 
-    assert workspace.refuses_commands
-    with pytest.raises(PermissionError, match='runs no commands'):
-        await workspace.run(['true'])
-    # The policy runs no commands, so its files are read from the host, through the policy.
+    workspace = PathPolicyWorkspace(BubblewrapWorkspace(inner), denied_patterns=('.env',))
+    (tmp_path / '.env').write_text('TOKEN=1')
     await workspace.write_text('notes.txt', 'hello')
     assert await workspace.read_text('notes.txt') == 'hello'
     assert [entry.name for entry in await workspace.list_dir('.')] == ['notes.txt']
     with pytest.raises(PermissionError, match='denied by pattern'):
         await workspace.read_text('.env')
+    with pytest.raises(PermissionError, match='runs no commands'):
+        await workspace.run(['true'])
+    # The file methods ran as sandboxed commands, under the policy.
+    assert tools.bwrap_calls
 
 
 async def test_bubblewrap_around_ssh_sandboxes_commands_on_the_remote_host(
