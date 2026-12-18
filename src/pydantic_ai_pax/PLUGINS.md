@@ -3808,7 +3808,9 @@ already committed snapshot. No new Pax lifecycle hooks are introduced.
 Session naming is a shell-owned background service (`runtime/session_naming.py`).
 It never writes into the agent transcript or loads plugin code. `/resume` does
 not fire plugin load/unload hooks or restore previous plugin approvals; it fires
-`on_conversation_changed`, as does a name the namer saves for the current conversation. Cross-project
+`on_conversation_changed`, as does a name the namer saves for the current conversation. The event's `reason`
+distinguishes `title`, `new`, `resume`, and `fork`; for a fork, `fork_kind` distinguishes `full` and `truncated`
+history retention. Cross-project
 resume keeps the current working directory and the saved conversation's original
 project grouping. The
 project/session browser is a dedicated Termflow widget: unlike a single-pane

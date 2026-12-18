@@ -116,7 +116,7 @@ Thirteen `async` methods fire outside the agent run, in the shell:
 | `on_session_end` | Pax is quitting, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
 | `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, a background task woke the session, or a resumed session continues a pending approval or question | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
-| `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
+| `on_conversation_changed` | the shell changed conversation state, or the current one got a new title | `conversation_id`, `title`, `reason`, `fork_kind` | no |
 | `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `directory`, `repository` | no |
 | `on_history_replaced` | the current conversation's saved history changed other than by a turn adding to its end | `conversation_id` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
@@ -148,9 +148,12 @@ inside an available plugin is reported. A handler failure is printed without sto
 startup or preventing other handlers from running.
 
 `on_conversation_changed` receives a `ConversationChanged` event after `/new`, `/clear`,
-and `/resume`, when the first prompt of a new conversation gives it a title, and when
+`/resume`, and foreground `/fork`, when the first prompt of a new conversation gives it a title, and when
 background naming, a rename in the `/resume` browser, or `host.sessions.rename` retitles the current
-conversation.
+conversation. `reason` is `title`, `new`, `resume`, or `fork`. For a fork, `fork_kind` is `full` when it
+kept the complete history or `truncated` when it kept a proper prefix; it is `None` for every other reason.
+Explicit new, resume, and fork operations fire even when the conversation ID and title stay unchanged.
+Repeated publication of an unchanged ID and title is suppressed.
 `title` is `None` until the first prompt is saved. A startup `--resume SESSION-ID`, a `--continue`
 that finds a session, `--session-id`, or `--fork-session` is applied before plugins load, so `on_session_start` already sees that
 conversation in `host.conversation`, and `SessionStart.conversation_chosen` says so; a session

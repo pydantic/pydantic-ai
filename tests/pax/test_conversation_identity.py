@@ -83,21 +83,21 @@ async def test_session_publishes_each_change_once(tmp_path: Path) -> None:
 
     await session.prompt('hello there')
     await session.prompt('again')
-    assert events == [ConversationChanged(conversation_id=first, title='hello there')]
+    assert events == [ConversationChanged(conversation_id=first, title='hello there', reason='title')]
 
     await session.renamed(conversation_id='another', title='Ignored')
     await session.renamed(conversation_id=first, title='Renamed')
-    assert events[-1] == ConversationChanged(conversation_id=first, title='Renamed')
+    assert events[-1] == ConversationChanged(conversation_id=first, title='Renamed', reason='title')
     assert session.title == 'Renamed'
 
     await session.clear()
     assert session.conversation_id != first
-    assert events[-1] == ConversationChanged(conversation_id=session.conversation_id, title=None)
+    assert events[-1] == ConversationChanged(conversation_id=session.conversation_id, title=None, reason='new')
 
     await session.resume(first)
-    assert events[-1] == ConversationChanged(conversation_id=first, title='hello there')
+    assert events[-1] == ConversationChanged(conversation_id=first, title='hello there', reason='resume')
     await session.resume(first)
-    assert len(events) == 4
+    assert len(events) == 5
 
 
 async def test_naming_and_browser_renames_retitle_the_current_conversation(
@@ -119,7 +119,9 @@ async def test_naming_and_browser_renames_retitle_the_current_conversation(
 
     client = replace(service.naming, generate=generate)
     assert await service.namer.name(conversation_id=session.conversation_id, client=client)
-    assert events == [ConversationChanged(conversation_id=session.conversation_id, title='Renderer fix')]
+    assert events == [
+        ConversationChanged(conversation_id=session.conversation_id, title='Renderer fix', reason='title')
+    ]
     await service.named('another conversation', 'Ignored')
     assert len(events) == 1
 
@@ -133,7 +135,9 @@ async def test_naming_and_browser_renames_retitle_the_current_conversation(
 
     monkeypatch.setattr(SessionBrowser, 'run', rename)
     assert await service.command([]) == ''
-    assert events[-1] == ConversationChanged(conversation_id=session.conversation_id, title='Manual name')
+    assert events[-1] == ConversationChanged(
+        conversation_id=session.conversation_id, title='Manual name', reason='title'
+    )
 
 
 async def test_a_title_another_session_queued_reaches_the_session_holding_the_conversation(tmp_path: Path) -> None:
@@ -155,7 +159,9 @@ async def test_a_title_another_session_queued_reaches_the_session_holding_the_co
         return NamingResult(name=SessionName(title='Renderer fix'))
 
     assert await namer.name(conversation_id=b.session.conversation_id, client=replace(a.naming, generate=generate))
-    assert b_events == [ConversationChanged(conversation_id=b.session.conversation_id, title='Renderer fix')]
+    assert b_events == [
+        ConversationChanged(conversation_id=b.session.conversation_id, title='Renderer fix', reason='title')
+    ]
     assert not a_events
 
 
@@ -231,7 +237,9 @@ async def test_background_names_wait_for_the_terminal(tmp_path: Path) -> None:
             await anyio.wait_all_tasks_blocked()
             assert events == []
         await anyio.wait_all_tasks_blocked()
-        assert events == [ConversationChanged(conversation_id=session.conversation_id, title='Renderer fix')]
+        assert events == [
+            ConversationChanged(conversation_id=session.conversation_id, title='Renderer fix', reason='title')
+        ]
         # A manual rename made while a generated name waits for the terminal wins.
         async with shell.forks.busy():
             tasks.start_soon(shell.sessions.named, session.conversation_id, 'Generated')
@@ -239,7 +247,7 @@ async def test_background_names_wait_for_the_terminal(tmp_path: Path) -> None:
             await session.renamed(conversation_id=session.conversation_id, title='Mine')
         await anyio.wait_all_tasks_blocked()
     assert session.title == 'Mine'
-    assert events[-1] == ConversationChanged(conversation_id=session.conversation_id, title='Mine')
+    assert events[-1] == ConversationChanged(conversation_id=session.conversation_id, title='Mine', reason='title')
     # Of two generated names waiting for the terminal, the newer one wins.
     events.clear()
     async with anyio.create_task_group() as tasks:
@@ -249,7 +257,7 @@ async def test_background_names_wait_for_the_terminal(tmp_path: Path) -> None:
             tasks.start_soon(shell.sessions.named, session.conversation_id, 'Newer')
             await anyio.wait_all_tasks_blocked()
         await anyio.wait_all_tasks_blocked()
-    assert events == [ConversationChanged(conversation_id=session.conversation_id, title='Newer')]
+    assert events == [ConversationChanged(conversation_id=session.conversation_id, title='Newer', reason='title')]
 
 
 async def test_a_name_a_save_already_adopted_still_reaches_plugins(tmp_path: Path) -> None:
@@ -283,7 +291,9 @@ async def test_a_name_a_save_already_adopted_still_reaches_plugins(tmp_path: Pat
             assert session.title == 'Renderer fix'
             assert events == []
         await anyio.wait_all_tasks_blocked()
-    assert events == [ConversationChanged(conversation_id=session.conversation_id, title='Renderer fix')]
+    assert events == [
+        ConversationChanged(conversation_id=session.conversation_id, title='Renderer fix', reason='title')
+    ]
 
 
 async def test_headless_resume_precedes_plugins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -327,7 +337,7 @@ async def test_plugin_resumes_a_saved_conversation(tmp_path: Path) -> None:
     await loaded.dispatch(SessionStart(agent=session.agent))
     assert Recorder.seen == [('resumed', saved.conversation_id, f'Resumed earlier work ({saved.conversation_id}).')]
     assert session.messages == saved.messages
-    assert events == [ConversationChanged(conversation_id=saved.conversation_id, title='earlier work')]
+    assert events == [ConversationChanged(conversation_id=saved.conversation_id, title='earlier work', reason='resume')]
 
 
 async def test_transcript_has_nothing_to_resume() -> None:

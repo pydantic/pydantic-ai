@@ -1136,6 +1136,53 @@ async def test_sessions_listing_backfill_names_parameter(tmp_path: Path, monkeyp
         sessions.close()
 
 
+async def test_conversation_change_events_describe_operations(tmp_path: Path) -> None:
+    session = saved_session(tmp_path)
+    changes: list[ConversationChanged] = []
+
+    async def on_change(event: ConversationChanged) -> None:
+        changes.append(event)
+
+    session.on_change = on_change
+    original_id = session.conversation_id
+
+    await session.prompt('first turn')
+    await session.clear()
+    await session.fork()
+    await session.prompt('branch turn')
+    await session.prompt('another branch turn')
+    await session.fork(message_count=2)
+    await session.renamed(conversation_id=session.conversation_id, title='Renamed branch')
+    await session.resume(original_id)
+
+    assert [(event.reason, event.fork_kind) for event in changes] == [
+        ('title', None),
+        ('new', None),
+        ('fork', 'full'),
+        ('fork', 'truncated'),
+        ('title', None),
+        ('resume', None),
+    ]
+
+
+async def test_explicit_resume_with_unchanged_identity_still_publishes_resume(tmp_path: Path) -> None:
+    session = saved_session(tmp_path)
+    await session.prompt('first turn')
+    changes: list[ConversationChanged] = []
+
+    async def on_change(event: ConversationChanged) -> None:
+        changes.append(event)
+
+    session.on_change = on_change
+    identity = (session.conversation_id, session.title)
+    await session.resume(session.conversation_id)
+
+    assert (session.conversation_id, session.title) == identity
+    assert changes == [
+        ConversationChanged(conversation_id=identity[0], title=identity[1], reason='resume', fork_kind=None)
+    ]
+
+
 async def test_session_fork_at_earlier_point_keeps_original_and_diverges_independently(tmp_path: Path) -> None:
     explicit_id = '1c5f6a2e-9d0b-4c8e-a132-7b4d9e8f0a12'
     session = saved_session(tmp_path)
@@ -1180,7 +1227,9 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     assert session.conversation_id == forked.id
     assert session.messages == original_messages[:2]
     assert replayed == 1
-    assert changes[-1] == ConversationChanged(conversation_id=forked.id, title='turn 1 (fork)')
+    assert changes[-1] == ConversationChanged(
+        conversation_id=forked.id, title='turn 1 (fork)', reason='fork', fork_kind='truncated'
+    )
     forked_repl = session.repl_states.path(forked.id)
     assert forked_repl is not None and not forked_repl.exists()
 
@@ -1203,6 +1252,9 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     # Full-history fork copies REPL state, keeps live transcript (does not replay), and supports explicit ID.
     forked_repl.write_bytes(b'branch-b-repl')
     full_fork = await session.fork(explicit_id, title_suffix=' (fork)')
+    assert changes[-1] == ConversationChanged(
+        conversation_id=explicit_id, title=forked.title, reason='fork', fork_kind='full'
+    )
     assert full_fork.id == explicit_id
     assert full_fork.title == forked.title
     assert not full_fork.title.endswith(' (fork) (fork)')
