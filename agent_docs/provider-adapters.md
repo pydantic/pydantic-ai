@@ -25,7 +25,7 @@ Other guides own the neighbouring code. Read the one that matches the change:
 - How a durable engine ships a model request to another process: [`durable_exec/AGENTS.md`](../pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md).
 - File URL downloads (`safe_download`, `download_item`): the `url-fetch` review check in `.github/pr-review-checks/prompts/url-fetch.md`.
 
-last checked: 2026-12-11 @ 246a70db388b61ab98497ba44a030dbfae70fae7
+last checked: 2026-12-18 @ ef56eb867adec3911e8531b0e97a177f462e1520
 
 ### What it is for
 
@@ -202,11 +202,15 @@ Verify against: the `bedrock-runtime` service model shipped in `botocore/data/be
 - Claude reaches Bedrock three ways: this adapter, `AnthropicModel` on the legacy Bedrock client, and `AnthropicModel` on Bedrock Mantle. A Claude fact on Bedrock may differ between them. Say which of the three a change covers.
 - boto3 is synchronous: requests run in worker threads. Cancellation and timeouts must stop botocore's own retries (#15894).
 - An in-stream failure is an exception event with an AWS code, mapped to a status by `_STREAM_EXCEPTION_STATUS_CODES` and to a category by `_model_errors.py::bedrock_code_category`. A credential refresh failure is a `ModelConnectionError` (#15409).
+- For Mistral `toolResult` JSON blocks, use `_tool_result_json_block` on both the item and fallback paths. Converse accepts objects and `null` but rejects a bare list, even `[]`. Wrap other JSON values under `RETURN_VALUE_KEY`. Test both a list return and an output validation retry (#18579).
 - Converse rejects other content in a `toolResult`'s turn for some families (`bedrock_tool_result_colocatable_content`), and enforces `tool_choice` differently per family (#10395, #15800). Filter empty content while building the message, as the "Empty content" rule says.
 
 Tests: `tests/models/bedrock/test_stream_parity.py`, `tests/models/test_bedrock.py` (captures the request botocore sends), `tests/models/bedrock/`.
 
 ### Google
+
+- On `GoogleModel`, split `contents` whenever a run of `function_response` parts starts or ends. Test text, tool result, then more text: a single split leaves the trailing text with the result (#17625).
+- On `GoogleInteractionsModel`, check a system prompt *after* an earlier turn. Gemini 4 takes a `system_input` step at that position (#16267). A test with only leading instructions won't exercise this path.
 
 Code: `models/google.py` (`GoogleModel` on GenerateContent, `GeminiStreamedResponse`), `models/google_interactions/` (`GoogleInteractionsModel` on the Interactions API), `models/_google_common.py`, `providers/google.py`, `providers/google_cloud.py`, `profiles/google.py`.
 
