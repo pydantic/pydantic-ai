@@ -43,21 +43,23 @@ def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseExcept
     return f'{message} ({detail})'
 
 
+_MISSING_KEY = re.compile(r'Set the `(\w+)` environment variable or pass it via `\w+\(api_key=\.\.\.\)`')
+
+
 def _missing_key_message(error: BaseException) -> str | None:
     """Pax's advice when a provider has no API key, or `None` for any other error.
 
-    Core's message is advice for code, such as `OpenAIProvider(api_key=...)` or the keyless test model; in Pax a key
-    is saved with `/keys`.
+    Core's message is advice for code, such as `OpenAIProvider(api_key=...)`; in Pax a key is saved with `/keys`.
+    Providers word it alike whether or not they add core's hint about the keyless test model.
     """
     from pydantic_ai.exceptions import UserError
-    from pydantic_ai.providers import missing_api_key_error
 
-    if not isinstance(error, UserError) or not str(error).endswith(str(missing_api_key_error('')).strip()):
+    found = isinstance(error, UserError) and _MISSING_KEY.search(str(error))
+    if not found:
         return None
-    found = re.search(r'Set the `(\w+)` environment variable', str(error))
-    variable = f' or set `{found[1]}`' if found else ''
     return (
-        f'No API key for this model. Save one with /keys{variable}, or use /login or /model add for another provider.'
+        f'No API key for this model. Save one with /keys or set `{found[1]}`, or use /login or /model add for '
+        'another provider.'
     )
 
 

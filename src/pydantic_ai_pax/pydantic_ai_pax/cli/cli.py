@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NoReturn, TypeAlias, get_args
+from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.ui.rendering.splash import Splash
@@ -205,14 +205,21 @@ def _prune_sessions(arguments: list[str], *, settings: Path | None) -> None:
 def _sessions_database(parser: argparse.ArgumentParser, settings: Path | None) -> Path:
     """`sessions.db` beside the `settings` database, without creating either.
 
-    A `--database` with no sessions beside it is most likely a typo, so it is an error rather than nothing to do.
+    A `--database` with neither settings nor sessions there is most likely a typo, so it is an error rather than
+    nothing to do.
     """
     from pydantic_ai_pax.paths import config_dir
 
     database = (settings or config_dir() / 'config.db').with_name('sessions.db')
-    if settings is not None and not database.exists():
-        parser.error(f'no sessions at {database}; --database names the config.db Pax uses')
+    if settings is not None and not settings.exists() and not database.exists():
+        parser.error(f'no Pax settings or sessions at {settings}; --database names the config.db Pax uses')
     return database
+
+
+def _request_limit(value: str) -> int:
+    if not value.isdigit() or not int(value):
+        raise argparse.ArgumentTypeError('N is a whole number above 0')
+    return int(value)
 
 
 def _days(value: str) -> int:
@@ -376,7 +383,10 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     )
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument(
-        '--request-limit', type=int, metavar='N', help='Most model requests one prompt may make (run.request_limit)'
+        '--request-limit',
+        type=_request_limit,
+        metavar='N',
+        help='Most model requests one prompt may make (run.request_limit)',
     )
     parser.add_argument('--database', type=Path, help='Settings database location')
     parser.set_defaults(database_as_typed=())
@@ -596,7 +606,7 @@ def _launch(
         _relaunch(args, relaunch, launched=launched, launch_folder=launch_folder)
     except (ValueError, TypeError, ImportError, AttributeError, LookupError, OSError) as exc:
         _report_kept_worktree(worktree)
-        _launch_error(parser, exc)
+        parser.error(str(exc))
     except KeyboardInterrupt:
         if _interrupt_fails(args):
             raise SystemExit(130) from None
@@ -684,18 +694,6 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
     finally:
         gc.freeze()
         gc.enable()
-
-
-def _launch_error(parser: argparse.ArgumentParser, exc: Exception) -> NoReturn:
-    """Exit for `exc`; a settings value it rejects is named without the usage block, since the call itself was fine."""
-    from pydantic import ValidationError
-
-    from pydantic_ai_pax.config import Settings, validation_reason
-
-    # Only Pax's own settings: a plugin's settings error keeps the model title that names the plugin.
-    if isinstance(exc, ValidationError) and exc.title == Settings.__name__:
-        parser.exit(2, f'{parser.prog}: error: {validation_reason(exc)}\n')
-    parser.error(str(exc))
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:

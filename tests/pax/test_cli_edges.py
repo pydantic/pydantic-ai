@@ -192,8 +192,16 @@ def test_sessions_prune_deletes_runs_finished_before_the_cutoff(
     typo = tmp_path / 'typo' / 'config.db'
     result = run_cli('sessions', 'prune', '--older-than', '30', '--database', str(typo))
     assert result.returncode == 2
-    assert f'no sessions at {typo.with_name("sessions.db")}' in result.stderr
+    assert f'no Pax settings or sessions at {typo}' in result.stderr
     assert not typo.parent.exists()
+    # Settings with no session run yet are not a typo: nothing to prune, and no sessions file is made for it.
+    unused = tmp_path / 'unused' / 'config.db'
+    unused.parent.mkdir()
+    unused.touch()
+    result = run_cli('sessions', 'prune', '--older-than', '30', '--database', str(unused))
+    assert result.returncode == 0
+    assert 'Deleted the step data of 0 finished runs.' in result.stdout
+    assert not unused.with_name('sessions.db').exists()
     for days in ('-1', '36501'):
         result = run_cli('sessions', 'prune', '--older-than', days)
         assert result.returncode == 2
@@ -211,7 +219,7 @@ def test_sessions_compact_stores_old_checkpoints_once(
     nothing = run_cli(*command)
     if database_at:
         assert nothing.returncode == 2
-        assert f'no sessions at {database}; --database names the config.db Pax uses' in nothing.stderr
+        assert f'no Pax settings or sessions at {database.with_name("config.db")}' in nothing.stderr
     else:
         assert nothing.stdout == 'No step checkpoints to compact.\n'
         pruned = run_cli('sessions', 'prune', '--older-than', '1')
@@ -377,11 +385,12 @@ def test_config_errors_name_the_setting_without_pydantic_details(tmp_path: Path,
     assert unknown.stderr.endswith('pax: error: Unknown setting: totally.unknown\n')
     not_json = run_cli(*database, 'config', 'set', 'run.request_limit', 'abc')
     assert not_json.stderr.endswith('pax: error: run.request_limit: Invalid JSON: expected value at line 1 column 1\n')
-    # A value the settings reject is not a mistake in how Pax was called, so no usage block buries the reason.
-    for args in (['config', 'set', 'run.request_limit', '0'], ['--request-limit', '0', '-m', 'test', '-p', 'hi']):
-        result = run_cli(*database, *args, cwd=tmp_path)
-        assert result.returncode == 2
-        assert result.stderr == 'pax: error: run.request_limit: Input should be greater than 0\n'
+    rejected = run_cli(*database, 'config', 'set', 'run.request_limit', '0')
+    assert rejected.returncode == 2
+    assert rejected.stderr.endswith('pax: error: run.request_limit: Input should be greater than 0\n')
+    flag = run_cli(*database, '--request-limit', '0', '-m', 'test', '-p', 'hi', cwd=tmp_path)
+    assert flag.returncode == 2
+    assert flag.stderr.endswith('pax: error: argument --request-limit: N is a whole number above 0\n')
     project = tmp_path / 'repo' / '.pax' / 'settings.json'
     project.parent.mkdir(parents=True)
     project.write_text('{bad json')

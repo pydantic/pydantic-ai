@@ -415,11 +415,16 @@ def config_command(store: SettingsStore, args: list[str], *, managed: LoadedMana
 
 
 def _typed_value(key: str, raw: str) -> JsonValue:
-    """`raw` typed in a shell for `key`, or an error that names the key."""
+    """`raw` typed in a shell for `key`, checked as a setting, or an error that names the key."""
     try:
-        return parse_setting_text(key, raw)
+        value = parse_setting_text(key, raw)
     except ValidationError as exc:
         raise ValueError(f'{key}: {validation_reason(exc)}') from None
+    try:
+        resolve_settings({key: value})
+    except ValidationError as exc:
+        raise ValueError(validation_reason(exc)) from None
+    return value
 
 
 def with_managed_listing(managed: LoadedManaged | None, shown: str) -> str:
@@ -436,7 +441,6 @@ def refuse_widening(store: SettingsStore, args: list[str]) -> None:
     match args:
         case ['set', key, raw] if key in SETTING_FIELDS:
             value = _typed_value(key, raw)
-            resolve_settings({key: value})
         case ['reset', key] if key in SETTING_FIELDS:
             value = Settings().model_dump()[SETTING_FIELDS[key]]
         case _:

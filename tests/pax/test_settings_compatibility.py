@@ -554,10 +554,12 @@ def test_future_layout_fields_are_read_without_rewriting_saved_or_project_values
     for write in (
         lambda: store.set(FOOTER_SETTING, list(fields)),
         lambda: context.set_setting([FOOTER_SETTING, raw]),
-        lambda: config_command(store, ['set', FOOTER_SETTING, raw]),
     ):
         with pytest.raises(ValidationError):
             write()
+    # From a shell, the error names the setting and the entry instead of pydantic's dump.
+    with pytest.raises(ValueError, match=rf'^{FOOTER_SETTING}\.\d+: Input should be'):
+        config_command(store, ['set', FOOTER_SETTING, raw])
     context.set_setting([FOOTER_SETTING, '["activity"]'])
     assert store.load().footer_fields == ['activity']
     config_command(store, ['reset', FOOTER_SETTING])

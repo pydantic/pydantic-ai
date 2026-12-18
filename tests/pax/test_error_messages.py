@@ -149,9 +149,12 @@ async def test_missing_api_key_points_at_keys(
     assert "Agent('test')" not in output and 'OpenAIProvider(api_key=' not in output
 
 
-def test_missing_key_advice_without_a_named_variable_and_other_user_errors() -> None:
-    assert error_message(missing_api_key_error('Pass `api_key` to use this provider.')) == (
-        'No API key for this model. Save one with /keys, or use /login or /model add for another provider.'
+def test_missing_key_advice_for_providers_without_core_hint_and_other_user_errors() -> None:
+    # Groq, Mistral, DeepSeek and others raise a plain `UserError` in the same words, without core's test-model hint.
+    groq = UserError('Set the `GROQ_API_KEY` environment variable or pass it via `GroqProvider(api_key=...)`.')
+    assert error_message(groq) == (
+        'No API key for this model. Save one with /keys or set `GROQ_API_KEY`, or use /login or /model add for '
+        'another provider.'
     )
     assert error_message(UserError('Unknown model: nope')) == 'Unknown model: nope'
 
