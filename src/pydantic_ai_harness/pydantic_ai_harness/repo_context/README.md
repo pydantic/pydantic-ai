@@ -218,6 +218,12 @@ the workspace, so there is no nested context to surface. Each directory in the
 chain must itself resolve inside the working directory, so a symlinked directory
 in the path can't surface an instruction file from outside it.
 
+`traversal_tool_names` and `traversal_path_arg` are deprecated. Setting either
+to a non-default value emits `HarnessDeprecationWarning` and keeps the old
+tool-name and argument sniffing path active for hosts that do not emit events.
+With the defaults, sniffing is disabled, so a `FileSystem` event cannot deliver
+the same note twice.
+
 ## Trust
 
 Walk-up files become part of the agent's instructions, so the model gives them
@@ -258,7 +264,7 @@ Nested files are different: the model chooses which directories to read, and
 those can include vendored code or a checkout someone else wrote. Their contents
 and paths are data read from the workspace, so they reach the model as a user
 message, not as instructions. A `'pointer'` note is a `ContextFilePathPart`
-that sends the file's path in a `<context_file_path>` tag, with a note in the
+that sends the file's path in a `<pyai:data kind="repo_context.context_file_path">` frame, with a note in the
 application's voice asking the model to read the file if it's relevant (a system
 message where the model supports one mid-conversation, and `<system>`-tagged
 user text otherwise). Both kinds of note carry a `WorkspaceSource`: for a
@@ -272,8 +278,8 @@ file, and of every framing tag Pydantic AI writes (`<system>`, `<pyai:context>`,
 escaped, so a file stays inside its own block.
 
 A `'contents'` note is a `ContextFilePart` that sends the file in a
-`<context_file path="...">` tag, with the path HTML-escaped. The file goes out
-as written: an opening or closing `<context_file>` tag in it, or text that looks
+`<pyai:data kind="repo_context.context_file" path="...">` frame, with the path HTML-escaped. The file goes out
+as written: an opening or closing `<pyai:data>` tag in it, or text that looks
 like one of Pydantic AI's frames, such as a `<system>` tag, gets a note saying
 the file's author wrote it, so a file stays inside its own block. Find either
 kind of note in history by its type.
@@ -347,9 +353,13 @@ RepoContext(
     nested_inject='contents',       # 'contents' | 'pointer'
     nested_exclude=('node_modules', '.venv', 'venv', 'site-packages'),  # fnmatch patterns Strategy 3 skips
     nested_max_chars=32_000,        # int | None: cap on inlined nested contents per conversation
+    traversal_tool_names=frozenset({'list_directory', 'read_file'}),  # deprecated fallback
+    traversal_path_arg='path',                                       # deprecated fallback
     asset_roots=('.claude', '.agents', '.codex', '.grok'),
 )
 ```
+
+`workspace_dir=` is deprecated and ignored: the working directory comes from the workspace.
 
 ## Scope
 
@@ -367,7 +377,7 @@ Nested traversal now sends a nested instruction file again when it changed since
 
 ## Telemetry
 
-`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans).
+`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans). Setting the deprecated `traversal_tool_names` or `traversal_path_arg` emits a `HarnessDeprecationWarning`.
 
 ## Further reading
 

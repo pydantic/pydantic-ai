@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callab
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, ClassVar, Literal, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import anyio
@@ -49,6 +49,7 @@ from pydantic_ai import (
     WebSearchTool,
     WebSearchUserLocation,
 )
+from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
@@ -57,7 +58,9 @@ from pydantic_ai._run_context import get_current_run_context, with_tool_name_lay
 from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
+    AbstractCapability,
     Capability,
+    CapabilityState,
     DynamicCapability,
     Instrumentation,
     ModelFallback,
@@ -1264,6 +1267,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         'prompt',  # multi-modal BinaryContent would ride in every payload, against Temporal's 2MB limit; text-only subclasses can opt in
         'validation_context',  # arbitrary user object with no serialization contract
         'model_settings',  # only set for model requests, which receive it as their own typed activity param
+        'model_request_parameters',  # only set while `process_history` runs; documented to raise in a durable one
         '_mcp_tool_defs_cache',  # run-local cache read/written in workflow code; never needed inside an activity
         '_appended_messages',  # run-local record of the history appended to in workflow code; never needed inside an activity
         '_event_stream_buffer',  # live run event buffer, unreachable from an activity (`emit` raises there)
@@ -1295,6 +1299,11 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_tool_refusal',  # only a new dispatch on a legacy run carries the workflow's refusal
         '_permission_layers',  # set only when a tool call carries a managed permission layer; defaults to empty
     }
+    carried_via_derived_key = {
+        # Serialized as `_capability_state`, the `tool_access='copy'` values an activity starts from, and only when
+        # there are any; other state stays workflow-side and is refused inside an activity.
+        '_run_state',
+    }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized = set(TemporalRunContext.serialize_run_context(ctx))
     all_fields = set(RunContext.__dataclass_fields__)
@@ -1302,11 +1311,22 @@ def test_temporal_run_context_serialization_is_exhaustive():
     overlap = serialized & intentionally_unserialized
     assert not overlap, f'Fields both serialized and excluded: {overlap}'
 
-    uncategorized = all_fields - (serialized | intentionally_unserialized | carried_only_when_set)
+    uncategorized = all_fields - (
+        serialized | intentionally_unserialized | carried_only_when_set | carried_via_derived_key
+    )
     assert not uncategorized, (
         f'Uncategorized `RunContext` fields: {uncategorized}. Add each to '
         '`TemporalRunContext.serialize_run_context` or to `intentionally_unserialized` (with a reason).'
     )
+
+    run_state = CapabilityStateValues()
+    run_state.set(_Notes(), _Notes.lines, ['noted'])
+    with_state = TemporalRunContext.serialize_run_context(replace(ctx, _run_state=run_state))
+    assert with_state['_capability_state'] == {'_Notes.lines': ['noted']}
+
+
+class _Notes(AbstractCapability[None]):
+    lines: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], tool_access='copy')
 
 
 async def test_temporal_run_context_carries_tool_name_path():

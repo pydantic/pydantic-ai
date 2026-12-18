@@ -269,9 +269,11 @@ def map_web_search_tool_call(
         if sources := args.pop('sources', None):
             result['sources'] = sources
 
-    # Dumped rather than read off the item, as the SDK keeps `results` as an extra field until its type declares them.
-    if (results := item.model_dump(mode='json', include={'results'}, warnings=False).get('results')) is not None:
-        result['results'] = results
+    if item.results is not None:
+        # `exclude_unset` keeps only the fields the API returned, so optional fields it never sent don't persist
+        # as `null`s in message history or drift with each SDK release that adds one. `warnings=False` because a
+        # result variant the SDK doesn't know yet is built as the first union member, whose `type` literal then warns.
+        result['results'] = [r.model_dump(mode='json', exclude_unset=True, warnings=False) for r in item.results]
 
     return (
         NativeToolCallPart(

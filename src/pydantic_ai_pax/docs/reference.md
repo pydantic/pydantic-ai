@@ -101,6 +101,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
+| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.58, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -411,11 +412,15 @@ works in a subfolder. Agent Skills, your own skill
 folders included, stay out of the skill catalog: the model lists them with `list_skills` and
 reads one with `load_skill`, as tool output, and a skill's `/command` sends it after your command
 line as the repository's data. The read-only Review specialist keeps the authority
-for the directory it is sent to. A project MCP server you accepted with `/mcp trust accept` is capped at the folder's authority,
-whatever its own `authority` setting asks for: in an untrusted folder, Pax lowers its capability to `'none'`
-(see [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted)). Agent folders do not check it yet,
-and load as before in both cases. A `/workspace` conversation works in the sandbox's own workspace,
-which does not take the decision yet.
+for the directory it is sent to. Agent folders are not loaded while the folder is untrusted.
+
+Pax uses the session folder, not the sandbox workspace, to set the maximum authority
+for project MCP servers, even in a `/workspace` conversation. The same cap applies to
+`.mcp.json` and `.pax/mcp_servers.json` (including the `.clai` fallback) from the
+session folder up to the repository root. If you haven't
+trusted the session folder, the server's authority is `'none'`,
+even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more.
+See [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted).
 
 ### Code in a trusted folder that is not yours
 
@@ -2269,7 +2274,10 @@ turn that arrives unprompted and costs tokens, notifying the model to read the o
 its normal tools (`check_command` or the job's log file). Watches and pending notices stay
 keyed by conversation across `/new` and `/resume` in the same process; restarting Pax or
 running `/reload` drops in-memory watches, after which the model inspects surviving jobs
-itself.
+itself. Once a turn fails with a `UserError`, or three turns in a row fail, Pax starts no automated
+turns, for a finished command, a timer or a task's report, until a turn completes: the next one would
+most likely fail the same way. What would have woken it waits for your next prompt. A message another
+session sends is new input, so it still starts a turn.
 A nonzero exit is red. The row shows the path of the command's log when the command keeps
 running or its output was cut. A call of any tool that fails or is refused gets a red row with
 the first line of the reason; a file change you refuse says `refused` and why, and a call whose
@@ -2965,7 +2973,16 @@ The menu is the built-in `ask_user` plugin around the harness's
 [`AskUser`](../../../docs/harness/ask-user.md) capability. The capability only knows an
 `Answerer`; the terminal menu is one, and [PLUGINS.md](../PLUGINS.md#ask_user-questions-answered-from-the-terminal)
 shows how to put a different one, a web form for instance, in its place.
-`/plugins disable ask_user` removes the tool.
+`/plugins disable ask_user` removes the tool, and the approval picker with it.
+
+For a session nobody watches, set `questions` to `false` in `/plugins configure ask_user`: the model
+gets no `ask_user_question`, so it can't wait on you, and a call it makes anyway fails at once so it
+carries on with its own choice. Approvals still ask. To keep questions but stop them waiting for
+good, set `question_timeout_seconds`: when nobody answers a question in time, the model is told so,
+picks for itself and says which choice it made, and the transcript shows that nobody answered. The
+timeout never applies to approvals, so it can't approve anything. Headless `-p` runs never offer the
+tool. Both settings are for the terminal picker: while the web UI answers questions, its `ask_user`
+setting in `/plugins configure web` decides instead.
 
 ### Permissions
 
@@ -3026,7 +3043,7 @@ Outside `full`, a change to Pax's own settings or the web orchestrator's state a
 folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log` and `asyncio.log`, the last two with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json` or its workspace registry under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
-`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, and `pax sessions prune`; and `git config`,
+`grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, `pax sessions prune`, and `pax sessions compact`; and `git config`,
 which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
 `config` word, such as `git add config`), `git init`, which can copy a template's hooks in, `git remote add` or `set-url`, which change where a push goes, `git --config-env` and a `GIT_CONFIG_COUNT` setting, which set config such as an alias that runs `git config`, and `git apply --unsafe-paths`, which writes where the patch says. Under `auto`, Code Mode's `run_code`
 mounts the workspace read-only, so `pathlib` can't make such a change unasked. A session no one
@@ -3413,7 +3430,7 @@ path, such as `my-app-3f2a9c1b0d4e5f67/main/`. `/memory` shows this project's fo
 delete the notes there, or delete the folder to forget everything; the next turn reads the change.
 It is not available on Windows yet.
 
-The notebook reaches the model as data the agent wrote in an earlier run, inside a `<memory>` block
+The notebook reaches the model as the memory snapshot, data the agent wrote in an earlier run,
 on your side of the conversation, never as instructions, so a note can't speak for you or for
 Pax. That holds in a folder you don't trust too, but a note the model saved while reading such a
 folder's files can carry their text into later sessions of the same project. The notebook is added
@@ -3451,8 +3468,8 @@ Use foreground delegation when the answer is needed immediately, and background
 delegation for independent work. Give each child a self-contained task with
 paths, constraints, and expected evidence. A background acceptance receipt is
 not a result. Pax delivers a settled child's report through core's native
-queued-message API, as the child's output framed as `<task_output>` task
-data, never in system voice. Reports are not user
+queued-message API, as the child's output in a
+`<pyai:data kind="subagents.task_output">` frame, never in system voice. Reports are not user
 instructions or permission grants, and the transcript, `/rewind` and the web
 history don't show them as prompts you typed. In the interactive stock CLI, a report
 that arrives while idle automatically continues the parent. No extra user prompt
@@ -3815,7 +3832,7 @@ Saved conversations that are not open remain available through `/resume`.
 
 `pax sessions send TARGET TEXT` messages a live session from another terminal, script, or
 agent. `TARGET` is an ID prefix from `pax sessions` or a conversation ID, and `-` as `TEXT`
-reads the message from stdin. The model reads it as a `<peer_message>` from the name `--as`
+reads the message from stdin. The model reads it as a peer message from the name `--as`
 gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
 an open question or approval, or carry your approvals. It prints how the session took it:
 
@@ -4203,6 +4220,12 @@ Deleting sessions frees space inside `sessions.db` but does not shrink the file.
 it to the disk, close every Pax, then run `sqlite3 sessions.db 'VACUUM'` in the folder
 that holds it. `VACUUM` locks the database until it finishes, minutes for a large file,
 and can need free disk of up to twice the file's size.
+
+Step checkpoints saved before Pax 0.58 each hold their whole conversation. `pax sessions compact`
+stores those messages once, as newer checkpoints do, while sessions keep running; run `VACUUM`
+afterwards to shrink the file.
+Pax builds before 0.58 can't read the compacted checkpoints, so outside `full` the agent asks before
+running it from its shell.
 
 ### Forking a conversation: `/fork`
 

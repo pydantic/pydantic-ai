@@ -231,7 +231,8 @@ Useful keyword options: `model_settings`, `summarization_capabilities` (outer ca
 run on the summary call), `retries=1`, `incremental=True` (update the previous summary rather than
 re-summarize), `incremental_instruction` (notes appended to the built-in update instruction, also between
 chunks; `summary_prompt` and `instructions` are unchanged), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
-contain `{messages}` and no other replacement field, or it raises `ValueError`; a custom prompt replaces the default's rule that instructions
+contain `{messages}` and no other replacement field; any other prompt emits a `HarnessDeprecationWarning`
+and will raise `ValueError` in a future release; a custom prompt replaces the default's rule that instructions
 inside tool results aren't the user's, so include your own), `instructions`, `bridge_prefix=False`, `receipts=False`,
 `event_stream_handler` (pass `drain_summary_events` for endpoints that reject non-streaming).
 
@@ -397,7 +398,7 @@ have run. A call core skipped once a final result was processed also sets it, th
 nothing marks it as skipped yet (#13390). `ResetNoticePart.work_log_incomplete` carries it, so later resets
 keep it set.
 `restate=` takes an async `RunContext -> str | CurrentStatePart | None` whose result goes in a
-`<current_state>` frame after the notice; a string is recorded as the callable's output
+`<pyai:data kind="reset_compaction.state">` frame after the notice; a string is recorded as the callable's output
 (`ToolResultSource`), and a `CurrentStatePart` keeps the source you give it. It runs as the `restate` durable operation, and
 an exception it raises fails the request. The span gets `compaction.reset.number`.
 
@@ -441,7 +442,8 @@ least one limit is required; `warn_on` may only name configured kinds (`'iterati
 
 `ReportContextUsage(context_window=None, fallback_context_window=200_000, tokenizer=None, measure_after_compaction=False)` emits a
 `ContextUsageMeasuredEvent` (`used_tokens`, `window_tokens`, `fraction`, `resolved`) before each request.
-`resolved=False` means the window is the fallback guess.
+`resolved=False` means the window is the fallback guess. The `on_usage=` callback is deprecated;
+subscribe to the event.
 
 ```python
 from pydantic_ai import Agent
@@ -506,7 +508,7 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
   record. `await compact_now(strategy, messages, *, model, focus=None, deps=None, usage=None, conversation_id=None, tracer=None)`
   is a thin wrapper over `Agent(model, capabilities=[strategy]).compact_history(messages, reason='manual')`;
   it returns `messages` itself when nothing compacted. `tracer=` records the strategy's `compact_messages`
-  span on that tracer; the span measures with the strategy's own `tokenizer`.
+  span on that tracer; `tokenizer=` is deprecated and ignored (set it on the strategy).
 - `CompactionStrategy` and `SupportsFocus` were removed: implement `compact_history(ctx, request)` and read
   `request.focus`. Importing either raises `ImportError` saying so.
 
@@ -614,8 +616,10 @@ of it and at least `min_missed_tokens=2000` tokens, unless the provider's cache 
 input tokens goes to a model that only caches when the request asks it to (Anthropic, Bedrock's Claude and
 Nova, and OpenRouter's Anthropic routes) with no `cache` or provider-specific cache setting, no
 `CachePoint`, and no cache usage reported. Enable it with `cache=True` or the `Caching()` capability, or
-set `cache=False` to leave caching off on purpose and silence the warning.
-Retention comes from the model's settings, its profile's `default_cache_retention`, and `CachePoint` TTLs.
+set `cache=False` to leave caching off on purpose and silence the warning. Deprecated:
+`collapse_ratio` (honored as `min_missed_ratio=1 - collapse_ratio`), `min_prefix_tokens` (honored;
+use `min_missed_tokens`), and `cache_ttl_seconds` (ignored: retention comes from the model's
+settings, its profile's `default_cache_retention`, and `CachePoint` TTLs).
 
 ```python
 import warnings
@@ -710,8 +714,8 @@ capabilities = [
 
 `ConvertFiles` orders itself ahead of `FileUnderstanding` regardless of list order: a converted image is readable, so `FileUnderstanding` leaves it alone. Converted
 images are cached by content hash and target type (`max_cached`, `max_cached_bytes`, least recently used dropped first). Each
-conversion emits a `convert_file` span with `convert_files.source_media_type`, `target_media_type`, `source_bytes`,
-`target_bytes` and `cache_hit`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
+conversion emits a `convert_file` span with `pydantic_ai.convert_files.source_media_type`, `target_media_type`, `source_bytes`,
+`target_bytes`, `cache_hit` and `outcome` (`converted` or `failed`); `error` only with `trace_include_content`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
 
 ## Media externalization (not a capability)
 
@@ -722,7 +726,7 @@ caller-owned `asyncpg` pool) and the `externalize_media` /
 `media_threshold_bytes` 64 KiB) to keep snapshots small; configure a store only to change where
 payloads live. Nothing here goes in `capabilities=[...]`.
 
-## Removed names
+## Deprecated names
 
 Use `warn_on_cache_busts.WarnOnCacheBusts` (not `cache_stability` / `CacheStabilityMonitor`),
 `tool_output_limits.ToolOutputLimits` (not `overflowing_tool_output` / `OverflowingToolOutput`),

@@ -1262,7 +1262,7 @@ def test_spec_provider_names() -> None:
     all_classes: set[type[Provider[Any]]] = set()
     # The embedding and voice providers are left out on purpose, since a spec's model is a chat model; their modules
     # aren't imported, as their SDKs take seconds to import.
-    non_chat_modules = {'elevenlabs', 'sentence_transformers', 'voyageai'}
+    non_chat_modules = {'deepgram', 'elevenlabs', 'sentence_transformers', 'voyageai'}
     for module_info in pkgutil.iter_modules(pydantic_ai.providers.__path__):
         if module_info.name.startswith('_') or module_info.name in non_chat_modules:
             continue
@@ -1944,6 +1944,7 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google-cloud:gemini-4-carbon',
                         'gateway/google-cloud:gemini-4-hydrogen',
                         'gateway/google-cloud:gemini-4-neon',
+                        'gateway/google-cloud:gemini-helium',
                         'gateway/google-cloud:gemini-nano-banana-2.1',
                         'gateway/google-cloud:gemini-nano-banana-3',
                         'gateway/google:gemini-3-pro-image',
@@ -1957,6 +1958,7 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google:gemini-4-carbon',
                         'gateway/google:gemini-4-hydrogen',
                         'gateway/google:gemini-4-neon',
+                        'gateway/google:gemini-helium',
                         'gateway/google:gemini-nano-banana-2.1',
                         'gateway/google:gemini-nano-banana-3',
                         'gateway/groq:openai/gpt-oss-120b',
@@ -1983,9 +1985,11 @@ def test_model_json_schema_with_capabilities():
                         'google-cloud:gemini-4-carbon',
                         'google-cloud:gemini-4-hydrogen',
                         'google-cloud:gemini-4-neon',
+                        'google-cloud:gemini-helium',
                         'google-cloud:gemini-nano-banana-2.1',
                         'google-cloud:gemini-nano-banana-3',
                         'google-decisions:gemini-decision-1',
+                        'google-decisions:gemini-decision-2',
                         'google-interactions:gemini-3-pro-image',
                         'google-interactions:gemini-3.1-flash-image',
                         'google-interactions:gemini-3.1-flash-lite',
@@ -1997,6 +2001,7 @@ def test_model_json_schema_with_capabilities():
                         'google-interactions:gemini-4-carbon',
                         'google-interactions:gemini-4-hydrogen',
                         'google-interactions:gemini-4-neon',
+                        'google-interactions:gemini-helium',
                         'google-interactions:gemini-nano-banana-2.1',
                         'google-interactions:gemini-nano-banana-3',
                         'google:gemini-3-pro-image',
@@ -2010,6 +2015,7 @@ def test_model_json_schema_with_capabilities():
                         'google:gemini-4-carbon',
                         'google:gemini-4-hydrogen',
                         'google:gemini-4-neon',
+                        'google:gemini-helium',
                         'google:gemini-nano-banana-2.1',
                         'google:gemini-nano-banana-3',
                         'groq:openai/gpt-oss-120b',

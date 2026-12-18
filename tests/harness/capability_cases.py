@@ -27,6 +27,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import tempfile
+import warnings
 from collections.abc import Callable
 from dataclasses import replace
 from functools import cache
@@ -418,6 +419,18 @@ def _check_working_directory(merged: AnnounceWorkingDirectory[None]) -> None:
 
 def _check_current_time(merged: AnnounceCurrentTime[None]) -> None:
     assert (merged.timezone, merged.precision) == ('Asia/Tokyo', 'hour')
+
+
+def _old_current_times() -> tuple[AbstractCapability[None], AbstractCapability[None]]:
+    """The deprecated `CurrentTime`, built quietly: its own tests assert the warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        from pydantic_ai_harness.current_time import CurrentTime  # pyright: ignore[reportDeprecated]
+
+        return (
+            CurrentTime[None](timezone='Europe/Amsterdam'),  # pyright: ignore[reportDeprecated]
+            CurrentTime[None](timezone='Asia/Tokyo', precision='hour'),  # pyright: ignore[reportDeprecated]
+        )
 
 
 def _check_label_cross_model_history(merged: LabelCrossModelHistory[None]) -> None:
@@ -964,10 +977,12 @@ CASES: dict[str, CapabilityCase] = {
             _check_sub_agents,
         ),
         calls=CALLS['SubAgents'],
-        # Under DBOS the delegation runs inline in the workflow, so recovery sends the helper's request again: its
-        # cell in DBOS's support table is `broken`, matching exactly that repeat (#16919).
         durable_steps=DurableSteps(
             temporal=('toolset__sub_agents__call_tool',),
+            dbos=(
+                'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
+                'capability__sub_agents.delegate',
+            ),
             prefect=('Call Tool: delegate_task',),
             aws_lambda=('function_toolset__sub_agents.call_tool:delegate_task',),
             absurd=('function_toolset__sub_agents.call_tool:delegate_task',),
@@ -1130,9 +1145,9 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             streams=True,
             # The bundled `Skills` asks its replay patch, which DBOS records as a step, before its workspace calls.
-            # `shell`'s count varies with how long its command runs, as its output is polled beside it: see the DBOS
-            # cell, linked to #18452.
-            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', *_workspace_steps(57)),
+            # `shell` runs in the workflow, so it emits its output once the command ends rather than polling it beside
+            # the launcher, which would record a timing-dependent number of steps (#18452).
+            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', *_workspace_steps(55)),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
                 *('capability__workspace__call',) * 30,
@@ -1187,6 +1202,14 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'OpenSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='opensandbox'),
     'DockerContainer': CapabilityCase(Anonymous(_SANDBOX)),
+    'CurrentTime': CapabilityCase(
+        Combines(
+            'deprecated alias of `AnnounceCurrentTime`, and combines the same way',
+            _old_current_times,
+            _check_current_time,
+        )
+    ),
+    'DockerSandbox': CapabilityCase(Anonymous('deprecated alias of `DockerContainer`, and combines the same way')),
     'Agent37Sandbox': CapabilityCase(Anonymous(_SANDBOX)),
     'E2BSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='e2b'),
     'KubernetesSandbox': CapabilityCase(
@@ -1244,6 +1267,16 @@ CASES: dict[str, CapabilityCase] = {
     '_StandaloneSubAgents': CapabilityCase(
         Anonymous(
             'the hookless stand-in a directly registered `SubAgentToolset` records its spans for; never configured'
+        )
+    ),
+    '_StandaloneCDPBrowser': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `CDPBrowserToolset` records its drive span for; never configured'
+        )
+    ),
+    '_StandaloneSmartSearch': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `SmartSearchToolset` records its span for; never configured'
         )
     ),
     '_CompleteSummary': CapabilityCase(
@@ -1939,6 +1972,12 @@ CASES: dict[str, CapabilityCase] = {
         build=_hosted(Notion),
         calls=_hosted_calls(Notion, 'search'),
         durable_steps=_mcp_steps('notion'),
+    ),
+    'PyaiDocs': CapabilityCase(
+        Narrows(
+            'deprecated alias of `PydanticAIDocs`, and combines the same way',
+            lambda cls: (cls(), cls(cache=False)),
+        )
     ),
     'Macroscope': CapabilityCase(
         Narrows(
