@@ -24,7 +24,7 @@ from typing import (
 from pydantic import PydanticSchemaGenerationError, PydanticUndefinedAnnotation, TypeAdapter, ValidationError
 from typing_extensions import TypeVar
 
-from ._utils import is_list, is_str_dict, own_annotations
+from ._utils import is_classvar_annotation, is_list, is_str_dict, own_annotations
 from .exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
 
 if TYPE_CHECKING:
@@ -170,10 +170,7 @@ class CapabilityState(Generic[StateT]):
 
     def __set_name__(self, owner: type[Any], name: str) -> None:
         annotation = own_annotations(owner).get(name)
-        # A string under `from __future__ import annotations`, otherwise a `typing.ClassVar` or a forward reference to
-        # one: each spells `ClassVar` when printed. Without `ClassVar`, `@dataclass` and Pydantic would make the state a
-        # field, and so configuration.
-        if annotation is not None and 'ClassVar' not in str(annotation):
+        if annotation is not None and not is_classvar_annotation(annotation):
             raise UserError(
                 f'`{owner.__name__}.{name}` must be declared as `ClassVar[CapabilityState[...]]`: state lives on the '
                 'run, and configuration goes in fields.'

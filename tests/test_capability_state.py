@@ -513,6 +513,22 @@ async def test_for_run_outside_a_run_needs_no_state() -> None:
     assert await CombinedCapability[None]([CallCounter()]).for_run(ctx) is not None
 
 
+def test_class_var_in_state_type_name_does_not_make_it_a_class_var() -> None:
+    @dataclass
+    class ClassVarCounts:
+        calls: int = 0
+
+    with pytest.raises(RuntimeError) as exc_info:
+
+        @dataclass
+        class Misdeclared(AbstractCapability[None]):
+            counts: CapabilityState[ClassVarCounts] = CapabilityState(ClassVarCounts)
+
+    error = exc_info.value.__cause__ or exc_info.value
+    assert isinstance(error, UserError)
+    assert '`Misdeclared.counts` must be declared as `ClassVar[CapabilityState[...]]`' in str(error)
+
+
 def test_state_must_be_declared_as_a_class_var() -> None:
     with pytest.raises(RuntimeError) as exc_info:
 
