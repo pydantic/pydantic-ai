@@ -449,6 +449,7 @@ class TestWebFetchLocalTool:
             'http://localhost:8080',
             allow_local=True,
             timeout=60,
+            total_timeout=300,
             headers={'Accept': 'text/markdown, text/html;q=0.9, */*;q=0.8'},
             allowed_domains=None,
             blocked_domains=None,
@@ -539,6 +540,21 @@ class TestWebFetchLocalTool:
         assert isinstance(result, dict)
         assert result['url'] == 'https://example.com/page'
         assert mock_dl.call_args[1]['allowed_domains'] == ['example.com']
+
+    async def test_total_timeout_forwarded_to_safe_download(self):
+        """`web_fetch_tool(total_timeout=...)` forwards it to `safe_download`."""
+        mock_response = _html_response('<html><body>ok</body></html>')
+        local = web_fetch_tool(total_timeout=12).function
+        assert inspect.ismethod(local)
+        assert isinstance(local.__self__, WebFetchLocalTool)
+
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock, return_value=mock_response
+        ) as mock_dl:
+            result = await local.__self__('https://example.com/page')
+
+        assert isinstance(result, dict)
+        assert mock_dl.call_args[1]['total_timeout'] == 12
 
     async def test_allowed_domains_blocks(self):
         """Non-allowed domain raises ModelRetry (domain check enforced by safe_download)."""

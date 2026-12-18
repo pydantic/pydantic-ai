@@ -12,16 +12,18 @@ import re
 import socket
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import KW_ONLY, dataclass
 from types import MappingProxyType
 from typing import TypeAlias
 from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
+import anyio
 import httpx2
 import idna
 
 from ._http import create_async_httpx2_client, legacy_httpx as _legacy_httpx
-from ._utils import await_maybe, run_in_executor
+from ._utils import abandon_threads_on_cancel, await_maybe, run_in_executor
 from .exceptions import UserError
 
 __all__ = ['OutgoingRequest', 'PerRequestHeadersFunc', 'safe_download']
@@ -160,6 +162,7 @@ _CLOUD_METADATA_IPV6: frozenset[ipaddress.IPv6Address] = frozenset(
 
 _MAX_REDIRECTS = 10
 _DEFAULT_TIMEOUT = 30  # seconds
+DEFAULT_TOTAL_TIMEOUT = 300  # seconds
 DEFAULT_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 """Default maximum response body size of a download, also the per-file limit for file URLs."""
 _SENSITIVE_HEADERS = frozenset(('authorization', 'cookie', 'proxy-authorization'))
@@ -827,6 +830,7 @@ async def safe_download(
     allow_local: bool = False,
     max_redirects: int = _MAX_REDIRECTS,
     timeout: int = _DEFAULT_TIMEOUT,
+    total_timeout: float | None = DEFAULT_TOTAL_TIMEOUT,
     headers: dict[str, str] | None = None,
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
@@ -856,7 +860,10 @@ async def safe_download(
         allow_local: If True, allows requests to private/internal IP addresses.
                     Cloud metadata addresses are refused regardless.
         max_redirects: Maximum number of redirects to follow (default: 10).
-        timeout: Request timeout in seconds (default: 30).
+        timeout: Timeout in seconds for each connect, read and write (default: 30). It bounds each
+            operation on its own, not the whole download; use `total_timeout` for that.
+        total_timeout: Timeout in seconds for the whole download, every redirect hop and the body
+            read included (default: 300). Pass `None` to leave the whole download unbounded.
         max_bytes: Maximum response-body size in bytes (default: 50 MiB). The response body
             is read as a stream and rejected once either the decoded body or the
             encoded stream it arrives in exceeds this limit. With a limit, only unencoded
@@ -901,7 +908,8 @@ async def safe_download(
         UserError: If `per_request_headers` returns a `Host` header, or anything other than a mapping or `None`.
         httpx2.HTTPStatusError: If the response has an error status code. When legacy
             `httpx` is installed, this also matches `httpx.HTTPStatusError` handlers.
-        httpx2.RequestError: If the request fails or the response body cannot be read.
+        httpx2.RequestError: If the request fails, the response body cannot be read, or
+            `total_timeout` passes before the download finishes.
             Request errors are re-raised at family level, so the specific subclass
             (`ConnectError`, `TimeoutException`, ...) is not preserved and handlers must
             catch `httpx2.RequestError` itself; when legacy `httpx` is installed, they also
@@ -911,7 +919,55 @@ async def safe_download(
     """
     if max_bytes is not None and max_bytes < 0:
         raise ValueError('max_bytes must be non-negative')
+    if total_timeout is not None and total_timeout < 0:
+        raise ValueError('total_timeout must be non-negative')
 
+    deadline_request: list[httpx2.Request | None] = [None]
+    deadline_scope: anyio.CancelScope | None = None
+    try:
+        with ExitStack() as stack:
+            if total_timeout is not None:
+                deadline_scope = stack.enter_context(anyio.fail_after(total_timeout))
+                stack.enter_context(abandon_threads_on_cancel())
+            return await _download_following_redirects(
+                url,
+                allow_local=allow_local,
+                max_redirects=max_redirects,
+                timeout=timeout,
+                headers=headers,
+                allowed_domains=allowed_domains,
+                blocked_domains=blocked_domains,
+                max_bytes=max_bytes,
+                per_request_headers=per_request_headers,
+                deadline_request=deadline_request,
+            )
+    except TimeoutError:
+        # Only the deadline's own scope expiry becomes a total timeout; a `TimeoutError` from
+        # inside the download keeps its own type when the deadline scope did not cancel it.
+        if deadline_scope is None or not deadline_scope.cancelled_caught:
+            raise
+        message = f'Download exceeded the total timeout of {total_timeout} seconds.'
+        if deadline_request[0] is None:
+            # No hop had built a request yet; an `httpx2` timeout without one cannot be converted
+            # through its `request` property, which raises `RuntimeError` while unset.
+            raise _CompatibleRequestError(message) from None
+        raise _compatible_request_error(httpx2.TimeoutException(message, request=deadline_request[0])) from None
+
+
+async def _download_following_redirects(
+    url: str,
+    *,
+    allow_local: bool,
+    max_redirects: int,
+    timeout: int,
+    headers: dict[str, str] | None,
+    allowed_domains: list[str] | None,
+    blocked_domains: list[str] | None,
+    max_bytes: int | None,
+    per_request_headers: PerRequestHeadersFunc | None,
+    deadline_request: list[httpx2.Request | None],
+) -> httpx2.Response:
+    """Run the redirect loop for `safe_download`, recording each hop's request in `deadline_request`."""
     current_url = url
     redirects_followed = 0
     effective_headers: dict[str, str] = dict(headers) if headers else {}
@@ -957,6 +1013,7 @@ async def safe_download(
             )
 
             request = client.build_request('GET', request_url, headers=request_headers, extensions=extensions)
+            deadline_request[0] = request
             response = await _send_request(client, request)
 
             # Store response cookies using the original hostname, then remove the

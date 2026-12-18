@@ -126,6 +126,8 @@ print(result.output)
 
 By default the tool caps returned text at 50,000 characters (`max_content_length`) and caps the
 downloaded response body at 50 MiB (`max_download_bytes`). Pass `None` for either to disable that limit.
+The whole fetch is also bounded by `total_timeout`, 300 seconds by default; pass `total_timeout=None` to
+lift that limit. See [`safe_download`](input.md#safe-download).
 Unusually complex HTML may still exceed the tool's separate conversion limit; the tool then asks the model to try something else.
 HTML is converted to markdown in a worker thread, at most four pages at a time per event loop; further HTML responses wait for a free slot.
 JSON is indented in a worker thread, only as far as the returned text needs. With `max_content_length=None`, a JSON response whose indented form would pass 20 million characters is returned as fetched.
