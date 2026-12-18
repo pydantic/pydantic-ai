@@ -55,6 +55,7 @@ from typing import (
     overload,
 )
 
+import anyio
 import httpx2
 from pydantic import Field
 from typing_extensions import TypeAliasType, TypedDict, deprecated
@@ -269,9 +270,15 @@ _MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES = 500 * 1024 * 1024
 
 @dataclass
 class _DownloadBudget:
-    """The bytes left for the file URLs one model request downloads."""
+    """The bytes left for the file URLs downloaded within one total: one model request's, or a shared one."""
 
     remaining: int
+    shared_lock: anyio.Lock | None = None
+    """Set when the model requests made inside the total charge it too, instead of each opening a total of its own.
+
+    Its downloads then run one at a time, since each one in flight reserves up to the per-file limit: requests made at
+    the same time would otherwise be refused once less than that is left per download, however small their files.
+    """
 
 
 # A mutable budget, so a download in a task the request spawned charges the same total.
@@ -279,9 +286,17 @@ _request_download_budget: ContextVar[_DownloadBudget | None] = ContextVar('_requ
 
 
 @contextmanager
-def _open_request_download_budget() -> Generator[None]:
-    """Give the file URLs downloaded until exit one total of `_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES`."""
-    token = _request_download_budget.set(_DownloadBudget(_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES))
+def _open_request_download_budget(*, shared: bool = False) -> Generator[None]:
+    """Give the file URLs downloaded until exit one total of `_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES`.
+
+    With `shared`, the model requests made until exit charge this total too, instead of each opening its own, and its
+    downloads run one at a time. Inside a shared total, this opens none.
+    """
+    if (budget := _request_download_budget.get()) is not None and budget.shared_lock is not None:
+        yield
+        return
+    lock = anyio.Lock() if shared else None
+    token = _request_download_budget.set(_DownloadBudget(_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES, shared_lock=lock))
     try:
         yield
     finally:
@@ -1368,7 +1383,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """Give each call of a method of `cls` that builds one request its own total for the file URLs it downloads.
 
         Done here, for every model class, so a request that carries many file URLs can't download the per-file limit
-        once per URL. A model that calls another one, like `FallbackModel`, gives each inner request its own total.
+        once per URL. A model that calls another one, like `FallbackModel`, gives each inner request its own total,
+        except inside a shared total, which every request charges.
         """
         for name in ('request', 'count_tokens', 'batch_encode', 'compact_messages'):
             method = cls.__dict__.get(name)
@@ -4645,26 +4661,27 @@ async def _download_within_request_budget(url: str, *, allow_local: bool) -> htt
     if budget is None:
         return await safe_download(url, allow_local=allow_local, max_bytes=_MAX_FILE_URL_DOWNLOAD_BYTES)
 
-    # Reserved before the download and the unused part refunded after, so downloads running at the same time can't
-    # each claim what is left. Each reservation takes up to the per-file limit, so more downloads in flight at once
-    # than the total holds per-file limits are refused however small they are: no model downloads concurrently, and
-    # one that starts to needs a different scheme.
-    max_bytes = min(_MAX_FILE_URL_DOWNLOAD_BYTES, budget.remaining)
-    budget.remaining -= max_bytes
-    downloaded = 0
-    try:
-        response = await safe_download(url, allow_local=allow_local, max_bytes=max_bytes)
-        downloaded = len(response.content)
-    except _DownloadTooLargeError as e:
-        if max_bytes == _MAX_FILE_URL_DOWNLOAD_BYTES:
-            raise
-        raise ValueError(
-            f'File URL downloads for one model request exceed the total of {_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES} bytes; '
-            'pass large files as `BinaryContent` instead.'
-        ) from e
-    finally:
-        budget.remaining += max_bytes - downloaded
-    return response
+    async with budget.shared_lock if budget.shared_lock is not None else nullcontext():
+        # Reserved before the download and the unused part refunded after, so downloads running at the same time
+        # can't each claim what is left. Each reservation takes up to the per-file limit, so more downloads in flight
+        # at once than the total holds per-file limits are refused however small they are: no model downloads
+        # concurrently, and a shared total downloads one at a time.
+        max_bytes = min(_MAX_FILE_URL_DOWNLOAD_BYTES, budget.remaining)
+        budget.remaining -= max_bytes
+        downloaded = 0
+        try:
+            response = await safe_download(url, allow_local=allow_local, max_bytes=max_bytes)
+            downloaded = len(response.content)
+        except _DownloadTooLargeError as e:
+            if max_bytes == _MAX_FILE_URL_DOWNLOAD_BYTES:
+                raise
+            raise ValueError(
+                f'File URL downloads for one model request exceed the total of {_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES} bytes; '
+                'pass large files as `BinaryContent` instead.'
+            ) from e
+        finally:
+            budget.remaining += max_bytes - downloaded
+        return response
 
 
 @overload

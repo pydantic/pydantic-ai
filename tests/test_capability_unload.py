@@ -472,6 +472,49 @@ async def test_cold_unload_respects_toolset_entry(reloadable: bool, wrapper: boo
         assert events == []
 
 
+@pytest.mark.parametrize('cold', [False, True])
+async def test_refusal_after_unload_counts_against_the_run_tool_retries(cold: bool) -> None:
+    """A refused call to an unloaded tool is charged against the run's tool-retry budget, also on a cold restart.
+
+    On a cold run the stored definitions of a toolset that has to be entered stand in for it, so they take the run's
+    budget rather than a fixed one.
+    """
+
+    class LeafNeedsEntry(FunctionToolset[object]):
+        async def __aenter__(self) -> Self:
+            return await super().__aenter__()
+
+    def refunds() -> Capability[object]:
+        tools = LeafNeedsEntry()
+
+        @tools.tool_plain
+        def refund_status(order_id: str) -> str:
+            raise AssertionError('unloaded tool executed')  # pragma: no cover
+
+        return Capability[object](id='refunds', description='Refund tools.', toolsets=[tools], defer_loading=True)
+
+    # The first refusal is free and `retries=3` counts the next three; with the budget of 1 the run would end early.
+    calls = ['refund_status'] * 4
+    first_script = Script(['load_capability', 'close_for_good'] + ([] if cold else calls))
+    first = Agent(FunctionModel(first_script), capabilities=[refunds()], retries=3)
+    _with_unloading_tool(first)
+    result = await first.run('Was I refunded?')
+    if cold:
+        history = ModelMessagesTypeAdapter.validate_json(result.all_messages_json())
+        script = Script(calls, skip=3)
+        agent = Agent(FunctionModel(script), capabilities=[refunds()], retries=3)
+        _with_unloading_tool(agent)
+        result = await agent.run('Again?', message_history=history)
+
+    assert [
+        part.content
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'refund_status'
+    ] == [_REFUSED_FOR_GOOD] * 4
+
+
 @pytest.mark.parametrize('needs_entry', [False, True])
 async def test_unload_keeps_the_order_the_tools_were_offered_in(needs_entry: bool) -> None:
     """An unload records a capability's tools in the order the model was offered them, not sorted by name.

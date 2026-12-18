@@ -93,19 +93,19 @@ Earlier releases declared no default `id`, so two always failed on the tool name
 
 ## Telemetry
 
-Each search opens a `smart search` span under its tool call, on the run's tracer:
+Each search opens a `smart search` span under its tool call:
 
 | Attribute | Value |
 |---|---|
-| `smart_search.judge_model` | the judge model |
-| `smart_search.files`, `.skipped_files`, `.snippets`, `.evaluated` | the coverage figures |
-| `smart_search.selection_complete` | whether every snippet was judged |
-| `smart_search.indexed_files` | files the search chunked and indexed; with `cache_index`, only new and changed ones |
-| `smart_search.matches`, `.omitted_matches` | matches returned, and matches cut by `limit` |
-| `smart_search.query` | the query, only when the run includes content in traces |
+| `pydantic_ai.smart_search.judge_model` | the judge model |
+| `pydantic_ai.smart_search.files`, `.skipped_files`, `.snippets`, `.evaluated` | the coverage figures |
+| `pydantic_ai.smart_search.selection_complete` | whether every snippet was judged |
+| `pydantic_ai.smart_search.indexed_files` | files the search chunked and indexed; with `cache_index`, only new and changed ones |
+| `pydantic_ai.smart_search.matches`, `.omitted_matches` | matches returned, and matches cut by `limit` |
+| `pydantic_ai.smart_search.query` | the query, only when the run includes content in traces |
 
-A failed search records no exception on this span; the enclosing tool span reports it, redacted by the run's
-`include_content`. The judge runs are traced under the host run's instrumentation and `include_content` setting (and
+A failed search marks the span as an error with `error.type`; the exception's message, which can quote the
+arguments, is recorded only when the run includes content in traces. The judge runs are traced under the host run's instrumentation and `include_content` setting (and
 not at all when the host run isn't instrumented), and their usage is added to the run's. Inside a durable engine
 worker, such as a Temporal activity, the run's capabilities are not available, so the judge runs follow the worker's
 own instrumentation, recording content only if the run allowed it.
