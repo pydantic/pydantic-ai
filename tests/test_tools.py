@@ -5140,6 +5140,10 @@ def test_args_validator_tool_from_schema():
 
 
 def test_from_schema_strict():
+    """`Tool.from_schema(strict=True)` sets `tool_def.strict`.
+
+    Not a VCR test: it pins the `ToolDefinition` built from a JSON schema, before any provider request.
+    """
     json_schema = {
         'type': 'object',
         'properties': {'x': {'type': 'integer'}},
@@ -5161,6 +5165,10 @@ def test_from_schema_strict():
 
 
 def test_from_schema_accepts_tool_options():
+    """Each `Tool.__init__` option `from_schema` accepts lands on the constructed tool.
+
+    Not a VCR test: it pins the attributes `from_schema` forwards, before any provider request.
+    """
     json_schema = {
         'type': 'object',
         'properties': {'x': {'type': 'integer'}},
@@ -5218,6 +5226,10 @@ def test_from_schema_accepts_tool_options():
 
 
 def test_from_schema_signature_matches_init():
+    """`Tool.from_schema` and `Tool.__init__` accept the same options.
+
+    Not a VCR test: it compares the two signatures and makes no provider request.
+    """
     from_schema_params = set(inspect.signature(Tool.from_schema).parameters) - {'cls'}
     init_params = set(inspect.signature(Tool.__init__).parameters) - {'self'}
     # Options that only make sense when the schema is generated from the function itself.
