@@ -2242,7 +2242,7 @@ async def test_on_a_model_without_updates_a_processor_that_drops_the_load_refuse
     if drop_the_load:
         with pytest.raises(
             UserError,
-            match=r"deferred capabilities that contribute tools are not supported; remove `defer_loading=True` from: 'weather'",
+            match=r"deferred capabilities that contribute tools are not supported; remove `defer_loading` from: 'weather'",
         ):
             async with session:
                 pass  # pragma: no cover

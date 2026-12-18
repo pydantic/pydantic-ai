@@ -242,6 +242,12 @@ so the tool returns them as its result, which works on every provider. When a se
 [seeded](history.md#seeding-a-session) with the history of a regular run that loaded a capability, the
 session's instructions include that capability's instructions instead.
 
+A session can't pause for an approval, so the model's load of a capability with
+[`defer_loading='require_approval'`](../capabilities/on-demand.md#requiring-approval-to-load) only
+goes through when a [`HandleDeferredToolCalls`](tools.md#deferred-and-approval-required-tools) handler
+approves it inline. Without one, the load fails with an error result that says it requires approval,
+and the capability stays unloaded.
+
 A capability that contributes tools also has to give the model those tools mid-conversation. On a
 model whose [profile](overview.md#provider-support) sets
 [`supports_tool_updates`][pydantic_ai.realtime.RealtimeModelProfile.supports_tool_updates] (OpenAI

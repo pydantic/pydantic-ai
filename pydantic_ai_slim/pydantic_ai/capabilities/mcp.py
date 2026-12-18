@@ -13,6 +13,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
 from ._native_restrictions import NativeRestriction
+from .abstract import DeferLoading
 from .native_or_local import NativeOrLocalTool
 
 if TYPE_CHECKING:
@@ -113,7 +114,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         tool_prefix: str | bool | None = None,
         description: str | None = None,
         include_instructions: bool = True,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> None:
         if tool_prefix == '':
             raise UserError(
@@ -374,7 +375,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         tool_prefix: str | bool | None = None,
         description: str | None = None,
         include_instructions: bool = True,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> MCP[AgentDepsT]:
         """Construct an `MCP` capability from spec-serializable args.
 

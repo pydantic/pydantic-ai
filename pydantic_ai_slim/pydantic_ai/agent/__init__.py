@@ -65,6 +65,7 @@ from .. import (
     usage as _usage,
 )
 from .._agent_graph import (
+    _DELEGATING_GET_WRAPPER_TOOLSET,  # pyright: ignore[reportPrivateUsage]
     CallToolsNode,
     CapturedConversation,
     EndStrategy,
@@ -88,7 +89,7 @@ from .._cancel import (
 from .._capability_activation import activate_capabilities, deactivate_capabilities
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
-from .._deferred_capabilities import registered_loaded_capability_ids
+from .._deferred_capabilities import is_deferred, registered_loaded_capability_ids, requires_load_approval
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -6237,7 +6238,7 @@ def _realtime_deferred_capability_ids(run_context: RunContext[Any], model: Realt
     deferred = {
         capability_id: capability
         for capability_id, capability in run_context.capabilities.items()
-        if capability.defer_loading is True
+        if is_deferred(capability)
     }
     if native_tool_capability_ids := [
         capability_id for capability_id, capability in deferred.items() if capability.get_native_tools() or ()
@@ -6245,7 +6246,7 @@ def _realtime_deferred_capability_ids(run_context: RunContext[Any], model: Realt
         formatted_ids = ', '.join(repr(capability_id) for capability_id in native_tool_capability_ids)
         raise exceptions.UserError(
             'Realtime sessions cannot turn on native tools mid-session, so deferred capabilities that '
-            f'contribute native tools are not supported; remove `defer_loading=True` from: {formatted_ids}.'
+            f'contribute native tools are not supported; remove `defer_loading` from: {formatted_ids}.'
         )
     if model.profile.get('supports_tool_updates', False):
         return set(deferred)
@@ -6257,7 +6258,7 @@ def _realtime_deferred_capability_ids(run_context: RunContext[Any], model: Realt
         formatted_ids = ', '.join(repr(capability_id) for capability_id in tool_capability_ids)
         raise exceptions.UserError(
             f'The {model.model_name!r} realtime model keeps the tools a session opened with, so deferred '
-            f'capabilities that contribute tools are not supported; remove `defer_loading=True` from: {formatted_ids}.'
+            f'capabilities that contribute tools are not supported; remove `defer_loading` from: {formatted_ids}.'
         )
     return set(deferred)
 
@@ -6592,12 +6593,74 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
     """Reject a deferred capability inside another one: loading the outer one reveals everything in it."""
     for inner in leaf_capabilities(capability):
         # One without an `id` is left to the explicit-`id` check, which names the actual problem.
-        if inner is not capability and inner.defer_loading is True and inner.id is not None:
+        if inner is not capability and is_deferred(inner) and inner.id is not None:
             raise exceptions.UserError(
                 f'Deferred capability {inner.id!r} is inside deferred capability {capability.id!r}. '
-                f'Loading {capability.id!r} already loads everything in it, so remove `defer_loading=True` '
+                f'Loading {capability.id!r} already loads everything in it, so remove `defer_loading` '
                 f'from {inner.id!r}, or pass it to the agent separately to load it on its own.'
             )
+
+
+def _reject_approval_over_wrapper_toolset(capability: AbstractCapability[Any]) -> None:
+    """Reject `defer_loading='require_approval'` where the approval can't gate what the capability adds.
+
+    A wrapper toolset is installed when the run starts, before any load, so the tools it adds, such as Code Mode's
+    `run_code`, would be offered without the approval. A wrapper with its own `id` doesn't adopt the wrapped
+    capability's `defer_loading` and is registered in its place, so unless the wrapper requires approval itself, the
+    wrapped capability's tools and instructions would be offered without it. This covers every capability in the tree
+    that requires approval, including one inside a wrapper, which is not registered separately.
+    """
+
+    def find(node: AbstractCapability[Any], stand_in: AbstractCapability[Any] | None) -> None:
+        # `stand_in` is the registered wrapper loaded in place of `node`. A group under it is registered as well, but
+        # the wrapper still offers the group's tools and instructions, so the group is checked against it too.
+        if requires_load_approval(node):
+            _reject_wrapper_toolset_under_approval(node)
+            _reject_approval_skipped_by_stand_in(node, stand_in)
+        if isinstance(node, WrapperCapability):
+            find(node.wrapped, node if stand_in is None else stand_in)
+
+    for leaf in leaf_capabilities(capability):
+        find(leaf, None)
+
+
+def _reject_wrapper_toolset_under_approval(approved: AbstractCapability[Any]) -> None:
+    """Reject a capability in `approved`'s tree that wraps the agent's toolset, which no load can gate."""
+
+    def visit(leaf: AbstractCapability[Any]) -> None:
+        if type(leaf).get_wrapper_toolset not in _DELEGATING_GET_WRAPPER_TOOLSET:
+            raise exceptions.UserError(
+                f"`defer_loading='require_approval'` on {approved.id!r} can't gate `{type(leaf).__name__}`: it "
+                "wraps the agent's toolset from the start of the run, before any load, so the approval would "
+                'not cover the tools it adds. Leave it out of the approval-gated capability.'
+            )
+        if isinstance(leaf, WrapperCapability):
+            leaf.wrapped.apply(visit)
+
+    approved.apply(visit)
+
+
+def _reject_approval_skipped_by_stand_in(
+    approved: AbstractCapability[Any], stand_in: AbstractCapability[Any] | None
+) -> None:
+    """Reject an approval-gated capability whose registered stand-in, a wrapper with its own `id`, loads without it."""
+    if stand_in is None or requires_load_approval(stand_in):
+        return
+    raise exceptions.UserError(
+        f"`defer_loading='require_approval'` on {approved.id!r} is inside `{type(stand_in).__name__}` "
+        f'{stand_in.id!r}, which is loaded in its place without the approval: a wrapper with its own `id` '
+        "doesn't take the `defer_loading` of the capability it wraps. Give the wrapper "
+        "`defer_loading='require_approval'`, or leave out its `id`."
+    )
+
+
+def _validate_defer_loading(cap: AbstractCapability[Any]) -> None:
+    """Reject a `defer_loading` that isn't a bool or `'require_approval'`: a typo would leave the capability always on."""
+    if not isinstance(cap.defer_loading, bool) and cap.defer_loading != 'require_approval':
+        raise exceptions.UserError(
+            f"`{type(cap).__name__}` has `defer_loading={cap.defer_loading!r}`, which isn't `True`, `False` or "
+            "`'require_approval'`."
+        )
 
 
 def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) -> set[str]:
@@ -6617,18 +6680,19 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
     """
     owners: dict[str, AbstractCapability[Any]] = {}
     for cap in capabilities:
-        if cap.defer_loading is True and cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        _validate_defer_loading(cap)
+        if is_deferred(cap) and cap._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
             raise exceptions.UserError(
                 f"`{type(cap).__name__}` supplies the run's workspace, which is chosen when the run starts, so it "
-                "can't be deferred. Remove `defer_loading=True`."
+                "can't be deferred. Remove `defer_loading`."
             )
-        if cap.defer_loading is True and cap.id is None:
+        if is_deferred(cap) and cap.id is None:
             raise exceptions.UserError(
-                'Deferred capabilities must use stable explicit `id` values. '
-                'Pass `id=...` when using `defer_loading=True`.'
+                'Deferred capabilities must use stable explicit `id` values. Pass `id=...` when using `defer_loading`.'
             )
-        if cap.defer_loading is True:
+        if is_deferred(cap):
             _reject_nested_deferral(cap)
+        _reject_approval_over_wrapper_toolset(cap)
         if cap.id is None:
             continue
         _instructions.validate_instruction_id_segment(cap.id, kind='Capability id')
@@ -6766,7 +6830,7 @@ def _needs_deferred_loader(
     per-step `DynamicCapability` may return one at any later step, so it gets the loader from the start: adding the
     `load_capability` tool then would change the cached tool definitions.
     """
-    may_defer = any(capability.defer_loading is True for capability in capabilities.values())
+    may_defer = any(is_deferred(capability) for capability in capabilities.values())
     return (may_defer or has_per_step_capabilities(capabilities.values())) and not has_capability_type(
         [run_capability], DeferredCapabilityLoader
     )
@@ -6785,7 +6849,7 @@ def _session_loaded_capability_ids(
     loaded = [
         (capability_id, capability)
         for capability_id in _instructions.LoadedInstructionValues.of(message_history or ()).stated_in_history
-        if (capability := run_context.capabilities.get(capability_id)) is not None and capability.defer_loading is True
+        if (capability := run_context.capabilities.get(capability_id)) is not None and is_deferred(capability)
     ]
     ids = [
         capability_id

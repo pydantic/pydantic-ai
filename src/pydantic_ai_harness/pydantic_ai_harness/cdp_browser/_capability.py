@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT
@@ -217,7 +218,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             session_scope=self.session_scope,
             id=self.id,
         )
-        toolset._lazy = self.defer_loading  # pyright: ignore[reportPrivateUsage]
+        toolset._lazy = bool(self.defer_loading)  # pyright: ignore[reportPrivateUsage]
         if self.session_scope == 'agent':
             self._shared = toolset
         return toolset
@@ -253,7 +254,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         session_scope: Literal['run', 'agent'] = 'run',
         id: str | None = 'cdp_browser',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> CDPBrowser[AgentDepsT]:
         """Construct the capability from serializable spec options; `policy` is left out, as it can carry code."""
         return cls(

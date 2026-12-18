@@ -15,7 +15,7 @@ from pydantic_ai._instructions import (
     validate_instruction_name,
 )
 from pydantic_ai._run_context import AgentDepsT, RunContext
-from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityDescription
+from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityDescription, DeferLoading
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     InstructionChangePolicy,
@@ -89,7 +89,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         tools: Sequence[Tool[AgentDepsT] | ToolFuncEither[AgentDepsT, ...]] = (),
         id: str | None = None,
         description: CapabilityDescription[AgentDepsT] | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> None:
         """Build a capability from instructions, tools, toolsets, and an optional description.
 
@@ -106,7 +106,8 @@ class Capability(AbstractCapability[AgentDepsT]):
             description: Static string or callable description, returned from `get_description()`.
                 For a deferred capability it is shown to the model so it can decide whether to load it.
             defer_loading: When `True`, the capability's tools and instructions stay hidden until the
-                model loads it on demand via the `load_capability` tool; requires `id`.
+                model loads it on demand via the `load_capability` tool; requires `id`. `'require_approval'`
+                also needs the user's approval for the model's load.
         """
         resolved_toolsets: tuple[AgentToolset[AgentDepsT], ...]
         if toolsets is not None:

@@ -12,7 +12,7 @@ import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NotRequired, TypeVar, cast
 
 from pydantic import (
     BaseModel,
@@ -287,7 +287,10 @@ def has_generated_dataclass_init(cls: type[Any]) -> bool:
 
     `@dataclass` keeps an `__init__` written in the class body, and a decorator can replace the one it generates.
     """
-    init = cls.__init__
+    return _is_generated_init(cls.__init__)
+
+
+def _is_generated_init(init: object) -> bool:
     # `@dataclass` defines each `__init__` it generates inside a `__create_fn__` function.
     return inspect.isfunction(init) and init.__code__.co_qualname == '__create_fn__.<locals>.__init__'
 
@@ -399,7 +402,7 @@ def _spec_param_type_hints(
     hints.pop('return', None)
 
     # Filter out non-serializable types (TypeVars, Callables) from unions
-    type_hints = {k: fv for k, v in hints.items() if (fv := filter_serializable_type(v)) is not None}
+    type_hints = {k: fv for k, v in hints.items() if (fv := filter_serializable_type(_without_final(v))) is not None}
     unrepresentable = hints.keys() - type_hints.keys()
 
     required_type_hints: dict[str, Any] = {}
@@ -439,13 +442,24 @@ def _spec_annotation_hints(
     if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in parameters.values()):
         hints = get_function_type_hints(target, include_keys=_non_classvar_names(target))
         return {name: hint for name, hint in hints.items() if not is_classvar_annotation(hint)}, False
+    return _hints_by_parameter(target, cls, receiver)
+
+
+def _hints_by_parameter(
+    target: Callable[..., object], cls: type[Any], receiver: str | None
+) -> tuple[dict[str, Any], bool]:
+    """The resolved type hints of `target`'s parameters, and if resolved one at a time."""
+    parameters = inspect.signature(target).parameters
     try:
         return get_function_type_hints(target, include_keys=set(parameters)), False
     except (NameError, TypeError, AttributeError):
         # Any other target may take parameters its signature doesn't show, so a schema of the others could mislead.
-        if not ((target is cls or target is cls.__init__) and has_generated_dataclass_init(cls)):
+        if not _takes_only_its_signature(target, cls):
             raise
-    return _resolve_hints_one_at_a_time(target, cls, [name for name in parameters if name != receiver]), True
+    # A hint inherited from a base class may name something that `cls`'s module doesn't import, like `DeferLoading`. It
+    # resolves in the module of the class declaring it, so only a hint that resolves nowhere leaves the schema partial.
+    hints, all_resolved = _resolve_hints_one_at_a_time(target, cls, [name for name in parameters if name != receiver])
+    return hints, not all_resolved
 
 
 def _non_classvar_names(target: Callable[..., object]) -> set[str] | None:
@@ -458,9 +472,43 @@ def _non_classvar_names(target: Callable[..., object]) -> set[str] | None:
     return {name for name, annotation in own_annotations(target).items() if not is_classvar_annotation(annotation)}
 
 
-def _resolve_hints_one_at_a_time(target: Callable[..., object], cls: type[Any], names: list[str]) -> dict[str, Any]:
-    """The type hints of `target`'s `names` that resolve, resolved one at a time."""
+def _takes_only_its_signature(target: Callable[..., object], cls: type[Any]) -> bool:
+    """Whether `target` is `cls` or its `__init__`, and `@dataclass` generated that `__init__`, perhaps decorated."""
+    if target is cls:
+        return has_generated_dataclass_init(cls)
+    return target is cls.__init__ and _is_generated_init(inspect.unwrap(target))
+
+
+def init_hints_resolve(cls: type[Any]) -> bool:
+    """Whether every type hint of `cls.__init__` resolves.
+
+    An `__init__` that `@dataclass` generated, perhaps decorated, resolves each field's hint in the module of the class
+    declaring it, as `typing.get_type_hints` does for the class, so a hint inherited from a base class that names
+    something `cls`'s module doesn't import, like `DeferLoading`, still resolves.
+    """
+    init = cls.__init__
+    if not _is_generated_init(inspect.unwrap(init)):
+        try:
+            get_function_type_hints(init)
+        except (NameError, TypeError, AttributeError):
+            return False
+        return True
+    try:
+        return _resolve_hints_one_at_a_time(init, cls, list(inspect.signature(init).parameters)[1:])[1]
+    except Exception:  # A hint that raises something else, like a syntax error, doesn't resolve either.
+        return False
+
+
+def _resolve_hints_one_at_a_time(
+    target: Callable[..., object], cls: type[Any], names: list[str]
+) -> tuple[dict[str, Any], bool]:
+    """The type hints of `target`'s `names` that resolve, resolved one at a time, and whether every one did.
+
+    Each resolves in the module of the class declaring it, so a hint inherited from a base class that names
+    something `cls`'s module doesn't import, like `DeferLoading`, still resolves.
+    """
     hints: dict[str, Any] = {}
+    all_resolved = True
     for name in names:
         module = _declaring_module(target, cls, name)
         try:
@@ -468,12 +516,15 @@ def _resolve_hints_one_at_a_time(target: Callable[..., object], cls: type[Any], 
                 target, include_keys={name}, globalns=None if module is None else vars(module)
             )
         except (NameError, TypeError, AttributeError):
+            all_resolved = False
             continue
         # A value like `5` or `...` isn't a type: pydantic would accept any value for it, with a warning.
         value = hint.get(name, None)
         if value is None or isinstance(value, type | str) or type(value).__module__ != 'builtins':
             hints |= hint
-    return hints
+        else:
+            all_resolved = False
+    return hints, all_resolved
 
 
 def _declaring_module(target: Callable[..., object], cls: type[Any], name: str) -> types.ModuleType | None:
@@ -489,6 +540,18 @@ def _declaring_module(target: Callable[..., object], cls: type[Any], name: str) 
         None,
     )
     return None if declaring is None else sys.modules.get(declaring.__module__)
+
+
+def _without_final(type_hint: object) -> object:
+    """`type_hint` without a `Final` qualifier, which `@dataclass` copies from a field's annotation to its `__init__`.
+
+    The parameter takes a value of the qualified type, and a bare `Final` names none.
+    """
+    if type_hint is Final:
+        return Any
+    if typing.get_origin(type_hint) is Final:
+        [type_hint] = typing.get_args(type_hint)
+    return type_hint
 
 
 def _without_not_required(type_hint: object) -> object:

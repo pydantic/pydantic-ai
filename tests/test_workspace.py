@@ -25,6 +25,7 @@ from pydantic_ai import Agent, RunContext, UserError, capture_run_messages
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
+    DeferLoading,
     DynamicCapability,
     LocalWorkspace,
     WindowsWorkspace,
@@ -1856,13 +1857,17 @@ async def test_new_workspace_without_a_supplier_raises() -> None:
 
 
 @posix_only
-async def test_a_workspace_capability_cannot_be_deferred(tmp_path: Path) -> None:
+@pytest.mark.parametrize('defer_loading', [True, 'require_approval'])
+async def test_a_workspace_capability_cannot_be_deferred(tmp_path: Path, defer_loading: DeferLoading) -> None:
     message = "supplies the run's workspace, which is chosen when the run starts, so it can't be deferred"
     with pytest.raises(UserError, match=f'`WrapperCapability` {message}'):
-        Agent(TestModel(), capabilities=[WrapperCapability(LocalWorkspace(tmp_path), defer_loading=True, id='ws')])
+        Agent(
+            TestModel(),
+            capabilities=[WrapperCapability(LocalWorkspace(tmp_path), defer_loading=defer_loading, id='ws')],
+        )
 
     with pytest.raises(UserError, match=f'`LocalWorkspace` {message}'):
-        Agent(TestModel(), capabilities=[LocalWorkspace(tmp_path, defer_loading=True)])
+        Agent(TestModel(), capabilities=[LocalWorkspace(tmp_path, defer_loading=defer_loading)])
 
 
 async def test_wrapper_composes_workspace_policy_over_combined_capability() -> None:

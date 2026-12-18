@@ -23,9 +23,12 @@ import weakref
 from collections.abc import Callable, Sequence
 from copy import copy
 from types import CodeType, FunctionType
-from typing import Literal, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from typing_extensions import TypedDict
+
+if TYPE_CHECKING:
+    from pydantic_ai.capabilities.abstract import DeferLoading
 
 
 class HarnessDeprecationWarning(UserWarning):
@@ -253,7 +256,7 @@ def renamed_duration_limit(
     return renamed
 
 
-def warn_deferred_control(owner: str, defer_loading: bool, *, stacklevel: int = 4) -> None:
+def warn_deferred_control(owner: str, defer_loading: DeferLoading, *, stacklevel: int = 4) -> None:
     """Emit a `UserWarning` when the safety control `owner` is deferred on its own.
 
     Its hooks do not run until the model loads it, so the model can avoid the control by never loading it.
@@ -261,7 +264,7 @@ def warn_deferred_control(owner: str, defer_loading: bool, *, stacklevel: int = 
     """
     if defer_loading:
         warnings.warn(
-            f'`{owner}(defer_loading=True)` does nothing until the model loads it, so the run goes unchecked '
+            f'`{owner}(defer_loading={defer_loading!r})` does nothing until the model loads it, so the run goes unchecked '
             'until then. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.',
             stacklevel=stacklevel_past_positional_shim(stacklevel),
         )

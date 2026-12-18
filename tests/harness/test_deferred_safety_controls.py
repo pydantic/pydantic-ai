@@ -11,11 +11,12 @@ from collections.abc import Callable
 import pytest
 
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
+from pydantic_ai.capabilities.abstract import DeferLoading
 from pydantic_ai_harness import RequireVerification, ToolCallJudge, TrajectoryJudge
 from pydantic_ai_harness.guardrails import ToolGuardrail
 from pydantic_ai_harness.permissions import Permissions
 
-CONTROLS: dict[str, Callable[[bool], AbstractCapability[None]]] = {
+CONTROLS: dict[str, Callable[[DeferLoading], AbstractCapability[None]]] = {
     'Permissions': lambda d: Permissions('read-only', id='c', defer_loading=d),
     'Permissions.from_spec': lambda d: Permissions.from_spec('read-only', id='c', defer_loading=d),
     'ToolCallJudge': lambda d: ToolCallJudge(model='test', question='Safe?', id='c', defer_loading=d),
@@ -33,6 +34,15 @@ def test_deferred_control_warns(name: str):
     owner = name.split('.')[0]
     with pytest.warns(UserWarning, match=rf'`{owner}\(defer_loading=True\)` does nothing until the model loads it'):
         CONTROLS[name](True)
+
+
+@pytest.mark.parametrize('name', CONTROLS)
+def test_control_deferred_behind_approval_warns(name: str):
+    owner = name.split('.')[0]
+    with pytest.warns(
+        UserWarning, match=rf"`{owner}\(defer_loading='require_approval'\)` does nothing until the model loads it"
+    ):
+        CONTROLS[name]('require_approval')
 
 
 @pytest.mark.parametrize('name', CONTROLS)

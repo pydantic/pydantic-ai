@@ -19,7 +19,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
 from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
-from pydantic_ai.capabilities.abstract import leaf_capabilities
+from pydantic_ai.capabilities.abstract import DeferLoading, leaf_capabilities
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturn, ToolReturnPart
@@ -374,7 +374,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         protected_commands: Sequence[str] = (),
         id: str | None = None,
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
     ) -> Permissions[AgentDepsT]:
         """Build the serializable configuration: fixed modes, and rules as mappings of `PermissionRule` fields."""
         return cls(

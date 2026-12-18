@@ -38,7 +38,7 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets.prepared import PreparedToolset
 
 from ._deprecated_fallback_model import check_deprecated_fallback_model
-from .abstract import AbstractCapability
+from .abstract import AbstractCapability, DeferLoading
 from .native_or_local import NativeOrLocalTool
 
 if TYPE_CHECKING:
@@ -358,7 +358,7 @@ class ImageGeneration(NativeOrLocalTool[AgentDepsT]):
         dimensions: ImageDimensions | None = None,
         aspect_ratio: ImageGenerationAspectRatio | None = None,
         id: str | None = 'image_generation',
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         description: str | None = None,
         # TODO(v3): remove `fallback_model`, the deprecated spelling of `fallback_subagent_model`.
         fallback_model: Model
@@ -637,7 +637,7 @@ class ImageGeneration(NativeOrLocalTool[AgentDepsT]):
         dimensions: ImageDimensions | None = None,
         aspect_ratio: ImageGenerationAspectRatio | None = None,
         id: str | None = 'image_generation',
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         description: str | None = None,
         # TODO(v3): remove `fallback_model`, the deprecated spelling of `fallback_subagent_model`. It is
         # spelled out here rather than left to `__init__` because the published spec schema forbids

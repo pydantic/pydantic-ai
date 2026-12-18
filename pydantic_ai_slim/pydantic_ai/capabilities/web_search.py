@@ -10,6 +10,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
 from ._native_restrictions import NativeRestriction
+from .abstract import DeferLoading
 from .native_or_local import NativeOrLocalTool
 
 WebSearchLocalStrategy = Literal['duckduckgo']
@@ -73,7 +74,7 @@ class WebSearch(NativeOrLocalTool[AgentDepsT]):
         max_uses: int | None = None,
         external_web_access: bool | None = None,
         id: str | None = 'web_search',
-        defer_loading: bool = False,
+        defer_loading: DeferLoading = False,
         description: str | None = None,
     ) -> None:
         self.id = id

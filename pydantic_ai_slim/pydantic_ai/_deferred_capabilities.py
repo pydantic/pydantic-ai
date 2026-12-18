@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING, Annotated, Literal, NotRequired
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired
 
 import pydantic
 from typing_extensions import TypedDict
@@ -21,7 +21,22 @@ from .messages import (
 )
 
 if TYPE_CHECKING:
+    from .capabilities.abstract import AbstractCapability
     from .messages import ModelMessage, ModelRequestPart, ModelResponsePart
+
+
+LOAD_APPROVAL_CATALOG_SUFFIX = " (needs the user's approval to load)"
+"""Ends the catalog line of a capability with `defer_loading='require_approval'`."""
+
+
+def is_deferred(capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability` stays hidden until loaded: `defer_loading` is `True` or `'require_approval'`."""
+    return capability.defer_loading is True or capability.defer_loading == 'require_approval'
+
+
+def requires_load_approval(capability: AbstractCapability[Any]) -> bool:
+    """Whether the model's `load_capability` call for `capability` needs the user's approval."""
+    return capability.defer_loading == 'require_approval'
 
 
 @pydantic.with_config(extra='allow')

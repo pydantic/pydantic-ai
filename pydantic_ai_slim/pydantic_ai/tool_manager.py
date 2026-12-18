@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from . import _run_user, _usage_attribution, _usage_reservations, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._deferred_capabilities import is_deferred
 from ._instrumentation import record_denied_tool_call
 from ._output import (
     ObjectOutputProcessor,
@@ -1066,7 +1067,7 @@ class ToolManager(Generic[AgentDepsT]):
         return sorted(
             capability_id
             for capability_id, capability in self.ctx.capabilities.items()
-            if capability.defer_loading is True and capability_id not in self.ctx.active_capability_ids
+            if is_deferred(capability) and capability_id not in self.ctx.active_capability_ids
         )
 
     def _unavailable_reason(self, tool_def: ToolDefinition) -> str | None:

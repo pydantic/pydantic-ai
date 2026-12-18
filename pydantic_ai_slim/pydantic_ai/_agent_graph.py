@@ -40,6 +40,7 @@ from opentelemetry.trace import Tracer
 from pydantic import ValidationError
 from typing_extensions import TypeVar
 
+from pydantic_ai._deferred_capabilities import is_deferred
 from pydantic_ai._fallback import AttemptLog, has_no_actionable_output
 from pydantic_ai._history_processor import HistoryProcessor
 from pydantic_ai._instrumentation import (
@@ -2506,7 +2507,7 @@ async def _get_loaded_instructions(
     resolved: dict[str, list[_messages.InstructionPart]] = {}
     for capability_id in capability_ids:
         capability = run_context.capabilities.get(capability_id)
-        if capability is not None and capability.defer_loading is True:
+        if capability is not None and is_deferred(capability):
             resolved[capability_id] = await resolve_loaded_capability_instructions(
                 capability_id, ctx.deps.tool_manager.toolset, run_context
             )
@@ -2763,9 +2764,7 @@ async def _prepare_request_parameters(
     native_tools = await _resolve_native_tools(ctx, run_context, function_tools, native_tool_factories)
 
     deferred_capability_ids = {
-        capability_id
-        for capability_id, capability in run_context.capabilities.items()
-        if capability.defer_loading is True
+        capability_id for capability_id, capability in run_context.capabilities.items() if is_deferred(capability)
     }
 
     return models.ModelRequestParameters(
@@ -5555,7 +5554,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             keep_without_parts={
                 capability_id
                 for capability_id, capability in ctx.deps.capabilities.items()
-                if capability.defer_loading is not True
+                if not is_deferred(capability)
             },
             authorities={
                 capability_id: capability._effective_authority  # pyright: ignore[reportPrivateUsage]
@@ -7648,7 +7647,7 @@ def _refresh_loaded_capability_ids(ctx: GraphRunContext[GraphAgentState, GraphAg
     # unconditional.)
     # A per-step `DynamicCapability` can also remove the last one, whose load then stops counting.
     if not ctx.deps.loaded_capability_ids and not any(
-        capability.defer_loading is True for capability in ctx.deps.capabilities.values()
+        is_deferred(capability) for capability in ctx.deps.capabilities.values()
     ):
         return
 
