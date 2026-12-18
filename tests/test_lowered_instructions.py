@@ -1307,7 +1307,9 @@ async def test_a_run_recorded_before_the_relay_still_states_a_lowered_deferred_w
 
     assert set(recorded_before.asked) == {WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH}
     assert offered == [['load_capability'], ['load_capability', gate], ['load_capability', gate]]
-    [catalog] = statements(result.all_messages())
+    # The wrapper's catalog entry, stated as data from the start, then its loaded block with the gate's catalog.
+    entry, catalog = statements(result.all_messages())
+    assert entry.id.name is not None and entry.id.name.startswith('deferred_description')
     assert (catalog.id, catalog.authority) == (InstructionId(CapabilityInstructionSource('w')), 'none')
     assert json.loads(catalog.content or '') == snapshot(
         {
