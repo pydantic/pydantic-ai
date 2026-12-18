@@ -41,7 +41,8 @@ class PathPolicyWorkspace(WrapperWorkspace):
       [`WorkspaceReadOnlyError`][pydantic_ai.workspaces.WorkspaceReadOnlyError].
 
     Removing, moving or copying a directory checks every path under it, at its old and its new place, before
-    anything changes. Removing or moving a symlink also checks where it leads, though only the link changes.
+    anything changes. Removing or moving a symlink also checks where it leads, though only the link changes, and
+    for a link to a directory that means every path under the directory it leads to.
     [`realpath`][pydantic_ai.workspaces.Workspace.realpath] answers for any path, as it reads
     no file, so it can show where a link to a denied path leads.
 
@@ -244,9 +245,9 @@ class PathPolicyWorkspace(WrapperWorkspace):
     async def _tree(self, directory: str) -> list[tuple[str, bool, str]]:
         """Every path under `directory`: relative to it, whether it is a directory, and where it leads.
 
-        Where it leads is relative to the working directory, as `_locations` gives it. A link to a directory, at the
-        top or below it, is listed but not followed, as removing, moving or copying the tree treats them as links.
-        Reads the wrapped workspace, so paths this policy hides are included.
+        Where it leads is relative to the working directory, as `_locations` gives it. A link to a directory at the top
+        is walked, as `_is_dir` explains; one below it is listed but not followed, as removing, moving or copying the
+        tree treats it as a link. Reads the wrapped workspace, so paths this policy hides are included.
         """
         if not await self._is_dir(directory):
             return []

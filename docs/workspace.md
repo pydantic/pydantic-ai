@@ -471,16 +471,15 @@ Pass it to a run with `agent.run(..., workspace=workspace)`, as the
 The patterns work like the arguments of the same names on the harness [`FileSystem`](harness/filesystem.md),
 and they apply to every tool and capability that uses the file methods of `ctx.workspace`, not only to one
 toolset. A path is checked as written and as it resolves when the call is made; a listing can still show a
-link's own name, and removing or moving a link also checks where it leads. While any pattern is set,
-commands are refused, since a command can read any file, and
-[`refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] is `True`, so tools that run
-commands, such as the harness `Shell`, are left out. For the same reason the harness `CapabilityCreation`
-and `DynamicOutput`, and Pax's IPython code mode, which run model-written Python on this machine, raise
-`UserError`, and Pax's Monty code mode doesn't mount the working directory. With a sandbox wrapper such as
-the harness
-[`BubblewrappedWorkspace`](harness/bubblewrap-sandbox.md), put the policy outside the sandbox, so its checks
-apply to the sandboxed file methods: `HideSecrets(BubblewrappedWorkspace(LocalWorkspace('.')))` with the
-capability below.
+link's own name, and removing or moving a link also checks where it leads, which for a link to a directory
+means every path under that directory. While any pattern is set, commands are refused, since a command can
+read any file, and [`refuses_commands`][pydantic_ai.workspaces.Workspace.refuses_commands] is `True`, so tools
+that run commands, such as the harness `Shell`, are left out. For the same reason the harness
+`CapabilityCreation` and `DynamicOutput`, and Pax's IPython code mode, which run model-written Python on this
+machine, raise `UserError`, and Pax's Monty code mode doesn't mount the working directory. With a sandbox
+wrapper such as the harness [`BubblewrappedWorkspace`](harness/bubblewrap-sandbox.md), put the policy outside
+the sandbox, so its checks apply to the sandboxed file methods:
+`HideSecrets(BubblewrappedWorkspace(LocalWorkspace('.')))` with the capability below.
 
 This limits what tools can do through the workspace; it is not a sandbox. It doesn't cover:
 
