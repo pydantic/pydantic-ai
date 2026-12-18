@@ -45,6 +45,7 @@ from pydantic_ai import (
     DeprecatedModelWarning,
     Embedder,
     ImageGenerator,
+    Transcriber,
 )
 from pydantic_ai._cache_health import ConversationCacheMarkStore
 from pydantic_ai.capabilities import Instrumentation, instrumentation as instrumentation_capability
@@ -1157,6 +1158,7 @@ def no_instrumentation_by_default():
     Agent.instrument_all(False)
     Embedder.instrument_all(False)
     ImageGenerator.instrument_all(False)
+    Transcriber.instrument_all(False)
 
 
 @pytest.fixture(autouse=True)
@@ -1915,6 +1917,11 @@ def xai_api_key() -> str:
 @pytest.fixture(scope='session')
 def elevenlabs_api_key() -> str:
     return os.getenv('ELEVENLABS_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
+def deepgram_api_key() -> str:
+    return os.getenv('DEEPGRAM_API_KEY', 'mock-api-key')
 
 
 @pytest.fixture(scope='session')
