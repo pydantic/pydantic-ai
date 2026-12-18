@@ -81,7 +81,7 @@ from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
-from pydantic_ai_pax.config.managed import LoadedManaged
+from pydantic_ai_pax.config.managed import LoadedManaged, managed_settings_path
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir, state_dir
@@ -139,6 +139,8 @@ PROTECTED_COMMANDS = (
             'sessions send',
             # It deletes saved runs' recovery checkpoints.
             'sessions prune',
+            # Builds before 0.58 can't read the checkpoints it rewrites.
+            'sessions compact',
         )
     ),
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
@@ -198,8 +200,9 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
     resolved, every project's `.pax/` and `.clai/` folders, the user's Git config files, every repository's
     `.git/hooks/` and Git config files, including a submodule's, the files Pax keeps beside the `store`'s settings
     database (its saved conversations, plans, code mode's state, work logs, prompt history, and logs), and the folders
-    `pax sessions` finds live processes through, each as written and resolved. With `managed`, so is the managed
-    settings file, which is root-owned anyway: this makes the agent ask instead of failing on `sudo`. In Pax's state
+    `pax sessions` finds live processes through, each as written and resolved. So is the managed settings file,
+    whether or not one exists: where a standard user can create it, as under `%ProgramData%` on Windows, writing it
+    would apply its settings to everyone; elsewhere it is root-owned, so asking beats failing on `sudo`. In Pax's state
     folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, and the workspace
     registry, which it acts on. Apart from `live/`, which the discovery folders above cover, the rest of that folder
     stays open, as the checkouts of a cloned workspace are under it.
@@ -220,6 +223,7 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
     patterns = [form for directory in directories for form in _spellings(directory)]
     if store is not None:
         patterns += _store_patterns(store)
+    patterns += _spellings(managed_settings_path())
     if managed is not None:
         patterns += _spellings(managed.path)
     patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
