@@ -6786,13 +6786,13 @@ leaves it unable to explain a list that grew mid-conversation. Naming them is en
 more — urging the model to use them, explaining why they arrived — is an instruction nobody asked
 for, on a turn the user didn't write.
 
-Only a name matching `_TOOL_NAME_IDENTIFIER` is named in it: a name can come from a remote MCP
-server or a toolset, and restating a non-identifier verbatim in the application's voice would put
-that text under operator authority. The rest are counted by `TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT`
-instead, so the model still learns that tools arrived.
+Only a name of 1 to 64 `[A-Za-z0-9_-]` characters is named in it: a name can come from a remote
+MCP server or a toolset, and restating a non-identifier verbatim in the application's voice would
+put that text under operator authority. The rest are counted instead, so the model still learns
+that tools arrived.
 """
 
-TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT = '{count} more tool(s) are now available'
+_TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT = '{count} more tool(s) are now available'
 """The count form of `TOOL_AVAILABILITY_ANNOUNCEMENT`, for tools whose names aren't identifiers."""
 
 _TOOL_NAME_IDENTIFIER = re.compile(r'[A-Za-z0-9_-]{1,64}')
@@ -7002,7 +7002,7 @@ def _tool_availability_announcement(
     if named:
         sentences.append(TOOL_AVAILABILITY_ANNOUNCEMENT.format(names=', '.join(f'`{name}`' for name in named)))
     if unnamed := len(added) - len(named):
-        sentences.append(TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT.format(count=unnamed))
+        sentences.append(_TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT.format(count=unnamed))
     return SystemPromptPart(content='. '.join(sentences)) if sentences else None
 
 
