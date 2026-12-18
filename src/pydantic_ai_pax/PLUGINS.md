@@ -1387,6 +1387,26 @@ file. Reloading a disabled plugin is rejected; enable it first. Drop-in entry
 modules are compiled from current source. Installed modules use `importlib.reload`,
 which can retain globals removed from source; initialize plugin state explicitly.
 
+A plugin loaded before a conversation's first request, at startup or by `/plugins enable` before you
+have sent anything, is part of the instructions every request carries. One that loads once the
+conversation has begun (`/plugins enable`, `/plugins reload`, `load_plugin`, or another live
+session's change) is bound as an [on-demand
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `plugin_<name>`, that Pax
+loads from code on the next prompt: its instructions are appended to the conversation. On
+`--resume`, Pax restores the group from the saved load or, even before the next prompt, from the
+conversation's plugin modes in the same settings database. If a plugin was enabled elsewhere while
+this conversation was closed, Pax has no record of its load here. Resuming can then add its
+instructions to the standing prompt and change the cached prefix. The same applies to a fork whose
+history ends before the load. Reloading it appends what changed; disabling it appends a withdrawal
+note, which doesn't remove the earlier text from the history. Only a capability that contributes
+instructions alone joins the group; one returned as a function, deferred itself, with tools,
+declaring a class authority below operator, or overriding any hook stays bound as before, since a
+group member's hooks apply only while the group is loaded. An instance lowered via `with_authority`
+can join, but its instructions still arrive as framed data. Unloading or reloading a plugin loaded
+before the conversation began still changes the instructions. With `--agent`, an agent that has no
+on-demand capability gains the `load_capability` tool when the first such group is bound, which
+moves the prefix once.
+
 `/reload` refreshes Pax code, not Harness or core. After changing those packages,
 restart with the same launch options and `--resume` to continue the saved session.
 Keep the worktree if asked to remove it. Exit removes a clean `--worktree` checkout with no
@@ -3099,7 +3119,7 @@ each page the model sees, declare `KeenableSearch` under the same id, which take
 the built-in's place:
 
 ```text
-/plugins add web_search pydantic_ai_harness.keenable:KeenableSearch '{"max_results": 10}'
+/plugins add web_search pydantic_ai_harness.keenable:KeenableSearch '{"num_results": 10}'
 ```
 
 That declaration is not deferred: its tools are in every request.
@@ -3456,6 +3476,11 @@ How to write a plugin, everything it can declare, and how to test it: see
 [Writing Pax plugins](docs/writing-plugins.md). Defining a plugin class checks it: a `scope`
 other than `'session'` or `'process'` raises `ValueError`, and a `Plugin[...]` settings argument
 that is not a pydantic `BaseModel` raises `TypeError`. Every moment's event but `TurnStart` is frozen.
+For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus each batched
+follow-up) and `on_turn_end` fires once with `TurnEnd.text` set to the accepted entries joined by
+`\n`; any extra entry whose `TurnStart` fired but that does not join the batch (cancelled, failed,
+blank, overridden, or edited/removed while hooks awaited) gets a matching
+`TurnEnd(outcome='cancelled')` and, if still queued, runs on its own turn later.
 
 ## OpenAI- and Anthropic-compatible servers
 
