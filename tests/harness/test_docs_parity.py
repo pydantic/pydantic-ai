@@ -19,9 +19,18 @@ from tests.docs_model_aliases import resolve_model_aliases
 _ROOT = Path(__file__).parents[2] / 'src' / 'pydantic_ai_harness'
 _PACKAGE = _ROOT / 'pydantic_ai_harness'
 
-# The `experimental` package is a namespace for ACP, not a capability, so it
+# The `experimental` package is a namespace/warning shim, not a capability, so it
 # has no standalone README and is not listed in the top-level tables.
 _NAMESPACE_PACKAGES = {_PACKAGE / 'experimental'}
+
+
+def _is_deprecation_shim(package: Path) -> bool:
+    """A package left at a moved or renamed capability's old path re-exports it and warns.
+
+    Such shims carry no docs of their own, so they are excluded from the capability tables.
+    """
+    source = (package / '__init__.py').read_text(encoding='utf-8')
+    return 'warn_moved(' in source or 'warn_module_renamed(' in source
 
 
 # Packages that are supporting infrastructure rather than capabilities, kept out of the README
@@ -42,7 +51,7 @@ def _capability_packages() -> list[Path]:
             # A non-package dir under the capability roots does not occur in a clean tree, so this guard stays uncovered.
             if not (child / '__init__.py').exists():  # pragma: no cover
                 continue
-            if child.name in _NOT_A_CAPABILITY or child in _NAMESPACE_PACKAGES:
+            if child.name in _NOT_A_CAPABILITY or child in _NAMESPACE_PACKAGES or _is_deprecation_shim(child):
                 continue
             candidates.append(child)
     return candidates
@@ -164,6 +173,7 @@ _CAPABILITY_PAGE_META = {
     'memory.md': ('memory', 'Memory'),
     'pixeltable.md': ('pixeltable', 'Pixeltable'),
     'modal-sandbox.md': ('modal_sandbox', 'Modal Sandbox'),
+    'agent37-sandbox.md': ('agent37_sandbox', 'Agent37 Sandbox'),
     'docker-container.md': ('docker_container', 'Docker Container'),
     'opensandbox-sandbox.md': ('opensandbox_sandbox', 'OpenSandbox'),
     'e2b-sandbox.md': ('e2b_sandbox', 'E2B Sandbox'),
@@ -445,16 +455,12 @@ _TELEMETRY_HEADING = re.compile(r'^## Telemetry[ \t]*$', re.MULTILINE)
 # PR; remove the entry when that PR merges, which `test_telemetry_allowlist_entries_are_still_missing` enforces: it fails
 # as soon as either document gains the section, so both surfaces are documented in the same change.
 _TELEMETRY_PENDING = {
-    'ask_user': '#13153',
     'code_mode': '#13154',
     'compaction': '#13585',
     'approval_reviewer': '#13585',
     'dynamic_workflow': '#13154',
-    'guardrails': '#14249',
     'playwright': '#13585',
-    'spend_limits': '#14250',
     'tool_call_judge': '#13585',
-    'tool_output_limits': '#13151',
 }
 
 _PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}

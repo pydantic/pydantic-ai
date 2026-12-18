@@ -32,6 +32,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
 
+from ._request_settings import dispatched_request_settings
+
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
@@ -195,6 +197,16 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # the same `timeout=` has the same deadline and still hits. Projected only when set, so the
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
+        # A tool reads `tool_access='copy'` capability state from a copy of these values, and its recorded result
+        # carries its change against them, so a task that started from other values must not replay it. The values list
+        # each set's items sorted, so a retry on a worker that iterates a set in another order still hits. Projected
+        # only when there are any, so other keys are unchanged.
+        **(
+            {'_capability_state': capability_state}
+            if (run_state := value._run_state) is not None  # pyright: ignore[reportPrivateUsage]
+            and (capability_state := run_state.snapshot())
+            else {}
+        ),
         # A tool reading `user_id` must not replay a result computed for another user. Projected only
         # when set, so the keys of runs without one are unchanged.
         **({'user_id': value.user_id} if value.user_id is not None else {}),
@@ -466,6 +478,12 @@ class PrefectAgentInputs(CachePolicy):
         inputs_without_toolset_tools = _replace_toolset_tools(inputs)
         inputs_with_hashable_context = _replace_run_context(inputs_without_toolset_tools)
         filtered_inputs = _strip_cache_excluded_fields(inputs_with_hashable_context)
+        if (dispatched := dispatched_request_settings()) is not None and dispatched.digest is not None:
+            # A model request whose capabilities added settings with `resolve_model_settings`, like a tenant's
+            # credential, must not share a cache entry with one that got different ones: the inputs alone can be
+            # the same for two tenants' nested runs in one flow. Only the digest is keyed, and only when there are
+            # settings, so the keys of requests without them are what they were before.
+            filtered_inputs = {**filtered_inputs, '_resolved_settings_digest': dispatched.digest}
 
         return INPUTS.compute_key(task_ctx, filtered_inputs, flow_parameters, **kwargs)
 
