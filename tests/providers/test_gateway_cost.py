@@ -310,6 +310,15 @@ async def test_gateway_reported_cost_google_stream(
             {'finish_reason': 'end_turn', 'additional_model_response_fields': {'stop_sequence': 'four'}},
             id='mixed-fields',
         ),
+        # A falsy value that is not a dict is exposed as received.
+        pytest.param(
+            'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+            {'logfire-ai-gateway-cost': '0.00013875USD'},
+            Decimal('0.00013875'),
+            False,
+            {'finish_reason': 'end_turn', 'additional_model_response_fields': False},
+            id='falsy-scalar',
+        ),
     ],
 )
 async def test_gateway_header_cost_bedrock(
@@ -317,7 +326,7 @@ async def test_gateway_header_cost_bedrock(
     model_name: str,
     headers: dict[str, str],
     expected_cost: Decimal,
-    response_fields: dict[str, Any] | None,
+    response_fields: object,
     expected_details: dict[str, Any],
 ):
     body: dict[str, Any] = {
@@ -379,6 +388,13 @@ def _bedrock_stream_event(event_type: str, payload: dict[str, Any]) -> bytes:
             Decimal('0.5'),
             {'finish_reason': 'end_turn', 'additional_model_response_fields': {'stop_sequence': 'four'}},
             id='mixed',
+        ),
+        # A falsy value that is not a dict is exposed as received.
+        pytest.param(
+            {'stopReason': 'end_turn', 'additionalModelResponseFields': False},
+            Decimal('0.0198'),
+            {'finish_reason': 'end_turn', 'additional_model_response_fields': False},
+            id='falsy-scalar',
         ),
         # Without a reported cost, the genai-prices estimate applies.
         pytest.param({'stopReason': 'end_turn'}, Decimal('0.0198'), {'finish_reason': 'end_turn'}, id='no-cost'),

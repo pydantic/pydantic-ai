@@ -692,7 +692,7 @@ def _exposed_additional_model_response_fields(fields: object) -> object | None:
     if _utils.is_str_dict(fields):
         exposed = {k: v for k, v in fields.items() if k not in ('logfire_ai_gateway', 'pydantic_ai_gateway')}
         return exposed or None
-    return fields or None
+    return fields
 
 
 def _parse_s3_source(url: str) -> DocumentSourceTypeDef:
@@ -1531,7 +1531,9 @@ class BedrockConverseModel(Model[BaseClient]):
         provider_details: dict[str, Any] = {'finish_reason': raw_finish_reason}
         if 'trace' in response:
             provider_details['trace'] = response['trace']
-        if fields := _exposed_additional_model_response_fields(response.get('additionalModelResponseFields')):
+        if (
+            fields := _exposed_additional_model_response_fields(response.get('additionalModelResponseFields'))
+        ) is not None:
             provider_details['additional_model_response_fields'] = fields
         finish_reason = _FINISH_REASON_MAP.get(raw_finish_reason)
 
@@ -2679,7 +2681,7 @@ class BedrockStreamedResponse(StreamedResponse):
                 response_fields = message_stop.get('additionalModelResponseFields')
                 if (cost := gateway_reported_cost({'usage': response_fields})) is not None:
                     self._usage.cost = cost
-                if fields := _exposed_additional_model_response_fields(response_fields):
+                if (fields := _exposed_additional_model_response_fields(response_fields)) is not None:
                     self.provider_details = {
                         **(self.provider_details or {}),
                         'additional_model_response_fields': fields,
