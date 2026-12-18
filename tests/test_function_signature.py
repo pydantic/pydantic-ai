@@ -1180,14 +1180,15 @@ def test_comparing_union_members_keeps_no_more_text_than_the_output_holds(monkey
     monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 64)
     depth = 30
     defs = _doubling_defs('B', depth, lambda ref: ref)
-    # The text dwarfs the fixed allocations that `tracemalloc` also counts while tracing, such as a lazy import
-    # or another thread's work, so the peak tracks the text the code keeps and not the interpreter's noise.
+    # The text dwarfs the fixed allocations that `tracemalloc` also counts while tracing, so the peak tracks the text
+    # the code keeps and not what else allocates in the process. A first call, which may also allocate lazily, runs
+    # before tracing starts.
     defs[f'B{depth}'] = {'type': 'string', 'const': 'a' * 10_000}
+    parameters_schema: dict[str, Any] = {'type': 'object', 'properties': {'x': _ref('B0')}, '$defs': defs}
+    FunctionSignature.from_schema(name='memory', parameters_schema=parameters_schema)
     tracemalloc.start()
     try:
-        sig = FunctionSignature.from_schema(
-            name='memory', parameters_schema={'type': 'object', 'properties': {'x': _ref('B0')}, '$defs': defs}
-        )
+        sig = FunctionSignature.from_schema(name='memory', parameters_schema=parameters_schema)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
