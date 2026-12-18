@@ -65,7 +65,8 @@ _NOT_LOADED = "aren't loaded as instructions, so they aren't in your context as 
 """Part of `Coder`'s note for a run below `'operator'` workspace authority."""
 
 _SOME_LOADED = 'only those that were loaded are in your context as instructions'
-"""Part of `Coder`'s note for an `'operator'` run with a `path_authority` zone below it."""
+"""Part of `Coder`'s note when per-path authority differs from the workspace's: an `'operator'` run with a
+`path_authority` zone below it, or a run below `'operator'` with a zone raised to `'operator'`."""
 
 _DELEGATION_RULE = (
     "Don't spawn sub-agents with `delegate_task` unless the user or AGENTS.md asks, "
@@ -926,7 +927,7 @@ Available sub-agents:
     async def test_a_run_whose_path_authority_withholds_an_instruction_file_is_told_only_some_are_loaded(
         self, tmp_path: Path
     ) -> None:
-        """Per-path authority keeps `AGENTS.md` from being loaded as instructions, so the note qualifies the sentence."""
+        """Per-path authority keeps `AGENTS.md` from being loaded as instructions, so the note qualifies it."""
         model = TestModel(call_tools=[])
         (tmp_path / 'AGENTS.md').write_text('Be terse.\n')
         workspace = AuthorityWorkspace(
@@ -964,7 +965,10 @@ Available sub-agents:
     async def test_a_path_authority_zone_below_operator_selects_the_note_without_looking_anything_up(
         self, tmp_path: Path
     ) -> None:
-        """The note follows the configured zones, so `for_run` neither resolves the working directory nor asks a path's authority."""
+        """The note follows the configured zones.
+
+        So `for_run` neither resolves the working directory nor asks a path's authority.
+        """
         calls: list[str] = []
 
         class ProbeFreeWorkspace(AuthorityWorkspace):
