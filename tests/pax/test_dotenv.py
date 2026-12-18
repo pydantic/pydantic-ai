@@ -1368,6 +1368,21 @@ def test_update_restart_keeps_variables_loaded_from_dotenv_out_of_commands(
     assert 'CLAI_DOTENV_TEST' not in without_api_keys(os.environ)
 
 
+def test_a_dotenv_name_with_a_line_break_cannot_withhold_an_exported_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A quoted `.env` name holding a line break would read back as another name: it is dropped, not recorded."""
+    (tmp_path / '.env').write_text("'x\nGIT_CONFIG_COUNT'=1\nCLAI_DOTENV_TEST=bar\n")
+    monkeypatch.setenv('GIT_CONFIG_COUNT', '2')
+    load_launch_dotenv(tmp_path)
+
+    assert 'x\nGIT_CONFIG_COUNT' not in os.environ
+    assert os.environ[DOTENV_VARS_ENV] == 'CLAI_DOTENV_TEST'
+    command_env = without_api_keys(os.environ)
+    assert command_env['GIT_CONFIG_COUNT'] == '2'
+    assert 'CLAI_DOTENV_TEST' not in command_env
+
+
 @pytest.mark.parametrize('preset_in', ['shell', 'dotenv'])
 def test_preset_dotenv_vars_only_add_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preset_in: str) -> None:
     """A `PAX_DOTENV_VARS` from the shell adds names to leave out and never removes one; one in the `.env` is replaced."""
