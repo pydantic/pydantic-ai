@@ -209,18 +209,20 @@ def _held_entry(ctx: RunContext[Any], key: str) -> Skill | None:
         ),
         ctx.tool_name,
     )
-    for message in reversed(ctx.messages):
-        if not isinstance(message, messages.ModelRequest):
+    results = (
+        part
+        for message in reversed(ctx.messages)
+        if isinstance(message, messages.ModelRequest)
+        for part in reversed(message.parts)
+        if isinstance(part, messages.ToolReturnPart) and part.tool_name == tool_name
+    )
+    for part in results:
+        metadata = cast(object, part.metadata)
+        if not isinstance(metadata, dict) or SKILL_TOOL_METADATA_KEY not in metadata:
             continue
-        for part in reversed(message.parts):
-            if not isinstance(part, messages.ToolReturnPart) or part.tool_name != tool_name:
-                continue
-            metadata = cast(object, part.metadata)
-            if not isinstance(metadata, dict) or SKILL_TOOL_METADATA_KEY not in metadata:
-                continue
-            entry = Skill.model_validate(cast(dict[str, Any], metadata)[SKILL_TOOL_METADATA_KEY])
-            if skill_key(entry.uri) == key:
-                return entry
+        entry = Skill.model_validate(cast(dict[str, Any], metadata)[SKILL_TOOL_METADATA_KEY])
+        if skill_key(entry.uri) == key:
+            return entry
     return None
 
 
