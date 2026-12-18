@@ -324,6 +324,55 @@ class SyncScopedSource(TenantSource):
         return RunScope(self)  # pragma: no cover
 
 
+def _ctx() -> RunContext[None]:
+    return RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), conversation_id='c1')
+
+
+@dataclass
+class _PlainSource:
+    """A `HistorySource` that records whether the search scanned it."""
+
+    listed: bool = False
+
+    async def list_runs(self) -> list[RunRecord]:
+        self.listed = True  # pragma: no cover
+        return []  # pragma: no cover
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        raise AssertionError('no run is listed')  # pragma: no cover
+
+
+@dataclass
+class _ScopedTo:
+    """A searchable, run-scoped source that scopes every run to `inner`."""
+
+    inner: _IndexedSource | _PlainSource
+
+    async def for_run(self, ctx: RunContext[None]) -> RunScope:
+        return RunScope(self.inner)
+
+    async def search(
+        self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+    ) -> list[HistoryMatch]:
+        raise AssertionError('the outer source is not searched')  # pragma: no cover
+
+
+@dataclass
+class _PlainScopedTo:
+    """A plain, run-scoped `HistorySource` that scopes every run to `inner`."""
+
+    inner: _IndexedSource
+
+    async def for_run(self, ctx: RunContext[None]) -> RunScope:
+        return RunScope(self.inner)
+
+    async def list_runs(self) -> list[RunRecord]:
+        raise AssertionError('the outer source is not scanned')  # pragma: no cover
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        raise AssertionError('the outer source is not scanned')  # pragma: no cover
+
+
 class TestRunScopedHistorySource:
     async def test_an_async_for_run_scopes_each_search(self) -> None:
         source = TenantSource()
@@ -337,6 +386,40 @@ class TestRunScopedHistorySource:
         first, rest = rendered.split('\n\n', 1)
         assert first == 'Searching your workspace only.'
         assert 'courier in tenant-of-c1' in rest
+
+    async def test_a_scope_of_a_different_class_with_the_same_capability_is_searched(self) -> None:
+        inner = _IndexedSource(
+            [HistoryMatch(messages=[ModelRequest(parts=[UserPromptPart('found it')])], conversation_id=None)]
+        )
+        rendered = await ConversationSearchToolset[None](
+            _ScopedTo(inner), tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+        ).search_conversation_history(_ctx(), 'found')
+        assert 'found it' in rendered
+        assert [call.query for call in inner.calls] == ['found']
+
+    async def test_a_searchable_source_scoping_to_a_plain_source_is_refused(self) -> None:
+        inner = _PlainSource()
+        toolset = ConversationSearchToolset[None](
+            _ScopedTo(inner), tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+        )
+        with pytest.raises(UserError) as exc_info:
+            await toolset.search_conversation_history(_ctx(), 'found')
+        assert str(exc_info.value) == snapshot(
+            '_ScopedTo.for_run returned a `RunScope` whose source, a _PlainSource, must support `SearchableHistorySource` like _ScopedTo.'
+        )
+        assert not inner.listed
+
+    async def test_a_plain_source_scoping_to_a_searchable_source_is_refused(self) -> None:
+        inner = _IndexedSource()
+        toolset = ConversationSearchToolset[None](
+            _PlainScopedTo(inner), tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+        )
+        with pytest.raises(UserError) as exc_info:
+            await toolset.search_conversation_history(_ctx(), 'found')
+        assert str(exc_info.value) == snapshot(
+            '_PlainScopedTo.for_run returned a `RunScope` whose source, a _IndexedSource, must be a plain `HistorySource` like _PlainScopedTo.'
+        )
+        assert not inner.calls
 
     def test_a_sync_for_run_is_refused(self) -> None:
         with pytest.raises(UserError, match=r'SyncScopedSource\.for_run must be an `async def`'):

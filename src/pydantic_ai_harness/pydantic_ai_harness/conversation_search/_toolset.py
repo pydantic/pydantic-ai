@@ -515,6 +515,16 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         source = self._source
         if isinstance(source, RunScopedHistorySource):
             scope = await source.for_run(ctx)
+            # The toolset was configured for the outer source's kind (ranked by the source, or
+            # scanned and ranked here), so a scope of the other kind would silently change both.
+            searchable = isinstance(source, SearchableHistorySource)
+            if isinstance(scope.source, SearchableHistorySource) != searchable:
+                outer = type(source).__name__
+                expected = 'support `SearchableHistorySource`' if searchable else 'be a plain `HistorySource`'
+                raise UserError(
+                    f'{outer}.for_run returned a `RunScope` whose source, a {type(scope.source).__name__}, '
+                    f'must {expected} like {outer}.'
+                )
             result = await self._search_in(scope.source, query, run_id, conversation_id)
             return f'{scope.notice}\n\n{result}' if scope.notice else result
         return await self._search_in(source, query, run_id, conversation_id)
