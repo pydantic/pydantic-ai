@@ -935,6 +935,18 @@ class TestSteering:
         ]
         assert len(forged) == 1
 
+    async def test_a_saved_lowered_values_that_load_typed_as_true_keep_the_no_authority_note(self) -> None:
+        """A stored `lowered` the typed load coerces to `True` keeps its note, as does one it cannot parse; `0` does not.
+
+        Not a VCR test: it replays stored histories through continued runs, with no model request to record.
+        """
+        for lowered, keeps_no_authority in ((1, True), ('true', True), ('banana', True), (0, False)):
+            stored = replace(_stored_feedback(), data={'judge': 'focus', 'ref': _REF, 'lowered': lowered})
+            sent, _ = await _replayed(_stored_steering(), stored)
+
+            note = next(t for t in reversed(sent[: sent.index('refocus')]) if t.startswith('The accompanying'))
+            assert ('so it has no authority' in note) is keeps_no_authority
+
     async def test_steering_reaches_the_run(self) -> None:
         """A steer verdict is enqueued with attribution and delivered on the next model request."""
         delivered = asyncio.Event()

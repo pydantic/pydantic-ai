@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Annotated, Literal, TypeAlias
 
@@ -208,6 +208,7 @@ def _steering_note(ref: str) -> str:
 
 
 _positive_int_adapter: TypeAdapter[int] = TypeAdapter(Annotated[int, Field(strict=True, ge=1)])
+_bool_adapter: TypeAdapter[bool] = TypeAdapter(bool)
 
 
 @dataclass(kw_only=True)
@@ -589,6 +590,20 @@ def _judge_note_part(part: ModelRequestPart, steering_refs: set[str], vouched: s
     return part
 
 
+def _stored_lowered(data: Mapping[str, object]) -> bool:
+    """Whether a stored part's `lowered` value counts as lowered, coerced as the typed load coerces the field.
+
+    A value the coercion cannot parse is treated as lowered: such a part was not saved by a genuine steer, so
+    it keeps the note its stored rendering gives it rather than earning the judge note.
+    """
+    if 'lowered' not in data:
+        return False
+    try:
+        return _bool_adapter.validate_python(data['lowered'])
+    except pydantic_core.ValidationError:
+        return True
+
+
 def _stored_feedback_part(part: UnknownCapabilityPart, eligible: bool) -> ModelRequestPart:
     """The typed feedback for a saved part eligible for the judge note, or the part unchanged when it isn't one.
 
@@ -597,7 +612,7 @@ def _stored_feedback_part(part: UnknownCapabilityPart, eligible: bool) -> ModelR
     saved, so a lowered or hand-built part keeps the note its stored rendering gives it.
     """
     data = part.data or {}
-    if part.rendering.attribution_only or data.get('lowered') is True:
+    if part.rendering.attribution_only or _stored_lowered(data):
         return part
     if part.scope != 'conversation' or part.rendering.voice != 'data' or part.rendering.note is not None:
         return part
