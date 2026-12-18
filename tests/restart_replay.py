@@ -10,10 +10,11 @@ The limit: restarts hand over `message_history` only. State stored beside the hi
 `assert_restart_reproduces_every_request` does the whole check. It runs a reference conversation, a list of `Turn`s,
 on one agent built by `make_agent`, the way an application reuses its agent across runs. A `FunctionModel` answers
 with `respond` and records every request it is sent: the messages, the function and output tools, the native
-tools, the output mode and structured output schema, whether text output is allowed, the instructions and the model settings. Then, at each cut
-point, it builds a fresh agent from `make_agent`, so no in-memory state is shared, restarts it from the history up to
-the cut, loaded back from JSON as a fresh process would load it, and checks the first request the restart sends equals the one the reference run sent there. The cut points,
-for each request of each turn, are:
+tools, the output mode and structured output schema, whether text output is allowed, the instructions and the model
+settings. Then, at each cut point, it builds a fresh agent from `make_agent`, so no in-memory state is shared,
+restarts it from the history up to the cut, loaded back from JSON as a fresh process would load it, and checks the
+first request the restart sends equals the one the reference run sent there. The cut points, for each request of each
+turn, are:
 
 - before the request: the history the request was built from, a turn's input history or a response whose tool calls
   are still to run. A turn's first request restarts with that turn's prompt and `deferred_tool_results`, so a

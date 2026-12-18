@@ -47,6 +47,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
+from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
@@ -606,3 +607,6 @@ async def test_a_restart_that_loses_a_native_tool_or_changes_a_setting_is_detect
     assert (await restart_at(cut, agent_without(True, 0.9))).request.comparable() != cut.expected.comparable()
     assert cut.expected.output_mode == snapshot('text')
     assert replace(cut.expected, output_mode='tool').comparable() != cut.expected.comparable()
+    assert cut.expected.output_object is None
+    schema = OutputObjectDefinition(json_schema={'type': 'object'})
+    assert replace(cut.expected, output_object=schema).comparable() != cut.expected.comparable()
