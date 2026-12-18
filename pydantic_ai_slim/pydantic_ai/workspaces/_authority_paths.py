@@ -72,7 +72,9 @@ def with_path_authority(
         PydanticAIDeprecationWarning,
         stacklevel=stacklevel + 1,
     )
-    paths = [('./' if path == '.' else path, level) for path, level in path_authority.items()]
+    paths: list[tuple[str, Authority]] = [
+        ('./' if path == '.' else path, level) for path, level in path_authority.items()
+    ]
     return merge_path_authority([('.', authority), *paths])
 
 
