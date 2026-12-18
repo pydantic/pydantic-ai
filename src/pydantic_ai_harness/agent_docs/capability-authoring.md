@@ -343,6 +343,8 @@ as `<pyai:...>` or `<system>` in text: the text, or a lower-authority author,
 can shape both. `tests/test_capability_decides_from_the_record.py` finds those
 sites in core's `capabilities/`, the Harness and Pax's `builtin_plugins/`; a new
 one fails until it is listed in `DECISION_SITES` with the reason it is safe.
+[Capability Conformance](../../../agent_docs/capability-conformance.md) has the
+full rules, under "Voice and authority".
 
 ## Telemetry
 
