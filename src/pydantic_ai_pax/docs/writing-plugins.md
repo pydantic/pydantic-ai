@@ -221,6 +221,12 @@ tools for cleanup; it does not undo completed side effects or retry the run.
 Retained failed turns and restored interrupted sessions are marked interrupted so
 core can close unanswered tool calls on the next prompt without replaying them.
 A prompt cancelled by `on_turn_start` never starts an agent run and is not retained.
+For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus
+each batched follow-up) and `on_turn_end` fires once with `TurnEnd.text` holding the
+accepted entries joined by `\n`; any extra entry whose `TurnStart` fired but that does
+not join the batch (cancelled, failed, blank, overridden, or edited/removed while hooks
+awaited) gets a matching `TurnEnd(outcome='cancelled')` and, if still queued, runs on
+its own turn later.
 `/fork` fires both handlers for its background run too: an `on_turn_start` that cancels
 the prompt refuses the fork, and `on_turn_end` runs when the fork finishes.
 
@@ -681,7 +687,10 @@ The editor remains active during agent turns. By default
 (`input.busy_delivery=next-checkpoint`), Enter steers a busy composer prompt into the
 active run through the same native enqueue path described below, whatever is already
 queued; the steer key (Alt+Enter by default) queues it as a separate turn with its own
-`turn_start` and `turn_end` hooks instead. `input.busy_delivery=after-turn` swaps the two.
+`on_turn_start` and `on_turn_end` hooks instead. `input.busy_delivery=after-turn` swaps the two.
+After an interrupted turn, consecutive plain queued prompts go into one turn as separate
+user parts (stopping at a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or
+`on_turn_start` cancellation).
 The configured queue key (F4 by default) shows the saved delivery
 mode; `m` changes it, including when no input is queued. Current tool work finishes
 before the next feasible model request receives that input. It never answers

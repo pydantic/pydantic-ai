@@ -167,6 +167,8 @@ tool work and before the next feasible model request; older queued entries keep 
 Alt+Enter (the steer key) queues the message as a follow-up **after the turn** instead. If the run
 can no longer take steering, the message is queued after the turn and the footer says why;
 nothing is dropped and no menu opens. Commands and `!` lines keep their own routing.
+After an interrupted turn, consecutive plain queued prompts go into one turn as separate user
+parts, stopping at a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or hook cancellation.
 F4 (configurable in `/input`) then `m` swaps the two keys' timing persistently. Held edits say
 **Editing - won't send while you edit it** and do not count as pending.
 See [Prompt area](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#prompt-area)
@@ -280,6 +282,15 @@ turn that arrives unprompted and costs tokens, notifying the model so it can rea
 through its normal tools. Switching away with `/new` and returning with `/resume` in the same
 process keeps the watch and delivers pending notices on resume; a restart or `/reload` drops
 in-memory watches, after which the model inspects surviving jobs itself.
+
+Press <kbd>Ctrl</kbd>+<kbd>B</kbd> during a turn to move a slow foreground tool call (or
+foreground delegated tasks, all moved at once; a picker opens when a tool call qualifies alongside
+other work) to the background
+without restarting it. The turn finishes so queued prompts run right away, and the result is
+delivered automatically when the call completes (waking an idle session). Open `/tasks` to
+check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> or `/tasks stop ID`
+(which notifies the model). Closing or switching conversations cancels still-running calls and
+writes unresolved or undelivered tool outcomes into saved history so resumed sessions see them.
 
 ### Questions from the model
 
