@@ -233,7 +233,7 @@ def load_results(directory: Path, checks: list[str]) -> dict[str, CheckResult]:
 def verdict(checks: list[str], results: Mapping[str, CheckResult]) -> tuple[CommitStatus, str]:
     """Fail on a blocking finding, an incomplete review, or a check that did not report.
 
-    The area labeler is left out: a labeler that failed leaves only the path floor, and never blocks a pull request.
+    The area labeler is left out: a labeler that failed adds no label, and never blocks a pull request.
     """
     checks = [check for check in checks if check != LABELER]
     blocking = [

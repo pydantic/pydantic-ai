@@ -5,7 +5,7 @@ labels from its judgment of which areas the change materially affects, and nothi
 below adds no label: it records which paths an area owns, and nothing in the publisher reads it.
 
 One rule shapes every floor: an area owns its source, its own `docs/<area>/` subtree and its own `tests/<area>/`
-subtrees, so a change to any of them puts the pull request in the area. Only directories that exist are listed. Where an
+subtrees, so a change to any of them lies inside the area (and adds no label). Only directories that exist are listed. Where an
 area's tests sit flat in `tests/` (MCP, UI adapters, Temporal helpers), the floor names those files.
 """
 

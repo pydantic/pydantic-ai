@@ -902,7 +902,7 @@ scheduled run reads the new value without a pull request.
   file requests `@dsfaccini`.
 
 Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
-of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`
+of code areas is moving to per-area review, where each area a PR materially affects gets an `area-review:<id>`
 label and that area's owner reviews it. The `area-labeler` check in `PR Review Checks` adds those
 labels from `.github/scripts/review_areas.py`. No area has an owner or a gate there yet, so nothing
 requests these reviews automatically.
