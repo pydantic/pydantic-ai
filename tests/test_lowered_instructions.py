@@ -1183,8 +1183,8 @@ async def test_a_deferred_lowered_wrapper_states_each_child_at_its_ceiling_once_
         (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none'),
     ]
     assert last_request_texts(received.messages[-1])[1::2] == [
-        '<capability_instructions>First note.</capability_instructions>',
-        '<capability_instructions>Second note.</capability_instructions>',
+        '<pyai:data kind="pydantic_ai.capability_instructions" capability="first">First note.</pyai:data>',
+        '<pyai:data kind="pydantic_ai.capability_instructions" capability="second">Second note.</pyai:data>',
     ]
     assert not any('note.' in (instructions or '') for instructions in received.instructions)
 
@@ -1211,7 +1211,7 @@ async def test_an_unlowered_wrapper_over_a_deferred_container_states_its_lowered
         (InstructionId(CapabilityInstructionSource('second')), 'Second note.', 'none'),
     ]
     assert last_request_texts(received.messages[-1])[-1] == (
-        '<capability_instructions>Second note.</capability_instructions>'
+        '<pyai:data kind="pydantic_ai.capability_instructions" capability="second">Second note.</pyai:data>'
     )
     assert not any('note.' in (instructions or '') for instructions in received.instructions)
 
