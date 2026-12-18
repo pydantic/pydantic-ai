@@ -24,8 +24,9 @@ def doubleword_model_profile(model_name: str) -> ModelProfile:
     Layers the `vendor/model` family profile that other OpenAI-compatible services use on top of the profile
     `OpenAIProvider` gives the route, so a family profile that only says whether the model thinks keeps the
     route's structured output and system prompt flags. Doubleword takes a top-level `reasoning_effort` for
-    thinking, with `'none'` to turn it off, and rejects provider-specific fields such as `thinking` or
-    `chat_template_kwargs`. The controls apply only to models the family profile says think, so a model without
+    thinking, with `'none'` to turn it off, or `'minimal'` (the lowest effort) on a model that always reasons,
+    and rejects provider-specific fields such as `thinking` or `chat_template_kwargs`. The controls apply only
+    to models the family profile says think, so a model without
     them isn't sent a field it may reject. The special-token setting is the one `OpenAIProvider` gives the route.
     """
     profile = merge_profile(
@@ -36,9 +37,9 @@ def doubleword_model_profile(model_name: str) -> ModelProfile:
     if not profile.get('supports_thinking'):
         return profile
     # Doubleword documents `none` plus `minimal` through `max`, and may reject `none` on
-    # reasoning-only models: https://docs.doubleword.ai/inference-api/reasoning-controls. An always-on
-    # model gets the efforts without it: `thinking=False`
-    # then sends its lowest accepted effort instead of a `'none'` it cannot represent.
+    # reasoning-only models: https://docs.doubleword.ai/inference-api/reasoning-controls.md. An always-on
+    # model gets the efforts without it: `thinking=False` then sends its lowest accepted effort instead of a
+    # `'none'` it cannot represent.
     efforts: frozenset[OpenAIReasoningEffort] = frozenset(
         {'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}
         if profile.get('thinking_always_enabled')
