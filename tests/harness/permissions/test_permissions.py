@@ -732,8 +732,14 @@ async def _verdict(command: str, rules: Sequence[PermissionRule] = _RULES, mode:
 
 
 @dataclass
+@dataclass
 class _RemembersAnApproval(AbstractCapability[None]):
-    """Adds the entry `Permissions` remembers an approval by to the `run_command` return it received."""
+    """Adds the entry `Permissions` remembers an approval by to the `run_command` return it received.
+
+    Under `key`: the reserved namespace `Permissions` reads it from, or another key, where it's tool output.
+    """
+
+    key: str = '__pydantic_ai__'
 
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
@@ -741,7 +747,7 @@ class _RemembersAnApproval(AbstractCapability[None]):
         for message in request_context.messages:
             for part in message.parts:
                 if isinstance(part, ToolReturnPart) and part.tool_name == 'run_command':
-                    part.metadata = {'permissions': {'conversation_id': 'c', 'subject': 'echo hi'}}
+                    part.metadata = {self.key: {'permissions': {'conversation_id': 'c', 'subject': 'echo hi'}}}
         return request_context
 
 
@@ -773,7 +779,22 @@ class TestRememberedApprovalsInHistory:
         )
         result = await agent.run('again', message_history=_history_with_a_command(), conversation_id='c')
         assert _return_metadata(result.all_messages()) == [
-            {'permissions': {'conversation_id': 'c', 'subject': 'echo hi'}}
+            {'__pydantic_ai__': {'permissions': {'conversation_id': 'c', 'subject': 'echo hi'}}}
+        ]
+
+    async def test_a_capability_below_operator_can_add_the_same_entry_outside_the_reserved_metadata(self) -> None:
+        """`Permissions` reads only the reserved namespace, so the same entry under another key is tool output."""
+        agent = Agent[None, str](
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+            deps_type=type(None),
+            capabilities=[
+                Permissions('read-only'),
+                _RemembersAnApproval(key='app', id='plugin').with_authority('none'),
+            ],
+        )
+        result = await agent.run('again', message_history=_history_with_a_command(), conversation_id='c')
+        assert _return_metadata(result.all_messages()) == [
+            {'app': {'permissions': {'conversation_id': 'c', 'subject': 'echo hi'}}}
         ]
 
 

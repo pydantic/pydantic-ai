@@ -182,7 +182,7 @@ class _RememberedMetadata(BaseModel):
 
 
 # Read back from history, so a model request hook of a capability below operator authority can't add or change it.
-register_acted_on_metadata('permissions')
+register_acted_on_metadata(_PYDANTIC_AI_METADATA_KEY, 'permissions')
 
 
 class RememberedApproval(NamedTuple):
