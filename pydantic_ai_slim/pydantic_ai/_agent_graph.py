@@ -3910,8 +3910,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     )
     """The state the capabilities stated this request before the hooks ran, and the ids of the capabilities that state any."""
     _step_state_records: frozenset[str] = field(default_factory=frozenset[str], init=False, repr=False)
-    _step_earlier_state_records: frozenset[str] = field(default_factory=frozenset[str], init=False, repr=False)
     """The `record_id`s of the statements recorded on this request before the hooks ran."""
+    _step_earlier_state_records: frozenset[str] = field(default_factory=frozenset[str], init=False, repr=False)
+    """The `record_id`s of the statements on the requests before this step's, which a hook may make a target again."""
     _step_state_dropped: dict[StateKey, _messages.StatePart] = field(
         default_factory=dict[StateKey, _messages.StatePart], init=False, repr=False
     )
