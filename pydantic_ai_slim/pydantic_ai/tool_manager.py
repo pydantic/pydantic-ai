@@ -2036,6 +2036,13 @@ class ToolManager(Generic[AgentDepsT]):
         if isinstance(tool_call_result, ToolApproved):
             validate_call = call
             if tool_call_result.override_args is not None:
+                if executed.tool is not None and bridge_tool_of(executed.tool) is not None:
+                    # The handler was asked about the server call, so its arguments can't rewrite the bridge call,
+                    # which names the server tool too: as for an approval the graph resumes with.
+                    raise UserError(
+                        "`override_args` isn't supported for a call to an MCP server lowered to `'none'` authority: "
+                        'approve or deny the call as the model made it.'
+                    )
                 validate_call = replace(call, args=tool_call_result.override_args)
             call_metadata = deferred_results.metadata.get(call.tool_call_id)
             validated = await self.validate_tool_call(
