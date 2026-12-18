@@ -223,7 +223,7 @@ Canonical guidance: [message history](docs/message-history.md), [persistence](do
 
 ### Telemetry and secrets
 
-Messages, tool arguments, results, files, and provider details can contain secrets. When instrumentation is enabled, its defaults include content. Text content, binary content, and model-request parameters have separate collection controls.
+Messages, tool arguments, results, files, and provider details can contain secrets. When instrumentation is enabled, its defaults include content. Text content, binary content, and model-request parameters have separate collection controls. With content on, workspace spans record the file paths and commands tools pass to the workspace; a command's `env` is not recorded as an attribute, but an error's message is recorded as the backend wrote it.
 
 A setting that suppresses one content field does not establish that the same content is absent from every event, exception, or integration. Integrations that call their own models or telemetry services are additional export channels. Local conversation, credential, tool-output spill, and work-log stores hold that content too, protected only as their documentation describes; a work log holds each tool result in full, including what `ToolOutputLimits` cut from the conversation.
 
