@@ -582,7 +582,7 @@ agent = Agent('test', capabilities=[AdaptiveReasoning(deliberate='high', routine
 
 
 def by_step(ctx: RunContext[object]) -> ThinkingLevel | None:
-    return 'high' if ctx.run_step <= 2 else 'low'
+    return 'high' if ctx.conversation_step <= 2 else 'low'
 
 
 custom = Agent('test', capabilities=[AdaptiveReasoning(select=by_step)])

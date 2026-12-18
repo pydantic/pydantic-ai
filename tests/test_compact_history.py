@@ -272,11 +272,13 @@ async def test_result_has_the_compacted_messages_records_and_usage():
 
     assert isinstance(result, CompactionRunResult)
     # The empty request the run compacted with isn't kept: no response answers it.
-    assert result.all_messages() == [
-        ModelRequest(parts=[CompactionPart(content='summary, about the database')]),
-        given[-1],
-    ]
-    assert result.new_messages() == [ModelRequest(parts=[CompactionPart(content='summary, about the database')])]
+    summary = ModelRequest(
+        parts=[CompactionPart(content='summary, about the database')],
+        # The response it summarized, so `RunContext.conversation_step` carries on past it.
+        metadata={'__pydantic_ai__': {'compaction_conversation_requests': 1}},
+    )
+    assert result.all_messages() == [summary, given[-1]]
+    assert result.new_messages() == [summary]
     [record] = result.compactions
     assert (record.handler, record.reason, record.messages_before, record.messages_after, record.kept_from) == (
         'summarize',
@@ -436,7 +438,12 @@ async def test_a_run_started_by_a_handler_is_a_regular_run():
             )
 
     result = await Agent(FunctionModel(not_sent), capabilities=[SummarizeWithAgent()]).compact_history(history())
-    assert result.all_messages() == [ModelRequest(parts=[CompactionPart(content='a summary')])]
+    assert result.all_messages() == [
+        ModelRequest(
+            parts=[CompactionPart(content='a summary')],
+            metadata={'__pydantic_ai__': {'compaction_conversation_requests': 2}},
+        )
+    ]
     assert result.compactions[0].kept_from == 1
 
 
@@ -614,12 +621,23 @@ async def test_a_handler_that_doesnt_return_the_added_request_itself(result_shap
     assert record.replaced == given
     assert record.messages_before == len(given)
     if result_shape == 'copied-tail':
-        assert result.all_messages() == [ModelRequest(parts=[CompactionPart(content='summary')]), given[-1]]
+        assert result.all_messages() == [
+            ModelRequest(
+                parts=[CompactionPart(content='summary')],
+                metadata={'__pydantic_ai__': {'compaction_conversation_requests': 1}},
+            ),
+            given[-1],
+        ]
         # The kept response is the given one, not the handler's copy.
         assert result.all_messages()[1] is given[-1]
         assert (record.messages_after, record.kept_from) == (2, 1)
     else:
-        assert result.all_messages() == [ModelRequest(parts=[CompactionPart(content='summary')])]
+        assert result.all_messages() == [
+            ModelRequest(
+                parts=[CompactionPart(content='summary')],
+                metadata={'__pydantic_ai__': {'compaction_conversation_requests': 2}},
+            )
+        ]
         assert (record.messages_after, record.kept_from) == (1, 1)
     assert (record.part_message_index, record.part_index) == (0, 0)
     assert result.new_messages() == result.all_messages()[:1]

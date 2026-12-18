@@ -125,7 +125,7 @@ from pydantic_ai_harness import SystemReminders
 
 SystemReminders(
     dynamic_reminders=[
-        lambda ctx: 'Wrap up soon.' if ctx.run_step > 20 else None,
+        lambda ctx: 'Wrap up soon.' if ctx.conversation_step > 20 else None,
     ],
 )
 ```

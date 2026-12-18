@@ -143,6 +143,7 @@ from ._context_size import (
     unmark_compacted_size,
 )
 from ._conversation_marks import stored_boundary
+from ._conversation_step import conversation_requests, record_requests
 from ._deferred_capabilities import (
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
     parse_loaded_capabilities,
@@ -1501,6 +1502,12 @@ class GraphAgentState:
     usage: _usage.RunUsage = dataclasses.field(default_factory=_usage.RunUsage)
     output_retries_used: int = 0
     run_step: int = 0
+    conversation_step: int = 0
+    """The [`RunContext.conversation_step`][pydantic_ai.tools.RunContext.conversation_step] of the current step.
+
+    Derived from `message_history` when the run starts and when each step starts, rather than incremented, so it
+    follows the history a compaction or a capability rewrote.
+    """
     run_id: str = dataclasses.field(default_factory=lambda: str(uuid7()))
     """The unique identifier of this agent run.
 
@@ -4976,6 +4983,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         )
 
         ctx.state.run_step += 1
+        # The history ends with the request just appended, so its responses are the requests before this one.
+        ctx.state.conversation_step = conversation_requests(ctx.state.message_history) + 1
 
         await _select_model(ctx)
 
@@ -5128,6 +5137,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         assert self._resume_suspended is not None
 
         ctx.state.run_step += 1
+        # The history ends with the suspended response, which this step completes: it's the same request.
+        ctx.state.conversation_step = conversation_requests(ctx.state.message_history)
 
         await _refresh_per_step_capabilities(ctx)
         _refresh_loaded_capability_ids(ctx)
@@ -5951,6 +5962,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # at the start of the run's, so the position holds after it too.
         position = _part_position(committed, result.part)
         _mark_kept_responses(committed, position.message_index)
+        # So `RunContext.conversation_step`, which is derived from the history, carries on past the compaction.
+        record_requests(history, committed, position.message_index)
         compaction.size = await _compacted_size(
             run_context,
             committed,
@@ -7421,6 +7434,7 @@ def build_run_context(
         if ctx.deps.instrumentation_settings
         else DEFAULT_INSTRUMENTATION_VERSION,
         run_step=ctx.state.run_step,
+        conversation_step=ctx.state.conversation_step,
         run_id=ctx.state.run_id,
         conversation_id=ctx.state.conversation_id,
         user_id=ctx.state.user_id,

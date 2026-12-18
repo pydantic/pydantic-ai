@@ -674,7 +674,12 @@ async def test_prefect_agent_compact_history_compacts_in_its_flow(blockbuster_en
             [ModelRequest(parts=[UserPromptPart('Hello')]), ModelResponse(parts=[TextPart('Hello!')])]
         )
     assert calls == ['compact in prefect_compact_history Run'] * (flow_retries + 1)
-    assert result.all_messages() == [ModelRequest(parts=[CompactionPart(content='a summary')])]
+    assert result.all_messages() == [
+        ModelRequest(
+            parts=[CompactionPart(content='a summary')],
+            metadata={'__pydantic_ai__': {'compaction_conversation_requests': 1}},
+        )
+    ]
 
 
 async def test_simple_agent_run_in_flow(allow_model_requests: None) -> None:
@@ -4016,6 +4021,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         retry=1,
         max_retries=3,
         run_step=4,
+        conversation_step=6,
         tool_call_approved=True,
         tool_call_metadata={'approved_by': 'ops'},
         metadata={'trace': 'abc'},
@@ -4057,6 +4063,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
                 'retry': 1,
                 'max_retries': 3,
                 'run_step': 4,
+                'conversation_step': 6,
                 'loaded_capability_ids': ['cap-a', 'cap-b'],
                 'discovered_tool_names': ['tool-a', 'tool-b'],
                 '_anchored_evidence': (['anchored-tool'], ['anchored-cap']),

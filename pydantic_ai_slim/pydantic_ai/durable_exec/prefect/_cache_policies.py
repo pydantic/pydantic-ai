@@ -162,6 +162,9 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         'retry': value.retry,
         'max_retries': value.max_retries,
         'run_step': value.run_step,
+        # Derived from the history before a request's history processors run, so it can differ between two runs
+        # whose processed `messages` are the same.
+        'conversation_step': value.conversation_step,
         # Deferred-load state must be part of the key: two runs identical except for which
         # capabilities/tools have been loaded see different tools and must not share a cache
         # entry. Sorted for a deterministic key (sets have no stable iteration order).

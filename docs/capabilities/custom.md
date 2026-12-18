@@ -393,7 +393,7 @@ class Reviewer(AbstractCapability[Any]):
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if ctx.run_step > 1 and not any(  # (2)!
+        if ctx.conversation_step > 1 and not any(  # (2)!
             isinstance(part, ReviewFeedbackPart)
             for message in ctx.messages
             if isinstance(message, ModelRequest)
@@ -623,7 +623,7 @@ Like Pydantic AI's own framing, a tag tells the model where content came from; i
 
 [`get_model_settings`][pydantic_ai.capabilities.AbstractCapability.get_model_settings] returns [model settings](../agent.md#model-run-settings) as a dict or a callable for per-step settings.
 
-When model settings need to vary per step — for example, enabling thinking only on retry, or forcing a specific [`tool_choice`](../tools-advanced.md#dynamic-tool-choice-via-capabilities) until a tool has been called — return a callable:
+When model settings need to vary per step — for example, enabling thinking after the conversation's first request, or forcing a specific [`tool_choice`](../tools-advanced.md#dynamic-tool-choice-via-capabilities) until a tool has been called — return a callable:
 
 ```python {title="dynamic_settings.py"}
 from dataclasses import dataclass
@@ -633,19 +633,19 @@ from pydantic_ai.capabilities import AbstractCapability
 
 
 @dataclass
-class ThinkingOnRetry(AbstractCapability):
-    """Enables thinking mode when the agent is retrying."""
+class ThinkingAfterFirstRequest(AbstractCapability):
+    """Enables thinking after the conversation's first request."""
 
     def get_model_settings(self):
         def resolve(ctx: RunContext) -> ModelSettings:
-            if ctx.run_step > 1:
+            if ctx.conversation_step > 1:
                 return ModelSettings(thinking='high')
             return ModelSettings()
 
         return resolve
 
 
-agent = Agent('{{ openai:medium }}', capabilities=[ThinkingOnRetry()])
+agent = Agent('{{ openai:medium }}', capabilities=[ThinkingAfterFirstRequest()])
 result = agent.run_sync('hello')
 print(result.output)
 #> Hello! How can I help you today?

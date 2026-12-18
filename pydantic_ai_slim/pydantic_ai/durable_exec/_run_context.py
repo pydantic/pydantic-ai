@@ -158,9 +158,9 @@ class DurableRunContext(RunContext[AgentDepsT]):
     and rebuild it worker-side with [`restore`][pydantic_ai.durable_exec.DurableRunContext.restore].
 
     By default, only the `deps`, `run_id`, `conversation_id`, `user_id`, `metadata`, `retries`, `tool_call_id`, `tool_name`,
-    `tool_call_approved`, `tool_call_metadata`, `retry`, `max_retries`, `run_step`, `usage`, `usage_limits`,
-    `deadline`, `partial_output`, `trace_include_content`, `instrumentation_version`, `loaded_capability_ids`,
-    `discovered_tool_names`, the private dispatch-only availability supplements, and `capability_active`
+    `tool_call_approved`, `tool_call_metadata`, `retry`, `max_retries`, `run_step`, `conversation_step`, `usage`,
+    `usage_limits`, `deadline`, `partial_output`, `trace_include_content`, `instrumentation_version`,
+    `loaded_capability_ids`, `discovered_tool_names`, the private dispatch-only availability supplements, and `capability_active`
     attributes are carried, plus, for a tool call, the id of the capability its tool belongs to (so
     [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] refuses a capability's tool as it does in-process),
     and for a tool with an MCP Apps UI, the model's call arguments. Reading any other field raises a `UserError` rather than returning its default
@@ -372,6 +372,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
             'retry': ctx.retry,
             'max_retries': ctx.max_retries,
             'run_step': ctx.run_step,
+            'conversation_step': ctx.conversation_step,
             'partial_output': ctx.partial_output,
             'trace_include_content': ctx.trace_include_content,
             'instrumentation_version': ctx.instrumentation_version,
