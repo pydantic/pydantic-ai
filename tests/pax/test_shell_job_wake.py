@@ -826,7 +826,19 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
     finished = anyio.Event()
     first_done = anyio.Event()
     woken_done = anyio.Event()
+    both_finished = anyio.Event()
+    finished_polls = 0
     turn_step = 0
+
+    async def await_both_finished() -> None:
+        nonlocal finished_polls
+        finished_polls += 1
+        if finished_polls == 2:
+            # Release the other watcher before returning: on asyncio's FIFO ready queue it records its
+            # notice before the prompt reader woken by this watcher's wake() runs the turn, so both deliver together.
+            both_finished.set()
+        else:
+            await both_finished.wait()
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal turn_step
@@ -837,11 +849,13 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
             async def status_done() -> tuple[bool, int | None]:
                 if not finished.is_set():
                     return True, None
+                await await_both_finished()
                 return False, 0
 
             async def status_nonzero() -> tuple[bool, int | None]:
                 if not finished.is_set():
                     return True, None
+                await await_both_finished()
                 return False, 2
 
             # Both finished-pending notices must coalesce into one automated wake turn.
