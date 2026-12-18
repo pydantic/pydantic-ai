@@ -3021,25 +3021,28 @@ class Session(Generic[DepsT, OutputT]):
                         logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
                     raise
                 except Exception as exc:
-                    self._accepting_steering = False
-                    self._report_setup_errors(exc)
-                    await self._checkpoint.clear()
-                    # A stored session keeps every failed turn. Without a store, keep one only once the model answered
-                    # (any tool it ran follows an answer), so a request that fails outright (a 400, an auth error) is
-                    # not resent with the next prompt.
-                    if self.conversations is not None or any(
-                        isinstance(message, ModelResponse) and message.parts and message.run_id == run_id
-                        for message in messages
-                    ):
-                        self._messages = messages or self._messages
-                        self._mark_interrupted()
-                    if self.conversations is not None:
-                        await self._save_turn(outcome='failed')
+                    await self._save_failed_turn(exc, messages, run_id=run_id)
                     raise
         finally:
             # Name held steering for close while pending and the last run context are still
             # readable; `prompt`'s teardown clears them after this.
             self.unread_steering = self._unread_steering()
+
+    async def _save_failed_turn(self, exc: Exception, messages: list[ModelMessage], *, run_id: str) -> None:
+        """Report a failed turn's setup errors, keep what it produced, and save it as `failed` in a stored session."""
+        self._accepting_steering = False
+        self._report_setup_errors(exc)
+        await self._checkpoint.clear()
+        # A stored session keeps every failed turn. Without a store, keep one only once the model answered
+        # (any tool it ran follows an answer), so a request that fails outright (a 400, an auth error) is
+        # not resent with the next prompt.
+        if self.conversations is not None or any(
+            isinstance(message, ModelResponse) and message.parts and message.run_id == run_id for message in messages
+        ):
+            self._messages = messages or self._messages
+            self._mark_interrupted()
+        if self.conversations is not None:
+            await self._save_turn(outcome='failed')
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
         """The bound fallback's reselect token when an override run names part of its selection.
