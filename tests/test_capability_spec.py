@@ -1277,10 +1277,12 @@ def test_spec_provider_names() -> None:
         all_classes.update(
             cls for cls in provider_classes if cls.__module__ == module.__name__ and not inspect.isabstract(cls)
         )
-    # Left out on purpose: a provider a spec can't configure and a deprecated one.
+    # Left out on purpose: a provider a spec can't configure, a deprecated one, and the one that runs the user's own
+    # Claude Code login, which is for the user's own code rather than a shareable spec.
     # Those whose optional dependencies aren't installed aren't found at all.
     left_out = {cls.__name__ for cls in all_classes - resolved}
-    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider'}
+    claude_agent = {'ClaudeAgentProvider'} if _package_installed('claude_agent_sdk') else set[str]()
+    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider', *claude_agent}
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
@@ -1944,6 +1946,7 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google-cloud:gemini-4-carbon',
                         'gateway/google-cloud:gemini-4-hydrogen',
                         'gateway/google-cloud:gemini-4-neon',
+                        'gateway/google-cloud:gemini-helium',
                         'gateway/google-cloud:gemini-nano-banana-2.1',
                         'gateway/google-cloud:gemini-nano-banana-3',
                         'gateway/google:gemini-3-pro-image',
@@ -1957,6 +1960,7 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google:gemini-4-carbon',
                         'gateway/google:gemini-4-hydrogen',
                         'gateway/google:gemini-4-neon',
+                        'gateway/google:gemini-helium',
                         'gateway/google:gemini-nano-banana-2.1',
                         'gateway/google:gemini-nano-banana-3',
                         'gateway/groq:openai/gpt-oss-120b',
@@ -1983,6 +1987,7 @@ def test_model_json_schema_with_capabilities():
                         'google-cloud:gemini-4-carbon',
                         'google-cloud:gemini-4-hydrogen',
                         'google-cloud:gemini-4-neon',
+                        'google-cloud:gemini-helium',
                         'google-cloud:gemini-nano-banana-2.1',
                         'google-cloud:gemini-nano-banana-3',
                         'google-decisions:gemini-decision-1',
@@ -1998,6 +2003,7 @@ def test_model_json_schema_with_capabilities():
                         'google-interactions:gemini-4-carbon',
                         'google-interactions:gemini-4-hydrogen',
                         'google-interactions:gemini-4-neon',
+                        'google-interactions:gemini-helium',
                         'google-interactions:gemini-nano-banana-2.1',
                         'google-interactions:gemini-nano-banana-3',
                         'google:gemini-3-pro-image',
@@ -2011,6 +2017,7 @@ def test_model_json_schema_with_capabilities():
                         'google:gemini-4-carbon',
                         'google:gemini-4-hydrogen',
                         'google:gemini-4-neon',
+                        'google:gemini-helium',
                         'google:gemini-nano-banana-2.1',
                         'google:gemini-nano-banana-3',
                         'groq:openai/gpt-oss-120b',

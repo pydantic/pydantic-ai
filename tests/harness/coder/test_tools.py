@@ -19,9 +19,12 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
+    Authority,
     InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
@@ -30,14 +33,21 @@ from pydantic_ai.messages import (
     ToolCallPart,
 )
 from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai.settings import CacheSetting, ModelSettings
 from pydantic_ai.tools import RunContext, ToolDefinition
-from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace, WorkspaceBackend
+from pydantic_ai.usage import RunUsage
+from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
+    LocalWorkspaceBackend,
+    ReadOnlyWorkspace,
+    Workspace,
+    WorkspaceBackend,
+)
 from pydantic_ai_harness.coder import Autonomy, BenchmarkInstructions, Coder
 from pydantic_ai_harness.coder._capability import MAX_FILE_TOOL_RETRIES
 from pydantic_ai_harness.coder._instructions import coder_instructions
@@ -51,6 +61,13 @@ from .._recording_durability import RecordingDurability
 from .._tool_calls import call_tool, call_tools
 
 _PLAN = 'Propose a plan and wait for approval before editing.'
+_NOT_LOADED = "aren't loaded as instructions, so they aren't in your context as instructions"
+"""Part of `Coder`'s note for a run below `'operator'` workspace authority."""
+
+_SOME_LOADED = 'only those that were loaded are in your context as instructions'
+"""Part of `Coder`'s note when per-path authority differs from the workspace's: an `'operator'` run with a
+`path_authority` zone below it, or a run below `'operator'` with a zone raised to `'operator'`."""
+
 _DELEGATION_RULE = (
     "Don't spawn sub-agents with `delegate_task` unless the user or AGENTS.md asks, "
     'whatever other instructions say about delegating.'
@@ -842,6 +859,230 @@ Available sub-agents:
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
         assert ("if any, are already in your context; don't search for them" in text) is loaded
         assert ("A subdirectory's instruction files are added to your context" in text) is nested
+
+    @pytest.mark.parametrize(('authority', 'noted'), [('operator', False), ('user', True), ('none', True)])
+    async def test_a_run_below_operator_authority_is_told_the_instruction_files_arent_loaded(
+        self, tmp_path: Path, authority: Authority, noted: bool
+    ) -> None:
+        """Below `'operator'`, `RepoContext` withholds the files or sends them as data, so `Coder` says so in a note.
+
+        The instruction-file sentences stay in the guidance at every authority, so the cached prefix doesn't depend on
+        it; the note follows them, in a block of its own.
+        """
+        model = TestModel(call_tools=[])
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority=authority)
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+        assert "if any, are already in your context; don't search for them" in text
+        assert (_NOT_LOADED in text) is noted
+        assert _SOME_LOADED not in text
+
+    @pytest.mark.parametrize(
+        ('config', 'files'),
+        [
+            ('bundled', "instruction files (AGENTS.md, CLAUDE.md), including a subdirectory's,"),
+            ('walk_up_only', 'instruction files (AGENTS.md, CLAUDE.md)'),
+            ('nested_pointer', 'instruction files (AGENTS.md, CLAUDE.md)'),
+            ('no_autoload', "a subdirectory's instruction files (AGENTS.md, CLAUDE.md)"),
+            ('neither', None),
+        ],
+    )
+    async def test_the_note_below_operator_authority_names_the_files_the_repo_context_loads(
+        self, tmp_path: Path, config: str, files: str | None
+    ) -> None:
+        """The note covers the files its sentences do: the project's, a subdirectory's, or both, and is left out when
+        there are no sentences to qualify."""
+        model = TestModel(call_tools=[])
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user')
+        repo_context = {
+            'bundled': RepoContext(),
+            'walk_up_only': RepoContext(nested_traversal=False),
+            'nested_pointer': RepoContext(nested_inject='pointer'),
+            'no_autoload': RepoContext(autoload_instructions=False),
+            'neither': RepoContext(autoload_instructions=False, nested_traversal=False),
+        }[config]
+        await Agent(model, capabilities=[Coder(repo_context=repo_context)]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        parts = model.last_model_request_parameters.instruction_parts or []
+        notes = [part.content for part in parts if part.name == 'instruction_files']
+        if files is None:
+            assert notes == []
+        else:
+            [note] = notes
+            assert (
+                f"At this workspace's authority, {files} aren't loaded as instructions, so they aren't in your context "
+                'as instructions, whatever the guidance above says.'
+            ) in note
+
+    async def test_an_operator_run_that_loads_every_instruction_file_gets_no_note(self, tmp_path: Path) -> None:
+        """The instructions, and so the cached prefix, are unchanged when nothing is withheld."""
+        model = TestModel(call_tools=[])
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator')
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        parts = model.last_model_request_parameters.instruction_parts or []
+        assert [part.content for part in parts if 'loaded as instructions' in part.content] == []
+
+    async def test_a_run_whose_path_authority_withholds_an_instruction_file_is_told_only_some_are_loaded(
+        self, tmp_path: Path
+    ) -> None:
+        """Per-path authority keeps `AGENTS.md` from being loaded as instructions, so the note qualifies it."""
+        model = TestModel(call_tools=[])
+        (tmp_path / 'AGENTS.md').write_text('Be terse.\n')
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={str(tmp_path / 'AGENTS.md'): 'none'},
+        )
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+        assert _SOME_LOADED in text
+        assert _NOT_LOADED not in text
+
+    async def test_a_delegate_below_operator_authority_is_told_the_instruction_files_arent_loaded(
+        self, tmp_path: Path
+    ) -> None:
+        """The note is chosen for the delegate's run as for the parent's."""
+        seen: dict[str, str] = {}
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            response = _finish_or_delegate(seen, messages, info)
+            part = response.parts[0]
+            if isinstance(part, ToolCallPart) and part.tool_name == 'delegate_task':
+                yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+            else:
+                yield 'done'
+
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
+        agent = Agent(FunctionModel(stream_function=stream), capabilities=[Coder()])
+        result = await agent.run('Delegate it', workspace=workspace)
+        assert result.output == 'done'
+        for prompt in ('Delegate it', 'Run it'):
+            assert _NOT_LOADED in seen[prompt]
+
+    async def test_a_path_authority_zone_below_operator_selects_the_note_without_looking_anything_up(
+        self, tmp_path: Path
+    ) -> None:
+        """The note follows the configured zones.
+
+        So `for_run` neither resolves the working directory nor asks a path's authority.
+        """
+        calls: list[str] = []
+
+        class ProbeFreeWorkspace(AuthorityWorkspace):
+            async def working_dir(self) -> str:  # pragma: no cover
+                calls.append('working_dir')
+                raise AssertionError('`for_run` must not probe the workspace')
+
+            async def authority_of(self, path: str) -> Authority:  # pragma: no cover
+                calls.append('authority_of')
+                raise AssertionError('`for_run` must not probe the workspace')
+
+        workspace = ProbeFreeWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={str(tmp_path / 'vendor'): 'none'},
+        )
+        guidance = next(item for item in Coder[None]().capabilities if item.id == 'coder_instructions')
+        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=workspace)
+        run_guidance = await guidance.for_run(ctx)
+        assert calls == []
+        match run_guidance.get_instructions():
+            case [str(), InstructionPart(content=note), *_]:
+                assert _SOME_LOADED in note
+            case instructions:  # pragma: no cover
+                raise AssertionError(f'expected the guidance and then the note, got {instructions!r}')
+
+    async def test_a_run_below_operator_authority_with_a_zone_raised_to_operator_is_told_only_some_are_loaded(
+        self, tmp_path: Path
+    ) -> None:
+        """A `path_authority` zone at `'operator'` lets `RepoContext` load `AGENTS.md` as instructions, so the note
+        qualifies the sentence rather than saying no instruction file is loaded."""
+        model = TestModel(call_tools=[])
+        (tmp_path / 'AGENTS.md').write_text('Be terse.\n')
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='none',
+            path_authority={str(tmp_path / 'AGENTS.md'): 'operator'},
+        )
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        parts = model.last_model_request_parameters.instruction_parts or []
+        assert any(
+            'Be terse.' in part.content for part in parts if part.id is not None and 'repo_context' in str(part.id)
+        )
+        text = '\n'.join(part.content for part in parts)
+        assert _SOME_LOADED in text
+        assert _NOT_LOADED not in text
+
+    async def test_a_workspace_without_a_path_authority_zone_below_operator_gets_no_note(self, tmp_path: Path) -> None:
+        model = TestModel(call_tools=[])
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={str(tmp_path): 'operator'}
+        )
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+        assert "if any, are already in your context; don't search for them." in text
+        assert 'loaded as instructions' not in text
+
+    async def test_a_change_of_authority_between_runs_appends_the_note_instead_of_rewriting_the_instructions(
+        self, tmp_path: Path
+    ) -> None:
+        """One conversation, stored as JSON between runs, at `'operator'`, then `'user'` (as after Pax's `/trust` is
+        withdrawn), then `'operator'` with a `'none'` zone (as `pin_accepted_files` adds), then plain `'operator'`.
+
+        The instructions are stated once, and each change of the note is appended to the history: the note, the
+        qualified note, and then its withdrawal. The first run's instructions are the guidance as `Coder` sent it
+        before the note existed, with nothing added.
+        """
+        backend = LocalWorkspaceBackend(tmp_path)
+        workspaces: list[Workspace] = [
+            AuthorityWorkspace(Workspace(backend), authority='operator'),
+            AuthorityWorkspace(Workspace(backend), authority='user'),
+            AuthorityWorkspace(
+                Workspace(backend), authority='operator', path_authority={str(tmp_path / 'vendor'): 'none'}
+            ),
+            AuthorityWorkspace(Workspace(backend), authority='operator'),
+        ]
+        agent = Agent(TestModel(call_tools=[]), capabilities=[Coder()])
+        stored = b'[]'
+        for workspace in workspaces:
+            result = await agent.run(
+                'go', workspace=workspace, message_history=ModelMessagesTypeAdapter.validate_json(stored)
+            )
+            stored = ModelMessagesTypeAdapter.dump_json(result.all_messages())
+        messages = ModelMessagesTypeAdapter.validate_json(stored)
+        assert len(_instruction_records(messages, InstructionBaselinePart)) == 1
+        assert [
+            (str(part.id), part.content)
+            for part in _instruction_records(messages, InstructionDeltaPart)
+            if isinstance(part, InstructionDeltaPart) and str(part.id).startswith('capability:coder_instructions')
+        ] == [
+            (
+                'capability:coder_instructions:instruction_files',
+                "At this workspace's authority, instruction files (AGENTS.md, CLAUDE.md), including a subdirectory's, "
+                "aren't loaded as instructions, so they aren't in your context as instructions, "
+                'whatever the guidance above says.',
+            ),
+            (
+                'capability:coder_instructions:instruction_files',
+                'Per-path authority in this workspace can keep instruction files (AGENTS.md, CLAUDE.md), including a '
+                "subdirectory's, from being loaded as instructions; only those that were loaded are in your context "
+                'as instructions.',
+            ),
+            ('capability:coder_instructions:instruction_files', None),
+        ]
+        guidance, _ = coder_instructions(autonomy='high', repo_context=RepoContext(walk_up='repo_root'))
+        first = messages[0]
+        assert isinstance(first, ModelRequest)
+        first_instructions = first.instructions
+        assert first_instructions is not None
+        assert first_instructions.startswith(guidance.rstrip('\n') + '\n\n')
+        assert 'loaded as instructions' not in first_instructions
+        assert '<pyai:context' not in first_instructions
 
     async def test_instructions_name_the_configured_instruction_files(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])

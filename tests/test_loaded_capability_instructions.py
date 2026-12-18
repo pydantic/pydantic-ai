@@ -466,10 +466,14 @@ async def test_code_loaded_capability_survives_changed_static_instructions():
 
 
 async def test_compaction_ends_the_load():
-    """After a compaction the capability is no longer loaded: its changes stop applying, and it loads again."""
+    """After a compaction that records no load after it, the capability is no longer loaded: its changes stop applying, and it loads again.
+
+    The summary is in a request, where a `compact_history` hook puts it. After a provider's compaction, which comes
+    back in a response, the next request records the load again instead.
+    """
     received = Received()
     first = await scripted_agent(LOAD, BUMP, received=received).run('Count.', deps=Counter())
-    compacted = [*first.all_messages(), ModelResponse(parts=[CompactionPart(content='Summary.', provider_name='test')])]
+    compacted = [*first.all_messages(), ModelRequest(parts=[CompactionPart(content='Summary.')])]
 
     second = await scripted_agent(BUMP, LOAD, received=received).run(
         'Again.', deps=Counter(1), message_history=compacted
