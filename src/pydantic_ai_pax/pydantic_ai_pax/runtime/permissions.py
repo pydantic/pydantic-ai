@@ -111,7 +111,7 @@ PROTECTED = "This may change Pax's own settings or session records, which only y
 GIT_PROTECTED = "This may change a repository's Git config, hooks, or remotes, which only you can approve."
 """The reason a call held for a Git config or hooks file, or a `git` command that changes them, gives."""
 LIVE_PROTECTED = (
-    'This names a folder `pax sessions` finds running sessions through, or a folder holding one, '
+    'This names a folder Pax uses to find running sessions, or a folder holding one, '
     'which only you can approve changing.'
 )
 """The reason a command held for naming one of `discovery_directories`, or a folder holding one, gives."""
