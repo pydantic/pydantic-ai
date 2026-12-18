@@ -30,7 +30,6 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.rendering import render_markdown
-from pydantic_ai_pax.ui.rendering.tool_output import one_line
 from tests.conftest import no_leaked_tasks
 
 
@@ -388,6 +387,15 @@ async def test_prose_keeps_joiners_and_direction_marks_but_escapes_overrides(pat
     assert f'{_JOINED} {_HOSTILE_ESCAPED}' in shown
 
 
-def test_tool_arguments_still_escape_joiners_and_direction_marks() -> None:
-    """Outside prose, such as a tool's argument row, invisible characters stay visible as escapes."""
-    assert one_line('a\u200cb\u200fc') == 'a\\x200cb\\x200fc'
+async def test_tool_arguments_still_escape_joiners_and_direction_marks() -> None:
+    """Outside prose, a joiner or mark hidden in a tool call's command stays visible as an escape.
+
+    Not a VCR test: rendering a tool call is local and sends no model request.
+    """
+    output = io.StringIO()
+    renderer = StreamRenderer(Console(file=output, width=200), stop_loading=lambda: None)
+    await renderer.on_stream_event(FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'a\u200cb\u200fc'})))
+    await renderer.finish()
+    shown = output.getvalue()
+    assert 'a\\x200cb\\x200fc' in shown
+    assert '\u200c' not in shown and '\u200f' not in shown
