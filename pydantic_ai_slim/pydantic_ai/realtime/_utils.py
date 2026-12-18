@@ -100,6 +100,24 @@ def session_instructions(messages: Sequence[ModelMessage], model_request_paramet
     return '\n\n'.join(blocks)
 
 
+def with_long_running_tools_note(instructions: str, tools: Sequence[ToolDefinition]) -> str:
+    """The session instructions, followed by a line asking the model to announce its calls to the `long_running` tools.
+
+    Unchanged when no tool sets [`long_running=True`][pydantic_ai.tools.ToolAnnotations.long_running]. For a model that
+    keeps talking while a tool runs and has no per-tool way to say a tool is slow: it says one short line before
+    calling one of these, and calls the others without announcing them.
+    """
+    names = [tool.name for tool in tools if tool.annotations is not None and tool.annotations.long_running]
+    if not names:
+        return instructions
+    listed = ', '.join(f'`{name}`' for name in names)
+    note = (
+        f'These tools take a while to finish: {listed}. Before calling one of them, tell the user in one short '
+        "sentence what you're doing. Call the other tools without announcing them."
+    )
+    return f'{instructions}\n\n{note}' if instructions else note
+
+
 def render_instruction_change(
     history: Sequence[ModelMessage],
     request: ModelRequest,

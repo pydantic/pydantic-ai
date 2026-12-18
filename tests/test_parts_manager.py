@@ -30,7 +30,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart
 from pydantic_ai._parts_manager import ModelResponsePartsManager
-from pydantic_ai.messages import Citation, ModelResponseStreamEvent, WebCitationSource
+from pydantic_ai.messages import Citation, ModelResponsePart, ModelResponseStreamEvent, WebCitationSource
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.tools import ToolDefinition
 
@@ -582,6 +582,7 @@ THINK_TAGS = ('<think>', '</think>')
 def _feed_thinking_deltas(
     deltas: list[str],
     *,
+    thinking_tags: tuple[str, str] = THINK_TAGS,
     vendor_part_id: str | None = 'content',
     provider_name: str | None = None,
     provider_details: dict[str, Any] | None = None,
@@ -598,7 +599,7 @@ def _feed_thinking_deltas(
                 provider_name=provider_name,
                 provider_details=provider_details,
                 citations=citations,
-                thinking_tags=THINK_TAGS,
+                thinking_tags=thinking_tags,
                 ignore_leading_whitespace=ignore_leading_whitespace,
             )
         )
@@ -812,6 +813,156 @@ def test_every_chunking_of_thinking_text_gives_the_same_parts():
             chunks = [text[a:b] for a, b in zip(bounds, bounds[1:]) if text[a:b]]
             assert _feed_thinking_deltas(chunks)[0].get_parts() == expected, (text, chunks)
         assert _feed_thinking_deltas(list(text))[0].get_parts() == expected, text
+
+
+EMPTY_START_THINK_TAGS = ('', '</think>')
+
+
+@pytest.mark.parametrize('vendor_part_id', [None, 'content'])
+@pytest.mark.parametrize(
+    'deltas, expected_parts',
+    [
+        pytest.param(
+            ['thinking', '</think>', 'answer'],
+            [ThinkingPart('thinking'), TextPart('answer')],
+            id='without-initial-empty-delta',
+        ),
+        pytest.param(
+            ['', 'thinking', '</think>', 'answer'],
+            [ThinkingPart('thinking'), TextPart('answer')],
+            id='with-initial-empty-delta',
+        ),
+        pytest.param(
+            ['think</th', 'ink>', 'ans', 'wer'],
+            [ThinkingPart('think'), TextPart('answer')],
+            id='close-tag-split-across-deltas',
+        ),
+        pytest.param(
+            ['</think>', 'answer'],
+            [ThinkingPart(''), TextPart('answer')],
+            id='empty-thinking-body',
+        ),
+        pytest.param(
+            ['', '</th', 'ink>', 'answer'],
+            [ThinkingPart(''), TextPart('answer')],
+            id='empty-thinking-body-with-initial-empty-delta-and-split-close',
+        ),
+        pytest.param(
+            ['think', '</think>', 'a</think>b'],
+            [ThinkingPart('think'), TextPart('a</think>b')],
+            id='later-close-tag-stays-text',
+        ),
+        pytest.param(
+            ['only ', 'thinking</thi'],
+            [ThinkingPart('only thinking</thi')],
+            id='missing-close-tag-stays-thinking',
+        ),
+        pytest.param([''], [], id='only-empty-delta'),
+    ],
+)
+def test_empty_start_thinking_tag_streaming(
+    vendor_part_id: str | None, deltas: list[str], expected_parts: list[ModelResponsePart]
+):
+    manager, _ = _feed_thinking_deltas(deltas, thinking_tags=EMPTY_START_THINK_TAGS, vendor_part_id=vendor_part_id)
+    assert manager.get_parts() == expected_parts
+
+
+def test_empty_start_thinking_tag_with_ignore_leading_whitespace_and_empty_delta():
+    manager, _ = _feed_thinking_deltas(
+        ['', '  \nthinking', '</think>', '\n\n', 'answer'],
+        thinking_tags=EMPTY_START_THINK_TAGS,
+        ignore_leading_whitespace=True,
+    )
+    assert manager.get_parts() == [ThinkingPart('  \nthinking'), TextPart('answer')]
+
+
+def test_empty_start_thinking_tag_delta_without_text_keeps_metadata_inside_and_after_thinking():
+    manager, _ = _feed_thinking_deltas(
+        ['think', '', '</think>', ''],
+        thinking_tags=EMPTY_START_THINK_TAGS,
+        provider_name='p',
+        provider_details={'k': 1},
+    )
+    assert manager.get_parts() == [
+        ThinkingPart('think', provider_name='p', provider_details={'k': 1}),
+        TextPart('', provider_name='p', provider_details={'k': 1}),
+    ]
+
+
+@pytest.mark.parametrize('vendor_part_id', [None, 'content'])
+def test_empty_start_thinking_tag_does_not_reenter_after_tool_call(vendor_part_id: str | None):
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    list(
+        manager.handle_text_delta(
+            vendor_part_id=vendor_part_id, content='think</think>Hello', thinking_tags=EMPTY_START_THINK_TAGS
+        )
+    )
+    list(manager.handle_tool_call_delta_events(vendor_part_id='tool', tool_name='t', args='{}'))
+    list(
+        manager.handle_text_delta(
+            vendor_part_id=vendor_part_id, content='world</think>', thinking_tags=EMPTY_START_THINK_TAGS
+        )
+    )
+    list(manager.flush_text_tags())
+    if vendor_part_id is None:
+        assert manager.get_parts() == [
+            ThinkingPart('think'),
+            TextPart('Hello'),
+            ToolCallPart('t', '{}', IsStr()),
+            TextPart('world</think>'),
+        ]
+    else:
+        assert manager.get_parts() == [
+            ThinkingPart('think'),
+            TextPart('Helloworld</think>'),
+            ToolCallPart('t', '{}', IsStr()),
+        ]
+
+
+def test_empty_start_thinking_tag_does_not_reenter_on_new_vendor_part_id():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    list(
+        manager.handle_text_delta(
+            vendor_part_id=('content', 0), content='think</think>Hello', thinking_tags=EMPTY_START_THINK_TAGS
+        )
+    )
+    list(manager.handle_tool_call_delta_events(vendor_part_id='tool', tool_name='t', args='{}'))
+    list(
+        manager.handle_text_delta(
+            vendor_part_id=('content', 1), content='world</think>', thinking_tags=EMPTY_START_THINK_TAGS
+        )
+    )
+    list(manager.flush_text_tags())
+    assert manager.get_parts() == [
+        ThinkingPart('think'),
+        TextPart('Hello'),
+        ToolCallPart('t', '{}', IsStr()),
+        TextPart('world</think>'),
+    ]
+
+
+def test_every_chunking_of_empty_start_thinking_text_gives_the_same_parts():
+    fragments = ['<', '>', '/', ' ', '\n', 'a', 'b c', 'think', '</think>', '</thi', 'nk>']
+    rng = random.Random(4740)
+    for _ in range(300):
+        text = ''.join(rng.choices(fragments, k=rng.randint(1, 12)))
+        expected = _feed_thinking_deltas([text], thinking_tags=EMPTY_START_THINK_TAGS)[0].get_parts()
+        for _ in range(4):
+            cuts = sorted(rng.sample(range(len(text) + 1), k=rng.randint(0, min(len(text), 6)))) if text else []
+            bounds = [0, *cuts, len(text)]
+            chunks = [text[a:b] for a, b in zip(bounds, bounds[1:]) if text[a:b]]
+            assert _feed_thinking_deltas(chunks, thinking_tags=EMPTY_START_THINK_TAGS)[0].get_parts() == expected, (
+                text,
+                chunks,
+            )
+        assert _feed_thinking_deltas(list(text), thinking_tags=EMPTY_START_THINK_TAGS)[0].get_parts() == expected, text
+
+
+@pytest.mark.parametrize('thinking_tags', [('', ''), ('<think>', '')])
+def test_handle_text_delta_rejects_empty_close_tag(thinking_tags: tuple[str, str]):
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    with pytest.raises(ValueError, match='`close_tag` must not be empty'):
+        list(manager.handle_text_delta(vendor_part_id='content', content='hello', thinking_tags=thinking_tags))
 
 
 def test_handle_tool_call_deltas():

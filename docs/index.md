@@ -142,7 +142,7 @@ From simple typed data extraction to complex, long-running multi-agent collabora
 
 === "Durable workflow" {#durable-workflow}
 
-    Attach [`TemporalDurability`](durable_execution/temporal.md) and the same agent runs inside a [Temporal](durable_execution/temporal.md) workflow under [durable execution](durable_execution/overview.md): every model and tool call becomes a durable activity, so a run working through a background queue survives restarts, failures, and long waits:
+    Attach [`TemporalDurability`](harness/temporal.md) and the same agent runs inside a [Temporal](harness/temporal.md) workflow under [durable execution](durable_execution/overview.md): every model and tool call becomes a durable activity, so a run working through a background queue survives restarts, failures, and long waits:
 
     ```bash
     pip/uv-add "pydantic-ai[temporal]"
@@ -173,7 +173,7 @@ From simple typed data extraction to complex, long-running multi-agent collabora
             return result.output
     ```
 
-    [DBOS](durable_execution/dbos.md) and [Prefect](durable_execution/prefect.md) attach the same way, first-party and co-maintained, with [Restate, Hatchet, AWS Lambda, Airflow, Absurd, pgtask, and Azure Durable Task](durable_execution/overview.md) integrations besides.
+    [DBOS](harness/dbos.md) and [Prefect](harness/prefect.md) attach the same way, first-party and co-maintained, with [Restate, Hatchet, AWS Lambda, Airflow, Absurd, pgtask, and Azure Durable Task](durable_execution/overview.md) integrations besides.
 
     Saving, resuming, and forking a run need no engine: [`StepPersistence`](harness/step-persistence.md) from Pydantic AI Harness snapshots every settled step to a store you choose, the way a checkpointer does (see [Persistence](persistence.md)). The engine is for recovering a run that crashes partway through a step.
 
@@ -496,7 +496,7 @@ Or [install Pydantic AI](install.md), choose a model with the [Pydantic AI Model
 Everything you need to ship production-grade AI agents:
 
 - [Pydantic Validation](https://pydantic.dev/docs/validation/latest/): the validation layer underneath all of it
-- [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/): the official capability library and harness, from single capabilities to complete agents
+- [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/): the Harness SDK of ready-made capabilities and complete agents
 - [Pydantic Logfire](https://pydantic.dev/logfire): AI-first, full-stack observability
 - [Pydantic AI Gateway](gateway.md): one key for every model, with cost monitoring and spending limits
 - [Pydantic Evals](evals.md): evaluate any Python function, agents included, from final outputs to [tool-call trajectories](evals/evaluators/agentic.md), on datasets or [live traffic](evals/online-evaluation.md) (with [production evals on Logfire](https://pydantic.dev/logfire/evals))

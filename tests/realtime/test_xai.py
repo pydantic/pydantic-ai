@@ -75,7 +75,7 @@ with try_import() as imports_successful:
 
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.xai import XaiProvider
-    from pydantic_ai.realtime import xai as rt_xai
+    from pydantic_ai.realtime import _websocket, xai as rt_xai
     from pydantic_ai.realtime._openai_protocol import RealtimeHandshakeError
     from pydantic_ai.realtime.xai import XaiRealtimeConnection, XaiRealtimeModel, map_event as _map_wire_event
 
@@ -703,7 +703,7 @@ async def test_connect_captures_substituted_server_model(monkeypatch: pytest.Mon
     # the only way a session's history can show what model really answered.
     created = json.dumps({'type': 'session.created', 'session': {'model': 'grok-voice-latest'}})
     ws = FakeWebSocket([created, _updated()])
-    monkeypatch.setattr(rt_xai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     async with _connect(_model(model='grok-voice-retired-1.0'), 'x') as conn:
         assert conn.model_name == 'grok-voice-latest'
 
@@ -718,7 +718,7 @@ async def test_connect_handshake_url_auth_and_session_config(monkeypatch: pytest
     transcript = json.dumps({'type': 'response.output_audio_transcript.done', 'transcript': 'hi'})
     ws = FakeWebSocket([_created(), _updated(), updated_partial, transcript])
     fake_connect = FakeConnect(ws)
-    monkeypatch.setattr(rt_xai.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
 
     model = XaiRealtimeModel(
         'grok-voice-latest',
@@ -754,7 +754,7 @@ async def test_connect_times_speech_only_with_a_profile_that_reports_it(
         _audio_frame('resp-1', 'item-1', 500),
         _speech_frame('response.output_audio.done', 'resp-1', 'item-1'),
     ]
-    monkeypatch.setattr(rt_xai.websockets, 'connect', FakeConnect(FakeWebSocket(frames)))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(FakeWebSocket(frames)))
     model = XaiRealtimeModel(
         'grok-voice-latest',
         provider=XaiProvider(api_key='k'),
@@ -775,7 +775,7 @@ async def test_connect_times_speech_only_with_a_profile_that_reports_it(
 async def test_connect_url_encodes_model_name(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = FakeWebSocket([_created(), _updated()])
     fake_connect = FakeConnect(ws)
-    monkeypatch.setattr(rt_xai.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
 
     async with _connect(_model(model='voice&conversation_id=stolen#fragment'), 'x'):
         pass
@@ -788,7 +788,7 @@ async def test_connect_surfaces_handshake_error(monkeypatch: pytest.MonkeyPatch)
     # carrying the provider's message (not a raw protocol error), same as the OpenAI provider.
     error = json.dumps({'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'bad voice'}})
     ws = FakeWebSocket([_created(), error])
-    monkeypatch.setattr(rt_xai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     model = XaiRealtimeModel('grok-voice-latest', provider=XaiProvider(api_key='k'))
     with pytest.raises(ModelAPIError, match='bad voice') as exc_info:
         async with _connect(model, 'x'):
@@ -803,7 +803,7 @@ async def test_connect_injects_trace_context_into_handshake(monkeypatch: pytest.
 
     ws = FakeWebSocket([_created(), _updated()])
     fake_connect = FakeConnect(ws)
-    monkeypatch.setattr(rt_xai.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
 
     model = XaiRealtimeModel('grok-voice-latest', provider=XaiProvider(api_key='k'))
     tracer = TracerProvider().get_tracer('test')
@@ -832,7 +832,7 @@ async def test_agent_realtime_session_rejects_native_tools() -> None:
 async def test_connect_seeds_message_history_as_output_text(monkeypatch: pytest.MonkeyPatch) -> None:
     """Seeded assistant turns are sent as `output_text` items (as xAI, like OpenAI, expects)."""
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_xai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
         ModelRequest(parts=[UserPromptPart(content='My name is Alice.')]),
         ModelResponse(parts=[TextPart(content='Hi Alice!')]),
@@ -866,7 +866,7 @@ async def test_connect_seeds_message_history_as_output_text(monkeypatch: pytest.
 @pytest.mark.parametrize('image_kind', ['url', 'binary'])
 async def test_connect_rejects_seeded_image(monkeypatch: pytest.MonkeyPatch, image_kind: str) -> None:
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_xai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     image = (
         ImageUrl(url='https://example.com/image.png')
         if image_kind == 'url'
@@ -881,7 +881,7 @@ async def test_connect_rejects_seeded_image(monkeypatch: pytest.MonkeyPatch, ima
 
 async def test_connect_rejects_seeded_audio(monkeypatch: pytest.MonkeyPatch) -> None:
     ws = FakeWebSocket([_created(), _updated()])
-    monkeypatch.setattr(rt_xai.websockets, 'connect', FakeConnect(ws))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
     history = [
         ModelRequest(parts=[SpeechPart(speaker='user', audio=BinaryContent(data=b'audio', media_type='audio/pcm'))])
     ]
@@ -897,7 +897,7 @@ async def test_connect_reconnect_closes_previous_connection(monkeypatch: pytest.
     dropped = _DropAfterHandshake([_created(), _conversation_created(), _updated()])
     good = FakeWebSocket([_created(), _conversation_created('conversation-2'), _updated(), transcript])
     connect = _RecordingConnect([dropped, good])
-    monkeypatch.setattr(rt_xai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
 
     model = _model(rt_xai.XaiRealtimeModelSettings(reconnect={'base_delay': 0.0, 'max_attempts': 1}))
     async with _connect(model, 'x') as conn:
@@ -944,7 +944,7 @@ async def test_max_duration_error_reconnects_into_a_new_conversation(
     transcript = json.dumps({'type': 'response.output_audio_transcript.done', 'transcript': 'hi'})
     fresh = FakeWebSocket([_created(), _conversation_created('conversation-2'), _updated(), transcript])
     connect = _RecordingConnect([ended, fresh])
-    monkeypatch.setattr(rt_xai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
 
     model = _model(rt_xai.XaiRealtimeModelSettings(reconnect={'base_delay': 0.0, 'max_attempts': 1}))
     async with _connect(model, 'x') as conn:
@@ -975,7 +975,7 @@ async def test_session_carries_on_past_max_duration(monkeypatch: pytest.MonkeyPa
         ]
     )
     fresh = FakeWebSocket([_created(), _conversation_created('conversation-2'), _updated()])
-    monkeypatch.setattr(rt_xai.websockets, 'connect', _RecordingConnect([ended, fresh]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RecordingConnect([ended, fresh]))
 
     model = _model(rt_xai.XaiRealtimeModelSettings(reconnect={'base_delay': 0.0, 'max_attempts': 1}))
     async with Agent().realtime(model).session() as session:
@@ -1011,7 +1011,7 @@ async def test_max_duration_error_without_a_reconnect_ends_the_session(
         ]
     )
     connect = _RecordingConnect([ended])
-    monkeypatch.setattr(rt_xai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
 
     settings = (
         rt_xai.XaiRealtimeModelSettings(reconnect={'base_delay': 0.0, 'max_reconnects': 0})
@@ -1064,7 +1064,7 @@ async def test_reconnect_replays_local_history(monkeypatch: pytest.MonkeyPatch) 
     )
     resumed = FakeWebSocket([_created(), _conversation_created('conversation-2'), _updated()])
     connect = _RecordingConnect([dropped, resumed])
-    monkeypatch.setattr(rt_xai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
 
     agent = Agent()
     model = _model(rt_xai.XaiRealtimeModelSettings(reconnect={'base_delay': 0.0, 'max_attempts': 1}))
@@ -1120,7 +1120,7 @@ async def test_connect_reconnect_failure_leaves_nothing_to_close(monkeypatch: py
             return _CM()
 
     connect = _DropThenFail()
-    monkeypatch.setattr(rt_xai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
     model = _model(rt_xai.XaiRealtimeModelSettings(reconnect={'max_attempts': 1, 'base_delay': 0.0, 'jitter': False}))
     async with _connect(model, 'x') as conn:
         events = [e async for e in conn]
@@ -1156,7 +1156,7 @@ async def test_connect_open_failure_propagates_without_teardown(monkeypatch: pyt
         async def __aexit__(self, *exc: object) -> bool:  # pragma: no cover
             return False
 
-    monkeypatch.setattr(rt_xai.websockets, 'connect', _FailingConnect())
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _FailingConnect())
     with pytest.raises(ModelAPIError, match='Could not reach the realtime API: refused'):
         async with _connect(_model(), 'x'):
             pass  # pragma: no cover
@@ -1171,7 +1171,7 @@ async def test_connect_skips_an_unreadable_conversation_frame(monkeypatch: pytes
         json.dumps({'type': 'conversation.item.added', 'item': {'type': 'message'}}),
         _updated(),
     ]
-    monkeypatch.setattr(rt_xai.websockets, 'connect', FakeConnect(FakeWebSocket(frames)))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(FakeWebSocket(frames)))
 
     async with _connect(_model(), 'x') as conn:
         assert conn.conversation_id is None
@@ -1185,7 +1185,7 @@ async def test_connect_reads_the_conversation_id(monkeypatch: pytest.MonkeyPatch
         if after_handshake
         else [_created(), _conversation_created(), _updated()]
     )
-    monkeypatch.setattr(rt_xai.websockets, 'connect', FakeConnect(FakeWebSocket(frames)))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(FakeWebSocket(frames)))
 
     async with _connect(_model(), 'x') as conn:
         _ = await collect_codec_events(conn)
@@ -1200,7 +1200,7 @@ async def test_provider_str_resolves_key_from_env(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv('XAI_API_KEY', 'env-key')
     ws = FakeWebSocket([_created(), _updated()])
     fake_connect = FakeConnect(ws)
-    monkeypatch.setattr(rt_xai.websockets, 'connect', fake_connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', fake_connect)
 
     model = XaiRealtimeModel('grok-voice-latest')
     assert model.model_name == 'grok-voice-latest'
@@ -1238,7 +1238,7 @@ async def test_reconnect_reports_the_newly_served_model(monkeypatch: pytest.Monk
     def connect(url: str, *, additional_headers: dict[str, str] | None = None) -> FakeConnect:
         return next(connects)(url, additional_headers=additional_headers)
 
-    monkeypatch.setattr(rt_xai.websockets, 'connect', connect)
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', connect)
 
     async with _connect(_model(), 'x') as conn:
         assert conn.model_name == 'grok-voice-1.0'
@@ -1515,6 +1515,23 @@ async def test_commit_is_sent_at_once_with_turn_detection_on() -> None:
         'response.create',
         'input_audio_buffer.clear',
     ]
+
+
+async def test_a_held_commit_is_new_to_the_conversation() -> None:
+    """A commit held back still joins the conversation with the next request, so a held-back tool follow-up isn't stale.
+
+    On OpenAI the commit goes out at once and counts as new there; xAI's must count too, or the follow-up to a
+    tool batch would be skipped and the user's committed turn would wait for a later request. It's scripted rather than
+    recorded: a commit held mid-response followed by a skipped tool follow-up can't be produced on demand against xAI,
+    so the flag the skip rule reads is asserted directly.
+    """
+    ws = FakeWebSocket([])
+    conn = _manual(ws)
+    conn._conversation_changed = False  # pyright: ignore[reportPrivateUsage]
+    await conn.send(_AUDIO)
+    await conn.send(CommitAudio())
+    assert _sent_types(ws) == ['input_audio_buffer.append']  # the commit is held back
+    assert conn._conversation_changed  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_text_turn_sends_the_held_commit() -> None:
@@ -1940,7 +1957,7 @@ async def test_held_spoken_turn_is_recorded_after_what_was_sent_first(
             _response_frame('response.done'),
         ],
     )
-    monkeypatch.setattr(rt_xai.websockets, 'connect', _RecordingConnect([ws]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RecordingConnect([ws]))
     settings = rt_xai.XaiRealtimeModelSettings(turn_detection=False)
     if not transcription:
         settings['input_transcription_model'] = None
@@ -2035,7 +2052,7 @@ async def test_late_transcript_keeps_an_earlier_turn_in_its_place(monkeypatch: p
             *_reply('r2', 'Answer two.'),
         ],
     )
-    monkeypatch.setattr(rt_xai.websockets, 'connect', _RecordingConnect([ws]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RecordingConnect([ws]))
 
     async with Agent().realtime(_model(rt_xai.XaiRealtimeModelSettings(turn_detection=False))).session() as session:
         await session.send_audio(_AUDIO.data)
@@ -2096,7 +2113,7 @@ async def test_retained_audio_eviction_keeps_a_committed_turn_in_its_place(monke
             _user_transcript('item-u2', 'Second turn.'),
         ],
     )
-    monkeypatch.setattr(rt_xai.websockets, 'connect', _RecordingConnect([ws]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RecordingConnect([ws]))
 
     async with (
         Agent()
@@ -2160,7 +2177,7 @@ async def test_commit_held_behind_a_reply_goes_after_what_was_sent_meanwhile(
             *_reply('r1', 'Answer.'),
         ],
     )
-    monkeypatch.setattr(rt_xai.websockets, 'connect', _RecordingConnect([ws]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RecordingConnect([ws]))
     settings = rt_xai.XaiRealtimeModelSettings(turn_detection=False)
     if not transcription:
         settings['input_transcription_model'] = None
@@ -2201,7 +2218,7 @@ async def test_commit_held_behind_a_reply_goes_after_what_was_sent_meanwhile(
 
 async def test_untranscribed_turn_with_a_held_commit_is_not_recorded_on_close(monkeypatch: pytest.MonkeyPatch) -> None:
     """A commit that never went out made no turn in xAI's conversation, so history has none either."""
-    monkeypatch.setattr(rt_xai.websockets, 'connect', _RecordingConnect([_PhasedWebSocket([_created(), _updated()])]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RecordingConnect([_PhasedWebSocket([_created(), _updated()])]))
     settings = rt_xai.XaiRealtimeModelSettings(turn_detection=False, input_transcription_model=None)
 
     async with Agent().realtime(_model(settings)).session() as session:
@@ -2261,7 +2278,7 @@ async def test_speech_reported_after_the_commit_went_out_stays_with_that_commit(
         turn('item-u1', 'First turn.', 'r1', 'Answer one.'),
         turn('item-u2', 'Second turn.', 'r2', 'Answer two.'),
     )
-    monkeypatch.setattr(rt_xai.websockets, 'connect', _RecordingConnect([ws]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RecordingConnect([ws]))
 
     async with Agent().realtime(_model(rt_xai.XaiRealtimeModelSettings(turn_detection=False))).session() as session:
         for _ in range(2):
@@ -2294,7 +2311,7 @@ async def test_audio_committed_by_a_request_is_recorded_in_place(
             *_reply('r1', 'Answer.'),
         ],
     )
-    monkeypatch.setattr(rt_xai.websockets, 'connect', _RecordingConnect([ws]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RecordingConnect([ws]))
     settings = rt_xai.XaiRealtimeModelSettings(turn_detection=False)
     if not transcription:
         settings['input_transcription_model'] = None
@@ -2338,7 +2355,7 @@ async def test_speech_for_audio_already_committed_is_not_held_for_the_next_commi
         turn('item-u1', 'First.', 'r1', 'One.'),
         turn('item-u2', 'Second.', 'r2', 'Two.'),
     )
-    monkeypatch.setattr(rt_xai.websockets, 'connect', _RecordingConnect([ws]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RecordingConnect([ws]))
 
     async with Agent().realtime(_model(rt_xai.XaiRealtimeModelSettings(turn_detection=False))).session() as session:
         await session.send_audio(_AUDIO.data)
@@ -2389,7 +2406,7 @@ async def test_turns_of_a_commit_held_behind_a_reply_keep_their_order(monkeypatc
             *_reply('r1', 'Answer.'),
         ],
     )
-    monkeypatch.setattr(rt_xai.websockets, 'connect', _RecordingConnect([ws]))
+    monkeypatch.setattr(_websocket, 'RealtimeConnect', _RecordingConnect([ws]))
 
     async with Agent().realtime(_model(rt_xai.XaiRealtimeModelSettings(turn_detection=False))).session() as session:
         await session.send('What is two plus two?')

@@ -703,6 +703,23 @@ RESUMED_CONTENT_CASES = [
         ),
         profile=OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
     ),
+    ResumedContentCase(
+        id='empty-start-thinking-tag-text-tool-text',
+        stream=lambda: [
+            text_chunk('Reasoning</think>Hello'),
+            struc_chunk('lookup', '{"value":1}'),
+            text_chunk(' world', finish_reason='tool_calls'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='Reasoning', id='content', provider_name='openai'),
+                TextPart(content='Hello'),
+                ToolCallPart(tool_name='lookup', args='{"value":1}', tool_call_id=IsStr()),
+                TextPart(content=' world'),
+            ]
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('', '</think>')),
+    ),
 ]
 
 

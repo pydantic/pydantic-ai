@@ -14,7 +14,7 @@ from rich.table import Table
 from rich.text import Text
 from typing_extensions import TypedDict, TypeVar
 
-from pydantic_evals._utils import UNSET, Unset
+from pydantic_evals._utils import UNSET, Unset, check_min_assertion_pass_rate
 
 from ..evaluators import EvaluationResult
 from .analyses import (
@@ -412,6 +412,60 @@ class EvaluationReport(Generic[InputsT, OutputT, MetadataT]):
         elif self.cases:
             return ReportCaseAggregate.average(self.cases)
         return None
+
+    def assert_passed(
+        self,
+        *,
+        min_assertion_pass_rate: float | None = 1.0,
+        require_assertions: bool = True,
+        fail_on_task_failures: bool = True,
+        fail_on_evaluator_failures: bool = True,
+        fail_on_report_evaluator_failures: bool = True,
+        include_reasons: bool = True,
+    ) -> None:
+        """Raise an `AssertionError` if the report does not meet the pass criteria.
+
+        Call it on the report of [`Dataset.evaluate`][pydantic_evals.dataset.Dataset.evaluate] to fail a test, a CI
+        script or any other gate on the results. The error message lists the criteria that were not met and the
+        first ten failed assertions; use [`print`][pydantic_evals.reporting.EvaluationReport.print] to see the full report.
+
+        Args:
+            min_assertion_pass_rate: The share of assertions, from 0 to 1, that must pass. Defaults to all of them.
+                Every assertion of every run counts once. `None` skips the check. A run without assertions has no
+                pass rate to check, so `require_assertions` alone decides whether it fails.
+            require_assertions: Whether the report fails when the evaluators produced no assertions.
+            fail_on_task_failures: Whether the report fails when the task raised on any case.
+            fail_on_evaluator_failures: Whether the report fails when a case evaluator raised.
+            fail_on_report_evaluator_failures: Whether the report fails when a report evaluator raised.
+            include_reasons: Whether the error message shows the reasons failed assertions give.
+
+        Raises:
+            AssertionError: If any of the criteria is not met.
+            ValueError: If `min_assertion_pass_rate` is not between 0 and 1.
+        """
+        check_min_assertion_pass_rate(min_assertion_pass_rate)
+
+        problems: list[str] = []
+        if fail_on_task_failures and self.failures:
+            problems.append(_pluralize(len(self.failures), 'task failure'))
+
+        outcomes = [assertion.value for case in self.cases for assertion in case.assertions.values()]
+        problems.extend(_assertion_problems(outcomes, require_assertions, min_assertion_pass_rate))
+
+        n_evaluator_failures = sum(len(case.evaluator_failures) for case in self.cases)
+        if fail_on_evaluator_failures and n_evaluator_failures:
+            problems.append(_pluralize(n_evaluator_failures, 'evaluator failure'))
+
+        if fail_on_report_evaluator_failures and self.report_evaluator_failures:
+            problems.append(_pluralize(len(self.report_evaluator_failures), 'report evaluator failure'))
+
+        if not problems:
+            return
+
+        lines = [f'Evaluation {self.name!r} failed its pass criteria:', '']
+        lines.extend(f'- {problem}' for problem in problems)
+        lines.extend(_failed_assertion_lines(self.cases, include_reasons=include_reasons))
+        raise AssertionError('\n'.join(lines))
 
     def render(
         self,
@@ -1781,3 +1835,38 @@ def _render_table_result(analysis: TableResult) -> RenderableType:
     for row in analysis.rows:
         table.add_row(*[str(v) if v is not None else '' for v in row])
     return table
+
+
+def _assertion_problems(
+    outcomes: list[bool], require_assertions: bool, min_assertion_pass_rate: float | None
+) -> list[str]:
+    if not outcomes:
+        return ['no assertions were produced'] if require_assertions else []
+    n_failed = outcomes.count(False)
+    pass_rate = (len(outcomes) - n_failed) / len(outcomes)
+    if min_assertion_pass_rate is None or pass_rate >= min_assertion_pass_rate:
+        return []
+    return [
+        f'{len(outcomes) - n_failed}/{len(outcomes)} assertions passed, '
+        f'below the required pass rate of {min_assertion_pass_rate}',
+        # A pass rate below the minimum means at least one assertion failed.
+        _pluralize(n_failed, 'failed assertion'),
+    ]
+
+
+def _failed_assertion_lines(cases: Sequence[ReportCase[Any, Any, Any]], *, include_reasons: bool) -> list[str]:
+    """The failure message's section on failed assertions, listing the first ten."""
+    failed = [
+        f'- {case.name}: {assertion.name}' + (f' - {assertion.reason}' if include_reasons and assertion.reason else '')
+        for case in cases
+        for assertion in case.assertions.values()
+        if not assertion.value
+    ]
+    if not failed:
+        return []
+    more = [f'- ... {len(failed) - 10} more'] if len(failed) > 10 else []
+    return ['', 'Failed assertions:', *failed[:10], *more]
+
+
+def _pluralize(count: int, singular: str) -> str:
+    return f'{count} {singular}' if count == 1 else f'{count} {singular}s'

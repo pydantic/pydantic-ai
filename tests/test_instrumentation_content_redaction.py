@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -51,6 +51,7 @@ from pydantic_ai import (
     ToolApproved,
     ToolCallPart,
     ToolDenied,
+    ToolReturn,
     UserPromptPart,
 )
 from pydantic_ai._instrumentation import (
@@ -67,6 +68,7 @@ from pydantic_ai._instrumentation import (
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    CombinedCapability,
     CompactionRequest,
     CompactionResult,
     Hooks,
@@ -84,6 +86,7 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     ToolResultSource,
+    ToolReturnPart,
     UploadedFile,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -96,6 +99,13 @@ from pydantic_ai.output import PromptedOutput
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.realtime.codec import InputTranscript, OutputTranscript, ResponseDone, ToolCall
 from pydantic_ai.tools import Tool, ToolDefinition
+from pydantic_ai.workspaces import (
+    CommandResult,
+    LocalWorkspaceBackend,
+    Workspace,
+    WorkspaceCommand,
+    WrapperWorkspace,
+)
 
 from .conftest import try_import
 from .manifests import assert_classified
@@ -150,8 +160,26 @@ SECRETS = {
     'external_tool_result': 'SENTINEL-external-tool-result',
     'model_settings': 'SENTINEL-model-settings',
     'deps': 'SENTINEL-deps',
+    'user_id': 'SENTINEL-user-id',
     'validation_context': 'SENTINEL-validation-context',
+    # A user's class names, recorded as `user_class` on the agent run span, and the id a run assigns a
+    # capability without one, which is built from the lowercased class name.
+    'capability_class': 'SENTINEL_capability_class',
+    'capability_run_assigned_id': 'sentinel_capability_class',
+    'bundle_class': 'SENTINEL_bundle_class',
+    'toolset_class': 'SENTINEL_toolset_class',
+    # An id taken from run content, like a Harness skill's name.
+    'content_id': 'SENTINEL-content-id',
+    'helper_content': 'SENTINEL-helper-content',
+    'decision_content': 'SENTINEL-decision-content',
     'compact': 'SENTINEL-compact-focus',
+    'tool_return_metadata': 'SENTINEL-metadata-note',
+    'nested_tool_return': 'SENTINEL-nested-tool-return',
+    'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
+    'workspace_path': 'SENTINEL-workspace-path',
+    'workspace_command': 'SENTINEL-workspace-command',
+    'workspace_shell_command': 'SENTINEL-workspace-shell-command',
+    'workspace_env': 'SENTINEL-workspace-env',
 }
 
 
@@ -166,6 +194,8 @@ def _span_text(span: ReadableSpan) -> str:
     for event in span.events:
         parts.append(event.name)
         parts += [f'{key}={value}' for key, value in (event.attributes or {}).items()]
+    for link in span.links:
+        parts += [f'{key}={value}' for key, value in (link.attributes or {}).items()]
     return '\n'.join(parts)
 
 
@@ -196,6 +226,74 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
     assert attributes is not None
     assert attributes['pydantic_ai.workspace.provider'] == 'local'
     assert attributes['pydantic_ai.workspace.id'] == str(tmp_path)
+
+
+class _EnvInArgvWorkspace(WrapperWorkspace):
+    """Passes a command's `env` on in its argv, as `BubblewrapWorkspace` does with `--setenv NAME VALUE`."""
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
+        if isinstance(command, str):
+            return await self.wrapped.run(command, shell=shell, env=env, timeout=timeout, cwd=cwd)
+        variables = [f'{name}={value}' for name, value in (env or {}).items()]
+        return await self.wrapped.run(['env', *variables, *command], timeout=timeout, cwd=cwd)
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_workspace_calls(tmp_path: Path, include_content: bool) -> None:
+    """The file path and the command of a call on the run's workspace, as the tool gave them, argv or shell string.
+
+    A command's `env` is never recorded, even where a wrapper passes it on in the argv it runs.
+    """
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(TestModel(call_tools=['use_workspace']), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool
+    async def use_workspace(ctx: RunContext[object]) -> str:
+        await ctx.workspace.write_text(SECRETS['workspace_path'], 'data')
+        result = await ctx.workspace.run(
+            ['true', SECRETS['workspace_command']], env={'TOKEN': SECRETS['workspace_env']}
+        )
+        assert result.exit_code == 0
+        result = await ctx.workspace.run(f'true {SECRETS["workspace_shell_command"]}', shell=True)
+        assert result.exit_code == 0
+        return 'done'
+
+    await agent.run('go', workspace=_EnvInArgvWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    check(exporter, include_content, {'workspace_path', 'workspace_command', 'workspace_shell_command'})
+
+
+async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    settings = InstrumentationSettings(include_content=False, tracer_provider=provider, span_metadata_keys=('tenant',))
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'ok'
+
+    await agent.run('go', metadata={'tenant': 'acme', 'other': 'SENTINEL-unnamed-metadata'})
+
+    spans = [(span.name, dict(span.attributes or {})) for span in exporter.get_finished_spans()]
+    assert sorted((name, attributes.get('pydantic_ai.run.metadata.tenant')) for name, attributes in spans) == snapshot(
+        [('chat test', 'acme'), ('chat test', 'acme'), ('execute_tool lookup', 'acme'), ('invoke_agent agent', 'acme')]
+    )
+    # An unnamed key gets no attribute of its own anywhere: it's only in the run span's `metadata`,
+    # which records the whole run metadata by design.
+    assert [name for name, attributes in spans if 'pydantic_ai.run.metadata.other' in attributes] == []
+    assert [name for name, attributes in spans if 'SENTINEL-unnamed-metadata' in str(attributes)] == snapshot(
+        ['invoke_agent agent']
+    )
 
 
 def check(exporter: InMemorySpanExporter, include_content: bool, drives: set[str]) -> None:
@@ -605,6 +703,15 @@ async def test_only_url_derived_mcp_ids_are_masked(include_content: bool, native
     assert observed_parameters
     # The id is derived from the hostname alone, so the path's token never reaches it.
     assert capability.id == 'mcp.example.test'
+    composition = [
+        str(span.attributes.get(key))
+        for span in exporter.get_finished_spans()
+        if span.attributes
+        for key in ('pydantic_ai.capabilities', 'pydantic_ai.toolsets', 'pydantic_ai.active_capabilities')
+        if key in span.attributes
+    ]
+    assert composition, 'no composition attributes exported: the scenario proves nothing about them'
+    assert not any(capability.id in value for value in composition)
     if native:
         assert json.loads(serialized)['native_tools'][0]['id'] == '[REDACTED]'
         assert any(
@@ -754,9 +861,13 @@ async def test_combined_mcp_keeps_the_winning_id_provenance(last_explicit: bool)
 
 
 @pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
-async def test_local_mcp_instruction_id_is_masked_without_tools() -> None:
+@pytest.mark.parametrize('explicit_id', [None, 'docs'])
+async def test_local_mcp_instruction_id_is_masked_without_tools(explicit_id: str | None) -> None:
+    """A URL-derived MCP id is masked wherever an instruction's source is exported; an id the caller chose is not."""
     server = FastMCP('test', instructions='server guidance')
-    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=False, local=Client(server))
+    capability = MCP(
+        'https://mcp.example.test/private/SENTINEL-path', id=explicit_id, native=False, local=Client(server)
+    )
     assert capability.id is not None
 
     def respond(_: list[ModelMessage], __: AgentInfo) -> ModelResponse:
@@ -774,8 +885,55 @@ async def test_local_mcp_instruction_id_is_masked_without_tools() -> None:
     assert isinstance(serialized, str)
     exported = json.loads(serialized)
     assert exported['function_tools'] == []
-    assert '[REDACTED]' in json.dumps(exported['instruction_parts'])
-    assert capability.id not in json.dumps(exported['instruction_parts'])
+    exported_id = explicit_id or '[REDACTED]'
+    assert exported_id in json.dumps(exported['instruction_parts'])
+    # The run span records the same identity as the request span, from the run's last request.
+    run = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    for span in (chat, run):
+        assert span.attributes is not None
+        instructions = span.attributes['pydantic_ai.instructions']
+        assert isinstance(instructions, str)
+        assert json.loads(instructions) == [
+            {'source': {'kind': 'toolset', 'id': exported_id}, 'name': None, 'dynamic': False}
+        ]
+    if explicit_id is None:
+        assert capability.id not in json.dumps(exported['instruction_parts'])
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+async def test_a_removed_mcp_toolsets_instruction_id_stays_masked() -> None:
+    """An append-mode instruction outlives its MCP toolset, and the trace masks its id with nothing left to classify it."""
+    server = FastMCP('test', instructions='server guidance')
+    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=False, local=Client(server))
+    assert capability.id is not None
+    sent: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(info.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    settings, exporter = redacted_setup()
+    first = await Agent(FunctionModel(respond), capabilities=[capability, Instrumentation(settings=settings)]).run('go')
+    exporter.clear()
+    await Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)]).run(
+        'again', message_history=first.all_messages()
+    )
+
+    # The model still reads the instruction; only the trace loses its source's id.
+    assert sent[-1] is not None and 'server guidance' in sent[-1]
+    spans = [span for span in exporter.get_finished_spans() if span.attributes]
+    assert all(capability.id not in json.dumps(dict(span.attributes or {})) for span in spans)
+    for span in spans:
+        if span.attributes and span.attributes.get('gen_ai.operation.name') in ('chat', 'invoke_agent'):
+            instructions = span.attributes['pydantic_ai.instructions']
+            assert isinstance(instructions, str)
+            assert json.loads(instructions) == [
+                {'source': {'kind': 'toolset', 'id': '[REDACTED]'}, 'name': None, 'dynamic': False}
+            ]
 
 
 @pytest.mark.parametrize('explicit_id', [None, 'chosen', 'matching'])
@@ -930,6 +1088,59 @@ async def test_no_content_reaches_telemetry_from_a_deferred_capability_catalog(i
     check(exporter, include_content, {'user_prompt', 'model_text', 'capability_description'})
 
 
+class SENTINEL_capability_class(AbstractCapability[object]):
+    """A user capability whose class name, and so the id a run assigns it, is a sentinel."""
+
+
+class SENTINEL_toolset_class(FunctionToolset[object]):
+    """A user toolset whose class name is a sentinel."""
+
+
+class SENTINEL_bundle_class(CombinedCapability[object]):
+    """A user's bundle of capabilities, recorded as one, whose class name is a sentinel."""
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_the_run_composition(include_content: bool) -> None:
+    """User class names and run-assigned ids in `pydantic_ai.capabilities`, `pydantic_ai.toolsets` and `pydantic_ai.active_capabilities`."""
+    settings, exporter = redacted_setup(include_content)
+    toolset = SENTINEL_toolset_class()
+
+    @toolset.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    agent = Agent(
+        TestModel(),
+        toolsets=[toolset],
+        capabilities=[SENTINEL_bundle_class([SENTINEL_capability_class()]), Instrumentation(settings=settings)],
+    )
+    await agent.run('go')
+
+    check(
+        exporter, include_content, {'capability_class', 'capability_run_assigned_id', 'toolset_class', 'bundle_class'}
+    )
+
+
+class ContentIdCapability(AbstractCapability[object]):
+    """A capability whose `id` comes from run content, as a Harness skill's name does."""
+
+    def _id_is_content(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_content_id_a_factory_returns(include_content: bool) -> None:
+    """A content-derived id stays content when a capability function returns it, whose wrapper adopts the id."""
+    settings, exporter = redacted_setup(include_content)
+    content_id = ContentIdCapability()
+    content_id.id = SECRETS['content_id']
+    agent = Agent(TestModel(), capabilities=[lambda ctx: content_id, Instrumentation(settings=settings)])
+    await agent.run('go')
+
+    check(exporter, include_content, {'content_id'})
+
+
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_message_history(include_content: bool) -> None:
     """Messages the caller carried in from an earlier run."""
@@ -1064,6 +1275,8 @@ async def test_no_content_reaches_telemetry_from_deferred_tool_results(include_c
                 'denied': ToolDenied(SECRETS['denial_message']),
             },
             calls={'external': SECRETS['external_tool_result']},
+            # Identity, exported by design: `tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.
+            answered_by={'approved': 'approver-7', 'denied': 'approver-7'},
         ),
     )
     assert result.output == 'done'
@@ -1120,6 +1333,40 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
     assert SECRETS['capability_instruction'] in str(received) and SECRETS['capability_data'] in str(received)
 
     check(exporter, include_content, {'user_prompt', 'capability_instruction', 'capability_data', 'model_text'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_tool_returns_metadata(include_content: bool) -> None:
+    """A `ToolReturn`'s metadata, and a tool return part nested in it, as `CodeMode` keeps its nested calls' parts."""
+    settings, exporter = redacted_setup(include_content)
+
+    def call_tool(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('run_nested', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tool), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def run_nested() -> ToolReturn:
+        nested = ToolReturnPart(
+            'draw',
+            SECRETS['nested_tool_return'],
+            tool_call_id='nested',
+            metadata={'note': SECRETS['nested_tool_return_metadata']},
+        )
+        return ToolReturn(
+            return_value=SECRETS['tool_return'],
+            metadata={'tool_returns': {'nested': nested}, 'note': SECRETS['tool_return_metadata']},
+        )
+
+    await agent.run(SECRETS['user_prompt'])
+
+    check(
+        exporter,
+        include_content,
+        {'user_prompt', 'tool_return', 'tool_return_metadata', 'nested_tool_return', 'nested_tool_return_metadata'},
+    )
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -1412,6 +1659,67 @@ async def test_no_content_reaches_telemetry_from_a_lowered_capabilitys_instructi
     assert ('capability:sentinel_lowered_block' in exported) is include_content
 
 
+def _record_with_a_context(ctx: RunContext[None]) -> str:
+    """What a tool records with the `ctx` helpers, including on its tool call's span."""
+    with ctx.instrumentation.open_span('example span', content={'example.first': SECRETS['helper_content']}):
+        pass
+    ctx.instrumentation.annotate_tool_call({}, content={'example.later': SECRETS['helper_content']})
+    ctx.instrumentation.record_decision('example decision', content={'example.reason': SECRETS['decision_content']})
+    with ctx.instrumentation.open_span(
+        'example linked', parent='run', link_tool_call=True, content={'example.linked': SECRETS['helper_content']}
+    ):
+        pass
+    return 'done'
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('mode', ['run', 'realtime'])
+async def test_no_content_reaches_telemetry_from_the_ctx_helpers(
+    include_content: bool, mode: Literal['run', 'realtime']
+) -> None:
+    """The run's content setting reaches the `ctx` helpers, in a run and in a realtime session."""
+    settings, exporter = redacted_setup(include_content)
+
+    @dataclass
+    class Lookup(AbstractCapability[None]):
+        """A capability's tool: the helpers are for capabilities."""
+
+        telemetry_namespace = 'example'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return FunctionToolset([lookup])
+
+    def lookup(ctx: RunContext[None]) -> str:
+        return _record_with_a_context(ctx)
+
+    capabilities: list[AbstractCapability[None]] = [Lookup(), Instrumentation(settings=settings)]
+    if mode == 'run':
+        agent = Agent(TestModel(call_tools=['lookup']), deps_type=type(None), capabilities=capabilities)
+        await agent.run('go')
+    else:
+        connection = FakeRealtimeConnection(
+            [ToolCall(tool_call_id='call-1', tool_name='lookup', args='{}'), ResponseDone()]
+        )
+        realtime = Agent(deps_type=type(None), capabilities=capabilities).realtime(FakeRealtimeModel(connection))
+        async with realtime.session() as session:
+            _ = [event async for event in session]
+
+    check(exporter, include_content, {'helper_content', 'decision_content'})
+    # Each channel on its own span, so one that stops recording can't hide behind another that still does.
+    attributes = {span.name: dict(span.attributes or {}) for span in exporter.get_finished_spans()}
+    helper_content = SECRETS['helper_content'] if include_content else None
+    assert attributes['example span'].get('example.first') == helper_content
+    assert attributes['execute_tool lookup'].get('example.later') == helper_content
+    decision_content = SECRETS['decision_content'] if include_content else None
+    assert attributes['example decision'].get('example.reason') == decision_content
+    assert attributes['example linked'].get('example.linked') == helper_content
+    # The link the library adds carries only the call's id, which the `execute_tool` span records whatever the setting.
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert [dict(link.attributes or {}) for link in spans['example linked'].links] == [
+        {'gen_ai.tool.call.id': attributes['execute_tool lookup']['gen_ai.tool.call.id']}
+    ]
+
+
 @dataclass(frozen=True)
 class Swept:
     """A parameter a scenario in this module drives a sentinel through, so the sweep covers it."""
@@ -1527,6 +1835,24 @@ async def _probe_run_deps(settings: InstrumentationSettings) -> None:
     assert read == [SECRETS['deps']]
 
 
+async def _probe_run_user_id(settings: InstrumentationSettings) -> None:
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('read_user_id', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)])
+    read: list[str | None] = []
+
+    @agent.tool
+    def read_user_id(ctx: RunContext[object]) -> str:
+        read.append(ctx.user_id)
+        return 'read'
+
+    await agent.run('go', user_id=SECRETS['user_id'])
+    assert read == [SECRETS['user_id']]
+
+
 async def _probe_realtime_deps(settings: InstrumentationSettings) -> None:
     agent = Agent(deps_type=str, capabilities=[Instrumentation(settings=settings)])
     read: list[str] = []
@@ -1542,6 +1868,23 @@ async def _probe_realtime_deps(settings: InstrumentationSettings) -> None:
     async with agent.realtime(FakeRealtimeModel(connection), deps=SECRETS['deps']).session() as session:
         _ = [event async for event in session]
     assert read == [SECRETS['deps']]
+
+
+async def _probe_realtime_user_id(settings: InstrumentationSettings) -> None:
+    agent = Agent(capabilities=[Instrumentation(settings=settings)])
+    read: list[str | None] = []
+
+    @agent.tool
+    def read_user_id(ctx: RunContext[object]) -> str:
+        read.append(ctx.user_id)
+        return 'read'
+
+    connection = FakeRealtimeConnection(
+        [ToolCall(tool_call_id='call-1', tool_name='read_user_id', args='{}'), ResponseDone()]
+    )
+    async with agent.realtime(FakeRealtimeModel(connection), user_id=SECRETS['user_id']).session() as session:
+        _ = [event async for event in session]
+    assert read == [SECRETS['user_id']]
 
 
 EntryPointGroup = Literal['run', 'realtime']
@@ -1620,10 +1963,13 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('run', 'end_strategy'): NotContent('A `Literal` saying when the run stops.'),
     ('run', 'metadata'): ExportedByDesign(
         "The module docstring says why; the run span's `metadata`, per "
-        '`tests/test_logfire.py::test_logfire_metadata_values`.'
+        '`tests/test_logfire.py::test_logfire_metadata_values`. Keys named in `span_metadata_keys` are also '
+        "copied onto the run's `invoke_agent`, `chat` and `execute_tool` spans, and no other key is, per "
+        '`test_span_metadata_keys_copy_only_the_named_keys_without_content`.'
     ),
     ('run', 'tool_timeout'): NotContent('Seconds.'),
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
+    ('run', 'max_tool_concurrency'): NotContent('A tool-call concurrency limit.'),
     ('run', 'capabilities'): Swept(
         channels=('capability_instruction', 'capability_data', 'capability_description'),
         reason='In `test_no_content_reaches_telemetry_from_capability_parts` and '
@@ -1640,7 +1986,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
     ('run', 'deferred_tool_results'): Swept(
         channels=('approval_override_args', 'denial_message', 'external_tool_result'),
-        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`.',
+        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`. Its `answered_by` is exported by '
+        "design as the approved call's `pydantic_ai.approval.answered_by`, per "
+        '`tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.',
     ),
     ('run', 'conversation_id'): ExportedByDesign(
         "The run span's `gen_ai.conversation.id`, per `docs/message-history.md`."
@@ -1652,6 +2000,11 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
         _probe_run_deps,
         'Handed to tools, instructions and hooks, which no span records it from; a `TemplateStr` `description` '
         'rendered from it is the description, exported by design. The probe has a tool read the sentinel.',
+    ),
+    ('run', 'user_id'): NotExported(
+        _probe_run_user_id,
+        'The end user a run is for, handed to tools and hooks as `ctx.user_id`, which no span records it from. The '
+        'probe has a tool read the sentinel.',
     ),
     ('run', 'usage_limits'): NotContent('Request and token counts.'),
     ('run', 'cancellation_token'): NotContent('A handle to cancel the run.'),
@@ -1692,6 +2045,11 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('realtime', 'capabilities'): Swept(
         channels=('capability_instruction',),
         reason="A capability's instructions, in `test_no_content_reaches_telemetry_from_a_realtime_session`.",
+    ),
+    ('realtime', 'user_id'): NotExported(
+        _probe_realtime_user_id,
+        'The end user a session is for, handed to tools as `ctx.user_id`, which no span records it from. The probe '
+        'has a tool read the sentinel.',
     ),
     ('realtime', 'usage'): NotContent('Token and request counts to start from.'),
     ('realtime', 'usage_limits'): NotContent('Request and token counts.'),

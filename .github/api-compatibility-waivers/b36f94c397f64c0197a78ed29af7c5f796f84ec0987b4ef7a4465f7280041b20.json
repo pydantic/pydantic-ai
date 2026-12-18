@@ -1,5 +1,0 @@
-{
-  "against": "v2.79.0",
-  "reason": "Pax 0.x: adds the built-in `cdp_browser` plugin (#15748), enabled by default with `defer_loading=True`, so no browser starts until the model loads it and calls `browser_cdp`; `/plugins disable cdp_browser` opts out. Also adds the built-in `diffs` plugin, which only registers the `/diffs` command; `/plugins disable diffs` opts out. Every other declaration is unchanged.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16103"
-}

@@ -30,7 +30,7 @@ from pydantic_ai import (
     VideoUrl,
 )
 from pydantic_ai._framing import lookalike_frame_note
-from pydantic_ai.capabilities import FileUnderstanding, ModelFallback
+from pydantic_ai.capabilities import FileUnderstanding, Instrumentation, ModelFallback
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
 from pydantic_ai.messages import sanitize_messages
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -52,6 +52,9 @@ with try_import() as imports_successful:
     from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.google import GoogleProvider
+
+with try_import() as logfire_imports_successful:
+    from logfire.testing import CaptureLogfire
 
 
 class Describer:
@@ -862,3 +865,26 @@ async def test_a_streamed_run_records_its_descriptions_for_the_next_turn():
     first_sent, again_sent = seen[0][0], seen[-1][0]
     assert isinstance(first_sent, ModelRequest) and isinstance(again_sent, ModelRequest)
     assert again_sent.parts == first_sent.parts
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+async def test_file_understanding_describing_run_is_traced_under_the_agent_run(capfire: CaptureLogfire) -> None:
+    """Not a VCR test: it asserts the spans the local tracer exports and how they nest, which no provider exchange shows."""
+    text_only = TestModel(profile=ModelProfile(supports_image_input=False))
+    describer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('a chart')]))
+    agent = Agent(
+        text_only, name='parent', capabilities=[FileUnderstanding(fallback_subagent_model=describer), Instrumentation()]
+    )
+
+    await agent.run(['Look:', BinaryContent(b'\x89PNG', media_type='image/png')])
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    describing = next(
+        span for span in spans if span['name'].startswith('invoke_agent') and span['name'] != 'invoke_agent parent'
+    )
+    parent = next(span for span in spans if span['name'] == 'invoke_agent parent')
+    # The file is described while the parent prepares its model request, so the describing run nests in that request's
+    # `chat` span, which is a child of the parent run's span.
+    request = next(span for span in spans if span['context']['span_id'] == describing['parent']['span_id'])
+    assert request['name'].startswith('chat ')
+    assert request['parent']['span_id'] == parent['context']['span_id']

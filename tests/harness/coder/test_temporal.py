@@ -159,6 +159,71 @@ class DelegatingWorkflow:
         return (await delegating_agent.run(prompt)).output
 
 
+LARGE_OUTPUT = '\n'.join(f'line {i}' for i in range(12_000))
+"""A tool result over `Coder`'s 64,000-character limit."""
+
+
+def dump() -> str:
+    """Return a result large enough to spill."""
+    return LARGE_OUTPUT
+
+
+def _dump(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Call `dump`, then answer with what the model was sent for it."""
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(returns[-1].model_response_str())])
+    return ModelResponse(parts=[ToolCallPart('dump', {})])
+
+
+spilling_agent = Agent(
+    FunctionModel(_dump),
+    name='spilling_coder_agent',
+    deps_type=type(None),
+    tools=[dump],
+    capabilities=[
+        LocalWorkspace[None](WORK),
+        Coder[None](repo_context=False, sub_agents=False),
+        TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class SpillingWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await spilling_agent.run(prompt)).output
+
+
+def _done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def _skills_agent(skills: bool) -> Agent[None, str]:
+    return Agent(
+        FunctionModel(_done),
+        name='skills_coder_agent',
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace[None](WORK),
+            Coder[None](repo_context=False, sub_agents=False, skills=skills),
+            TemporalDurability[None](activity_config=ACTIVITY_CONFIG),
+        ],
+    )
+
+
+_skills_agents = [_skills_agent(skills=True)]
+"""The agent `SkillsWorkflow` runs, swapped to record a history as a release before bundled skills did."""
+
+
+@workflow.defn
+class SkillsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _skills_agents[0].run(prompt)).output
+
+
 @pytest.fixture(scope='module')
 def anyio_backend() -> str:
     """Temporal's Python SDK runs on asyncio."""
@@ -281,6 +346,42 @@ async def test_delegation_to_self_runs_in_the_workflow(client: Client, workspace
     assert 'Wrote 18 chars (1 lines) to delegated.txt.' in output
 
 
+async def test_large_tool_result_spills_in_an_activity_and_replays(client: Client, workspace: Path) -> None:
+    """The spill is written by an activity, so a replay reuses the recorded handle instead of writing again."""
+    workflow_id = f'test_coder_temporal_spill_{uuid.uuid4()}'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[SpillingWorkflow],
+        plugins=[AgentPlugin(spilling_agent)],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_SANDBOXED),
+    ):
+        output = await client.execute_workflow(
+            SpillingWorkflow.run,
+            'dump it',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+        history = await client.get_workflow_handle(workflow_id).fetch_history()
+
+    [spill] = [path for path in (workspace / '.pydantic-ai-harness' / 'tool-output').rglob('*') if path.is_file()]
+    assert spill.read_text() == LARGE_OUTPUT
+    assert output.startswith(
+        f"[Tool output too large ({len(LARGE_OUTPUT):,} chars); stored to handle '{spill}'. "
+        f"Read it with read_file(path='{spill}').]"
+    )
+
+    spill.unlink()
+    replay = await Replayer(
+        workflows=[SpillingWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=SandboxedWorkflowRunner(restrictions=_SANDBOXED),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert not spill.exists()
+
+
 def test_workspace_capabilities_register_their_toolsets() -> None:
     """Each leaf toolset has a stable id, which Temporal needs to name its activities."""
     agent = Agent(
@@ -291,7 +392,7 @@ def test_workspace_capabilities_register_their_toolsets() -> None:
             FileSystem(),
             Shell(),
             Shell(id='background_shell', tools=['start_command', 'check_command']),
-            RepoContext(expose_inventory_tool=True),
+            RepoContext(tools=['inventory_agent_context']),
             ToolOutputLimits(),
             TemporalDurability(activity_config=ACTIVITY_CONFIG),
         ],
@@ -300,3 +401,35 @@ def test_workspace_capabilities_register_their_toolsets() -> None:
     for toolset in agent.toolsets:
         toolset.apply(lambda leaf: ids.add(leaf.id))
     assert {'file_system', 'shell', 'background_shell', 'repo_context', 'tool_output_limits'} <= ids
+
+
+async def test_a_run_recorded_before_bundled_skills_replays_without_them(client: Client, workspace: Path) -> None:
+    """A history without `Coder`'s bundled skills replays on the code that bundles them, skipping their discovery."""
+    current = _skills_agents[0]
+    _skills_agents[0] = recorded = _skills_agent(skills=False)
+    workflow_id = f'test_coder_temporal_skills_{uuid.uuid4()}'
+    try:
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[SkillsWorkflow],
+            plugins=[AgentPlugin(recorded)],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            await client.execute_workflow(
+                SkillsWorkflow.run,
+                'hi',
+                id=workflow_id,
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=60),
+            )
+            history = await client.get_workflow_handle(workflow_id).fetch_history()
+    finally:
+        _skills_agents[0] = current
+
+    replay = await Replayer(
+        workflows=[SkillsWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None

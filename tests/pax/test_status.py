@@ -19,15 +19,20 @@ from pydantic_ai import (
     FunctionToolResultEvent,
     ModelRequestContext,
     PartDeltaEvent,
+    PartEndEvent,
     PartStartEvent,
     RunContext,
 )
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    BinaryContent,
+    FilePart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     NativeToolCallPart,
+    NativeToolReturnPart,
+    NativeToolSearchCallPart,
     TextPart,
     ToolCallPart,
     ToolCallPartDelta,
@@ -229,7 +234,7 @@ async def test_footer_paints_the_context_figure_on_alert(monkeypatch: pytest.Mon
     async with StatusLine(Console(file=output, force_terminal=True, width=80, height=24), status):
         pass
     painted = output.getvalue()
-    assert f'{sgr(WARNING)}9{sgr(WARNING)}0' in painted and f'{sgr(WARNING)}m' not in painted
+    assert f'{sgr(WARNING)}90/?' in painted and f'{sgr(WARNING)}m' not in painted
 
 
 def test_clearing_the_conversation_resets_its_figures() -> None:
@@ -437,7 +442,8 @@ async def test_the_shell_shows_the_model_window_without_compaction(
 
 def test_tool_status_transitions() -> None:
     status = Status()
-    status.observe(PartStartEvent(index=0, part=NativeToolCallPart('web_search', {})))
+    status.observe(PartStartEvent(index=0, part=FilePart(content=BinaryContent(data=b'x', media_type='text/plain'))))
+    assert status.activity == 'ready'
     call = ToolCallPart('shell', {})
     status.observe(PartStartEvent(index=0, part=call))
     assert status.activity == 'tool: shell'
@@ -445,6 +451,100 @@ def test_tool_status_transitions() -> None:
     status.observe(FunctionToolCallEvent(part=call))
     assert status.activity == 'running: shell'
     status.observe(FunctionToolResultEvent(part=ToolReturnPart('shell', 'done')))
+    assert status.activity == 'working'
+
+
+def test_native_tool_status_transitions() -> None:
+    status = Status()
+    search = NativeToolCallPart('web_search', {'query': 'pydantic ai'}, 'ws1', provider_name='anthropic')
+    status.observe(PartStartEvent(index=0, part=search))
+    assert status.activity == 'tool: web_search (anthropic)'
+    assert status.streamed_chars == len(search.args_as_json_str())
+
+    status.observe(PartEndEvent(index=0, part=search))
+    assert status.activity == 'running: web_search (anthropic)'
+
+    status.observe(
+        PartStartEvent(index=1, part=NativeToolReturnPart('web_search', [], 'ws1', provider_name='anthropic'))
+    )
+    assert status.activity == 'working'
+
+    mcp = NativeToolCallPart(
+        'mcp_server:linear',
+        {'action': 'call_tool', 'tool_name': 'list_issues', 'tool_args': {'team': 'AI'}},
+        'mcp1',
+        provider_name='claude-agent',
+    )
+    status.observe(PartStartEvent(index=2, part=mcp))
+    assert status.activity == 'tool: linear/list_issues (claude-agent)'
+    status.observe(PartEndEvent(index=2, part=mcp))
+    assert status.activity == 'running: linear/list_issues (claude-agent)'
+
+    streaming_status = Status()
+    streaming_mcp = NativeToolCallPart('mcp_server:linear', None, 'mcp2', provider_name='claude-agent')
+    streaming_status.observe(PartStartEvent(index=0, part=streaming_mcp))
+    assert streaming_status.activity == 'tool: linear (claude-agent)'
+    assert streaming_status.streamed_chars == 0
+    streaming_mcp_args = '{"action":"call_tool","tool_name":"list_issues","tool_args":{"team":"AI"}}'
+    streaming_status.observe(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta=streaming_mcp_args)))
+    streaming_status.observe(
+        PartEndEvent(
+            index=0,
+            part=NativeToolCallPart('mcp_server:linear', streaming_mcp_args, 'mcp2', provider_name='claude-agent'),
+        )
+    )
+    assert streaming_status.activity == 'running: linear/list_issues (claude-agent)'
+    assert streaming_status.streamed_chars == len(streaming_mcp_args)
+
+    partial_status = Status()
+    partial_args = '{"query":"pyd'
+    partial_status.observe(
+        PartStartEvent(index=0, part=NativeToolCallPart('web_search', partial_args, 'ws2', provider_name='anthropic'))
+    )
+    assert partial_status.activity == 'tool: web_search (anthropic)'
+    assert partial_status.streamed_chars == len(partial_args)
+
+    replaced_status = Status()
+    replaced_start = NativeToolSearchCallPart(args=None, tool_call_id='ts1', provider_name='anthropic')
+    replaced_status.observe(PartStartEvent(index=0, part=replaced_start))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == 0
+
+    replaced_delta = '{"query":"weather"}'
+    replaced_status.observe(PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta=replaced_delta)))
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_final = NativeToolSearchCallPart(
+        args={'queries': ['weather']}, tool_call_id='ts1', provider_name='anthropic'
+    )
+    replaced_status.observe(PartEndEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'running: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_status.observe(PartStartEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_status.observe(PartEndEvent(index=0, part=replaced_final))
+    assert replaced_status.activity == 'running: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta)
+
+    replaced_status.observe(
+        PartStartEvent(index=1, part=NativeToolReturnPart('tool_search', [], 'ts1', provider_name='anthropic'))
+    )
+    assert replaced_status.activity == 'working'
+
+    reused = NativeToolSearchCallPart(args={'queries': ['time']}, tool_call_id='ts1', provider_name='anthropic')
+    replaced_status.observe(PartStartEvent(index=0, part=reused))
+    assert replaced_status.activity == 'tool: tool_search (anthropic)'
+    assert replaced_status.streamed_chars == len(replaced_delta) + len(reused.args_as_json_str())
+
+    code = NativeToolCallPart('code_execution', {'code': 'print(1)'}, 'c1')
+    status.observe(PartStartEvent(index=4, part=code))
+    assert status.activity == 'tool: code_execution (provider)'
+    status.observe(PartEndEvent(index=4, part=code))
+    assert status.activity == 'running: code_execution (provider)'
+    status.observe(PartStartEvent(index=5, part=NativeToolReturnPart('code_execution', {'stdout': '1'}, 'c1')))
     assert status.activity == 'working'
 
 
@@ -504,7 +604,7 @@ async def test_status_accents_follow_the_theme(
         async with StatusLine(Console(file=output, force_terminal=True, width=160, height=24), status):
             pass
         painted = output.getvalue().partition('\x1b[24;1H\x1b[2K')[2].partition('\x1b8')[0]
-        expected = ''.join(sgr(role) + char for role, text in fragments for char in text)
+        expected = ''.join(sgr(role) + text for role, text in fragments)
         assert painted == expected + '\x1b[0m'
 
 
@@ -616,14 +716,14 @@ def test_a_link_segment_shows_its_text_and_keeps_its_url_apart() -> None:
         fields=lambda: ('plugins',),
         status_segments=(
             lambda: 'docker sandbox',
-            lambda: StatusLink(text='watch live', url='https://desktop.example/?token=t\x1b'),
+            lambda: StatusLink(text='watch live', url='https://dеsktop.example/?token=t\x1b'),
             lambda: 'last',
         ),
     )
     assert status.text() == 'docker sandbox | watch live ↗ | last'
     assert status.toolbar() == [(MUTED, 'docker sandbox | '), (MUTED, 'watch live ↗'), (MUTED, ' | last')]
     [link] = [text for _, text in status.toolbar() if isinstance(text, LinkText)]
-    assert link.url == 'https://desktop.example/?token=t?', 'a URL cannot carry terminal controls'
+    assert link.url == 'https://d?sktop.example/?token=t?', 'a URL carries neither terminal controls nor non-ASCII'
 
 
 def test_a_failing_segment_reports_itself_instead_of_breaking_the_row() -> None:
@@ -654,9 +754,32 @@ async def test_plugin_segments_are_painted_muted(monkeypatch: pytest.MonkeyPatch
         pass
     muted = sgr(MUTED)
     painted = output.getvalue()
-    assert f'{muted}c{muted}w{muted}d' in painted
-    assert f'{muted}m{muted}p' in painted
+    assert f'{muted}cwd: /tmp' in painted
+    assert f'{muted}m{muted} | ' in painted
     assert sgr(WARNING) not in painted
+
+
+@pytest.mark.parametrize(
+    ('status', 'width', 'shown'),
+    [
+        (
+            Status(model='m', workspace='/' + 'a' * 50, status_segments=(lambda: 'café ✓\x1b',)),
+            121,
+            'm | …' + 'a' * 39 + ' | context: ?/? tokens | ~0 streamed tokens | ready | café ✓?',
+        ),
+        (Status(model='m', activity='漢' * 80), 62, '?/? | ' + '漢' * 27 + ' '),
+    ],
+)
+async def test_the_row_paints_unicode_once_per_fragment_and_cuts_by_cells(
+    monkeypatch: pytest.MonkeyPatch, status: Status, width: int, shown: str
+) -> None:
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    output = io.StringIO()
+    async with StatusLine(Console(file=output, force_terminal=True, width=width, height=24), status):
+        pass
+    painted = output.getvalue().partition('\x1b[24;1H\x1b[2K')[2].partition('\x1b8')[0]
+    assert Text.from_ansi(painted).plain == shown
+    assert painted.count('38;2;') == len(status.toolbar(width=width - 1))
 
 
 async def test_a_fragment_wider_than_the_terminal_gives_way_to_the_built_in_fields() -> None:

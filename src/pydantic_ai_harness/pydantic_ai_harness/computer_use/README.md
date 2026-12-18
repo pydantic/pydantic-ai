@@ -163,7 +163,7 @@ before it was recorded can run again. On Temporal, set these on `TemporalDurabil
   default retries without limit).
 - `model_activity_config=ActivityConfig(retry_policy=RetryPolicy())`, and `toolset_activity_config` for other tools:
   this gives them back the retries the line above takes away.
-- [External storage](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads): after a few steps, the screenshots pass
+- [External storage](https://pydantic.dev/docs/ai/harness/temporal/#large-payloads): after a few steps, the screenshots pass
   Temporal's 2 MB payload limit.
 
 ## Your own display
@@ -195,6 +195,14 @@ For the `zoom` and `cursor_position` actions, also implement
 - When one `computer` call in a model response fails, the response's later `computer` calls don't run, and the model
   is told so.
 - A drag must finish within one run, approvals included: when a run ends, held mouse buttons are released.
+
+## Telemetry
+
+`ComputerUse` emits no spans of its own. Core's tool-call spans record each `computer` call.
+
+- **Events.** `ActionsPerformedEvent` and `DisplayRestartedEvent`, in the `computer_use` namespace, as listed under [Events](#events). They are sent from workflow code, so a retried durable step doesn't send them twice.
+- **Display setup.** The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes. It happens while the tool is prepared, outside any tool call, and is not traced.
+- **Logging.** If releasing a pressed mouse button at the end of a run fails, a warning is logged through `logging`.
 
 ## API reference
 
