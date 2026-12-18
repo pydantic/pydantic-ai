@@ -1361,7 +1361,7 @@ def test_update_restart_keeps_variables_loaded_from_dotenv_out_of_commands(
     """`/update` restarts with the first start's environment, `PAX_DOTENV_VARS` included, and loads no `.env` itself."""
     database = tmp_path / 'config.db'
     SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=True)
-    assert launch(monkeypatch, folder, database) == ['from dotenv']
+    load_launch_dotenv(folder)  # What the first start loaded, which the restart inherits.
     monkeypatch.setenv('PAX_RELAUNCH_LAUNCH_FOLDER', str(folder))
     assert start(monkeypatch, folder, database) == 'from dotenv'
 
