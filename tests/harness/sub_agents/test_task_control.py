@@ -108,6 +108,7 @@ from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS, sent_texts
 
 from .._deferred_tools import pending_agent
 from .._recording_durability import RecordingDurability
+from ._lockstep import TaskEvents, delegating_parent, run_in_lockstep
 
 WAIT = 10
 
@@ -309,6 +310,25 @@ class TestSubAgentsTaskControl:
         assert 'slow result' in report
         [backgrounded] = recorder.of(TaskBackgroundedEvent)
         assert backgrounded.reason == 'requested'
+
+    async def test_each_run_gets_its_own_tasks_when_two_runs_are_advanced_from_one_task(self) -> None:
+        """Two runs opened with `agent.iter()` in one task and advanced in turn: each step of each run applies the
+        values its own `wrap_run` set, so a task a run delegates belongs to that run. Its events reach that run's
+        listeners, its report reaches that run's model, and that run waits for it before it ends."""
+        child = Agent(TestModel(call_tools=[], custom_output_text='findings for a'), name='researcher', description='R')
+        events = TaskEvents()
+        parent = Agent(
+            delegating_parent(background=True),
+            deps_type=str,
+            capabilities=[SubAgents(agents=[SubAgent(child, name='researcher')], task_control=TaskControl()), events],
+        )
+
+        result_a, result_b = await run_in_lockstep(parent)
+
+        # Run `prompt-a` waited for its background task and got its report; `prompt-b` got nothing of it.
+        assert (result_a.output, result_b.output) == ('reported=True', 'reported=False')
+        assert {deps for deps, _ in events.seen} == {'A'}
+        assert {'sub_agents.task_backgrounded', 'sub_agents.task_completed'} <= {kind for _, kind in events.seen}
 
     # The engine gate admits it on Temporal, whose replay test is in `test_temporal.py`.
     @pytest.mark.parametrize('durable', [False, True])
@@ -1802,7 +1822,7 @@ class TestRemoteSubAgents:
         assert "No worker picked up the task within 0.01s, so sub-agent 'remote' is unavailable." in result.output
         assert [event.kind for event in recorder.of(TaskFailedEvent)] == ['sub_agents.task_failed']
         # The worker that eventually picks the task up is told to stop it.
-        assert isinstance(await transport.receive('agent:remote'), TaskAssignedEvent)
+        assert isinstance(await transport.receive('agent:remote:task-authority'), TaskAssignedEvent)
 
     async def test_a_remote_agent_runs_on_its_own_model(self) -> None:
         parent, _ = remote_parent(
@@ -3018,6 +3038,46 @@ class TestTaskControlTelemetry:
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'execute_tool delegate_task']
         assert (span.attributes or {}).get('pydantic_ai.sub_agents.agent_name') == 'alpha'
 
+    async def test_max_calls_applies_to_a_delegate_only_the_bound_owner_configures(self) -> None:
+        # `SubAgents` has no delegate with `max_calls` of its own; the budget is on the owner's roster.
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='alpha', task='One.'),
+                call('delegate_task', agent_name='alpha', task='Two.'),
+                lambda messages: text(' | '.join(tool_returns(messages))),
+            ),
+            capabilities=[controlled()],
+        )
+        owner = DelegationTasks(agents={'alpha': researcher(max_calls=1)})
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with owner.opened():
+                with owner.bind():
+                    result = await parent.run('Go.')
+
+        first, second = result.output.split(' | ')
+        assert first.endswith('child output')
+        assert "Delegate budget for 'alpha' is exhausted" in second
+
+    async def test_max_calls_counts_a_delegation_made_through_an_owners_alias(self) -> None:
+        # The alias resolves to the owner's `alpha` before the budget is looked up, so both calls charge `alpha`.
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='scout', task='One.'),
+                call('delegate_task', agent_name='scout', task='Two.'),
+                lambda messages: text(' | '.join(tool_returns(messages))),
+            ),
+            capabilities=[controlled()],
+        )
+        owner = DelegationTasks(agents={'alpha': researcher(max_calls=1)}, aliases={'scout': 'alpha'})
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with owner.opened():
+                with owner.bind():
+                    result = await parent.run('Go.')
+
+        first, second = result.output.split(' | ')
+        assert first.endswith('child output')
+        assert "Delegate budget for 'alpha' is exhausted" in second
+
     async def test_a_remote_task_nobody_picks_up_is_a_span(self) -> None:
         parent, _ = remote_parent(
             InMemoryTransport(),
@@ -3077,7 +3137,16 @@ class TestSubAgentMessages:
         ]
         for message in messages:
             assert deserialize_message(serialize_message(message)) == message
-        assert [message.mailbox for message in messages[:3]] == ['agent:a', 'agent:a', 'task:t:worker']
+        assert [message.mailbox for message in messages[:3]] == [
+            'agent:a:task-authority',
+            'agent:a:task-authority',
+            'task:t:worker',
+        ]
+        raised = TaskAssignedEvent(task_id='t', agent_name='a', prompt='p', task_authority='user')
+        assert raised.mailbox == 'agent:a:task-authority'
+        both = replace(raised, steering_authority='user')
+        assert both.mailbox == 'agent:a'
+        assert deserialize_message(serialize_message(both)) == both
         assert messages[6].mailbox == 'task:t:parent'
 
     def test_deserialize_message_rejects_other_events(self) -> None:

@@ -23,7 +23,7 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import limits_before_parent_request
 from pydantic_ai_harness.compaction import (
     CompactOnRequest,
     FallbackCompaction,
@@ -87,6 +87,8 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     agent = Agent('anthropic:claude-opus-5-5', capabilities=[WrapUpAtLimits()])
     ```
     """
+
+    telemetry_namespace = 'wrap_up_at_limits'
 
     prompt: str = DEFAULT_WRAP_UP_PROMPT
     """What the model is told on the final request."""
@@ -184,7 +186,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         limit = self._wrap_up_reason(ctx, messages)
         if limit is None:
             return request_context
-        ctx.tracer.start_span('run wrapped up', attributes={'wrap_up_at_limits.limit': limit}).end()
+        ctx.instrumentation.record_decision('run wrapped up', attributes={'pydantic_ai.wrap_up_at_limits.limit': limit})
         ctx.enqueue(
             WrapUpPart(content=OperatorText(self.prompt), source=OperatorSource(), scope='request', limit=limit)
         )
@@ -245,7 +247,7 @@ def _limit_reached(
     of both requests are projected from `responses`, the run's responses so far, plus the final
     request's `prompt_tokens`. Input grows with the history; each response's output is its own.
     """
-    reserved = reserved_usage_limits(limits)
+    reserved = limits_before_parent_request(limits)
     if reserved is not None and reserved.request_limit is not None and usage.requests >= reserved.request_limit:
         return 'request_limit'
     largest_batch = max((len(r.tool_calls) for r in responses), default=0)

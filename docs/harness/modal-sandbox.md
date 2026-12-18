@@ -231,7 +231,7 @@ agent = Agent('{{ anthropic:large }}', deps_type=User, capabilities=[UsersModal(
 
 - Building a Modal client opens a connection, so build it before the run, not in `get_workspace`, which must not do I/O.
 - Destroy a user's sandbox with that user's client: `await ModalSandbox(client=user.modal_client).destroy(ref)`. With another account's client, the sandbox isn't found and `destroy` returns without an error, so the sandbox keeps billing.
-- Under [Temporal](../durable_execution/temporal.md), `deps` are stored in the workflow's history and a client can't be on them. Put a user ID there, and look the client up in `get_workspace` on the worker.
+- Under [Temporal](temporal.md), `deps` are stored in the workflow's history and a client can't be on them. Put a user ID there, and look the client up in `get_workspace` on the worker.
 
 ## Configuration
 
@@ -269,7 +269,7 @@ Add `TemporalDurability()` next to `ModalSandbox()` and install the `temporal` e
 
 ## Telemetry
 
-`ModalSandbox` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation runs inside its tool call's span.
+`ModalSandbox` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](../logfire.md#workspace-spans) under its tool call's span.
 
 ## Upgrading from the previous `ModalSandbox`
 

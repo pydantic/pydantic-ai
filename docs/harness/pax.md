@@ -164,7 +164,9 @@ F4 (configurable in `/input`) then `m` switches new busy prompts between **after
 **next checkpoint**, after current tool work and before the next feasible model
 request. With older queued entries or a saved edit, choose **Steer/promote** at the
 next checkpoint or **Keep queue position** for after-turn delivery. Nothing silently
-falls back; commands keep their own routing. Held edits say
+falls back; commands keep their own routing. After an interrupted turn, consecutive
+plain queued prompts go into one turn as separate user parts, stopping at a command,
+`!` line, `$MODEL`/`+EFFORT` override, held edit, or hook cancellation. Held edits say
 **Editing - won't send while you edit it** and do not count as pending.
 See [Prompt area](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#prompt-area)
 for queue ordering, Save/requeue, and Stop editing.
@@ -278,6 +280,15 @@ through its normal tools. Switching away with `/new` and returning with `/resume
 process keeps the watch and delivers pending notices on resume; a restart or `/reload` drops
 in-memory watches, after which the model inspects surviving jobs itself.
 
+Press <kbd>Ctrl</kbd>+<kbd>B</kbd> during a turn to move a slow foreground tool call (or
+foreground delegated tasks, all moved at once; a picker opens when a tool call qualifies alongside
+other work) to the background
+without restarting it. The turn finishes so queued prompts run right away, and the result is
+delivered automatically when the call completes (waking an idle session). Open `/tasks` to
+check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> or `/tasks stop ID`
+(which notifies the model). Closing or switching conversations cancels still-running calls and
+writes unresolved or undelivered tool outcomes into saved history so resumed sessions see them.
+
 ### Questions from the model
 
 When a task could go more than one way, the model can ask you instead of guessing. Pick
@@ -381,7 +392,8 @@ it ran in. What that harness added to the session itself, such as Claude Code's
 `ImportedSource`: the model is told that harness
 added it, and it isn't sent as instructions (see
 [capability parts](../capabilities/custom.md#capability-parts)). Text you typed stays your prompt, even when it
-starts with one of those tags.
+starts with one of those tags. A session an older Pax imported and continued gets the same
+treatment when you resume it.
 
 When you quit, Pax prints the command that reopens the session you were in:
 
