@@ -152,6 +152,11 @@ function = "BatchedModel.request_stream"
 reason = "A batch result arrives in one piece, so the stream is the model's own `request`."
 
 [[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/claude_agent.py"
+function = "ClaudeAgentModel.request"
+reason = "Claude Code only streams, so the request is the model's own `request_stream`, run to the end."
+
+[[allow]]
 path = "pydantic_ai_slim/pydantic_ai/models/_in_memory_batch.py"
 function = "InMemoryBatchModel.batch_create"
 reason = "Runs each batched request, prepared when it was submitted, through the model's own `request`."
