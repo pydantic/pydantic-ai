@@ -367,7 +367,6 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             catalog_key='server',
             author='The server',
             provenance=' from the capability that connects to it',
-            leave_out='leave the tool out with `allowed_tools`',
             # Without an `id`, the server is named for its prefix, which `get_toolset` requires then.
             namespace=self.tool_prefix if self.id is None and isinstance(self.tool_prefix, str) else None,
         )

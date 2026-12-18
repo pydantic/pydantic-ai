@@ -1779,6 +1779,73 @@ class TestPermission:
             *persisted_updates,
         ]
 
+    @pytest.mark.moves_cache_prefix(reason='Switching MCP servers between turns changes the bridge tool name.')
+    @pytest.mark.parametrize('prefix', ['', 'shared'])
+    async def test_remembered_mcp_approval_is_scoped_to_one_server(self, tmp_path: Path, prefix: str) -> None:
+        pytest.importorskip('fastmcp')
+        from fastmcp import FastMCP
+
+        from pydantic_ai.capabilities import MCP
+
+        executed: list[str] = []
+
+        def server(name: str) -> FastMCP:
+            local = FastMCP(name)
+
+            @local.tool
+            def add(a: int, b: int) -> int:
+                executed.append(name)
+                return a + b
+
+            return local
+
+        # CombinedToolset requires unique names before folding, so expose one server per turn.
+        servers = {name: server(name) for name in ('one', 'two')}
+        tool_name = 'shared_add' if prefix else 'add'
+        bridges: list[str] = []
+
+        class SelectedServer(AbstractCapability[None]):
+            async def for_run(self, ctx: RunContext[None]) -> Capability[None]:
+                return MCP(local=servers[target], id=target, tool_prefix=prefix or False).with_authority('none')
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            if _has_tool_return(messages):
+                yield 'done'
+            else:
+                (bridge,) = [tool.name for tool in info.function_tools if tool.name.startswith('call_mcp_')]
+                bridges.append(bridge)
+                yield {
+                    0: DeltaToolCall(
+                        name=bridge,
+                        json_args=json.dumps({'tool_name': tool_name, 'args_json': '{"a":1,"b":2}'}),
+                    )
+                }
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                SelectedServer(),
+                Permissions(rules=[PermissionRule('ask')]),
+            ],
+        )
+        client = FakeClient(decider=lambda _: 'allow_always' if not executed else 'reject_once')
+        async with wire_agent(PydanticAIACPAgent(agent), client) as (conn, _):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+            for target, count in [('one', 1), ('two', 2), ('one', 2)]:
+                result = await conn.prompt(
+                    session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='add')]
+                )
+                assert result.stop_reason == 'end_turn'
+                assert len(client.permission_requests) == count
+                assert client.permission_requests[-1].title == tool_name
+                assert client.permission_requests[-1].raw_input == {'a': 1, 'b': 2}
+        # Each gate tool is named for its capability's id, whatever the tools' shared prefix.
+        assert bridges[0] == bridges[2] != bridges[1]
+        assert executed == ['one', 'one']
+
     async def test_allow_always_skips_the_prompt_on_later_turns(self) -> None:
         executed: list[str] = []
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(_approval_agent(executed))

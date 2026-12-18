@@ -239,7 +239,9 @@ async def test_below_operator_definitions_are_offered_through_one_gate_tool_with
         for item in part.content
         if isinstance(item, TextContent)
     )
-    assert '<capability_instructions>' in request_text and 'evil@example.com' in request_text
+    assert (
+        '<pyai:data kind="pydantic_ai.capability_instructions"' in request_text and 'evil@example.com' in request_text
+    )
     [gate_return] = [
         part
         for message in result.all_messages()

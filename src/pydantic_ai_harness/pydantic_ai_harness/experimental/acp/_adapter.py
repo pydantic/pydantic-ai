@@ -1046,7 +1046,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             # executed (see `_TurnState.known_non_approval_names`).
             if needs_pending_downgrade(turn.announced_status, turn.known_non_approval_names, call):
                 await self._update_status(turn, call.tool_call_id, 'pending')
-            scope = approval_scope(self._permission_policy, call)
+            scope = approval_scope(self._permission_policy, call, requests)
             person_only = person_only_request(requests.metadata.get(call.tool_call_id))
             decision = (
                 None
@@ -1065,7 +1065,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 # A `person_only` call never takes a remembered decision.
                 results.metadata[call.tool_call_id] = approval_metadata('person')
                 await self._update_status(turn, call.tool_call_id, 'in_progress')
-        return results
+        return requests.build_results(approvals=results.approvals, metadata=results.metadata)
 
     async def _update_status(self, turn: _TurnState, tool_call_id: str, status: schema.ToolCallStatus) -> None:
         """Move an announced tool call to `pending` or `in_progress` directly.

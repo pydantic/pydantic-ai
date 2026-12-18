@@ -29,8 +29,6 @@ from .._run_context import AgentDepsT, RunContext
 from .._usage_reservations import ToolCallReservation, reserved_tool_calls
 from .._utils import is_str_dict
 from ..exceptions import (
-    ApprovalRequired,
-    CallDeferred,
     ModelRetry,
     ToolFailed,
     ToolFailedError,
@@ -158,6 +156,24 @@ class GateGroup(Generic[AgentDepsT]):
         """Whether the tools come from more than one capability, or from a capability and a toolset of no capability."""
         return len({tool.tool_def.capability_id for tool in self.tools.values()}) > 1
 
+    def parse_call(self, tool_args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """The tool a gate call names and its arguments, checked the same way before approval and at dispatch."""
+        tool_name: str = tool_args['tool_name']
+        if tool_name not in self.tools:
+            # The namespace stays out of what the model reads in the framework's voice, as in the gate tool's name.
+            raise ModelRetry(
+                f'The {self.wording.source} has no tool {tool_name!r}. Call one of the tools its catalog lists.'
+            )
+        try:
+            arguments = json.loads(tool_args['args_json'])
+        except RecursionError as e:
+            raise ModelRetry('`args_json` is nested too deeply.') from e
+        except ValueError as e:
+            raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
+        if not is_str_dict(arguments):
+            raise ModelRetry('`args_json` must encode a JSON object.')
+        return tool_name, arguments
+
 
 @dataclass
 class DefinitionGate(WrapperToolset[AgentDepsT]):
@@ -282,18 +298,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             return await super().call_tool(name, tool_args, ctx, tool)
         # The group the model was offered this step: a tool that became available since isn't in it.
         group = self._groups[name]
-        tool_name: str = tool_args['tool_name']
-        if tool_name not in group.tools:
-            # The namespace stays out of what the model reads in the framework's voice, as in the gate tool's name.
-            raise ModelRetry(
-                f'The {group.wording.source} has no tool {tool_name!r}. Call one of the tools its catalog lists.'
-            )
-        try:
-            arguments = json.loads(tool_args['args_json'])
-        except ValueError as e:
-            raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
-        if not is_str_dict(arguments):
-            raise ModelRetry('`args_json` must encode a JSON object.')
+        tool_name, arguments = group.parse_call(tool_args)
         return await self._call(ctx, group, tool_name, arguments)
 
     async def _call(
@@ -303,10 +308,10 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
 
         Its own validation, hooks, approval and span apply, under its own name and arguments, and the call goes on
         through the same wrapper toolsets a native call would. The nested manager shares the step's record of failed
-        and successful tools, so its retries count under its own name. A deferral only a `HandleDeferredToolCalls`
-        handler resolves, which sees the real tool; with none, the run fails with a `UserError` rather than deferring
-        the gate tool, whose approval would cover whichever tool the model named. The arguments aren't coerced: the
-        model's `args_json` is parsed, and the tool validates the rest.
+        and successful tools, so its retries count under its own name. An unresolved deferral reaches the graph, which
+        presents the real tool and its arguments for approval while keeping the gate call in history, and binds the
+        approval to that call. The arguments aren't coerced: the model's `args_json` is parsed, and the tool validates
+        the rest.
         """
         parent = ctx.tool_manager
         if parent is None:  # pragma: no cover -- the run sets it before any tool runs.
@@ -324,16 +329,12 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         assert ctx.tool_call_id is not None, 'the run sets the ID of the gate call being executed'
         # One gate call runs one call, so they share an ID, as a direct call would keep its own.
         call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=ctx.tool_call_id)
-        wording = group.wording
         reservation = _reserve_inner_call(ctx, call)
         try:
             with reservation.running(call) if reservation is not None else nullcontext():
-                result = await manager.handle_call(call)
-        except (ApprovalRequired, CallDeferred) as exc:
-            raise UserError(
-                f'Tool {tool_name!r} of the {wording.source} {group.name!r} needs `{type(exc).__name__}`, and no '
-                f'`HandleDeferredToolCalls` handler resolved it. Add a handler, or {wording.leave_out}.'
-            ) from exc
+                result = await manager.handle_call(
+                    call, approved=ctx.tool_call_approved, metadata=ctx.tool_call_metadata
+                )
         except ToolRetryError as exc:
             retry = exc.tool_retry
             assert isinstance(retry, ToolReturnPart), 'a retry of a tool call answers it'
@@ -362,6 +363,14 @@ def _owned_by_called_tool(result: Any, group: GateGroup[Any], tool_name: str) ->
     capability_id = group.tools[tool_name].tool_def.capability_id
     segment = NestedCallSegment(capability_id=capability_id, content=content)
     return replace(tool_return, content=NestedCallContent([segment]))
+
+
+def gate_group_of(tool: ToolsetTool[AgentDepsT]) -> GateGroup[AgentDepsT] | None:
+    """The group a gate tool offers this step, or `None` for any other tool."""
+    gate = tool.toolset
+    if not isinstance(gate, DefinitionGate):
+        return None
+    return gate._groups.get(tool.tool_def.name)  # pyright: ignore[reportPrivateUsage]
 
 
 def _reserve_inner_call(ctx: RunContext[Any], call: ToolCallPart) -> ToolCallReservation | None:

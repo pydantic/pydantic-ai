@@ -320,6 +320,8 @@ CodeMode(
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits:
 it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay.
+`max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a
+warning.
 
 In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd
 or pgtask workflow, or a workflow of a
@@ -656,8 +658,9 @@ namespace, for UIs and other capabilities to follow live:
 - `SpeculativeCallClaimedEvent`, `SpeculativeCallMissedEvent`, `SpeculativeCallEvictedEvent`: once
   the snippet runs.
 
-A payload saved under the earlier `closed_statements` and `sandbox_function` keys still loads into
-`closed_statement_count` and `sandbox_function_name`.
+`closed_statements` and `sandbox_function` are deprecated names of the `closed_statement_count` and
+`sandbox_function_name` fields; they still read, with a warning, and payloads saved under them still
+load.
 
 ### Why isn't a call speculating?
 
@@ -1049,7 +1052,8 @@ def my_os(*, name, args, kwargs, **_):
 CodeMode(os_access=my_os)
 ```
 
-The callback takes keyword arguments and may be `async`.
+The callback takes keyword arguments and may be `async`. The deprecated positional form,
+`my_os(name, args, kwargs)`, works until the next breaking release.
 
 The return value decides the call's fate:
 

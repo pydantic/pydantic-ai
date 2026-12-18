@@ -682,7 +682,7 @@ The gate tool follows these rules:
 - **`id` requirement.** A toolset that sets below-operator definitions itself needs an `id`, on itself or on its capability, to name the gate tool; only an [`MCP`](capabilities/mcp.md) capability without one is named for its `tool_prefix` instead.
 - **Lowered capabilities.** A capability lowered with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority] lowers its toolset's definitions to its authority, and its tools' gate tool is named for the capability's `id`, else its toolset's, else its class's name.
 - **Scope.** A toolset whose definitions are all the operator's is untouched, and so are the operator's tools in a toolset that has both.
-- **Call semantics.** The model calls a tool through the gate tool by name, with its arguments as a JSON string. Each call still runs as a call to the real tool does: its name, arguments, [hooks](hooks.md), `prepare_tools` filters and approval are the tool's own. The gate tool's call is a tool call too, so tool hooks and policies that match every tool, and the tool-call span, run for it and again for the real tool, whose span is a child of the gate tool call's. Both carry the gate tool call's `tool_call_id`.
+- **Call semantics.** The model calls a tool through the gate tool by name, with its arguments as a JSON string. Each call still runs as a call to the real tool does: its name, arguments, [hooks](hooks.md), `prepare_tools` filters and approval are the tool's own. The gate tool's call is a tool call too, so tool hooks and policies that match every tool, and the tool-call span, run for it and again for the real tool, whose span is a child of the gate tool call's. Both carry the gate tool call's `tool_call_id`. A call that needs approval is presented in [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] as the real tool and its parsed arguments, and the approval only applies to that call: resume with `requests.build_results(...)` and the original history.
 - **Retries.** Retries are the exception. A failing tool's retries count against its own budget and also against the gate tool's. The gate tool's budget is the largest of its tools', also covers calls that name an unknown tool or pass invalid JSON arguments, and resets only when a call through it succeeds. So failures of different tools in consecutive steps add up against it.
 - **`unless_native` fallbacks.** A local fallback for a native tool, whose definition has [`unless_native`][pydantic_ai.tools.ToolDefinition.unless_native] set, isn't offered through the gate tool when its definition is below `'operator'`, so it never stands beside a native tool whose restrictions it doesn't share.
 - **Realtime.** A [realtime session](realtime/overview.md) has no channel for the catalog, so it refuses such tools with a `UserError` when it opens ([tracking issue](https://github.com/pydantic/pydantic-ai/issues/14458)). A deferred capability whose tools are only known to be below `'operator'` once the model loads it, such as one whose own `prepare_tools` lowers them, is refused when `load_capability` runs: the model gets a failed result, and the session raises the same `UserError`.
@@ -1180,3 +1180,26 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 ```
 
 The toolset emits Pydantic AI `instructions` that nudge the agent to call the matching `harness_*` tool before generating. Pass `add_instructions=False` to suppress and supply routing guidance from your own system prompt.
+
+### ClickHouse Loom {#loom-tools}
+
+[`clickhouse-loom`](https://pypi.org/project/clickhouse-loom/) is the Python SDK for [ClickHouse Loom](https://loom.clickhouse.com/docs/), a self-hosted server that gives agents shared long-term memory. Its `loom_toolset` function returns a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] with tools to store and search memories (`loom_remember`, `loom_recall`, `loom_ask`), park large text outside the conversation and read it back (`loom_offload`, `loom_fetch`), and append to Loom's working notes (`loom_note`).
+
+You will need to install `clickhouse-loom[pydantic-ai]` and point the Loom SDK at your deployment, for example with the `LOOM_BASE_URL` and `LOOM_API_KEY` environment variables.
+
+```python {test="skip - needs clickhouse-loom and a Loom server, which the docs tests do not provide" typecheck="skip - clickhouse-loom is not installed in the test environment"}
+from loom import Agent as LoomAgent
+from loom.integrations.pydantic_ai import loom_toolset
+
+from pydantic_ai import Agent
+
+
+async def main(user_id: str):
+    async with LoomAgent(org='acme', namespace='support') as loom_agent:
+        toolset = loom_toolset(loom_agent, user_id=user_id)
+        agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+        result = await agent.run('Which seat do I usually choose?')
+        print(result.output)
+```
+
+The tools are bound to the `user_id`, `session_id` or `run_id` you pass: give the authenticated ID of the user the run serves. Pass `only=[...]` to keep a subset of the tools by name. See Loom's [Pydantic AI guide](https://loom.clickhouse.com/docs/features/integrations/frameworks#pydantic-ai) for the other options.

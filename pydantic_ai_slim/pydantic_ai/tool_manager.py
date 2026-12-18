@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -827,6 +827,13 @@ class ToolManager(Generic[AgentDepsT]):
                 _copy_args(raw_args or {}), allow_partial=pyd_allow_partial, context=ctx.validation_context
             )
 
+        # An approval hook may defer a gate tool call before dispatch. Only ask about a valid gated call.
+        if not allow_partial:
+            from .toolsets._definition_gate import gate_group_of  # the gate builds tool managers
+
+            if (group := gate_group_of(tool)) is not None:
+                group.parse_call(args_dict)
+
         if tool.args_validator_func is not None:
             try:
                 result = tool.args_validator_func(ctx, **args_dict)
@@ -1649,11 +1656,17 @@ class ToolManager(Generic[AgentDepsT]):
 
         name = validated.call.tool_name
 
+        run_state = validated.ctx._run_state  # pyright: ignore[reportPrivateUsage]
         try:
-            # Bound per call, so a run a tool starts inherits the run the call belongs to, whichever task or
-            # interleaved run is driving. A run it starts isn't asked about by this run's `resolve_model_settings`,
-            # whichever toolset runs it.
-            with _run_user.bind_user_id(validated.ctx.user_id), tool_function_scope():
+            # The call works on its own copies of `tool_access='copy'` capability state, as it would inside a durable
+            # unit, and writes back what it changed when it finishes. The user is bound per call, so a run a tool
+            # starts inherits the run the call belongs to, whichever task or interleaved run is driving. A run it
+            # starts isn't asked about by this run's `resolve_model_settings`, whichever toolset runs it.
+            with (
+                run_state.tool_call_scope() if run_state is not None else nullcontext(),
+                _run_user.bind_user_id(validated.ctx.user_id),
+                tool_function_scope(),
+            ):
                 tool_result = await self.toolset.call_tool(
                     name,
                     validated.validated_args,
@@ -1764,11 +1777,12 @@ class ToolManager(Generic[AgentDepsT]):
         # already raised during validation carries the caller's metadata, so it stays with the path below.
         try:
             if (
-                not approved
-                and validated.args_valid
+                validated.args_valid
                 and validated.deferral is None
                 and (deferred_tool := validated.tool) is not None
                 and deferred_tool.tool_def.defer
+                # Approval grants consent, not a result from an external executor.
+                and (not approved or deferred_tool.tool_def.kind == 'external')
             ):
                 # Convert the *declarative* deferral into the raised one, right where every caller
                 # passes, so the single resolution path below handles both forms identically and a

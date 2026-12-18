@@ -144,6 +144,7 @@ agent = Agent('openai:gpt-5.2', name='hooks_agent', capabilities=[hooks])
 Important hook families:
 
 - run-level hooks (`before_run`, `after_run`, `wrap_run`, `on_run_error`)
+- activation hooks (`on_activate`, `on_deactivate`), which fire once per activation of a capability rather than once per run
 - node-level hooks (`before_node_run`, `after_node_run`, `wrap_node_run`, `on_node_run_error`)
 - model-request hooks (`process_history`, `before_model_request`, `prepare_model_request`, `after_model_request`, `wrap_model_request`, `on_model_request_error`)
 - tool-validation and tool-execution hooks, each with `before_*`, `after_*`, `wrap_*`, and `on_*_error` variants
@@ -237,48 +238,68 @@ Reach for a custom capability when:
 
 Keep custom capabilities focused. If the user only needs one tool or one hook, do not introduce a capability.
 
-To show what a capability does in the run's trace, use `ctx.instrumentation.open_span(name)` (work that takes time and can fail), `ctx.instrumentation.record_decision(name)` (a choice that changed the run, such as a refusal) and `ctx.instrumentation.annotate_tool_call(attributes)` (add attributes to the tool call's span, in tool hooks and tool bodies), on the hook's or tool's `ctx`. They are for capabilities and stamp every span with `pydantic_ai.capability.id` and the class's `telemetry_namespace` as `pydantic_ai.capability.namespace`; set `telemetry_namespace` (snake_case, e.g. `'acme.no_deletes'`) and start every `attributes`/`content` key with `<namespace>.` (`pydantic_ai.<namespace>.` for `pydantic_ai`/`pydantic_ai_harness` capabilities) or a standard OpenTelemetry prefix (`gen_ai.`, `error.`, `exception.`, `http.`, `url.`, `server.`, `file.`, `process.`), else a `UserError`; application code (a tool registered on the agent) gets a `UserError` and uses `logfire.span` or its own tracer instead. For work that outlives the tool call that started it (a background task), use `open_span(name, parent='run', link_tool_call=True)`: the span goes under the run span and links to the call's `execute_tool` span; `parent=None` starts a new trace. To unit-test a hook by calling it directly, pass it `RunContext(...).attributed_to(capability)`: a bare `RunContext` acts as application code and gets the same `UserError`. Pass anything that can quote run data (arguments, prompts, paths, error messages) as `content=`: it is recorded only when the run's `include_content` allows it. Prefer these to `ctx.tracer.start_span(...)` with a hand-written `ctx.trace_include_content` check: they do nothing in an uninstrumented run, record `content=` only when the run allows it, and record an error's type but not its message when content is off.
+To show what a capability does in the run's trace, use `ctx.instrumentation.open_span(name)` (work that takes time and can fail), `ctx.instrumentation.record_decision(name)` (a choice that changed the run, such as a refusal) and `ctx.instrumentation.annotate_tool_call(attributes)` (add attributes to the tool call's span, in tool hooks and tool bodies), on the hook's or tool's `ctx`. They are for capabilities and stamp every span with `pydantic_ai.capability.id` and the class's `telemetry_namespace` as `pydantic_ai.capability.namespace`; set `telemetry_namespace` (snake_case, e.g. `'acme.no_deletes'`) and start every `attributes`/`content` key with `<namespace>.` (`pydantic_ai.<namespace>.` for `pydantic_ai`/`pydantic_ai_harness` capabilities) or a standard OpenTelemetry prefix (`gen_ai.`, `error.`, `exception.`, `http.`, `url.`, `server.`, `file.`, `process.`), else a `UserError`; application code (a tool registered on the agent) gets a `UserError` and uses `logfire.span` or its own tracer instead. For work that outlives the tool call that started it (a background task), use `open_span(name, parent='run', link_tool_call=True)`: the span goes under the run span and links to the call's `execute_tool` span; `parent=None` starts a new trace. To unit-test a hook by calling it directly, pass it `RunContext(...).attributed_to(capability)`: a bare `RunContext` acts as application code and gets the same `UserError`. To attribute what code a capability runs but doesn't register (a strategy it delegates to) records, read `ctx.attributed_capability_id`: the run id of the capability whose hook or tool is running, or `None` in application code; it is provenance, not authorization. Pass anything that can quote run data (arguments, prompts, paths, error messages) as `content=`: it is recorded only when the run's `include_content` allows it. Prefer these to `ctx.tracer.start_span(...)` with a hand-written `ctx.trace_include_content` check: they do nothing in an uninstrumented run, record `content=` only when the run allows it, and record an error's type but not its message when content is off.
 
 Give a capability an `id` when its instructions should be addressable. You declare `InstructionPart.name`; the framework issues `InstructionPart.id` as an `InstructionId`, whose source identifies the agent, toolset, or capability and whose optional name identifies one named part. It renders and serializes as `agent`, `toolset:<id>`, `capability:<id>`, or one of those followed by `:<name>`. Compare the structured source and name in Python; use `str(part.id)` only when a persisted string key is required. Naming a part whose source has no `id` of its own leaves `id` as `None`: the name still travels with the part, but nothing addresses it.
 
 Under durable execution, override `durable_traits()` to return a `DurableTraits` (from `pydantic_ai.capabilities`) when the capability has special needs: `runs_concurrent_work=True` if it runs durable work alongside the run's own (a parallel guard, sub-agents), `operations_need_id=False` if an id-less instance binds no `@durable_operation` methods (it must then refuse its own id-less durable runs), `safe_at_runtime=True` if it only observes the run and may be passed to `agent.run(capabilities=[...])` inside a workflow. `replay_patches` lists the replay patch IDs its `for_run` asks `replay_patched` about: the run asks each once, before any `for_run`; list only patches first asked at the start of a run, or new ones. Return the same value for the same instance; a container declares only its own traits, and a wrapper forwards the wrapped one's except `safe_at_runtime`. A capability that can't run durably at all overrides `durable_unsupported_reason(spec)` instead.
 
+### Set Up and Tear Down With `on_activate` and `on_deactivate`
+
+`before_run` and `wrap_run` run once, when the run starts, for the capabilities active then; a deferred capability loaded mid-run (by the model's `load_capability` or `ctx.load_capability()`) never gets them. Put what a capability sets up for itself, and that must also work when it's loaded mid-run, in `on_activate(ctx)`, and release it in `on_deactivate(ctx)`; keep `before_run` for checks that concern the run as a whole.
+
+| When | `on_activate` | `on_deactivate` |
+|---|---|---|
+| Always-on, or deferred and already loaded in the history the run resumes from | As the run's first step begins | At run end |
+| Deferred, loaded by the model | In the `load_capability` call, after its toolsets are entered | At run end |
+| Deferred, loaded from code | Where the request that carries the load is prepared | At run end |
+| Run fails or is cancelled | | Shielded from enclosing AnyIO cancel scopes. Direct `asyncio.Task.cancel()` can interrupt cleanup and skip later hooks. |
+
+- Toolsets are entered before `on_activate` and exited after `on_deactivate`; capabilities deactivate in reverse order of activation, before `after_run`, once the run's `ctx.in_flight` work that doesn't outlive it has stopped.
+- `on_activate` runs with the toolsets already entered, so a check meant to keep them from connecting belongs before the load, not in `on_activate`.
+- A raising `on_activate` fails a load by the model like a toolset that can't be entered (readable `load_capability` failure, capability stays unloaded, no `on_deactivate`); elsewhere (run start, a load from code) it's raised from that step's node, so `on_node_run_error` and `on_run_error` see it and can recover the run.
+- Every `on_deactivate` runs even if another raises; the failures are raised afterwards, as an `ExceptionGroup` if several. A cancelled run still raises its cancellation, not those failures.
+- Don't rely on `on_activate` running in the task `on_deactivate` runs in: in an agent run it never does (at run start it's the first step's node's task, for a load by the model the `load_capability` tool call's own task), so a `ContextVar`, task group or cancel scope it sets up doesn't last until `on_deactivate`. Start background work on `ctx.in_flight` and keep what `on_deactivate` needs on the capability instance.
+- Both run in workflow code on durable engines, with `before_run`'s I/O rules: I/O goes through `@durable_operation`s. Whether they fire is decided from message history, so a replay fires them at the same points. An engine that suspends a run by ending it (AWS Lambda, Absurd, pgtask) doesn't fire `on_deactivate` at the suspension, nor roll back a load it interrupts: it fires once, at the end of the resumed run, on the resumed run's own copies. So on an engine whose worker keeps running (Absurd, pgtask), what `on_activate` set up in memory before the suspension isn't released: don't hold process resources that need an explicit release there. Toolsets still exit at the suspension. A realtime session is a run and fires them too.
+- `Hooks` registers them as `hooks.on.activate` and `hooks.on.deactivate`.
+
 ### Isolate Mutable State Per Run
 
-Assume a capability instance may outlive and be reused across runs. By default, `for_run()` returns `self`, so every run uses that same instance. Mutating its fields from hooks, tools, dynamic callables, or other code executed during a run will therefore share state across sequential and concurrent runs.
+Assume a capability instance may outlive and be reused across runs, including concurrent ones. Mutating its fields from hooks, tools, dynamic callables, or other code executed during a run will therefore share state across sequential and concurrent runs.
 
-Before adding an instance field, classify it as immutable configuration, a deliberately shared concurrency-safe resource, or per-run state. If code executed during a run mutates per-run state, override `for_run()` to return a fresh instance. Do not mutate and return `self`, and do not rely on clearing shared state in `after_run()`; overlapping runs can still interfere, and `after_run()` is skipped when a run produces no result. Use `wrap_run()` with `try`/`finally` when external resources need cleanup on errors or cancellation. Run awaited cleanup that must finish inside `anyio.CancelScope(shield=True)`, and bound cleanup that does I/O with `anyio.move_on_after(..., shield=True)`: an `anyio` cancellation around the run, such as `anyio.fail_after()`, cuts unshielded cleanup at its next `await`.
-
-For dataclass capabilities, keep configuration in normal fields and declare per-run state with `init=False` so `dataclasses.replace()` preserves configuration while reinitializing the run state:
+Before adding an instance field, classify it as immutable configuration, a deliberately shared concurrency-safe resource, or per-run state. Declare per-run state as a `ClassVar[CapabilityState[S]]` and read it with `self.<name>(ctx)`, typed `S`: the run holds the value, the first read creates it with the factory (called with no arguments), and each run gets its own. To update state, return a fresh mutable object and change it in place. There's no setter. For direct hook tests, call `ctx.with_capability_state()` on a hand-built context and reuse the returned copy across calls. Don't keep state on `self`, don't copy the capability in `for_run()` to hold it, and don't key a dict by `ctx.run_id`. Keep `for_run()` for per-run configuration.
 
 ```python
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field, replace
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, ClassVar
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
 from pydantic_ai.models import ModelRequestContext
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
-class RequestCounter(AbstractCapability[Any]):
-    label: str
-    _requests: int = field(default=0, init=False, repr=False)
+class RequestCounts:
+    requests: int = 0
 
-    async def for_run(self, ctx: RunContext[Any]) -> RequestCounter:
-        return replace(self)
+
+@dataclass
+class RequestCounter(AbstractCapability[Any]):
+    label: str  # configuration: a field
+
+    counts: ClassVar[CapabilityState[RequestCounts]] = CapabilityState(RequestCounts)
 
     async def before_model_request(
         self,
         ctx: RunContext[Any],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        self._requests += 1
+        self.counts(ctx).requests += 1
         return request_context
 
     async def after_run(
@@ -287,11 +308,21 @@ class RequestCounter(AbstractCapability[Any]):
         *,
         result: AgentRunResult[Any],
     ) -> AgentRunResult[Any]:
-        logger.info('%s made %d model requests', self.label, self._requests)
+        logger.info('%s made %d model requests', self.label, self.counts(ctx).requests)
         return result
 ```
 
-`replace()` is shallow: do not mutate nested mutable configuration from any code executed during a run. Make that data run-local too, or copy it explicitly in `for_run()`. Capabilities with no mutable per-run state can keep the default `for_run()` implementation.
+- Without `ClassVar`, declaring it raises `UserError`: state must never become a field, constructor parameter or agent-spec key.
+- `scope='run'` (default) lasts until the run ends, through `after_run` and `wrap_run`; it survives the capability being unloaded and reloaded, so keep limits and budgets there. `scope='activation'` is dropped after `on_deactivate` returns (which can still read it), so a reload starts fresh.
+- A `for_run()` copy and the instance it was made from share the value, so a toolset built on the construction-time instance reads the run's state.
+- Pick `tool_access=` by who touches the state, so the capability works under every durable execution engine:
+  - State only hooks read and change: keep the default `tool_access='refuse'`. Hooks run in workflow code, which every engine replays, so the value is rebuilt on recovery. Reading it inside a durable unit (Temporal activity, DBOS step, Prefect task, any engine) raises a `UserError` that names `tool_access='copy'`. Also use it for values Pydantic can't serialize, like a handle.
+  - State a tool (or `@durable_operation`) reads or changes: declare `CapabilityState(S, tool_access='copy')`. Each tool call works on its own copy taken when it starts, and its change is written back when it returns or raises `ModelRetry`, `ToolFailed`, `CallDeferred`, `ApprovalRequired`, a cancellation or a validation error (any other exception drops the change, even if `on_tool_execute_error` recovers it); under durable execution the copy crosses into the unit and the change comes back in the unit's recorded result, so replays and cached results apply it too. `S` must be Pydantic-serializable (a class such as a dataclass or `list[str]`, or a factory function with a return annotation), checked at declaration; two instances of the same capability class holding such state need distinct `id`s.
+  - With `'copy'`, two calls running at the same time that both change the same state raise `UserError` when the second finishes, instead of last-writer-wins. Conflicts are judged on the whole value, not field by field: two calls changing different fields of one value, or appending to the same list, conflict too. Calls that only read it, change different states, or run one after the other are fine. Give values that parallel calls change independently their own `CapabilityState`, or make the tool `sequential=True`.
+  - Even `'copy'` state is refused in a durable unit that isn't a tool call or `@durable_operation`, such as a model request's (where an `event_stream_handler` runs under Temporal): its result can't carry changes back. Read it in a hook instead.
+  - A tool call a tool makes itself through `ctx.tool_manager` (as `ToolBridge`, `SubAgents` or `run_code` do) runs inside the outer call: its hooks see `'copy'` state on the outer call's copy. When the outer call is a durable unit in the run's process (DBOS step, Prefect task), its hooks read and change `'refuse'` state on the run's value, unrecorded, so a replay that returns the unit's recorded result doesn't make that change again. The nested tool's own code in its own unit is still refused.
+
+Use `wrap_run()` with `try`/`finally`, or `on_deactivate()`, when external resources need cleanup on errors or cancellation; don't rely on `after_run()`, which is skipped when a run produces no result. Run awaited cleanup that must finish inside `anyio.CancelScope(shield=True)`, and bound cleanup that does I/O with `anyio.move_on_after(..., shield=True)`: an `anyio` cancellation around the run, such as `anyio.fail_after()`, cuts unshielded cleanup at its next `await`.
 
 For every capability, consider whether `defer_loading=True` would improve the system by keeping instructions and tool schemas out of the eager context. Keep it eager only when the model benefits from that capability on most turns, when its hooks/settings must always apply, or when deferral would make capability selection unreliable.
 

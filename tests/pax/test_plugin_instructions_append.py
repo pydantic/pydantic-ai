@@ -264,7 +264,7 @@ async def test_instance_lowered_instructions_stay_framed_in_history(tmp_path: Pa
     [catalog_change, framing, body] = model.appended(1)
     assert catalog_change == catalog()
     assert 'has no authority' in framing
-    assert '<capability_instructions>' in body and 'Use greet to greet.' in body
+    assert '<pyai:data kind="pydantic_ai.capability_instructions"' in body and 'Use greet to greet.' in body
     await session.loader.close('exit')
 
 

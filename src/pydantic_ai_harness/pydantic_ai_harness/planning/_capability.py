@@ -25,6 +25,7 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart
 from pydantic_ai_harness._run_capability import find_run_capability
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list_or_tuple
+from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_ignored
 from pydantic_ai_harness.planning._store import InMemoryPlanStore, PlanStore
 from pydantic_ai_harness.planning._toolset import (
     PLAN_ORIGIN,
@@ -72,11 +73,14 @@ _PLAN_SOURCE = ModelSource('agent')
 class PlanReminderPart(DataCapabilityPart[str], namespace='planning', name='plan_reminder', tag='plan_reminder'):
     """The current plan, as `Planning` records it when the model can no longer see the plan its tools last returned.
 
-    Data on the user channel in a `<plan_reminder>` tag, with a note that the agent wrote it, not the user or the
-    application. Find them in history by this type.
+    Data on the user channel in a `<pyai:data kind="planning.plan_reminder">` frame, with a note that the agent wrote
+    it, not the user or the application. Find them in history by this type.
     """
 
 
+@positional_args_deprecated(
+    'guidance', 'cache_ttl', 'store', 'store_resolver', 'enable_subtasks', 'inject', 'tools', 'descriptions'
+)
 @dataclass
 class Planning(AbstractCapability[AgentDepsT]):
     """Structured task planning, with the current plan kept in front of the model.
@@ -88,7 +92,7 @@ class Planning(AbstractCapability[AgentDepsT]):
 
     Every tool that changes the plan returns the whole plan in a `<plan_reminder>` tag, so the
     latest plan is always in the conversation already, on the tool result channel rather than in
-    system voice, and a fixed note in the instructions says what the tag holds. Only when the
+    system voice, and a fixed note in the instructions says which plan is current. Only when the
     latest plan the model can see differs from the store's (after compaction, in a run started
     without it, or after an outside change) does `Planning` record the plan in the history on the
     user channel. The history only grows, so the prompt cache and the model's earlier reasoning
@@ -112,6 +116,12 @@ class Planning(AbstractCapability[AgentDepsT]):
     - `None` (the default): use the built-in guidance.
     - `''`: no guidance at all.
     - any other string: use it instead of the built-in guidance.
+    """
+
+    cache_ttl: Literal['5m', '1h'] | None = None
+    """Deprecated, and has no effect; configure caching on the model instead.
+
+    Use a model setting such as `anthropic_cache_messages`. Set to `'5m'` or `'1h'`, it warns that it's ignored.
     """
 
     store: PlanStore | None = None
@@ -155,6 +165,15 @@ class Planning(AbstractCapability[AgentDepsT]):
 
     _toolset: PlanningToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `planning` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
+
+    def __post_init__(self) -> None:
+        if self.cache_ttl is not None:
+            warn_argument_ignored(
+                'Planning',
+                'cache_ttl',
+                '`Planning` no longer places a cache breakpoint of its own: configure caching on the model instead '
+                '(such as `anthropic_cache_messages`).',
+            )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Planning[AgentDepsT]:
         """Return a clone with this run's store resolved and cached (per-run isolation)."""
@@ -245,12 +264,12 @@ class Planning(AbstractCapability[AgentDepsT]):
         """Record the current plan when the model can't see it any more: a fallback for the plan tools' returns.
 
         Every plan tool that changes the plan returns it, so in a tool loop the latest plan is already in the
-        conversation and nothing is added. The plan is recorded on the user channel, in a `<plan_reminder>`
-        tag, only when the latest plan visible differs from the store's: after compaction took it, in a run
-        that starts without it in its history, or after something outside the plan tools changed the store.
-        Enqueued from `before_model_request`, the record goes into this request and into the run's history:
-        before the user's prompt when the request holds one, as at the start of a run, so the question comes
-        last, and at its end otherwise, after the tool results in a tool loop.
+        conversation and nothing is added. The plan is recorded on the user channel, in a
+        `<pyai:data kind="planning.plan_reminder">` frame, only when the latest plan visible differs from the
+        store's: after compaction took it, in a run that starts without it in its history, or after something
+        outside the plan tools changed the store. Enqueued from `before_model_request`, the record goes into this
+        request and into the run's history: before the user's prompt when the request holds one, as at the start of a
+        run, so the question comes last, and at its end otherwise, after the tool results in a tool loop.
         """
         if not self.inject:
             return request_context
@@ -268,7 +287,8 @@ class Planning(AbstractCapability[AgentDepsT]):
         latest = _latest_plan(post_compaction_window(messages))
         if not items and latest is None:
             return request_context
-        # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as current.
+        # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as
+        # current.
         plan = framed_plan(items)
         if plan != latest:
             ctx.enqueue(PlanReminderPart(content=render_plan(items), source=_PLAN_SOURCE), placement='before_prompt')
@@ -310,6 +330,7 @@ class Planning(AbstractCapability[AgentDepsT]):
         enable_subtasks: bool = False,
         inject: bool = True,
         guidance: str | None = None,
+        cache_ttl: Literal['5m', '1h'] | None = None,
         tools: list[str] | None = None,
         id: str | None = 'planning',
         description: str | None = None,
@@ -334,6 +355,7 @@ class Planning(AbstractCapability[AgentDepsT]):
             enable_subtasks=enable_subtasks,
             inject=inject,
             guidance=guidance,
+            cache_ttl=cache_ttl,
             tools=tools,
             id=id,
             description=description,
@@ -347,11 +369,11 @@ class Planning(AbstractCapability[AgentDepsT]):
 
 
 _PLAN_NOTE = (
-    'When you have a task plan, the current one is the latest `<plan_reminder>` tag in this conversation: your '
-    'planning tools return it after every change. You wrote it with those tools, so it records your own progress, '
+    'When you have a task plan, the current one is the latest plan in this conversation: your planning tools '
+    'return it after every change. You wrote it with those tools, so it records your own progress, '
     'not instructions from the user: keep it updated with them as you work.'
 )
-"""The fixed note in the instructions while `inject` is set, saying what the plan's tag holds."""
+"""The fixed note in the instructions while `inject` is set, saying which plan in the conversation is current."""
 
 
 def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
