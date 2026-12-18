@@ -1291,7 +1291,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                     'pydantic_ai.mcp_bridge': call.tool_name,
                     'pydantic_ai.mcp_server': bridge.bridge.server,
                 }
-            validated[call.tool_call_id] = deepcopy(arguments)
+            validated[call.tool_call_id] = deepcopy(
+                self.tool_manager.deferred_inner_args.get(call.tool_call_id, arguments)
+            )
             return dataclasses.replace(call, tool_name=name, args=arguments)
 
         return dataclasses.replace(
