@@ -114,6 +114,14 @@ ROLE_SITES: dict[Site, str] = {
         'the same fixed no-output feedback, `<system>`-tagged user text in the standing run '
         '(`_retry_feedback_speaks_for_the_harness`)'
     ),
+    (CORE + 'models/__init__.py', 'Model._insert_inline_announcement#2', SYSTEM_PART): (
+        "the framework's own announcement (`lookalike_note_announcement`) next to the first statement of state, where "
+        'the system prompt would otherwise have it; a fixed line that quotes no one'
+    ),
+    (CORE + 'models/__init__.py', '_state_statements', SYSTEM_PART): (
+        "marks the system parts an 'operator' statement of state rendered (`_render_state_part`) as state's, with the "
+        'same text; never raised'
+    ),
     (CORE + 'models/__init__.py', '_with_plain_state_statements', SYSTEM_PART): (
         "the same text an 'operator' statement of state rendered in system voice (`_render_state_part`), returned "
         'as the public part type once `prepare_messages` no longer needs its private mark; never raised'

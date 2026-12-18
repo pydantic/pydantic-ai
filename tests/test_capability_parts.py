@@ -4680,6 +4680,14 @@ _RENDER_ONLY_SYSTEM_PROMPTS = {
         "a capability part's note in the application's voice, made by `prepare_messages` and never stored; the "
         "content it's about goes in a separate framed part"
     ),
+    '_StateAnnouncement': (
+        "the framework's own announcement, put next to the first statement of state instead of in the system prompt; "
+        'made by `prepare_messages` and never stored'
+    ),
+    '_RenderedStateStatement': (
+        "an `'operator'` statement of state, which is in the application's voice already; made by `prepare_messages`, "
+        'never stored, and returned as a plain `SystemPromptPart`'
+    ),
 }
 """The `SystemPromptPart` subclasses that inherit `'operator'` from it, and why they may."""
 
