@@ -95,11 +95,18 @@ class _FunctionCallTransport(TemporalParameterTransport[ToolsetCallToolParams, t
     def dump(self, params: ToolsetCallToolParams) -> tuple[CallToolParams, Any]:
         assert params.tool is not None
         tool = params.tool
+        refusal = params.ctx._tool_refusal  # pyright: ignore[reportPrivateUsage]
+        serialized = self._durability.run_context_type.serialize_run_context(params.ctx)
+        if refusal is not None and serialized.get('_tool_refusal') != refusal:
+            raise UserError(
+                '`run_context_type.serialize_run_context()` must preserve `_tool_refusal` when a tool call is refused. '
+                'Extend the result of `super().serialize_run_context(ctx)` instead of selecting individual fields.'
+            )
         return (
             CallToolParams(
                 name=params.name,
                 tool_args=params.tool_args,
-                serialized_run_context=self._durability.run_context_type.serialize_run_context(params.ctx),
+                serialized_run_context=serialized,
                 tool_def=tool.tool_def,
                 original_name=tool.original_name if isinstance(tool, FunctionToolsetTool) else None,
             ),
