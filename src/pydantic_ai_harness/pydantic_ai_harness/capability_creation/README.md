@@ -187,8 +187,8 @@ writable `LocalWorkspace` one above, refuse each authoring tool call instead, fa
 
 `creation.load_active(workspace)` makes the same checks against `workspace` before it loads
 anything, and also refuses an active module file below `'operator'`, such as one `path_authority`
-lowers or one linked to a lower path. It checks only the workspace it is given, so pass the one the run uses: configure
-the workspace with `agent.run(..., workspace=...)` rather than a `LocalWorkspace` capability,
+lowers or one linked to a lower path. It checks only the workspace it is given, so pass the one
+the run uses: configure the workspace with `agent.run(..., workspace=...)` rather than a `LocalWorkspace` capability,
 and pass the same object to both. For a `directory` outside the working directory, name it in
 an `AuthorityWorkspace`, whose `path_authority` refuses `~` paths:
 
