@@ -3810,15 +3810,17 @@ def test_the_cooldown_gate_judges_the_options_of_the_runner_lockfile(base: str, 
 
 def test_every_script_with_inline_metadata_is_judged_by_the_cooldown_gate() -> None:
     root = Path(__file__).resolve().parents[2]
-    listed = subprocess.run(
+    found = subprocess.run(
         ['git', 'grep', '-l', '-z', '-e', '^# /// script[[:space:]]*$'],
         cwd=root,
         capture_output=True,
         text=True,
         check=False,
-    ).stdout
-    with_metadata = {path for path in listed.split('\0') if path and not path.endswith('.md')}
-    assert with_metadata - review_gates.COOLDOWN_SCRIPTS == set()
+    )
+    # `git grep` exits 1 when nothing matches; any other status is a failed run, not an empty result.
+    assert found.returncode in {0, 1}, found.stderr
+    with_metadata = {path for path in found.stdout.split('\0') if path and not path.endswith('.md')}
+    assert with_metadata == review_gates.COOLDOWN_SCRIPTS
 
 
 def test_the_cooldown_gate_reads_a_pyproject_at_any_depth_and_passes_other_files() -> None:

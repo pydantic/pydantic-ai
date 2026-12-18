@@ -510,11 +510,15 @@ def head_pushers(
     return pushed
 
 
+_NAME_SEPARATORS = re.compile(r'[-_.]+')
+_NORMALIZED_NAME = re.compile(r'[a-z0-9-]+')
+
+
 def _package_name(name: str) -> str:
     """The name uv keys a package by (PEP 503): `termflow_md` and `Termflow.MD` are `termflow-md`."""
-    normalized = re.sub(r'[-_.]+', '-', name).lower()
+    normalized = _NAME_SEPARATORS.sub('-', name).lower()
     # A name uv rejects is quoted, so it never equals a key that names a table's own cutoff.
-    return normalized if re.fullmatch(r'[a-z0-9-]+', normalized) else json.dumps(normalized)
+    return normalized if _NORMALIZED_NAME.fullmatch(normalized) else json.dumps(normalized)
 
 
 Cutoff = bool | datetime | date | str
@@ -1145,10 +1149,17 @@ def cooldown_exemption(
 ) -> Verdict:
     """A pull request that adds or widens a uv cooldown exemption needs a second maintainer's approval of its head.
 
-    The trigger compares, for each directory with a changed `pyproject.toml`, `uv.toml` or `uv.lock`, the cutoffs uv applies
-    there at the merge base and at the head. The approver must hold write access on the current head and be neither the
-    author nor an account that pushed a change to a widened key that the head still carries. A review's `commit_id`
-    ties an approval to the head.
+    The trigger compares what uv applies at the merge base and at the head, from these sources:
+
+    - the cutoffs of each directory with a changed `pyproject.toml` or `uv.toml` (a nested project that gains a
+      `[tool.uv]` table stops inheriting; a workspace member uses its root's);
+    - the `[options]` table of a changed lockfile and of `RUNNER_LOCK`;
+    - the inline `[tool.uv]` metadata of a changed script in `COOLDOWN_SCRIPTS`, laid over the root's cutoffs;
+    - a `[tool.uv.sources]` entry from `git`, a `url` or a path outside the repository;
+    - the `.github/` files and `Makefile` that mention the cooldown settings, matched as text (`_mentioning_paths`).
+
+    The approver must hold write access on the current head and be neither the author nor an account that pushed a
+    change to a widened key that the head still carries. A review's `commit_id` ties an approval to the head.
     """
     everything = github.changed_files() if changed is None else changed
     files = [
