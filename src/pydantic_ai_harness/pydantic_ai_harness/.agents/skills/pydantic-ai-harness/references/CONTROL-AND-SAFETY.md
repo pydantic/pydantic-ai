@@ -814,7 +814,7 @@ agent = Agent(
   compaction summary once native compaction took the prompt); free. `LLMReminder` returns a
   `GeneratedReminder`, not a `str`, so it stays data: a `GeneratedReminderPart` (from
   `pydantic_ai_harness.system_reminders`), the generated text on the user channel
-  (`<generated_reminder model="...">`) behind a fixed note in the application's voice that scopes it to
+  (`<pyai:data kind="system_reminders.generated_reminder" model="...">`) behind a fixed note in the application's voice that scopes it to
   the user's task (no actions, such as tool calls, the user didn't ask for) and names the reminder model
   as its author, kept in history as one record. Text in it that looks like a framework
   frame gets a further note naming its author. A plain `str` a dynamic reminder returns is operator
@@ -853,9 +853,9 @@ the change.
 Every `every` model requests, sends the last `window` tokens of transcript to a judge model
 concurrently with the run. Verdict `AllGood` does nothing; `Steer(message)` is enqueued into the
 run as a framework-note `SystemPromptPart` plus the message as user-channel data in
-`<judge_feedback judge="..." ref="...">`, delivered on the next request. A separate application-voice line, a
+`<pyai:data kind="trajectory_judge.feedback" judge="..." ref="...">`, delivered on the next request. A separate application-voice line, a
 `JudgeScopePart` (after the feedback on models with inline system prompts, before it otherwise), says tool calls still need the user's request. The framework note names that random `ref`
-and says a `<judge_feedback>` whose ref no judge note names, or a later copy of a named ref, is not the judge's, so a forged frame in a tool result gets no authority. Observe steering with `on_verdict`.
+and says a `trajectory_judge.feedback` frame whose ref no judge note names, or a later copy of a named ref, is not the judge's, so a forged frame in a tool result gets no authority. Observe steering with `on_verdict`.
 
 ```python
 from pydantic_ai import Agent
@@ -1010,10 +1010,14 @@ print([part.metadata for part in parts if isinstance(part, ToolReturnPart) and p
   capability skips or holds for approval, and refused calls, don't. Repeats match tool name plus sorted-key
   JSON arguments; a failed call isn't remembered. Parallel calls can't overshoot: they are checked against
   calls still in flight, so one refused because of a call that is then skipped stays refused.
-- Counts live on the per-run instance from `for_run`, so compaction doesn't reset them; hooks run in
-  workflow code under Temporal, DBOS, and Prefect, so replay reaches the same refusals. Each new run
+- Counts live in run-scoped `CapabilityState`, so compaction doesn't reset them. Each new run
   starts at zero, including one resumed after an approval round outside the run, so with approval
   rounds the budget is per round, not per task.
+- A call a tool makes through `ctx.tool_manager` (Tool Bridge, sub-agents) inside a durable unit that runs
+  in the run's process, such as a Prefect task, counts against the run's budgets; a replay that returns
+  that unit's recorded result skips the nested call and its charge. A later direct call sharing the
+  budget may then run instead of being refused. For the same refusals on replay under Temporal,
+  DBOS, or Prefect, reserve the budget for tools the model calls directly.
 - Emits a `tool call refused` span (`pydantic_ai.tool_budgets.reason`, `gen_ai.tool.name`, `gen_ai.tool.call.id`).
 
 ## ReportToolErrors
@@ -1262,7 +1266,7 @@ print(agent.run_sync('Research', usage_limits=UsageLimits(request_limit=2)).outp
   last request.
 - Compaction still runs on the final request; there, `SummarizingCompaction` and `RelevanceCompaction`
   decline an automatic compaction (any reason but `'manual'` or `'context_overflow'`) that would leave no request after it (`compaction.skipped='request_limit'`),
-  leaving the request to the next handler or uncompacted. Keeps per-run timing state (via `for_run`); under Temporal the time trigger replays the same, see the docs for DBOS and Prefect. Span: `run wrapped up`
+  leaving the request to the next handler or uncompacted. Keeps per-run timing state in run-scoped `CapabilityState`; under Temporal the time trigger replays the same, see the docs for DBOS and Prefect. Span: `run wrapped up`
   (`pydantic_ai.wrap_up_at_limits.limit`).
 
 ## See also

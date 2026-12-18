@@ -663,6 +663,37 @@ The span goes on the run that made the call, even when several runs share one wo
 
 An exception sets `error.type` and an error status, and with content on its message, as the backend wrote it. A `FileNotFoundError` sets only `error.type`: a missing file is usually the answer to a check, not a failure.
 
+The [harness](harness/index.md) sandboxes also record the slow step before a workspace's first call: `workspace create` when the backend creates its sandbox, container or VM because the run gave it no `ref`, and `workspace attach` when it reconnects to, or starts, the one a `ref` names. The span sits under the `workspace {operation}` span of the call that needed the sandbox, and covers all of the backend's startup: building its client, the provider calls that create or reconnect, and making `working_dir`. Its duration is what startup cost, and the rest of the call's span is the operation itself:
+
+```text
+execute_tool read_file                  5.1s
+└── workspace read_bytes                5.0s
+    └── workspace create                1.0s
+```
+
+The span carries `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and if startup fails, it records the error. To see how long calls take without startup, leave out the calls that have a startup span under them:
+
+```sql
+WITH startup AS (
+  SELECT trace_id, parent_span_id, sum(duration) AS seconds
+  FROM records
+  WHERE kind = 'span' AND span_name IN ('workspace create', 'workspace attach')
+  GROUP BY trace_id, parent_span_id
+)
+SELECT call.span_name, approx_percentile_cont(call.duration, 0.95) AS p95_seconds
+FROM records AS call
+LEFT JOIN startup ON startup.trace_id = call.trace_id AND startup.parent_span_id = call.span_id
+WHERE call.kind = 'span'
+  AND call.span_name LIKE 'workspace %'
+  AND call.span_name NOT IN ('workspace create', 'workspace attach')
+  AND startup.seconds IS NULL
+GROUP BY call.span_name
+```
+
+To keep those calls instead and only take startup out of them, drop `AND startup.seconds IS NULL` and use `call.duration - coalesce(startup.seconds, 0)`. A call that started while another call was already starting the sandbox waits for it without a startup span of its own, so its duration still includes that wait.
+
+Some startup work isn't in the span. The Kubernetes and Bedrock AgentCore sandboxes make `working_dir` in the first command they run, so that time is in the call's span. Waking a cold Sprite on its first command, E2B's keep-alive, Modal opening its connection for commands, and the desktop setup of a Docker container with `desktop=True` are too. When something other than a workspace call needs the sandbox first, the startup span sits under whatever span is current then. The [`Shell`](harness/shell.md) and [`FileSystem`](harness/filesystem.md) capabilities name the working directory in their instructions, so the sandbox usually starts under the agent run span, before the first model request, and the calls after it carry no startup at all. A tool calling the backend's own `get_sandbox()` starts it under that tool's span. Under [durable execution](workspace.md#durable-execution), the sandbox is created in the run's `ensure` unit before any tool runs, so `workspace create` sits there, with no call span above it; under [Temporal](harness/temporal.md), an activity that has to reconnect to the sandbox records its own `workspace attach` under its first call. Destroying a sandbox isn't traced: `destroy(ref)` is called by application code, usually after the run has ended.
+
 A workspace wrapper or backend can show a step of a call as a child span with [`workspace_span`][pydantic_ai.workspaces.workspace_span], as [`BubblewrapWorkspace`](harness/bubblewrap-sandbox.md#telemetry) does with its one-time `bubblewrap setup`. Such a span records its name, its duration and, if the step fails, the error type, and with content on its message. See [Showing a step as its own span](workspace-custom.md#showing-a-step).
 
 ### Adding Custom Metadata
