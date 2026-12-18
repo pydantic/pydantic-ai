@@ -22,6 +22,7 @@ from urllib.parse import unquote, urlsplit
 
 from fastmcp.exceptions import McpError
 from mcp import types as mcp_types
+from pydantic import ValidationError
 
 from . import exceptions, messages
 from .tools import RunContext, ToolDefinition
@@ -163,22 +164,25 @@ async def _load_skill_file(
 
 async def _entry(toolset: MCPToolset[Any], ctx: RunContext[Any], key: str, path: str) -> Skill:
     """The entry to read `path` against: the server's current one for `SKILL.md`, else the one loaded earlier."""
+    held = None
     if path != 'SKILL.md':
         try:
-            entry = _held_entry(ctx, key)
+            held = _held_entry(ctx, key)
         except exceptions.UserError:  # A durable unit, like a Temporal activity, may carry no message history.
             raise exceptions.ModelRetry("Only a skill's `SKILL.md` can be loaded in this run.") from None
-        if entry is None:
+        if held is None:
             raise exceptions.ModelRetry(
                 f"Load the skill first, with `skill` '{key}' and `path` 'SKILL.md', "
                 'and read its other files once that result is back.'
             )
-        return entry
-    # The list the model was shown names the skill; `get_skill` then fetches the server's current entry for it.
+    # The list the model was shown names the skill. A held entry must name one of them too, since history from a
+    # client can carry an entry it made up.
     skills = await toolset._list_skills()  # pyright: ignore[reportPrivateUsage]
     listed = next((skill for skill in skills if skill_key(skill.uri) == key), None)
-    if listed is None:
+    if listed is None or (held is not None and held.uri != listed.uri):
         raise exceptions.ModelRetry(f'The server has no skill `{key}` anymore.')
+    if held is not None:
+        return held
     async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
         return await toolset.client.get_skill(listed.uri)
 
@@ -189,7 +193,8 @@ def _listed_file(entry: Skill, key: str, path: str) -> SkillResource:
         # A "dynamic" skill has no file list to check its files against, and the spec lets clients decline it.
         raise exceptions.ModelRetry(f'The skill `{key}` has no fixed list of files, so it cannot be loaded.')
     root = entry.uri.removesuffix('SKILL.md')
-    files = {unquote(resource.uri.removeprefix(root)): resource for resource in entry.resources}
+    # Only files inside the skill's folder, so an entry can't point a read at another of the server's resources.
+    files = {unquote(r.uri.removeprefix(root)): r for r in entry.resources if r.uri.startswith(root)}
     resource = files.get(path)
     if resource is None:
         raise exceptions.ModelRetry(f'The skill `{key}` has no file {path!r}. Its files are: {", ".join(files)}.')
@@ -242,7 +247,10 @@ def _kept_entry(part: messages.ToolReturnPart) -> Skill | None:
     metadata = cast(object, part.metadata)
     if not isinstance(metadata, dict) or SKILL_TOOL_METADATA_KEY not in metadata:
         return None
-    return Skill.model_validate(cast(dict[str, Any], metadata)[SKILL_TOOL_METADATA_KEY])
+    try:
+        return Skill.model_validate(cast(dict[str, Any], metadata)[SKILL_TOOL_METADATA_KEY])
+    except ValidationError:  # Not one we kept: history from a client can carry anything.
+        return None
 
 
 @cache

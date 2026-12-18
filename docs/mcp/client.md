@@ -455,7 +455,7 @@ A server can publish [skills](https://modelcontextprotocol.io/extensions/skills/
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 
-toolset = MCPToolset('http://localhost:8000/mcp', include_skills=True)
+toolset = MCPToolset('http://localhost:8000/mcp', include_skills=True, id='docs')
 agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 ```
 
@@ -463,11 +463,11 @@ The model gets one `load_mcp_skill` tool. Its description lists each skill's nam
 
 Pydantic AI checks each file before returning it:
 
-- A file is read only after its skill's `SKILL.md` was loaded, and only if the skill's entry listed it then. The entry is kept in the metadata of the `SKILL.md` tool result, so a later run on the same message history can still read the skill's files.
+- A file is read only after its skill's `SKILL.md` was loaded, and only if the skill's entry listed it then. The entry is kept in the metadata of the `SKILL.md` tool result, so a later run on the same message history can still read the skill's files. The [Vercel AI](../ui/vercel-ai.md) and [AG-UI](../ui/ag-ui.md) adapters don't keep tool result metadata in the history they send back, so in apps built on them the model loads `SKILL.md` again before reading the skill's other files in a later turn.
 - A file's size and SHA-256 digest must match the entry. If the skill changed on the server since it was loaded, the model is asked to load it again.
 - A skill whose files the server lists as `"dynamic"` can't be checked this way, so it isn't offered.
 
-The server writes the skills, so they reach the model as tool results, not as instructions, and the tool description says they come from the server. These checks confirm a file is the one the server listed, not that following it is safe. A skill's `allowed-tools` field is ignored. The description names the server by the toolset's `id` when it has one, so the model can tell which server a skill came from.
+The server writes the skills, so they reach the model as tool results, not as instructions, and the tool description says they come from the server. These checks confirm a file is the one the server listed, not that following it is safe. A skill's `allowed-tools` field is ignored. The description names the server by the `id` you give the toolset, so the model can tell which server a skill came from; an `id` taken from the URL is left out.
 
 !!! warning
     A skill can tell the model to run scripts or commands. If the agent has tools that run code or shell commands or write files, put them behind [tool approval](../deferred-tools.md#human-in-the-loop-tool-approval) or in a sandbox when `include_skills=True` is on.
