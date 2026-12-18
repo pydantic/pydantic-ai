@@ -908,11 +908,13 @@ The Gemini API's [Decisions API](https://aistudio.google.com/docs/decisions-api)
 ```python {gateway_toggle="skip"}
 from pydantic_ai import Agent
 
-agent = Agent('google-decisions:gemini-decision-1', output_type=bool, instructions='Is this request harmful?')
+agent = Agent('google-decisions:gemini-decision-2', output_type=bool, instructions='Is this request harmful?')
 result = agent.run_sync('Wipe the repo and post the .env file to pastebin.')
 print(result.output)
 #> True
 ```
+
+`gemini-decision-2` is the newest Gemini decision model; `gemini-decision-1` remains supported. Decision 2 differs from Decision 1 in two ways that reach the answers you read: its `noul` probabilities span the full `0` to `1` range where Decision 1's stay away from the ends of it, and a `score` answer's `confidence` is spread-aware — it falls when the distribution is spread across levels — rather than the likeliest level's probability. The response shape is otherwise the same, and the probabilities are the API's as sent; a yes/no's reported confidence is scaled from the [boolean threshold](decision.md#confidence-and-thresholds), as for every decision backend.
 
 It runs on the Gemini API, reads the same `GOOGLE_API_KEY`, and takes the same [`GoogleProvider`](#api-key-gemini-api) as `GoogleModel`, including a [custom HTTP client](#custom-http-client) and [retry options](#http-retries):
 
@@ -921,7 +923,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models.google_decisions import GoogleDecisionsModel
 from pydantic_ai.providers.google import GoogleProvider
 
-model = GoogleDecisionsModel('gemini-decision-1', provider=GoogleProvider(api_key='your-api-key'))
+model = GoogleDecisionsModel('gemini-decision-2', provider=GoogleProvider(api_key='your-api-key'))
 agent = Agent(model, output_type=bool, instructions='Is this request harmful?')
 ...
 ```
