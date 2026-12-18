@@ -15,9 +15,6 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import NoOpTracer, Tracer
 
 from pydantic_ai import Agent, AgentRunResult, AgentSpec, DeferredToolRequests, DeferredToolResults, ToolDenied
-
-# Private: a hand-built `RunContext` has no public state store yet (https://github.com/pydantic/pydantic-ai/issues/18472).
-from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, SkipToolExecution, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -68,10 +65,7 @@ def _run_ctx(
         trace_include_content=trace_include_content,
         tracer=tracer if tracer is not None else NoOpTracer(),
         tool_call_approved=tool_call_approved,
-        # The run's capability state, which the hooks keep what they observe in. Private until a hand-built
-        # `RunContext` has a public state store: https://github.com/pydantic/pydantic-ai/issues/18472.
-        _run_state=CapabilityStateValues(),
-    )
+    ).with_capability_state()  # The run's capability state, which the hooks keep what they observe in.
     # A guardrail records its decisions as the capability whose hook is running.
     return ctx if capability is None else ctx.attributed_to(capability)
 

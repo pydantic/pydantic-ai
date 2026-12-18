@@ -21,9 +21,6 @@ from inline_snapshot import snapshot
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, FunctionToolset
-
-# Private: a hand-built `RunContext` has no public state store yet (https://github.com/pydantic/pydantic-ai/issues/18472).
-from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai.capabilities import Capability, CompactionThreshold
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -43,7 +40,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.compaction import SummarizingCompaction
@@ -127,9 +124,8 @@ def _make_ctx(
         # The hook reads the step the run is on, so a fake context needs one; nothing here may read
         # the history, which the integration tests cover by compacting it away mid-run.
         run_step: int = 0
-        # The run's capability state, which the hook keeps its spill names in. Private until a hand-built
-        # `RunContext` has a public state store: https://github.com/pydantic/pydantic-ai/issues/18472.
-        _run_state: CapabilityStateValues = dataclasses.field(default_factory=CapabilityStateValues)
+        # The run's capability state, which the hook keeps its spill names in, taken from a hand-built `RunContext`.
+        _run_state: Any = dataclasses.field(default_factory=_fresh_capability_state)
         instrumentation: _UntracedInstrumentation = dataclasses.field(default_factory=_UntracedInstrumentation)
 
         def tool_name_for_kind(self, kind: object) -> str | None:
@@ -139,6 +135,12 @@ def _make_ctx(
     if model is not None:
         ctx.model = model
     return ctx
+
+
+def _fresh_capability_state() -> Any:
+    """The capability state store of a hand-built `RunContext`, for a fake context to carry."""
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
+    return ctx._run_state  # pyright: ignore[reportPrivateUsage]
 
 
 class _UntracedInstrumentation:
