@@ -199,10 +199,11 @@ class MarkdownRenderer(Renderer):
         super().render(event)
 
     def _format_inline(self, text: str) -> str:
-        # Code and links show joiners and marks as escapes, as a command does, so what is copied or opened has
-        # no hidden characters.
-        for pattern in (CODE_SPAN_RE, LINK_RE, _URL_RE):
-            text = pattern.sub(lambda found: terminal_text(found[0]), text)
+        # Code and link targets show joiners and marks as escapes, as a command does, so what is copied or opened
+        # has no hidden characters; a link's label is prose.
+        text = CODE_SPAN_RE.sub(lambda code: terminal_text(code[0]), text)
+        text = LINK_RE.sub(lambda link: f'[{link[1]}]({terminal_text(link[2])})', text)
+        text = _URL_RE.sub(lambda url: terminal_text(url[0]), text)
         # Each pattern's matches are disjoint, so marking them is linear in the line length.
         taken = bytearray(len(text))
         for pattern in (CODE_SPAN_RE, IMAGE_RE, LINK_RE):

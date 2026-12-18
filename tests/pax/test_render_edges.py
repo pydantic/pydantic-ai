@@ -376,7 +376,7 @@ async def test_code_in_an_answer_still_escapes_joiners_and_direction_marks(path:
     """
     text = (
         'Run `rm\u200f -r` or:\n\n```bash\nrm -rf ./build\u200f/cache\n```\n\n'
-        'See https://example.com/a\u200f/b and [docs](https://example.com/c\u200c/d), then say \u200eשלום\n'
+        'See https://example.com/a\u200f/b and [👨\u200d👩\u200d👧 docs](https://example.com/c\u200c/d), then say \u200eשלום\n'
     )
     if path == 'streamed answer':
         output = io.StringIO()
@@ -391,6 +391,7 @@ async def test_code_in_an_answer_still_escapes_joiners_and_direction_marks(path:
     assert './build\\x200f/cache' in shown
     assert 'https://example.com/a\\x200f/b' in shown
     assert '\u200eשלום' in shown
+    assert '👨\u200d👩\u200d👧 docs' in shown, 'a link label is prose'
     assert '\u200f' not in raw, 'no mark reaches the screen or a link target'
     assert '\u200c' not in raw
 
