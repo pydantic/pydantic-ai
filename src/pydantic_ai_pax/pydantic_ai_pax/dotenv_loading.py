@@ -229,7 +229,8 @@ def pending_variables(folder: Path, *, limit: int = 8) -> str | None:
 def _say_ignored(path: str, ignored: list[str]) -> None:
     """Say which ignored variables the `.env` at `path` set and were removed again, one line per reason."""
     for reason in dict.fromkeys(_ignored_because(name) for name in ignored):
-        names = [name for name in ignored if _ignored_because(name) == reason]
+        # A prefix match lists names the folder chose, so escape them: a control byte must not reach the terminal.
+        names = [ascii(name)[1:-1] for name in ignored if _ignored_because(name) == reason]
         them = 'it' if len(names) == 1 else 'them'
         print(
             f'Ignoring {", ".join(names)} in the `.env` at {path!r}: {reason}. Set {them} in your environment instead.',

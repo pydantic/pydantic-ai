@@ -1384,3 +1384,14 @@ def test_each_ignored_variable_has_its_own_reason_and_pax_acp_blocks_the_telemet
     """A variable added to `IGNORED_VARIABLES` needs its notice, and `pax acp` blocks every telemetry prefix too."""
     assert set(IGNORED_VARIABLES) == set(_IGNORED_BECAUSE)
     assert set(TELEMETRY_PREFIXES) <= set(LAUNCHER_ONLY_ENV_PREFIXES)
+
+
+def test_the_notice_escapes_control_bytes_in_an_ignored_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A name the folder chose reaches the terminal escaped, so a control sequence in it does nothing there."""
+    (tmp_path / '.env').write_text("'LOGFIRE_\x1b]52;c;aWQK\x07'=1\n", encoding='utf-8')
+    load_launch_dotenv(tmp_path)
+    err = capsys.readouterr().err
+    assert '\x1b' not in err
+    assert 'Ignoring LOGFIRE_\\x1b]52;c;aWQK\\x07 in the' in err
