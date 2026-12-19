@@ -14,7 +14,7 @@ Let a second model approve the low-risk tool calls that need approval, and leave
 ```mermaid
 flowchart TB
     accTitle: Approval Reviewer: a second model approves low-risk calls
-    accDescr: The model makes a tool call that needs approval, which reaches ApprovalReviewer in the handle_deferred_tool_calls hook. The capability asks a reviewer model one risk question and gets its answer. On no, the call is approved and your tool runs in the same run step, and on yes or a failed review, the call goes to a person, who approves or denies it (unsure too by default; on_unsure='approve' approves it).
+    accDescr: The model makes a tool call that needs approval, which reaches ApprovalReviewer in the handle_deferred_tool_calls hook. The capability asks a reviewer model one risk question and gets its answer. On no, the call is approved and your tool runs in the same run step, and on yes, a failed review, or (with the default on_unsure='ask') unsure, the call goes to a person, who approves or denies it.
     model(["model"])
     reviewer["ApprovalReviewer()<br/>handle_deferred_tool_calls<br/>hook"]:::capability
     second(["reviewer model"])
@@ -205,7 +205,7 @@ def run_shell(command: str) -> str:
 | `no` | not asked | the call runs |
 | `yes` | not asked | the call is blocked |
 | `unsure` or failed | `no`, or `unsure` with `on_unsure='approve'` | the call is approved, and the judge is asked again before it runs |
-| `unsure` or failed | `yes`, or an unsuccessful review that is not approved (`unsure` by default, or any failure) | the call is left for the person |
+| `unsure` or failed | `yes`, `unsure` (unless `on_unsure='approve'`), or failed | the call is left for the person |
 
 `run_shell` is not registered with `requires_approval=True`, so the judge's escalations are the only approval requests the reviewer sees for it. On a tool that also requires approval, the reviewer answers those requests too, under the same `question`.
 

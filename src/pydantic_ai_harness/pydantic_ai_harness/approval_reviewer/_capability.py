@@ -89,9 +89,9 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     A call needs approval when its tool is registered with `requires_approval=True` or raises
     `ApprovalRequired`. Before such a call reaches a person, the reviewer answers the configured
     risk `question` about it: `no` approves the call on the person's behalf and it runs in the
-    same run step; `yes`, `unsure` (unless `on_unsure='approve'`), a model failure, and a run budget
-    that cannot fit the review all leave the call for the person, through the next deferred-call
-    handler or the run's
+    same run step; `yes`, `unsure` (unless `on_unsure='approve'`), a model failure, and a run
+    budget that cannot fit the review all leave the call for the person, through the next
+    deferred-call handler or the run's
     [`DeferredToolRequests`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/) output.
 
     The reviewer can only take a question off the person's plate. It never denies a call, never
