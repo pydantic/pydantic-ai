@@ -207,7 +207,7 @@ def message_hash(message: ModelMessage) -> str:
     return hashlib.sha256(ModelMessagesTypeAdapter.dump_json([_canonical_message(message)])).hexdigest()
 
 
-def _kept_tail(record: list[str], snapshot: list[str]) -> tuple[int, int, int]:
+def kept_tail(record: Sequence[str], snapshot: Sequence[str]) -> tuple[int, int, int]:
     """Return where the newest messages of `record` still in `snapshot` end in each, and how many there are.
 
     They are the messages a compaction left alone: it edits, drops and adds messages ahead of the newest ones. Where
@@ -390,7 +390,7 @@ class SnapshotHistorySource:
         for snapshot in await self._store.list_snapshots(run_id=run_id):
             messages = without_compaction_artifacts(snapshot.messages)
             hashes = [message_hash(message) for message in messages]
-            record_end, snapshot_end, length = _kept_tail(record_hashes, hashes)
+            record_end, snapshot_end, length = kept_tail(record_hashes, hashes)
             record_start, snapshot_start = record_end - length, snapshot_end - length
             # Ahead of the tail, a snapshot only holds what a compaction kept or wrote, so a part
             # the record already has is the same one, not a repeat.
