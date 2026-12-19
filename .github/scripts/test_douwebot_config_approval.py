@@ -16,6 +16,7 @@ import yaml
 from category_classify_opencode import TOOL_GUIDANCE, Classification
 from douwebot_opencode_run import OPENCODE_GO, REFUSELESS
 from publish_douwebot_review import (
+    APPROVAL_BODY,
     EARLIER_REVIEW_ATTRIBUTIONS,
     REVIEW_ENGINES,
     Finding,
@@ -553,14 +554,21 @@ def _douwebot_review(
     inline: bool = True,
     engine: ReviewEngine | None = None,
 ) -> dict[str, Any]:
-    """A review as the trusted publisher posts it, so the skip filter follows the publisher's wording."""
+    """A review as the trusted publisher posts it, so the skip filter follows the publisher's wording.
+
+    An approval with discussion is built as the publisher posted it before it moved that discussion to a note: text
+    after `APPROVAL_BODY` in the review body, which heads reviewed back then still carry.
+    """
+    body = json.loads(publication(result, head, 7, inline=inline, engine=engine))['body']
+    if result.verdict == 'APPROVE' and result.discussion:
+        body = body.replace(APPROVAL_BODY, f'{APPROVAL_BODY}\n\n{result.discussion}', 1)
     return {
         'id': review_id,
         'user': {'login': 'github-actions[bot]', 'type': 'Bot'},
         'commit_id': REVIEWED_HEAD,
         'state': state,
         'html_url': f'review-{review_id}',
-        'body': json.loads(publication(result, head, 7, inline=inline, engine=engine))['body'],
+        'body': body,
     }
 
 
