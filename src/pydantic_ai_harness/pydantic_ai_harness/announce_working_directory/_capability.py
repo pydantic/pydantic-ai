@@ -83,7 +83,8 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
 
         The workspace reports the path itself, so the line has no more authority than the workspace: below
         `'operator'`, it's stated as data from this capability instead of in the instructions. The workspace's level is
-        read without I/O, as `for_run` mustn't start a sandbox.
+        read without I/O, as `for_run` mustn't start a sandbox. A workspace selected only after `for_run`, such as one a
+        capability's `for_run` returns, isn't known yet here: the line is checked against it again when it's stated.
         """
         run = replace(self)
         authority = ctx.workspace.authority
@@ -97,7 +98,15 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
         # Asked once per run: a workspace that goes away partway through mustn't rewrite the prompt's prefix.
         if not self._asked:
             self._asked = True
-            self._line = await _ask_working_directory(ctx)
+            if (
+                self._effective_authority == 'operator'  # pyright: ignore[reportPrivateUsage]
+                and ctx.workspace.authority != 'operator'
+            ):
+                # The run's workspace was selected after `for_run` and is below `'operator'`, so this copy wasn't
+                # lowered for it: leave the path out rather than state it in the application's voice.
+                self._line = None
+            else:
+                self._line = await _ask_working_directory(ctx)
         return self._line
 
 

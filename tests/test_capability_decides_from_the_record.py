@@ -49,6 +49,14 @@ DECISION_SITES: dict[Site, str] = {
     (HARNESS + 'announce_working_directory/_capability.py', 'AnnounceWorkingDirectory.for_run', AUTHORITY_READ): (
         _BUILDS_A_WORKSPACE
     ),
+    (
+        HARNESS + 'announce_working_directory/_capability.py',
+        'AnnounceWorkingDirectory._working_directory',
+        AUTHORITY_READ,
+    ): (
+        "leaves the workspace-reported path out of the instructions when the run's workspace, selected after `for_run`, "
+        "is below `'operator'`; it can only remove text, never raise what a part may do"
+    ),
     (HARNESS + 'announce_working_directory/_capability.py', 'LoadedWorkingDirectory.__call__', AUTHORITY_READ): (
         "leaves the workspace-reported path out of a deferred `FileSystem` or `Shell`'s loaded instructions below "
         "`'operator'`; it can only remove text, never raise what a part may do"

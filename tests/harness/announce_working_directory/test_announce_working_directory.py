@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace, WorkspaceError
 from pydantic_ai_harness import AnnounceWorkingDirectory, FileSystem, Shell
 
@@ -391,6 +392,32 @@ class TestAnnounceWorkingDirectory:
                 f'The working directory is "{tmp_path.resolve()}".',
                 CapabilitySource('announce_working_directory', authority=authority),
             )
+        ]
+
+    @pytest.mark.parametrize(('authority', 'stated'), [('user', False), ('operator', True)])
+    async def test_a_workspace_selected_after_for_run_is_checked_when_the_line_is_stated(
+        self, tmp_path: Path, authority: Authority, stated: bool
+    ) -> None:
+        """A workspace a capability's `for_run` returns is selected after `AnnounceWorkingDirectory.for_run`.
+
+        Below `'operator'` the line is left out, rather than stated in the instructions it wasn't lowered out of.
+        """
+
+        class PerRunWorkspace(AbstractCapability[None]):
+            async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+                return LocalWorkspace[None](tmp_path, authority=authority)
+
+        model = TestModel(call_tools=[])
+        result = await Agent(
+            model, deps_type=type(None), capabilities=[PerRunWorkspace(), AnnounceWorkingDirectory[None]()]
+        ).run('go')
+        assert _lines(model) == ([f'The working directory is "{tmp_path.resolve()}".'] if stated else [])
+        assert not [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, InstructionDeltaPart) and 'working directory is' in str(part.content)
         ]
 
     async def test_an_operator_workspace_keeps_it_in_the_instructions(self, tmp_path: Path) -> None:
