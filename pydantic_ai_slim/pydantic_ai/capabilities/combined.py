@@ -1551,17 +1551,17 @@ class _HeldHandler:
             raise
         finally:
             # What the model, or an inner capability, did to the messages isn't this capability's.
-            self._snapshot = snapshot_messages(self._messages())
+            self._snapshot = snapshot_messages(self._messages(request_context))
         self.returned.append((response, copy_said(response)))
         return response
 
-    def _messages(self) -> list[ModelMessage]:
-        """The messages of the request context the capability received and of the one it last handed on, each once."""
+    def _messages(self, sent: ModelRequestContext) -> list[ModelMessage]:
+        """The messages of the request context the capability received and of the one it handed on, each once."""
         messages = self._received.messages
-        if self._sent is None or self._sent.messages is messages:
+        if sent.messages is messages:
             return messages
         received = {id(message) for message in messages}
-        return [*messages, *(message for message in self._sent.messages if id(message) not in received)]
+        return [*messages, *(message for message in sent.messages if id(message) not in received)]
 
     def hold_added(self, request_context: ModelRequestContext) -> None:
         """Hold what the capability added to the request since the handler last returned, or since it got the request.
@@ -1572,7 +1572,7 @@ class _HeldHandler:
             hold_added_messages(request_context.messages, self._snapshot, *self._held)
             _check_instructions_unchanged(self._held, self._instructions, request_context)
         else:
-            hold_added_messages(self._messages(), self._snapshot, *self._held)
+            hold_added_messages(self._messages(self._sent), self._snapshot, *self._held)
 
     def handed_on(self, error: BaseException) -> bool:
         """Whether `error` is one the handler raised, unchanged."""
@@ -2137,6 +2137,10 @@ async def _after_model_request_held(
         returned = await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     except SkipModelRequest as e:
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
+    except RetryModelRequest:
+        # The next attempt starts from the request's messages as the hook left them.
+        hold_added_messages(request_context.messages, snapshot, *held)
+        raise
     except ModelRetry as e:
         # The retry keeps the request and the response in history, so it can't have changed either.
         hold_added_messages(request_context.messages, snapshot, *held)

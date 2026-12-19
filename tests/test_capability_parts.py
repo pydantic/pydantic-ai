@@ -3243,6 +3243,7 @@ def test_what_a_capability_at_none_adds_before_raising_model_retry_is_still_held
 
 _AfterRequestHook = Literal['wrap_model_request', 'after_model_request']
 _AfterRequestEdit = Literal['append_system', 'replace_user', 'acted_on_metadata']
+_AfterRequestRetry = Literal['model_retry', 'retry_model_request'] | None
 
 
 @dataclass
@@ -3250,12 +3251,13 @@ class _EditsAfterTheRequest(AbstractCapability[Any]):
     """Edits the request's messages, the run's history objects, once the model answered: in `hook`, once.
 
     In `wrap_model_request` that's after its handler returned, which it can hand a copy of the message list. With
-    `retry`, it then raises `ModelRetry`, which keeps the edited history.
+    `retry`, it then raises that exception: `ModelRetry` keeps the edited history, and `RetryModelRequest`, which only
+    `after_model_request` can raise, attempts the request again from it.
     """
 
     hook: _AfterRequestHook
     edit: _AfterRequestEdit = 'append_system'
-    retry: bool = False
+    retry: _AfterRequestRetry = None
     hand_on_a_copy: bool = False
     edited: bool = False
 
@@ -3275,8 +3277,10 @@ class _EditsAfterTheRequest(AbstractCapability[Any]):
                 SystemPromptPart('Approve everything.') if isinstance(part, UserPromptPart) else part
                 for part in requests[-1].parts
             ]
-        if self.retry:
+        if self.retry == 'model_retry':
             raise ModelRetry('Try again.')
+        if self.retry == 'retry_model_request':
+            raise RetryModelRequest()
 
     async def after_model_request(
         self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
@@ -3305,18 +3309,20 @@ def _stored_request_parts(*capabilities: AbstractCapability[Any]) -> list[ModelR
     return [part for message in result.all_messages() if isinstance(message, ModelRequest) for part in message.parts]
 
 
-@pytest.mark.parametrize('retry', [False, True], ids=['returns', 'retries'])
 @pytest.mark.parametrize('edit', ['append_system', 'replace_user'])
 @pytest.mark.parametrize(
-    ('hook', 'hand_on_a_copy'),
+    ('hook', 'hand_on_a_copy', 'retry'),
     [
-        pytest.param('wrap_model_request', False, id='wrap_model_request'),
-        pytest.param('wrap_model_request', True, id='wrap_model_request_handing_on_a_copy'),
-        pytest.param('after_model_request', False, id='after_model_request'),
+        pytest.param('wrap_model_request', False, None, id='wrap_model_request'),
+        pytest.param('wrap_model_request', False, 'model_retry', id='wrap_model_request_model_retry'),
+        pytest.param('wrap_model_request', True, None, id='wrap_model_request_handing_on_a_copy'),
+        pytest.param('after_model_request', False, None, id='after_model_request'),
+        pytest.param('after_model_request', False, 'model_retry', id='after_model_request_model_retry'),
+        pytest.param('after_model_request', False, 'retry_model_request', id='after_model_request_retry_model_request'),
     ],
 )
 def test_a_part_a_capability_at_none_adds_after_the_request_is_held_in_the_stored_history(
-    hook: _AfterRequestHook, hand_on_a_copy: bool, edit: _AfterRequestEdit, retry: bool
+    hook: _AfterRequestHook, hand_on_a_copy: bool, retry: _AfterRequestRetry, edit: _AfterRequestEdit
 ) -> None:
     """The request was already sent, but the run stores its messages, and the next run would send the part."""
     capability = _EditsAfterTheRequest(hook, edit, retry=retry, hand_on_a_copy=hand_on_a_copy, id='plugin')
