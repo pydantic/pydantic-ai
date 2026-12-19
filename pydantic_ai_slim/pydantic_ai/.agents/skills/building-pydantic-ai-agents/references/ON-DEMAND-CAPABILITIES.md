@@ -105,6 +105,8 @@ agent = Agent(
 
 To defer existing capabilities together (built-in, harness, or custom ones), wrap them instead of rebuilding them as one bundle: `CombinedCapability([WebSearch(), WebFetch()], id='web-research', description='...', defer_loading=True)`. Loading `web-research` activates every member at once. Each member keeps its own ordering position among the agent's capabilities. A `CombinedCapability` without `defer_loading=True` is only a grouping and is merged into the agent's capabilities.
 
+Wrapping or repeating a deferred capability keeps it deferred. A wrapper such as `PrefixTools` takes the wrapped capability's `id`; one given its own `id` (`PrefixTools(refunds, prefix='refunds', id='prefixed-refunds')`) is deferred under that `id`, even with `defer_loading=False`. Two capabilities merged under one `id`, such as `WebSearch(defer_loading=True)` and `WebSearch()`, are deferred if either is, in either order.
+
 To keep a skill's tools hidden until the skill loads, wrap the skill's Markdown body in `Capability(id=..., description=..., instructions=body, toolsets=[...], defer_loading=True)`; no subclass is needed. The Pydantic AI Harness `Skills` capability delivers instructions only. A capability like this sits alongside `Skills` in the same catalog, but its `id` must differ from every skill name `Skills` exposes, or the run fails.
 
 ## Runtime Semantics
