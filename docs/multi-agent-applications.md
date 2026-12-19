@@ -539,25 +539,26 @@ class StalePlanError(Exception):
     pass
 
 
-async def apply(store: Store, plan: RefundPlan, idempotency_key: str) -> None:
+async def apply(store: Store, plan: RefundPlan, idempotency_key: str) -> bool:
     async with store.lock:  # (5)!
         if idempotency_key in store.applied_keys:
-            return
+            return False
         order = store.orders[plan.order_id]
         if order.version != plan.order_version:
             raise StalePlanError(f'Order {order.order_id!r} changed since it was read.')
         order.refunded += plan.amount
         order.version += 1
         store.applied_keys.add(idempotency_key)
+        return True
 
 
 async def handle_email(store: Store, message_id: str, email: str) -> RefundPlan | None:
     result = await extract_agent.run(email, deps=store)
     order = store.orders[result.output.order_id]
     plan = decide(result.output, order)
-    if plan is not None:
-        await apply(store, plan, idempotency_key=f'refund:{message_id}')  # (6)!
-    return plan
+    if plan is not None and await apply(store, plan, idempotency_key=f'refund:{message_id}'):  # (6)!
+        return plan
+    return None
 
 
 async def main():
@@ -575,7 +576,9 @@ async def main():
 3. An [output validator](output.md#output-validator-functions) checks every id the model returns against the data, so a made-up order id is sent back to the model as a retry instead of reaching your code.
 4. The decision is plain code: the refund policy is a business rule, not something the model should make up. The plan records the order version it was based on.
 5. The write happens in one place, under a lock, and only if the order still has the version the plan was based on. If a person reviews the plan before it is applied, this is what stops an approved plan from overwriting a change made while it was waiting. On `StalePlanError`, decide again from the current order rather than retrying the old plan.
-6. The idempotency key comes from the input (here, the email's message id), not from the model, so handling the same email twice applies its refund once. In a real database, write the refund and the key in one transaction, with a unique constraint on the key, so a crash can't record one without the other. For side effects made by tools during a run, Pydantic AI Harness's [`StepPersistence`](harness/step-persistence.md#failure-recovery) keeps a ledger of which tool calls started and completed, so after a crash you can tell which may have run.
+6. The idempotency key comes from the input (here, the email's message id), not from the model, so handling the same email twice applies its refund once: `apply` returns whether it wrote, and `handle_email` returns the plan only when it did. In a real database, write the refund and the key in one transaction, with a unique constraint on the key, so a crash can't record one without the other. For side effects made by tools during a run, Pydantic AI Harness's [`StepPersistence`](harness/step-persistence.md#failure-recovery) keeps a ledger of which tool calls started and completed, so after a crash you can tell which may have run.
+
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 When a person has to approve the change, show them the typed plan between the decide and write steps. [Deferred tools](deferred-tools.md) are the right fit when they need to approve an individual tool call that the agent makes during its run, rather than a business change.
 
@@ -715,6 +718,8 @@ async def main():
 5. The parent model sees the state through tool results like this summary, which is enough to decide what to do next. Rendering the case file into [instructions](agent.md#instructions) instead would change them on every step and invalidate the [prompt cache](capabilities/caching.md#what-invalidates-a-cache).
 6. The second delegate gets its input from the typed state the first one produced, not from the parent model restating it. The tool is [`sequential`](tools-advanced.md#parallel-tool-calls-concurrency), so if the model calls both tools in one response, a `find_disputed_charges` call can't replace the disputed charges while their eligibility is being checked.
 7. Your code acts on the typed state, not on the reply the parent model wrote to the customer. This combines with [extract, decide, write](#extract-decide-write): the delegates extract, and your code decides and writes.
+
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 The delegation tools are written by hand here because Pydantic AI Harness's [`SubAgents`](harness/subagents.md) capability returns a delegate's output to the parent as text. With [`DynamicWorkflow`](harness/dynamic-workflow.md#sub-agents-can-return-structured-data), a delegate's typed output reaches the orchestrator's script as a `dict`, which suits steps that can run as code without the parent model deciding between them; the results stay in the script rather than in your dependencies.
 
