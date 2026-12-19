@@ -203,8 +203,8 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
     return f'{shown}\n{choices}'
 
 
-ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
-"""The harness's `'auto'` asks, plus the Chromium installer the `browser` plugin suggests."""
+ASK_COMMANDS = DEFAULT_ASK_COMMANDS
+"""The harness's `'auto'` command approval patterns."""
 
 
 def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged | None = None) -> tuple[str, ...]:
@@ -665,7 +665,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
 
     A call `upload_hold` gives a reason for is held in every mode.
 
-    Internal to built-ins (`cdp_browser`, `browser`, `macroscope`).
+    Internal to built-ins (`browser`, `macroscope`).
     """
 
     capability_id: str

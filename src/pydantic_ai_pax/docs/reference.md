@@ -167,7 +167,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`); an empty or relative value is ignored; a `.env` cannot set it |
 | `XDG_STATE_HOME` | When absolute, moves Pax's state, such as workspaces, to `$XDG_STATE_HOME/pydantic-ai-pax/` (default `~/.local/state/pydantic-ai-pax/`); a `.env` cannot set it |
-| `CHROME_PATH` | The Chrome or Chromium binary the `cdp_browser` plugin launches when its `chrome_path` setting is blank; a `.env` cannot set it |
+| `CHROME_PATH` | The Chrome or Chromium binary the `browser` plugin launches when its `chrome_path` setting is blank; a `.env` cannot set it |
 | `LOGFIRE_BASE_URL` | The Logfire endpoint the `observability` plugin sends to when no destination is saved; a `.env` cannot set it |
 | `PAX_KUBERNETES_WARM_POOL`, `PAX_KUBERNETES_NAMESPACE` | The warm pool and namespace of the `kubernetes` sandbox, when not saved in `/keys`; see [Sandboxes](#sandboxes-workspace) (fall back to `CLAI_KUBERNETES_*`) |
 | `VISUAL`, `EDITOR` | The editor `/system-prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
@@ -3058,7 +3058,7 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands and tools annotated as not read-only, plus the built-in `cdp_browser` and `browser` plugins holding their browser
+the coding tools' file writes and commands and tools annotated as not read-only, plus the built-in `browser` plugin holding its browser
 calls for approval outside `full` mode and while plan mode is on; other tools, such as an MCP server's tools with no `read_only` annotation and the `web_search` plugin's, run as before. In
 `auto`, the session reuses a harness [`ApprovalReviewer`](../../../docs/harness/approval-reviewer.md) for each review question.
 It uses the provider's small model when available, otherwise the session's model. It sees each command no rule decides, as the call the
@@ -4936,17 +4936,6 @@ Keenable's API. Every model gets these tools, including one with its own native
 search, since Pax turns on no provider search. See
 [PLUGINS.md](../PLUGINS.md#web_search-keyless-web-search-through-keenable).
 
-`/plugins enable browser` gives the agent high-level Playwright tools (`navigate`,
-`snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium,
-as an alternative to `cdp_browser`'s raw DevTools Protocol tool on your installed
-Chrome. It needs the `playwright` extra (`uv tool install 'pydantic-ai-pax[playwright]'`)
-and Playwright's Chromium; enabling without the extra prints the install command, and a
-missing Chromium is reported when the model loads the capability. It holds calls for
-approval outside `full` mode and in plan mode, refuses private and loopback addresses
-by default, and accepts `allowed_domains`, `headless`, `chromium_sandbox`, and
-`block_private_addresses` settings. See
-[PLUGINS.md](../PLUGINS.md#browser-a-headless-chromium-the-model-drives).
-
 `/plugins enable macroscope` gives the agent harness `Macroscope` (`run_macroscope_review`)
 on demand and adds `/review [base or focus]`, which asks the model to run a local Macroscope
 code review on the current branch and fix the confirmed findings (the review tool is held for
@@ -4986,20 +4975,20 @@ The coding tools,
 default, `/plugins disable coder` for a chat-only shell. The model can also ask
 you multiple-choice questions mid-run through the built-in `ask_user` plugin;
 see [Questions from the model](#questions-from-the-model). The built-in
-`cdp_browser` plugin is off by default, so the agent never drives a browser
-you didn't turn on; `/plugins enable cdp_browser` adds it with deferred loading:
+`browser` plugin (formerly `cdp_browser`) is off by default, so the agent never drives a browser
+you didn't turn on; `/plugins enable browser` adds it with deferred loading:
 it exposes harness [`CDPBrowser`](../../../docs/harness/cdp-browser.md)
-(`browser_cdp`) only when the model loads `cdp_browser`, starts no browser until
+(`browser_cdp`) only when the model loads `browser`, starts no browser until
 it is used, keeps that one browser for every prompt of the session, delegated
 and background tasks included, which share its tab one command at a time (closing it
 when the session ends or the plugin unloads), requires a local Chrome or Chromium binary (returning an error on
-load if unavailable), and can be configured with `/plugins configure cdp_browser`.
+load if unavailable), and can be configured with `/plugins configure browser`.
 It can upload files (`DOM.setFileInputFiles`, the file chooser, drag and drop) by absolute
 path: a file inside the workspace goes through, and one outside it asks first in every
 permission mode, since a page can send an uploaded file to any site it may reach. In a
 `/workspace` sandbox conversation every upload asks first, since Chrome reads this machine's
 files, not the sandbox's.
-Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
+Settings saved for `cdp_browser` (or the retired Playwright `browser`) carry over automatically; `/plugins disable browser`
 turns it off. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
@@ -5068,7 +5057,7 @@ memory, one set per live session, so it offers `run` and `conversation` windows 
 task is charged to the budget of the prompt that started it; see
 [`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
-`web_search`, and the `cdp_browser`, `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model
+`web_search`, and the `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model
 sees one catalog line for each enabled one and loads its tools with `load_capability`
 when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 

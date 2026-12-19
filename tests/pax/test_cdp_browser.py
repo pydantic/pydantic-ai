@@ -1,4 +1,4 @@
-"""The built-in `cdp_browser` plugin: opt-in deferred `CDPBrowser` with graceful missing-Chrome handling."""
+"""The built-in `browser` plugin: opt-in deferred `CDPBrowser` with graceful missing-Chrome handling."""
 
 import io
 import json
@@ -46,7 +46,7 @@ from pydantic_ai_pax.runtime.session import local_workspace_provider
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
 
-BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'cdp_browser')
+BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'browser')
 ENABLED = BUILTIN.model_copy(update={'enabled': True})
 
 
@@ -78,14 +78,14 @@ def _host(
 
     if saved is None:
         return PluginHost[None](
-            name='cdp_browser',
+            name='browser',
             console=Console(file=io.StringIO()),
             settings=settings or {},
             setting=read_setting,
             directory=(lambda: workspace) if workspace is not None else Path.cwd,
         )
     return PluginHost[None](
-        name='cdp_browser',
+        name='browser',
         console=Console(file=io.StringIO()),
         settings=settings or {},
         save_settings=saved.append,
@@ -145,7 +145,7 @@ async def test_startup_succeeds_without_chrome(tmp_path: Path, monkeypatch: pyte
     loader = _loader(SettingsStore(tmp_path / 'settings.db'))
     try:
         await loader.load_all()
-        assert _loaded_names(loader) == ['cdp_browser']
+        assert _loaded_names(loader) == ['browser']
     finally:
         await loader.close('exit')
 
@@ -166,7 +166,8 @@ async def test_deferred_tools_hidden_and_no_browser_launched_until_loaded(
     result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=loaded.capabilities).run('hello')
     assert result.output == 'done'
     assert seen_tools == [['load_capability']]
-    assert 'cdp_browser' in seen_instructions[0]
+    assert '- browser: ' in seen_instructions[0]
+    assert 'cdp_browser' not in seen_instructions[0]
     assert 'browser_cdp' not in seen_tools[0]
     assert fake_chrome.launches == []
 
@@ -192,7 +193,7 @@ async def test_deferred_load_reveals_tool_and_launches_browser_on_use(fake_chrom
         step = len(seen_tools)
         if step == 1:
             assert fake_chrome.launches == []
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'})])
         if step == 2:
             assert 'browser_cdp' in seen_tools[-1]
             assert fake_chrome.launches == []
@@ -232,7 +233,7 @@ async def test_missing_chrome_returns_actionable_error_on_load(monkeypatch: pyte
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen_tools.append(sorted(tool.name for tool in info.function_tools))
         if len(seen_tools) == 1:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'})])
         return ModelResponse(parts=[TextPart('cannot browse')])
 
     result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=loaded.capabilities).run(
@@ -243,7 +244,7 @@ async def test_missing_chrome_returns_actionable_error_on_load(monkeypatch: pyte
     [returned] = _load_returns(result.all_messages())
     assert returned.outcome == 'retried'
     message = str(returned.content)
-    assert 'Chrome' in message and 'CHROME_PATH' in message and '/plugins configure cdp_browser' in message
+    assert 'Chrome' in message and 'CHROME_PATH' in message and '/plugins configure browser' in message
 
 
 async def test_missing_configured_chrome_path_returns_error_on_load(tmp_path: Path) -> None:
@@ -253,7 +254,7 @@ async def test_missing_configured_chrome_path_returns_error_on_load(tmp_path: Pa
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'})])
         return ModelResponse(parts=[TextPart('missing')])
 
     result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=loaded.capabilities).run(
@@ -263,7 +264,7 @@ async def test_missing_configured_chrome_path_returns_error_on_load(tmp_path: Pa
     [returned] = _load_returns(result.all_messages())
     assert returned.outcome == 'retried'
     assert missing in str(returned.content)
-    assert '/plugins configure cdp_browser' in str(returned.content)
+    assert '/plugins configure browser' in str(returned.content)
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
@@ -275,7 +276,7 @@ async def test_configured_chrome_path_succeeds_when_present(tmp_path: Path, fake
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'})])
         return ModelResponse(parts=[TextPart('loaded')])
 
     result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=loaded.capabilities).run(
@@ -294,7 +295,7 @@ async def test_missing_env_chrome_path_returns_error_on_load(tmp_path: Path, mon
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'})])
         return ModelResponse(parts=[TextPart('missing')])
 
     result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=loaded.capabilities).run(
@@ -334,8 +335,8 @@ async def test_disable_via_settings_persists_and_unloads(tmp_path: Path, monkeyp
     loader = _loader(store)
     try:
         await loader.load_all()
-        assert _loaded_names(loader) == ['cdp_browser']
-        await loader.disable('cdp_browser')
+        assert _loaded_names(loader) == ['browser']
+        await loader.disable('browser')
         assert _loaded_names(loader) == []
         assert loader.capabilities() == []
     finally:
@@ -380,6 +381,9 @@ def test_settings_validation() -> None:
         CDPBrowserSettings.model_validate({'allowed_domains': []})
     with pytest.raises(ValidationError):
         CDPBrowserSettings.model_validate({'chrome_path': '   '})
+    assert CDPBrowserSettings.model_validate({'chromium_sandbox': False}).chrome_sandbox is False
+    assert CDPBrowserSettings.model_validate({'chromium_sandbox': False, 'chrome_sandbox': True}).chrome_sandbox is True
+    assert CDPBrowserSettings.model_validate(CDPBrowserSettings()) == CDPBrowserSettings()
 
 
 def test_settings_menu_edits_and_resets_every_field() -> None:
@@ -390,6 +394,7 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     menu = plugin.settings_menu()
     source = menu.source
     assert isinstance(source, CDPBrowserSource)
+    assert source.title == 'Browser'
     rows = {row.key: row for row in source.rows()}
     assert list(rows) == ['headless', 'chrome_path', 'chrome_sandbox', 'allowed_domains', 'block_private_addresses']
 
@@ -436,7 +441,7 @@ async def test_permissions_hold_browser_cdp_outside_full(
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         tools = {tool.name for tool in info.function_tools}
         if 'browser_cdp' not in tools:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'})])
         cdp_returns = [
             part
             for message in messages
@@ -496,7 +501,7 @@ async def test_browser_cdp_held_when_the_run_narrows_full_permissions(
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'})])
         if not any(isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp' for part in messages[-1].parts):
             return ModelResponse(parts=[ToolCallPart('browser_cdp', {'method': 'Page.reload'})])
         return ModelResponse(parts=[TextPart('done')])
@@ -537,7 +542,7 @@ async def test_approval_handler_prompts_with_browser_cdp_arguments_in_auto(fake_
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         tools = {tool.name for tool in info.function_tools}
         if 'browser_cdp' not in tools:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'})])
         cdp_returns = [
             part
             for message in messages
@@ -598,7 +603,7 @@ async def _upload(
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'})])
         if isinstance(last := messages[-1].parts[-1], ToolReturnPart) and last.tool_name == 'browser_cdp':
             return ModelResponse(parts=[TextPart('done')])
         return ModelResponse(parts=[ToolCallPart('browser_cdp', {'method': method, 'params': params})])
@@ -772,7 +777,7 @@ async def test_one_browser_for_the_session(fake_chrome: FakeChrome) -> None:
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'})])
         if isinstance(messages[-1].parts[-1], ToolReturnPart) and messages[-1].parts[-1].tool_name == 'browser_cdp':
             return ModelResponse(parts=[TextPart('done')])
         return ModelResponse(parts=[ToolCallPart('browser_cdp', {'method': 'Page.reload'})])
@@ -798,7 +803,7 @@ async def test_unloading_mid_run_keeps_the_browser_until_the_run_ends(fake_chrom
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'browser'})])
         last = messages[-1].parts[-1]
         if isinstance(last, ToolReturnPart) and last.tool_name == 'browser_cdp':
             returns.append(last)

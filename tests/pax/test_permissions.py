@@ -66,7 +66,6 @@ from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
-from pydantic_ai_pax.builtin_plugins.browser import install_chromium_command
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.orchestrator import HISTORY
@@ -466,12 +465,6 @@ async def test_approval_handler_answers_held_calls_and_backstop_denies_the_rest(
     backstopped = Agent(FunctionModel(call_other), tools=[Tool(other, requires_approval=True)])
     assert (await backstopped.run('go', capabilities=[unanswered])).output == DEFAULT_MESSAGE
     assert await unanswered.handle_deferred_tool_calls(None, requests=DeferredToolRequests()) is None  # pyright: ignore[reportArgumentType]
-
-
-def test_auto_holds_the_chromium_installer() -> None:
-    """Reads configured command patterns and a command string, not a model request, so no VCR."""
-    [permissions, _, _] = session_permissions(lambda: 'auto')
-    assert any(re.search(pattern, install_chromium_command()) for pattern in permissions.ask_commands)
 
 
 @pytest.mark.parametrize(

@@ -72,6 +72,7 @@ MOVED_FACTORIES = {
     'pydantic_ai_pax.sessions': 'pydantic_ai_pax.runtime.sessions',
     'pydantic_ai_pax.ask_user_menu:activate': 'pydantic_ai_pax.builtin_plugins.ask_user_menu',
     'pydantic_ai_pax.builtin_plugins.ask_user_menu:activate': 'pydantic_ai_pax.builtin_plugins.ask_user_menu',
+    'pydantic_ai_pax.builtin_plugins.browser': 'pydantic_ai_pax.builtin_plugins.cdp_browser',
     **{
         f'pydantic_ai_pax.{name}': f'pydantic_ai_pax.builtin_plugins.{name}'
         for name in (
