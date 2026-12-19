@@ -109,7 +109,7 @@ agent = Agent(
 - **Delegation depth is capped.** The delegate has `delegate_task` too, so `max_depth` (default `3`, counting the top-level run) bounds the tree: the top-level run delegates, its delegates delegate once more, and a run at the limit gets neither `delegate_task` nor the sub-agent listing. The limit applies to every delegation through `SubAgents`, including explicit rosters.
 - **Delegates inherit everything, including what may not suit a sub-task.** An `AskUser` capability bound to the agent can prompt the user from inside a delegation. The delegate returns the agent's own `output_type`, rendered with `str()`; a run that ends with [`DeferredToolRequests`](../deferred-tools.md) or [`PendingModelResponse`](../batch.md#ending-a-run-while-it-waits) returns a steering message instead (see [Failure handling](#failure-handling)), unless `forward_deferred_calls=True` passes its deferred tool calls to the caller (see [Approving a delegate's tool calls](#approving-a-delegates-tool-calls)).
 - The deprecated `inherit_tools` does not apply to `self`, whose tools are already the parent's. The name `self` is reserved: an explicit delegate with that name is an error, and a disk definition with that name is skipped with a warning.
-- **On Temporal, `agent_folders` is not supported.** Disk-loaded sub-agents add a toolset at run time, which Temporal refuses, so leave `agent_folders` unset. With `include_self=True`, `delegate_task` runs in the workflow so delegations to `self` record the child's model requests and tools as activities (register any `Model` instance from `models` with `TemporalDurability(models=...)`), and delegations to other agents run in the `delegate` capability activity (which carries the parent run's model across). Without `include_self`, delegations run in a tool activity, or in a child workflow when you opt in (see [Delegates as child workflows](#delegates-as-child-workflows)); neither has the parent run's model, so a delegate needs a model of its own (or, in an activity, a `models` option); see [delegation on Temporal](temporal.md#harness-workspace-capabilities).
+- **Under a durable engine, `agent_folders` is not supported.** Disk-loaded sub-agents add a toolset at run time, which every durable engine refuses before the run starts, so leave `agent_folders` unset. On Temporal, with `include_self=True`, `delegate_task` runs in the workflow so delegations to `self` record the child's model requests and tools as activities (register any `Model` instance from `models` with `TemporalDurability(models=...)`), and delegations to other agents run in the `delegate` capability activity (which carries the parent run's model across). Without `include_self`, delegations run in a tool activity, or in a child workflow when you opt in (see [Delegates as child workflows](#delegates-as-child-workflows)); neither has the parent run's model, so a delegate needs a model of its own (or, in an activity, a `models` option); see [delegation on Temporal](temporal.md#harness-workspace-capabilities).
 
 ## Per-delegate run controls
 
@@ -223,7 +223,7 @@ delegation = SubAgents(
 ```
 
 - The child's relative file paths and repository instructions use the returned workspace. Read-only restrictions from the parent or `SubAgent(read_only=True)` still apply. Limit the delegate to trusted read-only tools too, since arbitrary Python tools can bypass the workspace API. The resolver must keep any other backend restrictions the application requires.
-- The child's whole workspace gets the lowest `authority` the parent gives anything in or above that directory, `path_authority` entries included, so no file gets more authority in the child than the parent gives it. A directory outside the parent's working directory is at `'none'`, as the parent gives it, unless one of the parent's `path_authority` entries contains it: name it there, such as `{'/srv/checkouts': 'operator'}`, to let the delegate's repository instructions, skills and agent definitions reach it as instructions.
+- The child's whole workspace gets the lowest `authority` the parent gives anything in or above that directory, mapping entries included, so no file gets more authority in the child than the parent gives it. A directory outside the parent's working directory is at `'none'`, as the parent gives it, unless one of the parent's `authority` mapping entries contains it: name it there, such as `{'/srv/checkouts': 'operator'}`, to let the delegate's repository instructions, skills and agent definitions reach it as instructions.
 - The caller owns the returned workspace and keeps its resources alive until background children finish.
 - Managed tasks record the resolved directory in `DelegationTask.working_directory`. A resume without the argument resolves that saved directory again, so the resolver must accept its own resolved spelling; changing it is rejected. Older tasks without this field inherit the parent workspace.
 - Remote and durable delegations reject directory overrides.
@@ -345,7 +345,7 @@ For the child run's model streaming, pass an `event_stream_handler`. See [capabi
 
 | Attribute | Value |
 | --- | --- |
-| `pydantic_ai.sub_agents.agent_name` | the delegate's name, for an agent the application configured: on `SubAgents`, or on a bound `DelegationTasks(agents=...)`. A created agent's name, which the model chose, is recorded only as content. |
+| `pydantic_ai.sub_agents.agent_name` | the delegate's name, for an agent the application configured: in code on `SubAgents`, from a definition folder at `'operator'` authority, or on a bound `DelegationTasks(agents=...)`. A created agent's name, which the model chose, and the name of a definition at `'user'` authority, which comes from the user's file, are recorded only as content. |
 | `pydantic_ai.sub_agents.outcome` | the `DelegationOutcome` (see [Failure handling](#failure-handling)): `ok`, `timeout`, `budget`, `failed`, `contained`, `cancelled` or `error`; or `max_calls` when the delegate's `max_calls` budget refused the call before the child ran. |
 | `pydantic_ai.sub_agents.model` | the model that answered the child's last request, as `<provider name>:<model name>` from its response, so under a `FallbackModel` the model that answered, not the fallback chain. Before any answer, the model it was configured to run on, as `<system>:<model name>` for a `Model` instance or the model string as given. Absent for `max_calls`, for a task whose durable unit ran outside the delegating run's context (such as a Temporal activity), and when there's no model to name. |
 
@@ -627,7 +627,7 @@ How a managed child (`task_control`, `forward_usage=True`) is held to the parent
 
 ### Delegates as child workflows
 
-Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal and inline in the parent workflow on DBOS, so a delegate's own durability does nothing. To keep it, run the delegate tool as a child workflow ([Temporal](temporal.md#child-workflows), [DBOS](dbos.md#child-workflows)) with [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata]:
+Without `include_self`, `dynamic_agents`, or `task_control`, a delegation runs in a tool activity on Temporal, where a delegate's own durability does nothing. On DBOS it runs in a `delegate` step, so recovery reuses its result, unless the delegate has its own `DBOSDurability`: then it runs in the parent workflow and records its own steps there. To run a delegate as a workflow of its own, run the delegate tool as a child workflow ([Temporal](temporal.md#child-workflows), [DBOS](dbos.md#child-workflows)) with [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata]:
 
 ```python
 from pydantic_ai import Agent
@@ -672,7 +672,19 @@ orchestrator = Agent(
 
 Definitions are read at the start of every run from the run's [workspace](../workspace.md), so a sandbox's agent files are found and nothing is read from your home directory. To read them from elsewhere, such as definitions that ship with your application, pass `workspace=LocalWorkspaceBackend('/app')`.
 
-A definition file below `'operator'` [authority](../workspace-custom.md#workspace-authority) in the workspace it's read from, such as one in a repository the operator doesn't control, is not loaded, and the run warns naming it: a definition's body becomes a delegate's instructions, and its description is listed in the parent's. It's left out before names are compared, so it can't shadow an operator's definition of the same name. Read the folders from a workspace the operator controls with `workspace=` instead.
+A definition file at `'none'` [authority](../workspace-custom.md#workspace-authority) in the workspace it's read from, such as one in a repository the operator doesn't control, is not loaded, and the run warns naming it: nobody on the application's side wrote it. It's left out before names are compared, so it can't shadow a definition of the same name. Read the folders from a workspace the operator controls with `workspace=` instead.
+
+A definition file at `'user'` authority, such as one in the user's own workspace (`LocalWorkspace(..., authority='user')` or an `authority` mapping entry of `'user'`), is loaded, but none of its text goes in the application's voice:
+
+- Its name and description are listed in the parent's conversation as framed data on the user channel attributed to the user's file, rather than in the parent's instructions. The instructions' listing points at them instead.
+- Its body goes in the sub-agent's own conversation, framed the same way, rather than in the sub-agent's instructions. In a delegated run it follows the task, which arrives as the delegating agent's message; when the request holds a user prompt, it comes before that prompt.
+- Its name is only the name it's delegated by, not the `name` of the agent it builds, since tracing records an agent's `name` even without content. Telemetry records it only as content, like a created agent's.
+- It never displaces a definition at `'operator'` authority: when both define the same name, the `'operator'` one wins, whichever folder each is in, and this one is skipped with a warning.
+- Its `tools` aren't passed to the `tool_resolver`, whose toolsets are for the operator's definitions: the sub-agent has no tools of its own, and a definition that names any triggers a warning when a resolver is configured.
+
+Realtime sessions don't call `before_model_request`, so a session leaves these user-level definitions out, with a warning: its instructions and delegation tool don't mention them.
+
+A conversation lists each such sub-agent once, again when its listing changes, and again after a compaction drops it. Like all framing, this is best-effort hardening: the models still read the text. Find the parts in a conversation's history by their [`kind`](../capabilities/custom.md#capability-parts): `'sub_agents.listing'` (namespace `sub_agents`, name `listing`) for a listing in the parent's conversation, and `'sub_agents.definition'` for a definition's body in the sub-agent's.
 
 `agent_folders` controls which folders are read:
 
@@ -760,7 +772,7 @@ SubAgents(agent_folders='agents', tool_resolver=resolve)
 
 ### Precedence
 
-When a name appears in more than one source, the higher-precedence one wins and the others are skipped with a warning: explicit `agents` first; then, for convention discovery, the workspace's `.agents/`, `.claude/`, and `.codex/` folders in that order, or, for a path sequence, earlier folders first. A duplicate name within the explicit `agents` is an error.
+When a name appears in more than one source, the higher-precedence one wins and the others are skipped with a warning: explicit `agents` first; then, for convention discovery, the workspace's `.agents/`, `.claude/`, and `.codex/` folders in that order, or, for a path sequence, earlier folders first, except that a definition at `'operator'` authority always wins over one at `'user'`. A duplicate name within the explicit `agents` is an error.
 
 ## Notes
 

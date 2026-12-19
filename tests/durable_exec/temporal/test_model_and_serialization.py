@@ -335,6 +335,8 @@ class ConstructModelInWorkflow:
         # Positive coverage of the `google.auth` (+`certifi`) passthrough: `google-genai` lazily
         # imports `google.auth` during construction, which the sandbox flags without it.
         pytest.param('gateway/google-cloud:gemini-2.5-pro', 'GoogleModel', id='gateway-google'),
+        # `gateway/doubleword:` imports its own provider class lazily while inferring the model's profile.
+        pytest.param('gateway/doubleword:deepseek-ai/DeepSeek-V4.1-Flash', 'OpenAIChatModel', id='gateway-doubleword'),
     ],
 )
 async def test_model_construction_in_workflow_passes_sandbox(
@@ -1267,6 +1269,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         'prompt',  # multi-modal BinaryContent would ride in every payload, against Temporal's 2MB limit; text-only subclasses can opt in
         'validation_context',  # arbitrary user object with no serialization contract
         'model_settings',  # only set for model requests, which receive it as their own typed activity param
+        'model_request_parameters',  # only set while `process_history` runs; documented to raise in a durable one
         '_mcp_tool_defs_cache',  # run-local cache read/written in workflow code; never needed inside an activity
         '_appended_messages',  # run-local record of the history appended to in workflow code; never needed inside an activity
         '_event_stream_buffer',  # live run event buffer, unreachable from an activity (`emit` raises there)

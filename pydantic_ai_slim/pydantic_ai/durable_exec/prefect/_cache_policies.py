@@ -213,7 +213,26 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # A delegation run under a different managed permission layer can end differently, so it must not replay
         # another's result. Projected only when set, so the keys of runs without one are unchanged.
         **({'_permission_layers': layers} if (layers := permission_layers(value)) is not None else {}),
+        # A durable `process_history` reads the parameters of the request it processes the history for (its tools,
+        # output schema, instructions), so two requests that differ only in them must not replay each other's
+        # processed history. Hashed like a model-request task's own parameters, with their sets sorted for a
+        # deterministic key. Projected only when set, which is only while `process_history` runs, so the keys of
+        # tool and other tasks are unchanged.
+        **(
+            {'model_request_parameters': _sorted_sets(_strip_cache_excluded_fields(params))}
+            if (params := value.model_request_parameters) is not None
+            else {}
+        ),
     }
+
+
+def _sorted_sets(value: Any) -> Any:
+    """`value` with every set in it replaced by a sorted list, as sets have no stable iteration order."""
+    if isinstance(value, set | frozenset):
+        return sorted(value, key=repr)  # pyright: ignore[reportUnknownArgumentType,reportUnknownVariableType]
+    if _is_container(value):
+        return _map_container(value, _sorted_sets)
+    return value
 
 
 _CACHE_EXCLUDED_FIELDS = frozenset({'timestamp', 'run_id', 'conversation_id'})
@@ -331,6 +350,9 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('annotations')
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         unset.add('answered_by')
+    if isinstance(obj, ToolDefinition) and obj.description_authority == 'operator':
+        # A lowered one stays in the key.
+        unset.add('description_authority')
     return frozenset(unset)
 
 

@@ -55,6 +55,7 @@ from typing import (
     overload,
 )
 
+import anyio
 import httpx2
 from pydantic import Field
 from typing_extensions import TypeAliasType, TypedDict, deprecated
@@ -92,7 +93,6 @@ from .._framing import (
     in_second_model_prompt,
     lookalike_frame_note,
     lookalike_note_announcement,
-    neutralize_tags,
     system_frame,
 )
 from .._genai_prices import lookup_context_window, preload_pricing_data
@@ -269,9 +269,15 @@ _MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES = 500 * 1024 * 1024
 
 @dataclass
 class _DownloadBudget:
-    """The bytes left for the file URLs one model request downloads."""
+    """The bytes left for the file URLs downloaded within one total: one model request's, or a shared one."""
 
     remaining: int
+    shared_lock: anyio.Lock | None = None
+    """Set when the model requests made inside the total charge it too, instead of each opening a total of its own.
+
+    Its downloads then run one at a time, since each one in flight reserves up to the per-file limit: requests made at
+    the same time would otherwise be refused once less than that is left per download, however small their files.
+    """
 
 
 # A mutable budget, so a download in a task the request spawned charges the same total.
@@ -279,9 +285,17 @@ _request_download_budget: ContextVar[_DownloadBudget | None] = ContextVar('_requ
 
 
 @contextmanager
-def _open_request_download_budget() -> Generator[None]:
-    """Give the file URLs downloaded until exit one total of `_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES`."""
-    token = _request_download_budget.set(_DownloadBudget(_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES))
+def _open_request_download_budget(*, shared: bool = False) -> Generator[None]:
+    """Give the file URLs downloaded until exit one total of `_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES`.
+
+    With `shared`, the model requests made until exit charge this total too, instead of each opening its own, and its
+    downloads run one at a time. Inside a shared total, this opens none.
+    """
+    if (budget := _request_download_budget.get()) is not None and budget.shared_lock is not None:
+        yield
+        return
+    lock = anyio.Lock() if shared else None
+    token = _request_download_budget.set(_DownloadBudget(_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES, shared_lock=lock))
     try:
         yield
     finally:
@@ -405,7 +419,11 @@ class DeferredCapabilityEntry:
     """The id the capability is loaded by."""
 
     description: str | None = None
-    """What the capability is for, resolved for this step, as the catalog in the instructions states it."""
+    """What the capability is for, resolved for this step, as the catalog in the instructions states it.
+
+    `None` for a capability below `'operator'` authority: its description is text a lower authority wrote, so it's
+    stated as framed data in the history instead of in the catalog, and left out here.
+    """
 
     active: bool = False
     """Whether the capability is active on this step: loaded by the model or from code.
@@ -495,11 +513,13 @@ class ModelRequestParameters:
     """The catalog of [deferred capabilities](../../capabilities/on-demand.md) for this step, in catalog order.
 
     The same resolution the catalog in the instructions is rendered from, so a callable `description` is called
-    once per step. Empty when the run has no deferred capabilities. Never sent to a model as it is: a language
-    model reads the catalog in the instructions and calls the `load_capability` tool, whose schema doesn't depend
-    on what can be loaded, so the cached prompt doesn't either. A model that builds its own request from these
-    parameters, as a [decision model](../../models/decision.md#on-demand-capabilities) does, reads which
-    capabilities it can load from here.
+    once per step. It also lists a capability below `'operator'` authority, which the catalog in the instructions
+    leaves out, with its `description` left out too. Empty when the run has no deferred capabilities. Never sent
+    to a model as it is: a language model reads the catalog in the instructions and calls the `load_capability`
+    tool, whose schema doesn't depend on what can be loaded, so the cached prompt doesn't either. A model that
+    builds its own request from these parameters, as a
+    [decision model](../../models/decision.md#on-demand-capabilities) does, reads which capabilities it can load
+    from here.
 
     Its ids are those in [`deferred_capability_ids`][pydantic_ai.models.ModelRequestParameters.deferred_capability_ids],
     which tool visibility reads. Change both together.
@@ -1368,7 +1388,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """Give each call of a method of `cls` that builds one request its own total for the file URLs it downloads.
 
         Done here, for every model class, so a request that carries many file URLs can't download the per-file limit
-        once per URL. A model that calls another one, like `FallbackModel`, gives each inner request its own total.
+        once per URL. A model that calls another one, like `FallbackModel`, gives each inner request its own total,
+        except inside a shared total, which every request charges.
         """
         for name in ('request', 'count_tokens', 'batch_encode', 'compact_messages'):
             method = cls.__dict__.get(name)
@@ -4327,6 +4348,7 @@ def infer_model_profile(model: str) -> ModelProfile:
     provider, model_name = parse_model_id(model)
     if provider is None:
         return DEFAULT_PROFILE
+    provider_class_name = provider
     if provider.startswith('gateway/'):
         # Resolve the gateway prefix once, here: `infer_provider_class` would do it for the class lookup,
         # but genai-prices needs the upstream name too, and `gateway/chat` doesn't contain one.
@@ -4335,7 +4357,9 @@ def infer_model_profile(model: str) -> ModelProfile:
         provider = normalize_gateway_provider(provider)
 
     try:
-        provider_class = infer_provider_class(provider)
+        # Look the class up under the name as written: `gateway/doubleword` normalizes to `openai-chat`,
+        # which would resolve `OpenAIProvider` instead of the route's own provider class.
+        provider_class = infer_provider_class(provider_class_name)
     except ValueError:
         return DEFAULT_PROFILE
 
@@ -4478,94 +4502,102 @@ def infer_model(  # noqa: C901
     # OpenRouter, Cerebras, Crusoe, Ollama, Z.AI, Snowflake, GitHub Copilot and OpenAI Codex need to
     # be checked before OpenAI, as they are in `OpenAIChatCompatibleProvider` or
     # `OpenAIResponsesCompatibleProvider` but have their own model classes.
-    if model_kind == 'openrouter':
-        from .openrouter import OpenRouterModel
+    match model_kind:
+        case 'openrouter':
+            from .openrouter import OpenRouterModel
 
-        return OpenRouterModel(model_name, provider=provider)
-    elif model_kind == 'cerebras':
-        from .cerebras import CerebrasModel
+            return OpenRouterModel(model_name, provider=provider)
+        case 'cerebras':
+            from .cerebras import CerebrasModel
 
-        return CerebrasModel(model_name, provider=provider)
-    elif model_kind == 'crusoe':
-        from .crusoe import CrusoeModel
+            return CerebrasModel(model_name, provider=provider)
+        case 'crusoe':
+            from .crusoe import CrusoeModel
 
-        return CrusoeModel(model_name, provider=provider)
-    elif model_kind == 'snowflake':
-        from .snowflake import SnowflakeModel
+            return CrusoeModel(model_name, provider=provider)
+        case 'snowflake':
+            from .snowflake import SnowflakeModel
 
-        return SnowflakeModel(model_name, provider=provider)
-    elif model_kind == 'ollama':
-        from .ollama import OllamaModel
+            return SnowflakeModel(model_name, provider=provider)
+        case 'ollama':
+            from .ollama import OllamaModel
 
-        return OllamaModel(model_name, provider=provider)
-    elif model_kind == 'zai':
-        from .zai import ZaiModel
+            return OllamaModel(model_name, provider=provider)
+        case 'zai':
+            from .zai import ZaiModel
 
-        return ZaiModel(model_name, provider=provider)
-    elif model_kind == 'github-copilot':
-        from .github_copilot import GitHubCopilotModel
+            return ZaiModel(model_name, provider=provider)
+        case 'github-copilot':
+            from .github_copilot import GitHubCopilotModel
 
-        return GitHubCopilotModel(model_name, provider=provider)
-    elif model_kind == 'openai-codex':
-        from .openai_codex import OpenAICodexModel
+            return GitHubCopilotModel(model_name, provider=provider)
+        case 'openai-codex':
+            from .openai_codex import OpenAICodexModel
 
-        return OpenAICodexModel(model_name, provider=provider)
-    # Meta's Chat Completions API doesn't return reasoning or accept the `phase` and encrypted reasoning that
-    # keep multi-turn Muse runs on track, so `meta:` uses the Responses API. ChatGPT plan usage only serves
-    # the Responses API.
-    elif model_kind in ('openai', 'openai-responses', 'azure-responses', 'meta', 'openai-chatgpt'):
-        from .openai import OpenAIResponsesModel
+            return OpenAICodexModel(model_name, provider=provider)
+        # Meta's Chat Completions API doesn't return reasoning or accept the `phase` and encrypted reasoning that
+        # keep multi-turn Muse runs on track, so `meta:` uses the Responses API. ChatGPT plan usage only serves
+        # the Responses API.
+        case 'openai' | 'openai-responses' | 'azure-responses' | 'meta' | 'openai-chatgpt':
+            from .openai import OpenAIResponsesModel
 
-        return OpenAIResponsesModel(model_name, provider=provider)
-    elif model_kind in ('openai-chat', *get_args(OpenAIChatCompatibleProvider.__value__)):
-        from .openai import OpenAIChatModel
+            return OpenAIResponsesModel(model_name, provider=provider)
+        case kind if kind in ('openai-chat', *get_args(OpenAIChatCompatibleProvider.__value__)):
+            from .openai import OpenAIChatModel
 
-        return OpenAIChatModel(model_name, provider=provider)
-    elif model_kind in ('google', 'google-cloud', 'google-interactions'):
-        return _infer_google_model(model_kind, model_name, provider)
-    elif model_kind == 'groq':
-        from .groq import GroqModel
+            return OpenAIChatModel(model_name, provider=provider)
+        case 'google' | 'google-cloud' | 'google-interactions':
+            return _infer_google_model(model_kind, model_name, provider)
+        case 'groq':
+            from .groq import GroqModel
 
-        return GroqModel(model_name, provider=provider)
-    elif model_kind == 'cohere':
-        from .cohere import CohereModel
+            return GroqModel(model_name, provider=provider)
+        case 'cohere':
+            from .cohere import CohereModel
 
-        return CohereModel(model_name, provider=provider)
-    elif model_kind == 'mistral':
-        from .mistral import MistralModel
+            return CohereModel(model_name, provider=provider)
+        case 'mistral':
+            from .mistral import MistralModel
 
-        return MistralModel(model_name, provider=provider)
-    elif model_kind == 'typesafe':
-        from .typesafe import TypeSafeModel
+            return MistralModel(model_name, provider=provider)
+        case 'typesafe':
+            from .typesafe import TypeSafeModel
 
-        return TypeSafeModel(model_name, provider=provider)
-    elif model_kind == 'cloudflare':
-        from ..providers.cloudflare import CloudflareProvider
-        from .cloudflare import CloudflareChatModel
+            return TypeSafeModel(model_name, provider=provider)
+        case 'cloudflare':
+            from ..providers.cloudflare import CloudflareProvider
+            from .cloudflare import CloudflareChatModel
 
-        if not isinstance(provider, CloudflareProvider):
-            raise UserError('Cloudflare models require a `CloudflareProvider`.')
-        return CloudflareChatModel(model_name, provider=provider)
-    elif model_kind in _DECISIONS_KINDS:
-        return _decisions_model(model_kind, model_name, provider)
-    elif model_kind == 'anthropic':
-        from .anthropic import AnthropicModel
+            if not isinstance(provider, CloudflareProvider):
+                raise UserError('Cloudflare models require a `CloudflareProvider`.')
+            return CloudflareChatModel(model_name, provider=provider)
+        case _ if model_kind in _DECISIONS_KINDS:
+            return _decisions_model(model_kind, model_name, provider)
+        case 'anthropic':
+            from .anthropic import AnthropicModel
 
-        return AnthropicModel(model_name, provider=provider)
-    elif model_kind == 'bedrock':
-        from .bedrock import BedrockConverseModel
+            return AnthropicModel(model_name, provider=provider)
+        case 'claude-agent':
+            from ..providers.claude_agent import ClaudeAgentProvider
+            from .claude_agent import ClaudeAgentModel
 
-        return BedrockConverseModel(model_name, provider=provider)
-    elif model_kind == 'huggingface':
-        from .huggingface import HuggingFaceModel
+            if not isinstance(provider, ClaudeAgentProvider):
+                raise UserError('Claude Agent models require a `ClaudeAgentProvider`.')
+            return ClaudeAgentModel(model_name, provider=provider)
+        case 'bedrock':
+            from .bedrock import BedrockConverseModel
 
-        return HuggingFaceModel(model_name, provider=provider)
-    elif model_kind == 'xai':
-        from .xai import XaiModel
+            return BedrockConverseModel(model_name, provider=provider)
+        case 'huggingface':
+            from .huggingface import HuggingFaceModel
 
-        return XaiModel(model_name, provider=provider)
-    else:
-        raise UserError(f'Unknown model: {model}')
+            return HuggingFaceModel(model_name, provider=provider)
+        case 'xai':
+            from .xai import XaiModel
+
+            return XaiModel(model_name, provider=provider)
+        case _:
+            raise UserError(f'Unknown model: {model}')
 
 
 def _infer_google_model(
@@ -4643,26 +4675,27 @@ async def _download_within_request_budget(url: str, *, allow_local: bool) -> htt
     if budget is None:
         return await safe_download(url, allow_local=allow_local, max_bytes=_MAX_FILE_URL_DOWNLOAD_BYTES)
 
-    # Reserved before the download and the unused part refunded after, so downloads running at the same time can't
-    # each claim what is left. Each reservation takes up to the per-file limit, so more downloads in flight at once
-    # than the total holds per-file limits are refused however small they are: no model downloads concurrently, and
-    # one that starts to needs a different scheme.
-    max_bytes = min(_MAX_FILE_URL_DOWNLOAD_BYTES, budget.remaining)
-    budget.remaining -= max_bytes
-    downloaded = 0
-    try:
-        response = await safe_download(url, allow_local=allow_local, max_bytes=max_bytes)
-        downloaded = len(response.content)
-    except _DownloadTooLargeError as e:
-        if max_bytes == _MAX_FILE_URL_DOWNLOAD_BYTES:
-            raise
-        raise ValueError(
-            f'File URL downloads for one model request exceed the total of {_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES} bytes; '
-            'pass large files as `BinaryContent` instead.'
-        ) from e
-    finally:
-        budget.remaining += max_bytes - downloaded
-    return response
+    async with budget.shared_lock if budget.shared_lock is not None else nullcontext():
+        # Reserved before the download and the unused part refunded after, so downloads running at the same time
+        # can't each claim what is left. Each reservation takes up to the per-file limit, so more downloads in flight
+        # at once than the total holds per-file limits are refused however small they are: no model downloads
+        # concurrently, and a shared total downloads one at a time.
+        max_bytes = min(_MAX_FILE_URL_DOWNLOAD_BYTES, budget.remaining)
+        budget.remaining -= max_bytes
+        downloaded = 0
+        try:
+            response = await safe_download(url, allow_local=allow_local, max_bytes=max_bytes)
+            downloaded = len(response.content)
+        except _DownloadTooLargeError as e:
+            if max_bytes == _MAX_FILE_URL_DOWNLOAD_BYTES:
+                raise
+            raise ValueError(
+                f'File URL downloads for one model request exceed the total of {_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES} bytes; '
+                'pass large files as `BinaryContent` instead.'
+            ) from e
+        finally:
+            budget.remaining += max_bytes - downloaded
+        return response
 
 
 @overload
@@ -6511,7 +6544,7 @@ def _unprojected_instruction_delta_error() -> UserError:  # pyright: ignore[repo
     """Explain how direct model callers can project canonical instruction state."""
     return UserError(
         '`InstructionDeltaPart` and `InstructionBaselinePart` must be projected before calling this model. '
-        'Call `model.prepare_messages(messages)` first and pass the result. `Agent` does this for you.'
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the result.'
     )
 
 
@@ -6750,8 +6783,8 @@ def _unprepared_part_error(part: _UnpreparedPart) -> UserError:  # pyright: igno
     """
     return UserError(
         f'`{type(part).__name__}` cannot be rendered by this model. '
-        'Call `model.prepare_messages(messages)` first and pass the result — that translates the part '
-        'into the shape every model understands. `Agent` does this for you; a direct '
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the '
+        'result — that translates the part into the shape every model understands. A direct '
         '`Model.request()` or `Model.count_tokens()` call has to do it itself.'
     )
 
@@ -6772,8 +6805,8 @@ def _unconverted_speech_part_error() -> UserError:  # pyright: ignore[reportUnus
     """
     return UserError(
         '`SpeechPart` cannot be sent to this model as-is. '
-        'Call `model.prepare_messages(messages)` first and pass the result — that converts realtime '
-        'speech into the text and audio parts every model understands. `Agent` does this for you; a '
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the '
+        'result — that converts realtime speech into the text and audio parts every model understands. A '
         'direct `Model.request()` or `Model.count_tokens()` call has to do it itself.'
     )
 
@@ -6786,7 +6819,17 @@ the model can already see their schemas; what it can't see is *when* they appear
 leaves it unable to explain a list that grew mid-conversation. Naming them is enough, and anything
 more — urging the model to use them, explaining why they arrived — is an instruction nobody asked
 for, on a turn the user didn't write.
+
+Only a name of 1 to 64 `[A-Za-z0-9_-]` characters is named in it: a name can come from a remote
+MCP server or a toolset, and restating a non-identifier verbatim in the application's voice would
+put that text under operator authority. The rest are counted instead, so the model still learns
+that tools arrived.
 """
+
+_TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT = '{count} more tool(s) are now available'
+"""The count form of `TOOL_AVAILABILITY_ANNOUNCEMENT`, for tools whose names aren't identifiers."""
+
+_TOOL_NAME_IDENTIFIER = re.compile(r'[A-Za-z0-9_-]{1,64}')
 
 
 def _translate_retry_parts(messages: list[ModelMessage], *, keep_feedback: bool, sealed: bool) -> list[ModelMessage]:
@@ -6977,6 +7020,26 @@ def _replace_tool_search_exchanges_with_deltas(
     return transformed
 
 
+def _tool_availability_announcement(
+    part: ToolAvailabilityDeltaPart, deferred_tool_names: set[str] | None
+) -> SystemPromptPart | None:
+    """The announcement for one delta, or `None` when it adds nothing currently revealed.
+
+    Only an identifier-shaped name is named in system voice (see `TOOL_AVAILABILITY_ANNOUNCEMENT`);
+    the rest are counted, not restated. A name that isn't currently revealed isn't announced at all,
+    counted or named. The tools themselves still go on the wire in the request's tool definitions
+    either way.
+    """
+    added = [name for name in part.tools_added if deferred_tool_names is None or name in deferred_tool_names]
+    named = [name for name in added if _TOOL_NAME_IDENTIFIER.fullmatch(name)]
+    sentences: list[str] = []
+    if named:
+        sentences.append(TOOL_AVAILABILITY_ANNOUNCEMENT.format(names=', '.join(f'`{name}`' for name in named)))
+    if unnamed := len(added) - len(named):
+        sentences.append(_TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT.format(count=unnamed))
+    return SystemPromptPart(content='. '.join(sentences)) if sentences else None
+
+
 def _announce_tool_availability_delta_messages(
     messages: list[ModelMessage], deferred_tool_names: set[str] | None
 ) -> list[ModelMessage]:
@@ -7021,19 +7084,9 @@ def _announce_tool_availability_delta_messages(
             if not isinstance(part, ToolAvailabilityDeltaPart):
                 replacement_parts.append(part)
                 continue
-            # A delta that adds nothing has nothing to announce, so it drops out entirely. A name can come
-            # from a remote MCP server, so one that carries a framing tag (which could end the `<system>`
-            # wrap on a fallback model, or open a frame of its own) isn't named. Its content gains nothing
-            # otherwise: the model sees the same name in the request's tool definitions. The tool itself
-            # still goes on the wire; it just isn't announced.
-            added = [
-                name
-                for name in part.tools_added
-                if (deferred_tool_names is None or name in deferred_tool_names) and neutralize_tags(name) == name
-            ]
-            if added:
-                names = ', '.join(f'`{name}`' for name in added)
-                replacement_parts.append(SystemPromptPart(content=TOOL_AVAILABILITY_ANNOUNCEMENT.format(names=names)))
+            # A delta that adds nothing has nothing to announce, so it drops out entirely.
+            if announcement := _tool_availability_announcement(part, deferred_tool_names):
+                replacement_parts.append(announcement)
         # A request whose only part was an empty delta would otherwise reach the adapter with no
         # parts at all, which providers reject.
         if replacement_parts:

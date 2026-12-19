@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     from .durable_exec._base import BaseDurabilityCapability
     from .durable_exec._toolset import RunHeldToolset
     from .in_flight import InFlightRegistry
-    from .models import AbstractModel
+    from .models import AbstractModel, ModelRequestParameters
     from .realtime import RealtimeModelSettings, RealtimeSession
     from .settings import ModelSettings
     from .tool_manager import ToolManager
@@ -394,6 +394,21 @@ class RunContext(Generic[RunContextAgentDepsT]):
     During a realtime session this holds the merged
     [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeModelSettings] the session was opened
     with, for the whole session (realtime settings are fixed at connect time).
+    """
+    model_request_parameters: ModelRequestParameters | None = field(default=None, repr=False)
+    """The parameters of the model request in progress, read-only. Set only while
+    [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] runs for a request step, and
+    `None` elsewhere, including when a realtime session processes the history it was seeded with.
+
+    With [`model`][pydantic_ai.tools.RunContext.model] and
+    [`model_settings`][pydantic_ai.tools.RunContext.model_settings] it describes the request the history is
+    processed for, before any [`before_model_request`][pydantic_ai.capabilities.AbstractCapability.before_model_request]
+    hook has changed it. Treat it as read-only: it's the object the request is built from, so a change made here
+    would change the request.
+
+    In a `process_history` that is itself a [`durable_operation`][pydantic_ai.capabilities.durable_operation], an
+    engine that serializes the run context into the durable unit, such as Temporal, doesn't carry it, so reading it
+    there raises a [`UserError`][pydantic_ai.exceptions.UserError].
     """
     workspace: Workspace = field(default_factory=no_workspace)
     """The run's [`Workspace`](../workspace.md): the one passed as `workspace=`, else the first a capability supplies.
@@ -2080,15 +2095,26 @@ _TOOL_FUNCTION_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
 """The run context that was current when the running tool function was called, if any; see `current_enclosing_runs`."""
 
 
+CALLER_BLOCK_RUN_VAR: ContextVar[RunContext[Any] | None] = ContextVar('pydantic_ai.caller_block_run', default=None)
+"""The run whose `iter()` or `run_stream()` block the code holding this context is in, rather than a step of the run.
+
+Tasks created in the block inherit it. `run_step_scope` clears it for a step."""
+
+
 def current_enclosing_runs() -> tuple[RunContext[Any], ...]:
     """The contexts of the runs a run started now is started in, outermost first: the current one and its own.
 
-    A run a tool function starts, such as a sub-agent it delegates to, is started in none of them: it may send its
-    requests to another model or provider, which a credential the enclosing runs' capabilities add must not reach.
+    A run started by a run's own steps and hooks is started in it. A run a tool function starts, such as a
+    sub-agent it delegates to, is started in none of them, and neither is one the application starts in the caller's
+    block of an `iter()` or `run_stream()`, in a task created there, or after that run (it is started only in the runs
+    that run was started in, so a hook's own nested run keeps its hook's run): it may send its requests to
+    another model or provider, which a credential the enclosing runs' capabilities add must not reach.
     """
     current = _CURRENT_RUN_CONTEXT.get()
     if current is None or _in_tool_function(current, _TOOL_FUNCTION_RUN_CONTEXT.get()):
         return ()
+    if current is CALLER_BLOCK_RUN_VAR.get():
+        return current._enclosing_runs  # pyright: ignore[reportPrivateUsage]
     return (*current._enclosing_runs, current)  # pyright: ignore[reportPrivateUsage]
 
 
@@ -2201,7 +2227,11 @@ def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextV
             # The run's own values: mark the step as this run's, for scopes nested in it and for keeping its values.
             run_values.applied = True
             applied += [(RUN_STEP_VALUES_VAR, run_values), (_APPLIED_STEP_VALUES, run_values)]
-    values = [*applied, (_CURRENT_RUN_CONTEXT, run_context)] if run_context is not None else applied
+    values = (
+        [*applied, (_CURRENT_RUN_CONTEXT, run_context), (CALLER_BLOCK_RUN_VAR, None)]
+        if run_context is not None
+        else applied
+    )
     entered = [(var, _value_before(var), var.set(value)) for var, value in values]
     try:
         yield
