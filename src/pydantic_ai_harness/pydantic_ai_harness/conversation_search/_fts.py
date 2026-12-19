@@ -517,7 +517,7 @@ class _StoredRecords:
         self.fresh_words: dict[str, list[str]] = {}
         """The words of the messages the current load decoded, so a new document is not decoded twice."""
         self.fresh_keys: dict[str, _Keys] = {}
-        """The keys of the messages decoded since the last `forget`."""
+        """The keys of the messages the latest decode found, which its caller takes out as it reads them."""
         self._parts: OrderedDict[tuple[str, str], _Part] = OrderedDict()
         self._assembled: dict[int, tuple[_Keys, list[str], ModelMessage, list[tuple[str, str]]]] = {}
         self._layouts: OrderedDict[str, tuple[ModelMessage, list[tuple[str, str]]]] = OrderedDict()
@@ -579,7 +579,7 @@ class _StoredRecords:
                 # Not stored once, so its words are only kept for this load.
                 self._record(sha256, message)
                 self._layouts.pop(sha256, None)
-            keys = self._keys.get(sha256) or self._remember(sha256, self.fresh_keys.get(sha256) or _keys(message))
+            keys = self._keys.get(sha256) or self._remember(sha256, self.fresh_keys.pop(sha256, None) or _keys(message))
             items.append(_Item(keys=keys, sha256=None if full else sha256, message=message))
         self._assembled.clear()
         return items
@@ -618,7 +618,7 @@ class _StoredRecords:
         if decode := [sha256 for sha256 in needed if sha256 not in found]:
             self.messages(conn, decode)
             for sha256 in decode:
-                found[sha256] = self._remember(sha256, self.fresh_keys[sha256])
+                found[sha256] = self._remember(sha256, self.fresh_keys.pop(sha256))
                 self.unsaved[sha256] = (found[sha256], self.fresh_words[sha256])
         return found
 
@@ -649,6 +649,9 @@ class _StoredRecords:
         for sha256, text in rows:
             try:
                 (message,) = self._decode([text], instructions=None)
+            except sqlite3.Error:
+                # From the media store: not the message's fault.
+                raise
             except Exception:
                 # Left for the run that holds it, which skips the snapshot and logs why.
                 self._assembled.clear()
@@ -666,6 +669,8 @@ class _StoredRecords:
         """
         if bad := self._undecodable.intersection(shas):
             raise _Undecodable(f'stored message {next(iter(bad))} does not decode')
+        # Keys an earlier decode left for a caller that only wanted the messages or their words.
+        self.fresh_keys.clear()
         wanted = list(dict.fromkeys(shas))
         texts: dict[str, str] = dict(
             conn.execute(
