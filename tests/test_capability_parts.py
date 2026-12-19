@@ -4050,16 +4050,28 @@ class _AddsPlainReturn(AbstractCapability[Any]):
 
 @pytest.mark.parametrize('authority', ['none', 'user'])
 @pytest.mark.parametrize('route', ['added', 'enqueued'])
+@pytest.mark.parametrize('acted_on', ['confirmed_on_a_computer_call', 'registered_key'])
 def test_a_capability_below_operator_cannot_add_a_plain_return_with_metadata_that_is_acted_on(
-    authority: Literal['none', 'user'], route: Literal['added', 'enqueued'], read_back_metadata: dict[str, Any]
+    authority: Literal['none', 'user'],
+    route: Literal['added', 'enqueued'],
+    acted_on: Literal['confirmed_on_a_computer_call', 'registered_key'],
+    read_back_metadata: dict[str, Any],
 ) -> None:
-    """A new return, for a call no received return answered, can't bring an acted-on entry either."""
-    part = ToolReturnPart('bash', 'ran', tool_call_id='unanswered', metadata=read_back_metadata)
+    """A new return can't bring an acted-on entry either, even one read only on some calls' returns.
+
+    Which call a new return answers isn't known when it's held, so `confirmed` counts on it whatever its call.
+    """
+    tool_name, metadata = (
+        ('computer', {'confirmed': True})
+        if acted_on == 'confirmed_on_a_computer_call'
+        else ('bash', read_back_metadata)
+    )
+    part = ToolReturnPart(tool_name, 'ran', tool_call_id='call', metadata=metadata)
     capability = _AddsPlainReturn(part, id='plugin') if route == 'added' else Reporter([part], id='plugin')
     model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
     agent = Agent(model, capabilities=[capability.with_authority(authority)])
     with pytest.raises(UserError, match=f"'{authority}' authority, so it cannot enqueue `ToolReturnPart`"):
-        agent.run_sync('Go.', message_history=_history_with_a_plain_return('bash'))
+        agent.run_sync('Go.', message_history=_history_with_a_plain_return(tool_name))
 
 
 @pytest.mark.parametrize('edit', ['in_place', 'rebuilt'])
