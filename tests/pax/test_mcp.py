@@ -648,12 +648,14 @@ def test_unknown_names_are_not_exported() -> None:
         getattr(mcp_package, 'no_such_name')
 
 
-@pytest.mark.subprocess(reason='the logger level a fresh interpreter ends up with depends on import order')
+@pytest.mark.subprocess(reason='the logger level and handlers a fresh interpreter ends up with depend on import order')
 def test_fastmcp_info_logging_stays_off_the_prompt() -> None:
-    """FastMCP sets its logger to INFO as it's imported: the plugin's WARNING must outlast that, whichever comes first."""
+    """FastMCP installs INFO stderr RichHandlers on import: Pax raises to WARNING and routes through propagation."""
     script = (
-        'import logging; from pydantic_ai_pax.mcp import http_client; '
-        "print(logging.getLogger('fastmcp.client.auth.oauth').getEffectiveLevel())"
+        'import json, logging; from pydantic_ai_pax.mcp import http_client; '
+        "root = logging.getLogger('fastmcp'); "
+        "child = logging.getLogger('fastmcp.client.auth.oauth'); "
+        "print(json.dumps({'level': child.getEffectiveLevel(), 'handlers': len(root.handlers), 'propagate': root.propagate}))"
     )
     env = {
         name: value
@@ -661,7 +663,10 @@ def test_fastmcp_info_logging_stays_off_the_prompt() -> None:
         if name != 'FASTMCP_LOG_LEVEL' and not name.startswith('COVERAGE_')
     }
     result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, check=True, env=env)
-    assert int(result.stdout) >= logging.WARNING
+    state = json.loads(result.stdout)
+    assert state['level'] >= logging.WARNING
+    assert state['handlers'] == 0
+    assert state['propagate'] is True
 
 
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')

@@ -1,21 +1,29 @@
-"""Keep telemetry SDK and event loop log records out of the interactive terminal.
+"""Keep background log records, warnings, and unraisable tracebacks out of the interactive terminal.
 
-Logfire and OpenTelemetry report export problems, such as a request to Logfire timing out, through `logging`, as
-`asyncio` reports its warnings and errors, such as a loop callback's. With no handler configured, Python's
-last-resort handler writes them to stderr, over the editor. While the interactive session runs they go to small
-rotating files instead.
+Logfire and OpenTelemetry report export problems, such as a request to Logfire timing out, through `logging`,
+`asyncio` reports its warnings and errors, such as a loop callback's, and other libraries or plugins can emit
+unhandled logs, Python warnings, thread tracebacks, or unraisable destructor errors. With no handler configured,
+Python writes them to stderr, over the editor. While the interactive session runs they go to small rotating files
+instead.
 """
+
+from __future__ import annotations
 
 import logging
 import os
+import sys
+import threading
+import warnings
 from collections.abc import Generator
 from contextlib import contextmanager
 from io import TextIOWrapper
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import TextIO
 
 from rich.console import Console
 
+import pydantic_ai
 from pydantic_ai_pax.ui.rendering import theme
 
 _MAX_BYTES = 1_000_000
@@ -44,27 +52,55 @@ class _LogFile(RotatingFileHandler):
         self._failed = True
 
     def filter(self, record: logging.LogRecord) -> bool:
-        """Whether no logger on the record's path, besides this handler, writes it out."""
-        parts = record.name.split('.')
-        loggers = logging.root.manager.loggerDict
-        return not any(
-            isinstance(logger := loggers.get('.'.join(parts[:depth])), logging.Logger) and _writes(logger, self)
-            for depth in range(1, len(parts) + 1)
-        )
+        """Whether no other handler on the record's propagation path writes it out.
+
+        A more specific `_LogFile` (such as `telemetry.log` on `logfire`) suppresses a broader one (such as `pax.log`
+        on the root logger), while a broader `_LogFile` never suppresses a more specific one.
+        """
+        seen_self = False
+        for logger in _propagation_chain(record.name):
+            if _writes(logger, self, include_log_files=not seen_self):
+                return False
+            if self in logger.handlers:
+                seen_self = True
+        return True
 
 
-def _writes(logger: logging.Logger, ignoring: logging.Handler | None = None) -> bool:
+def _propagation_chain(name: str) -> list[logging.Logger]:
+    """Loggers a record for `name` visits, from most specific up to root, stopping at `propagate=False`."""
+    loggers = logging.root.manager.loggerDict
+    parts = name.split('.')
+    chain: list[logging.Logger] = []
+    for depth in range(len(parts), 0, -1):
+        logger = loggers.get('.'.join(parts[:depth]))
+        if isinstance(logger, logging.Logger):
+            chain.append(logger)
+            if not logger.propagate:
+                return chain
+    chain.append(logging.root)
+    return chain
+
+
+def _writes(
+    logger: logging.Logger,
+    ignoring: logging.Handler | None = None,
+    *,
+    include_log_files: bool = True,
+) -> bool:
     """Whether the logger has a handler, other than `ignoring`, that writes records out.
 
     A `NullHandler`, such as the one the `pax` entry point adds for the whole process, only discards them.
     """
-    return any(handler is not ignoring and not isinstance(handler, logging.NullHandler) for handler in logger.handlers)
+    skipped: tuple[type[logging.Handler], ...] = (
+        (logging.NullHandler,) if include_log_files else (logging.NullHandler, _LogFile)
+    )
+    return any(handler is not ignoring and not isinstance(handler, skipped) for handler in logger.handlers)
 
 
 def _shown(logger: logging.Logger | None) -> bool:
-    """Whether the logger, or an ancestor its records propagate to, writes records out."""
+    """Whether the logger, or an ancestor its records propagate to, writes records out to an application handler."""
     while logger is not None:
-        if _writes(logger):
+        if _writes(logger, include_log_files=False):
             return True
         logger = logger.parent if logger.propagate else None
     return False
@@ -83,12 +119,20 @@ def telemetry_log(path: Path, *, console: Console) -> Generator[None]:
 
 
 @contextmanager
-def unhandled_log(path: Path, names: tuple[str, ...], *, notice: str, console: Console) -> Generator[None]:
+def unhandled_log(
+    path: Path,
+    names: tuple[str, ...],
+    *,
+    notice: str,
+    console: Console,
+    catch_last_resort: bool = False,
+) -> Generator[None]:
     """Send warnings and errors from the `names` loggers to `path`, and print `notice` naming it on exit if written.
 
-    A logger that already reaches a handler, one the embedding application configured on it, an ancestor, or a
-    descendant, is left alone: only records no handler would write out are redirected, whether they would fall
-    through to `logging.lastResort` or be discarded by a `NullHandler`.
+    A logger that already reaches an application handler, configured on it, an ancestor, or a descendant, is left
+    alone: only records no application handler would write out are redirected, whether they would fall through to
+    `logging.lastResort` or be discarded by a `NullHandler`. With `catch_last_resort`, `logging.lastResort` itself
+    is also redirected while active so non-propagating loggers with no handlers stay off stderr.
     """
     # `delay` opens the file on the first record, so a session without problems creates nothing.
     handler = _LogFile(path, maxBytes=_MAX_BYTES, backupCount=1, encoding='utf-8', delay=True)
@@ -99,9 +143,15 @@ def unhandled_log(path: Path, names: tuple[str, ...], *, notice: str, console: C
     loggers = [logger for name in names if not _shown(logger := logging.getLogger(name))]
     for logger in loggers:
         logger.addHandler(handler)
+    previous_last_resort = logging.lastResort
+    replace_last_resort = catch_last_resort and previous_last_resort is not None
+    if replace_last_resort:
+        logging.lastResort = handler
     try:
         yield
     finally:
+        if replace_last_resort:
+            logging.lastResort = previous_last_resort
         for logger in loggers:
             logger.removeHandler(handler)
         handler.close()
@@ -111,3 +161,69 @@ def unhandled_log(path: Path, names: tuple[str, ...], *, notice: str, console: C
                 style=theme.color(theme.MUTED),
                 markup=False,
             )
+
+
+@contextmanager
+def _runtime_hooks() -> Generator[None]:
+    """Route warnings, unraisable errors, and uncaught thread tracebacks through `logging` instead of stderr."""
+    previous_warning = warnings.showwarning
+    previous_unraisable = sys.unraisablehook
+    previous_thread = threading.excepthook
+    previous_banner = pydantic_ai.BANNER_ENABLED
+
+    def show_warning(
+        message: Warning | str,
+        category: type[Warning],
+        filename: str,
+        lineno: int,
+        file: TextIO | None = None,
+        line: str | None = None,
+    ) -> None:
+        if file is not None:
+            previous_warning(message, category, filename, lineno, file, line)
+            return
+        formatted = warnings.formatwarning(message, category, filename, lineno, line).rstrip()
+        logging.getLogger('py.warnings').warning('%s', formatted)
+
+    def log_unraisable(unraisable: sys.UnraisableHookArgs) -> None:
+        message = unraisable.err_msg or 'Exception ignored in'
+        if unraisable.object is not None:
+            logging.getLogger('pydantic_ai_pax.unraisable').error(
+                '%s: %r', message, unraisable.object, exc_info=unraisable.exc_value
+            )
+        else:
+            logging.getLogger('pydantic_ai_pax.unraisable').error('%s', message, exc_info=unraisable.exc_value)
+
+    def log_thread_exception(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
+        name = args.thread.name if args.thread is not None else '<unknown>'
+        logging.getLogger('pydantic_ai_pax.thread').error('Exception in thread %s', name, exc_info=args.exc_value)
+
+    warnings.showwarning = show_warning
+    sys.unraisablehook = log_unraisable
+    threading.excepthook = log_thread_exception
+    pydantic_ai.BANNER_ENABLED = False
+    try:
+        yield
+    finally:
+        pydantic_ai.BANNER_ENABLED = previous_banner
+        warnings.showwarning = previous_warning
+        sys.unraisablehook = previous_unraisable
+        threading.excepthook = previous_thread
+
+
+@contextmanager
+def runtime_log(path: Path, *, console: Console) -> Generator[None]:
+    """Keep remaining unhandled logs, warnings, unraisable errors, and thread tracebacks off the terminal."""
+    with (
+        unhandled_log(
+            path,
+            ('',),
+            notice='Background warnings or errors were logged',
+            console=console,
+            catch_last_resort=True,
+        ),
+        _runtime_hooks(),
+    ):
+        yield

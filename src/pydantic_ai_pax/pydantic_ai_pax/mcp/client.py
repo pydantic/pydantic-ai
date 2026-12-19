@@ -26,11 +26,14 @@ from pydantic_ai_pax.runtime.processes import bare_program_name, program_executa
 
 __all__ = ['Client', 'SSETransport', 'SignIn', 'StdioTransport', 'StreamableHttpTransport', 'http_client']
 
-# FastMCP logs the OAuth URL and callback server at INFO through its own handler, over the prompt.
-# The browser opening is the signal; an explicit `FASTMCP_LOG_LEVEL` still wins for debugging. (FastMCP sets
-# its logger's level as it's imported, which is why it's imported above: imported later, it would undo this.)
+# FastMCP logs the OAuth URL and callback server at INFO through its own stderr RichHandlers, over the prompt.
+# The browser opening is the signal; an explicit `FASTMCP_LOG_LEVEL` still wins for debugging. (FastMCP configures
+# its logger as it's imported, which is why it's imported above: imported later, it would undo this.)
 if 'FASTMCP_LOG_LEVEL' not in os.environ:  # pragma: no branch
-    logging.getLogger(fastmcp.__name__).setLevel(logging.WARNING)
+    _fastmcp_logger = logging.getLogger(fastmcp.__name__)
+    _fastmcp_logger.setLevel(logging.WARNING)
+    _fastmcp_logger.handlers.clear()
+    _fastmcp_logger.propagate = True
 
 
 def http_client(
