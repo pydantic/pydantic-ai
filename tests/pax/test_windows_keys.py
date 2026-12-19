@@ -1,18 +1,22 @@
-"""Windows menu key decoding and console mode protection in `menu_worker`.
+"""Windows console key decoding in `windows_keys` and dispatch in `menu_worker`.
 
-Not VCR tests: they drive the local Windows key decoder and console-mode helpers with a scripted console and make no
-model or provider request.
+Not VCR tests: they drive the local Windows key decoder and `menu_worker.menu_key` dispatch with a scripted console and
+make no model or provider request.
 """
 
 from __future__ import annotations
 
+import sys
+import types
 from collections import deque
+from collections.abc import Callable
 
 import pytest
 from termflow.tui import MenuBuilder, MenuItem
 from termflow.tui.keys import Key
 
 from pydantic_ai_pax.ui.menus import menu_worker
+from pydantic_ai_pax.ui.menus.windows_keys import read_windows_key
 
 
 class _FakeConsole:
@@ -41,11 +45,26 @@ class _FakeConsole:
         self.sleeps.append(seconds)
         self.now += seconds
 
-    def read(self, *, timeout: float | None = 0.05, escape_timeout: float = 0.02, stopping: bool = False) -> str:
-        return menu_worker.read_windows_key(
+    def read(
+        self,
+        *,
+        timeout: float | None = 0.05,
+        escape_timeout: float = 0.02,
+        stopping: Callable[[], bool] | None = None,
+    ) -> str:
+        if stopping is None:
+            return read_windows_key(
+                timeout=timeout,
+                escape_timeout=escape_timeout,
+                kbhit=self.kbhit,
+                getwch=self.getwch,
+                clock=self.clock,
+                sleep=self.sleep,
+            )
+        return read_windows_key(
             timeout=timeout,
             escape_timeout=escape_timeout,
-            stopping=lambda: stopping,
+            stopping=stopping,
             kbhit=self.kbhit,
             getwch=self.getwch,
             clock=self.clock,
@@ -116,7 +135,7 @@ def test_read_windows_key_respects_timeout_and_stop() -> None:
     assert empty.read(timeout=0.02) == ''
     assert empty.sleeps
 
-    assert _FakeConsole('\x1b[B').read(stopping=True) == 'ctrl-c'
+    assert _FakeConsole('\x1b[B').read(stopping=lambda: True) == 'ctrl-c'
 
     # Stopping while polling for a delayed key returns ctrl-c immediately.
     ticks = 0
@@ -127,17 +146,7 @@ def test_read_windows_key_respects_timeout_and_stop() -> None:
         return ticks >= 2
 
     delayed = _FakeConsole('')
-    assert (
-        menu_worker.read_windows_key(
-            timeout=1.0,
-            stopping=stop_on_second_check,
-            kbhit=delayed.kbhit,
-            getwch=delayed.getwch,
-            clock=delayed.clock,
-            sleep=delayed.sleep,
-        )
-        == 'ctrl-c'
-    )
+    assert delayed.read(timeout=1.0, stopping=stop_on_second_check) == 'ctrl-c'
 
 
 def test_vt_arrow_navigates_termflow_menu_instead_of_exiting() -> None:
@@ -155,45 +164,30 @@ def test_vt_arrow_navigates_termflow_menu_instead_of_exiting() -> None:
     assert not console.kbhit()
 
 
-def test_without_vt_input_clears_and_restores_vt_flag() -> None:
-    vt = menu_worker._ENABLE_VIRTUAL_TERMINAL_INPUT  # pyright: ignore[reportPrivateUsage]
-    calls: list[int] = []
-    with menu_worker._without_vt_input(get_mode=lambda: 0x00F7 | vt, set_mode=calls.append):  # pyright: ignore[reportPrivateUsage]
-        assert calls == [0x00F7]
-    assert calls == [0x00F7, 0x00F7 | vt]
-
-    # When VT input is already off or unavailable, nothing is written.
-    calls.clear()
-    with menu_worker._without_vt_input(get_mode=lambda: 0x00F7, set_mode=calls.append):  # pyright: ignore[reportPrivateUsage]
-        pass
-    with menu_worker._without_vt_input(get_mode=lambda: None, set_mode=calls.append):  # pyright: ignore[reportPrivateUsage]
-        pass
-    assert calls == []
+class _FakeMsvcrt(types.ModuleType):
+    def __init__(self, console: _FakeConsole) -> None:
+        super().__init__('msvcrt')
+        self.kbhit = console.kbhit
+        self.getwch = console.getwch
 
 
-async def test_run_worker_uses_console_mode_only_for_non_inline(monkeypatch: pytest.MonkeyPatch) -> None:
-    events: list[str] = []
-
-    class _Mode:
-        def __enter__(self) -> None:
-            events.append('enter')
-
-        def __exit__(self, *args: object) -> None:
-            events.append('exit')
-
-    monkeypatch.setattr(menu_worker, '_windows_console_mode', _Mode)
-    assert await menu_worker.run_worker(lambda: 'ok', inline=False) == 'ok'
-    assert events == ['enter', 'exit']
-    events.clear()
-    assert await menu_worker.run_worker(lambda: 'ok', inline=True) == 'ok'
-    assert events == []
+def test_menu_key_uses_windows_decoder_on_win32_tty(monkeypatch: pytest.MonkeyPatch) -> None:
+    console = _FakeConsole('\x1b[B')
+    monkeypatch.setattr(menu_worker.sys, 'platform', 'win32')
+    monkeypatch.setattr(menu_worker.sys, 'stdin', types.SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setitem(sys.modules, 'msvcrt', _FakeMsvcrt(console))
+    assert menu_worker.menu_key() == Key.DOWN
+    assert not console.kbhit()
 
 
-async def test_default_read_key_delegates_to_termflow_when_not_windows_tty(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(('platform', 'is_tty'), [('linux', True), ('win32', False)])
+def test_menu_key_delegates_to_termflow_outside_win32_tty(
+    monkeypatch: pytest.MonkeyPatch, platform: str, is_tty: bool
+) -> None:
     def fake_read_key(*, timeout: float) -> str:
         return f'tf:{timeout}'
 
     monkeypatch.setattr(menu_worker, '_termflow_read_key', fake_read_key)
-    monkeypatch.setattr(menu_worker.sys, 'platform', 'linux')
+    monkeypatch.setattr(menu_worker.sys, 'platform', platform)
+    monkeypatch.setattr(menu_worker.sys, 'stdin', types.SimpleNamespace(isatty=lambda: is_tty))
     assert menu_worker.menu_key() == 'tf:0.05'
-    assert await menu_worker.run_worker(lambda: 'ok', inline=False) == 'ok'

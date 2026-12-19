@@ -2,54 +2,25 @@
 
 import asyncio
 import sys
-import time
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import Event
-from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 import anyio
-from termflow.tui.keys import Key, parse_key, read_key as _termflow_read_key
+from termflow.tui.keys import read_key as _termflow_read_key
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.menus.windows_keys import read_windows_key
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.plugins.menus import Dialogs
 
 ResultT = TypeVar('ResultT')
-
-_STD_INPUT_HANDLE = -10
-_ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200
-_ESCAPE_TIMEOUT = 0.02
-_MAX_ESCAPE_TAIL = 32
-_WINDOWS_SCAN_CODES: dict[str, str] = {
-    'H': Key.UP,
-    'P': Key.DOWN,
-    'K': Key.LEFT,
-    'M': Key.RIGHT,
-    'G': Key.HOME,
-    'O': Key.END,
-    'I': Key.PAGE_UP,
-    'Q': Key.PAGE_DOWN,
-    'S': Key.DELETE,
-}
-_EXTRA_ESCAPE_SEQUENCES: dict[str, str] = {
-    '\x1b': Key.ESCAPE,
-    '[1;1A': Key.UP,
-    '[1;1B': Key.DOWN,
-    '[1;1C': Key.RIGHT,
-    '[1;1D': Key.LEFT,
-    '[1;1H': Key.HOME,
-    '[1;1F': Key.END,
-    '[27u': Key.ESCAPE,
-    '[13u': Key.ENTER,
-    '[9u': Key.TAB,
-    '[127u': Key.BACKSPACE,
-}
 
 
 class Hold(Protocol):
@@ -142,149 +113,13 @@ def worker_stopping() -> bool:
     return stop is not None and stop.is_set()
 
 
-def _wait_for_char(
-    *,
-    deadline: float | None,
-    stopping: Callable[[], bool],
-    kbhit: Callable[[], bool],
-    clock: Callable[[], float],
-    sleep: Callable[[float], None],
-) -> Literal['ready', 'timeout', 'stop']:
-    while True:
-        if stopping():
-            return 'stop'
-        if kbhit():
-            return 'ready'
-        if deadline is not None and clock() >= deadline:
-            return 'timeout'
-        sleep(0.01)
-
-
-def _next_escape_char(
-    *,
-    escape_timeout: float,
-    kbhit: Callable[[], bool],
-    getwch: Callable[[], str],
-    clock: Callable[[], float],
-    sleep: Callable[[float], None],
-) -> str:
-    deadline = clock() + escape_timeout
-    while not kbhit():
-        if clock() >= deadline:
-            return ''
-        sleep(0.005)
-    return getwch()
-
-
-def _read_escape_tail(
-    *,
-    escape_timeout: float,
-    kbhit: Callable[[], bool],
-    getwch: Callable[[], str],
-    clock: Callable[[], float],
-    sleep: Callable[[float], None],
-) -> str:
-    first = _next_escape_char(escape_timeout=escape_timeout, kbhit=kbhit, getwch=getwch, clock=clock, sleep=sleep)
-    if not first:
-        return ''
-    tail = first
-    if first == 'O':
-        tail += _next_escape_char(escape_timeout=escape_timeout, kbhit=kbhit, getwch=getwch, clock=clock, sleep=sleep)
-        return tail
-    if first != '[':
-        return tail
-    while len(tail) < _MAX_ESCAPE_TAIL:
-        char = _next_escape_char(escape_timeout=escape_timeout, kbhit=kbhit, getwch=getwch, clock=clock, sleep=sleep)
-        if not char:
-            break
-        tail += char
-        if '@' <= char <= '~':
-            break
-    return tail
-
-
-def read_windows_key(
-    *,
-    timeout: float | None = None,
-    escape_timeout: float = _ESCAPE_TIMEOUT,
-    stopping: Callable[[], bool] = worker_stopping,
-    kbhit: Callable[[], bool],
-    getwch: Callable[[], str],
-    clock: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
-) -> str:
-    r"""Read one Windows console key, decoding both `msvcrt` scan codes and VT escape sequences.
-
-    Termflow's Windows reader only decodes `\x00`/`\xe0` scan codes and returns `Key.ESCAPE` on any
-    `\x1b`. When `ENABLE_VIRTUAL_TERMINAL_INPUT` is left enabled on a Windows console, Down arrives as
-    `\x1b[B`, closing the menu and leaking `[B` into the terminal. Reading any pending escape tail
-    keeps VT navigation working and swallows unknown CSI/SS3 sequences cleanly.
-    """
-    deadline = None if timeout is None else clock() + timeout
-    while True:
-        status = _wait_for_char(deadline=deadline, stopping=stopping, kbhit=kbhit, clock=clock, sleep=sleep)
-        if status == 'stop':
-            return 'ctrl-c'
-        if status == 'timeout':
-            return ''
-        char = getwch()
-        if char in ('\x00', '\xe0'):
-            key = _WINDOWS_SCAN_CODES.get(getwch())
-        elif char == '\x1b':
-            tail = _read_escape_tail(
-                escape_timeout=escape_timeout, kbhit=kbhit, getwch=getwch, clock=clock, sleep=sleep
-            )
-            key = _EXTRA_ESCAPE_SEQUENCES.get(tail) or parse_key(char, tail)
-        else:
-            key = parse_key(char)
-        if key is not None:
-            return key
-
-
-@contextmanager
-def _without_vt_input(*, get_mode: Callable[[], int | None], set_mode: Callable[[int], object]) -> Generator[None]:
-    """Clear `ENABLE_VIRTUAL_TERMINAL_INPUT` while a Windows menu reads keys, restoring it on exit."""
-    mode = get_mode()
-    if mode is None or not (mode & _ENABLE_VIRTUAL_TERMINAL_INPUT):
-        yield
-        return
-    set_mode(mode & ~_ENABLE_VIRTUAL_TERMINAL_INPUT)
-    try:
-        yield
-    finally:
-        set_mode(mode)
-
-
-def _windows_console_mode() -> AbstractContextManager[None]:
-    # Real Win32 console handle lookup is Windows-only; `_without_vt_input` is tested on every platform.
-    if sys.platform == 'win32':  # pragma: no cover
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.windll.kernel32
-        handle = wintypes.HANDLE(kernel32.GetStdHandle(_STD_INPUT_HANDLE))
-
-        def get_mode() -> int | None:
-            mode = wintypes.DWORD(0)
-            return mode.value if kernel32.GetConsoleMode(handle, ctypes.byref(mode)) else None
-
-        def set_mode(value: int) -> None:
-            kernel32.SetConsoleMode(handle, wintypes.DWORD(value))
-
-        return _without_vt_input(get_mode=get_mode, set_mode=set_mode)
-    return nullcontext()
-
-
-def _read_key(*, timeout: float = 0.05) -> str:
-    # Real Windows console input uses `msvcrt`; `read_windows_key` is tested on every platform.
-    if sys.platform == 'win32' and sys.stdin.isatty():  # pragma: no cover
+def read_key(*, timeout: float = 0.05) -> str:
+    """Read one terminal key, decoding VT escape sequences alongside scan codes on Windows consoles."""
+    if sys.platform == 'win32' and sys.stdin.isatty():
         import msvcrt
 
-        return read_windows_key(timeout=timeout, kbhit=msvcrt.kbhit, getwch=msvcrt.getwch)
+        return read_windows_key(timeout=timeout, stopping=worker_stopping, kbhit=msvcrt.kbhit, getwch=msvcrt.getwch)
     return _termflow_read_key(timeout=timeout)
-
-
-read_key: Callable[..., str] = _read_key
 
 
 def menu_key() -> str:
@@ -308,7 +143,6 @@ async def run_worker(operation: Callable[[], ResultT], *, inline: bool = False) 
     try:
         with (
             _HOLD.get()(leave_screen=not inline),
-            nullcontext() if inline else _windows_console_mode(),
             telemetry.span('menu {menu}', menu=telemetry.operation_name(operation)) as span,
         ):
             task = asyncio.create_task(asyncio.to_thread(operation))
