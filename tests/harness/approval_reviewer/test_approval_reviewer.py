@@ -257,6 +257,7 @@ class TestConfiguration:
             tools=['danger'],
             include_conversation=True,
             conversation_window=100,
+            on_uncertain='approve',
             timeout=2.5,
             id='gate',
         )
@@ -264,6 +265,7 @@ class TestConfiguration:
         assert reviewer.tools == ['danger']
         assert reviewer.include_conversation is True
         assert reviewer.conversation_window == 100
+        assert reviewer.on_uncertain == 'approve'
         assert reviewer.timeout == 2.5
         assert reviewer.id == 'gate'
 
@@ -278,6 +280,7 @@ class TestConfiguration:
             'tools',
             'include_conversation',
             'conversation_window',
+            'on_uncertain',
             'timeout',
             'id',
             'description',
@@ -333,6 +336,32 @@ class TestDecisions:
         assert [call.tool_call_id for call in result.output.approvals] == ['call-1']
         assert ran == []
         assert [(r.decision, r.answer) for r in reviews] == [('ask', answer)]
+
+    @pytest.mark.parametrize(
+        ('model', 'answer', 'decision'),
+        [
+            (_reviewer_model('yes'), 'yes', 'ask'),
+            (_reviewer_model('no'), 'no', 'approve'),
+            (_reviewer_model('unsure'), 'unsure', 'approve'),
+            (_error_model(), None, 'approve'),
+        ],
+        ids=['yes-asks', 'no-approves', 'unsure-approves', 'error-approves'],
+    )
+    async def test_on_uncertain_approve_only_asks_on_yes(
+        self, model: FunctionModel, answer: str | None, decision: str
+    ) -> None:
+        ran: list[str] = []
+        reviews: list[ApprovalReview] = []
+        reviewer = _reviewer(model, on_uncertain='approve', on_review=reviews.append)
+        agent = _agent(reviewer, outer=_outer_model(_danger()), ran=ran)
+        result = await agent.run('go')
+        assert [(r.decision, r.answer) for r in reviews] == [(decision, answer)]
+        if decision == 'approve':
+            assert result.output == 'done'
+            assert ran == ['danger:1']
+        else:
+            assert isinstance(result.output, DeferredToolRequests)
+            assert ran == []
 
     async def test_the_person_decides_a_call_the_reviewer_left_and_is_not_second_guessed(self) -> None:
         ran: list[str] = []

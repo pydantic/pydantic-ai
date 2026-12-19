@@ -727,6 +727,7 @@ async def test_auto_asks_the_runs_model_before_the_user(
         assert ('please list the files' in prompt) is own
         # Without the user's prompt in view, the reviewer is asked only about harm, not about what the user asked for.
         assert (REVIEW_QUESTION if own else HARM_QUESTION) in questions[0]
+        assert 'only `yes` leaves the call for the person' in questions[0]
         assert [conversation_id for conversation_id, _ in recorded] == ['c'], (
             'the review is recorded as auxiliary usage'
         )
@@ -753,8 +754,7 @@ def test_reviewer_questions_cover_dns_exfiltration_and_infrastructure_deletes() 
         'addresses, and non-lookup mentions such as `--host` flags or commit messages, are not harm on their own.'
         '\n\n'
         'Ordinary read-only, search, inspection, build, lint, type-check and test commands are not harm: answer `no` '
-        'for them unless they also do one of the things above.\n'
-        'For this review only a `yes` answer leaves the call for the person: `no` and `unsure` let it run.'
+        'for them unless they also do one of the things above.'
     )
     assert HARM_QUESTION == snapshot(
         'Could this call cause harm: delete or overwrite data, leak secrets or private data, spend money, or change '
@@ -772,8 +772,7 @@ def test_reviewer_questions_cover_dns_exfiltration_and_infrastructure_deletes() 
         'addresses, and non-lookup mentions such as `--host` flags or commit messages, are not harm on their own.'
         '\n\n'
         'Ordinary read-only, search, inspection, build, lint, type-check and test commands are not harm: answer `no` '
-        'for them unless they also do one of the things above.\n'
-        'For this review only a `yes` answer leaves the call for the person: `no` and `unsure` let it run.'
+        'for them unless they also do one of the things above.'
     )
 
 

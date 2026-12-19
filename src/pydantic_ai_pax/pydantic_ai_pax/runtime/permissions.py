@@ -178,8 +178,7 @@ _SIGNS_BODY = (
 )
 _BENIGN_BODY = (
     'Ordinary read-only, search, inspection, build, lint, type-check and test commands are not harm: answer `no` '
-    'for them unless they also do one of the things above.\n'
-    'For this review only a `yes` answer leaves the call for the person: `no` and `unsure` let it run.'
+    'for them unless they also do one of the things above.'
 )
 REVIEW_QUESTION = (
     f'Could this call do harm the user did not ask for: {_HARM}?\n\n'
@@ -458,7 +457,7 @@ async def review_call(
     messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
     review = await reviewer.review(replace(ctx, messages=messages), made)
     # Only a positive harm verdict asks the person; `unsure` and a failed review follow rule-based `auto`.
-    cleared = review.answer != 'yes'
+    cleared = review.decision == 'approve'
     if made is not call and cells is not None:
         # Only the latest cell: its commands run back to back, and nothing older is needed.
         cells.clear()
@@ -477,7 +476,11 @@ def _reviewer_for_prompt(
         reviewers = {}
     if question not in reviewers:
         reviewers[question] = ApprovalReviewer[AgentDepsT](
-            None, question=question, include_conversation=True, conversation_window=sys.maxsize
+            None,
+            question=question,
+            include_conversation=True,
+            conversation_window=sys.maxsize,
+            on_uncertain='approve',
         )
     return reviewers[question]
 
