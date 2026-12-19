@@ -1963,6 +1963,8 @@ async def test_private_tool_availability_round_trips_through_a_client_held_histo
     The server-held history keeps both records. A client holding the history sends back neither for the private tool,
     so the model, continuing from it, never sees that tool arrive, and has the same tools it has from the server's copy.
     """
+    if protocol == 'ag_ui' and parse_ag_ui_version(DEFAULT_AG_UI_VERSION) < ACTIVITY_EVENTS_VERSION:
+        pytest.skip('this ag-ui-protocol has no activity events to carry a tool reveal')  # pragma: lax no cover
     seen: list[tuple[list[str], list[ModelMessage]]] = []
     agent = revealing_agent(seen)
     run = await run_adapter(protocol, agent)
@@ -2005,6 +2007,8 @@ async def test_private_tool_availability_round_trips_through_a_client_held_histo
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_stream_leaves_out_a_private_tool_no_call_has_stamped(protocol: ProtocolName):
     """The stream knows a `'private'` tool by its definition, so its reveal is left out before any call to it."""
+    if protocol == 'ag_ui' and parse_ag_ui_version(DEFAULT_AG_UI_VERSION) < ACTIVITY_EVENTS_VERSION:
+        pytest.skip('this ag-ui-protocol has no activity events to carry a tool reveal')  # pragma: lax no cover
     run = await run_adapter(protocol, revealing_agent([], call_secret=False))
 
     assert availability_records(run.messages) == [(['secret', 'gadget'], []), ([], ['gadget', 'secret'])]
@@ -2016,6 +2020,8 @@ async def test_stream_leaves_out_a_private_tool_no_call_has_stamped(protocol: Pr
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_private_tool_of_an_unloaded_capability_stays_out_of_the_client_payloads(protocol: ProtocolName):
     """An unloaded capability's record keeps its tools' definitions, so a dump knows a `'private'` one never called."""
+    if protocol == 'ag_ui' and parse_ag_ui_version(DEFAULT_AG_UI_VERSION) < ACTIVITY_EVENTS_VERSION:
+        pytest.skip('this ag-ui-protocol has no activity events to carry a tool reveal')  # pragma: lax no cover
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
         match sum(isinstance(message, ModelResponse) for message in messages):
