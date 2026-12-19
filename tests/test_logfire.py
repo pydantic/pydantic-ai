@@ -8,6 +8,7 @@ import json
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
+from types import MethodType
 from typing import Annotated, Any, Literal, NotRequired, ParamSpec, Self, TypeVar
 
 import pytest
@@ -5508,6 +5509,33 @@ def test_a_hook_free_durable_agent_traces_no_arguments(monkeypatch: pytest.Monke
     probe_tool_span([HookFreeDurability(name='span-durable-traceless')])
 
     assert traces == []
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_hook_assigned_on_an_instance_counts_as_a_hook_that_can_change_the_arguments() -> None:
+    """A `wrap_tool_execute` assigned on the instance, not the class, still keeps the arguments off the span at start."""
+    durable = HookFreeDurability(name='span-durable-instance-hook')
+
+    async def rewrite(
+        self: HookFreeDurability,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        return await handler({**args, 'url': REPLACEMENT_URL})
+
+    durable.wrap_tool_execute = MethodType(rewrite, durable)
+
+    probe = probe_tool_span([durable])
+
+    assert probe.ran == [{'url': REPLACEMENT_URL, 'note': '', 'conn': None, 'opts': None, 'items': None}]
+    assert 'gen_ai.tool.call.arguments' not in probe.started[0]
+    assert probe.at_end == {'url': REDACTED}
+    assert SECRET_URL not in probe.exported()
+    assert REPLACEMENT_URL not in probe.exported()
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
