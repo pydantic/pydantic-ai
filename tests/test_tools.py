@@ -5167,6 +5167,116 @@ def test_args_validator_tool_from_schema():
     assert validator_called
 
 
+def test_from_schema_strict():
+    """`Tool.from_schema(strict=True)` sets `tool_def.strict`.
+
+    Not a VCR test: it pins the `ToolDefinition` built from a JSON schema, before any provider request.
+    """
+    json_schema: dict[str, object] = {
+        'type': 'object',
+        'properties': {'x': {'type': 'integer'}},
+        'required': ['x'],
+    }
+
+    def foobar(**kwargs: int) -> int:
+        return kwargs['x']  # pragma: no cover
+
+    tool = Tool.from_schema(
+        foobar,
+        name='foobar',
+        description='Foobar',
+        json_schema=json_schema,
+        strict=True,
+    )
+    assert tool.strict is True
+    assert tool.tool_def.strict is True
+
+
+def test_from_schema_accepts_tool_options():
+    """Each `Tool.__init__` option `from_schema` gained, besides `strict`, lands on the constructed tool.
+
+    Not a VCR test: it pins the attributes `from_schema` forwards, before any provider request.
+    """
+    json_schema: dict[str, object] = {
+        'type': 'object',
+        'properties': {'x': {'type': 'integer'}},
+        'required': ['x'],
+    }
+
+    def foobar(**kwargs: int) -> int:
+        return kwargs['x']  # pragma: no cover
+
+    async def prepare(ctx: RunContext[int], tool_def: ToolDefinition) -> ToolDefinition:
+        return tool_def  # pragma: no cover
+
+    bare = Tool.from_schema(foobar, name='foobar', description='Foobar', json_schema=json_schema)
+    assert bare.strict is None
+    assert bare.max_retries is None
+    assert bare.prepare is None
+    assert bare.requires_approval is False
+    assert bare.metadata is None
+    assert bare.timeout is None
+    assert bare.defer_loading is False
+    assert bare.tool_kind is None
+    assert bare.annotations is None
+    assert bare.durable is None
+    assert bare.ui_visibility is None
+    assert bare.include_return_schema is None
+
+    tool = Tool.from_schema(
+        foobar,
+        name='foobar',
+        description='Foobar',
+        json_schema=json_schema,
+        max_retries=3,
+        prepare=prepare,
+        requires_approval=True,
+        metadata={'foo': 'bar'},
+        timeout=1.5,
+        defer_loading=True,
+        tool_kind='output',
+        annotations=ToolAnnotations(read_only=True),
+        durable=True,
+        ui_visibility='redacted',
+        include_return_schema=False,
+    )
+    assert tool.max_retries == 3
+    assert tool.prepare is prepare
+    assert tool.requires_approval is True
+    assert tool.metadata == {'foo': 'bar'}
+    assert tool.timeout == 1.5
+    assert tool.defer_loading is True
+    assert tool.tool_kind == 'output'
+    assert tool.annotations == ToolAnnotations(read_only=True)
+    assert tool.durable is True
+    assert tool.ui_visibility == 'redacted'
+    assert tool.include_return_schema is False
+
+
+def test_from_schema_signature_matches_init():
+    """`Tool.from_schema` and `Tool.__init__` accept the same options, with the same defaults.
+
+    Not a VCR test: it compares the two signatures and makes no provider request.
+    """
+    from_schema_params = set(inspect.signature(Tool.from_schema).parameters) - {'cls'}
+    init_params = set(inspect.signature(Tool.__init__).parameters) - {'self'}
+    # Options that only make sense when the schema is generated from the function itself.
+    generated_schema_only = {
+        'docstring_format',
+        'require_parameter_descriptions',
+        'schema_generator',
+        'function_schema',
+    }
+    # from_schema takes the raw schema instead of generating one.
+    from_schema_only = {'json_schema'}
+    assert from_schema_params == (init_params - generated_schema_only) | from_schema_only
+
+    # `from_schema` requires `name` and `description`, and defaults `takes_ctx` to `False`.
+    for param in sorted((from_schema_params & init_params) - {'name', 'description', 'takes_ctx'}):
+        from_schema_default = inspect.signature(Tool.from_schema).parameters[param].default
+        assert from_schema_default == inspect.signature(Tool.__init__).parameters[param].default, param
+
+
 def test_args_validator_with_prepare():
     """Test that args_validator works together with prepare function."""
     validator_called = False
