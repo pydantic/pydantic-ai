@@ -198,8 +198,8 @@ A library you lower yourself, such as `Skills('vendor').with_authority('none')`,
 ## Skills from the user's files
 
 A skill whose `SKILL.md` is at `'user'` authority, such as one in the user's own
-workspace (`LocalWorkspace(..., authority='user')` or a `path_authority` entry of
-`'user'`), works without the model calling `list_skills` first. It still stays
+workspace (`LocalWorkspace(..., authority='user')` or an `authority` mapping entry
+of `'user'`), works without the model calling `list_skills` first. It still stays
 out of the catalog, the instructions and every tool definition, but:
 
 - Each such skill is listed in the conversation: its name, description and

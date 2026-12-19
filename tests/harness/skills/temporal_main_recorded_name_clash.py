@@ -57,7 +57,9 @@ main_recorded_name_clash_agent = Agent(
     name='skills_main_recorded_name_clash',
     deps_type=type(None),
     capabilities=[
-        LocalWorkspace[None](NAME_CLASH_WORK, authority={str(NAME_CLASH_WORK / 'user_skills'): 'user'}),
+        LocalWorkspace[None](
+            NAME_CLASH_WORK, authority={'.': 'operator', str(NAME_CLASH_WORK / 'user_skills'): 'user'}
+        ),
         Skills[None](['user_skills', 'operator_skills'], duplicate_names='keep_first'),
         TemporalDurability[None](
             activity_config=ActivityConfig(

@@ -1152,7 +1152,7 @@ class TestNameClashAuthority:
         _clashing(tmp_path, {'mine': 'user'})
         durability = _PatchAnswering(patched=not recorded_before)
         skills = Skills(['mine', 'team'], duplicate_names='keep_first')
-        workspace = LocalWorkspace(tmp_path, authority={'mine': 'user'})
+        workspace = LocalWorkspace(tmp_path, authority={'.': 'operator', 'mine': 'user'})
         agent = Agent(TestModel(call_tools=[]), name='skills', capabilities=[skills, workspace, durability])
 
         with pytest.warns(UserWarning) as caught:

@@ -669,7 +669,7 @@ Definitions are read at the start of every run from the run's [workspace](https:
 
 A definition file at `'none'` [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) in the workspace it's read from, such as one in a repository the operator doesn't control, is not loaded, and the run warns naming it: nobody on the application's side wrote it. It's left out before names are compared, so it can't shadow a definition of the same name. Read the folders from a workspace the operator controls with `workspace=` instead.
 
-A definition file at `'user'` authority, such as one in the user's own workspace (`LocalWorkspace(..., authority='user')` or a `path_authority` entry of `'user'`), is loaded, but none of its text goes in the application's voice:
+A definition file at `'user'` authority, such as one in the user's own workspace (`LocalWorkspace(..., authority='user')` or an `authority` mapping entry of `'user'`), is loaded, but none of its text goes in the application's voice:
 
 - Its name and description are listed in the parent's conversation as framed data on the user channel attributed to the user's file, rather than in the parent's instructions. The instructions' listing points at them instead.
 - Its body goes in the sub-agent's own conversation, framed the same way, rather than in the sub-agent's instructions. In a delegated run it follows the task, which arrives as the delegating agent's message; when the request holds a user prompt, it comes before that prompt.
