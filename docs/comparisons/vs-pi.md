@@ -17,11 +17,11 @@ Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/
 | Harnesses | Pi itself; extend it or embed it | Built-in [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) and [`Researcher`](https://pydantic.dev/docs/ai/harness/researcher/), or compose your own |
 | Observability | Telemetry contract, no exporter | [OpenTelemetry](../logfire.md#using-opentelemetry), including [Pydantic Logfire](https://pydantic.dev/logfire) |
 | Enterprise support | None documented | [For the framework itself](../enterprise-support.md), no platform required |
-| Durable execution | No | [Ten integrations](../durable_execution/overview.md) |
+| Durable execution | Yes (experimental): [`pi-durable`](https://github.com/earendil-works/pi/tree/main/packages/durable) | [Ten integrations](../durable_execution/overview.md) |
 | Interfaces | CLI | [Pax](../harness/pax.md) coding terminal (`pax --agent` runs yours), [legacy CLI](../cli.md) (`clai`), [web chat](../web.md), [AG-UI](../ui/ag-ui.md), [Vercel AI](../ui/vercel-ai.md), [ACP](https://pydantic.dev/docs/ai/harness/acp/) (experimental), [GitHub Agentic Workflows](https://pydantic.dev/docs/ai/harness/gh-aw/) |
 | Realtime voice | No | [Realtime](../realtime/overview.md) |
 | Evals | No | [Pydantic Evals](../evals.md) |
-| Image generation | No | [Image Generation](../image-generation.md) |
+| Image generation | Yes, in [`codemode`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/codemode.md#generate-images) | [Image Generation](../image-generation.md) |
 
 ## Features
 
@@ -33,7 +33,7 @@ Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/
 | Memory | No | [Memory](https://pydantic.dev/docs/ai/harness/memory/) |
 | Compaction | Yes | [Compaction](../capabilities/compaction.md) |
 | Guardrails | Yes (`tool_call` hook) | [Guardrails](https://pydantic.dev/docs/ai/harness/guardrails/) |
-| Code sandboxes | No | [Your machine, SSH and 11 sandboxes](../workspace.md#supported-workspaces), with per-path [authority](../workspace-custom.md#path-authority) |
+| Code sandboxes | No | [Your machine, SSH and 13 sandboxes](../workspace.md#supported-workspaces), with per-path [authority](../workspace-custom.md#path-authority) |
 | Browser use | No | [Web & research](https://pydantic.dev/docs/ai/harness/#web--research), and [computer use](../harness/computer-use.md) on a desktop in 11 sandboxes |
 
 ## FAQ
@@ -53,3 +53,5 @@ built from the pieces `Coder` puts together.
 
 - [Pi coding agent documentation](https://github.com/earendil-works/pi/tree/main/packages/coding-agent)
 - [Pi packages](https://github.com/earendil-works/pi/tree/main/packages)
+- [`pi-durable` README](https://github.com/earendil-works/pi/tree/main/packages/durable)
+- [Pi codemode: generate images](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/codemode.md#generate-images)
