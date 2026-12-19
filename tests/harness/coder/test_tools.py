@@ -1041,15 +1041,15 @@ Available sub-agents:
         assert "if any, are already in your context; don't search for them." in text
         assert 'loaded as instructions' not in text
 
-    async def test_a_change_of_authority_between_runs_appends_the_note_instead_of_rewriting_the_instructions(
-        self, tmp_path: Path
-    ) -> None:
+    async def test_a_change_of_authority_between_runs_changes_only_the_note(self, tmp_path: Path) -> None:
         """One conversation, stored as JSON between runs, at `'operator'`, then `'user'` (as after Pax's `/trust` is
         withdrawn), then `'operator'` with a `'none'` zone (as `pin_accepted_files` adds), then plain `'operator'`.
 
-        The instructions are stated once, and each change of the note is appended to the history: the note, the
-        qualified note, and then its withdrawal. The first run's instructions are the guidance as `Coder` sent it
-        before the note existed, with nothing added.
+        Each run gets the note its authority calls for, the qualified one with the zone and none at plain
+        `'operator'`, and `Coder`'s guidance stays the same throughout. The instructions can still be stated again
+        when the authority changes: below `'operator'`, the working directory `Shell` and `FileSystem` announce leaves
+        them for the conversation. The first run's instructions are the guidance as `Coder` sent it before the note
+        existed, with nothing added.
         """
         backend = LocalWorkspaceBackend(tmp_path)
         workspaces: list[Workspace] = [
@@ -1060,35 +1060,35 @@ Available sub-agents:
             ),
             AuthorityWorkspace(Workspace(backend), authority='operator'),
         ]
-        agent = Agent(TestModel(call_tools=[]), capabilities=[Coder()])
+        model = TestModel(call_tools=[])
+        agent = Agent(model, capabilities=[Coder()])
+        guidance, _ = coder_instructions(autonomy='high', repo_context=RepoContext(walk_up='repo_root'))
         stored = b'[]'
+        notes: list[list[str]] = []
         for workspace in workspaces:
             result = await agent.run(
                 'go', workspace=workspace, message_history=ModelMessagesTypeAdapter.validate_json(stored)
             )
             stored = ModelMessagesTypeAdapter.dump_json(result.all_messages())
-        messages = ModelMessagesTypeAdapter.validate_json(stored)
-        assert len(_instruction_records(messages, InstructionBaselinePart)) == 1
-        assert [
-            (str(part.id), part.content)
-            for part in _instruction_records(messages, InstructionDeltaPart)
-            if isinstance(part, InstructionDeltaPart) and str(part.id).startswith('capability:coder_instructions')
-        ] == [
-            (
-                'capability:coder_instructions:instruction_files',
+            assert model.last_model_request_parameters is not None
+            parts = model.last_model_request_parameters.instruction_parts or []
+            assert any(guidance.rstrip('\n') in part.content for part in parts)
+            notes.append([part.content for part in parts if part.name == 'instruction_files'])
+        assert notes == [
+            [],
+            [
                 "At this workspace's authority, instruction files (AGENTS.md, CLAUDE.md), including a subdirectory's, "
                 "aren't loaded as instructions, so they aren't in your context as instructions, "
-                'whatever the guidance above says.',
-            ),
-            (
-                'capability:coder_instructions:instruction_files',
+                'whatever the guidance above says.'
+            ],
+            [
                 'Per-path authority in this workspace can keep instruction files (AGENTS.md, CLAUDE.md), including a '
                 "subdirectory's, from being loaded as instructions; only those that were loaded are in your context "
-                'as instructions.',
-            ),
-            ('capability:coder_instructions:instruction_files', None),
+                'as instructions.'
+            ],
+            [],
         ]
-        guidance, _ = coder_instructions(autonomy='high', repo_context=RepoContext(walk_up='repo_root'))
+        messages = ModelMessagesTypeAdapter.validate_json(stored)
         first = messages[0]
         assert isinstance(first, ModelRequest)
         first_instructions = first.instructions
