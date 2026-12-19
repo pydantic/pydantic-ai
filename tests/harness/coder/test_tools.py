@@ -151,11 +151,12 @@ class _ToolLog(AbstractCapability[object]):
 
 
 def _prompt(messages: list[ModelMessage]) -> str:
-    """The task or prompt the run was started with, past the working directory a workspace below `'operator'` states.
+    """The task or prompt the run was started with, past what a workspace below `'operator'` states as data.
 
-    `AnnounceWorkingDirectory` states it as data in the first request then, after the prompt.
+    `AnnounceWorkingDirectory` states the working directory in a `<pyai:...>` frame in the first request then, after
+    the prompt.
     """
-    return [text for text in sent_texts(messages[:1]) if 'The working directory is' not in text][-1]
+    return next(text for text in reversed(sent_texts(messages[:1])) if not text.lstrip().startswith('<pyai:'))
 
 
 def _finish_or_delegate(seen: dict[str, str], messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -972,6 +973,7 @@ Available sub-agents:
         agent = Agent(FunctionModel(stream_function=stream), capabilities=[Coder()])
         result = await agent.run('Delegate it', workspace=workspace)
         assert result.output == 'done'
+        assert set(seen) == {'Delegate it', 'Run it'}
         for prompt in ('Delegate it', 'Run it'):
             assert _NOT_LOADED in seen[prompt]
 
@@ -1041,15 +1043,14 @@ Available sub-agents:
         assert "if any, are already in your context; don't search for them." in text
         assert 'loaded as instructions' not in text
 
-    async def test_a_change_of_authority_between_runs_changes_only_the_note(self, tmp_path: Path) -> None:
+    async def test_a_change_of_authority_between_runs_appends_the_note(self, tmp_path: Path) -> None:
         """One conversation, stored as JSON between runs, at `'operator'`, then `'user'` (as after Pax's `/trust` is
         withdrawn), then `'operator'` with a `'none'` zone (as `pin_accepted_files` adds), then plain `'operator'`.
 
-        Each run gets the note its authority calls for, the qualified one with the zone and none at plain
-        `'operator'`, and `Coder`'s guidance stays the same throughout. The instructions can still be stated again
-        when the authority changes: below `'operator'`, the working directory `Shell` and `FileSystem` announce leaves
-        them for the conversation. The first run's instructions are the guidance as `Coder` sent it before the note
-        existed, with nothing added.
+        Each change of the note is appended to the history: the note, the qualified note, and then its withdrawal.
+        The instructions themselves are stated again when the authority crosses `'operator'`, as the working
+        directory `Shell` and `FileSystem` announce moves between them and the conversation (#18719). The first run's
+        instructions are the guidance as `Coder` sent it before the note existed, with nothing added.
         """
         backend = LocalWorkspaceBackend(tmp_path)
         workspaces: list[Workspace] = [
@@ -1060,35 +1061,34 @@ Available sub-agents:
             ),
             AuthorityWorkspace(Workspace(backend), authority='operator'),
         ]
-        model = TestModel(call_tools=[])
-        agent = Agent(model, capabilities=[Coder()])
-        guidance, _ = coder_instructions(autonomy='high', repo_context=RepoContext(walk_up='repo_root'))
+        agent = Agent(TestModel(call_tools=[]), capabilities=[Coder()])
         stored = b'[]'
-        notes: list[list[str]] = []
         for workspace in workspaces:
             result = await agent.run(
                 'go', workspace=workspace, message_history=ModelMessagesTypeAdapter.validate_json(stored)
             )
             stored = ModelMessagesTypeAdapter.dump_json(result.all_messages())
-            assert model.last_model_request_parameters is not None
-            parts = model.last_model_request_parameters.instruction_parts or []
-            assert any(guidance.rstrip('\n') in part.content for part in parts)
-            notes.append([part.content for part in parts if part.name == 'instruction_files'])
-        assert notes == [
-            [],
-            [
+        messages = ModelMessagesTypeAdapter.validate_json(stored)
+        assert [
+            (str(part.id), part.content)
+            for part in _instruction_records(messages, InstructionDeltaPart)
+            if isinstance(part, InstructionDeltaPart) and str(part.id).startswith('capability:coder_instructions')
+        ] == [
+            (
+                'capability:coder_instructions:instruction_files',
                 "At this workspace's authority, instruction files (AGENTS.md, CLAUDE.md), including a subdirectory's, "
                 "aren't loaded as instructions, so they aren't in your context as instructions, "
-                'whatever the guidance above says.'
-            ],
-            [
+                'whatever the guidance above says.',
+            ),
+            (
+                'capability:coder_instructions:instruction_files',
                 'Per-path authority in this workspace can keep instruction files (AGENTS.md, CLAUDE.md), including a '
                 "subdirectory's, from being loaded as instructions; only those that were loaded are in your context "
-                'as instructions.'
-            ],
-            [],
+                'as instructions.',
+            ),
+            ('capability:coder_instructions:instruction_files', None),
         ]
-        messages = ModelMessagesTypeAdapter.validate_json(stored)
+        guidance, _ = coder_instructions(autonomy='high', repo_context=RepoContext(walk_up='repo_root'))
         first = messages[0]
         assert isinstance(first, ModelRequest)
         first_instructions = first.instructions
