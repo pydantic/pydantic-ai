@@ -223,7 +223,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             # A cancellation, the error a durable engine suspends the container with (an `on_activate` that
             # waits durably on Absurd or pgtask), or the one it fails a diverged replay with passes through
             # unchanged: turning it into a failed load would let the task run on past a wait it never recorded.
-            if not isinstance(error, Exception) or isinstance(error, engine_errors | _GatedInSession):
+            if not isinstance(error, Exception) or isinstance(error, (*engine_errors, _GatedInSession)):
                 raise
             if rollback_errors:
                 error = ExceptionGroup(
