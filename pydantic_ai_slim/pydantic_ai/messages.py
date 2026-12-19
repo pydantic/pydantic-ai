@@ -5790,6 +5790,46 @@ class CapabilityPartRendering:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+@dataclass(repr=False, frozen=True, kw_only=True)
+class CompactionSurvival:
+    """How a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] survives compaction: the policy its class declared, stored on each part.
+
+    A kind declares it with one class keyword, `compaction_survival=CompactionSurvival(...)`, and each part of the kind
+    stores that same object as its [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival].
+
+    ```python {test="skip" lint="skip"}
+    @dataclass(kw_only=True)
+    class HandoffNotePart(
+        DataCapabilityPart[str],
+        namespace='handoff',
+        tag='handoff_note',
+        compaction_survival=CompactionSurvival(keep_latest_by=('agent_id',)),
+    ):
+        agent_id: str
+    ```
+
+    A part gets its class's policy when code creates it, and keeps the one it was stored with when it's loaded, so a
+    history loaded by a process that doesn't import the part's kind still keeps the part across compaction. A part
+    stored without a policy, such as before its kind declared one, is loaded without one.
+    """
+
+    keep_latest_by: tuple[str, ...]
+    """The names of the part's typed fields that key its latest part.
+
+    After any compaction, Pydantic AI adds the latest part of the kind for each combination of these fields' values
+    again if the compaction dropped it, where it records the capability loads it dropped. An empty tuple keeps the
+    single latest part of the kind.
+    """
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+_CompactionSurvivalField = Annotated[
+    CompactionSurvival | None, pydantic.Field(exclude_if=lambda compaction_survival: compaction_survival is None)
+]
+"""A part's `compaction_survival`, left out when serialized if it's `None`, so such parts serialize as before."""
+
+
 _CONVERSATION_SUMMARY_RENDERING: Final = CapabilityPartRendering(
     voice='data',
     tag=CONVERSATION_SUMMARY_TAG,
@@ -5880,6 +5920,13 @@ class CapabilityPart:
     class name in snake_case, without a `Part` suffix), which make up its
     [`kind`][pydantic_ai.messages.CapabilityPart.kind], `namespace.name`.
 
+    Every kind also takes `compaction_survival`, a [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival]
+    whose `keep_latest_by` names the typed fields (strings or integers, or `None`) that key the parts of the kind that
+    must survive compaction: after any compaction, the latest part for each combination of their values is added again
+    if the compaction dropped it. Pass `keep_latest_by=()` to keep only the single latest part of the kind. Subclasses
+    inherit it, and each part created from then on stores it as its
+    [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival].
+
     Only the content, a data kind's note and its declared attributes reach the model. Everything else, including
     typed fields that aren't attributes, is for your code.
     """
@@ -5916,6 +5963,11 @@ class CapabilityPart:
     rendering: CapabilityPartRendering = field(default_factory=CapabilityPartRendering)
     """How the part is rendered, taken from its class when it's created and stored with it."""
 
+    compaction_survival: _CompactionSurvivalField = None
+    """How the part survives compaction, taken from its class when code creates it and stored with it; `None` for a kind
+    that declares no policy, and for a part loaded from history that was stored without one, whose parts a compaction
+    can drop like any other."""
+
     kind: str = ''
     """The part's kind, `namespace.name`, injected as the default on registered subclasses."""
 
@@ -5930,6 +5982,9 @@ class CapabilityPart:
 
     _class_rendering: ClassVar[CapabilityPartRendering | None] = None
     """The rendering facts this class declares, which new instances store."""
+
+    _class_compaction_survival: ClassVar[CompactionSurvival | None] = None
+    """The survival policy this class declares, which new instances store."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -5957,9 +6012,25 @@ class CapabilityPart:
             _check_instruction_kind_tag(owner, self.kind)
         self._check_voice(owner)
         for name in self.rendering.attributes:
-            value = self._attribute_value(name)
-            if value is not None and (not isinstance(value, str | int) or isinstance(value, bool)):
+            if not _is_key_value(self._attribute_value(name)):
                 raise UserError(f'{owner} renders `{name}` as an attribute, so it must be a string or an integer.')
+        self._check_compaction_survival(owner)
+
+    def _check_compaction_survival(self, owner: str) -> None:
+        """Raise unless the part can be kept across compaction as its `compaction_survival` says."""
+        if self.compaction_survival is None:
+            return
+        if self.scope == 'request':
+            raise UserError(f"{owner} keeps its latest part across compaction, so it can't have `scope='request'`.")
+        for name in self.compaction_survival.keep_latest_by:
+            if not _is_key_value(self._attribute_value(name)):
+                raise UserError(f'{owner} keeps its latest part per `{name}`, so it must be a string or an integer.')
+
+    def _compaction_survival_key(self) -> tuple[str, tuple[object, ...]] | None:
+        """The kind and the values of the `keep_latest_by` fields that key this part, or `None` without a policy."""
+        if self.compaction_survival is None:
+            return None
+        return self.kind, tuple(self._attribute_value(name) for name in self.compaction_survival.keep_latest_by)
 
     def _check_voice(self, owner: str) -> None:
         """Raise unless the content and scope fit the part's voice, and lower an instruction's source to its text's.
@@ -5992,6 +6063,7 @@ class CapabilityPart:
         attributes: Sequence[str] | None = None,
         note: str | None = None,
         attribution_only: bool | None = None,
+        compaction_survival: CompactionSurvival | None = None,
         _register: bool = True,
         **kwargs: Any,
     ) -> None:
@@ -6007,16 +6079,18 @@ class CapabilityPart:
         # `@dataclass(slots=True)` recreates the class, re-invoking registration without the original class
         # arguments; the copied class body carries the original registration.
         recreated = cls.__dict__.get('_registered_kind') is not None and all(
-            arg is None for arg in (namespace, name, tag, attributes, note, attribution_only)
+            arg is None for arg in (namespace, name, tag, attributes, note, attribution_only, compaction_survival)
         )
         if recreated:
             part_kind = cls.__dict__['_registered_kind']
             rendering = cls.__dict__['_class_rendering']
+            compaction_survival = cls.__dict__['_class_compaction_survival']
         else:
             part_kind = _capability_part_kind(cls, namespace, name)
             rendering = _class_rendering(
                 cls, tag=tag, attributes=attributes, note=note, attribution_only=attribution_only
             )
+            compaction_survival = _class_compaction_survival(cls, compaction_survival=compaction_survival)
         existing = CAPABILITY_PART_TYPES.get(part_kind)
         if existing is not None and not recreated and not _is_redefinition(existing, cls):
             raise UserError(
@@ -6035,7 +6109,12 @@ class CapabilityPart:
             CAPABILITY_PART_TYPES[part_kind] = cls
         cls._registered_kind = part_kind
         cls._class_rendering = rendering
-        injected: dict[str, Any] = {'kind': str, 'rendering': CapabilityPartRendering}
+        cls._class_compaction_survival = compaction_survival
+        injected: dict[str, Any] = {
+            'kind': str,
+            'rendering': CapabilityPartRendering,
+            'compaction_survival': _CompactionSurvivalField,
+        }
         if (content_type := _narrowed_content_type(cls)) is not None:
             # `DataCapabilityPart[str]` narrows `content` for type checkers; this narrows it for validation too.
             injected['content'] = content_type
@@ -6044,6 +6123,7 @@ class CapabilityPart:
         _utils.prepend_class_annotations(cls, injected)
         setattr(cls, 'kind', field(default=part_kind, kw_only=True))
         setattr(cls, 'rendering', field(default_factory=lambda: rendering, kw_only=True))
+        setattr(cls, 'compaction_survival', field(default=compaction_survival, kw_only=True))
 
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
         """What the model sees of this part: its `content`, which every kind declares with the type its base allows.
@@ -6087,7 +6167,17 @@ class CapabilityPart:
         imported a module this one didn't still round-trips, and renders the same.
         """
         if cls is not CapabilityPart:
-            return handler(source)
+            if cls._registered_kind is None:
+                return handler(source)
+            # The class's policy is stamped on a part when code creates it, never when one is loaded: a part stored
+            # without a policy, such as before its kind declared one, keeps none, so the history it's in stays as stored.
+            # The validator takes over the dataclass schema's `ref`, so pydantic still defines the kind once, under its
+            # usual name, and refers to it at every use site rather than copying the kind into each one.
+            schema = dict(handler(source))
+            ref = cast(str | None, schema.pop('ref', None))
+            return pydantic_core.core_schema.no_info_before_validator_function(
+                _stored_without_compaction_survival, cast(pydantic_core.CoreSchema, schema), ref=ref
+            )
         return _event_family_schema(
             handler,
             registry=CAPABILITY_PART_TYPES,
@@ -6101,6 +6191,13 @@ class CapabilityPart:
             # A part whose class can't be built could only be saved without its fields, so it fails the schema instead.
             skip_unbuildable=False,
         )
+
+
+def _stored_without_compaction_survival(value: Any) -> Any:
+    """A stored capability part with the `compaction_survival` it was stored with: `None` if none, not its class's."""
+    if _utils.is_str_dict(value) and 'compaction_survival' not in value:
+        return {**value, 'compaction_survival': None}
+    return value
 
 
 def _narrowed_content_type(cls: type[CapabilityPart]) -> Any:
@@ -6177,14 +6274,7 @@ def _class_rendering(
         attributes=tuple(attributes) if attributes is not None else inherited.attributes,
     )
     _check_capability_rendering(f'Capability part {cls.__qualname__}', rendering)
-    # A kind's own typed fields: `content` and the other fields every part has can't be attributes, which an unknown
-    # part would then have nowhere to read from.
-    declared = {
-        field_name
-        for klass in cls.__mro__
-        if issubclass(klass, CapabilityPart) and klass is not CapabilityPart
-        for field_name in _utils.own_annotations(klass)
-    } - _CAPABILITY_PART_ENVELOPE_FIELDS
+    declared = _declared_fields(cls)
     if missing := [attribute for attribute in rendering.attributes if attribute not in declared]:
         raise UserError(
             f'Capability part {cls.__qualname__} renders {", ".join(map(repr, missing))} as attributes, but declares '
@@ -6196,6 +6286,51 @@ def _class_rendering(
         stacklevel=3,  # user's class statement -> `__init_subclass__` -> here
     )
     return rendering
+
+
+def _class_compaction_survival(
+    cls: type[CapabilityPart], *, compaction_survival: CompactionSurvival | None
+) -> CompactionSurvival | None:
+    """The compaction survival policy `cls` declares: its class argument, or that of the kind it extends."""
+    if compaction_survival is None:
+        return cls._class_compaction_survival  # pyright: ignore[reportPrivateUsage]
+    if not isinstance(compaction_survival, CompactionSurvival):
+        raise UserError(
+            f'Capability part {cls.__qualname__} takes `compaction_survival` as a `CompactionSurvival`, such as '
+            "`compaction_survival=CompactionSurvival(keep_latest_by=('field',))`."
+        )
+    keep_latest_by = compaction_survival.keep_latest_by
+    if isinstance(keep_latest_by, str):
+        raise UserError(
+            f'Capability part {cls.__qualname__} takes `keep_latest_by` as a sequence of field names, not a string: '
+            f'pass `keep_latest_by=({keep_latest_by!r},)`.'
+        )
+    declared = _declared_fields(cls)
+    if missing := [name for name in keep_latest_by if name not in declared]:
+        raise UserError(
+            f'Capability part {cls.__qualname__} keeps its latest part per {", ".join(map(repr, missing))}, but '
+            'declares no such field.'
+        )
+    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by))
+
+
+def _declared_fields(cls: type[CapabilityPart]) -> set[str]:
+    """A kind's own typed fields, the ones its class arguments can name.
+
+    `content` and the other fields every part has can't be named, which an unknown part would then have nowhere to read
+    from.
+    """
+    return {
+        field_name
+        for klass in cls.__mro__
+        if issubclass(klass, CapabilityPart) and klass is not CapabilityPart
+        for field_name in _utils.own_annotations(klass)
+    } - _CAPABILITY_PART_ENVELOPE_FIELDS
+
+
+def _is_key_value(value: object) -> bool:
+    """Whether `value` can be a part's attribute, or key a part that survives compaction: a string, integer or `None`."""
+    return value is None or (isinstance(value, str | int) and not isinstance(value, bool))
 
 
 _DataContentT = TypeVar(
@@ -6250,6 +6385,8 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
     - `tag`: no longer rendered, since every data kind's frame is `<pyai:data>`, but keep declaring one (a lowercase
       snake_case name): earlier versions refuse to load a stored data part without a `tag`, so leaving it out makes new
       histories unreadable by them.
+    - `compaction_survival`: a [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival] saying which parts
+      survive compaction, as described on [`CapabilityPart`][pydantic_ai.messages.CapabilityPart].
     """
 
     content: _DataContentT
@@ -6300,7 +6437,9 @@ class InstructionCapabilityPart(CapabilityPart, _register=False):
     #> budget.requests_left
     ```
 
-    It takes no class arguments besides `namespace` and `name`.
+    It takes no class arguments besides `namespace`, `name` and `compaction_survival`, as described on
+    [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]. A kind that declares `compaction_survival` can't have
+    `'request'`-scoped parts.
     """
 
     if TYPE_CHECKING:
@@ -6474,9 +6613,15 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         description: str | None = None,
         note: str | None = None,
         attributes: Sequence[str] | None = None,
+        compaction_survival: CompactionSurvival | None = None,
         _register: bool = True,
         **kwargs: Any,
     ) -> None:
+        if compaction_survival is not None:
+            raise UserError(
+                f'`StatePart` subclass {cls.__qualname__} declares `compaction_survival`, which state needs no policy '
+                'for: the framework states the current value of every key again after a compaction on its own.'
+            )
         if tag is not None:
             raise UserError(
                 f'`StatePart` subclass {cls.__qualname__} declares a `tag`, which a statement of state is never framed '
