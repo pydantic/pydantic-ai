@@ -1086,13 +1086,17 @@ class TestServer:
             b'not json\n',
             b'{"op":"nope"}\n',
             b'{"op":"hello","protocol":2}\n',
-            b'{"op":"hello","protocol":1}',
             b'x' * 70_000 + b'\n',
         ],
     )
     async def test_a_bad_frame_gets_no_reply(self, network: LocalSocketPeerNetwork, group: Path, line: bytes) -> None:
         async with self.member(network, group) as (path, _, _):
             assert await request(path, line) == b''
+
+    async def test_an_unterminated_line_gets_no_reply(self, group: Path) -> None:
+        network = LocalSocketPeerNetwork(group, timeout=0.05)
+        async with self.member(network, group) as (path, _, _):
+            assert await request(path, b'{"op":"hello","protocol":1}') == b''
 
     async def test_a_silent_client_is_dropped(self, group: Path) -> None:
         network = LocalSocketPeerNetwork(group, timeout=0.05)
