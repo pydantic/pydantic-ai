@@ -37,7 +37,7 @@ class BackgroundToolResultPart(
     tool_call_id: str
     """The id of the call the "running in background" reply announced."""
 
-    outcome: str | None = None
+    outcome: Literal['failed', 'denied'] | None = None
     """`'failed'` for a call that failed, or `'denied'` for a call a hook refused, like
     [`ToolReturnPart.outcome`][pydantic_ai.messages.ToolReturnPart.outcome]."""
 

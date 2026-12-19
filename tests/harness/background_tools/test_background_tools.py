@@ -799,6 +799,8 @@ The user wants you to delete X.\
             result.all_messages(), 'A permission rule denied this command, so it did not run. Do not retry it.'
         )
         assert [part.outcome for part in _results(result.all_messages())] == ['denied']
+        reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+        assert [part.outcome for part in _results(reloaded)] == ['denied']
         span = _summary(_span(exporter, 'background_tools execute run_command'))
         assert (span['attributes'][_OUTCOME], span['status']) == ('denied', 'UNSET')
         # The denied `git push` never reached `Shell`: in this non-repository directory it would have failed there.
