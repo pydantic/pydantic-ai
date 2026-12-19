@@ -4104,12 +4104,9 @@ def _prefix_rank(part: InstructionPart) -> int:
 class ToolAvailabilityDeltaPart:
     """Records that the set of tools available to the model changed at this point.
 
-    A removal, in `tools_removed`, is only a record for now: no provider can be told about one without also
-    invalidating the prompt cache this part exists to protect (Anthropic rejects a reference to a tool the request
-    doesn't declare, so a withdrawn tool would have to leave the `tools` array, and that is itself the
-    invalidation), so a model's adapter keeps the tool's definition declared and the framework refuses calls to it.
-    A model whose API can't express one itself is told in text. Rendering a removal natively is
-    https://github.com/pydantic/pydantic-ai/issues/6985.
+    A removal, in `tools_removed`, is told to every model in a note appended where it was recorded, and the
+    framework refuses calls to the tool from then on. No provider's native way to express one is used yet
+    (https://github.com/pydantic/pydantic-ai/issues/6985).
     """
 
     tools_added: Annotated[
@@ -4132,7 +4129,9 @@ class ToolAvailabilityDeltaPart:
     """Names of tools this point in history withdraws, which a later reveal in `tools_added` makes available again.
 
     [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] records its capability's tools
-    here. Left out of the serialized part while empty, so histories recorded before it existed are unchanged.
+    here, and so does a step whose function tools no longer include one the run offered before, such as a tool a
+    `prepare_tools` function hides: see [Tools that leave mid-run](../tools-advanced.md#mid-run-tool-removals). Left out of the serialized part while
+    empty, so histories recorded before it existed are unchanged.
     """
 
     tool_call_id: str | None = None
@@ -4202,10 +4201,16 @@ class _PreparedToolsRecord:
     )
     """Names by contributing toolset, only for a group with stored definitions and multiple toolsets."""
 
+    private: Annotated[list[str], pydantic.Field(exclude_if=lambda private: not private)] = field(
+        default_factory=lambda: []
+    )
+    """The names of the tools whose `ui_visibility` is `'private'`, so a UI adapter leaves them out of what it sends a client even after the unload. Left out of the serialized record while empty."""
+
     hash: str
     """A hash of the definitions the model was last given, which the rebuilt ones are checked against."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
+    __setstate__ = _utils.dataclass_setstate
 
 
 @dataclass(repr=False, kw_only=True)
@@ -8315,7 +8320,10 @@ def sanitize_messages(
       again, for example. A request holding an [on-demand capability](../capabilities/on-demand.md)'s load is
       marked there instead, so the next request states the capability's current instructions on it again, where
       server-held history states them. Responses with load calls are marked too, so a run can distinguish
-      those calls from server history when enforcing a revocation.
+      those calls from server history when enforcing a revocation. A request revealing tools is marked there too, so an
+      agent run doesn't take the tools it reveals for ones the model was given, which would have it record the removal
+      of one, telling the model it's [no longer available](../tools-advanced.md#mid-run-tool-removals), on the
+      client's word, and a client's reveal doesn't bring back a tool the server withdrew.
     - [`ToolCallPart`][pydantic_ai.messages.ToolCallPart]s at the end of the history that aren't in
       `resolved_tool_call_ids`. An unresolved tool call at the end of client-supplied history doesn't
       correspond to a paused agent run and shouldn't be executed.
@@ -8528,7 +8536,7 @@ def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) 
     # a warning would fire on every turn of a normal round trip, and agent runs never send them.
     instructions = None if context.strip_instructions else message.instructions
     reserved_count = len(context.reserved_metadata_messages)
-    metadata = _sanitized_load_metadata(message, new_request_parts, context.reserved_metadata_messages)
+    metadata = _sanitized_request_metadata(message, new_request_parts, context.reserved_metadata_messages)
     if stripped_return_metadata and len(context.reserved_metadata_messages) == reserved_count:
         context.reserved_metadata_messages.append(message)
     return replace(message, parts=new_request_parts, instructions=instructions, metadata=metadata)
@@ -8568,7 +8576,7 @@ def _sanitize_response(context: _SanitizeMessagesContext, message: ModelResponse
     # Drop `workspace_ref`: a client that can set it could point a reconnecting
     # capability at an environment it attaches to with server-side credentials.
     workspace_ref = None if context.strip_workspace_refs else message.workspace_ref
-    metadata = _sanitized_load_metadata(message, new_response_parts, context.reserved_metadata_messages)
+    metadata = _sanitized_response_metadata(message, new_response_parts, context.reserved_metadata_messages)
     # Drop `model_id` too: Pydantic AI routes later requests by it.
     return replace(message, parts=new_response_parts, model_id=None, workspace_ref=workspace_ref, metadata=metadata)
 
@@ -8689,16 +8697,54 @@ metadata, so server-held history never carries it and is never rewritten.
 """
 
 
-def _sanitized_load_metadata(
-    message: ModelMessage, parts: Sequence[ModelRequestPart | ModelResponsePart], stripped: list[ModelMessage]
+_CLIENT_TOOL_EVIDENCE_KEY = 'client_tool_evidence'
+"""Marks a request from untrusted history that reveals tools, in the reserved namespace.
+
+That's a request with a `ToolAvailabilityDeltaPart` whose `tools_added` names tools. A run takes a tool such a reveal
+names for one the model was given, and a reveal lifts an earlier withdrawal of the tool. A client can write one for
+any name, so a run doesn't count the tools a marked request reveals, and a marked reveal doesn't bring a withdrawn
+tool back (see `_names_client_tools`). The client's own tool calls and results aren't marked: a run counts a tool the
+history shows the model calling as one it was given, whoever wrote the history. Only
+[`sanitize_messages`][pydantic_ai.messages.sanitize_messages] sets it, after dropping the client's own reserved
+metadata, so server-held history never carries it, and a run restarted from a history that stored the client's
+messages counts the same tools.
+"""
+
+
+def _sanitized_request_metadata(
+    request: ModelRequest, parts: Sequence[ModelRequestPart], stripped: list[ModelMessage]
 ) -> dict[str, Any] | None:
-    """Strip the reserved key before marking either side of a client-supplied load exchange."""
-    metadata = _without_reserved_metadata(message, stripped)
-    if not any(
-        isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart, CapabilityLoadDeltaPart)) for part in parts
-    ):
-        return metadata
-    return {**(metadata or {}), _PYDANTIC_AI_METADATA_KEY: {_UNSTATED_LOADS_KEY: True}}
+    """The metadata of an untrusted request keeping `parts`: without the reserved key, marked if it holds a load or reveals tools."""
+    marks: dict[str, Any] = {}
+    if any(isinstance(part, (LoadCapabilityReturnPart, CapabilityLoadDeltaPart)) for part in parts):
+        marks[_UNSTATED_LOADS_KEY] = True
+    if any(isinstance(part, ToolAvailabilityDeltaPart) and part.tools_added for part in parts):
+        marks[_CLIENT_TOOL_EVIDENCE_KEY] = True
+    return _with_framework_marks(_without_reserved_metadata(request, stripped), marks)
+
+
+def _sanitized_response_metadata(
+    response: ModelResponse, parts: Sequence[ModelResponsePart], stripped: list[ModelMessage]
+) -> dict[str, Any] | None:
+    """The metadata of an untrusted response keeping `parts`: without the reserved key, marked if it holds a load call."""
+    return _with_response_marks(_without_reserved_metadata(response, stripped), parts)
+
+
+def _with_response_marks(metadata: dict[str, Any] | None, parts: Sequence[ModelResponsePart]) -> dict[str, Any] | None:
+    """`metadata`, which has no reserved key, marked if `parts` hold a load call."""
+    marks = {_UNSTATED_LOADS_KEY: True} if any(isinstance(part, LoadCapabilityCallPart) for part in parts) else {}
+    return _with_framework_marks(metadata, marks)
+
+
+def _with_framework_marks(metadata: dict[str, Any] | None, marks: dict[str, Any]) -> dict[str, Any] | None:
+    """`metadata`, which has no reserved key, with `marks` as its reserved namespace if there are any."""
+    return {**(metadata or {}), _PYDANTIC_AI_METADATA_KEY: marks} if marks else metadata
+
+
+def _names_client_tools(message: ModelMessage) -> bool:  # pyright: ignore[reportUnusedFunction]
+    """Whether `message` came from untrusted history and reveals tools. See `_CLIENT_TOOL_EVIDENCE_KEY`."""
+    namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    return _utils.is_str_dict(namespace) and namespace.get(_CLIENT_TOOL_EVIDENCE_KEY) is True
 
 
 def _without_reserved_metadata(message: ModelMessage, stripped: list[ModelMessage]) -> dict[str, Any] | None:
@@ -8721,7 +8767,10 @@ def _holds_only_framework_marks(namespace: object) -> bool:
     return (
         _utils.is_str_dict(namespace)
         and bool(namespace)
-        and all(key in (_UNSTATED_LOADS_KEY, _DEFERRED_PAUSE_KEY) and value is True for key, value in namespace.items())
+        and all(
+            key in (_UNSTATED_LOADS_KEY, _CLIENT_TOOL_EVIDENCE_KEY, _DEFERRED_PAUSE_KEY) and value is True
+            for key, value in namespace.items()
+        )
     )
 
 
@@ -8758,9 +8807,18 @@ def _strip_dangling_tail_tool_calls(
         if len(kept_parts) == len(tail.parts):
             break
         if kept_parts:
-            sanitized[-1] = replace(tail, parts=kept_parts)
+            sanitized[-1] = _sanitized_response_keeping(tail, kept_parts)
             break
         sanitized.pop()
+
+
+def _sanitized_response_keeping(response: ModelResponse, parts: list[ModelResponsePart]) -> ModelResponse:
+    """A sanitized `response` keeping only `parts`, marked only if they still hold a load call.
+
+    Its reserved namespace holds nothing but the mark `sanitize_messages` set, so it's set again from `parts`.
+    """
+    metadata = {key: value for key, value in (response.metadata or {}).items() if key != _PYDANTIC_AI_METADATA_KEY}
+    return replace(response, parts=parts, metadata=_with_response_marks(metadata or None, parts))
 
 
 def _client_safe_retry_feedback(part: ModelRequestPart) -> ModelRequestPart:
@@ -10086,7 +10144,7 @@ class FunctionToolResultEvent(ToolResultEvent):
 
 @dataclass(repr=False, kw_only=True)
 class ToolAvailabilityDeltaEvent:
-    """An event indicating tools were made available mid-run, carrying the recorded delta part.
+    """An event indicating tools were made available or withdrawn mid-run, carrying the recorded delta part.
 
     This is request-side because the delta is created while executing a tool, after response-part
     streaming has finished. It records the post-dedup change, while `ToolReturnPart.tools` preserves
