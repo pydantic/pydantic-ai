@@ -70,7 +70,7 @@ def _struct_fields(value: Any) -> dict[str, Any] | None:
     return None
 
 
-def _comparable(value: Any, path: tuple[int, ...] = ()) -> _Comparable:
+def _comparable(value: Any, path: set[int] | None = None) -> _Comparable:
     """`value` as plain data where it is plain data, a `_Struct` for a model or dataclass, else an `_Opaque`.
 
     A value that changes type counts as changed even when it holds the same text: `'abc'` and `b'abc'` serialize
@@ -81,12 +81,18 @@ def _comparable(value: Any, path: tuple[int, ...] = ()) -> _Comparable:
     """
     if value.__class__ in (str, int, float, bool, type(None)):
         return value
+    if path is None:
+        path = set()
     if id(value) in path:
         return _Opaque(value, '[cycle]')
-    return _comparable_container(value, (*path, id(value)))
+    path.add(id(value))
+    try:
+        return _comparable_container(value, path)
+    finally:
+        path.discard(id(value))
 
 
-def _comparable_container(value: Any, path: tuple[int, ...]) -> _Comparable:
+def _comparable_container(value: Any, path: set[int]) -> _Comparable:
     cls = value.__class__
     if cls is dict:
         return {str(key): _comparable(item, path) for key, item in value.items()}
@@ -232,8 +238,11 @@ class ToolArgsTrace:
 
     def raw_validated(self, raw_args: str | dict[str, Any]) -> None:
         """`raw_args` is what the `before_tool_validate` hooks left for validation."""
-        self._raw = _raw_snapshot(raw_args)
         self._baseline = None
+        if not self._validation_hooks:
+            # `_raw_diff` returns None without reading `_raw` in this case, so the snapshot would be thrown away.
+            return
+        self._raw = _raw_snapshot(raw_args)
 
     def validated(self, args: dict[str, Any]) -> None:
         """`args` is what plain validation produced, before any hook saw it."""
