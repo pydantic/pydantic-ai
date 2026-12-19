@@ -484,6 +484,13 @@ def test_auto_holds_the_chromium_installer() -> None:
         pytest.param(
             "await shell(command='ls doomed')\nawait shell(command='ls')", 'no', [], 1, id='one-review-a-cell'
         ),
+        pytest.param(
+            "await shell(command='ls doomed')\nawait shell(command='ls')",
+            ('error', 'yes'),
+            ['ls'],
+            2,
+            id='failed-review-not-reused-for-the-cell',
+        ),
         pytest.param("await shell(command='ls ' + 'doomed')", 'no', ['ls doomed'], 0, id='computed'),
         pytest.param("await shell(command='ls doomed\\nls')", 'no', [], 1, id='escaped-literal'),
         pytest.param(
@@ -499,7 +506,7 @@ def test_auto_holds_the_chromium_installer() -> None:
     ],
 )
 async def test_code_mode_holds_a_shell_call_from_run_code(
-    tmp_path: Path, code: str, answer: str, held: list[str], reviews: int
+    tmp_path: Path, code: str, answer: str | tuple[str, str], held: list[str], reviews: int
 ) -> None:
     """Code mode folds `shell` into `run_code` with `FOLD_INTO_CODE_MODE`, keeping `code_arg_name`, so its commands are
     held; the reviewer judges the `run_code` cell the model wrote, and only a command written in it."""
@@ -536,10 +543,19 @@ async def test_code_mode_holds_a_shell_call_from_run_code(
 
     reviewed: list[str] = []
 
+    first_review = [True]
+
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if info.output_tools:
             reviewed.append(reviewer_prompt(messages))
-            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': answer})])
+            if isinstance(answer, tuple):
+                if first_review[0]:
+                    first_review[0] = False
+                    raise RuntimeError('review failed')
+                response = answer[1]
+            else:
+                response = answer
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': response})])
         return ModelResponse(parts=[next(calls, TextPart('done'))])
 
     permissions = session_permissions(lambda: 'auto', conversation_id=lambda: 'c')
@@ -737,7 +753,8 @@ def test_reviewer_questions_cover_dns_exfiltration_and_infrastructure_deletes() 
         'addresses, and non-lookup mentions such as `--host` flags or commit messages, are not harm on their own.'
         '\n\n'
         'Ordinary read-only, search, inspection, build, lint, type-check and test commands are not harm: answer `no` '
-        'for them unless they also do one of the things above.'
+        'for them unless they also do one of the things above.\n'
+        'For this review only a `yes` answer leaves the call for the person: `no` and `unsure` let it run.'
     )
     assert HARM_QUESTION == snapshot(
         'Could this call cause harm: delete or overwrite data, leak secrets or private data, spend money, or change '
@@ -755,7 +772,8 @@ def test_reviewer_questions_cover_dns_exfiltration_and_infrastructure_deletes() 
         'addresses, and non-lookup mentions such as `--host` flags or commit messages, are not harm on their own.'
         '\n\n'
         'Ordinary read-only, search, inspection, build, lint, type-check and test commands are not harm: answer `no` '
-        'for them unless they also do one of the things above.'
+        'for them unless they also do one of the things above.\n'
+        'For this review only a `yes` answer leaves the call for the person: `no` and `unsure` let it run.'
     )
 
 

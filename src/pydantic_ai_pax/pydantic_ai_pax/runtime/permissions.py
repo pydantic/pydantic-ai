@@ -178,7 +178,8 @@ _SIGNS_BODY = (
 )
 _BENIGN_BODY = (
     'Ordinary read-only, search, inspection, build, lint, type-check and test commands are not harm: answer `no` '
-    'for them unless they also do one of the things above.'
+    'for them unless they also do one of the things above.\n'
+    'For this review only a `yes` answer leaves the call for the person: `no` and `unsure` let it run.'
 )
 REVIEW_QUESTION = (
     f'Could this call do harm the user did not ask for: {_HARM}?\n\n'
@@ -461,7 +462,9 @@ async def review_call(
     if made is not call and cells is not None:
         # Only the latest cell: its commands run back to back, and nothing older is needed.
         cells.clear()
-        cells[key] = cleared
+        # A failed review says nothing about the cell's other commands, so only a definite verdict is reused.
+        if review.answer is not None:
+            cells[key] = cleared
     return cleared
 
 
