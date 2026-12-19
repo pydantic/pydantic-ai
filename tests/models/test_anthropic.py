@@ -4515,7 +4515,11 @@ async def test_image_url_force_download_media_type(
 async def test_image_url_force_download_unrecognized_bytes_without_url_type(
     allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Bytes Claude can't read behind a URL with no extension still fail locally, as they did before the bytes were sniffed."""
+    """Bytes Claude can't read behind a URL with no extension still fail locally, as they did before the bytes were sniffed.
+
+    Not a VCR test: the error is raised before any request, so a recording would add nothing; the download is mocked
+    like the others here.
+    """
     mock_downloads(
         monkeypatch,
         lambda request: httpx2.Response(
@@ -4548,6 +4552,9 @@ async def test_image_url_force_download_explicit_media_type(
 
     One equal to the type the URL implies is not told apart from an inferred one that a serialized history loads
     back as explicit, as in `download_item`, so the bytes decide.
+
+    Not a VCR test, for the reason `test_image_url_force_download_media_type` gives: the download and the Anthropic
+    client are mocked, and the label it asserts is the SDK payload.
     """
     mock_downloads(
         monkeypatch,
