@@ -31,7 +31,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import chain, takewhile
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypeGuard, runtime_checkable
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
@@ -229,9 +229,13 @@ def _sorted_mapping(value: Any) -> Any:
     """`value` with every mapping in it sorted by key, so its serialized form doesn't depend on insertion order."""
     if is_str_dict(value):
         return {key: _sorted_mapping(value[key]) for key in sorted(value)}
-    if isinstance(value, list):
+    if _is_list(value):
         return [_sorted_mapping(item) for item in value]
     return value
+
+
+def _is_list(value: Any) -> TypeGuard[list[Any]]:
+    return isinstance(value, list)
 
 
 def message_hash(message: ModelMessage) -> str:

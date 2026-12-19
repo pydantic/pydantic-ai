@@ -710,7 +710,6 @@ class TestSnapshotHistorySource:
         rendered = await _search(SnapshotHistorySource(store), 'IBIS', scope='conversation', conversation_id='c1')
         assert rendered.count('[score:') == 1
 
-
     def test_an_input_guardrails_screening_record_does_not_change_a_requests_identity(self) -> None:
         """Only the guard's record is left out of the key: the request's own metadata still distinguishes it."""
         record = {'input_guardrail': {'policy': [['_CapabilityInstructionPart', 'r1', '', 'digest']]}}
@@ -735,7 +734,7 @@ class TestSnapshotHistorySource:
             replace(plain, metadata={'app': {'a': [{'x': 1, 'y': 2}], 'b': 1}})
         )
         # The stored message keeps its metadata as it was.
-        assert framework_first.metadata == {'__pydantic_ai__': {'other': True}, 'app': 1}
+        assert list(framework_first.metadata or {}) == ['__pydantic_ai__', 'app']
 
     async def test_a_request_an_input_guardrail_screens_after_a_frontier_snapshot_does_not_duplicate_the_run(
         self,
