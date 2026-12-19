@@ -46,6 +46,8 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings
 from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection, RealtimeInput, ResponseDone
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
+from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.step_persistence import FileStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
@@ -571,6 +573,7 @@ class _OneReplyConnection(InferredConnection):
 class _OneReplyModel(RealtimeModel):
     def __init__(self, connection: _OneReplyConnection) -> None:
         self.connection = connection
+        self.parameters: ModelRequestParameters | None = None
 
     @property
     def model_name(self) -> str:
@@ -592,7 +595,50 @@ class _OneReplyModel(RealtimeModel):
         model_settings: RealtimeModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> AsyncGenerator[RealtimeConnection]:
+        self.parameters = model_request_parameters
         yield self.connection
+
+
+async def test_realtime_without_user_listings_does_not_warn(tmp_path: Path) -> None:
+    folder = tmp_path / 'skills' / 'review'
+    folder.mkdir(parents=True)
+    (folder / 'SKILL.md').write_text('---\nname: review\ndescription: Review code\n---\nCheck the diff.')
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
+    agent = Agent(capabilities=[Skills('skills', workspace=workspace), SubAgents(agent_folders=None)])
+    async with agent.realtime(_OneReplyModel(_OneReplyConnection())).session():
+        pass
+
+
+async def test_realtime_operator_agent_folder_does_not_warn(tmp_path: Path) -> None:
+    (tmp_path / 'agents').mkdir()
+    (tmp_path / 'agents' / 'helper.md').write_text('---\nname: helper\ndescription: Help out\n---\nHelp the user.')
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator')
+    agent = Agent(capabilities=[SubAgents(agent_folders=['agents'], workspace=workspace)])
+    async with agent.realtime(_OneReplyModel(_OneReplyConnection())).session():
+        pass
+
+
+async def test_realtime_warns_for_user_listings(tmp_path: Path) -> None:
+    folder = tmp_path / 'skills' / 'review'
+    folder.mkdir(parents=True)
+    (folder / 'SKILL.md').write_text('---\nname: review\ndescription: Review code\n---\nCheck the diff.')
+    (tmp_path / 'agents').mkdir()
+    (tmp_path / 'agents' / 'helper.md').write_text('---\nname: helper\ndescription: Help out\n---\nHelp the user.')
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user')
+    agent = Agent(
+        capabilities=[Skills('skills', workspace=workspace), SubAgents(agent_folders=['agents'], workspace=workspace)]
+    )
+    model = _OneReplyModel(_OneReplyConnection())
+    with pytest.warns(UserWarning, match='before_model_request') as warnings:
+        async with agent.realtime(model).session():
+            pass
+    assert {str(w.message).split('`')[1] for w in warnings} == {'Skills', 'SubAgents'}
+    # The session leaves the user's agent out rather than point the model at a listing it never sends.
+    assert model.parameters is not None
+    instructions = '\n'.join(part.content for part in model.parameters.instruction_parts or [])
+    assert 'list_skills' in instructions
+    assert 'helper' not in instructions and 'sub_agents.listing' not in instructions
+    assert 'helper' not in str([tool.parameters_json_schema for tool in model.parameters.function_tools])
 
 
 async def test_report_reaches_a_realtime_session_and_keeps_its_part() -> None:

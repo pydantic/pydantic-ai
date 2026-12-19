@@ -183,9 +183,13 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   order) from the run's workspace. TOML needs `name`, `description`, and `developer_instructions`;
   unknown keys, including sandbox or permission settings, skip the file with a warning. A run without
   a workspace skips it. A sequence of paths reads exactly those (and fails at run start without a workspace).
-  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file below
-  `'operator'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
-  can't shadow an operator one; read operator-owned ones through `workspace=`.
+  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file at
+  `'none'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
+  can't shadow another one; read operator-owned ones through `workspace=`. One at `'user'` loads, with none of its
+  text in the application's voice: its name and description are listed in the parent's conversation as framed
+  data (the instructions' listing points there), and its body goes in the child's user turn, after the delegated
+  task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never reach
+  `tool_resolver` (a warning when it names any), so the child has no tools of its own.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
 - `inherit_tools=False`: `True` is deprecated. Bind tools directly to explicit child agents, use
