@@ -176,15 +176,11 @@ class TestEagerCodeMode:
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             yield 'done'
 
-        async def search(query: str) -> str:
-            return f'result:{query}'
-
         agent: Agent[None, str] = Agent(
             FunctionModel(stream_function=stream),
             deps_type=type(None),
             capabilities=[_DropRunCode(wrapped=CodeMode(eager=True))],
         )
-        agent.tool_plain(search)
 
         result = await agent.run('go')
 
