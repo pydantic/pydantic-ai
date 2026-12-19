@@ -193,6 +193,7 @@ from .messages import (
     SpeechPartDelta,
     SpeechTimestamp,
     SpeechTimestampGranularity,
+    StatePart,
     StructuredContent,
     SystemPromptPart,
     TextContent,
@@ -291,6 +292,12 @@ from .toolsets import (
     ToolsetTool,
     WrapperToolset,
 )
+from .transcription import (
+    Transcriber,
+    TranscriptionModel,
+    TranscriptionResult,
+    TranscriptionSettings,
+)
 from .usage import RequestUsage, RunUsage, UsageLimits
 
 __all__: tuple[str, ...] = (
@@ -323,6 +330,11 @@ __all__: tuple[str, ...] = (
     'ImageGenerationSettings',
     'ImageGenerationResult',
     'GeneratedImage',
+    # transcription
+    'Transcriber',
+    'TranscriptionModel',
+    'TranscriptionSettings',
+    'TranscriptionResult',
     # concurrency
     'AbstractConcurrencyLimiter',
     'AnyConcurrencyLimit',
@@ -391,6 +403,7 @@ __all__: tuple[str, ...] = (
     'AudioMediaType',
     'AudioUrl',
     'SpeechPart',
+    'StatePart',
     'SpeechPartDelta',
     'SpeechTimestamp',
     'SpeechTimestampGranularity',

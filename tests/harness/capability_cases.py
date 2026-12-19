@@ -27,6 +27,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import tempfile
+import warnings
 from collections.abc import Callable
 from dataclasses import replace
 from functools import cache
@@ -200,9 +201,13 @@ def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Ca
 
 COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
 """The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
+SKILLS_NAME_CLASH_STEP = 'DBOS.patch-pydantic_ai_harness.skills.operator_wins_name_clash'
+"""Every `Skills` asks its name clash rule's replay patch, which DBOS records as a step, before its workspace calls."""
 
 LAMBDA_COMPACTED_SIZE_STEP = 'pydantic_ai:patch:pydantic_ai:compacted_size'
 """The same marker as AWS Lambda and Absurd record it, as a step."""
+LAMBDA_SKILLS_NAME_CLASH_STEP = 'pydantic_ai:patch:pydantic_ai_harness.skills.operator_wins_name_clash'
+"""`SKILLS_NAME_CLASH_STEP` as AWS Lambda, Absurd and pgtask record it."""
 
 
 def _workspace_steps(calls: int) -> tuple[str, ...]:
@@ -420,6 +425,18 @@ def _check_current_time(merged: AnnounceCurrentTime[None]) -> None:
     assert (merged.timezone, merged.precision) == ('Asia/Tokyo', 'hour')
 
 
+def _old_current_times() -> tuple[AbstractCapability[None], AbstractCapability[None]]:
+    """The deprecated `CurrentTime`, built quietly: its own tests assert the warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        from pydantic_ai_harness.current_time import CurrentTime  # pyright: ignore[reportDeprecated]
+
+        return (
+            CurrentTime[None](timezone='Europe/Amsterdam'),  # pyright: ignore[reportDeprecated]
+            CurrentTime[None](timezone='Asia/Tokyo', precision='hour'),  # pyright: ignore[reportDeprecated]
+        )
+
+
 def _check_label_cross_model_history(merged: LabelCrossModelHistory[None]) -> None:
     assert (merged.id, merged.notice) == ('label_cross_model_history', 'second')
 
@@ -480,21 +497,24 @@ CASES: dict[str, CapabilityCase] = {
         build=_skills,
         calls=CALLS['Skills'],
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(22),
+            dbos=(SKILLS_NAME_CLASH_STEP, *_workspace_steps(22)),
             # Under Temporal, the tools' own workspace reads run inside their `call_tool` activities.
             temporal=(*('capability__workspace__call',) * 8, *('toolset__skills_lowered__call_tool',) * 2),
             prefect=(*('Capability: workspace.call',) * 8, 'Call Tool: list_skills', 'Call Tool: load_skill'),
             aws_lambda=(
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 8,
                 'function_toolset__skills_lowered.call_tool:list_skills',
                 'function_toolset__skills_lowered.call_tool:load_skill',
             ),
             absurd=(
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 8,
                 'function_toolset__skills_lowered.call_tool:list_skills',
                 'function_toolset__skills_lowered.call_tool:load_skill',
             ),
             pgtask=(
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 8,
                 'function_toolset__skills_lowered.call_tool:list_skills',
                 'function_toolset__skills_lowered.call_tool:load_skill',
@@ -964,10 +984,12 @@ CASES: dict[str, CapabilityCase] = {
             _check_sub_agents,
         ),
         calls=CALLS['SubAgents'],
-        # Under DBOS the delegation runs inline in the workflow, so recovery sends the helper's request again: its
-        # cell in DBOS's support table is `broken`, matching exactly that repeat (#16919).
         durable_steps=DurableSteps(
             temporal=('toolset__sub_agents__call_tool',),
+            dbos=(
+                'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
+                'capability__sub_agents.delegate',
+            ),
             prefect=('Call Tool: delegate_task',),
             aws_lambda=('function_toolset__sub_agents.call_tool:delegate_task',),
             absurd=('function_toolset__sub_agents.call_tool:delegate_task',),
@@ -1129,10 +1151,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Coder'],
         durable_steps=DurableSteps(
             streams=True,
-            # The bundled `Skills` asks its replay patch, which DBOS records as a step, before its workspace calls.
+            # The bundled `Skills` asks its replay patches, which DBOS records as steps, before its workspace calls.
             # `shell` runs in the workflow, so it emits its output once the command ends rather than polling it beside
             # the launcher, which would record a timing-dependent number of steps (#18452).
-            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', *_workspace_steps(55)),
+            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', SKILLS_NAME_CLASH_STEP, *_workspace_steps(55)),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
                 *('capability__workspace__call',) * 30,
@@ -1152,6 +1174,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             aws_lambda=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 9,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
@@ -1163,6 +1186,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             absurd=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 9,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
@@ -1174,6 +1198,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             pgtask=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
                 *('capability__workspace.call',) * 9,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
@@ -1187,6 +1212,14 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'OpenSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='opensandbox'),
     'DockerContainer': CapabilityCase(Anonymous(_SANDBOX)),
+    'CurrentTime': CapabilityCase(
+        Combines(
+            'deprecated alias of `AnnounceCurrentTime`, and combines the same way',
+            _old_current_times,
+            _check_current_time,
+        )
+    ),
+    'DockerSandbox': CapabilityCase(Anonymous('deprecated alias of `DockerContainer`, and combines the same way')),
     'Agent37Sandbox': CapabilityCase(Anonymous(_SANDBOX)),
     'E2BSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='e2b'),
     'KubernetesSandbox': CapabilityCase(
@@ -1238,12 +1271,25 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('`SubAgents(task_control=TaskControl())` attaches one to each task run it starts')
     ),
     '_WorkerLink': CapabilityCase(Anonymous('`SubAgentWorker` attaches one to each task run it serves')),
+    '_UserDefinition': CapabilityCase(
+        Anonymous('`SubAgents` attaches one to the agent it builds from a disk definition at `user` authority')
+    ),
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
     ),
     '_StandaloneSubAgents': CapabilityCase(
         Anonymous(
             'the hookless stand-in a directly registered `SubAgentToolset` records its spans for; never configured'
+        )
+    ),
+    '_StandaloneCDPBrowser': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `CDPBrowserToolset` records its drive span for; never configured'
+        )
+    ),
+    '_StandaloneSmartSearch': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `SmartSearchToolset` records its span for; never configured'
         )
     ),
     '_CompleteSummary': CapabilityCase(
@@ -1939,6 +1985,12 @@ CASES: dict[str, CapabilityCase] = {
         build=_hosted(Notion),
         calls=_hosted_calls(Notion, 'search'),
         durable_steps=_mcp_steps('notion'),
+    ),
+    'PyaiDocs': CapabilityCase(
+        Narrows(
+            'deprecated alias of `PydanticAIDocs`, and combines the same way',
+            lambda cls: (cls(), cls(cache=False)),
+        )
     ),
     'Macroscope': CapabilityCase(
         Narrows(

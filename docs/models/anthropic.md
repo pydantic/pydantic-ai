@@ -20,6 +20,9 @@ To use [Anthropic](https://anthropic.com) through their API, go to [console.anth
 
 `AnthropicModelName` lists the latest Anthropic models for autocomplete. Any other model id the API accepts works too.
 
+!!! tip
+    For your own code, you can also use a [Claude subscription that includes Claude Code](claude-agent.md) instead of an API key: the `claude-agent:` prefix runs your agent on your logged-in Claude account through your own Claude Code. It's [for your own use only](claude-agent.md#claude-agent): use an API key for anything you offer to others.
+
 ## Environment variable
 
 Once you have the API key, you can set it as an environment variable:
@@ -115,6 +118,8 @@ The `AsyncAnthropic` client that the provider builds also retries failed request
 ## Image input {#image-input}
 
 Claude reads JPEG, PNG, GIF and WebP images, and an `image/jpg` file is sent as `image/jpeg`, the spelling the API accepts. An image of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). `AnthropicModel` also takes PDF and plain-text documents, and no audio or video.
+
+An `ImageUrl` with `force_download=True` is labeled from the downloaded bytes when they are JPEG, PNG, GIF or WebP, unless you pass a `media_type` its URL doesn't imply, which is sent as passed. Other bytes keep the type the URL implies.
 
 ## Model settings
 

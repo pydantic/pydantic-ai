@@ -41,13 +41,6 @@ SUPPORT: Mapping[str, Support] = {
         match='`IPythonCodeMode` does not support durable execution with',
         issue=14494,
     ),
-    'SubAgents': Support(
-        'broken',
-        "a plain delegation runs inline in the workflow, so recovery sends the delegate's model requests again",
-        # Recovery repeats exactly the delegate's one request.
-        match=r"recovery made a request again: \{(.*)'sub_agents\.helper': 1(.*)\} became \{\1'sub_agents\.helper': 2\2\}$",
-        issue=16919,
-    ),
     'Timers': Support(
         'refused',
         'in-process timers cannot survive replay or worker restart',

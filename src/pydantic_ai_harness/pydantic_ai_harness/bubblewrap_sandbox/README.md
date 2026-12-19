@@ -148,7 +148,7 @@ The wrapped workspace must run commands without a controlling terminal. Otherwis
 
 ## Telemetry
 
-`BubblewrappedWorkspace` emits no spans of its own. The run's workspace is the wrapped one's, so core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records its `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each wrapped command is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under its tool call's span.
+In an instrumented run, each workspace call is one [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under its tool call's span: the calls `BubblewrapWorkspace` makes to run a command in the sandbox add none. With content on, a `workspace run` span records the command the tool gave, never the `bwrap` command line or the `--setenv` values that carry `env`. The run's workspace is the wrapped one's, so core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records its `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span and on each workspace span.
 
 ## API reference
 
