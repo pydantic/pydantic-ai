@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 
@@ -54,9 +55,26 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
         if not self._asked:
             self._asked = True
             try:
-                # A JSON string literal: a backtick, quote or newline in the path can't end the value or add a line.
-                self._line = f'The working directory is {json.dumps(await ctx.workspace.working_dir())}.'
+                self._line = f'The working directory is {_quoted(await ctx.workspace.working_dir())}.'
             except WorkspaceUnavailableError:
                 # No workspace, or one that is gone: the first tool call reports why.
                 self._line = None
         return self._line
+
+
+def _quoted(path: str) -> str:
+    """`path` in double quotes, so a backtick, quote or line break in it can't end the value or add a line.
+
+    A path with no quote, control character or line separator is quoted as written, so the model copies it exactly, a
+    Windows path's backslashes and a non-ASCII name included. Any other path is a JSON string with those characters
+    escaped, which `json.dumps` leaves as they are past U+001F when it keeps non-ASCII text.
+    """
+    if '"' not in path and not any(_breaks_a_line(char) for char in path):
+        return f'"{path}"'
+    quoted = json.dumps(path, ensure_ascii=False)
+    return ''.join(f'\\u{ord(char):04x}' if _breaks_a_line(char) else char for char in quoted)
+
+
+def _breaks_a_line(char: str) -> bool:
+    """Whether `char` is a control character or a line or paragraph separator, which can start a line."""
+    return unicodedata.category(char) in {'Cc', 'Zl', 'Zp'}
