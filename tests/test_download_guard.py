@@ -56,19 +56,9 @@ GUARDED_HTTP_CLIENTS = frozenset(
 )
 """Calls that open an outbound HTTP connection, build an HTTP client, or construct a transport that does."""
 
-# A guarded call is built from an import binding or an unimported name. For a top-level package the module
-# root is spelled out in the import or in the call itself. For a package we scan, a relative import can hide
-# the package prefix, but the last part of the guarded name is always spelled out: in the `from ... import`
-# or as the call's attribute.
-_GUARDED_CLIENT_TEXT_HINTS = tuple(
-    sorted(
-        {
-            name.rsplit('.', 1)[-1] if name.split('.')[0] in SOURCE_ROOTS else name.split('.')[0]
-            for name in GUARDED_HTTP_CLIENTS
-        },
-        key=len,
-        reverse=True,
-    )
+_GUARDED_CLIENT_TEXT_HINTS = frozenset(
+    name.rsplit('.', 1)[-1] if name.split('.')[0] in SOURCE_ROOTS else name.split('.')[0]
+    for name in GUARDED_HTTP_CLIENTS
 )
 
 REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
@@ -175,36 +165,25 @@ def _calls(path: Path, package_parts: tuple[str, ...], source: str | None = None
     return called
 
 
-def _may_create_guarded_client(source: str) -> bool:
-    """Whether this module's text can possibly produce a call in `GUARDED_HTTP_CLIENTS`.
-
-    Every guarded call is built from an import binding or an unimported name. A top-level module root is
-    spelled out in the import or in the call; a relative import can hide our package prefix, but the final
-    component of the guarded name is always spelled out in the `from ... import` or as the call's attribute.
-    Python also NFKC-normalizes identifiers, so a non-ASCII spelling of a watched name can resolve to a
-    guarded call; normalize non-ASCII sources before giving up.
-
-    A call built dynamically (`getattr`, `importlib`, `exec`) spells out no guarded name and is outside
-    `_calls()`'s import-and-attribute resolution too, so this filter does not change whether it is found.
-    """
-    if any(hint in source for hint in _GUARDED_CLIENT_TEXT_HINTS):
-        return True
-    return not source.isascii() and any(
-        hint in unicodedata.normalize('NFKC', source) for hint in _GUARDED_CLIENT_TEXT_HINTS
-    )
-
-
 def _guarded_http_sites() -> dict[str, set[str]]:
     """Every call in `GUARDED_HTTP_CLIENTS`, keyed by the file that makes it, relative to its source root.
 
     Files whose text cannot spell out any name a guarded call is built from are skipped before parsing; they
-    cannot contribute a guarded site.
+    cannot contribute a guarded site. `_calls()` resolves a guarded name only through an import binding or an
+    unimported root, so the name's top-level root — or, for a package we scan, its final component, whose
+    package prefix a relative import can hide — is literal in the text: in the `from ... import` or as the
+    call's attribute. Python also NFKC-normalizes identifiers, so a non-ASCII spelling of a guarded name can
+    resolve to a guarded call; normalize non-ASCII sources before giving up. A call built dynamically
+    (`getattr`, `importlib`, `exec`) spells out no guarded name and is outside `_calls()`'s resolution too,
+    so this filter does not change whether it is found. A change to `_calls()` that follows another binding
+    form must re-check `_GUARDED_CLIENT_TEXT_HINTS`.
     """
     sites: dict[str, set[str]] = {}
     for package, root in SOURCE_ROOTS.items():
         for path in sorted(root.rglob('*.py')):
             source = path.read_text(encoding='utf-8')
-            if not _may_create_guarded_client(source):
+            texts = (source,) if source.isascii() else (source, unicodedata.normalize('NFKC', source))
+            if not any(hint in text for text in texts for hint in _GUARDED_CLIENT_TEXT_HINTS):
                 continue
             rel = path.relative_to(root)
             guarded = _calls(path, (package, *rel.parent.parts), source) & GUARDED_HTTP_CLIENTS
@@ -261,50 +240,53 @@ def test_relative_imports_and_module_convenience_calls_are_resolved(tmp_path: Pa
     }
 
 
-def test_guard_prefilter_admits_every_guarded_client(tmp_path: Path) -> None:
-    """Every guarded client has an import spelling the text filter admits and the resolver finds."""
-    sample = tmp_path / 'sample.py'
+def test_guard_prefilter_admits_every_guarded_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every guarded client has an import spelling the scan admits and the resolver finds."""
+    source_root = tmp_path / 'pydantic_ai'
+    source_root.mkdir()
+    sample = source_root / 'sample.py'
+    monkeypatch.setattr(sys.modules[__name__], 'SOURCE_ROOTS', {'pydantic_ai': source_root})
     for guarded in sorted(GUARDED_HTTP_CLIENTS):
         module = guarded.rsplit('.', 1)[0]
-        source = f'import {module}\n{guarded}()\n'
-        assert _may_create_guarded_client(source), guarded
-        sample.write_text(source, encoding='utf-8')
-        assert guarded in _calls(sample, ('pydantic_ai',)), guarded
+        sample.write_text(f'import {module}\n{guarded}()\n', encoding='utf-8')
+        assert _guarded_http_sites() == {'pydantic_ai/sample.py': {guarded}}, guarded
 
 
 @pytest.mark.parametrize(
-    ('source', 'package_parts', 'guarded'),
+    ('source', 'rel', 'guarded'),
     [
-        ('import httpx2 as h\nh.AsyncClient()\n', ('pydantic_ai',), 'httpx2.AsyncClient'),
-        ('from httpx2 import AsyncClient as Client\nClient()\n', ('pydantic_ai',), 'httpx2.AsyncClient'),
-        ('httpx2.AsyncClient()\n', ('pydantic_ai',), 'httpx2.AsyncClient'),
+        ('import httpx2 as h\nh.AsyncClient()\n', 'sample.py', 'httpx2.AsyncClient'),
+        ('from httpx2 import AsyncClient as Client\nClient()\n', 'sample.py', 'httpx2.AsyncClient'),
+        ('httpx2.AsyncClient()\n', 'sample.py', 'httpx2.AsyncClient'),
         (
             'from .._http import create_async_httpx2_client as make_client\nmake_client()\n',
-            ('pydantic_ai', 'tools'),
+            'tools/sample.py',
             'pydantic_ai._http.create_async_httpx2_client',
         ),
         (
             'from . import _http\n_http.create_async_httpx2_client()\n',
-            ('pydantic_ai',),
+            'sample.py',
             'pydantic_ai._http.create_async_httpx2_client',
         ),
         (
             'def make():\n    from httpcore2 import AsyncConnectionPool as Pool\n    return Pool()\n',
-            ('pydantic_ai',),
+            'sample.py',
             'httpcore2.AsyncConnectionPool',
         ),
-        ('AsyncClient()\nfrom httpx2 import AsyncClient\n', ('pydantic_ai',), 'httpx2.AsyncClient'),
-        ('import ｈｔｔｐｘ２\nｈｔｔｐｘ２.AsyncClient()\n', ('pydantic_ai',), 'httpx2.AsyncClient'),
+        ('AsyncClient()\nfrom httpx2 import AsyncClient\n', 'sample.py', 'httpx2.AsyncClient'),
+        ('import ｈｔｔｐｘ２\nｈｔｔｐｘ２.AsyncClient()\n', 'sample.py', 'httpx2.AsyncClient'),
     ],
 )
 def test_guard_prefilter_keeps_guarded_call_forms(
-    source: str, package_parts: tuple[str, ...], guarded: str, tmp_path: Path
+    source: str, rel: str, guarded: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Aliased, relative, late, unimported and NFKC-normalized forms pass the filter and resolve."""
-    assert _may_create_guarded_client(source)
-    sample = tmp_path / 'sample.py'
+    source_root = tmp_path / 'pydantic_ai'
+    sample = source_root / rel
+    sample.parent.mkdir(parents=True, exist_ok=True)
     sample.write_text(source, encoding='utf-8')
-    assert _calls(sample, package_parts) & GUARDED_HTTP_CLIENTS == {guarded}
+    monkeypatch.setattr(sys.modules[__name__], 'SOURCE_ROOTS', {'pydantic_ai': source_root})
+    assert _guarded_http_sites() == {f'pydantic_ai/{rel}': {guarded}}
 
 
 @pytest.mark.parametrize(
@@ -317,15 +299,19 @@ def test_guard_prefilter_keeps_guarded_call_forms(
         'import httpx2\nClient = httpx2.AsyncClient\nClient()\n',
     ],
 )
-def test_guard_prefilter_admits_forms_the_resolver_cannot_follow(source: str) -> None:
-    """Star, dynamic and assignment forms are still parsed, so the filter loses no coverage the resolver had."""
-    assert _may_create_guarded_client(source)
+def test_guard_scan_still_parses_forms_the_resolver_cannot_follow(
+    source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Star, dynamic and assignment forms are still parsed, so the filter loses no coverage the resolver had.
 
-
-@pytest.mark.parametrize('source', ['VALUE = 1\n', '# 中文注释\nVALUE = 1\n'])
-def test_guard_prefilter_skips_unrelated_sources(source: str) -> None:
-    """Sources that cannot name a guarded client are skipped, whether or not they contain non-ASCII text."""
-    assert not _may_create_guarded_client(source)
+    Parsing is observable at the scan level only as a syntax error surfacing instead of the file being skipped.
+    """
+    source_root = tmp_path / 'pydantic_ai'
+    source_root.mkdir()
+    (source_root / 'sample.py').write_text(f'{source}def broken(:\n', encoding='utf-8')
+    monkeypatch.setattr(sys.modules[__name__], 'SOURCE_ROOTS', {'pydantic_ai': source_root})
+    with pytest.raises(SyntaxError):
+        _guarded_http_sites()
 
 
 def test_guard_scan_reports_an_unreviewed_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
