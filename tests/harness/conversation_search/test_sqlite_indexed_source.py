@@ -935,6 +935,22 @@ class TestStoredMessages:
         # Neither skipped as undecodable nor indexed without the message: the next search finds it.
         assert 'a long BADGER note' in await _search(_toolset(store), 'badger')
 
+    async def test_a_sqlite_error_in_the_front_to_back_pass_propagates(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db', media_threshold_bytes=8)
+        for i in range(50):
+            await _seed_run(store, str(i), [_user(f'a long LYNX note {i} that the store keeps outside it')], minute=i)
+
+        async def fail() -> None:
+            raise RuntimeError('the media read is interrupted')
+
+        _interleave(monkeypatch, 'SELECT bytes FROM', fail)
+
+        with pytest.raises(sqlite3.OperationalError, match='interrupted'):
+            await _search(_toolset(store), 'lynx')
+        assert 'a long LYNX note' in await _search(_toolset(store), 'lynx')
+
     async def test_a_document_dropped_while_loading_leaves_the_run_for_the_next_search(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
