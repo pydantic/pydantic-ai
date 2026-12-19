@@ -30,7 +30,6 @@ from ._compaction_requests import RequestedCompaction
 from ._enqueue import (
     EnqueueContent,
     PendingMessage,
-    PendingMessagePlacement,
     PendingMessagePriority,
     PendingMessageQueue,
 )
@@ -43,6 +42,7 @@ from ._run_context import (
 from ._run_conversation import conversation_from_state, full_history, keep_full_history
 from .capabilities._pending_messages import drain_pending_messages_at_end
 from .conversation import Conversation
+from .messages import PendingMessagePlacement as PendingMessagePlacement
 from .output import OutputDataT
 from .tools import AgentDepsT, DeferredToolRequests
 
