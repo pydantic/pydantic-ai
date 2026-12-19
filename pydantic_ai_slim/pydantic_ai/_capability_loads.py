@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from pydantic_ai._deferred_capabilities import LoadExchanges
 from pydantic_ai._instructions import restated_lowered_instructions
@@ -234,6 +235,15 @@ def keep_loaded_state(
     return keep_tool_discoveries(original, result, index=_insert_index(compacted, kept_from))
 
 
+def _created_order(part: CapabilityPart) -> tuple[datetime, str]:
+    """When *part* was created, for finding the latest: a naive `timestamp` a caller passed counts as UTC.
+
+    So a part with a naive one next to one with the default aware `now_utc()` compares, rather than raising.
+    """
+    timestamp = part.timestamp if part.timestamp.tzinfo is not None else part.timestamp.replace(tzinfo=UTC)
+    return timestamp, part.record_id
+
+
 def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
     """The latest part per key of each capability part kind with `compaction_survival`, in the order they were found.
 
@@ -247,10 +257,7 @@ def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
         for part in message.parts:
             if not isinstance(part, CapabilityPart) or (key := part._compaction_survival_key()) is None:  # pyright: ignore[reportPrivateUsage]
                 continue
-            if (found := latest.get(key)) is None or (part.timestamp, part.record_id) >= (
-                found.timestamp,
-                found.record_id,
-            ):
+            if (found := latest.get(key)) is None or _created_order(part) >= _created_order(found):
                 # Moved to the end, so the parts keep the order their latest ones were found in.
                 latest.pop(key, None)
                 latest[key] = part
@@ -283,7 +290,7 @@ def keep_surviving_parts(
         if part.record_id not in kept
         and not (
             (superseding := newest.get(part._compaction_survival_key())) is not None  # pyright: ignore[reportPrivateUsage]
-            and (superseding.timestamp, superseding.record_id) >= (part.timestamp, part.record_id)
+            and _created_order(superseding) >= _created_order(part)
         )
     ]
     if not dropped:

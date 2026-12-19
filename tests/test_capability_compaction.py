@@ -12,6 +12,7 @@ import pickle
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from typing import Any
 
 import pydantic
@@ -4210,12 +4211,12 @@ async def test_the_latest_part_survives_an_in_request_provider_compaction():
     assert recorded_load_ids(messages) == ['weather']
 
 
-@pytest.mark.parametrize('same_timestamp', [False, True])
-async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_older_one(same_timestamp: bool):
+@pytest.mark.parametrize('timestamps', ['distinct', 'same', 'naive'])
+async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_older_one(timestamps: str):
     """A compaction that keeps an older part of a key but drops the latest one leaves the restored one the latest.
 
     It's added again ahead of the older part, so a later compaction tells which is latest by when they were created,
-    also when the clock gave both the same timestamp.
+    also when the clock gave both the same timestamp, and when the caller gave one a naive timestamp, read as UTC.
     """
 
     def keep_the_first_request(request: CompactionRequest) -> CompactionResult:
@@ -4227,8 +4228,10 @@ async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_olde
         )
 
     older, latest = _board('a', 'a v1'), _board('a', 'a v2')
-    if same_timestamp:
+    if timestamps == 'same':
         latest.timestamp = older.timestamp
+    elif timestamps == 'naive':
+        latest.timestamp = (older.timestamp + timedelta(seconds=1)).replace(tzinfo=None)
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('one'), older]),
         ModelResponse(parts=[TextPart('ok')]),
