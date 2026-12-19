@@ -19,7 +19,7 @@ from pydantic_ai import FunctionToolset, Tool, ToolKind
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.framing import second_model_prompt
+from pydantic_ai.framing import neutralize_tags, second_model_prompt
 from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ToolCallPart,
@@ -97,6 +97,14 @@ loaded and which tools are revealed, so a reduced return would leave those locke
 
 _DEFAULT_THRESHOLD = 10_000
 """Default band threshold (characters) -- below this, returns pass through untouched."""
+
+_OUTPUT_TAG_OPENER = re.compile(r'<(?=\s*(?:/\s*)?output(?=[\s/>]|$))', re.IGNORECASE)
+"""The `<` of an opening or closing `output` tag, in every spelling the template's frame could be closed with.
+
+Matched locally at the substitution, as `repo_context` matches its context-file tag: registering `output` would
+escape it in every `wrap()` and `neutralize_tags()` call in the process once this module is imported, including
+other capabilities' content that legitimately carries an HTML `<output>` element.
+"""
 
 _DEFAULT_SUMMARY_PROMPT = """\
 The following output from the `{tool_name}` tool is too large to keep in full. Summarize it \
@@ -262,7 +270,9 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Strip ANSI escape sequences from text returns before measuring and reducing."""
 
     summary_prompt: str = _DEFAULT_SUMMARY_PROMPT
-    """Prompt template for `Summarize`. Must contain `{tool_name}` and `{output}`."""
+    """Prompt template for `Summarize`. Must contain `{tool_name}` and `{output}`, which expands to the output
+    with framing tags and `<output>` tags escaped, so it cannot close the default template's `<output>` frame.
+    A custom template that frames `{output}` in a tag of its own should use `<output>` for the same guarantee."""
 
     serializer: Serializer | None = None
     """Render a structured (non-string, non-binary) return to the text that is measured,
@@ -809,7 +819,9 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
 
         action = self._resolve_summarize(action_path)
         model = self._summary_model(ctx, action)
-        prompt = self.summary_prompt.format(tool_name=tool_name, output=text)
+        prompt = self.summary_prompt.format(
+            tool_name=tool_name, output=_OUTPUT_TAG_OPENER.sub('&lt;', neutralize_tags(text))
+        )
         agent: Agent[None, str] = Agent(
             model, name='tool_output_limits', instructions='You summarize oversized tool output.'
         )

@@ -16,6 +16,7 @@ from opentelemetry.util.types import AttributeValue
 from typing_extensions import TypedDict
 
 from pydantic_ai import ModelRetry
+from pydantic_ai._framing import CAPABILITY_DATA_TAG, capability_frame_tags
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import InstructionChangePolicy, InstructionPart
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
@@ -67,10 +68,6 @@ _READ_TRUNCATION_MARKER = (
 WITHHELD_SNIPPET = '[withheld: an artifact scan flagged this file]'
 
 
-MEMORY_DATA_PREFIX = '<pyai:data kind="memory.snapshot">\n'
-MEMORY_DATA_SUFFIX = '\n</pyai:data>'
-
-
 MEMORY_ORIGIN = 'pydantic-ai-harness.memory.v1'
 """The `origin` in a snapshot's `TextContent.metadata`, next to its hashed scope and the capability's `id`."""
 
@@ -112,8 +109,13 @@ def directory_instruction(capability: Memory[AgentDepsT], store: MemoryStore, sc
 
 
 def snapshot_content_budget(max_tokens: int, guidance: str | None) -> int:
-    """Characters left for the injected snapshot once the guidance and its delimiters are counted."""
-    return max_tokens * 4 - len(guidance or '') - len(MEMORY_DATA_PREFIX) - len(MEMORY_DATA_SUFFIX)
+    """Characters left for the injected snapshot once the guidance and its frame are counted.
+
+    The frame's size is measured from core's own tags for this kind, plus the line breaks a multi-line body gets,
+    so the deduction cannot drift from the frame the snapshot renders in.
+    """
+    open_tag, close_tag = capability_frame_tags(CAPABILITY_DATA_TAG, attrs={'kind': 'memory.snapshot'})
+    return max_tokens * 4 - len(guidance or '') - (len(open_tag) + len(close_tag) + 2)
 
 
 def run_workspace_directory(store: MemoryStore, scope: str) -> str | None:

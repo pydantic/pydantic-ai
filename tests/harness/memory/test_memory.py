@@ -1508,6 +1508,33 @@ class TestSearchMemory:
 
 
 class TestInjection:
+    async def test_snapshot_budget_counts_the_frame_as_core_renders_it(self) -> None:
+        """At exactly the tokens the rendered snapshot fills it fits whole; one token less truncates it.
+
+        The budget deducts the frame overhead core renders for this kind, so the two cannot drift apart: a
+        larger deduction would truncate at the exact fit, a smaller one would still fit one token below it.
+        """
+
+        async def captured_body(max_tokens: int) -> str:
+            store = InMemoryMemoryStore()
+            await _seed(store, 'main/MEMORY.md', '- a fact\n- tailmarker')
+            captured: list[str] = []
+
+            def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                captured.append(_latest_memory_context(messages))
+                return ModelResponse(parts=[TextPart('done')])
+
+            await Agent(
+                FunctionModel(model), capabilities=[Memory(store=store, guidance='', max_tokens=max_tokens)]
+            ).run('go')
+            return captured[0]
+
+        generous = await captured_body(1000)
+        assert len(generous) % 4 == 0  # the seeded content makes the token boundary exact
+        tokens = len(generous) // 4
+        assert await captured_body(tokens) == generous
+        assert 'tailmarker' not in await captured_body(tokens - 1)
+
     async def test_heading_is_omitted_by_default(self) -> None:
         store = InMemoryMemoryStore()
         await _seed(store, 'main/MEMORY.md', '- a durable fact')
