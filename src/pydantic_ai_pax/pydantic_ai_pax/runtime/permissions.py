@@ -286,7 +286,8 @@ def _spellings(path: Path) -> list[str]:
     return list(dict.fromkeys(glob.escape(str(form)) for form in (path.absolute(), path.resolve())))
 
 
-_CellVerdicts = dict[tuple[str, int, str, str, str | None], bool]
+_CellKey = tuple[str, int, str, str, str | None]
+_CellVerdicts = dict[_CellKey, bool]
 """Each reviewed cell's verdict, by run id, run step, cell id, cell code and prompt."""
 
 
@@ -459,12 +460,15 @@ async def review_call(
     # Only a positive harm verdict or a failed review asks the person; `no` and `unsure` run the call.
     cleared = review.decision == 'approve'
     if made is not call and cells is not None:
-        # Only the latest cell: its commands run back to back, and nothing older is needed.
-        cells.clear()
-        # A failed review says nothing about the cell's other commands, so only a definite verdict is reused.
-        if review.answer is not None:
-            cells[key] = cleared
+        _remember_cell_verdict(cells, key, cleared, review.answer)
     return cleared
+
+
+def _remember_cell_verdict(cells: _CellVerdicts, key: _CellKey, cleared: bool, answer: str | None) -> None:
+    """Keep the latest cell's definite verdict; its commands run back to back, and a failed review clears nothing."""
+    cells.clear()
+    if answer is not None:
+        cells[key] = cleared
 
 
 def _reviewer_for_prompt(
