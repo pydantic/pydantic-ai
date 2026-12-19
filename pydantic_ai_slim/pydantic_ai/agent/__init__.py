@@ -89,6 +89,7 @@ from .._capability_activation import activate_capabilities, deactivate_capabilit
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
+from .._enqueue import PendingMessagePlacement
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -3346,7 +3347,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         description: str | None = None,
         render: Callable[[Any], _messages.StructuredContent] | None = None,
         on_change: Literal['append', 'rewrite'] = 'append',
-        placement: Literal['before_prompt', 'append'] = 'before_prompt',
+        placement: PendingMessagePlacement = 'before_prompt',
     ) -> StateDecorator[AgentDepsT]:
         """Decorator to register a function that generates the current value of a piece of state the model sees.
 

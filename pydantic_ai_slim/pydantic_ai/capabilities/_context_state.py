@@ -6,6 +6,7 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Any, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
 from pydantic_ai import _utils
+from pydantic_ai._enqueue import PendingMessagePlacement
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
@@ -90,7 +91,7 @@ class ContextState(AbstractCapability[AgentDepsT]):
     on_change: Literal['append', 'rewrite'] = 'append'
     """How the history keeps a changed value: see [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change]."""
 
-    placement: Literal['before_prompt', 'append'] = 'before_prompt'
+    placement: PendingMessagePlacement = 'before_prompt'
     """Where in its request a statement is recorded: see [`StatePart.placement`][pydantic_ai.messages.StatePart.placement]."""
 
     def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | Awaitable[Mapping[str, Any]]:
@@ -177,7 +178,7 @@ def add_state_function(
     description: str | None,
     render: Callable[[Any], StructuredContent] | None,
     on_change: Literal['append', 'rewrite'],
-    placement: Literal['before_prompt', 'append'],
+    placement: PendingMessagePlacement,
 ) -> None:
     """Add the state capability that `@agent.state` or `@capability.state` builds from `func` to `states`.
 

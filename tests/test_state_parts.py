@@ -3997,6 +3997,15 @@ async def test_state_goes_before_the_users_prompt_by_default_and_after_it_with_a
     }
 
 
+def test_state_placement_takes_the_values_of_enqueue_placement():
+    """`StatePart.placement` spells its `Literal` out, as `messages` can't import `PendingMessagePlacement`: keep them equal."""
+    from typing import get_args, get_type_hints
+
+    from pydantic_ai.run import PendingMessagePlacement
+
+    assert set(get_args(get_type_hints(StatePart)['placement'])) == set(get_args(PendingMessagePlacement))
+
+
 async def test_an_enqueued_state_part_is_placed_by_its_own_placement_not_the_enqueue_argument():
     """A `StatePart` enqueued from a hook is recorded with the request's statements, where its `placement` puts it."""
 
