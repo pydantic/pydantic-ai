@@ -415,6 +415,35 @@ def test_all_extras_shards_match_the_partition(event_name: str, route: str):
                 assert _Expression(str(step['if']), step_context).evaluate() is (version in ('3.11', '3.14'))
 
 
+def _lowest_versions_splits(version: str) -> int:
+    """The shards `test-lowest-versions` splits a Python version's tests into."""
+    return 3 if version == '3.14' else 2
+
+
+@pytest.mark.parametrize('event_name', ('pull_request', 'push', 'merge_group'))
+@pytest.mark.parametrize('route', ('full', 'harness_only'))
+def test_lowest_versions_shards_match_the_partition(event_name: str, route: str):
+    job = _job('test-lowest-versions')
+    env = _mapping(job['env'])
+    versions: set[str] = {'3.14'} if event_name == 'pull_request' else {'3.11', '3.12', '3.13', '3.14'}
+    expected: set[tuple[str, int]] = {
+        (version, shard) for version in versions for shard in range(1, _lowest_versions_splits(version) + 1)
+    }
+    legs = _expand('test-lowest-versions', event_name, route)
+    assert len(legs) == len(expected)
+    assert {(leg['python-version'], leg['shard']) for leg in legs} == expected
+    assert job['timeout-minutes'] == 30
+    for leg in legs:
+        version = _text(leg['python-version'])
+        splits = _lowest_versions_splits(version)
+        context = {**_context(event_name, route), 'matrix': leg}
+        assert _render(env['SPLITS'], context) == splits
+        assert _render(env['SHARD'], context) == leg['shard']
+        assert _render(job['name'], context) == f'test on {version} (lowest-versions, shard {leg["shard"]}/{splits})'
+        assert _render(env['COLLECT_COVERAGE'], context) is (version == '3.14')
+        assert _render(env['TEST_PATHS'], context) == ('tests/harness tests/pax' if route == 'harness_only' else '')
+
+
 def test_every_dependency_resolution_runs_on_a_pull_request():
     resolutions = {_text(leg['resolution']) for leg in _expand('test-durable-exec', 'pull_request')}
     assert resolutions == {'locked', 'lowest'}
