@@ -553,7 +553,8 @@ class _JsonSchemaTestData:
         except Exception:
             # A `$ref` that resolves only with its `%XX` escapes decoded can lead into a cycle, to a `$ref` that
             # points at nothing, or to a definition that cannot generate, none of which the schema read as written
-            # reaches: generate from that reading instead, whose result or error is final.
+            # reaches. The ways a definition can fail to generate are open-ended, so any failure falls back to that
+            # reading, whose result or error is final.
             self._refs_as_written = True
         return self._gen_any(self.schema)
 
