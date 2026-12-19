@@ -13,6 +13,7 @@ import re
 import socket
 import stat
 import sys
+import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -421,6 +422,43 @@ class TestLocalSocketPeerNetwork:
         with pytest.raises(UserError, match='0700'):
             async with LocalSocketPeerNetwork(group).join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
+
+    @pytest.mark.parametrize('mode', [0o777, 0o770, 0o707, 0o1777])
+    async def test_a_directory_above_the_group_that_others_can_change_is_refused(self, group: Path, mode: int) -> None:
+        above = group / 'above'
+        above.mkdir()
+        above.chmod(mode)
+        with pytest.raises(UserError, match=r'above peer directory'):
+            async with LocalSocketPeerNetwork(above / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        above.chmod(0o755)
+        async with LocalSocketPeerNetwork(above / 'peers').join(handle='alice'):
+            pass
+
+    async def test_a_socket_swapped_for_a_symlink_is_not_chmodded(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        victim = group / 'victim'
+        victim.touch()
+        victim.chmod(0o644)
+        bind = socket.socket.bind
+
+        def bind_then_swap(sock: socket.socket, address: str) -> None:
+            bind(sock, address)
+
+            def swap() -> None:
+                Path(address).unlink()
+                Path(address).symlink_to(victim)
+
+            worker = threading.Thread(target=swap)
+            worker.start()
+            worker.join()
+
+        monkeypatch.setattr(socket.socket, 'bind', bind_then_swap)
+        with pytest.raises(UserError, match='not a socket'):
+            async with LocalSocketPeerNetwork(group).join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        assert stat.S_IMODE(victim.stat().st_mode) == 0o644
 
     async def test_a_file_or_relative_path_is_refused(self, group: Path) -> None:
         file = group / 'file'
