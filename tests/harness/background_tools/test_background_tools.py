@@ -714,15 +714,19 @@ The user wants you to delete X.\
 
         assert result.usage.tool_calls == 1
 
-    async def test_skipped_background_call_delivers_skip_result_and_counts_once(self) -> None:
+    async def test_skipped_background_call_delivers_skip_result_and_counts_once(
+        self, instrumented: Instrumented
+    ) -> None:
         ran: list[bool] = []
+        instrumentation, exporter = instrumented(False)
         guard = _ExecuteHookGuard[object](stage='before', error_factory=lambda: SkipToolExecution('skipped by hook'))
-        agent = Agent(_model_calling('guarded'), capabilities=[BackgroundTools(tools='all'), guard])
+        agent = Agent(_model_calling('guarded'), capabilities=[BackgroundTools(tools='all'), guard, instrumentation])
 
         @agent.tool_plain
         async def guarded() -> str:
-            ran.append(True)
-            return 'value'  # pragma: no cover -- the guard skips every call
+            # The guard skips every call, so this never runs.
+            ran.append(True)  # pragma: no cover
+            return 'value'  # pragma: no cover
 
         result = await agent.run('go')
 
@@ -730,6 +734,8 @@ The user wants you to delete X.\
         assert ran == []
         assert result.output == 'done'
         assert result.usage.tool_calls == 1
+        span = _summary(_span(exporter, 'background_tools execute guarded'))
+        assert (span['attributes'][_OUTCOME], span['status']) == ('success', 'UNSET')
 
     async def test_permissions_denied_background_call_delivers_denial(self, tmp_path: Path) -> None:
         agent = Agent(

@@ -230,7 +230,8 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
   the tool or a `before_tool_execute` or `after_tool_execute` hook), plus a `ValidationError` from
   those hooks, are delivered as failed follow-ups. `ModelRetry` and `ValidationError` count toward
   `retries` on delivery, and a result resets the count (the started message does neither, so
-  `ctx.retry` and `ctx.last_attempt` match sequential tools). Other tool exceptions end the run with the original
+  `ctx.retry` and `ctx.last_attempt` match sequential tools). A `SkipToolExecution` raised by a hook is delivered
+  as the call's result, counts as a successful call, and resets the retry count. Other tool exceptions end the run with the original
   exception, as for a sequential tool; raising `CancelledError` ends it as `RunCancelled`, like
   `ctx.cancel()`; exhausted retries end it with `UnexpectedModelBehavior`. Either way, the run ends at its next step after
   any in-flight model request finishes. A tool can call `ctx.cancel()` to stop the run and its

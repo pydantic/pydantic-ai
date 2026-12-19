@@ -45,6 +45,7 @@ from pydantic_ai.tools import (
     DeferredToolRequests,
     RunContext,
     ToolDefinition,
+    ToolDenied,
     ToolSelector,
     matches_tool_selector,
 )
@@ -230,6 +231,9 @@ def _outcome_of_error(error: BaseException) -> _OutcomeLabel:
 
     The names are `ToolReturnPart.outcome`'s, plus `error` for an exception that ends the run.
     """
+    if isinstance(error, SkipToolExecution):
+        # The skip's result is delivered like a successful call's, so it does not end the run.
+        return 'success'
     if isinstance(error, _RETRIED_ERRORS):
         return 'retried'
     if isinstance(error, _FAILED_ERRORS):
@@ -290,6 +294,11 @@ def _format_background_cancelled(tool_name: str, task_id: str, reason: str | Non
     """Describe a cancelled detached background call to the model as a failed result."""
     message = reason or f"Tool '{tool_name}' was cancelled before it finished."
     return make_background_result(tool_name, task_id, message, failed=True)
+
+
+def _skipped_result(result: Any) -> Any:
+    """A skip's result as core delivers it: a `ToolDenied`'s message, not the object itself."""
+    return result.message if isinstance(result, ToolDenied) else result
 
 
 def _format_background_result(tool_name: str, task_id: str, result: Any) -> BackgroundToolResultPart:
@@ -1183,7 +1192,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 completion = _Completion(
                     tool_name,
                     ctx.max_retries,
-                    _format_background_result(tool_name, task_id, exc.result),
+                    _format_background_result(tool_name, task_id, _skipped_result(exc.result)),
                     dispatched,
                     succeeded=True,
                 )
