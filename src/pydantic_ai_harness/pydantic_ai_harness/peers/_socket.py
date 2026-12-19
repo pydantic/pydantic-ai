@@ -267,13 +267,19 @@ def refuse_foreign_symlinks(directory: Path, depth: int = 0) -> None:
     if depth > 40:
         raise UserError(f'Peer directory {directory} passes through too many symlinks.')
     for component in (directory, *directory.parents):
-        with suppress(FileNotFoundError):
+        try:
             link = component.lstat()
-            if not stat.S_ISLNK(link.st_mode):
-                continue
-            if link.st_uid not in (os.geteuid(), 0):
-                raise UserError(f'{component}, in peer directory {directory}, is a symlink another user owns.')
-            refuse_foreign_symlinks(component.parent / os.readlink(component), depth + 1)
+        except FileNotFoundError:
+            continue
+        except OSError as error:  # A loop of symlinks, among others.
+            raise UserError(
+                f'Peer directory {directory} cannot be checked at {component}: {error.strerror}.'
+            ) from error
+        if not stat.S_ISLNK(link.st_mode):
+            continue
+        if link.st_uid not in (os.geteuid(), 0):
+            raise UserError(f'{component}, in peer directory {directory}, is a symlink another user owns.')
+        refuse_foreign_symlinks(component.parent / os.readlink(component), depth + 1)
 
 
 def prepare_directory(directory: Path) -> Path:

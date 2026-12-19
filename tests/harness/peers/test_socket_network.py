@@ -489,6 +489,14 @@ class TestLocalSocketPeerNetwork:
             async with LocalSocketPeerNetwork(group / 'x' / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
 
+    async def test_a_loop_of_symlinks_is_refused(self, group: Path) -> None:
+        (group / 'a').symlink_to(group / 'b')
+        (group / 'b').symlink_to(group / 'a')
+        for path, message in ((group / 'a', 'too many symlinks'), (group / 'a' / 'peers', 'cannot be checked')):
+            with pytest.raises(UserError, match=message):
+                async with LocalSocketPeerNetwork(path).join(handle='alice'):
+                    raise AssertionError('joined')  # pragma: no cover
+
     async def test_a_symlink_another_user_owns_behind_one_of_ours_is_refused(
         self, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
