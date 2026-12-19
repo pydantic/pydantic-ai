@@ -189,12 +189,11 @@ async def test_run_worker_uses_console_mode_only_for_non_inline(monkeypatch: pyt
     assert events == []
 
 
-def test_default_read_key_delegates_to_termflow_when_not_windows_tty(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_default_read_key_delegates_to_termflow_when_not_windows_tty(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_read_key(*, timeout: float) -> str:
         return f'tf:{timeout}'
 
     monkeypatch.setattr(menu_worker, '_termflow_read_key', fake_read_key)
     monkeypatch.setattr(menu_worker.sys, 'platform', 'linux')
-    assert menu_worker._read_key(timeout=0.05) == 'tf:0.05'  # pyright: ignore[reportPrivateUsage]
-    with menu_worker._windows_console_mode():  # pyright: ignore[reportPrivateUsage]
-        pass
+    assert menu_worker.menu_key() == 'tf:0.05'
+    assert await menu_worker.run_worker(lambda: 'ok', inline=False) == 'ok'
