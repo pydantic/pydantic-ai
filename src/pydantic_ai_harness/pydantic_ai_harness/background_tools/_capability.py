@@ -287,16 +287,16 @@ def _format_background_failure(tool_name: str, task_id: str, error: _SignalledEr
         else:
             content = error.tool_failed.content
         message = content if isinstance(content, str) and content else type(error).__name__
-    return make_background_result(tool_name, task_id, message, failed=True)
+    return make_background_result(tool_name, task_id, message, outcome='failed')
 
 
 def _format_background_cancelled(tool_name: str, task_id: str, reason: str | None = None) -> BackgroundToolResultPart:
     """Describe a cancelled detached background call to the model as a failed result."""
     message = reason or f"Tool '{tool_name}' was cancelled before it finished."
-    return make_background_result(tool_name, task_id, message, failed=True)
+    return make_background_result(tool_name, task_id, message, outcome='failed')
 
 
-def _skipped_delivery(result: Any) -> tuple[Any, str | None]:
+def _skipped_delivery(result: Any) -> tuple[Any, Literal['failed', 'denied'] | None]:
     """A skip's result and frame outcome as core delivers them: a `ToolDenied`'s message with `'denied'`."""
     if isinstance(result, ToolDenied):
         return result.message, 'denied'
@@ -304,7 +304,7 @@ def _skipped_delivery(result: Any) -> tuple[Any, str | None]:
 
 
 def _format_background_result(
-    tool_name: str, task_id: str, result: Any, *, outcome: str | None = None
+    tool_name: str, task_id: str, result: Any, *, outcome: Literal['failed', 'denied'] | None = None
 ) -> BackgroundToolResultPart:
     """The call's result as model-visible content: the return value, its files, then any `ToolReturn.content`."""
     if isinstance(result, ToolReturn):
@@ -432,7 +432,9 @@ async def _run_detached_call(
         except anyio.get_cancelled_exc_class():
             outcome = ('cancelled', _format_background_cancelled(tool_name, task_id, adopted.cancel_reason), None)
         except Exception as exc:
-            part = make_background_result(tool_name, task_id, f'Tool failed with {type(exc).__name__}.', failed=True)
+            part = make_background_result(
+                tool_name, task_id, f'Tool failed with {type(exc).__name__}.', outcome='failed'
+            )
             outcome = ('error', part, exc)
         else:
             outcome = ('ok', _format_background_result(tool_name, task_id, result), None)
