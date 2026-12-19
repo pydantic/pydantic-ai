@@ -710,3 +710,38 @@ async def test_stream_node_error_recoverable_via_override_next():
 
     assert run.output == 99
     assert state.counter == 99
+
+
+@pytest.mark.parametrize('use_next', [False, True], ids=['override_next', 'next'])
+async def test_join_waits_for_resubmitted_task(use_next: bool):
+    """Resubmitting the failed task must keep the join open until its result arrives."""
+    g = GraphBuilder(input_type=list[int], output_type=list[int])
+    attempts = 0
+
+    @g.step
+    async def probe(ctx: StepContext[None, None, int]) -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError
+        return ctx.inputs
+
+    join = g.join(reduce_list_append, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).map(downstream_join_id=join.id).to(probe),
+        g.edge_from(probe).to(join),
+        g.edge_from(join).to(g.end_node),
+    )
+    async with g.build().iter(inputs=[1]) as run:
+        batch = await run.next()
+        assert not isinstance(batch, EndMarker)
+        with pytest.raises(TimeoutError):
+            await run.next()
+        if use_next:
+            await run.next(batch)
+        else:
+            run.override_next(batch)
+        async for _ in run:
+            pass
+        assert run.output == [1]
+        assert attempts == 2
