@@ -512,8 +512,10 @@ async def test_recalls_same_repo_worktree_subdir_and_removed_excludes_archived_a
     assert 'alpha-main-token' not in bare_wt_out
 
     # Requesting an out-of-repo run_id explicitly fails closed.
-    blocked, _ = await _run_search(host=host, query='alpha-other-repo-token', run_id='run-other')
-    assert "No matches for 'alpha-other-repo-token' in persisted history." in blocked
+    # The query matches an in-scope run too, so ignoring `run_id` would show it.
+    blocked, _ = await _run_search(host=host, query='alpha', run_id='run-other')
+    assert "No matches for 'alpha' in persisted history." in blocked
+    assert 'alpha-main-token' not in blocked
 
     # A session opened inside the forged directory cannot reach the victim repo's live or removed sessions.
     forged_host = _coder_host(workspace=forged, conversation_id='conv-forged-live', steps=steps, sessions=catalog)
@@ -1110,8 +1112,10 @@ async def test_same_model_default_excludes_other_models_and_imports_until_opted_
     assert 'opal-claude-import' not in hosted_out
 
     # Step-run direct run_id request for an excluded other-model run also fails closed.
-    blocked, _ = await _run_search(host=hosted_host, query='opal-ollama-local', run_id='run-conv-ollama')
-    assert "No matches for 'opal-ollama-local' in persisted history." in blocked
+    # The query matches an allowed run too, so ignoring `run_id` would show it.
+    blocked, _ = await _run_search(host=hosted_host, query='opal', run_id='run-conv-ollama')
+    assert "No matches for 'opal' in persisted history." in blocked
+    assert 'opal-hosted-same' not in blocked
 
     # Default (unsaved `session_recall`) on agent default (`model=None`): sees default-model sessions, excludes imports and other models.
     default_host = _coder_host(

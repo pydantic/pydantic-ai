@@ -5,7 +5,7 @@ Not VCR tests: the behavior is local SQLite index upkeep and which saved session
 
 from __future__ import annotations
 
-import fcntl
+import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -103,9 +103,12 @@ async def test_recall_reaches_every_saved_session_once_the_index_is_built(tmp_pa
     assert 'garnet-other-model' in (await _run_search(host=opted_in, query='garnet'))[0]
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='the build lock is a POSIX `fcntl` lock')
 async def test_the_index_is_left_to_the_process_holding_its_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import fcntl
+
     monkeypatch.setattr(coder_recall, '_INDEX_RETRY_SECONDS', 0)
     database = tmp_path / 'sessions.db'
     store = SqliteSessionStore(database=database)
@@ -216,14 +219,23 @@ async def test_coder_builds_the_index_while_the_session_runs(tmp_path: Path) -> 
     assert index.ready
     await plugin.on_session_end(SessionEnd(reason='exit'))
 
+    # With `session_recall` off, a session on an indexable store starts no build.
+    off_store = SqliteSessionStore(database=tmp_path / 'off-sessions.db')
+    off_steps = step_store(off_store)
+    off_index = search_index(off_steps)
+    assert off_index is not None
     off = _coder_host(
         workspace=tmp_path,
         conversation_id='current',
-        steps=InMemoryStepStore(),
-        sessions=None,
+        steps=off_steps,
+        sessions=_StoreCatalog(off_store),
         extra_settings={'session_recall': False},
     )
-    await CoderPlugin[None].from_host(off).on_session_start(SessionStart(agent=Agent(TestModel())))
+    off_plugin = CoderPlugin[None].from_host(off)
+    await off_plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+    await off_index.wait()
+    assert not off_index.ready
+    await off_plugin.on_session_end(SessionEnd(reason='exit'))
 
 
 async def test_ending_one_session_leaves_the_build_to_the_others(

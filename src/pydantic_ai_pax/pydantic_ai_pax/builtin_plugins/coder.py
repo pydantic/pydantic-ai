@@ -221,9 +221,9 @@ class CoderSettings(BaseModel):
         default=True,
         validation_alias=AliasChoices('conversation_search', 'session_recall'),
         description=(
-            'Let the model search this conversation and earlier saved sessions in this repository. By default only '
-            'sessions held with the current model are searched; once saved, even as true, every unarchived session '
-            'in this repository is.'
+            'Let the model search this conversation and earlier saved sessions: in any repository once the search '
+            'index is built, and in this repository until then. By default only sessions held with the current model '
+            'are searched; once saved, even as true, every unarchived session is.'
         ),
     )
     cache_notices: bool = Field(
