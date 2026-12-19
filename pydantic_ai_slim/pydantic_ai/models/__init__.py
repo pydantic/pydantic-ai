@@ -2786,8 +2786,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             tool_output_notes = self._carried_tool_output_notes(
                 message, _replies_since_request(messages, index), framed_kinds=framed_kinds
             )
-            carried_at = self._frame_index_with_carried_content(
-                parts, None, following=[*following, *earlier], tool_output_notes=tool_output_notes
+            carried_at = self._carried_content_index(
+                parts, following=[*following, *earlier], tool_output_notes=tool_output_notes
             )
             other_frame = other_frame or carried_at is not None
             frame_at = carried_at if frame_at is None else frame_at
@@ -3157,22 +3157,19 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             frame_at = len(parts)
         return frame_at
 
-    def _frame_index_with_carried_content(
+    def _carried_content_index(
         self,
         parts: list[ModelRequestPart],
-        frame_at: int | None,
         *,
         following: list[ModelMessage],
         tool_output_notes: Sequence[SystemPromptPart],
     ) -> int | None:
-        """`frame_at`, or the end of a request's `parts` when only what replies carry gets a frame or a note there.
+        """The end of a request's `parts` when what replies carry gets a frame or a note there, or `None`.
 
         `following` are the replies whose reasoning is noted in the request: reasoning in them that this adapter
         replays in a user turn is a frame there. `tool_output_notes` are the request's notes for native tool results
         the replies since the previous request send back as a function tool's output (`_carried_tool_output_notes`).
         """
-        if frame_at is not None:
-            return frame_at
         return len(parts) if tool_output_notes or self._carried_thinking(following) else None
 
     def _carried_thinking(self, following: list[ModelMessage]) -> list[ThinkingPart]:
