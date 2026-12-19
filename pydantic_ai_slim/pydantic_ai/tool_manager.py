@@ -1085,12 +1085,7 @@ class ToolManager(Generic[AgentDepsT]):
         tool = self.tools.get(name)
         if tool is not None and (unavailable := self._unavailable_reason(tool.tool_def)) is not None:
             raise _ToolUnavailable(unavailable, tool)
-        # Checked whether or not the tool is still defined: the model was told it was withdrawn, so a call to it
-        # is refused even where a `before_model_request` hook only left it out of the request. An output tool is never
-        # recorded as withdrawn, so it isn't checked.
-        output_tool = tool is not None and isinstance(tool.toolset, OutputToolset)
-        if not output_tool and name in self._withdrawn():
-            raise _ToolWithdrawn(_TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
+        self._refuse_if_withdrawn(name, tool)
         if tool is None:
             # Name only what the model can call this turn, the same `is_tool_available` gate the unavailable-tool
             # check applies, so a name that tool search or `load_capability` has yet to reveal stays out of
@@ -1120,6 +1115,18 @@ class ToolManager(Generic[AgentDepsT]):
             if await self.root_capability._refuses_calls_to_withdrawn_tools(self.ctx):  # pyright: ignore[reportPrivateUsage]
                 raise
             return call.tool_name, e.tool
+
+    def _refuse_if_withdrawn(self, name: str, tool: ToolsetTool[AgentDepsT] | None) -> None:
+        """Raise `_ToolWithdrawn` if history records `name` as withdrawn.
+
+        Checked whether or not the tool is still defined: the model was told it was withdrawn, so a call to it is
+        refused even where a `before_model_request` hook only left it out of the request. An output tool is never
+        recorded as withdrawn, so it isn't checked.
+        """
+        if tool is not None and isinstance(tool.toolset, OutputToolset):
+            return
+        if name in self._withdrawn():
+            raise _ToolWithdrawn(_TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
 
     def _withdrawn(self) -> frozenset[str]:
         """The tools history records as withdrawn, worked out once per step: what history holds of them only changes between steps."""
