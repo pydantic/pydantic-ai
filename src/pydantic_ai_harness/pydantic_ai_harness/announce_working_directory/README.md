@@ -29,13 +29,13 @@ flowchart TB
 uv:
 
 ```bash
-uv add pydantic-ai-harness
+uv add 'pydantic-ai-harness[anthropic]'
 ```
 
 pip:
 
 ```bash
-pip install pydantic-ai-harness
+pip install 'pydantic-ai-harness[anthropic]'
 ```
 
 ```python

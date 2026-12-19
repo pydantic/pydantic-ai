@@ -30,7 +30,7 @@ flowchart TB
 ## Usage
 
 ```bash
-pip/uv-add pydantic-ai-harness
+pip/uv-add 'pydantic-ai-harness[anthropic]'
 ```
 
 ```python
