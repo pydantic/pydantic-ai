@@ -2867,6 +2867,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                         held.add(call_id)
         return held
 
+    def _adds_system_block(self, messages: list[ModelMessage]) -> bool:
+        # The native tool announcement is a user-channel block here, even if the server already holds it.
+        return self.system == 'openai' and self._server_stored_native_tool_frame(messages, new_messages=[])
+
     def _server_stored_native_tool_frame(self, messages: list[ModelMessage], new_messages: list[ModelMessage]) -> bool:
         """Whether the server holds a native tool frame, and so its announcement, from before `new_messages`.
 

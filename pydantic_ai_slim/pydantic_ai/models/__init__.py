@@ -3508,7 +3508,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
         stateless = _without_parts(messages, _renders_state)
         wrapped = wrap(stateless)
-        needed = needed or wrapped is not stateless
+        needed = needed or wrapped is not stateless or (
+            framing_announcement == 'when_needed' and self._adds_system_block(messages)
+        )
         if stateless is not messages:
             if needed:
                 messages = _without_parts(messages, lambda part: isinstance(part, _StateAnnouncement))
@@ -3520,6 +3522,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             standing_prompt_count=standing_prompt_count,
             model_request_parameters=model_request_parameters,
         )
+
+    def _adds_system_block(self, messages: list[ModelMessage]) -> bool:
+        """Whether the adapter adds a `<system>` block after `prepare_messages` on a model without inline prompts."""
+        return False
 
     def _announce_in_standing_prompt(
         self,
