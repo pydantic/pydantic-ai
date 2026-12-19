@@ -436,7 +436,8 @@ for project MCP servers, even in a `/workspace` conversation. The same cap appli
 `.mcp.json` and `.pax/mcp_servers.json` (including the `.clai` fallback) from the
 session folder up to the repository root. If you haven't
 trusted the session folder, the server's authority is `'none'`,
-even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more.
+even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more,
+and the model calls its tools through one bridge tool, with the server's tools as a catalog sent as data.
 See [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted).
 
 ### Code in a trusted folder that is not yours
@@ -5799,7 +5800,10 @@ pool or group, with fallback through its members, sending that model's own saved
 `model_settings=` merges over those for that turn (over the session's settings on a plain
 turn). Native `agent.run` drives the loop through tools to completion. Successful turns retain
 `result.all_messages()`; cancelled turns retain the prompt and messages captured by Pydantic AI,
-including interrupted responses and tool results. Failed turns leave the previous history intact.
+including interrupted responses and tool results. A failed turn is retained the same way once the
+model has answered, so the next prompt does not re-run tools that already finished; one that
+fails before that leaves the previous history intact. Drop a retained turn that keeps failing with
+`session.replace_messages(...)`.
 External tool side effects may already have occurred. History is in memory
 only. Structured outputs are supported and displayed after completion.
 

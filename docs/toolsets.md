@@ -737,6 +737,8 @@ print(LOG)
 
 _(This example is complete, it can be run "as is")_
 
+A wrapper that changes the tools it lists by overriding `get_tools()` should derive each tool from the one it was given. A custom wrapper toolset must build the tools it returns with `dataclasses.replace`, so tools from a lowered MCP server stay routed through its bridge. Otherwise the run raises a `UserError` rather than offer a server's tool as itself (see [lowering an untrusted server](capabilities/mcp.md#lowering-an-untrusted-server)).
+
 ## External Toolset
 
 If your agent needs to be able to call [external tools](deferred-tools.md#external-tool-execution) that are provided and executed by an upstream service or frontend, you can build an [`ExternalToolset`][pydantic_ai.toolsets.ExternalToolset] from a list of [`ToolDefinition`s][pydantic_ai.tools.ToolDefinition] containing the tool names, arguments JSON schemas, and descriptions.
