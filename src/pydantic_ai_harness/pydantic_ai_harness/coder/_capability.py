@@ -215,7 +215,7 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
         return replace(self, instruction_file_note=note, delegate=delegate)
 
     def _zone_authorities(self, workspace: Workspace) -> set[Authority]:
-        """The levels the workspace's `path_authority` zones set.
+        """The levels the entries of the workspace's `authority` mapping set.
 
         Decided from configuration alone: no file is looked up and no workspace method is called, since `for_run`
         runs before the run is authorized and a call could provision a sandbox. A zone at another level than the
