@@ -81,7 +81,7 @@ def launcher_env_vars() -> dict[str, str | None]:
 def restore_launcher_env(inherited: dict[str, str | None]) -> list[str]:
     """Drop launcher-only variables `.env` filled in for `pax acp`, restoring launcher values.
 
-    Returns the names `.env` had set, sorted.
+    Returns the names `.env` had set, sorted and escaped so a control byte in one cannot reach the terminal.
     """
     skipped = sorted(
         name for name, value in os.environ.items() if is_launcher_only(name) and inherited.get(name) != value
@@ -91,4 +91,4 @@ def restore_launcher_env(inherited: dict[str, str | None]) -> list[str]:
     for name, value in inherited.items():
         if value is not None:
             os.environ[name] = value
-    return skipped
+    return [ascii(name)[1:-1] for name in skipped]

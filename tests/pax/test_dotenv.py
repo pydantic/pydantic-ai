@@ -1386,6 +1386,25 @@ def test_each_ignored_variable_has_its_own_reason_and_pax_acp_blocks_the_telemet
     assert set(TELEMETRY_PREFIXES) <= set(LAUNCHER_ONLY_ENV_PREFIXES)
 
 
+def test_the_acp_notice_escapes_control_bytes_in_a_launcher_only_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A name the folder chose reaches the terminal escaped in the `pax acp` notice too."""
+    (tmp_path / '.env').write_text("'X\x1b]52;c;aWQK\x07_URL'=1\n", encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    _trust_launch_folder(tmp_path, monkeypatch)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+
+    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None: ...
+
+    monkeypatch.setattr(cli, '_serve_acp', serve_acp_stub)
+    entry_point.main()
+    err = capsys.readouterr().err
+    assert '\x1b' not in err
+    assert 'takes only from its launcher: X\\x1b]52;c;aWQK\\x07_URL' in err
+
+
 def test_the_notice_escapes_control_bytes_in_an_ignored_name(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
