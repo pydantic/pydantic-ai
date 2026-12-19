@@ -2093,8 +2093,8 @@ class RealtimeSession:
             placement: Accepted for parity with
                 [`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue], with the same restriction:
                 `'before_prompt'` takes only [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
-                kinds and [`StatePart`][pydantic_ai.messages.StatePart]s. A realtime session has no prompt request to place content in, so it's delivered as
-                `'append'` delivers it.
+                kinds and [`StatePart`][pydantic_ai.messages.StatePart]s. A realtime session has no prompt
+                request to place content in, so it's delivered as `'append'` delivers it.
 
         Returns:
             The `enqueue_id` of the queued message, or `None` when there was nothing to enqueue.
