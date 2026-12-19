@@ -6171,8 +6171,12 @@ class CapabilityPart:
                 return handler(source)
             # The class's policy is stamped on a part when code creates it, never when one is loaded: a part stored
             # without a policy, such as before its kind declared one, keeps none, so the history it's in stays as stored.
+            # The `ref` lets pydantic define the kind's schema once and refer to it at every use site, rather than copy it
+            # into each one; `id(cls)` keeps it unique when a kind of the same name is defined again.
             return pydantic_core.core_schema.no_info_before_validator_function(
-                _stored_without_compaction_survival, handler(source)
+                _stored_without_compaction_survival,
+                handler(source),
+                ref=f'{cls.__module__}.{cls.__qualname__}:{id(cls)}:stored_compaction_survival',
             )
         return _event_family_schema(
             handler,
