@@ -563,6 +563,8 @@ class TestWindowsWorkspaceOverflowStore:
             await store.read(workspace, 'c:/users/dev/project/.pydantic-ai-harness/tool-output/0b3dd8a9/call_1.0')
             == b'payload'
         )
+        with pytest.raises(FileNotFoundError):
+            await store.read(workspace, '0b3dd8a9/missing.0')
 
     @pytest.mark.parametrize(
         'handle',
