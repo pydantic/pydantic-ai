@@ -1781,8 +1781,8 @@ jobs:
   # change still proves them here, running just `tests/harness` and `tests/pax`, in two shards like
   # the full suite (three on 3.14, see below): as one shard, the 3.14 leg took a median 19.5 and up to
   # 24 minutes of its 30.
-  # 3.14 runs three shards to the other versions' two: since the 2026-12-19 baseline refresh, its
-  # second shard repeatedly lost its runner at about 93% of the tests.
+  # 3.14 runs three shards to the other versions' two: as two, a shard lost its runner at about
+  # 93% of its tests.
   test-lowest-versions:
     name: >-
       test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/${{
