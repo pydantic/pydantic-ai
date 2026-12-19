@@ -992,6 +992,13 @@ def _with_kind(rendered: Sequence[object], kind: str) -> list[object]:
     return json.loads(json.dumps(rendered).replace('test_parts.task_report', kind))
 
 
+def test_message_json_schema_names_each_capability_part_kind_once() -> None:
+    """Each capability part kind is one `$defs` entry under its class name, the same in every process."""
+    defs = ModelMessagesTypeAdapter.json_schema()['$defs']
+    assert [name for name in defs if re.search(r'_\d+$', name) or 'compaction_survival' in name] == []
+    assert {'StatePart', '_CapabilityContentPart', '_CapabilityInstructionPart'} <= set(defs)
+
+
 def test_kind_defined_after_the_schema_was_built_loads_as_itself() -> None:
     """A message schema built before a kind was defined still validates and dumps that kind as its own class."""
     adapter = TypeAdapter(list[ModelMessage], config=ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'))
