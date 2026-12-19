@@ -305,7 +305,9 @@ Here agents don't need to use the same deps.
     To give another agent the previous conversation as context, pass
     `message_history` to its run method. See
     [Sharing messages between agents](message-history.md#sharing-messages-between-agents)
-    for the details on instructions, system prompts, and tool context.
+    for the details on instructions, system prompts, and tool context. The second agent withdraws the
+    [state](capabilities/custom.md#state) keys the first one stated that it doesn't state itself, so the model
+    isn't left reading the first agent's values.
 
 Here we show two agents used in succession, the first to find a flight and the second to extract the user's seat preference.
 
