@@ -1556,6 +1556,160 @@ def test_apply_event_preserves_stream_part_indexes():
     )
 
 
+def test_tool_call_args_delta_with_unmapped_vendor_id_attaches_by_tool_call_id():
+    """Args deltas that arrive on a different vendor index must not be dropped.
+
+    Chat Completions providers normally keep one `index` per tool call, but a delta can carry
+    args for a call that was introduced under a different index (or by a second choice entry).
+    The manager has no part for that index, so without a `tool_call_id` fallback the delta becomes
+    an orphan `ToolCallPartDelta` that `get_parts()` excludes, and the call silently keeps `{}`.
+    No recorded stream re-indexes a call mid-stream (the shape is hardening, see #14620), so this
+    pins the manager's fallback directly rather than through a cassette.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+
+    event = manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    assert isinstance(event, PartStartEvent)
+    assert event.part == ToolCallPart(tool_name='get_weather', tool_call_id='call_1')
+    event = manager.handle_tool_call_delta(vendor_part_id=1, tool_name='get_time', args=None, tool_call_id='call_2')
+    assert isinstance(event, PartStartEvent)
+
+    events = [
+        manager.handle_tool_call_delta(vendor_part_id=7, args=args, tool_call_id='call_1')
+        for args in ('{"city":', '"Paris"}')
+    ]
+
+    # Both deltas land on `call_1` (part 0), not on the latest call, and the events point at that part.
+    assert events == snapshot(
+        [
+            PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{"city":', tool_call_id='call_1')),
+            PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='"Paris"}', tool_call_id='call_1')),
+        ]
+    )
+    # A delta for the later call skips past `call_1` to its own part.
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='{}', tool_call_id='call_2') == snapshot(
+        PartDeltaEvent(index=1, delta=ToolCallPartDelta(args_delta='{}', tool_call_id='call_2'))
+    )
+    # A delta that names a tool starts a new call even when its ID is known: it never falls back onto `call_1`.
+    event = manager.handle_tool_call_delta(
+        vendor_part_id=9, tool_name='get_time', args='{"x":1}', tool_call_id='call_1'
+    )
+    assert event == snapshot(
+        PartStartEvent(index=2, part=ToolCallPart(tool_name='get_time', args='{"x":1}', tool_call_id='call_1'))
+    )
+    assert manager.get_parts() == [
+        ToolCallPart(tool_name='get_weather', args='{"city":"Paris"}', tool_call_id='call_1'),
+        ToolCallPart(tool_name='get_time', args='{}', tool_call_id='call_2'),
+        ToolCallPart(tool_name='get_time', args='{"x":1}', tool_call_id='call_1'),
+    ]
+
+
+def test_tool_call_args_delta_does_not_attach_to_a_replaced_call():
+    """A fallback delta whose call was since replaced at the same vendor index starts its own part.
+
+    Like the test above, no recorded stream re-indexes a call mid-stream, so this pins the fallback directly.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_part(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    manager.handle_tool_call_part(vendor_part_id=0, tool_name='get_time', args=None, tool_call_id='call_2')
+
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{}', tool_call_id='call_1') is None
+    assert manager.get_parts() == [ToolCallPart(tool_name='get_time', tool_call_id='call_2')]
+    # The new (still nameless) part now owns `call_1`, so a later delta for it on yet another index lands there.
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='{}', tool_call_id='call_1') is None
+    assert manager.get_part_by_vendor_id(7) == ToolCallPartDelta(args_delta='{}{}', tool_call_id='call_1')
+
+
+def test_tool_call_args_delta_does_not_attach_by_a_call_id_a_delta_changed():
+    """After a delta changes a call's `tool_call_id`, the old ID no longer finds that call.
+
+    Not VCR-backed for the same reason as the tests above: no recorded stream re-indexes a call mid-stream.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    manager.handle_tool_call_delta(vendor_part_id=0, args='{"city":"Paris"}', tool_call_id='call_2')
+
+    # A delta for the old ID on an unmapped index starts its own part rather than appending to `call_2`.
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{"x":', tool_call_id='call_1') is None
+    assert manager.get_parts() == [
+        ToolCallPart(tool_name='get_weather', args='{"city":"Paris"}', tool_call_id='call_2')
+    ]
+    # The new ID still finds it.
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='', tool_call_id='call_2') is not None
+
+
+def test_tool_call_fallback_alias_is_dropped_when_its_part_is_replaced():
+    """An index the fallback aliased to a call stops resolving once that call's part is replaced by another call.
+
+    Not VCR-backed for the same reason as the tests above: no recorded stream re-indexes a call mid-stream.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_part(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    # Index 7 is aliased to `call_1` by the fallback.
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{"city":', tool_call_id='call_1') is not None
+    manager.handle_tool_call_part(vendor_part_id=0, tool_name='get_time', args='{}', tool_call_id='call_2')
+
+    # A later chunk on index 7 doesn't land on `call_2`, which now holds the aliased part's slot.
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='"Paris"}') is None
+    assert manager.get_parts() == [ToolCallPart(tool_name='get_time', args='{}', tool_call_id='call_2')]
+
+
+def test_tool_call_fallback_alias_is_not_followed_for_another_call():
+    """A call that starts, or a chunk that names another call, on an aliased index isn't merged into the aliased call.
+
+    A call can be `'private'` to a UI while the aliased one isn't, so merging would stream its arguments under the
+    other call's visibility. Not VCR-backed, as above.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{}', tool_call_id='call_1') is not None
+
+    event = manager.handle_tool_call_delta(vendor_part_id=7, tool_name='get_time', args='{}', tool_call_id='call_2')
+    assert event == snapshot(
+        PartStartEvent(index=1, part=ToolCallPart(tool_name='get_time', args='{}', tool_call_id='call_2'))
+    )
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='{}', tool_call_id='call_1') is not None
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='{"x":1}', tool_call_id='call_3') is None
+    assert manager.get_parts() == [
+        ToolCallPart(tool_name='get_weather', args='{}{}', tool_call_id='call_1'),
+        ToolCallPart(tool_name='get_time', args='{}', tool_call_id='call_2'),
+    ]
+
+
+def test_tool_call_fallback_skips_an_id_two_calls_share():
+    """A `tool_call_id` two parts carry doesn't resolve by the fallback, since it can't say which call a chunk is for.
+
+    Not VCR-backed, as above.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    manager.handle_tool_call_delta(vendor_part_id=1, tool_name='get_secret', args=None, tool_call_id='call_1')
+
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{"key":"x"}', tool_call_id='call_1') is None
+    assert manager.get_parts() == [
+        ToolCallPart(tool_name='get_weather', tool_call_id='call_1'),
+        ToolCallPart(tool_name='get_secret', tool_call_id='call_1'),
+    ]
+
+
+def test_tool_call_fallback_alias_is_dropped_once_its_id_is_shared():
+    """An alias made while an ID was unique stops resolving once a second call carries that ID.
+
+    Not VCR-backed, as above.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{}', tool_call_id='call_1') is not None
+    manager.handle_tool_call_delta(vendor_part_id=1, tool_name='get_secret', args=None, tool_call_id='call_1')
+
+    # A nameless chunk on the alias no longer lands on the first call.
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{"key":"x"}') is None
+    assert manager.get_parts() == [
+        ToolCallPart(tool_name='get_weather', args='{}', tool_call_id='call_1'),
+        ToolCallPart(tool_name='get_secret', tool_call_id='call_1'),
+    ]
+
+
 async def test_stream_end_releases_held_back_text():
     """A `StreamedResponse` flushes the parts manager, so a provider's iterator needn't."""
 
