@@ -8706,7 +8706,12 @@ def test_compaction_resets_loaded_capabilities_at_part_boundary() -> None:
 
 async def test_compaction_rehides_capability_tools_until_reloaded() -> None:
     """A capability whose load pair is before compaction starts hidden again, then its
-    tool is re-revealed after the model loads the capability in visible history."""
+    tool is re-revealed after the model loads the capability in visible history.
+
+    The summary is in a request, where a `compact_history` hook puts it, and the history records
+    no load after it. After a provider's compaction, which comes back in a response, the next
+    request records the load again instead (`test_a_history_rebuilt_without_run_id_keeps_the_load`
+    in `tests/test_capability_compaction.py`)."""
     capability = Capability[None](id='refunds', description='Refund tools.', defer_loading=True)
 
     @capability.tool_plain
@@ -8717,7 +8722,7 @@ async def test_compaction_rehides_capability_tools_until_reloaded() -> None:
         ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='old-load')]),
         ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='old-load')]),
         ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['issue_refund'], tool_call_id='old-load')]),
-        ModelResponse(parts=[CompactionPart(content='Summary.', provider_name='anthropic')]),
+        ModelRequest(parts=[CompactionPart(content='Summary.')]),
     ]
     visible_tools: list[list[str]] = []
 
@@ -8794,11 +8799,12 @@ async def _call_capability_tool_directly(
 async def test_capability_tool_called_after_compaction_is_refused_until_reloaded() -> None:
     """The boundary reset revokes availability, not just the schema: a capability-owned tool whose
     load pair sits pre-boundary is refused, so the model reloads and the post-compaction history
-    ends up carrying the load exchange that justifies the call."""
+    ends up carrying the load exchange that justifies the call. The summary is in a request, as a
+    `compact_history` hook leaves it, with no load recorded after it."""
     history: list[ModelMessage] = [
         ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='old-load')]),
         ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='old-load')]),
-        ModelResponse(parts=[CompactionPart(content='Summary: refund tooling exists.', provider_name='anthropic')]),
+        ModelRequest(parts=[CompactionPart(content='Summary: refund tooling exists.')]),
     ]
     capability, executed, refusals = await _call_capability_tool_directly(history)
 
@@ -8875,7 +8881,8 @@ async def test_searchable_corpus_survives_discovery_and_compaction() -> None:
 async def test_pre_compaction_tool_is_refused_until_rediscovered() -> None:
     """A model that remembers a pre-compaction tool from the summary is asked to search again
     rather than allowed to call it, so the search exchange that justifies the call is regenerated
-    on the near side of the boundary."""
+    on the near side of the boundary. The summary is in a request, as a `compact_history` hook
+    leaves it, with no discovery recorded after it."""
     toolset = FunctionToolset()
     executed: list[str] = []
 
@@ -8890,12 +8897,8 @@ async def test_pre_compaction_tool_is_refused_until_rediscovered() -> None:
         ModelRequest(
             parts=[ToolSearchReturnPart(content={'discovered_tools': [{'name': 'issue_refund'}]}, tool_call_id='s1')]
         ),
-        ModelResponse(
-            parts=[
-                CompactionPart(content='Summary: refund tooling exists.', provider_name='anthropic'),
-                TextPart('compacted'),
-            ]
-        ),
+        ModelResponse(parts=[TextPart('compacted')]),
+        ModelRequest(parts=[CompactionPart(content='Summary: refund tooling exists.')]),
     ]
 
     refusals: list[str] = []

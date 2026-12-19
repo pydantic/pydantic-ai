@@ -21,6 +21,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.cerebras import CerebrasProvider
+    from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
     from pydantic_ai.providers.cohere import CohereProvider
     from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.deepgram import DeepgramProvider
@@ -52,6 +53,8 @@ with try_import() as imports_successful:
 
     test_infer_provider_params = [
         ('anthropic', AnthropicProvider, 'ANTHROPIC_API_KEY'),
+        # Runs the user's own signed-in Claude Code, so it needs no API key.
+        ('claude-agent', ClaudeAgentProvider, None),
         ('cohere', CohereProvider, 'CO_API_KEY'),
         ('cloudflare', CloudflareProvider, 'CLOUDFLARE_API_TOKEN'),
         ('deepgram', DeepgramProvider, 'DEEPGRAM_API_KEY'),
