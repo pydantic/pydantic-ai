@@ -95,6 +95,7 @@ from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_fiel
 from ._mcp_skills import (
     SKILL_TOOL_METADATA_KEY,
     SKILL_TOOL_NAME,
+    SKILLS_EXTENSION_ID,
     list_skills,
     load_skill_file,
     skill_tool_def,
@@ -1646,7 +1647,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         if self.cache_tools and self._cached_skills is not None:
             return self._cached_skills
         generation = self._tools_cache_generation
-        skills = await list_skills(self)
+        async with self._connected():
+            published = SKILLS_EXTENSION_ID in (self.capabilities.extensions or {})
+            skills = await list_skills(self.client) if published else []
         if self.cache_tools and generation == self._tools_cache_generation:
             self._cached_skills = skills
         return skills
@@ -1884,7 +1887,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         tool: ToolsetTool[Any],
     ) -> Any:
         if (tool.tool_def.metadata or {}).get(SKILL_TOOL_METADATA_KEY):
-            return await load_skill_file(self, ctx, tool_args)
+            async with self._connected():
+                return await load_skill_file(
+                    self.client, self._list_skills, ctx, tool_args, raise_errors=self.tool_error_behavior == 'error'
+                )
         # `get_tools()` resolves the server's `execution.taskSupport` and the client's
         # `prefer_tasks` preference into the effective task path for this tool.
         use_task = bool((tool.tool_def.metadata or {}).get('task'))

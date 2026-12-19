@@ -15,7 +15,7 @@ import binascii
 import hashlib
 import posixpath
 import re
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urlsplit
@@ -29,9 +29,8 @@ from .tools import RunContext, ToolDefinition
 
 if TYPE_CHECKING:
     import yaml
+    from fastmcp.client import Client
     from fastmcp.skills import Skill, SkillResource, SkillsClientExtension
-
-    from .mcp import MCPToolset
 
 SKILLS_EXTENSION_ID = 'io.modelcontextprotocol/skills'
 SKILL_TOOL_NAME = 'load_mcp_skill'
@@ -68,15 +67,12 @@ def skill_key(uri: str) -> str:
     return unquote(parts.netloc + parts.path).removesuffix('SKILL.md').strip('/')
 
 
-async def list_skills(toolset: MCPToolset[Any]) -> list[Skill]:
-    """The server's skills that have a fixed list of files, or none if it doesn't publish skills.
+async def list_skills(client: Client[Any]) -> list[Skill]:
+    """The skills of a connected server that publishes them, leaving out those without a fixed list of files.
 
     A skill whose files are "dynamic" can't be checked against digests, and the spec lets clients decline to load it.
     """
-    async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
-        if SKILLS_EXTENSION_ID not in (toolset.capabilities.extensions or {}):
-            return []
-        skills = await toolset.client.list_skills()
+    skills = await client.list_skills()
     # Sorted, so the tool description doesn't change when the server lists the same skills in another order.
     return sorted((skill for skill in skills if isinstance(skill.resources, list)), key=lambda s: skill_key(s.uri))
 
@@ -112,26 +108,33 @@ def skill_tool_def(skills: Sequence[Skill], server_id: str | None) -> ToolDefini
 
 
 async def load_skill_file(
-    toolset: MCPToolset[Any], ctx: RunContext[Any], args: dict[str, Any]
+    client: Client[Any],
+    skills: Callable[[], Awaitable[list[Skill]]],
+    ctx: RunContext[Any],
+    args: dict[str, Any],
+    *,
+    raise_errors: bool,
 ) -> str | messages.BinaryContent | messages.ToolReturn:
     """Answer a `load_mcp_skill` call: load a skill's `SKILL.md`, or read another file of a loaded skill.
+
+    `client` must be connected, and `skills` gets the skills the model was shown.
 
     Raises:
         ModelRetry: If the skill or file doesn't exist, the skill isn't loaded yet, or a file doesn't match the
             entry it was loaded from, which means the skill changed on the server, or the server returns an
             error.
-        McpError: If the server returns an error and the toolset's `tool_error_behavior` is `'error'`.
+        McpError: If the server returns an error and `raise_errors` is set.
     """
     try:
-        return await _load_skill_file(toolset, ctx, args)
+        return await _load_skill_file(client, skills, ctx, args)
     except McpError as e:
-        if toolset.tool_error_behavior == 'error':
+        if raise_errors:
             raise
         raise exceptions.ModelRetry(f'The server returned an error: {e}') from e
 
 
 async def _load_skill_file(
-    toolset: MCPToolset[Any], ctx: RunContext[Any], args: dict[str, Any]
+    client: Client[Any], skills: Callable[[], Awaitable[list[Skill]]], ctx: RunContext[Any], args: dict[str, Any]
 ) -> str | messages.BinaryContent | messages.ToolReturn:
     # The schema isn't enforced for this tool, as the server validates arguments only for its own tools.
     key, path = args.get('skill'), args.get('path')
@@ -141,11 +144,10 @@ async def _load_skill_file(
     if path.startswith(('/', '../')) or path in ('.', '..'):
         raise exceptions.ModelRetry(f'`path` must be a file inside the skill, relative to it; got {path!r}.')
 
-    entry = await _entry(toolset, ctx, key, path)
+    entry = await _entry(client, skills, ctx, key, path)
     resource = _listed_file(entry, key, path)
 
-    async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
-        contents = await toolset.client.read_resource(resource.uri)
+    contents = await client.read_resource(resource.uri)
     text, data = _decoded(contents)
     if data is None or len(data) != resource.size or f'sha256:{hashlib.sha256(data).hexdigest()}' != resource.digest:
         raise exceptions.ModelRetry(f"The skill `{key}` changed on the server. Load it again with `path` 'SKILL.md'.")
@@ -162,7 +164,9 @@ async def _load_skill_file(
     )
 
 
-async def _entry(toolset: MCPToolset[Any], ctx: RunContext[Any], key: str, path: str) -> Skill:
+async def _entry(
+    client: Client[Any], skills: Callable[[], Awaitable[list[Skill]]], ctx: RunContext[Any], key: str, path: str
+) -> Skill:
     """The entry to read `path` against: the server's current one for `SKILL.md`, else the one loaded earlier."""
     held = None
     if path != 'SKILL.md':
@@ -177,14 +181,12 @@ async def _entry(toolset: MCPToolset[Any], ctx: RunContext[Any], key: str, path:
             )
     # The list the model was shown names the skill. A held entry must name one of them too, since history from a
     # client can carry an entry it made up.
-    skills = await toolset._list_skills()  # pyright: ignore[reportPrivateUsage]
-    listed = next((skill for skill in skills if skill_key(skill.uri) == key), None)
+    listed = next((skill for skill in await skills() if skill_key(skill.uri) == key), None)
     if listed is None or (held is not None and held.uri != listed.uri):
         raise exceptions.ModelRetry(f'The server has no skill `{key}` anymore.')
     if held is not None:
         return held
-    async with toolset._connected():  # pyright: ignore[reportPrivateUsage]
-        return await toolset.client.get_skill(listed.uri)
+    return await client.get_skill(listed.uri)
 
 
 def _listed_file(entry: Skill, key: str, path: str) -> SkillResource:
