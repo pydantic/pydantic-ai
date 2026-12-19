@@ -1450,11 +1450,10 @@ class ReportCaseRenderer:
         if not assertions and not new_assertions:  # pragma: no cover
             return EMPTY_CELL_STR
 
-        arrow = _arrow(self.ascii_only)
         if list(assertions) == list(new_assertions):
             old = ''.join([self._render_assertion_mark(a) for a in assertions.values()])
             new = ''.join([self._render_assertion_mark(a) for a in new_assertions.values()])
-            return old if old == new else f'{old} {arrow} {new}'
+            return old if old == new else f'{old} {_arrow(self.ascii_only)} {new}'
 
         return self._render_assertions_diff_by_name(assertions, new_assertions)
 
