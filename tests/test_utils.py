@@ -41,6 +41,7 @@ from pydantic_ai._utils import (
     is_provider_file_url,
     is_str_dict,
     is_youtube_url,
+    json_nesting_exceeds,
     merge_json_schema_defs,
     replace_no_init,
     run_in_executor,
@@ -1777,3 +1778,17 @@ def test_sync_entry_point_does_not_warn_about_a_missing_event_loop(
     with warnings.catch_warnings():
         warnings.simplefilter('error', DeprecationWarning)
         entry_point()
+
+
+@pytest.mark.parametrize(
+    ('text', 'exceeds'),
+    [
+        ('{"a": [1, {"b": 2}]}', False),
+        ('{"a": [[[1]]]}', True),
+        ('{"a": "[[[[ \\" {{{{"}', False),
+        ('[{}, {}, {}]', False),
+    ],
+)
+def test_json_nesting_exceeds(text: str, exceeds: bool):
+    """Brackets inside strings, escaped quotes included, don't count."""
+    assert json_nesting_exceeds(text, 3) is exceeds
