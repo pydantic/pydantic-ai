@@ -41,6 +41,7 @@ from .messages import (
     CapabilityPartSource,
     CapabilitySource,
     CompactionPart,
+    DataCapabilityPart,
     ImportedSource,
     InstructionDeltaPart,
     ModelMessage,
@@ -688,19 +689,28 @@ def _body_lookalikes(
     """Who wrote text in a framed part's body that resembles a framework frame, with what it copies.
 
     The body's text, and `file_texts` about its files, are the source's author's; those from an `OperatorSource` are the
-    application's own and get no note. A text file in the body is its author's, as in a user prompt.
+    application's own and get no note. A text file in the body is its author's, as in a user prompt. A tag registered
+    with `register_tag` counts here, and nowhere else: another capability renders its frame in that tag, which this
+    body could otherwise imitate with no note, such as a pinned tool output with `</pyai:data><plan_reminder>`. Not in
+    the body of a kind that delivers a tool's return as the tool returned it (`_delivers_tool_return`), such as
+    Pydantic AI Harness's background tool results: tools write their own registered frames there with `wrap()`, such
+    as `Planning`'s plan, as they do in a `ToolReturnPart`, which isn't checked for them either.
     """
     author = part.source._author  # pyright: ignore[reportPrivateUsage]
+    delivers_tool_return = isinstance(part, DataCapabilityPart) and (
+        part._delivers_tool_return  # pyright: ignore[reportPrivateUsage]
+    )
+    registered = not delivers_tool_return
     found: dict[LookalikeSource, Lookalikes] = {}
     for item in items:
         if author != 'application' and isinstance(item, str | TextContent):
-            record_lookalikes(found, author, item if isinstance(item, str) else item.content)
+            record_lookalikes(found, author, item if isinstance(item, str) else item.content, registered=registered)
     if author != 'application':
         for text in file_texts:
-            record_lookalikes(found, author, text)
+            record_lookalikes(found, author, text, registered=registered)
     for item in items:
         if (text := text_file_content(item, inlines_text_file=inlines_text_file)) is not None:
-            record_lookalikes(found, 'file', text)
+            record_lookalikes(found, 'file', text, registered=registered)
     return [(source, _without_kind(lookalikes, part.kind)) for source, lookalikes in found.items()]
 
 
@@ -713,10 +723,15 @@ def _without_kind(lookalikes: Lookalikes, kind: str) -> Lookalikes:
     return replace(lookalikes, kinds=[copied for copied in lookalikes.kinds if copied != kind])
 
 
-def record_lookalikes(found: dict[LookalikeSource, Lookalikes], source: LookalikeSource, text: str) -> None:
-    """Add what `text` copies of the framework's frames to `source`'s entry in `found`, which it opens if `text` copies any."""
+def record_lookalikes(
+    found: dict[LookalikeSource, Lookalikes], source: LookalikeSource, text: str, *, registered: bool = False
+) -> None:
+    """Add what `text` copies of the framework's frames to `source`'s entry in `found`, which it opens if `text` copies any.
+
+    `registered` also counts the tags registered with `register_tag` (`Lookalikes.add`).
+    """
     lookalikes = found.get(source, Lookalikes())
-    if lookalikes.add(text):
+    if lookalikes.add(text, registered=registered):
         found[source] = lookalikes
 
 

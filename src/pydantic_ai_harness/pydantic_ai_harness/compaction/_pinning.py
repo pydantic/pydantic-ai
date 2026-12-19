@@ -39,7 +39,7 @@ PinSource = Literal['user', 'tool', 'model']
 """Who wrote pinned content: the user, a tool, or the model."""
 
 _PINNED_TAG = register_tag('pinned')
-"""Kept registered so a `<pinned>` lookalike in another capability's body is escaped, as core does for every registered tag."""
+"""Kept registered so a `<pinned>` lookalike in another capability's body gets a note, as core gives every registered tag."""
 
 
 @dataclass(kw_only=True)

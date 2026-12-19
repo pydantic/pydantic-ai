@@ -6258,6 +6258,12 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
 
     _voice: ClassVar[CapabilityPartVoice | None] = 'data'
 
+    _delivers_tool_return: ClassVar[bool] = False
+    """Whether the body is a tool's return as the tool returned it, which can hold the tool's own registered frames.
+
+    Private: Pydantic AI Harness's background tool results set it, so their bodies aren't checked for tags registered
+    with `register_tag`, as a `ToolReturnPart` isn't (`_capability_parts._body_lookalikes`)."""
+
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
         return self.content
 

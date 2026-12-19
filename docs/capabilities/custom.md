@@ -449,7 +449,7 @@ The accompanying <pyai:data kind="reviewer.feedback" reviewer="loop_check"> is f
 
 Every data kind shares the one `<pyai:data>` frame, the framework's own, and the `kind` attribute says what's in it. Retry feedback and validation errors keep frames of their own, `<pyai:retry_feedback>` and `<pyai:validation_errors>`: they're feedback the model should act on, not data.
 
-The note is a mid-conversation system message, or a `<system>` block on a model without one. The content goes between the tags exactly as written: nothing is escaped, a file goes in as a file, and content of more than one line starts and ends on lines of its own. Text in it that looks like a framework frame, such as a `<pyai:data>` tag of its own, gets a [note](../message-history.md#framework-frames-and-content-fidelity) naming who wrote it, like such text from a user.
+The note is a mid-conversation system message, or a `<system>` block on a model without one. The content goes between the tags exactly as written: nothing is escaped, a file goes in as a file, and content of more than one line starts and ends on lines of its own. Text in it that looks like a framework frame, such as a `<pyai:data>` tag of its own, or that opens or closes a tag registered with [`register_tag`][pydantic_ai.framing.register_tag], such as another capability's frame, gets a [note](../message-history.md#framework-frames-and-content-fidelity) naming who wrote it, like such text from a user.
 
 A data kind takes text, [structured content][pydantic_ai.messages.StructuredContent] or a sequence of user content such as files. Subclass `DataCapabilityPart[str]` to narrow it to text, so a type checker knows `content` is a `str` and loading history validates it.
 
@@ -525,7 +525,7 @@ A downgraded instruction part with `scope='request'` still applies to its own re
 
 A capability's `authority` is the most its content can carry. For a workspace capability, such as [`LocalWorkspace(authority=...)`](../workspace-custom.md#workspace-authority), it's also the default authority of the workspace's files. A file another capability reads through a workspace carries the workspace's level for that file, capped again by the reader's own `authority`.
 
-Text in a part's content that looks like a framework frame, such as its own `<pyai:data>` frame, gets a note in the application's voice naming who wrote it: the tool, the model, the file's author or the user, by the part's source. Text from an `OperatorSource` is the application's own and gets none.
+Text in a part's content that looks like a framework frame, such as its own `<pyai:data>` frame, or that opens or closes a tag registered with `register_tag` (except in Pydantic AI Harness's background tool results, which hold a tool's own registered frames), gets a note in the application's voice naming who wrote it: the tool, the model, the file's author or the user, by the part's source. Text from an `OperatorSource` is the application's own and gets none.
 
 ### Instructions below operator authority {#lowered-instructions}
 

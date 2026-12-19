@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic_ai.messages import DataCapabilityPart, TextContent, ToolResultSource, UserContent
 from pydantic_ai_harness._provenance import tagged_text
@@ -30,6 +30,10 @@ class BackgroundToolResultPart(
     around tool files it sends on the user channel, with a note that the tool wrote it, not the user or the application.
     Its content is what the tool returned, as text followed by any files, or the message of a failed call.
     """
+
+    _delivers_tool_return: ClassVar[bool] = True
+    """The body is a tool's return as the tool returned it, which can hold the tool's own registered frames, such as
+    `Planning`'s `<plan_reminder>`, so core doesn't note those as lookalikes, as it doesn't in a `ToolReturnPart`."""
 
     tool_name: str
     """The name of the tool that ran in the background."""

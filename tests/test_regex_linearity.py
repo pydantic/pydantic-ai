@@ -28,6 +28,7 @@ from pydantic_ai._framing import (
     _json_tag_openers,  # pyright: ignore[reportPrivateUsage]
     _lookalike_frame,  # pyright: ignore[reportPrivateUsage]
     _marked_lookalike_frame,  # pyright: ignore[reportPrivateUsage]
+    _tag_lookalike_pattern,  # pyright: ignore[reportPrivateUsage]
     _tag_openers,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai._griffe import _docstring_style_patterns  # pyright: ignore[reportPrivateUsage]
@@ -51,6 +52,7 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
             '_lookalike_frame': _lookalike_frame,
             '_cut_lookalike_frame': _cut_lookalike_frame,
             '_marked_lookalike_frame': _marked_lookalike_frame,
+            '_registered_lookalike': _tag_lookalike_pattern(('judge_feedback', 'plan_reminder', 'pinned')),
         }.items()
     },
     '_special_tokens': {
@@ -73,6 +75,9 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     ),
     '_framing.py::_lookalike_pattern': (
         'an alternation of the escaped system-voice and data frame tags, and of any `add_system_voice_tag` added',
+    ),
+    '_framing.py::_tag_lookalike_pattern': (
+        'an alternation of the escaped `register_tag` tags, sample registered names checked through `PATTERN_TABLES`',
     ),
     '_framing.py::_tag_openers': (
         "an alternation of the escaped built-in tags, and of the user's `register_tag` tags",
