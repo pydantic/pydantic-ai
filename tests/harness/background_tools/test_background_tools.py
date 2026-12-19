@@ -10,6 +10,7 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 import anyio
@@ -39,6 +40,7 @@ from pydantic_ai.capabilities import (
     Capability,
     CapabilityOrdering,
     Hooks,
+    LocalWorkspace,
     NodeResult,
     SetToolMetadata,
     ValidatedToolArgs,
@@ -48,6 +50,7 @@ from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
     ModelRetry,
+    SkipToolExecution,
     ToolFailed,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
@@ -112,6 +115,8 @@ from pydantic_ai_harness import (
     SubAgents,
 )
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
+from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgent
 from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -707,6 +712,40 @@ The user wants you to delete X.\
 
         result = await agent.run('go')
 
+        assert result.usage.tool_calls == 1
+
+    async def test_skipped_background_call_delivers_skip_result_and_counts_once(self) -> None:
+        ran: list[bool] = []
+        guard = _ExecuteHookGuard[object](stage='before', error_factory=lambda: SkipToolExecution('skipped by hook'))
+        agent = Agent(_model_calling('guarded'), capabilities=[BackgroundTools(tools='all'), guard])
+
+        @agent.tool_plain
+        async def guarded() -> str:
+            ran.append(True)
+            return 'value'  # pragma: no cover -- the guard skips every call
+
+        result = await agent.run('go')
+
+        assert _follow_up_seen(result.all_messages(), 'skipped by hook')
+        assert ran == []
+        assert result.output == 'done'
+        assert result.usage.tool_calls == 1
+
+    async def test_permissions_denied_background_call_delivers_denial(self, tmp_path: Path) -> None:
+        agent = Agent(
+            _model_calling('run_command', args='{"command": "git push"}'),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions('auto', rules=[PermissionRule('deny', command='git push')]),
+                BackgroundTools(tools='all'),
+            ],
+        )
+
+        result = await agent.run('go')
+
+        assert _follow_up_seen(result.all_messages(), 'denied')
+        assert result.output == 'done'
         assert result.usage.tool_calls == 1
 
     async def test_pending_background_call_counts_toward_tool_call_limit(self) -> None:

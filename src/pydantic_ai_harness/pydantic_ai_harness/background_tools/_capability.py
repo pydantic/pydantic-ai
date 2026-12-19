@@ -29,6 +29,7 @@ from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
     ModelRetry,
+    SkipToolExecution,
     ToolFailed,
     ToolFailedError,
     ToolRetryError,
@@ -1174,32 +1175,40 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             _backgrounded_call.set(call)
             try:
                 result = await execute()
+            except SkipToolExecution as exc:
+                # A hook skipped the call, so its body never ran for core to count it. Count it here, as core
+                # does for a skip; `_run`'s finally still releases the reservation, leaving one count.
+                ctx.usage.tool_calls += 1
+                completion = _Completion(
+                    tool_name,
+                    ctx.max_retries,
+                    _format_background_result(tool_name, task_id, exc.result),
+                    dispatched,
+                    succeeded=True,
+                )
             except ToolRetryError as exc:
                 # Core charged the tool body's `ModelRetry` to the issuing step, whose count the next step may
                 # already have carried over. `_settle` charges it on delivery instead, so it counts exactly once.
                 assert ctx.tool_manager is not None  # Set for every tool call.
                 ctx.tool_manager.failed_tools.discard(tool_name)
                 completion = failure(exc, retry=exc)
-            except (ModelRetry, ValidationError) as exc:
+            except (*_RETRIED_ERRORS, *_FAILED_ERRORS) as exc:
                 # Raised by an execute hook such as `before_tool_execute`. Core counts it outside
                 # `wrap_tool_execute`, so `_settle` does.
-                completion = failure(exc, retry=exc)
-            except _FAILED_ERRORS as exc:
-                completion = failure(exc)
+                completion = failure(exc, retry=exc if isinstance(exc, _RETRIED_ERRORS) else None)
             except anyio.get_cancelled_exc_class():
-                if adopted is not None and adopted.host_cancelled:
-                    completion = _Completion(
-                        tool_name,
-                        ctx.max_retries,
-                        _format_background_cancelled(tool_name, task_id, adopted.cancel_reason),
-                        dispatched,
-                    )
-                else:
+                if adopted is None or not adopted.host_cancelled:
                     # If no cancellation was requested from outside, the tool raised this itself, which a task can't
                     # report as a failure: it cancels the run, like `ctx.cancel()`.
                     await _propagate_requested_cancellation()
                     ctx.cancel()
                     return
+                completion = _Completion(
+                    tool_name,
+                    ctx.max_retries,
+                    _format_background_cancelled(tool_name, task_id, adopted.cancel_reason),
+                    dispatched,
+                )
             else:
                 completion = _Completion(
                     tool_name,
