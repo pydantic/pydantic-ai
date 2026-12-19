@@ -221,7 +221,10 @@ def _interleave(monkeypatch: pytest.MonkeyPatch, statement: str, action: Callabl
     fired = False
 
     def open_connection(
-        database: Path, *, isolation_level: Literal['DEFERRED', 'EXCLUSIVE', 'IMMEDIATE'] | None = 'DEFERRED', timeout: float = 5.0
+        database: Path,
+        *,
+        isolation_level: Literal['DEFERRED', 'EXCLUSIVE', 'IMMEDIATE'] | None = 'DEFERRED',
+        timeout: float = 5.0,
     ) -> sqlite3.Connection:
         conn = connect(database, isolation_level=isolation_level, timeout=timeout)
 
@@ -233,7 +236,7 @@ def _interleave(monkeypatch: pytest.MonkeyPatch, statement: str, action: Callabl
             fired = True
             try:
                 anyio.from_thread.run(run_action)
-            except BaseException:
+            except BaseException:  # pragma: no cover - only a failing race action reaches it
                 # SQLite ignores errors raised here; interrupting fails the statement instead.
                 conn.interrupt()
 
@@ -753,14 +756,33 @@ class TestStoredMessages:
         await _write(tmp_path / 'sessions.db', "UPDATE conversation_search_runs SET format_version = 'old'")
         assert await _search(_toolset(store), 'mango') == expected
 
-    async def test_a_first_index_derives_the_store_front_to_back(self, tmp_path: Path) -> None:
+    async def test_a_first_index_derives_the_store_front_to_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
         for i in range(50):
             messages: list[ModelMessage] = [_user(f'mango {i} {j}') for j in range(5)]
             await _seed_run(sqlite, str(i), messages, minute=i)
+        # Only an interrupted snapshot holds this message, so no run's record derives its keys.
+        await sqlite.register_run(RunRecord(run_id='held', started_at=_started(50)))
+        held: list[ModelMessage] = [_user('a draft only an interrupted step holds')]
+        await sqlite.save_snapshot(ContinuableSnapshot(run_id='held', step_index=0, messages=held, state='interrupted'))
+        # More stored messages than one 200-message batch derives.
+        (total,) = _rows(tmp_path / 'sessions.db', 'SELECT COUNT(*) FROM snapshot_messages')[0]
+        assert total == 251
+        before_any_run: list[object] = []
+
+        async def count_derived() -> None:
+            (derived,) = _rows(tmp_path / 'sessions.db', 'SELECT COUNT(*) FROM conversation_search_stored')[0]
+            before_any_run.append(derived)
+
+        _interleave(monkeypatch, 'SELECT seq, messages FROM snapshots', count_derived)
+
         assert 'mango' in await _search(_toolset(sqlite), 'mango')
+        # Every stored message, over more than one batch, had its keys before the first run loaded.
+        assert before_any_run == [total]
         (stored,) = _rows(tmp_path / 'sessions.db', 'SELECT COUNT(*) FROM conversation_search_stored')[0]
-        assert stored == len(_rows(tmp_path / 'sessions.db', 'SELECT sha256 FROM snapshot_messages'))
+        assert stored == total
         # A message that does not decode is left for the run holding it.
         await _write(tmp_path / 'sessions.db', 'DELETE FROM conversation_search_stored')
         await _write(tmp_path / 'sessions.db', 'UPDATE snapshot_messages SET message = \'{"kind": "request"}\'')
