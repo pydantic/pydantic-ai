@@ -87,7 +87,7 @@ Passwords aren't supported. `ssh` runs with `BatchMode=yes`, so a host that asks
 
 - Commands can do anything the remote user can. Give the agent a login with only the access it needs. Choose the variables commands need with `env=`, and don't pass your local environment through.
 - `env=` values show up in process listings. They travel inside the script `ssh` sends, which this machine passes to a local `sh` as arguments. While a command runs, other users on this machine can see them with `ps`. So can users on the host when `ssh` doesn't forward its input: `-n` or `-f` in `ssh_args`, or `StdinNull` in your SSH configuration. On a shared machine, keep secrets out of `env=`. Put them in a file only the remote user can read, or in the remote user's login environment.
-- Files the agent reads into the prompt are trusted as yours by default. For a checkout you didn't write, pass `authority='none'`, or `'user'` for the user's own files. Capabilities that put a file into the prompt then give it no more [authority](../workspace-custom.md#workspace-authority) than that. `path_authority` sets a level for single paths on the host, and `~` isn't expanded in them. Default: `'operator'`.
+- Files the agent reads into the prompt are trusted as yours by default. For a checkout you didn't write, pass `authority='none'`, or `'user'` for the user's own files. Capabilities that put a file into the prompt then give it no more [authority](../workspace-custom.md#workspace-authority) than that. A mapping, such as `{'.': 'none', 'AGENTS.md': 'operator'}`, sets a level for single paths on the host, and `~` isn't expanded in them. Default: `'operator'`.
 
 ## Limits
 

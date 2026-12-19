@@ -137,7 +137,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.code_mode` | `true` | Fold tools into a `run_code` tool, running in the Monty sandbox or a local IPython kernel per `run.code_mode_backend`. Off, every tool is called natively. |
 | `run.code_mode_backend` | `monty` | Code mode runner: `monty` runs inside the Monty sandbox with eager execution; `ipython` runs full CPython in a persistent local IPython kernel (requires `pydantic-ai-pax[ipython]`). |
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
-| `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto has a reviewer model check commands and asks before those it flags or that delete, push, install, or reach the network, always asks before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
+| `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto has a reviewer model check commands and asks only about those it flags as destructive or that delete, push, install, or reach the network, always asks before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system-prompt edits them. |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
@@ -177,7 +177,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
 | `GITHUB_COPILOT_INTEGRATION_ID` | The `Copilot-Integration-Id` Copilot requests carry, `vscode-chat` by default; see [Integration id](../../../docs/models/github-copilot.md#integration-id) |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex sessions are read from for `/resume` |
-| `PYTHONWARNINGS` | `default` shows library warnings, which Pax hides |
+| `PYTHONWARNINGS` | `default` enables library warnings, which Pax hides by default (written to `pax.log` during interactive sessions, or stderr in `-p`) |
 
 ### Files
 
@@ -195,6 +195,7 @@ preference, such as workspaces, is under `$XDG_STATE_HOME/pydantic-ai-pax/` (def
 | `spinners.json` | Your own spinners and speeds |
 | `logfire/`, `telemetry.log` | Logfire credentials, and export warnings kept off the screen |
 | `asyncio.log` | Event loop problems kept off the screen, such as connections reset while closing |
+| `pax.log` | Other unhandled background logs, Python warnings, unraisable errors, and thread tracebacks kept off the screen |
 | `/etc/pax/managed-settings.json` (see the table for other platforms) | [Managed settings](#managed-settings) |
 | `memory/` in the state folder | Notes the model saved with the [`memory` plugin](#memory-across-sessions), a folder per project |
 | `.pax/settings.json` in a repository | [Project settings](#project-settings) (falls back to `.clai/settings.json`) |
@@ -436,7 +437,8 @@ for project MCP servers, even in a `/workspace` conversation. The same cap appli
 `.mcp.json` and `.pax/mcp_servers.json` (including the `.clai` fallback) from the
 session folder up to the repository root. If you haven't
 trusted the session folder, the server's authority is `'none'`,
-even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more.
+even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more,
+and the model calls its tools through one gate tool, with the server's tools as a catalog sent as data.
 See [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted).
 
 ### Code in a trusted folder that is not yours
@@ -474,7 +476,8 @@ their initialization contributes to startup time.
 An enabled plugin whose module is not installed, such as a built-in saved by another
 Pax version, is skipped without a message; `/plugins list` shows why. Library
 warnings are hidden so they do not break up the display; pass `-W default` to
-Python or set `PYTHONWARNINGS=default` to see them. Log messages from Logfire and
+Python or set `PYTHONWARNINGS=default` to record them in `pax.log` during
+interactive sessions (or print them to stderr in `-p`). Log messages from Logfire and
 OpenTelemetry, such as export retries and timeouts, never print to the terminal
 either; logging handlers that a plugin configures still receive them.
 `/login` offers both Codex and GitHub Copilot without loading their integrations for
@@ -647,7 +650,8 @@ example by sourcing the `.env` in your shell's startup file.
 The trust decision, and where Pax keeps its settings and state, are read before the `.env` loads. A
 `.env` never moves Pax's own folders, picks its browser or sets its telemetry endpoint: values it sets for
 `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH` and
-`LOGFIRE_BASE_URL` are ignored, with a notice on stderr. Set them in your environment instead. `PAX_NO_SPLASH` is read before the `.env` loads, too.
+`LOGFIRE_BASE_URL` and every variable starting with `LOGFIRE_TOKEN` or `OTEL_EXPORTER_` (such as `LOGFIRE_TOKEN`
+and `OTEL_EXPORTER_OTLP_ENDPOINT`) are ignored, with a notice on stderr. Set them in your environment instead. `PAX_NO_SPLASH` is read before the `.env` loads, too.
 
 Existing environment variables take precedence, including empty values, and
 `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out
@@ -3035,7 +3039,7 @@ setting in `/plugins configure web` decides instead.
 | Mode | File writes | Shell commands | Tools that are not read-only |
 |---|---|---|---|
 | `full` | run | run | run |
-| `auto` (default) | run | run once a reviewer model clears them, except commands that delete (`rm -rf`), push (`git push`), rewrite history (`git reset --hard`, `git clean`), use `sudo`, reach the network (`curl`, `ssh`, ...), or install packages, which always ask | run once a reviewer model clears them, or ask |
+| `auto` (default) | run | run unless a reviewer model flags them as destructive, except commands that delete (`rm -rf`), push (`git push`), rewrite history (`git reset --hard`, `git clean`), use `sudo`, reach the network (`curl`, `ssh`, ...), or install packages, which always ask | run unless a reviewer model flags them as destructive |
 | `read-only` | ask | ask | ask |
 
 A tool that is not read-only is one annotated `read_only=False`, such as a mutating MCP tool; one with no annotation runs as
@@ -3061,8 +3065,9 @@ calls for approval outside `full` mode and while plan mode is on; other tools, s
 `auto`, the session reuses a harness [`ApprovalReviewer`](../../../docs/harness/approval-reviewer.md) for each review question.
 It uses the provider's small model when available, otherwise the session's model. It sees each command no rule decides, as the call the
 model made (the `run_code` cell, in code mode, when the command is written in it) with your prompt for the turn, but
-never tool results. In an interactive session, Pax runs commands the reviewer clears and asks you about the
-rest, including when a decision no longer applies. For commands that would go to review, Pax asks you directly
+never tool results. In an interactive session, Pax runs commands unless the reviewer flags them as destructive,
+and asks you about the flagged ones, including when a decision no longer applies; `no` and `unsure` run the
+command, while `yes` and a failed review ask. For commands that would go to review, Pax asks you directly
 if the same tool retries one you denied in this conversation during this session, even after compaction. A
 matching approval remembered for this session still takes precedence. In code mode, Pax asks you if it can't
 find the command text in the cell, either literally or with string escapes. When the reviewer checks a command
@@ -3084,7 +3089,7 @@ per run rather than bound to the agent. The model is told to do the work itself 
 Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks, and only you can approve it, one call at a time
 (the question offers no **Approve for this session**): a file write to your
 [Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
-folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log` and `asyncio.log`, the last two with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json` or its workspace registry under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
+folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log`, `asyncio.log` and `pax.log`, the last three with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json` or its workspace registry under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
 `grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, `pax sessions prune`, and `pax sessions compact`; and `git config`,
@@ -5507,10 +5512,10 @@ Earlier versions gave every agent the session's folder when it had no workspace;
 Pax sets up that workspace as it sets up its own, also for an agent a launcher passes to `chat()`: when it is the
 agent's first workspace, works in the launch directory, has an `id` (the default `'local_workspace'`, not
 `id=None`) and isn't inside a wrapper of the agent's, [`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) wraps
-it (under `--agent`, load its plugin with `-x workspace`). If it also leaves `authority` at its default, your [trust
-answer](#folder-trust) sets its authority and Pax lowers the same untrusted paths (vendored code, submodules,
-`workspace.untrusted_paths`), beneath any `path_authority=` entry you set; an `authority=` below `'operator'` is
-kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
+it (under `--agent`, load its plugin with `-x workspace`). If its `authority` also leaves the working directory (`'.'`)
+at `'operator'`, your [trust answer](#folder-trust) sets that level and Pax lowers the same untrusted paths (vendored
+code, submodules, `workspace.untrusted_paths`), beneath any path you set in an `authority` mapping; a working
+directory below `'operator'` is kept as you wrote it, with neither. Its commands get only `PATH`, `HOME`, the locale and the `env=` you pass, never
 Pax's own environment. An agent that already declared `LocalWorkspace('.')` now loses `'operator'` authority for
 its files in a folder you haven't trusted. `LocalWorkspace('.')` pins its root when Pax imports the agent, so
 `--resume` moves the session but not the agent's tools, which stay in the launch directory, also when a resumed

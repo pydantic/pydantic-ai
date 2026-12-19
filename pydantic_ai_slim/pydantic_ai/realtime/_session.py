@@ -1440,6 +1440,7 @@ class RealtimeSession:
             transcript_items_dropped=self._transcript_tap_drops,
             queue_dropped_deltas=self._queue_dropped_deltas,
             queue_dropped_structural=self._queue_dropped_structural,
+            capability_ids=self._capability_ids(),
         )
         self._loop = None
         for watchdog in (*self._transcript_watchdogs.values(), *self._barge_in_watchdogs.values()):
@@ -2892,6 +2893,22 @@ class RealtimeSession:
 
     # --- instrumentation --------------------------------------------------------------------------
 
+    def _capability_ids(self) -> list[str]:
+        """The ids of the session's capabilities, whose state statements the spans export with their ids.
+
+        Without content, an id a capability took from run content is left out, so its statements' id is withheld, as
+        the run span of a standard run withholds it.
+        """
+        if self._run_context is None:
+            return []
+        settings = self._session_instrumentation.settings
+        include_content = settings is not None and settings.include_content
+        return [
+            capability_id
+            for capability_id, capability in self._run_context.capabilities.items()
+            if include_content or not capability._id_is_content()  # pyright: ignore[reportPrivateUsage]
+        ]
+
     def _final_result_text(self) -> str | None:
         """The most recent assistant reply's text, for the session span's `final_result`.
 
@@ -3634,11 +3651,15 @@ class RealtimeSession:
         """End the `chat` spans of responses that ended while their close wasn't streamed (receiving stopped mid-frame)."""
         for response_id in list(self._session_instrumentation.chat_spans):
             message, input_messages = self._core.recorded_response(response_id)
-            self._session_instrumentation.end_chat_span(response_id, input_messages, message)
+            self._session_instrumentation.end_chat_span(
+                response_id, input_messages, message, capability_ids=self._capability_ids()
+            )
 
     def _response_closed(self, effect: ResponseClosed) -> None:
         self._frame_lost_response = self._frame_lost_response or effect.status == 'lost'
-        self._session_instrumentation.end_chat_span(effect.response_id, effect.input_messages, effect.message)
+        self._session_instrumentation.end_chat_span(
+            effect.response_id, effect.input_messages, effect.message, capability_ids=self._capability_ids()
+        )
         if effect.message is None:
             return
         # A run step here is one model response, as on a standard run (see `_execute_tool`).

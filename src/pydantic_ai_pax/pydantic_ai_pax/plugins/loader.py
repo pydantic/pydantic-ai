@@ -24,6 +24,7 @@ from rich.console import Console, RenderableType
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    Capability,
     CombinedCapability,
     DynamicCapability,
     Hooks,
@@ -229,7 +230,11 @@ _HOOKS = tuple(
     if isfunction(value) and not name.startswith('_') and name not in _NOT_HOOKS
 )
 _BASES = (AbstractCapability, WrapperCapability, CombinedCapability)
-_PASS_THROUGH = {getattr(base, method) for base in _BASES for method in (*_HOOKS, 'get_toolset')}
+_PASS_THROUGH = {getattr(base, method) for base in _BASES for method in (*_HOOKS, 'get_toolset')} | {
+    # It only relays the capability's `@capability.state` functions, which a group holds back until it's loaded, as it
+    # does any member's state.
+    Capability.get_state,
+}
 
 
 def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapability[DepsT]]:
