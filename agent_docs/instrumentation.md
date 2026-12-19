@@ -39,7 +39,7 @@ Each rule names its source. A PR that changes one changes documented behavior an
 
 ### Names, values and versions
 
-- A changed value on telemetry already emitted ships behind a new, non-default version; additive changes go to every version; the default version moves only at a major (#7582, following #4661 and #4219; `TODO(v3)` in `models/instrumented.py`).
+- Correcting a value that was wrong ships on every instrumentation version, in a minor release. A deliberate redesign of names or shapes ships behind a new, non-default version (#7582, following #4661 and #4219). Additive changes go to every version; the default version moves only at a major (`TODO(v3)` in `models/instrumented.py`).
 - A renamed attribute keeps the old name, marked deprecated, until a major (#15453).
 - A `gen_ai.*` name is used only once it's in a released semantic-conventions package (#16194 added `gen_ai.usage.reasoning.output_tokens` from 0.66b2 and deferred `gen_ai.request.reasoning.level`, #6559). `_otel_*.py` modules implement only spec-defined features ([pydantic_ai/AGENTS.md](../pydantic_ai_slim/pydantic_ai/AGENTS.md)).
 - What semconv doesn't name goes under `pydantic_ai.` (or stays one of the legacy bare keys). A capability's keys must start with its namespace or a standard OTel prefix, else `UserError`; third-party namespaces can't claim `pydantic_ai` or an OTel registry root (`_check_keys`, `RESERVED_NAMESPACE_ROOTS`, #13150).
@@ -94,7 +94,7 @@ A reviewer of a PR that touches the area verifies:
 
 1. **Content.** Every new attribute, event or status description that can quote run data (messages, tool arguments or results, instructions, settings, paths, errors) is gated on the span's content policy, and the content sweep covers the new channel. Anything recorded regardless of content is an id, count, size, name or outcome, and the PR says why.
 2. **Names.** New keys are released semconv names (the PR cites the semconv version) or start with `pydantic_ai.`; no new bare key. A rename keeps the old key, deprecated.
-3. **Versions.** A change to a value already emitted is behind a new, non-default version, with a test per version that differs.
+3. **Versions.** A fix to a wrong value already emitted applies to every version; a redesign of names or shapes is behind a new, non-default version, with a test per version that differs. The PR says which it is.
 4. **Errors.** Control flow (deferral, approval, skip, retry request, cancellation) leaves the status unset; real errors record only the exception type with content off.
 5. **Behavior.** With a recording tracer, a `NoOpTracer` and no instrumentation, the run returns the same result and raises the same error. Nothing is serialized for a span that isn't recording.
 6. **Usage.** New usage or cost attributes don't double count across the run span and its `chat` spans, or across a delegate's run.
@@ -107,7 +107,8 @@ A reviewer of a PR that touches the area verifies:
 
 - A new namespace or root under `pydantic_ai.*`, a non-semconv key under `gen_ai.*` (like `gen_ai.aggregated_usage.*`), or a new bare key. Which namespace new non-semconv attributes default to is an open question (#16898).
 - Adopting a semconv name not yet released, or retiring an emitted attribute.
-- A default `version` bump, a new version, or removing old ones. [docs/version-policy.md](../docs/version-policy.md) allows changing span attributes in a minor release, while practice (#7582) waits for a major: a maintainer settles which governs.
+- A changed value on telemetry already emitted, when it isn't clear whether it corrects a wrong value (every version) or redesigns it (a new version).
+- A default `version` bump, a new version, or removing old ones. [docs/version-policy.md](../docs/version-policy.md) lets the default version change in a minor release, while practice (#7582) waits for a major: a maintainer settles which governs.
 - A new content flag on `InstrumentationSettings`, or recording something new regardless of `include_content` (an identity, a governance attribute, instruction provenance).
 - Changing what counts as an error on core spans.
 - A new span type in core, or a new public `RunInstrumentation` method or argument.
