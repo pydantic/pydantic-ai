@@ -20,7 +20,7 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileWritte
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_pax import DEFAULT_PLUGINS, StreamRenderer
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
-from pydantic_ai_pax.builtin_plugins.browser import BrowserSettings
+from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserSettings
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderSettings
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin, CompactionSettings
 from pydantic_ai_pax.builtin_plugins.day_ai import DayAISource
@@ -52,6 +52,7 @@ from pydantic_ai_pax.models.model_settings import model_settings_from_json
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
@@ -1086,7 +1087,45 @@ def test_saved_blank_browser_domains_fail_closed_and_are_kept(tmp_path: Path, do
     [saved] = [plugin for plugin in store.plugins() if plugin.id == 'browser']
     assert saved.settings == settings
     with pytest.raises(ValidationError, match='Name at least one domain, or reset to allow every public host'):
-        BrowserSettings.model_validate(saved.settings)
+        CDPBrowserSettings.model_validate(saved.settings)
+
+
+def test_saved_cdp_browser_and_playwright_browser_follow_the_browser_name(tmp_path: Path) -> None:
+    """Saved `cdp_browser` rows surface as `browser` (keeping `cdp_browser` on disk), and legacy Playwright rows migrate.
+
+    Not a VCR test: local settings persistence and factory migration make no model request.
+    """
+    store = SettingsStore(tmp_path / 'cdp.db')
+    legacy_cdp = (
+        '{"id":"cdp_browser","factory":"pydantic_clai2.builtin_plugins.cdp_browser","enabled":true,'
+        '"settings":{"headless":false,"chrome_path":"/opt/chrome","chrome_sandbox":false}}'
+    )
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('cdp_browser', legacy_cdp))
+    [saved] = store.plugins()
+    assert saved.id == 'browser' and saved.enabled is True
+    assert saved.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
+    assert CDPBrowserSettings.model_validate(saved.settings).chrome_path == '/opt/chrome'
+    # Saving back keeps the stored id as `cdp_browser` so older builds keep sharing preferences.
+    store.save_plugin(saved.model_copy(update={'enabled': False}))
+    with closing(sqlite3.connect(store.path)) as connection:
+        rows = connection.execute('SELECT id FROM plugins').fetchall()
+    assert rows == [('cdp_browser',)]
+
+    # A legacy Playwright `browser` row upgrades its factory to `cdp_browser` and migrates `chromium_sandbox`.
+    pw_store = SettingsStore(tmp_path / 'playwright.db')
+    legacy_pw = (
+        '{"id":"browser","factory":"pydantic_clai2.builtin_plugins.browser","enabled":true,'
+        '"settings":{"headless":false,"chromium_sandbox":false,"allowed_domains":["example.com"]}}'
+    )
+    with closing(sqlite3.connect(pw_store.path)) as connection, connection:
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('browser', legacy_pw))
+    [pw_saved] = pw_store.plugins()
+    upgraded = ProcessPlugins(store=pw_store, builtin=DEFAULT_PLUGINS).upgrade(pw_saved)
+    assert upgraded.id == 'browser' and upgraded.enabled is True
+    assert upgraded.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
+    validated = CDPBrowserSettings.model_validate(upgraded.settings)
+    assert (validated.headless, validated.chrome_sandbox, validated.allowed_domains) == (False, False, ['example.com'])
 
 
 def test_database_without_requirement_tags_loads_unchanged(tmp_path: Path) -> None:
