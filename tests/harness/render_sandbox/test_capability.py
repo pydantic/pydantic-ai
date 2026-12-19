@@ -209,6 +209,61 @@ async def test_agent_run_works_in_the_sandbox_and_leaves_it_running(workspace_ha
 
 
 @posix_only
+async def test_a_run_uses_one_client_and_closes_it_when_the_run_ends(
+    workspace_harness: WorkspaceHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A run keeps one client open for all its operations, as DaytonaSandbox and SpritesSandbox do, and closes
+    # it when the run ends.
+    use_host_credentials(workspace_harness, monkeypatch)
+    capability = RenderSandbox(working_dir=str(workspace_harness.root))
+    await call_tools(
+        [capability, FileSystem()],
+        [
+            ('write_file', {'path': 'a.txt', 'content': '1'}),
+            ('write_file', {'path': 'b.txt', 'content': '2'}),
+            ('read_file', {'path': 'a.txt'}),
+        ],
+    )
+    assert len(workspace_harness.opened_clients) == 1
+    assert client_is_closed(workspace_harness.opened_clients[0])
+
+
+@posix_only
+async def test_a_child_run_leaves_the_parent_runs_client_open(
+    workspace_harness: WorkspaceHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_host_credentials(workspace_harness, monkeypatch)
+
+    async def touch(ctx: RunContext[None]) -> str:
+        await ctx.workspace.write_bytes('note.txt', b'kept')
+        return 'ok'
+
+    child = Agent(
+        TestModel(call_tools=['touch']),
+        deps_type=type(None),
+        tools=[touch],
+        capabilities=[RenderSandbox(working_dir=str(workspace_harness.root))],
+    )
+    closed_after_child: list[bool] = []
+
+    async def delegate(ctx: RunContext[None]) -> str:
+        await child.run('go', workspace=ctx.workspace)
+        closed_after_child.append(client_is_closed(workspace_harness.opened_clients[0]))
+        return 'ok'
+
+    parent = Agent(
+        TestModel(call_tools=['touch', 'delegate']),
+        deps_type=type(None),
+        tools=[touch, delegate],
+        capabilities=[RenderSandbox(working_dir=str(workspace_harness.root))],
+    )
+    await parent.run('go')
+    assert closed_after_child == [False]
+    assert len(workspace_harness.opened_clients) == 1
+    assert client_is_closed(workspace_harness.opened_clients[0])
+
+
+@posix_only
 async def test_later_runs_reattach_to_the_same_sandbox(workspace_harness: WorkspaceHarness) -> None:
     # Continuing from message history, or passing the stored ref, must reach the first run's sandbox.
     call = ToolCallPart('write_file', {'path': 'note.txt', 'content': 'kept'})
