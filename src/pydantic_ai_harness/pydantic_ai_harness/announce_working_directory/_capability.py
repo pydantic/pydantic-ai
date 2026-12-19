@@ -65,16 +65,20 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
 def _quoted(path: str) -> str:
     """`path` in double quotes, so a backtick, quote or line break in it can't end the value or add a line.
 
-    A path with no quote, control character or line separator is quoted as written, so the model copies it exactly, a
-    Windows path's backslashes and a non-ASCII name included. Any other path is a JSON string with those characters
-    escaped, which `json.dumps` leaves as they are past U+001F when it keeps non-ASCII text.
+    A path with no quote or `_must_escape` character is quoted as written, so the model copies it exactly, a Windows
+    path's backslashes and a non-ASCII name included. Any other path is a JSON string with those characters escaped,
+    which `json.dumps` leaves as they are past U+001F when it keeps non-ASCII text.
     """
-    if '"' not in path and not any(_breaks_a_line(char) for char in path):
+    if '"' not in path and not any(_must_escape(char) for char in path):
         return f'"{path}"'
     quoted = json.dumps(path, ensure_ascii=False)
-    return ''.join(f'\\u{ord(char):04x}' if _breaks_a_line(char) else char for char in quoted)
+    return ''.join(f'\\u{ord(char):04x}' if _must_escape(char) else char for char in quoted)
 
 
-def _breaks_a_line(char: str) -> bool:
-    """Whether `char` is a control character or a line or paragraph separator, which can start a line."""
-    return unicodedata.category(char) in {'Cc', 'Zl', 'Zp'}
+def _must_escape(char: str) -> bool:
+    """Whether `char` can't go in the line as it is.
+
+    A control character or a line or paragraph separator can start a line. A lone surrogate, which a directory name
+    that isn't valid UTF-8 decodes to, can't be encoded to send the request.
+    """
+    return unicodedata.category(char) in {'Cc', 'Zl', 'Zp', 'Cs'}

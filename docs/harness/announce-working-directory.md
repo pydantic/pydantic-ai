@@ -43,7 +43,7 @@ agent = Agent('{{ anthropic:large }}', capabilities=[LocalWorkspace('.'), Announ
 
 With a plain workspace, or one at `'operator'` authority, the model's instructions then include the line: `The working directory is "/home/me/project".`
 
-The path is in double quotes, as written. One with a quote or a control character such as a newline in it is quoted as a JSON string instead, so it can't end the value or add a line. A remote workspace reports the path itself, so under an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace] below `'operator'`, the line leaves the instructions and is stated in the conversation as data from this capability, at the workspace's authority.
+The path is in double quotes, as written. One with a quote, a control character such as a newline, a Unicode line or paragraph separator, or a byte that isn't valid UTF-8 in it is quoted as a JSON string instead, so it can't end the value or add a line. A remote workspace reports the path itself, so under an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace] below `'operator'`, the line leaves the instructions and is stated in the conversation as data from this capability, at the workspace's authority.
 
 ## Starting a sandbox
 
