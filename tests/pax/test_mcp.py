@@ -49,8 +49,8 @@ from pydantic_ai_pax.runtime.processes import program_executable
 from pydantic_ai_pax.ui.telemetry_log import runtime_log
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.conftest import unconfigured_logging
 from tests.pax.planted_programs import plant_programs
-from tests.pax.test_telemetry_log import unconfigured_logging
 
 
 def make_plugin(settings: dict[str, JsonValue], store: MCPStore | None = None) -> LoadedPlugin[None]:

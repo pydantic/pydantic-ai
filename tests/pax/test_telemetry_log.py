@@ -9,8 +9,7 @@ import os
 import sys
 import threading
 import warnings
-from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -31,6 +30,7 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.telemetry_log import detach_fastmcp_logger, runtime_log, telemetry_log, unhandled_log
+from tests.pax.conftest import unconfigured_logging
 from tests.pax.test_app_edges import inputs
 
 _METRICS = 'opentelemetry.exporter.otlp.proto.http.metric_exporter'
@@ -48,22 +48,6 @@ class _Exports(AbstractCapability[None]):
             return 'Failed.'
 
         return [Command(name='fail', description='Log export failures', handler=fail)]
-
-
-@contextmanager
-def unconfigured_logging() -> Generator[None]:
-    """Logging as the CLI leaves it, with no handler, inside the test body.
-
-    pytest's own root handlers would hide `logging.lastResort`, and it adds them again for the call phase, so a
-    fixture cannot remove them; restoring the same list before the call phase ends lets pytest remove its own.
-    """
-    root = logging.getLogger()
-    handlers = root.handlers
-    root.handlers = []
-    try:
-        yield
-    finally:
-        root.handlers = handlers
 
 
 async def _chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commands: list[str]) -> str:
@@ -602,3 +586,49 @@ def test_runtime_log_fastmcp_guard_survives_module_reload(tmp_path: Path, monkey
         assert fastmcp_logger.filters == [unrelated_filter]
     finally:
         fastmcp_logger.handlers, fastmcp_logger.propagate, fastmcp_logger.filters = before
+
+
+def test_telemetry_asyncio_and_runtime_logs_survive_module_reload(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Reloading `ui.telemetry_log` while `telemetry_log`, `asyncio` `unhandled_log`, and `runtime_log` are active keeps routing intact.
+
+    Local logging with no provider request, so not a VCR test.
+    """
+    tel_log = tmp_path / 'telemetry.log'
+    asyncio_log = tmp_path / 'asyncio.log'
+    pax_log = tmp_path / 'pax.log'
+    inner_log = tmp_path / 'inner.log'
+    isolated = logging.getLogger('pax_test.isolated_after_reload')
+    before_isolated = (isolated.propagate, list(isolated.handlers))
+    isolated.propagate = False
+    isolated.handlers = []
+    try:
+        with (
+            unconfigured_logging(),
+            telemetry_log(tel_log, console=Console(file=io.StringIO())),
+            unhandled_log(asyncio_log, ('asyncio',), notice='Loop problems', console=Console(file=io.StringIO())),
+            runtime_log(pax_log, console=Console(file=io.StringIO())),
+        ):
+            importlib.reload(telemetry_log_module)
+            logging.getLogger('logfire').warning('logfire after reload')
+            logging.getLogger('asyncio').warning('asyncio after reload')
+            logging.getLogger('other.library').warning('generic after reload')
+            isolated.warning('isolated after reload')
+            with telemetry_log_module.runtime_log(inner_log, console=Console(file=io.StringIO())):
+                logging.getLogger('other.library').warning('nested after reload')
+            assert capsys.readouterr().err == ''
+    finally:
+        isolated.propagate, isolated.handlers = before_isolated
+
+    tel_text = tel_log.read_text(encoding='utf-8')
+    asyncio_text = asyncio_log.read_text(encoding='utf-8')
+    pax_text = pax_log.read_text(encoding='utf-8')
+    assert 'WARNING logfire: logfire after reload' in tel_text
+    assert 'WARNING asyncio: asyncio after reload' in asyncio_text
+    assert 'WARNING other.library: generic after reload' in pax_text
+    assert 'WARNING pax_test.isolated_after_reload: isolated after reload' in pax_text
+    assert 'WARNING other.library: nested after reload' in pax_text
+    assert 'logfire after reload' not in pax_text
+    assert 'asyncio after reload' not in pax_text
+    assert not inner_log.exists()

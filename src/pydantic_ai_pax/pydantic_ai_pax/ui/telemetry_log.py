@@ -29,9 +29,15 @@ from pydantic_ai_pax.ui.rendering import theme
 _MAX_BYTES = 1_000_000
 
 
+@runtime_checkable
+class _PaxLogFile(Protocol):
+    _pax_log_file: bool
+
+
 class _LogFile(RotatingFileHandler):
     """A rotating log file that remembers whether it wrote anything and never reports its own failures."""
 
+    _pax_log_file = True
     wrote = False
     _failed = False
 
@@ -91,10 +97,12 @@ def _writes(
 
     A `NullHandler`, such as the one the `pax` entry point adds for the whole process, only discards them.
     """
-    skipped: tuple[type[logging.Handler], ...] = (
-        (logging.NullHandler,) if include_log_files else (logging.NullHandler, _LogFile)
+    return any(
+        handler is not ignoring
+        and not isinstance(handler, logging.NullHandler)
+        and (include_log_files or not isinstance(handler, _PaxLogFile))
+        for handler in logger.handlers
     )
-    return any(handler is not ignoring and not isinstance(handler, skipped) for handler in logger.handlers)
 
 
 def _shown(logger: logging.Logger | None) -> bool:
@@ -147,7 +155,7 @@ def unhandled_log(
         logger.addHandler(handler)
     previous_last_resort = logging.lastResort
     replace_last_resort = (
-        catch_last_resort and previous_last_resort is not None and not isinstance(previous_last_resort, _LogFile)
+        catch_last_resort and previous_last_resort is not None and not isinstance(previous_last_resort, _PaxLogFile)
     )
     if replace_last_resort:
         logging.lastResort = handler
