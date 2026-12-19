@@ -569,7 +569,7 @@ Calling `ctx.enqueue` from a capability's hook or tool with a bare [`SystemPromp
 
 ### Surviving compaction {#surviving-compaction}
 
-A [compaction](compaction.md) replaces the history before it with a summary, so a part holding state the model should keep seeing, such as a memory snapshot or the current state of a task board, would be gone from the next request. A kind whose latest part must stay declares `compaction_survival` with a [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival], whose `keep_latest_by` names the typed fields whose values tell its parts apart:
+A [compaction](compaction.md) replaces the history before it with a summary, so a part the model should keep seeing, such as a memory snapshot or a reviewer's latest feedback, would be gone from the next request. This is for parts your code enqueues and stores, which nothing computes again: for a value your code can compute before each request, such as the state of a task board, use [state](#state) instead, which states the current value again after a compaction on its own, and can't be combined with `compaction_survival`. A kind whose latest part must stay declares `compaction_survival` with a [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival], whose `keep_latest_by` names the typed fields whose values tell its parts apart:
 
 ```python {title="surviving_compaction.py"}
 from dataclasses import dataclass
@@ -578,24 +578,24 @@ from pydantic_ai import CompactionSurvival, DataCapabilityPart
 
 
 @dataclass(kw_only=True)
-class TaskBoardPart(
+class ReviewFeedbackPart(
     DataCapabilityPart[str],
-    namespace='tasks',
-    tag='task_board',
-    compaction_survival=CompactionSurvival(keep_latest_by=('board_id',)),
+    namespace='review',
+    tag='review_feedback',
+    compaction_survival=CompactionSurvival(keep_latest_by=('reviewer',)),
 ):
-    board_id: str
+    reviewer: str
 
 
-print(TaskBoardPart.kind)
-#> tasks.task_board
+print(ReviewFeedbackPart.kind)
+#> review.review_feedback
 ```
 
-This example keeps the latest part for each `board_id`. To keep just one latest part across all boards, pass `compaction_survival=CompactionSurvival(keep_latest_by=())`.
+This example keeps the latest part for each `reviewer`. To keep just one latest part across all reviewers, pass `compaction_survival=CompactionSurvival(keep_latest_by=())`.
 
 After any compaction, including provider-native compaction, Pydantic AI checks the latest part for each key since the previous compaction. If compaction dropped it, Pydantic AI restores it as stored, [alongside any restored capability loads](compaction.md#the-compaction-hook), right after the summary or the provider's compaction response.
 
-A part with the same key that's at least as new supersedes the dropped part. For example, if a tool enqueues a newer board state for the request after provider-native compaction, Pydantic AI doesn't restore the old state alongside it.
+A part with the same key that's at least as new supersedes the dropped part. For example, if a tool enqueues newer feedback from the same reviewer for the request after provider-native compaction, Pydantic AI doesn't restore the old feedback alongside it.
 
 To redact a part in your `compact_history` hook, replace it with a part of the same kind and key. Use `dataclasses.replace` to preserve its `record_id`, or create a fresh part. If you delete the part or change its kind or key, Pydantic AI restores the original.
 

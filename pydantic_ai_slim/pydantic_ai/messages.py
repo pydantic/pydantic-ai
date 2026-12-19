@@ -5799,13 +5799,13 @@ class CompactionSurvival:
 
     ```python {test="skip" lint="skip"}
     @dataclass(kw_only=True)
-    class TaskBoardPart(
+    class ReviewFeedbackPart(
         DataCapabilityPart[str],
-        namespace='tasks',
-        tag='task_board',
-        compaction_survival=CompactionSurvival(keep_latest_by=('board_id',)),
+        namespace='review',
+        tag='review_feedback',
+        compaction_survival=CompactionSurvival(keep_latest_by=('reviewer',)),
     ):
-        board_id: str
+        reviewer: str
     ```
 
     A part gets its class's policy when code creates it, and keeps the one it was stored with when it's loaded, so a
@@ -6609,9 +6609,15 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         description: str | None = None,
         note: str | None = None,
         attributes: Sequence[str] | None = None,
+        compaction_survival: CompactionSurvival | None = None,
         _register: bool = True,
         **kwargs: Any,
     ) -> None:
+        if compaction_survival is not None:
+            raise UserError(
+                f'`StatePart` subclass {cls.__qualname__} declares `compaction_survival`, which state needs no policy '
+                'for: the framework states the current value of every key again after a compaction on its own.'
+            )
         if tag is not None:
             raise UserError(
                 f'`StatePart` subclass {cls.__qualname__} declares a `tag`, which a statement of state is never framed '
