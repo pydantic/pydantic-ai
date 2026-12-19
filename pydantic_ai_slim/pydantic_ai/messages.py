@@ -4104,12 +4104,9 @@ def _prefix_rank(part: InstructionPart) -> int:
 class ToolAvailabilityDeltaPart:
     """Records that the set of tools available to the model changed at this point.
 
-    A removal, in `tools_removed`, is only a record for now: no provider can be told about one without also
-    invalidating the prompt cache this part exists to protect (Anthropic rejects a reference to a tool the request
-    doesn't declare, so a withdrawn tool would have to leave the `tools` array, and that is itself the
-    invalidation), so a model's adapter keeps the tool's definition declared and the framework refuses calls to it.
-    A model whose API can't express one itself is told in text. Rendering a removal natively is
-    https://github.com/pydantic/pydantic-ai/issues/6985.
+    A removal, in `tools_removed`, is told to every model in a note appended where it was recorded, and the
+    framework refuses calls to the tool from then on. No provider's native way to express one is used yet
+    (https://github.com/pydantic/pydantic-ai/issues/6985).
     """
 
     tools_added: Annotated[
@@ -4132,7 +4129,9 @@ class ToolAvailabilityDeltaPart:
     """Names of tools this point in history withdraws, which a later reveal in `tools_added` makes available again.
 
     [`RunContext.unload_capability`][pydantic_ai.tools.RunContext.unload_capability] records its capability's tools
-    here. Left out of the serialized part while empty, so histories recorded before it existed are unchanged.
+    here, and so does a step whose function tools no longer include one the run offered before, such as a tool a
+    `prepare_tools` function hides: see [Tools that leave mid-run](../tools-advanced.md#mid-run-tool-removals). Left out of the serialized part while
+    empty, so histories recorded before it existed are unchanged.
     """
 
     tool_call_id: str | None = None
@@ -4202,10 +4201,16 @@ class _PreparedToolsRecord:
     )
     """Names by contributing toolset, only for a group with stored definitions and multiple toolsets."""
 
+    private: Annotated[list[str], pydantic.Field(exclude_if=lambda private: not private)] = field(
+        default_factory=lambda: []
+    )
+    """The names of the tools whose `ui_visibility` is `'private'`, so a UI adapter leaves them out of what it sends a client even after the unload. Left out of the serialized record while empty."""
+
     hash: str
     """A hash of the definitions the model was last given, which the rebuilt ones are checked against."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
+    __setstate__ = _utils.dataclass_setstate
 
 
 @dataclass(repr=False, kw_only=True)
@@ -5790,6 +5795,46 @@ class CapabilityPartRendering:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+@dataclass(repr=False, frozen=True, kw_only=True)
+class CompactionSurvival:
+    """How a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] survives compaction: the policy its class declared, stored on each part.
+
+    A kind declares it with one class keyword, `compaction_survival=CompactionSurvival(...)`, and each part of the kind
+    stores that same object as its [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival].
+
+    ```python {test="skip" lint="skip"}
+    @dataclass(kw_only=True)
+    class HandoffNotePart(
+        DataCapabilityPart[str],
+        namespace='handoff',
+        tag='handoff_note',
+        compaction_survival=CompactionSurvival(keep_latest_by=('agent_id',)),
+    ):
+        agent_id: str
+    ```
+
+    A part gets its class's policy when code creates it, and keeps the one it was stored with when it's loaded, so a
+    history loaded by a process that doesn't import the part's kind still keeps the part across compaction. A part
+    stored without a policy, such as before its kind declared one, is loaded without one.
+    """
+
+    keep_latest_by: tuple[str, ...]
+    """The names of the part's typed fields that key its latest part.
+
+    After any compaction, Pydantic AI adds the latest part of the kind for each combination of these fields' values
+    again if the compaction dropped it, where it records the capability loads it dropped. An empty tuple keeps the
+    single latest part of the kind.
+    """
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+_CompactionSurvivalField = Annotated[
+    CompactionSurvival | None, pydantic.Field(exclude_if=lambda compaction_survival: compaction_survival is None)
+]
+"""A part's `compaction_survival`, left out when serialized if it's `None`, so such parts serialize as before."""
+
+
 _CONVERSATION_SUMMARY_RENDERING: Final = CapabilityPartRendering(
     voice='data',
     tag=CONVERSATION_SUMMARY_TAG,
@@ -5880,6 +5925,13 @@ class CapabilityPart:
     class name in snake_case, without a `Part` suffix), which make up its
     [`kind`][pydantic_ai.messages.CapabilityPart.kind], `namespace.name`.
 
+    Every kind also takes `compaction_survival`, a [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival]
+    whose `keep_latest_by` names the typed fields (strings or integers, or `None`) that key the parts of the kind that
+    must survive compaction: after any compaction, the latest part for each combination of their values is added again
+    if the compaction dropped it. Pass `keep_latest_by=()` to keep only the single latest part of the kind. Subclasses
+    inherit it, and each part created from then on stores it as its
+    [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival].
+
     Only the content, a data kind's note and its declared attributes reach the model. Everything else, including
     typed fields that aren't attributes, is for your code.
     """
@@ -5916,6 +5968,11 @@ class CapabilityPart:
     rendering: CapabilityPartRendering = field(default_factory=CapabilityPartRendering)
     """How the part is rendered, taken from its class when it's created and stored with it."""
 
+    compaction_survival: _CompactionSurvivalField = None
+    """How the part survives compaction, taken from its class when code creates it and stored with it; `None` for a kind
+    that declares no policy, and for a part loaded from history that was stored without one, whose parts a compaction
+    can drop like any other."""
+
     kind: str = ''
     """The part's kind, `namespace.name`, injected as the default on registered subclasses."""
 
@@ -5930,6 +5987,9 @@ class CapabilityPart:
 
     _class_rendering: ClassVar[CapabilityPartRendering | None] = None
     """The rendering facts this class declares, which new instances store."""
+
+    _class_compaction_survival: ClassVar[CompactionSurvival | None] = None
+    """The survival policy this class declares, which new instances store."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -5957,9 +6017,25 @@ class CapabilityPart:
             _check_instruction_kind_tag(owner, self.kind)
         self._check_voice(owner)
         for name in self.rendering.attributes:
-            value = self._attribute_value(name)
-            if value is not None and (not isinstance(value, str | int) or isinstance(value, bool)):
+            if not _is_key_value(self._attribute_value(name)):
                 raise UserError(f'{owner} renders `{name}` as an attribute, so it must be a string or an integer.')
+        self._check_compaction_survival(owner)
+
+    def _check_compaction_survival(self, owner: str) -> None:
+        """Raise unless the part can be kept across compaction as its `compaction_survival` says."""
+        if self.compaction_survival is None:
+            return
+        if self.scope == 'request':
+            raise UserError(f"{owner} keeps its latest part across compaction, so it can't have `scope='request'`.")
+        for name in self.compaction_survival.keep_latest_by:
+            if not _is_key_value(self._attribute_value(name)):
+                raise UserError(f'{owner} keeps its latest part per `{name}`, so it must be a string or an integer.')
+
+    def _compaction_survival_key(self) -> tuple[str, tuple[object, ...]] | None:
+        """The kind and the values of the `keep_latest_by` fields that key this part, or `None` without a policy."""
+        if self.compaction_survival is None:
+            return None
+        return self.kind, tuple(self._attribute_value(name) for name in self.compaction_survival.keep_latest_by)
 
     def _check_voice(self, owner: str) -> None:
         """Raise unless the content and scope fit the part's voice, and lower an instruction's source to its text's.
@@ -5992,6 +6068,7 @@ class CapabilityPart:
         attributes: Sequence[str] | None = None,
         note: str | None = None,
         attribution_only: bool | None = None,
+        compaction_survival: CompactionSurvival | None = None,
         _register: bool = True,
         **kwargs: Any,
     ) -> None:
@@ -6007,16 +6084,18 @@ class CapabilityPart:
         # `@dataclass(slots=True)` recreates the class, re-invoking registration without the original class
         # arguments; the copied class body carries the original registration.
         recreated = cls.__dict__.get('_registered_kind') is not None and all(
-            arg is None for arg in (namespace, name, tag, attributes, note, attribution_only)
+            arg is None for arg in (namespace, name, tag, attributes, note, attribution_only, compaction_survival)
         )
         if recreated:
             part_kind = cls.__dict__['_registered_kind']
             rendering = cls.__dict__['_class_rendering']
+            compaction_survival = cls.__dict__['_class_compaction_survival']
         else:
             part_kind = _capability_part_kind(cls, namespace, name)
             rendering = _class_rendering(
                 cls, tag=tag, attributes=attributes, note=note, attribution_only=attribution_only
             )
+            compaction_survival = _class_compaction_survival(cls, compaction_survival=compaction_survival)
         existing = CAPABILITY_PART_TYPES.get(part_kind)
         if existing is not None and not recreated and not _is_redefinition(existing, cls):
             raise UserError(
@@ -6035,7 +6114,12 @@ class CapabilityPart:
             CAPABILITY_PART_TYPES[part_kind] = cls
         cls._registered_kind = part_kind
         cls._class_rendering = rendering
-        injected: dict[str, Any] = {'kind': str, 'rendering': CapabilityPartRendering}
+        cls._class_compaction_survival = compaction_survival
+        injected: dict[str, Any] = {
+            'kind': str,
+            'rendering': CapabilityPartRendering,
+            'compaction_survival': _CompactionSurvivalField,
+        }
         if (content_type := _narrowed_content_type(cls)) is not None:
             # `DataCapabilityPart[str]` narrows `content` for type checkers; this narrows it for validation too.
             injected['content'] = content_type
@@ -6044,6 +6128,7 @@ class CapabilityPart:
         _utils.prepend_class_annotations(cls, injected)
         setattr(cls, 'kind', field(default=part_kind, kw_only=True))
         setattr(cls, 'rendering', field(default_factory=lambda: rendering, kw_only=True))
+        setattr(cls, 'compaction_survival', field(default=compaction_survival, kw_only=True))
 
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
         """What the model sees of this part: its `content`, which every kind declares with the type its base allows.
@@ -6087,7 +6172,17 @@ class CapabilityPart:
         imported a module this one didn't still round-trips, and renders the same.
         """
         if cls is not CapabilityPart:
-            return handler(source)
+            if cls._registered_kind is None:
+                return handler(source)
+            # The class's policy is stamped on a part when code creates it, never when one is loaded: a part stored
+            # without a policy, such as before its kind declared one, keeps none, so the history it's in stays as stored.
+            # The validator takes over the dataclass schema's `ref`, so pydantic still defines the kind once, under its
+            # usual name, and refers to it at every use site rather than copying the kind into each one.
+            schema = dict(handler(source))
+            ref = cast(str | None, schema.pop('ref', None))
+            return pydantic_core.core_schema.no_info_before_validator_function(
+                _stored_without_compaction_survival, cast(pydantic_core.CoreSchema, schema), ref=ref
+            )
         return _event_family_schema(
             handler,
             registry=CAPABILITY_PART_TYPES,
@@ -6101,6 +6196,13 @@ class CapabilityPart:
             # A part whose class can't be built could only be saved without its fields, so it fails the schema instead.
             skip_unbuildable=False,
         )
+
+
+def _stored_without_compaction_survival(value: Any) -> Any:
+    """A stored capability part with the `compaction_survival` it was stored with: `None` if none, not its class's."""
+    if _utils.is_str_dict(value) and 'compaction_survival' not in value:
+        return {**value, 'compaction_survival': None}
+    return value
 
 
 def _narrowed_content_type(cls: type[CapabilityPart]) -> Any:
@@ -6177,14 +6279,7 @@ def _class_rendering(
         attributes=tuple(attributes) if attributes is not None else inherited.attributes,
     )
     _check_capability_rendering(f'Capability part {cls.__qualname__}', rendering)
-    # A kind's own typed fields: `content` and the other fields every part has can't be attributes, which an unknown
-    # part would then have nowhere to read from.
-    declared = {
-        field_name
-        for klass in cls.__mro__
-        if issubclass(klass, CapabilityPart) and klass is not CapabilityPart
-        for field_name in _utils.own_annotations(klass)
-    } - _CAPABILITY_PART_ENVELOPE_FIELDS
+    declared = _declared_fields(cls)
     if missing := [attribute for attribute in rendering.attributes if attribute not in declared]:
         raise UserError(
             f'Capability part {cls.__qualname__} renders {", ".join(map(repr, missing))} as attributes, but declares '
@@ -6196,6 +6291,51 @@ def _class_rendering(
         stacklevel=3,  # user's class statement -> `__init_subclass__` -> here
     )
     return rendering
+
+
+def _class_compaction_survival(
+    cls: type[CapabilityPart], *, compaction_survival: CompactionSurvival | None
+) -> CompactionSurvival | None:
+    """The compaction survival policy `cls` declares: its class argument, or that of the kind it extends."""
+    if compaction_survival is None:
+        return cls._class_compaction_survival  # pyright: ignore[reportPrivateUsage]
+    if not isinstance(compaction_survival, CompactionSurvival):
+        raise UserError(
+            f'Capability part {cls.__qualname__} takes `compaction_survival` as a `CompactionSurvival`, such as '
+            "`compaction_survival=CompactionSurvival(keep_latest_by=('field',))`."
+        )
+    keep_latest_by = compaction_survival.keep_latest_by
+    if isinstance(keep_latest_by, str):
+        raise UserError(
+            f'Capability part {cls.__qualname__} takes `keep_latest_by` as a sequence of field names, not a string: '
+            f'pass `keep_latest_by=({keep_latest_by!r},)`.'
+        )
+    declared = _declared_fields(cls)
+    if missing := [name for name in keep_latest_by if name not in declared]:
+        raise UserError(
+            f'Capability part {cls.__qualname__} keeps its latest part per {", ".join(map(repr, missing))}, but '
+            'declares no such field.'
+        )
+    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by))
+
+
+def _declared_fields(cls: type[CapabilityPart]) -> set[str]:
+    """A kind's own typed fields, the ones its class arguments can name.
+
+    `content` and the other fields every part has can't be named, which an unknown part would then have nowhere to read
+    from.
+    """
+    return {
+        field_name
+        for klass in cls.__mro__
+        if issubclass(klass, CapabilityPart) and klass is not CapabilityPart
+        for field_name in _utils.own_annotations(klass)
+    } - _CAPABILITY_PART_ENVELOPE_FIELDS
+
+
+def _is_key_value(value: object) -> bool:
+    """Whether `value` can be a part's attribute, or key a part that survives compaction: a string, integer or `None`."""
+    return value is None or (isinstance(value, str | int) and not isinstance(value, bool))
 
 
 _DataContentT = TypeVar(
@@ -6250,6 +6390,8 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
     - `tag`: no longer rendered, since every data kind's frame is `<pyai:data>`, but keep declaring one (a lowercase
       snake_case name): earlier versions refuse to load a stored data part without a `tag`, so leaving it out makes new
       histories unreadable by them.
+    - `compaction_survival`: a [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival] saying which parts
+      survive compaction, as described on [`CapabilityPart`][pydantic_ai.messages.CapabilityPart].
     """
 
     content: _DataContentT
@@ -6300,7 +6442,9 @@ class InstructionCapabilityPart(CapabilityPart, _register=False):
     #> budget.requests_left
     ```
 
-    It takes no class arguments besides `namespace` and `name`.
+    It takes no class arguments besides `namespace`, `name` and `compaction_survival`, as described on
+    [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]. A kind that declares `compaction_survival` can't have
+    `'request'`-scoped parts.
     """
 
     if TYPE_CHECKING:
@@ -6432,6 +6576,19 @@ class _StateContentPart(CapabilityPart, _register=False):
         self._lower_to_text_origin(self.content)
 
 
+PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
+"""Where a pending message lands when it's delivered into the request being prepared.
+
+- `'append'`: after what the history already holds: as its own messages, or, for content enqueued during a tool
+    call, right after that call's [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart].
+- `'before_prompt'`: inside the request being sent, right before its
+    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], so context the model should read first comes before the
+    user's question. When that request holds no user prompt, it lands as `'append'` would put it. Only for
+    [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] kinds, and a
+    [`StatePart`][pydantic_ai.messages.StatePart].
+"""
+
+
 @dataclass(repr=False, kw_only=True)
 class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='state'):
     """The current value of one piece of state the model sees, such as the state of the UI the user is looking at.
@@ -6474,9 +6631,15 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         description: str | None = None,
         note: str | None = None,
         attributes: Sequence[str] | None = None,
+        compaction_survival: CompactionSurvival | None = None,
         _register: bool = True,
         **kwargs: Any,
     ) -> None:
+        if compaction_survival is not None:
+            raise UserError(
+                f'`StatePart` subclass {cls.__qualname__} declares `compaction_survival`, which state needs no policy '
+                'for: the framework states the current value of every key again after a compaction on its own.'
+            )
         if tag is not None:
             raise UserError(
                 f'`StatePart` subclass {cls.__qualname__} declares a `tag`, which a statement of state is never framed '
@@ -6549,6 +6712,20 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     the model is sent only the latest statement of the key, in the place it was recorded, and the earlier ones are left
     off the request. That moves the cache from the first statement it leaves off, so use it for a value where the history
     itself would mislead the model or leak something.
+    """
+
+    placement: PendingMessagePlacement = 'before_prompt'
+    """Where in its request the statement is recorded, when the request has a user prompt.
+
+    `'before_prompt'` records it right before the user's prompt, after the instructions and system prompt the request
+    opens with, so the model reads what's current before the question it answers. `'append'` records it at the end of
+    the request, after the prompt: the values of [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue]'s
+    `placement`. It applies to the statements Pydantic AI records from
+    [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state] and the `state` decorators. A statement you
+    enqueue yourself lands where `ctx.enqueue`'s own `placement` puts it, as any enqueued content does, so pass
+    `placement='before_prompt'` there to have it read before the prompt. A request without a user prompt, such as one
+    carrying tool results, gets it at its end either way. Where it's recorded is where it stays in history, so either
+    one leaves the prompt cache alone.
     """
 
     withdrawn: bool = False
@@ -8143,7 +8320,10 @@ def sanitize_messages(
       again, for example. A request holding an [on-demand capability](../capabilities/on-demand.md)'s load is
       marked there instead, so the next request states the capability's current instructions on it again, where
       server-held history states them. Responses with load calls are marked too, so a run can distinguish
-      those calls from server history when enforcing a revocation.
+      those calls from server history when enforcing a revocation. A request revealing tools is marked there too, so an
+      agent run doesn't take the tools it reveals for ones the model was given, which would have it record the removal
+      of one, telling the model it's [no longer available](../tools-advanced.md#mid-run-tool-removals), on the
+      client's word, and a client's reveal doesn't bring back a tool the server withdrew.
     - [`ToolCallPart`][pydantic_ai.messages.ToolCallPart]s at the end of the history that aren't in
       `resolved_tool_call_ids`. An unresolved tool call at the end of client-supplied history doesn't
       correspond to a paused agent run and shouldn't be executed.
@@ -8356,7 +8536,7 @@ def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) 
     # a warning would fire on every turn of a normal round trip, and agent runs never send them.
     instructions = None if context.strip_instructions else message.instructions
     reserved_count = len(context.reserved_metadata_messages)
-    metadata = _sanitized_load_metadata(message, new_request_parts, context.reserved_metadata_messages)
+    metadata = _sanitized_request_metadata(message, new_request_parts, context.reserved_metadata_messages)
     if stripped_return_metadata and len(context.reserved_metadata_messages) == reserved_count:
         context.reserved_metadata_messages.append(message)
     return replace(message, parts=new_request_parts, instructions=instructions, metadata=metadata)
@@ -8396,7 +8576,7 @@ def _sanitize_response(context: _SanitizeMessagesContext, message: ModelResponse
     # Drop `workspace_ref`: a client that can set it could point a reconnecting
     # capability at an environment it attaches to with server-side credentials.
     workspace_ref = None if context.strip_workspace_refs else message.workspace_ref
-    metadata = _sanitized_load_metadata(message, new_response_parts, context.reserved_metadata_messages)
+    metadata = _sanitized_response_metadata(message, new_response_parts, context.reserved_metadata_messages)
     # Drop `model_id` too: Pydantic AI routes later requests by it.
     return replace(message, parts=new_response_parts, model_id=None, workspace_ref=workspace_ref, metadata=metadata)
 
@@ -8517,16 +8697,54 @@ metadata, so server-held history never carries it and is never rewritten.
 """
 
 
-def _sanitized_load_metadata(
-    message: ModelMessage, parts: Sequence[ModelRequestPart | ModelResponsePart], stripped: list[ModelMessage]
+_CLIENT_TOOL_EVIDENCE_KEY = 'client_tool_evidence'
+"""Marks a request from untrusted history that reveals tools, in the reserved namespace.
+
+That's a request with a `ToolAvailabilityDeltaPart` whose `tools_added` names tools. A run takes a tool such a reveal
+names for one the model was given, and a reveal lifts an earlier withdrawal of the tool. A client can write one for
+any name, so a run doesn't count the tools a marked request reveals, and a marked reveal doesn't bring a withdrawn
+tool back (see `_names_client_tools`). The client's own tool calls and results aren't marked: a run counts a tool the
+history shows the model calling as one it was given, whoever wrote the history. Only
+[`sanitize_messages`][pydantic_ai.messages.sanitize_messages] sets it, after dropping the client's own reserved
+metadata, so server-held history never carries it, and a run restarted from a history that stored the client's
+messages counts the same tools.
+"""
+
+
+def _sanitized_request_metadata(
+    request: ModelRequest, parts: Sequence[ModelRequestPart], stripped: list[ModelMessage]
 ) -> dict[str, Any] | None:
-    """Strip the reserved key before marking either side of a client-supplied load exchange."""
-    metadata = _without_reserved_metadata(message, stripped)
-    if not any(
-        isinstance(part, (LoadCapabilityCallPart, LoadCapabilityReturnPart, CapabilityLoadDeltaPart)) for part in parts
-    ):
-        return metadata
-    return {**(metadata or {}), _PYDANTIC_AI_METADATA_KEY: {_UNSTATED_LOADS_KEY: True}}
+    """The metadata of an untrusted request keeping `parts`: without the reserved key, marked if it holds a load or reveals tools."""
+    marks: dict[str, Any] = {}
+    if any(isinstance(part, (LoadCapabilityReturnPart, CapabilityLoadDeltaPart)) for part in parts):
+        marks[_UNSTATED_LOADS_KEY] = True
+    if any(isinstance(part, ToolAvailabilityDeltaPart) and part.tools_added for part in parts):
+        marks[_CLIENT_TOOL_EVIDENCE_KEY] = True
+    return _with_framework_marks(_without_reserved_metadata(request, stripped), marks)
+
+
+def _sanitized_response_metadata(
+    response: ModelResponse, parts: Sequence[ModelResponsePart], stripped: list[ModelMessage]
+) -> dict[str, Any] | None:
+    """The metadata of an untrusted response keeping `parts`: without the reserved key, marked if it holds a load call."""
+    return _with_response_marks(_without_reserved_metadata(response, stripped), parts)
+
+
+def _with_response_marks(metadata: dict[str, Any] | None, parts: Sequence[ModelResponsePart]) -> dict[str, Any] | None:
+    """`metadata`, which has no reserved key, marked if `parts` hold a load call."""
+    marks = {_UNSTATED_LOADS_KEY: True} if any(isinstance(part, LoadCapabilityCallPart) for part in parts) else {}
+    return _with_framework_marks(metadata, marks)
+
+
+def _with_framework_marks(metadata: dict[str, Any] | None, marks: dict[str, Any]) -> dict[str, Any] | None:
+    """`metadata`, which has no reserved key, with `marks` as its reserved namespace if there are any."""
+    return {**(metadata or {}), _PYDANTIC_AI_METADATA_KEY: marks} if marks else metadata
+
+
+def _names_client_tools(message: ModelMessage) -> bool:  # pyright: ignore[reportUnusedFunction]
+    """Whether `message` came from untrusted history and reveals tools. See `_CLIENT_TOOL_EVIDENCE_KEY`."""
+    namespace = (message.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    return _utils.is_str_dict(namespace) and namespace.get(_CLIENT_TOOL_EVIDENCE_KEY) is True
 
 
 def _without_reserved_metadata(message: ModelMessage, stripped: list[ModelMessage]) -> dict[str, Any] | None:
@@ -8549,7 +8767,10 @@ def _holds_only_framework_marks(namespace: object) -> bool:
     return (
         _utils.is_str_dict(namespace)
         and bool(namespace)
-        and all(key in (_UNSTATED_LOADS_KEY, _DEFERRED_PAUSE_KEY) and value is True for key, value in namespace.items())
+        and all(
+            key in (_UNSTATED_LOADS_KEY, _CLIENT_TOOL_EVIDENCE_KEY, _DEFERRED_PAUSE_KEY) and value is True
+            for key, value in namespace.items()
+        )
     )
 
 
@@ -8586,9 +8807,18 @@ def _strip_dangling_tail_tool_calls(
         if len(kept_parts) == len(tail.parts):
             break
         if kept_parts:
-            sanitized[-1] = replace(tail, parts=kept_parts)
+            sanitized[-1] = _sanitized_response_keeping(tail, kept_parts)
             break
         sanitized.pop()
+
+
+def _sanitized_response_keeping(response: ModelResponse, parts: list[ModelResponsePart]) -> ModelResponse:
+    """A sanitized `response` keeping only `parts`, marked only if they still hold a load call.
+
+    Its reserved namespace holds nothing but the mark `sanitize_messages` set, so it's set again from `parts`.
+    """
+    metadata = {key: value for key, value in (response.metadata or {}).items() if key != _PYDANTIC_AI_METADATA_KEY}
+    return replace(response, parts=parts, metadata=_with_response_marks(metadata or None, parts))
 
 
 def _client_safe_retry_feedback(part: ModelRequestPart) -> ModelRequestPart:
@@ -9914,7 +10144,7 @@ class FunctionToolResultEvent(ToolResultEvent):
 
 @dataclass(repr=False, kw_only=True)
 class ToolAvailabilityDeltaEvent:
-    """An event indicating tools were made available mid-run, carrying the recorded delta part.
+    """An event indicating tools were made available or withdrawn mid-run, carrying the recorded delta part.
 
     This is request-side because the delta is created while executing a tool, after response-part
     streaming has finished. It records the post-dedup change, while `ToolReturnPart.tools` preserves
