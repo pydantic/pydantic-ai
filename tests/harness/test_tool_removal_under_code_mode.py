@@ -1,4 +1,4 @@
-"""No tool is recorded as withdrawn under a capability that moves the agent's tools behind its own."""
+"""Withdrawals under a capability that moves the agent's tools behind its own: none recorded, none enforced."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai_harness import CodeMode
+from pydantic_ai_harness import CodeMode, ToolBridge
 
 _HISTORY: list[ModelMessage] = [
     ModelRequest(parts=[UserPromptPart('hi')]),
@@ -50,6 +50,7 @@ def _removals(messages: list[ModelMessage]) -> list[list[str]]:
         pytest.param(lambda: list[AbstractCapability[None]](), id='no-code-mode'),
         pytest.param(lambda: [CodeMode()], id='code-mode'),
         pytest.param(lambda: [CodeMode(id='code', defer_loading=True)], id='deferred-code-mode'),
+        pytest.param(lambda: [ToolBridge()], id='tool-bridge'),
     ],
 )
 async def test_a_tool_that_left_under_code_mode_is_not_recorded_as_withdrawn(
