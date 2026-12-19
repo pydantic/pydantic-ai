@@ -251,7 +251,8 @@ async def _read_definition_file(
     if source.authority == 'none':
         lowered.append(path)
         return None
-    if source.authority == 'user':
+    at_user = source.authority == 'user'
+    if at_user:
         # Bound the read before it happens, as bundled `Skills` discovery bounds a `SKILL.md`: a file whose
         # size is known and over the limit is skipped unread. A backend that reports no size, or a file that
         # grew since it was statted, is checked again once read and discarded when it is over.
@@ -268,8 +269,8 @@ async def _read_definition_file(
     except (OSError, UnicodeDecodeError) as exc:
         _warn_unreadable(path, exc)
         return None
-    if source.authority == 'user' and len(text.encode()) > _MAX_USER_DEFINITION_BYTES:
-        _warn_oversized(path, len(text.encode()))
+    if at_user and (size := len(text.encode())) > _MAX_USER_DEFINITION_BYTES:
+        _warn_oversized(path, size)
         return None
     return text, None if source.authority == 'operator' else source
 

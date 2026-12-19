@@ -114,14 +114,22 @@ def _status_error_at_origin(
 
     The text of such an error carries the server's full URL, path and query included, and the request it
     carries can hold credentials in its URL and headers, so both are rebuilt: the request keeps only its
-    method and the origin, and the response only its status code. `type(error)` is one of two HTTPX
-    families' errors, and pyright can't pair it with its own `request` and `response`, so it flags the
-    arguments below as the other family's.
+    method and the origin. The response keeps its status code, headers and content, bound to that request,
+    because a caller may still read a header such as `Retry-After` or the error body from it: neither reaches
+    the error's text, and the one header that can carry the full URL, `Location`, is left out. `type(error)`
+    is one of two HTTPX families' errors, and pyright can't pair it with its own `request` and `response`, so
+    it flags the arguments below as the other family's.
     """
     parsed = urlsplit(str(error.request.url))
     origin = f'{parsed.scheme}://{parsed.netloc.rpartition("@")[2]}'
     request = type(error.request)(error.request.method, origin)
-    response = type(error.response)(error.response.status_code, request=request)  # pyright: ignore[reportArgumentType]
+    headers = [(name, value) for name, value in error.response.headers.multi_items() if name.lower() != 'location']
+    response = type(error.response)(
+        error.response.status_code,
+        headers=headers,
+        content=error.response.content,
+        request=request,  # pyright: ignore[reportArgumentType]
+    )
     return type(error)(
         f'HTTP status {error.response.status_code} from {origin}',
         request=request,  # pyright: ignore[reportArgumentType]

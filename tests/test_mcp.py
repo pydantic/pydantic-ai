@@ -430,13 +430,15 @@ class TestMCPToolsetConstruction:
         await client.aclose()
 
     @pytest.mark.parametrize(
-        'path',
+        'path,method',
         [
-            '/sse',
-            pytest.param('/mcp', marks=pytest.mark.skipif(MCP_SDK_V2, reason='SDK v2 replaces the status error text')),
+            ('/sse', 'GET'),
+            pytest.param(
+                '/mcp', 'POST', marks=pytest.mark.skipif(MCP_SDK_V2, reason='SDK v2 replaces the status error text')
+            ),
         ],
     )
-    async def test_connect_error_status_is_cut_to_the_url_origin(self, path: str):
+    async def test_connect_error_status_is_cut_to_the_url_origin(self, path: str, method: str):
         """A connect error answered with an HTTP status names only the status and the URL's origin.
 
         Goes through `MCPToolset`'s SSE transport, which raises the status error on every supported fastmcp,
@@ -447,7 +449,15 @@ class TestMCPToolsetConstruction:
         httpx_module = cast(Any, httpx2 if MCP_SDK_V2 else httpx)
 
         def handle_request(request: Any) -> Any:
-            return httpx_module.Response(401, request=request)
+            return httpx_module.Response(
+                401,
+                request=request,
+                headers={
+                    'WWW-Authenticate': 'Bearer realm="mcp"',
+                    'Location': f'https://user:pass@example.com:8443{path}?api_key=SECRET',
+                },
+                content=b'permission denied',
+            )
 
         client = httpx_module.AsyncClient(
             transport=httpx_module.MockTransport(handle_request), headers={'Authorization': 'Bearer SECRET'}
@@ -459,9 +469,13 @@ class TestMCPToolsetConstruction:
         assert str(error) == 'HTTP status 401 from https://example.com:8443'
         assert error.response.status_code == 401
         assert str(error.request.url) == 'https://example.com:8443'
-        assert error.request.method in {'GET', 'POST'}
+        assert error.request.method == method
         assert 'SECRET' not in str(error.request.headers)
         assert str(error.response.request.url) == 'https://example.com:8443'
+        # The response keeps its other headers and its body, but not the one that can carry the full URL.
+        assert error.response.headers['www-authenticate'] == 'Bearer realm="mcp"'
+        assert 'location' not in error.response.headers
+        assert error.response.content == b'permission denied'
         # No link in the cause chain carries the rest of the URL either.
         chained: list[BaseException | None] = [error, error.__cause__, error.__context__]
         for link in chained:

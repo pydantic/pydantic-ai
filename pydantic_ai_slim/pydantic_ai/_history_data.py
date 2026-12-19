@@ -4,7 +4,7 @@ from __future__ import annotations as _annotations
 
 import re
 from bisect import bisect_left
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, get_args
 
@@ -191,13 +191,15 @@ def render_relabeled_history_as_data(
     elements, as `_clamped_to_opening` describes.
     """
     refuse_framework_tag(tag)
-    owned = _elements(
-        messages,
-        tag,
-        include_system=include_system,
-        include=include,
-        part_max_chars=part_max_chars,
-        describe=describe,
+    owned = list(
+        _iter_elements(
+            messages,
+            tag,
+            include_system=include_system,
+            include=include,
+            part_max_chars=part_max_chars,
+            describe=describe,
+        )
     )
     groups = [group for _, group in owned]
     if max_chars is None:
@@ -229,7 +231,7 @@ class _Group:
         return '\n'.join(self.elements)
 
 
-def _elements(
+def _iter_elements(
     messages: Sequence[ModelMessage],
     tag: DataTag | RegisteredTag,
     *,
@@ -237,12 +239,12 @@ def _elements(
     include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None,
     part_max_chars: int | None,
     describe: PartDescriber | None,
-) -> list[tuple[int, _Group]]:
-    """Each part's group: its element and those of the file descriptions that follow it.
+) -> Iterator[tuple[int, _Group]]:
+    """Each part's group as it is rendered: its element and those of the file descriptions that follow it.
 
-    Each group comes with the index of the message its part is in.
+    Each group comes with the index of the message its part is in. A generator, so a caller that stops
+    early, such as `rendered_history_exceeds`, renders no more elements than it consumes.
     """
-    groups: list[tuple[int, _Group]] = []
     descriptions = _file_descriptions(messages)
     step = 0
     for index, message in enumerate(messages):
@@ -251,8 +253,7 @@ def _elements(
         for part in message.parts:
             group = _group(part, tag, step, include_system, include, part_max_chars, describe, descriptions)
             if group is not None:
-                groups.append((index, group))
-    return groups
+                yield index, group
 
 
 def _opening_request(messages: Sequence[ModelMessage], *, asking: set[int]) -> range:
@@ -317,21 +318,21 @@ def rendered_history_exceeds(
     The elements are measured as they are rendered and the scan ends as soon as the running length passes
     `limit`, so a caller that only needs the comparison never builds the whole joined rendering.
     """
-    descriptions = _file_descriptions(messages)
-    step = 0
+    refuse_framework_tag(tag)
     total = 0
     seen = False
-    for message in messages:
-        if isinstance(message, ModelResponse):
-            step += 1
-        for part in message.parts:
-            group = _group(part, tag, step, include_system, include, part_max_chars, describe, descriptions)
-            if group is None:
-                continue
-            total += len(group.text) + (1 if seen else 0)
-            seen = True
-            if total > limit:
-                return True
+    for _, group in _iter_elements(
+        messages,
+        tag,
+        include_system=include_system,
+        include=include,
+        part_max_chars=part_max_chars,
+        describe=describe,
+    ):
+        total += len(group.text) + (1 if seen else 0)
+        seen = True
+        if total > limit:
+            return True
     return False
 
 

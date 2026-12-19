@@ -15,7 +15,7 @@ from typing import Literal, overload
 import pytest
 
 from pydantic_ai._file_descriptions import file_identity
-from pydantic_ai._history_data import PartLabel, render_relabeled_history_as_data
+from pydantic_ai._history_data import PartLabel, render_relabeled_history_as_data, rendered_history_exceeds
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, register_tag, render_history_as_data
 from pydantic_ai.messages import (
@@ -378,6 +378,8 @@ def test_the_renderer_refuses_the_frameworks_own_tags(tag: str) -> None:
 
     with pytest.raises(UserError, match='only Pydantic AI renders'):
         render_history_as_data(messages, tag=tag)  # type: ignore[arg-type]
+    with pytest.raises(UserError, match='only Pydantic AI renders'):
+        rendered_history_exceeds(messages, tag=tag, describe=None, limit=1)  # pyright: ignore[reportArgumentType]
 
 
 def test_a_closing_tag_with_an_escaped_slash_is_escaped() -> None:
