@@ -167,6 +167,9 @@ navigation:
       - page: "Cerebras"
         path: "models/cerebras.md"
         slug: "models/cerebras"
+      - page: "Claude Agent"
+        path: "models/claude-agent.md"
+        slug: "models/claude-agent"
       - page: "Cloudflare Workers AI"
         path: "models/cloudflare.md"
         slug: "models/cloudflare"
@@ -240,6 +243,11 @@ navigation:
         slug: "guides/embeddings"
         aliases:
           - "embeddings"
+      - page: "Transcription"
+        path: "transcription.md"
+        slug: "guides/transcription"
+        aliases:
+          - "transcription"
   - section: "Capabilities"
     slug: ""
     contents:
@@ -1451,6 +1459,9 @@ navigation:
               - page: "cerebras"
                 path: "api/models/cerebras.md"
                 slug: "api/models/cerebras"
+              - page: "claude_agent"
+                path: "api/models/claude_agent.md"
+                slug: "api/models/claude_agent"
               - page: "cohere"
                 path: "api/models/cohere.md"
                 slug: "api/models/cohere"
@@ -1631,6 +1642,11 @@ navigation:
             slug: "api/pydantic-ai/toolsets"
             aliases:
               - "api/toolsets"
+          - page: "transcription"
+            path: "api/transcription.md"
+            slug: "api/pydantic-ai/transcription"
+            aliases:
+              - "api/transcription"
           - section: "ui"
             slug: ""
             contents:

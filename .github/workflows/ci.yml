@@ -2524,6 +2524,7 @@ jobs:
       # request event. It calls `setup-uv` itself, without the local action's retry.
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           python-version: "3.14"
           enable-cache: ${{ github.event_name != 'pull_request' }}
           cache-suffix: harness-localstack
@@ -2774,16 +2775,6 @@ jobs:
       - run: bwrap --ro-bind / / --unshare-all true
 
       - run: make integration-bubblewrap
-
-  # Advisory release check: resolve the workspace at the top of the ranges this tag declares and
-  # run the suite there, so a release shows whether its own dependency ranges already admit an
-  # SDK we cannot drive (the `anthropic` 1.0.0 case). Tag refs only. No job needs it, so a
-  # failure turns the tag run red without delaying or stopping `check`, `deploy-docs` or the
-  # release jobs.
-  latest-versions-canary:
-    name: latest versions canary
-    if: startsWith(github.ref, 'refs/tags/')
-    uses: ./.github/workflows/latest-versions-canary.yml
 
   coverage:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
@@ -3171,6 +3162,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           enable-cache: false
 
       # The committed bundle lags a web UI change until `pax-web-bundle.yml` lands its rebuild, so
@@ -3275,6 +3267,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.7"
           enable-cache: false
 
       - id: engine

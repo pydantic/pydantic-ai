@@ -815,7 +815,7 @@ To write your own, pass `notice=`, a function from a `ResetNotice` to the text:
 
 `restate` adds the state of the task after the notice: an async function of the `RunContext` that
 returns text, a `CurrentStatePart`, or `None` or an empty string to add nothing. It reaches the model
-in a `<current_state>` frame. Text is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in it that looks like a frame gets a note naming its author, as command output such as `git status` should. Return `CurrentStatePart(content=..., source=OperatorSource())` for text your application wrote itself, or another source for text from elsewhere. It runs as the
+in a `<pyai:data kind="reset_compaction.state">` frame. Text is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in it that looks like a frame gets a note naming its author, as command output such as `git status` should. Return `CurrentStatePart(content=..., source=OperatorSource())` for text your application wrote itself, or another source for text from elsewhere. It runs as the
 `restate` durable operation of the stable default `id='reset_compaction'`, so a replay reuses the
 recorded result. An exception it raises fails the request, as any hook error does, also as a `TieredCompaction` tier; as a `FallbackCompaction` entry, one of its `fallback_on` errors moves on to the next entry.
 
@@ -1066,8 +1066,8 @@ being compacted, scoped to the originating model so a summary fallback capabilit
 - **Identifiers and metadata:** `openai_user`, `openai_safety_identifier`, `openai_moderation`,
   `xai_user`, `anthropic_metadata`, `google_labels`, `bedrock_request_metadata`
 - **Residency, routing, and guardrails:** `anthropic_inference_geo`, `bedrock_guardrail_config`,
-  `bedrock_inference_profile`, `google_safety_settings`, `google_model_armor_config`,
-  `google_interactions_safety_settings`
+  `bedrock_inference_profile`, `claude_agent_config_dir`, `google_safety_settings`,
+  `google_model_armor_config`, `google_interactions_safety_settings`
 - **Request headers:** `extra_headers`
 
 Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also
@@ -1511,8 +1511,8 @@ loaded, not a `load_capability` call the model never made. The capability stays 
 stay in the request, and Pydantic AI restates its current instructions in the system voice.
 Summaries leave out every load record, the model's own exchanges included: the re-recorded records,
 never the summary, say what is loaded. Only capabilities the run registers as on-demand are
-recorded. Provider compaction inside a model request is covered for responses that carry `run_id`:
-a history rebuilt without it, such as by a UI adapter, still resets loads and discoveries.
+recorded. Provider compaction inside a model request is covered too, also in a history rebuilt
+without `run_id`, such as by a UI adapter.
 
 `ClearToolResults`, `DeduplicateFileReads` and `ClampOversizedMessages` keep every message and its
 load records, so loads survive them.

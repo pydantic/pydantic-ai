@@ -16,10 +16,11 @@ import anyio
 import httpx2
 import pytest
 from inline_snapshot import snapshot
+from opentelemetry.trace import StatusCode
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import LocalWorkspace, Toolset
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import Model
@@ -517,34 +518,62 @@ judged snippet counts as one request against the run's request limit.\
         assert judge_spans
         assert ('expired = True' in str(judge_spans)) == include_content
         [span] = [s for s in spans if s['name'] == 'smart search']
-        searched = {k: v for k, v in span['attributes'].items() if k.startswith('smart_search.')}
+        searched = {k: v for k, v in span['attributes'].items() if k.startswith('pydantic_ai.')}
         expected: dict[str, object] = {
-            'smart_search.judge_model': 'fake:jev-fake',
-            'smart_search.files': 1,
-            'smart_search.indexed_files': 1,
-            'smart_search.skipped_files': 0,
-            'smart_search.snippets': 1,
-            'smart_search.evaluated': 1,
-            'smart_search.selection_complete': True,
-            'smart_search.matches': 1,
-            'smart_search.omitted_matches': 0,
+            'pydantic_ai.capability.id': 'smart_search',
+            'pydantic_ai.capability.namespace': 'smart_search',
+            'pydantic_ai.smart_search.judge_model': 'fake:jev-fake',
+            'pydantic_ai.smart_search.files': 1,
+            'pydantic_ai.smart_search.indexed_files': 1,
+            'pydantic_ai.smart_search.skipped_files': 0,
+            'pydantic_ai.smart_search.snippets': 1,
+            'pydantic_ai.smart_search.evaluated': 1,
+            'pydantic_ai.smart_search.selection_complete': True,
+            'pydantic_ai.smart_search.matches': 1,
+            'pydantic_ai.smart_search.omitted_matches': 0,
         }
         if include_content:
-            expected['smart_search.query'] = 'where is the expired flag set'
+            expected['pydantic_ai.smart_search.query'] = 'where is the expired flag set'
         assert searched == expected
 
     @pytest.mark.usefixtures('instrument_all_agents')
-    async def test_search_span_leaves_failures_to_the_tool_span(self, capfire: CaptureLogfire, tmp_path: Path) -> None:
-        """A failure's message can carry the arguments, so only the content-aware tool span records it."""
+    @pytest.mark.parametrize('include_content', [False, True])
+    async def test_a_failed_search_records_its_message_only_with_content(
+        self, capfire: CaptureLogfire, tmp_path: Path, include_content: bool
+    ) -> None:
+        """A failure's message can carry the arguments, so it stays off the span without content."""
         agent = Agent(
             calls_smart_search({'directory': '..'}),
             capabilities=[LocalWorkspace(tmp_path), SmartSearch(model=FakeJev('x'))],
         )
-        agent.instrument = InstrumentationSettings(include_content=False)
+        agent.instrument = InstrumentationSettings(include_content=include_content)
         await agent.run('find it')
+        [span] = [
+            s
+            for s in capfire.exporter.exported_spans
+            if s.name == 'smart search' and (s.attributes or {}).get('logfire.span_type') == 'span'
+        ]
+        assert span.status.status_code is StatusCode.ERROR
+        assert (span.attributes or {})['error.type'] == 'pydantic_ai.exceptions.ModelRetry'
+        assert ('outside the working directory' in str(span.to_json())) == include_content
+
+    @pytest.mark.usefixtures('instrument_all_agents')
+    @pytest.mark.parametrize('through_toolset_capability', [False, True])
+    async def test_a_toolset_registered_on_its_own_records_its_span(
+        self, capfire: CaptureLogfire, tmp_path: Path, through_toolset_capability: bool
+    ) -> None:
+        write_repo(tmp_path)
+        toolset = SmartSearchToolset[None](model=language_judge('expired'))
+        agent = Agent(
+            calls_smart_search(),
+            deps_type=type(None),
+            capabilities=[LocalWorkspace[None](tmp_path), *([Toolset(toolset)] if through_toolset_capability else [])],
+            toolsets=[] if through_toolset_capability else [toolset],
+        )
+        await search(agent)
         [span] = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'] == 'smart search']
-        assert 'events' not in span
-        assert 'outside the working directory' not in str(span)
+        assert span['attributes']['pydantic_ai.capability.namespace'] == 'smart_search'
+        assert 'pydantic_ai.capability.id' not in span['attributes']
 
     def test_capability_loads_from_an_agent_spec(self) -> None:
         spec = AgentSpec.model_validate(
