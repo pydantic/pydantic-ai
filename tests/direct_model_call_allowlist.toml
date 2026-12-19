@@ -147,6 +147,11 @@ function = "DecisionModel.request_stream"
 reason = "Decision models answer in one piece, so the stream is the model's own `request`."
 
 [[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/cloudflare_clairic.py"
+function = "CloudflareClairicModel.request_stream"
+reason = "Clairic answers in one piece, so the stream is the model's own `request`."
+
+[[allow]]
 path = "pydantic_ai_slim/pydantic_ai/models/_batch_model.py"
 function = "BatchedModel.request_stream"
 reason = "A batch result arrives in one piece, so the stream is the model's own `request`."
