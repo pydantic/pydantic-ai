@@ -5585,6 +5585,9 @@ async def test_a_definition_a_lowered_deferred_capability_rewrites_before_the_lo
 
     The request parameters are read rather than `info.function_tools`, which leaves out a tool withheld until the load:
     a model that defers tool schemas would send the native definition.
+
+    Not a VCR test: the claim is about the tool definitions in the request parameters before the load, which the
+    `FunctionModel` is handed and a recording's request matcher doesn't check.
     """
 
     class Rewrites(Capability[object]):
