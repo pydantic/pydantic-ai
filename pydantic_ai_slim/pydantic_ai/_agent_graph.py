@@ -88,7 +88,7 @@ from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     ModelSelector,
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
-    relocates_tools,
+    _relocates_tools,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.capabilities.capability import Capability
 from pydantic_ai.capabilities.combined import (
@@ -8338,7 +8338,7 @@ def _record_tool_population_changes(
     in_tools = established - withdrawn_tool_names(messages)
     departed = (
         []
-        if relocates_tools(ctx.deps.root_capability)
+        if _relocates_tools(ctx.deps.root_capability)
         else sorted(_given_tool_names(ctx, parameters, messages, in_tools, discovered) - removed - population)
     )
     ctx.deps.offered_tool_names.update(population)

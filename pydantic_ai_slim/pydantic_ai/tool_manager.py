@@ -1130,12 +1130,12 @@ class ToolManager(Generic[AgentDepsT]):
         raise _ToolWithdrawn(_TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
 
     def _relocates_tools(self) -> bool:
-        """Whether the run's capabilities move its tools behind their own: see `relocates_tools`."""
+        """Whether the run's capabilities move its tools behind their own: see `_relocates_tools`."""
         # Imported here: `capabilities.abstract` imports this module.
-        from .capabilities.abstract import relocates_tools
+        from .capabilities.abstract import _relocates_tools  # pyright: ignore[reportPrivateUsage]
 
         root = self.root_capability
-        return root is not None and relocates_tools(root)
+        return root is not None and _relocates_tools(root)
 
     def _withdrawn(self) -> frozenset[str]:
         """The tools history records as withdrawn, worked out once per step: what history holds of them only changes between steps."""
