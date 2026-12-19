@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
+    ModelResponse,
     OperatorSource,
     OperatorText,
     ToolCallPart,
@@ -159,18 +160,22 @@ def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = Fals
 
     `with_content` compares what each capability part says too, for calls whose content doesn't vary between runs.
     The history is read from the request after the prompt's: a compaction puts its part in a request ahead of the
-    prompt's, which a history sent again stores as one request with it.
+    prompt's, which a history sent again stores as one request with it. A sub-agent's task arrives in a request of its
+    own, ahead of the run's first, so what a capability puts before the prompt lands in the request after it: the
+    requests up to the first response are sent together as the prompt's turn.
     """
-    requests = [message for message in messages if isinstance(message, ModelRequest)]
     # A sub-agent's task reaches it as the delegating agent's message, not a user prompt.
     prompt = next(
         i
-        for i, request in enumerate(requests)
-        if any(isinstance(p, UserPromptPart | ParentMessagePart) for p in request.parts)
+        for i, message in enumerate(messages)
+        if isinstance(message, ModelRequest)
+        and any(isinstance(p, UserPromptPart | ParentMessagePart) for p in message.parts)
     )
+    answered = next((i for i in range(prompt, len(messages)) if isinstance(messages[i], ModelResponse)), len(messages))
     return [
         seen_part(part, with_content=with_content)
-        for request in requests[prompt + 1 :]
+        for request in messages[answered + 1 :]
+        if isinstance(request, ModelRequest)
         for part in request.parts
         if not isinstance(part, CARRIERS)
     ]
