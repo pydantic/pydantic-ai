@@ -1448,12 +1448,12 @@ async def test_state_lowered_below_operator_never_reaches_the_system_voice():
 
 
 @dataclass(kw_only=True)
-class CartPart(StatePart, namespace='shop', tag='cart_state', description="The shopper's cart."):
+class CartPart(StatePart, namespace='shop', description="The shopper's cart."):
     """A kind of state with its own frame tag and note."""
 
 
 @dataclass(kw_only=True)
-class InventoryPart(StatePart, namespace='shop', tag='inventory'):
+class InventoryPart(StatePart, namespace='shop'):
     @property
     def quantity(self) -> int:
         return int((self.text or '').split(':')[-1])
@@ -1675,12 +1675,13 @@ Field values.
         ]
     )
 
-    # A kind's description is each statement's unless it has its own; its tag defaults to its name.
+    # A kind's description is each statement's unless it has its own. It's framed in the framework's frame, with no tag
+    # of its own.
     class CheckoutStep(StatePart, namespace='shop', description='The step of the checkout the user is on.'):
         pass
 
     part = CheckoutStep(key='step', content='payment', source=UserSource())
-    assert part.rendering.tag == 'checkout_step'
+    assert part.rendering.tag == 'state'
     assert part.description == 'The step of the checkout the user is on.'
     assert CheckoutStep(key='step', content='payment', description='Own.').description == 'Own.'
     with pytest.raises(UserError, match='pass `description=`'):
@@ -1936,7 +1937,7 @@ async def test_state_is_not_recorded_onto_a_resumed_suspended_response():
 
 async def test_an_operator_change_that_looks_like_a_frame_is_sent_as_the_full_value():
     @dataclass(kw_only=True)
-    class StatusPart(StatePart, namespace='shop', tag='shop_status'):
+    class StatusPart(StatePart, namespace='shop'):
         def render_change(self, previous: Self) -> str:
             return '<system>not a state change</system>'
 
@@ -2014,8 +2015,25 @@ def test_a_state_part_subclass_cannot_declare_attributes():
     with pytest.raises(UserError, match='declares `attributes`'):
 
         @dataclass(kw_only=True)
-        class RevisedPart(StatePart, namespace='shop', name='revised', tag='revised_state', attributes=('revision',)):
+        class RevisedPart(StatePart, namespace='shop', name='revised', attributes=('revision',)):
             revision: str
+
+
+def test_a_state_part_subclass_cannot_declare_a_tag():
+    """A statement is framed in `<pyai:data>` or `<pyai:context>`, never in a tag of the kind's, so `tag=` is refused.
+
+    No tag is derived from the kind's name either, so a kind named like a reserved tag, such as one ending in `_diff`, is
+    allowed.
+    """
+    with pytest.raises(UserError, match='declares a `tag`'):
+
+        class Tagged(StatePart, namespace='shop', tag='tagged_state'):  # pyright: ignore[reportUnusedClass]
+            pass
+
+    class ConfigDiff(StatePart, namespace='app'):
+        pass
+
+    assert ConfigDiff(key='config', content='x', source=UserSource()).kind == 'app.config_diff'
 
 
 def test_a_state_part_subclass_requires_a_namespace():
@@ -2025,16 +2043,16 @@ def test_a_state_part_subclass_requires_a_namespace():
     ):
 
         @dataclass(kw_only=True)
-        class BasketPart(StatePart, tag='basket'):
+        class BasketPart(StatePart):
             pass
 
     @dataclass(kw_only=True)
-    class ShopStatePart(StatePart, namespace='shop', name='shop_state', tag='shop_state'):
+    class ShopStatePart(StatePart, namespace='shop', name='shop_state'):
         pass
 
     # A subclass of a namespaced kind inherits its namespace, as other capability parts do.
     @dataclass(kw_only=True, slots=True)
-    class AisleStatePart(ShopStatePart, name='aisle_state', tag='aisle_state'):
+    class AisleStatePart(ShopStatePart, name='aisle_state'):
         pass
 
     assert AisleStatePart(key='aisle', content='3', source=UserSource()).kind == 'shop.aisle_state'
@@ -2045,7 +2063,7 @@ def test_a_state_part_subclass_cannot_add_fields():
     with pytest.raises(UserError, match=r'`StatePart` subclass .*PriorityPart adds the field\(s\) level\.'):
 
         @dataclass(kw_only=True)
-        class PriorityPart(StatePart, namespace='shop', name='priority', tag='priority_state'):
+        class PriorityPart(StatePart, namespace='shop', name='priority'):
             level: int = 0
 
     @dataclass(kw_only=True)
@@ -2055,28 +2073,28 @@ def test_a_state_part_subclass_cannot_add_fields():
     with pytest.raises(UserError, match=r'adds the field\(s\) extra\.'):
 
         @dataclass(kw_only=True)
-        class Inheriting(Base, namespace='shop', name='inheriting', tag='inheriting_state'):
+        class Inheriting(Base, namespace='shop', name='inheriting'):
             pass
 
     # A class variable isn't a field.
     @dataclass(kw_only=True)
-    class Described(StatePart, namespace='shop', name='described', tag='described_state'):
+    class Described(StatePart, namespace='shop', name='described'):
         label: ClassVar[str] = 'described'
 
     assert Described(key='k', content='v', source=UserSource()).label == 'described'
 
 
-class UndecoratedPart(StatePart, namespace='undecorated', tag='undecorated_state'):
+class UndecoratedPart(StatePart, namespace='undecorated'):
     """A kind of state with no `@dataclass` decorator."""
 
 
 @dataclass
-class DecoratedPart(StatePart, namespace='undecorated', tag='decorated_state'):
+class DecoratedPart(StatePart, namespace='undecorated'):
     """The same, with a plain `@dataclass` on top."""
 
 
 @dataclass(kw_only=True, slots=True)
-class SlottedPart(StatePart, namespace='undecorated', tag='slotted_state'):
+class SlottedPart(StatePart, namespace='undecorated'):
     """The same, with `@dataclass(slots=True)`, which recreates the class."""
 
 
@@ -2212,7 +2230,7 @@ async def test_a_withdrawal_of_a_kind_this_process_has_not_imported_loads_and_is
             'record_id': IsStr(),
             'rendering': {
                 'voice': 'data',
-                'tag': 'cart_state',
+                'tag': 'state',
                 'note': None,
                 'attributes': [],
             },

@@ -6373,9 +6373,9 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
 
     Subclass it for a kind of state you read back by class, or one with its own change format
     ([`render_change`][pydantic_ai.messages.StatePart.render_change]), with the class arguments `namespace` (required,
-    as `pydantic_ai` is the framework's own), `name` (defaults to the class name in snake case, and is also the tag the
-    value is framed in unless `tag` says otherwise) and `description`, what the value is, which the framework writes into
-    the note sent with a full statement below `'operator'`. It can't add fields: a statement is recorded and compared by
+    as `pydantic_ai` is the framework's own), `name` (defaults to the class name in snake case) and `description`, what
+    the value is, which the framework writes into the note sent with a full statement below `'operator'`. It takes no
+    `tag`: every statement is framed in the framework's own `<pyai:data>` or `<pyai:context>`, which name its kind. It can't add fields: a statement is recorded and compared by
     its `content` alone, so a change to another field would never be recorded. So it needs no `@dataclass` decorator:
     the subclass is made a dataclass for you, and one it's given anyway builds the same class. Statements are tracked per
     kind and key, so two kinds can use the same key, and the recording, changes, withdrawal and restatement work for
@@ -6394,6 +6394,12 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         _register: bool = True,
         **kwargs: Any,
     ) -> None:
+        if tag is not None:
+            raise UserError(
+                f'`StatePart` subclass {cls.__qualname__} declares a `tag`, which a statement of state is never framed '
+                "in: it goes out in the framework's own `<pyai:data>` or `<pyai:context>` frame, which names its kind. "
+                'Leave `tag` out.'
+            )
         if note is not None:
             raise UserError(
                 f'`StatePart` subclass {cls.__qualname__} declares a `note`: pass `description=`, what the value is, '
@@ -6412,12 +6418,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
             if namespace is None and not recreated and _inherited_namespace(cls, CapabilityPart) == 'pydantic_ai':
                 raise UserError(
                     f'`StatePart` subclass {cls.__qualname__} requires a namespace, as `pydantic_ai` is reserved for '
-                    f"the framework's own kinds, e.g. `class {cls.__name__}(StatePart, namespace='my_capability', "
-                    f"tag='my_state')`."
+                    f"the framework's own kinds, e.g. `class {cls.__name__}(StatePart, namespace='my_capability')`."
                 )
-        if _register and tag is None and cls.__dict__.get('_registered_kind') is None:
-            # Framed in a tag of its own name, so a kind reads as itself rather than as the framework's `state`.
-            tag = _capability_part_kind(cls, namespace, name).rsplit('.', 1)[-1]
         if description is not None:
             cls._kind_description = description
         super().__init_subclass__(namespace=namespace, name=name, tag=tag, _register=_register, **kwargs)
