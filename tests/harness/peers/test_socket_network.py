@@ -15,10 +15,12 @@ import stat
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from uuid import NAMESPACE_URL, uuid5
 
 import anyio
 import pytest
@@ -135,8 +137,14 @@ async def request(path: Path, line: bytes) -> bytes:
         writer.close()
 
 
-def send_frame(message: PeerMessage) -> bytes:
-    return b'{"op":"send","protocol":1,"message":' + MESSAGE.dump_json(message) + b'}\n'
+def send_frame(message: PeerMessage, key: str = 'k1') -> bytes:
+    return (
+        b'{"op":"send","protocol":1,"key":'
+        + json.dumps(key).encode()
+        + b',"message":'
+        + MESSAGE.dump_json(message)
+        + b'}\n'
+    )
 
 
 def peer_message(recipient: str, sender_id: str, *, text: str = 'hi', handle: str = 'alice') -> PeerMessage:
@@ -642,6 +650,24 @@ class TestServer:
             assert reply['delivery']['status'] == 'queued'
             (message,) = await inbox.pending()
             assert message.sender.handle == 'alice' and message.sender.id == alice_id
+
+    async def test_a_sender_cannot_claim_the_message_id_of_another_sender(
+        self, network: LocalSocketPeerNetwork, group: Path
+    ) -> None:
+        inbox = LocalPeerInbox()
+        async with (
+            network.join(handle='bob', inbox=inbox),
+            network.join(handle='alice') as alice,
+            network.join(handle='mallory') as mallory,
+        ):
+            ids = {peer.handle: peer.id for peer in await mallory.peers()}
+            ids['mallory'] = next(peer.id for peer in await alice.peers() if peer.handle == 'mallory')
+            alices_next_id = uuid5(NAMESPACE_URL, f'{ids["alice"]}/k').hex
+            forged = replace(peer_message(ids['bob'], ids['mallory'], text='forged'), id=alices_next_id)
+            await request(group / f'{ids["bob"]}.sock', send_frame(forged, key='other'))
+            delivery = await alice.send(ids['bob'], 'real', key='k')
+            assert delivery.message_id == alices_next_id
+            assert sorted(message.text for message in await inbox.pending()) == ['forged', 'real']
 
     @pytest.mark.parametrize('sender_id', [DEAD_ID, '../../x', 'ABCDEF0123456789'])
     async def test_an_unregistered_sender_is_refused(

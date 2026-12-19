@@ -75,6 +75,8 @@ class Send:
     op: Literal['send'] = 'send'
     protocol: Literal[1] = PROTOCOL
     message: PeerMessage
+    key: str
+    """The send's key. The receiver derives the stored message id from it and the verified sender, never from `message.id`."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -349,7 +351,9 @@ class _Member:
                 )
             )
         trusted = replace(
-            message, sender=PeerSender(id=sender.info.id, handle=sender.info.handle, workspace=sender.info.workspace)
+            message,
+            id=uuid5(NAMESPACE_URL, f'{sender.info.id}/{frame.key}').hex,
+            sender=PeerSender(id=sender.info.id, handle=sender.info.handle, workspace=sender.info.workspace),
         )
         return SendReply(delivery=await self.inbox.receive(trusted))
 
@@ -396,7 +400,7 @@ class _Connection(PeerConnection):
             sent_at=datetime.now(UTC),
             reply_to=reply_to,
         )
-        frame = Send(message=message)
+        frame = Send(message=message, key=key)
         if (
             len(text.encode('utf-8')) > transport.max_message_bytes
             or len(encode_frame(frame)) > transport.max_frame_bytes
