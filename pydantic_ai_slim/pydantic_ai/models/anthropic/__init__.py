@@ -4391,7 +4391,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         if item.force_download:
             downloaded = await _download_item(item, data_format='bytes')
             # Label the bytes with the type they sniff to (`image_media_type_from_bytes`). Otherwise keep the
-            # type the URL implies, as before, and use the server's type only where the URL implies none Anthropic
+            # type the URL implies, and use the server's type only where the URL implies none Anthropic
             # reads (no extension, or one it doesn't read).
             media_type = image_media_type_from_bytes(downloaded['data'])
             if media_type is None:

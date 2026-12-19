@@ -4485,6 +4485,9 @@ UNRECOGNIZED_BYTES = b'opaque'
         pytest.param(
             'https://93.184.215.14/anim.gif', 'image/jpeg', GIF_BYTES, 'image/gif', id='gif-bytes-server-jpeg'
         ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/gif', GIF_BYTES, 'image/jpeg', id='gif-bytes-behind-jpg-url'
+        ),
     ],
 )
 async def test_image_url_force_download_media_type(
@@ -4499,7 +4502,7 @@ async def test_image_url_force_download_media_type(
     server's type when Anthropic reads it.
 
     GIF bytes behind a non-GIF URL keep the URL's type: the sniffer shared with the image generation adapters
-    doesn't recognize GIF, and the type was wrong before this too.
+    doesn't recognize GIF.
 
     Not a VCR test: it needs an image CDN that serves a type other than its URL's extension, which no provider
     endpoint can be made to record.
