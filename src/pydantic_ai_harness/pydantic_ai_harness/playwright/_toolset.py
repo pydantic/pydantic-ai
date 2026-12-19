@@ -178,6 +178,7 @@ import warnings
 from collections import deque
 from collections.abc import Awaitable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
@@ -1110,6 +1111,29 @@ class _Blocked:
     """Policy refusal error returned by `_capture_checked`."""
 
     error: str
+
+
+@dataclass(frozen=True)
+class ApprovalTarget:
+    """The open tabs and their top-level origins when a browser call was held for approval."""
+
+    tabs: tuple[tuple[_Page, str], ...]
+    tab: int | None
+    """Index of the active tab in `tabs`, or `None` when no open tab is active."""
+
+    @property
+    def origin(self) -> str | None:
+        return None if self.tab is None else self.tabs[self.tab][1]
+
+    def describe(self) -> str:
+        if self.tab is None:
+            return 'no page'
+        others = ', '.join(origin for index, (_, origin) in enumerate(self.tabs) if index != self.tab)
+        return f'tab {self.tab} at {self.origin}' + (f' (other tabs: {others})' if others else '')
+
+
+approved_target: ContextVar[ApprovalTarget | None] = ContextVar('approved_target', default=None)
+"""The target the running call was approved for, or `None` when it carries no approval binding."""
 
 
 CdpContextMode = Literal['new', 'default']
@@ -2215,6 +2239,11 @@ class PlaywrightBrowserSession:
         except PlaywrightError:
             pass
 
+    def approval_target(self) -> ApprovalTarget:
+        """The tabs a call made now could act on, and which is active."""
+        tab = self.pages.index(self.page) if self.page in self.pages else None
+        return ApprovalTarget(tuple((page, _url_origin(page.url)) for page in self.pages), tab)
+
     async def open_tab(self) -> _Page:
         """Open a blank tab in the same context, wire it, and make it active."""
         assert self._context is not None
@@ -2642,6 +2671,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         body: Callable[[_Page, _Deadlines], Awaitable[_T]],
         *,
         governed_by_navigation: bool = False,
+        bound: bool = True,
     ) -> _T | str:
         """Run `body` as one complete operation on the shared page.
 
@@ -2658,6 +2688,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
 
         `governed_by_navigation` names which deadline a failure is reported
         against, so a navigation timeout is not described with the action budget.
+        `bound=False` runs an approved call even if the tabs moved since it was held,
+        for `navigate`, which names its own target.
 
         An argument check that must not launch a browser belongs in the tool,
         before this call -- see `_refuse`.
@@ -2680,6 +2712,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 page: _Page | None = None
                 try:
                     page = await self._session.ensure_page()
+                    if bound and (moved := self._moved_since_approval()) is not None:
+                        return self._error(moved)
                     return await body(page, deadlines)
                 except PlaywrightError as exc:
                     return self._error(self._playwright_error(action, exc, reported))
@@ -2781,7 +2815,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
                 return self._truncate_output_keeping(result, oversized)
             return ToolReturn(result, content=[BinaryContent(data=png, media_type='image/png')])
 
-        return await self._in_operation('navigate', timeout_ms, _navigate, governed_by_navigation=True)
+        return await self._in_operation('navigate', timeout_ms, _navigate, governed_by_navigation=True, bound=False)
 
     async def click(self, selector: str, timeout_ms: int | None = None) -> str:
         """Click an element on the current page.
@@ -3560,7 +3594,19 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             with self._session.tracer.start_as_current_span(
                 f'browser {action}', attributes={'browser.action': action, 'browser.outcome': 'ok'}
             ):
+                if (moved := self._moved_since_approval()) is not None:
+                    return self._error(moved)
                 return body()
+
+    def _moved_since_approval(self) -> str | None:
+        """The refusal for an approved call whose tabs changed since it was held, else `None`."""
+        approved = approved_target.get()
+        if approved is None or approved == (current := self._session.approval_target()):
+            return None
+        return (
+            f'Error: the browser moved since this call was approved, from {approved.describe()} '
+            f'to {current.describe()}. Call it again to approve it for this page.'
+        )
 
     def _render_events(self, events: list[BrowserEvent], label: str) -> str:
         """Render browser events as bounded, model-facing lines, keeping the recent ones.
