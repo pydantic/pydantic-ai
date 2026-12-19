@@ -62,7 +62,11 @@ from pydantic_ai.images import (
     infer_image_generation_model,
     merge_image_generation_settings,
 )
-from pydantic_ai.images.cloudflare import CloudflareImageGenerationModel, CloudflareImageGenerationSettings
+from pydantic_ai.images.cloudflare import (
+    CloudflareImageGenerationModel,
+    CloudflareImageGenerationModelName,
+    CloudflareImageGenerationSettings,
+)
 from pydantic_ai.messages import UploadedFileProviderName
 from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -5531,6 +5535,23 @@ async def test_cloudflare_edit(
 # Cloudflare unit tests: synthetic malformed images, errors and request overrides cannot be obtained reliably with VCR.
 
 CLOUDFLARE_PNG = b'\x89PNG\r\n\x1a\nimage-data'
+
+
+@pytest.mark.parametrize(
+    'model_name',
+    ['../../../../other?x=1#', '@cf/../other', '.', '@cf//flux', '@cf/flux?x=1', '', '@cf/black forest'],
+)
+def test_cloudflare_rejects_model_names_that_leave_the_run_path(model_name: str):
+    with pytest.raises(UserError, match='Invalid Cloudflare image model name'):
+        CloudflareImageGenerationModel(model_name, provider=CloudflareProvider(api_key='token', account_id='account'))
+
+
+@pytest.mark.parametrize('model_name', get_args(get_args(CloudflareImageGenerationModelName)[0]))
+def test_cloudflare_accepts_documented_model_names(model_name: str):
+    model = CloudflareImageGenerationModel(
+        model_name, provider=CloudflareProvider(api_key='token', account_id='account')
+    )
+    assert model.model_name == model_name
 
 
 @pytest.mark.parametrize('multipart', [False, True])
