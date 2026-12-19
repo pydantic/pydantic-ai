@@ -25,8 +25,6 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from pydantic_ai_pax.cli.config_env import load_dotenv_vars
-
 PATH_VARIABLES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH')
 """What `paths.py` reads, directly or through `Path.home()`, to locate Pax's config and state folders.
 
@@ -253,6 +251,9 @@ def load_launch_dotenv(folder: Path) -> None:
     names it sets are recorded in `PAX_DOTENV_VARS` (`cli.config_env.load_dotenv_vars`), so the commands Pax starts
     leave them out.
     """
+    # `cli.config_env` imports this module's `TELEMETRY_PREFIXES`, so it is imported here rather than at the top.
+    from pydantic_ai_pax.cli.config_env import load_dotenv_vars
+
     path: str | None = None
     try:
         path = _launch_dotenv(folder)
