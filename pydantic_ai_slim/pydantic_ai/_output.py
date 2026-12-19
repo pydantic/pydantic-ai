@@ -1506,6 +1506,7 @@ class UnionOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
         type still matches that inner's `output_type`, use that kind. Otherwise — hook swapped
         the value for a different union member, or we're on the error-recovery path with no
         kind — resolve by `isinstance` so the output function still runs for the new type.
+        When no member matches, an output function whose argument is `Any` still runs if it is the picked member.
         """
         kind: str | None = state
         if kind is not None:
@@ -1519,6 +1520,16 @@ class UnionOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
             # Type mismatch — hook returned a different union member than validation resolved.
             # Fall through to resolve-by-type so we reach the right inner processor.
         match = self._resolve_inner_for_value(semantic)
+        if match is None and kind is not None:
+            picked = self._processors[kind]
+            picked_schema = picked._function_schema  # pyright: ignore[reportPrivateUsage]
+            if (
+                picked_schema is not None
+                and picked_schema.single_field_name is not None
+                and typing_objects.is_any(_utils.unwrap_annotated(picked.output_type))
+            ):
+                # `Any` matches every value, so it only matches for the picked member and only once no other member does.
+                match = _UnionValidatedOutput(kind=kind, data=semantic)
         if match is not None:
             return await self.call(match, run_context=run_context, wrap_validation_errors=wrap_validation_errors)
         # Value doesn't match any union member — pass through unmodified. The output function
