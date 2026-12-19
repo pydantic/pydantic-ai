@@ -455,7 +455,9 @@ _MAPPED_API_ERRORS = (
 """The errors `_map_api_error` maps, caught at every `GoogleModel` call site."""
 
 
-def _google_credential_error(model_name: str, e: GoogleAuthTransportError | GoogleAuthRefreshError) -> ModelAPIError:
+def _map_google_credential_error(
+    model_name: str, e: GoogleAuthTransportError | GoogleAuthRefreshError
+) -> ModelAPIError:
     """Map a failed credential refresh, which `google.genai` surfaces as google-auth's own error (#17379).
 
     See `google_credential_error` for the transient/permanent split.
@@ -496,7 +498,7 @@ def _map_api_error(
         timeout = isinstance(e, httpx2.TimeoutException)
         return _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout)
     if isinstance(e, (GoogleAuthTransportError, GoogleAuthRefreshError)):
-        return _google_credential_error(model_name, e)
+        return _map_google_credential_error(model_name, e)
     if (status_code := e.code) >= 400:
         headers = dict(e.response.headers) if e.response is not None else None  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
         # An error chunk inside a stream comes with the stream's own 200 response; its `code` is the error's status.

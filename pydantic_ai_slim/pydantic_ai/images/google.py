@@ -6,11 +6,7 @@ from typing import Literal, assert_never, cast
 
 import httpx2
 
-from pydantic_ai._model_errors import (
-    connection_error,
-    google_status_error,
-    google_transport_status_error,
-)
+from pydantic_ai._model_errors import connection_error, google_status_error, google_transport_status_error
 from pydantic_ai._utils import is_google_files_api_url, is_str_dict
 from pydantic_ai.exceptions import (
     ContentFilterError,
@@ -55,7 +51,7 @@ try:
     from pydantic_ai.models.google import (
         _GEMINI_API_PROVIDER_NAMES,  # pyright: ignore[reportPrivateUsage]
         _GOOGLE_CLOUD_PROVIDER_NAMES,  # pyright: ignore[reportPrivateUsage]
-        _google_credential_error,  # pyright: ignore[reportPrivateUsage]
+        _map_google_credential_error,  # pyright: ignore[reportPrivateUsage]
         _metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
         _move_caller_user_agent,  # pyright: ignore[reportPrivateUsage]
     )
@@ -267,7 +263,7 @@ class GoogleImageGenerationModel(ImageGenerationModel):
             timeout = isinstance(e, httpx2.TimeoutException)
             raise connection_error(self.model_name, transport_error_message(e), e, timeout=timeout) from e
         except (GoogleAuthTransportError, GoogleAuthRefreshError) as e:
-            raise _google_credential_error(self.model_name, e) from e
+            raise _map_google_credential_error(self.model_name, e) from e
 
         return self._map_response(prompt, response)
 
