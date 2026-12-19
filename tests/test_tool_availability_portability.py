@@ -1765,7 +1765,7 @@ async def test_mid_run_tool_with_non_identifier_name_is_counted_not_named(
             return ModelResponse(parts=[ToolCallPart(hostile, {}, tool_call_id='c2')])
         return ModelResponse(parts=[TextPart('done')])
 
-    toolset = FunctionToolset[Any]()
+    toolset = FunctionToolset()
 
     def later() -> str:
         return 'later ran'
