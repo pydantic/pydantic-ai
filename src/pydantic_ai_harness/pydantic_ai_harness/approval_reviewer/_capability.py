@@ -323,12 +323,14 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         retrying the operation.
         """
         with second_model_prompt():
+            settings = inherited_run_settings(ctx.model_settings) if self.model is None else None
+            # The review is a yes/no question: thinking adds latency and cost without changing the verdict.
             return await run_within(
                 self.timeout,
                 lambda: self._reviewer.run(
                     prompt,
                     model=cheap_model(ctx) if self.model is None else None,
-                    model_settings=inherited_run_settings(ctx.model_settings) if self.model is None else None,
+                    model_settings={**(settings or {}), 'thinking': False},
                     usage=ctx.usage,
                     usage_limits=claim_offset_limits(ctx.usage_limits),
                 ),

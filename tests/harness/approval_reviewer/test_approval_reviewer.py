@@ -44,6 +44,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.realtime.openai import OpenAIRealtimeModel
 from pydantic_ai.settings import ModelSettings
@@ -1206,6 +1207,37 @@ class TestCheapModelDefault:
         result = await agent.run('go')
         assert result.output == 'done'
         assert reviews == ['reviewed']
+
+    @pytest.mark.parametrize('explicit', [False, True], ids=['default-model', 'explicit-model'])
+    async def test_the_review_turns_thinking_off(self, explicit: bool) -> None:
+        """The yes/no review asks for `thinking=False`, also when the run it answers for enables thinking."""
+        thinking: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.output_tools:
+                thinking.append(info.model_request_parameters.thinking)
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+            if any(
+                isinstance(m, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in m.parts) for m in messages
+            ):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('danger', {'x': 1})])
+
+        model = FunctionModel(respond, profile=ModelProfile(supports_thinking=True))
+        reviewer = ApprovalReviewer(model if explicit else None, question='Could this cause harm?')
+        agent = Agent(
+            model,
+            capabilities=[reviewer],
+            output_type=[str, DeferredToolRequests],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            return 'ran'
+
+        result = await agent.run('go', model_settings=ModelSettings(thinking=True))
+        assert result.output == 'done'
+        assert thinking == [False]
 
     async def test_no_model_under_durable_execution_asks_for_an_explicit_model_before_any_request(self) -> None:
         requests: list[str] = []
