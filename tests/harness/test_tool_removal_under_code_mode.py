@@ -76,7 +76,10 @@ async def test_a_tool_withdrawn_before_code_mode_runs_through_run_code() -> None
     history: list[ModelMessage] = [
         *_HISTORY[:2],
         ModelRequest(
-            parts=[ToolReturnPart('spent', 'used up', tool_call_id='c1'), ToolAvailabilityDeltaPart(tools_removed=['spent'])]
+            parts=[
+                ToolReturnPart('spent', 'used up', tool_call_id='c1'),
+                ToolAvailabilityDeltaPart(tools_removed=['spent']),
+            ]
         ),
         _HISTORY[3],
     ]
