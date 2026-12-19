@@ -6,7 +6,9 @@ from typing import Literal
 
 from termflow.tui.keys import Key, parse_key
 
-_ESCAPE_TIMEOUT = 0.02
+# 50 ms is imperceptible for a standalone Escape press while absorbing splits over SSH/RDP/ConPTY
+# (termflow's POSIX reader uses 20 ms).
+_ESCAPE_TIMEOUT = 0.05
 _MAX_ESCAPE_TAIL = 32
 _WINDOWS_SCAN_CODES: dict[str, str] = {
     'H': Key.UP,
@@ -19,23 +21,18 @@ _WINDOWS_SCAN_CODES: dict[str, str] = {
     'Q': Key.PAGE_DOWN,
     'S': Key.DELETE,
 }
-_EXTRA_ESCAPE_SEQUENCES: dict[str, str] = {
-    '\x1b': Key.ESCAPE,
-    '[1;1A': Key.UP,
-    '[1;1B': Key.DOWN,
-    '[1;1C': Key.RIGHT,
-    '[1;1D': Key.LEFT,
-    '[1;1H': Key.HOME,
-    '[1;1F': Key.END,
-    '[27u': Key.ESCAPE,
-    '[13u': Key.ENTER,
-    '[9u': Key.TAB,
-    '[127u': Key.BACKSPACE,
-}
 
 
 def _never_stop() -> bool:
     return False
+
+
+def _decode_escape(tail: str) -> str | None:
+    # When two Escape presses arrive back-to-back, the second `\x1b` is read as `tail`;
+    # return Escape instead of letting `parse_key('\x1b', '\x1b')` swallow both.
+    if tail == '\x1b':
+        return Key.ESCAPE
+    return parse_key('\x1b', tail)
 
 
 def _wait_for_char(
@@ -130,7 +127,7 @@ def read_windows_key(
             tail = _read_escape_tail(
                 escape_timeout=escape_timeout, kbhit=kbhit, getwch=getwch, clock=clock, sleep=sleep
             )
-            key = _EXTRA_ESCAPE_SEQUENCES.get(tail) or parse_key(char, tail)
+            key = _decode_escape(tail)
         else:
             key = parse_key(char)
         if key is not None:

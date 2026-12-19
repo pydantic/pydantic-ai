@@ -49,18 +49,9 @@ class _FakeConsole:
         self,
         *,
         timeout: float | None = 0.05,
-        escape_timeout: float = 0.02,
-        stopping: Callable[[], bool] | None = None,
+        escape_timeout: float = 0.05,
+        stopping: Callable[[], bool] = lambda: False,
     ) -> str:
-        if stopping is None:
-            return read_windows_key(
-                timeout=timeout,
-                escape_timeout=escape_timeout,
-                kbhit=self.kbhit,
-                getwch=self.getwch,
-                clock=self.clock,
-                sleep=self.sleep,
-            )
         return read_windows_key(
             timeout=timeout,
             escape_timeout=escape_timeout,
@@ -95,11 +86,6 @@ class _FakeConsole:
         ('\x1b[6~', Key.PAGE_DOWN),
         ('\x1bOA', Key.UP),
         ('\x1bOB', Key.DOWN),
-        ('\x1b[1;1B', Key.DOWN),
-        ('\x1b[27u', Key.ESCAPE),
-        ('\x1b[13u', Key.ENTER),
-        ('\x1b[9u', Key.TAB),
-        ('\x1b[127u', Key.BACKSPACE),
         ('\x1b', Key.ESCAPE),
         ('\x1b\x1b', Key.ESCAPE),
         ('\r', Key.ENTER),
@@ -108,12 +94,17 @@ class _FakeConsole:
 )
 def test_read_windows_key_decodes_scan_codes_and_vt_sequences(chars: str, expected: str) -> None:
     console = _FakeConsole(chars)
-    assert console.read() == expected
+    assert (
+        read_windows_key(
+            timeout=0.05, kbhit=console.kbhit, getwch=console.getwch, clock=console.clock, sleep=console.sleep
+        )
+        == expected
+    )
     assert not console.kbhit()
 
 
 def test_read_windows_key_waits_for_split_vt_escape_burst() -> None:
-    console = _FakeConsole('\x1b[B', arrive_at={1: 0.005, 2: 0.01})
+    console = _FakeConsole('\x1b[B', arrive_at={1: 0.015, 2: 0.03})
     assert console.read() == Key.DOWN
     assert console.sleeps
 
