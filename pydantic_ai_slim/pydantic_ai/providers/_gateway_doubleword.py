@@ -26,8 +26,8 @@ def doubleword_model_profile(model_name: str) -> ModelProfile:
     route's structured output and system prompt flags. Doubleword takes a top-level `reasoning_effort` for
     thinking, with `'none'` to turn it off, or `'minimal'` (the lowest effort) on a model that always reasons,
     and rejects provider-specific fields such as `thinking` or `chat_template_kwargs`. The controls apply only
-    to models the family profile says think, so a model without
-    them isn't sent a field it may reject. The special-token setting is the one `OpenAIProvider` gives the route.
+    to models the family profile says think, so a model without them isn't sent a field it may reject. The
+    special-token setting is the one `OpenAIProvider` gives the route.
     """
     profile = merge_profile(
         OpenAIProvider.model_profile(model_name),

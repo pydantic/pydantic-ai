@@ -728,32 +728,6 @@ def test_infer_model_gateway_route_without_own_provider():
 _DOUBLEWORD_BODY_KEYS = ('reasoning_effort', 'thinking', 'thinking_token_budget', 'chat_template_kwargs', 'extra_body')
 
 
-async def _doubleword_request_body(
-    model_name: str, thinking: ThinkingLevel | None, capture: RequestCapture
-) -> dict[str, JsonValue]:
-    """The thinking-related fields of the request body `gateway/doubleword:<model_name>` sends for `thinking`."""
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(
-            200,
-            json={
-                'id': 'chatcmpl-1',
-                'object': 'chat.completion',
-                'created': 1,
-                'model': model_name,
-                'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'hi'}}],
-            },
-        )
-
-    http_client = capture.http_client(transport=httpx2.MockTransport(handler))
-    provider = gateway_provider('doubleword', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
-    model = OpenAIChatModel(model_name, provider=provider)
-    settings: ModelSettings = {} if thinking is None else {'thinking': thinking}
-    await Agent(model, model_settings=settings).run('hi')
-    body = capture.body()
-    return {key: body[key] for key in _DOUBLEWORD_BODY_KEYS if key in body}
-
-
 @pytest.mark.vcr(ignore_hosts=['*'])
 @pytest.mark.parametrize(
     'model_name, thinking, expected',
@@ -787,7 +761,12 @@ async def test_gateway_doubleword_thinking(
     always-on models) and none of the provider-specific fields Doubleword rejects; a model the family profile
     doesn't mark as thinking gets nothing.
     """
-    assert await _doubleword_request_body(model_name, thinking, request_capture) == expected
+    http_client = request_capture.http_client(transport=httpx2.MockTransport(_chat_completion))
+    provider = gateway_provider('doubleword', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    settings: ModelSettings = {} if thinking is None else {'thinking': thinking}
+    await Agent(OpenAIChatModel(model_name, provider=provider), model_settings=settings).run('hi')
+    body = request_capture.body()
+    assert {key: body[key] for key in _DOUBLEWORD_BODY_KEYS if key in body} == expected
 
 
 def test_gateway_doubleword_profile_with_gateway_prefix():
