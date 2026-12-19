@@ -4441,6 +4441,7 @@ async def test_image_url_force_download() -> None:
         pytest.param('https://93.184.215.14/render?id=42', 'image/png', 'image/png', id='no-extension'),
         pytest.param('https://93.184.215.14/photo.jpg', 'application/octet-stream', 'image/jpeg', id='generic-type'),
         pytest.param('https://93.184.215.14/photo.jpg', 'text/html', 'image/jpeg', id='non-image-type'),
+        pytest.param('https://93.184.215.14/logo.png', 'image/x-png', 'image/png', id='unregistered-image-type'),
     ],
 )
 async def test_image_url_force_download_media_type(

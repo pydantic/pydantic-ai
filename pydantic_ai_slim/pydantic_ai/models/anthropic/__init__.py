@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, assert_never
 
 from ... import UnexpectedModelBehavior, _utils, usage
 from ..._context_size import mark_context_input_tokens
-from ..._file_input import file_input_feature, registered_media_type
+from ..._file_input import KNOWN_IMAGE_MEDIA_TYPES, file_input_feature, media_type_supported, registered_media_type
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
 from ..._run_context import RunContext
@@ -4389,9 +4389,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
             downloaded = await _download_item(item, data_format='bytes')
-            # A server type that isn't an image (an error page served as `text/html`) says nothing about the bytes.
+            # A server type Anthropic doesn't read (an error page served as `text/html`, or `image/x-png`) says
+            # nothing usable about the bytes, so the type the URL implies stands.
             media_type = downloaded['data_type']
-            if not media_type.startswith('image/'):
+            if not media_type_supported(media_type, KNOWN_IMAGE_MEDIA_TYPES):
                 media_type = item.media_type
             return self._map_binary_data(  # pyright: ignore[reportReturnType]
                 downloaded['data'], media_type, include_citations=include_citations
