@@ -211,15 +211,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             # Also a cancellation, such as a realtime user interrupting the load: nothing of the load stays entered or
             # activated either way, and the cleanup is shielded so the cancellation can't skip it. Its activation is
             # kept when a durable engine suspends the run, which isn't over: the resumed run deactivates it at its end.
-            rollback_errors: list[Exception] = []
-            with anyio.CancelScope(shield=True):
-                if not suspends_run(ctx, error):
-                    rollback_errors = await roll_back_activation(ctx, activated)
-                for toolset in owned:
-                    # A failing exit is secondary to the load error, which is chained, and its message can hold
-                    # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
-                    with suppress(Exception):
-                        await toolset.deactivate()
+            rollback_errors = await _roll_back_load(ctx, error, activated, owned)
             # A cancellation, the error a durable engine suspends the container with (an `on_activate` that
             # waits durably on Absurd or pgtask), or the one it fails a diverged replay with passes through
             # unchanged: turning it into a failed load would let the task run on past a wait it never recorded.
@@ -233,6 +225,25 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                     'Loading the capability failed, and so did rolling back its activation', [error, *rollback_errors]
                 )
             _raise_load_failure(ctx, capability_id, error, spec)
+
+
+async def _roll_back_load(
+    ctx: RunContext[AgentDepsT],
+    error: BaseException,
+    activated: list[AbstractCapability[AgentDepsT]],
+    owned: list[CapabilityOwnedToolset[AgentDepsT]],
+) -> list[Exception]:
+    """Undo a failed load, shielded from cancellation, returning what rolling back its activation raised."""
+    rollback_errors: list[Exception] = []
+    with anyio.CancelScope(shield=True):
+        if not suspends_run(ctx, error):
+            rollback_errors = await roll_back_activation(ctx, activated)
+        for toolset in owned:
+            # A failing exit is secondary to the load error, which is chained, and its message can hold
+            # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
+            with suppress(Exception):
+                await toolset.deactivate()
+    return rollback_errors
 
 
 class _GatedInSession(ToolFailed):
