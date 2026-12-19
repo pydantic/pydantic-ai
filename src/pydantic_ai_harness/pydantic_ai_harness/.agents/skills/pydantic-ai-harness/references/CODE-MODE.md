@@ -234,6 +234,7 @@ CodeMode(
 - With `InputGuardrail(parallel=True)`, nested tool calls from `eager` and `speculate` wait for the guard's verdict, so a blocked prompt runs no tool.
 - `monty_sandbox`: an `http://`/`https://` server root URL (no key; no path, query, or fragment; `ws://`/`wss://` still work) or a sync or async function returning an `AsyncMontyRemote` (pass `metadata=` for an `authorization` header), to run code on a remote Monty worker over gRPC. A factory pool adds its `request_timeout` (10 s default) per-turn transport deadline; the configured `max_duration_seconds` also applies, except in durable workflow code the engine replays (Prefect and Render Workflows keep it). The factory runs once per run, or once per turn when turns run as activities. Only execution moves; tools, `os_access`, and prints stay host-side, and so do mounts unless turns run as activities, where the activity worker reads them. Run the worker on `pydantic-monty>=1.7.0`. `monty_sandbox_url` is the deprecated form.
 - Configure credentials for a remote `monty_sandbox` in the pool factory, not in the model's instructions or tool arguments.
+- `CodeMode(defer_loading=True)` makes it an on-demand capability. Until the model loads it, its wrapper is skipped: the agent's tools are offered and called directly and `run_code` isn't offered; on the request after the load they move behind `run_code`, which moves the cached prefix once. A subclass overriding `get_wrapper_toolset`, or a realtime session on a model that keeps its opening tools, applies the wrapper before the load. See https://pydantic.dev/docs/ai/capabilities/on-demand/#wrapper-toolsets.
 
 ## Durable Execution
 
@@ -366,6 +367,7 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[IPythonCodeMode()])
   `kernel=IPythonKernel()` (from `pydantic_ai_harness.ipython_code_mode`) and shut it down yourself,
   e.g. with `async with IPythonKernel() as kernel:`.
 - Not supported: `eager`, `speculate`, `dynamic_catalog`, durable execution, `mount`/`os_access`.
+- `defer_loading=True` (with an `id`) skips its wrapper until the model loads it, as for `CodeMode`.
 
 ## See also
 

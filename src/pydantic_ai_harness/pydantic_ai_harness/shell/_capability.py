@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import copy
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from pydantic_ai_harness._warn import (
 )
 from pydantic_ai_harness._workspace import WorkingDirWorkspace, require_workspace, working_dir_workspace
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
+from pydantic_ai_harness.announce_working_directory._capability import LoadedWorkingDirectory
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT
 from pydantic_ai_harness.shell._toolset import RUN_SCOPED_TOOL_NAMES, ShellToolset
 
@@ -182,6 +184,11 @@ class Shell(AbstractCapability[AgentDepsT]):
 
     _workspace: WorkingDirWorkspace[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
+    _loaded_working_directory: LoadedWorkingDirectory = field(
+        default_factory=LoadedWorkingDirectory, init=False, repr=False, compare=False
+    )
+    """A deferred one's working-directory line, worked out once per run."""
+
     def __post_init__(self) -> None:
         """Resolve the built-in denylist according to the selected policy."""
         if self.cwd is not None:
@@ -211,10 +218,22 @@ class Shell(AbstractCapability[AgentDepsT]):
         """Bring `AnnounceWorkingDirectory` along; copies from other capabilities merge into one line.
 
         A deferred one doesn't: naming the directory starts a sandbox the model may never load this capability for.
+        It names the directory in its own instructions instead, which are resolved when it loads.
         """
         if self.defer_loading:
-            return self
+            # A shallow copy, not `replace`, which would run `__post_init__` again: the copy keeps the toolset durable
+            # execution registered, and only its working-directory line is the run's own.
+            run = copy.copy(self)
+            run._loaded_working_directory = LoadedWorkingDirectory()
+            return run
         return CombinedCapability([self, AnnounceWorkingDirectory()])
+
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]] | None:
+        """Name the working directory in the loaded block, unless an always-on announcer already does.
+
+        Only a deferred capability does: an eager one brings `AnnounceWorkingDirectory` instead.
+        """
+        return self._loaded_working_directory if self.defer_loading else None
 
     def get_toolset(self) -> ShellToolset[AgentDepsT]:
         """The shell toolset, built once; its `for_run` gives each run a fresh copy."""
