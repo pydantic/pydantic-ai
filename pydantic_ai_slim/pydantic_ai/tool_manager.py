@@ -55,7 +55,6 @@ from .messages import (
     _shape_name,  # pyright: ignore[reportPrivateUsage]
 )
 from .tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
-from .toolsets._tool_search import removed_tool_names
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .usage import RunUsage
 
@@ -1086,6 +1085,9 @@ class ToolManager(Generic[AgentDepsT]):
             raise _ToolUnavailable(unavailable, tool)
         # Checked whether or not the tool is still defined: the model was told it was withdrawn, so a call to it
         # is refused even where a `before_model_request` hook only left it out of the request.
+        # Imported here: `_tool_search` imports the toolsets that import this module.
+        from .toolsets._tool_search import removed_tool_names
+
         if name in removed_tool_names(self.ctx.messages):
             raise _ToolWithdrawn(_TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
         if tool is None:
