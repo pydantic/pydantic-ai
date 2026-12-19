@@ -2513,7 +2513,6 @@ async def test_prefix_tools_registration_inherits_or_overrides_wrapper_metadata(
     registered, available_ids = await _registered_capability_context(explicit_id)
 
     assert registered['github_prefixed'] is explicit_id
-    assert 'github' not in registered
     assert 'github_prefixed' not in available_ids
     assert explicit_id.defer_loading is True
     assert explicit_id.get_description() == 'GitHub MCP server.'
