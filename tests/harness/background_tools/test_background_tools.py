@@ -737,6 +737,47 @@ The user wants you to delete X.\
         span = _summary(_span(exporter, 'background_tools execute guarded'))
         assert (span['attributes'][_OUTCOME], span['status']) == ('success', 'UNSET')
 
+    async def test_skipped_background_call_resets_retry_count(self) -> None:
+        release = asyncio.Event()
+        retries: list[int] = []
+        seen: list[bool] = []
+
+        class _SkipSecondCall(AbstractCapability[object]):
+            async def before_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: dict[str, Any],
+            ) -> dict[str, Any]:
+                seen.append(True)
+                if len(seen) == 2:
+                    # Wait out the issuing step like the tool body does, so the skip lands after it.
+                    await release.wait()
+                    release.clear()
+                    raise SkipToolExecution('skipped by hook')
+                return args
+
+        agent = Agent(
+            _model_recalling('flaky', release, calls=3),
+            capabilities=[BackgroundTools(tools='all'), _SkipSecondCall()],
+        )
+
+        @agent.tool(metadata={'background': True}, retries=1)
+        async def flaky(ctx: RunContext[object]) -> str:
+            retries.append(ctx.retry)
+            await release.wait()
+            release.clear()
+            raise ModelRetry('try again')
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        # The first failure spends the one retry; the skipped second call resets the count, so the
+        # third call's body still runs with its full budget instead of exhausting it.
+        assert retries == [0, 0]
+
     async def test_permissions_denied_background_call_delivers_denial(self, tmp_path: Path) -> None:
         agent = Agent(
             _model_calling('run_command', args='{"command": "git push"}'),
