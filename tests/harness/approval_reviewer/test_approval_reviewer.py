@@ -258,6 +258,7 @@ class TestConfiguration:
             include_conversation=True,
             conversation_window=100,
             on_unsure='approve',
+            model_settings=ModelSettings(thinking=False),
             timeout=2.5,
             id='gate',
         )
@@ -266,6 +267,7 @@ class TestConfiguration:
         assert reviewer.include_conversation is True
         assert reviewer.conversation_window == 100
         assert reviewer.on_unsure == 'approve'
+        assert reviewer.model_settings == {'thinking': False}
         assert reviewer.timeout == 2.5
         assert reviewer.id == 'gate'
 
@@ -281,6 +283,7 @@ class TestConfiguration:
             'include_conversation',
             'conversation_window',
             'on_unsure',
+            'model_settings',
             'timeout',
             'id',
             'description',
@@ -1253,7 +1256,11 @@ class TestCheapModelDefault:
             return ModelResponse(parts=[ToolCallPart('danger', {'x': 1})])
 
         model = FunctionModel(respond, profile=ModelProfile(supports_thinking=True))
-        reviewer = ApprovalReviewer(model if explicit else None, question='Could this cause harm?')
+        reviewer = ApprovalReviewer(
+            model if explicit else None,
+            question='Could this cause harm?',
+            model_settings=ModelSettings(thinking=False),
+        )
         agent = Agent(
             model,
             capabilities=[reviewer],
@@ -1267,6 +1274,34 @@ class TestCheapModelDefault:
         result = await agent.run('go', model_settings=ModelSettings(thinking=True))
         assert result.output == 'done'
         assert thinking == [False]
+
+    async def test_the_review_leaves_run_thinking_alone_by_default(self) -> None:
+        thinking: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.output_tools:
+                thinking.append(info.model_request_parameters.thinking)
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+            if any(
+                isinstance(m, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in m.parts) for m in messages
+            ):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('danger', {'x': 1})])
+
+        model = FunctionModel(respond, profile=ModelProfile(supports_thinking=True))
+        agent = Agent(
+            model,
+            capabilities=[ApprovalReviewer(question='Could this cause harm?')],
+            output_type=[str, DeferredToolRequests],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            return 'ran'
+
+        result = await agent.run('go', model_settings=ModelSettings(thinking=True))
+        assert result.output == 'done'
+        assert thinking == [None]
 
     async def test_no_model_under_durable_execution_asks_for_an_explicit_model_before_any_request(self) -> None:
         requests: list[str] = []

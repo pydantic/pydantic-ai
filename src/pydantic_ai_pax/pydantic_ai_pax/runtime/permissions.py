@@ -46,6 +46,7 @@ from pydantic_ai.messages import (
     UserContent,
     UserPromptPart,
 )
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolApprovalResult,
@@ -485,6 +486,7 @@ def _reviewer_for_prompt(
             include_conversation=True,
             conversation_window=sys.maxsize,
             on_unsure='approve',
+            model_settings=ModelSettings(thinking=False),
         )
     return reviewers[question]
 

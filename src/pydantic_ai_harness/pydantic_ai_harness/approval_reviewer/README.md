@@ -14,7 +14,7 @@ Let a second model approve the low-risk tool calls that need approval, and leave
 ```mermaid
 flowchart TB
     accTitle: Approval Reviewer: a second model approves low-risk calls
-    accDescr: The model makes a tool call that needs approval, which reaches ApprovalReviewer in the handle_deferred_tool_calls hook. The capability asks a reviewer model one risk question and gets its answer. On no, the call is approved and your tool runs in the same run step, and on yes, unsure or a failed review, the call goes to a person, who approves or denies it.
+    accDescr: The model makes a tool call that needs approval, which reaches ApprovalReviewer in the handle_deferred_tool_calls hook. The capability asks a reviewer model one risk question and gets its answer. On no, the call is approved and your tool runs in the same run step, and on yes or a failed review, the call goes to a person, who approves or denies it (unsure too by default; on_unsure='approve' approves it).
     model(["model"])
     reviewer["ApprovalReviewer()<br/>handle_deferred_tool_calls<br/>hook"]:::capability
     second(["reviewer model"])
@@ -23,7 +23,7 @@ flowchart TB
     model -->|"tool call that<br/>needs approval"| reviewer
     reviewer <-->|"one risk<br/>question"| second
     reviewer -->|"no: approved"| tool
-    reviewer -->|"yes, unsure or<br/>failed review"| person
+    reviewer -->|"yes or failed review<br/>(or unsure by default)"| person
     classDef capability stroke:#E520E9,stroke-width:2px
 ```
 
@@ -33,7 +33,7 @@ flowchart TB
 
 ## The solution
 
-`ApprovalReviewer` answers approval requests before a person sees them. You give it one risk question; for each call that needs approval, a second model answers `yes`, `no`, or `unsure`. A `no` approves the call on the person's behalf and it runs in the same run step. Everything else is left for the person, exactly as it would have been without the reviewer.
+`ApprovalReviewer` answers approval requests before a person sees them. You give it one risk question; for each call that needs approval, a second model answers `yes`, `no`, or `unsure`. A `no` approves the call on the person's behalf and it runs in the same run step. Everything else is left for the person, exactly as it would have been without the reviewer, unless `on_unsure='approve'` makes `unsure` approve too.
 
 The reviewer can only take a question off the person's plate. It never denies a call, never runs one itself, and does nothing for calls that do not need approval.
 
@@ -107,7 +107,7 @@ The small model comes from one table, keyed by the provider:
 | OpenAI | `openai:gpt-6-luna` |
 | Google (Gemini API) | `google:gemini-3.1-flash-lite` |
 
-The small model keeps the run model's provider and gateway route, and the review keeps the run's data-handling settings, such as `openai_store=False`, as compaction does; settings tuned for the larger model, such as `max_tokens` or reasoning, don't carry over. The review asks for the unified `thinking=False`: a model that can turn thinking off doesn't think, and one that always thinks uses its lowest effort. As elsewhere in Pydantic AI, a provider-specific thinking setting on the reviewer model or returned by `resolve_model_settings` takes precedence. A run on any other provider or server, such as Bedrock, Vertex AI, Foundry, Azure OpenAI or an OpenAI-compatible server, on a `FallbackModel`, or behind a wrapper such as `ConcurrencyLimitedModel`, is reviewed by the run's own model. Pass a `model` to choose the reviewer yourself; a durable run or a realtime session needs one.
+The small model keeps the run model's provider and gateway route, and the review keeps the run's data-handling settings, such as `openai_store=False`, as compaction does; settings tuned for the larger model, such as `max_tokens` or reasoning, don't carry over. Set `model_settings={'thinking': False}` to run the review without thinking; Pax's `auto` mode sets it. As elsewhere in Pydantic AI, a provider-specific thinking setting on the reviewer model or returned by `resolve_model_settings` takes precedence. A run on any other provider or server, such as Bedrock, Vertex AI, Foundry, Azure OpenAI or an OpenAI-compatible server, on a `FallbackModel`, or behind a wrapper such as `ConcurrencyLimitedModel`, is reviewed by the run's own model. Pass a `model` to choose the reviewer yourself; a durable run or a realtime session needs one.
 
 The table is the public `pydantic_ai_harness.cheap_model.CHEAP_MODELS`, and `cheap_model(ctx)` builds the sibling of `ctx.model`, so a capability that makes its own model calls can use the same default. It looks through `InstrumentedModel` and returns a model of the same class on the same provider.
 
@@ -132,7 +132,7 @@ Approval requests for tools the selector does not match go to the person unrevie
 |---|---|
 | `no` | the call is approved and runs in the same run step |
 | `yes` | the call is left for the person |
-| `unsure` | the call is left for the person |
+| `unsure` | approved with `on_unsure='approve'`; otherwise left for the person |
 | the model raised, failed validation, passed `timeout`, or the run's usage limits could not fit the review | the call is left for the person |
 
 `on_unsure` chooses what an `unsure` answer does. It is `'ask'` by default, leaving the call for the person. With `'approve'`, `no` and `unsure` approve the call and only `yes` leaves it for the person; a failed review always leaves the call for the person, so a reviewer that is down, overloaded, or out of budget makes the run ask. Pax's `auto` mode uses `'approve'`.
@@ -204,8 +204,8 @@ def run_shell(command: str) -> str:
 |---|---|---|
 | `no` | not asked | the call runs |
 | `yes` | not asked | the call is blocked |
-| `unsure` or failed | `no` | the call is approved, and the judge is asked again before it runs |
-| `unsure` or failed | `yes`, `unsure`, or failed | the call is left for the person |
+| `unsure` or failed | `no`, or `unsure` with `on_unsure='approve'` | the call is approved, and the judge is asked again before it runs |
+| `unsure` or failed | `yes`, or an unsuccessful review that is not approved (`unsure` by default, or any failure) | the call is left for the person |
 
 `run_shell` is not registered with `requires_approval=True`, so the judge's escalations are the only approval requests the reviewer sees for it. On a tool that also requires approval, the reviewer answers those requests too, under the same `question`.
 
