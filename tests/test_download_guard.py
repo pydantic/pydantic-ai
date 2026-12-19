@@ -56,11 +56,6 @@ GUARDED_HTTP_CLIENTS = frozenset(
 )
 """Calls that open an outbound HTTP connection, build an HTTP client, or construct a transport that does."""
 
-_GUARDED_CLIENT_TEXT_HINTS = frozenset(
-    name.rsplit('.', 1)[-1] if name.split('.')[0] in SOURCE_ROOTS else name.split('.')[0]
-    for name in GUARDED_HTTP_CLIENTS
-)
-
 REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     'pydantic_ai/_http.py': '`create_async_httpx2_client` is the factory every reviewed client is built with.',
     'pydantic_ai/_ssrf.py': '`safe_download` builds its client with `create_async_httpx2_client` and validates every hop.',
@@ -171,19 +166,27 @@ def _guarded_http_sites() -> dict[str, set[str]]:
     Files whose text cannot spell out any name a guarded call is built from are skipped before parsing; they
     cannot contribute a guarded site. `_calls()` resolves a guarded name only through an import binding or an
     unimported root, so the name's top-level root — or, for a package we scan, its final component, whose
-    package prefix a relative import can hide — is literal in the text: in the `from ... import` or as the
-    call's attribute. Python also NFKC-normalizes identifiers, so a non-ASCII spelling of a guarded name can
-    resolve to a guarded call; normalize non-ASCII sources before giving up. A call built dynamically
-    (`getattr`, `importlib`, `exec`) spells out no guarded name and is outside `_calls()`'s resolution too,
-    so this filter does not change whether it is found. A change to `_calls()` that follows another binding
-    form must re-check `_GUARDED_CLIENT_TEXT_HINTS`.
+    package prefix a relative import can hide — is literal in the text: in an import statement or in the call,
+    as its attribute or unimported root. Python also NFKC-normalizes identifiers, so a non-ASCII spelling of a
+    guarded name can resolve to a guarded call; normalize non-ASCII sources before giving up. A call built
+    dynamically (`getattr`, `importlib`, `exec`) spells out no guarded name and is outside `_calls()`'s
+    resolution too, so this filter does not change whether it is found. A change to `_calls()` that follows
+    another binding form must re-check the text hints below.
     """
+    # Drop a hint that contains another hint (`httpx2` contains `httpx`): a text matching it matches the shorter hint too.
+    text_hints = {
+        name.rsplit('.', 1)[-1] if name.split('.')[0] in SOURCE_ROOTS else name.split('.')[0]
+        for name in GUARDED_HTTP_CLIENTS
+    }
+    text_hints = frozenset(
+        hint for hint in text_hints if not any(other in hint for other in text_hints if other != hint)
+    )
     sites: dict[str, set[str]] = {}
     for package, root in SOURCE_ROOTS.items():
         for path in sorted(root.rglob('*.py')):
             source = path.read_text(encoding='utf-8')
             texts = (source,) if source.isascii() else (source, unicodedata.normalize('NFKC', source))
-            if not any(hint in text for text in texts for hint in _GUARDED_CLIENT_TEXT_HINTS):
+            if not any(hint in text for text in texts for hint in text_hints):
                 continue
             rel = path.relative_to(root)
             guarded = _calls(path, (package, *rel.parent.parts), source) & GUARDED_HTTP_CLIENTS
@@ -312,6 +315,17 @@ def test_guard_scan_still_parses_forms_the_resolver_cannot_follow(
     monkeypatch.setattr(sys.modules[__name__], 'SOURCE_ROOTS', {'pydantic_ai': source_root})
     with pytest.raises(SyntaxError):
         _guarded_http_sites()
+
+
+def test_guard_scan_skips_files_that_cannot_name_a_guarded_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file whose text names no guarded client is not parsed, so its syntax error never surfaces."""
+    source_root = tmp_path / 'pydantic_ai'
+    source_root.mkdir()
+    (source_root / 'unrelated.py').write_text('VALUE = (\n', encoding='utf-8')
+    monkeypatch.setattr(sys.modules[__name__], 'SOURCE_ROOTS', {'pydantic_ai': source_root})
+    assert _guarded_http_sites() == {}
 
 
 def test_guard_scan_reports_an_unreviewed_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
