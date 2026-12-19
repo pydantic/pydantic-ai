@@ -479,10 +479,9 @@ class TestLocalSocketPeerNetwork:
         mkdir = Path.mkdir
 
         def mkdir_then_swap(path: Path, mode: int = 0o777) -> None:
-            mkdir(path, mode)
-            if path.name == 'x':  # What another user racing the creation of `x` leaves behind.
-                path.rmdir()
-                path.symlink_to(trusted)
+            mkdir(path, mode)  # Only `x` is missing, so only `x` is created.
+            path.rmdir()  # What another user racing the creation of `x` leaves behind.
+            path.symlink_to(trusted)
 
         monkeypatch.setattr(Path, 'mkdir', mkdir_then_swap)
         with pytest.raises(UserError, match=r'above peer directory'):
@@ -502,9 +501,8 @@ class TestLocalSocketPeerNetwork:
             try:
                 info = lstat(path)
             except FileNotFoundError:
-                if path.name == 'x' and not flipped:
-                    flipped.append(path)
-                    path.symlink_to(trusted)  # What another user does between the check and the use.
+                flipped.append(path)  # Only `x` is missing.
+                path.symlink_to(trusted)  # What another user does between the check and the use.
                 raise
             if path in flipped:
                 return os.stat_result(
