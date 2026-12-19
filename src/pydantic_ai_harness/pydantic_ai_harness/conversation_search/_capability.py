@@ -16,6 +16,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._warn import warn_default_changed
+from pydantic_ai_harness.conversation_search._fts import SqliteIndexedHistorySource
 from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_MAX_SCANNED_MESSAGES,
@@ -26,6 +27,15 @@ from pydantic_ai_harness.conversation_search._toolset import (
     check_scope,
     check_search_when,
 )
+
+_WHOLE_HISTORY_NOTE = (
+    'What happened and what was decided in past conversations stays searchable, so there is no need to save events, '
+    'decisions or one-off details to memory.'
+)
+"""Added under `scope='all'` when the source keeps and searches the whole history. Elsewhere this sentence could lose
+an event for good: a `HistorySource` search skips messages beyond `max_scanned_messages`, and another
+`SearchableHistorySource` may stop at a time window or a retention period."""
+
 
 ToolsetT = TypeVar('ToolsetT', bound=ConversationSearchToolset[Any])
 
@@ -243,7 +253,8 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         """Tell the model when to search earlier turns and past runs, unless `add_instructions` is false.
 
         The wording follows `scope` so it never describes a corpus narrower than the
-        one configured.
+        one configured. When a search covers every past conversation, it also tells the model
+        not to copy events into memory.
         """
         if not self.add_instructions:
             return None
@@ -254,12 +265,20 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
             sources = f'earlier turns and {runs} of this conversation'
         corpus = f'{sources}, including what compaction dropped from your context'
         if self.search_when == 'when_needed':
-            return (
+            text = (
                 f'The `search_conversation_history` tool searches {corpus}. Search them when the task '
                 'depends on earlier work. Even when a task looks fully specified, check first if it names someone '
                 "or something there's history with."
             )
         elif self.search_when == 'always':
-            return f'Before acting, use `search_conversation_history` to search {corpus}, for what earlier work taught you.'
+            text = f'Before acting, use `search_conversation_history` to search {corpus}, for what earlier work taught you.'
         else:
             assert_never(self.search_when)
+        source = self.source
+        if (
+            self.effective_scope == 'all'
+            and isinstance(source, SqliteIndexedHistorySource)
+            and source._keeps_whole_history  # pyright: ignore[reportPrivateUsage]
+        ):
+            text = f'{text} {_WHOLE_HISTORY_NOTE}'
+        return text

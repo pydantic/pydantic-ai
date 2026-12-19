@@ -278,7 +278,7 @@ warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |
 | `bm25_b` | `0.75` | `HistorySource` only. BM25 length normalization (Lucene default). |
-| `add_instructions` | `True` | Emit a short instruction telling the model [when to search](#when-the-model-searches) past runs. |
+| `add_instructions` | `True` | Emit a short instruction telling the model [when to search](#when-the-model-searches) past runs. With `scope='all'` and a `SqliteIndexedHistorySource` whose store has no `max_snapshots_per_run`, it also says not to copy events, decisions or one-off details into memory, because search can find them. If you delete old runs from that store, set this to `False` and write your own instruction. |
 | `search_when` | `'when_needed'` | How readily the model is told to search: `'when_needed'` or `'always'`. |
 | `domain` | `None` | What the past runs are about, named in the `'always'` instruction. Raises `UserError` with `'when_needed'`, or when blank. |
 | `max_scanned_messages` | `2000` | `HistorySource` only. How many of the newest in-scope messages one search scores. Raise it to search further back; each search then holds the event loop longer. |
