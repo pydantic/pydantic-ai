@@ -1043,6 +1043,10 @@ Available sub-agents:
         assert "if any, are already in your context; don't search for them." in text
         assert 'loaded as instructions' not in text
 
+    @pytest.mark.moves_cache_prefix(
+        reason='the working directory moves between the instructions and the conversation when the authority crosses '
+        "`'operator'`, restating the instructions (#18719)"
+    )
     async def test_a_change_of_authority_between_runs_appends_the_note(self, tmp_path: Path) -> None:
         """One conversation, stored as JSON between runs, at `'operator'`, then `'user'` (as after Pax's `/trust` is
         withdrawn), then `'operator'` with a `'none'` zone (as `pin_accepted_files` adds), then plain `'operator'`.
