@@ -458,6 +458,27 @@ class TestSqliteIndexedHistorySource:
         assert 'the MOOSE note' in await _search(_toolset(store), 'moose')
         assert _rows(database, 'SELECT length FROM conversation_search_documents') == [(99,)]
 
+    async def test_format_rebuild_retries_shared_words_after_a_skipped_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        shared = _user('the shared OTTER')
+        for i in (1, 2):
+            await _seed_run(store, f'r{i}', [shared], conversation_id=f'c{i}', minute=i)
+        assert 'OTTER' in await _search(_toolset(store), 'otter')
+        await _write(database, "UPDATE conversation_search_runs SET format_version = 'old'")
+        await _write(database, "UPDATE conversation_search_documents SET words = 'obsolete', length = 1")
+
+        async def delete_first_run() -> None:
+            await _write(database, "DELETE FROM runs WHERE run_id = 'r1'")
+
+        _interleave(monkeypatch, 'BEGIN IMMEDIATE', delete_first_run)
+        assert 'OTTER' in await _search(_toolset(store), 'otter')
+        assert _rows(database, 'SELECT run_id FROM conversation_search_runs') == [('r2',)]
+        documents = _rows(database, 'SELECT words, length FROM conversation_search_documents')
+        assert documents == [('user the shared otter', 4)]
+
     async def test_a_newer_index_is_not_overwritten_by_an_older_load(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
