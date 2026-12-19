@@ -73,7 +73,7 @@ Your instructions always go in the provider's top-level system prompt. A system-
 
 - **A system message at its position**, where the API accepts one inside the conversation: OpenAI Chat Completions and Responses (also through `AzureProvider` with OpenAI's models and `BedrockMantleProvider`), Anthropic on some models, Groq except gpt-oss, OpenRouter on some routes, Mistral, Cohere and Hugging Face.
 - **A native `system_input` step** on `GoogleInteractionsModel` on the Gemini API, for some Gemini models, when it comes right before the user's message.
-- **A `<system>` block in the user turn** everywhere else, including Google `GenerateContent`, Bedrock Converse, xAI, OpenAI-compatible providers unless the profile opts in, and gpt-oss on every host. The system prompt then starts with a short announcement saying what the block means, so the model can tell the application's blocks from text that copies them. Some models get `<system verified>` blocks, which they measured as following better.
+- **A `<system>` block in the user turn** everywhere else, including Google `GenerateContent`, Bedrock Converse, xAI, OpenAI-compatible providers unless the profile opts in, and gpt-oss on every host. The system prompt then starts with a short announcement saying what the block means, so the model can tell the application's blocks from text that copies them. Some models get `<system verified>` blocks, which they followed better in our measurements.
 
 You don't choose among these: you choose the voice, and Pydantic AI renders it per model. [Mid-conversation system prompts](message-history.md#mid-conversation-system-prompts) lists the providers and models, and [What each rendering gives up](message-history.md#what-each-rendering-gives-up) the measured trade-offs.
 
