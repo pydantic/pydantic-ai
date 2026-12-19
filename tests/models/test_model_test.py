@@ -876,6 +876,28 @@ def test_json_pointer_ref_tool_args(name: str, ref: str, expected: list[dict[str
         pytest.param(
             {
                 'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {'A': {'type': 'file'}},
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-unknown-type',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {'type': 'object', 'properties': {'p': {'type': 'integer'}}, 'required': ['p']},
+                },
+            },
+            snapshot({'v': {'p': 0}}),
+            id='encoded-member-resolves',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
                 'properties': {'v': {'allOf': [{'$ref': '#/$defs/a%FFb'}]}},
                 'required': ['v'],
                 '$defs': {
@@ -939,15 +961,14 @@ def test_json_pointer_ref_tool_args(name: str, ref: str, expected: list[dict[str
         ),
     ],
 )
-def test_json_schema_test_data_matches_main_where_decoding_changes_nothing(
-    schema: JsonSchema, expected: dict[str, Any]
-) -> None:
-    """Generated values for schemas that complete on `main` stay what `main` generates.
+def test_json_schema_test_data_output(schema: JsonSchema, expected: dict[str, Any]) -> None:
+    """Generated values for schemas that complete on `main` stay what `main` generates, unless a decoded `$ref` resolves.
 
-    A `$ref` that resolves only once its `%XX` escapes are decoded can lead into a cycle or into a dangling
-    `$ref`. Generation then reads every `$ref` as written, which is `main`'s reading, so these schemas keep
-    `main`'s values: an `allOf` member whose `$ref` `main` could not resolve is skipped, and a subtype that
-    merges a parent reached by `$ref` keeps the parent's properties.
+    A `$ref` that resolves only once its `%XX` escapes are decoded can lead into a cycle, a dangling `$ref` or a
+    definition that cannot generate. Generation then reads every `$ref` as written, which is `main`'s reading, so
+    these schemas keep `main`'s values: an `allOf` member whose `$ref` `main` could not resolve is skipped, and a
+    subtype that merges a parent reached by `$ref` keeps the parent's properties. Where the decoded reading
+    generates, the member merges.
 
     Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
     """
