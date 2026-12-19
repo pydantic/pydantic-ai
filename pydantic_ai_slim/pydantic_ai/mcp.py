@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     import httpx
     from fastmcp.client.client import CallToolResult
     from fastmcp.server import FastMCP
+    from fastmcp.skills import Skill
 else:
     try:
         from fastmcp.server import FastMCP
@@ -94,6 +95,15 @@ else:
 from . import _mcp, _run_user, _usage_attribution, _utils, exceptions, messages, models
 from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult, app_resource_uri
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
+from ._mcp_skills import (
+    SKILL_TOOL_METADATA_KEY,
+    SKILL_TOOL_NAME,
+    SKILLS_EXTENSION_ID,
+    list_skills,
+    load_skill_file,
+    skill_tool_def,
+    skills_client_extensions as _skills_client_extensions,
+)
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from ._usage_reservations import RequestReservation
@@ -868,7 +878,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """
 
     cache_tools: bool
-    """Whether to cache the list of tools across `get_tools()` calls.
+    """Whether to cache the list of tools, and of skills with `include_skills`, across `get_tools()` calls.
 
     When enabled (default), tools are fetched once and cached until either:
 
@@ -914,6 +924,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     mid-run, and the instructions would appear then.
     """
 
+    include_skills: bool
+    """Whether to give the model the skills the server publishes, through a `load_mcp_skill` tool.
+
+    Off by default. Servers publish skills through the MCP [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview),
+    which needs FastMCP 4.1.2 or later, a server on MCP protocol revision `2026-07-28` or later, and the
+    `mcp-skills` optional group. See [Server skills](../mcp/client.md#server-skills).
+    """
+
     include_return_schema: bool | None
     """Whether to include each tool's `outputSchema` in the schema sent to the model.
 
@@ -950,6 +968,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     _server_capabilities: ServerCapabilities | None
     _instructions: str | None
     _cached_tools: list[mcp_types.Tool] | None
+    _cached_skills: list[Skill] | None
     _cached_resources: list[Resource] | None
     _cached_prompts: list[Prompt] | None
     _running_count: int
@@ -1003,6 +1022,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         cache_resources: bool = True,
         cache_prompts: bool = True,
         include_instructions: bool = False,
+        include_skills: bool = False,
         include_return_schema: bool | None = None,
         tools: Sequence[mcp_types.Tool] | None = None,
         # Sampling — high-level shortcut and low-level escape hatch
@@ -1052,6 +1072,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             include_instructions: Whether to include the server's instructions in the agent's
                 instructions. See
                 [`MCPToolset.include_instructions`][pydantic_ai.mcp.MCPToolset.include_instructions].
+            include_skills: Whether to give the model the server's skills through a `load_mcp_skill` tool. See
+                [`MCPToolset.include_skills`][pydantic_ai.mcp.MCPToolset.include_skills]. A `fastmcp.Client`
+                passed as `client` must be built with `extensions=[SkillsClientExtension()]` from `fastmcp.skills`.
             include_return_schema: Whether to include return schemas in tool definitions. See
                 [`MCPToolset.include_return_schema`][pydantic_ai.mcp.MCPToolset.include_return_schema].
             tools: A list of the server's tools, as returned by
@@ -1115,9 +1138,16 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 would otherwise build a default Client (sampling, elicitation, headers, etc.), or
                 if `sampling_model` and `sampling_handler` are both passed, if `headers` and
                 `http_client` are both passed, if `auth` or `headers` is a function and `client`
-                isn't a URL, or if `tools` and `include_instructions` are both passed.
+                isn't a URL, or if `tools` is passed with `include_instructions` or `include_skills`.
+            ImportError: If `include_skills` is set without FastMCP 4.1.2 or later and PyYAML.
         """
-        self._kept_tools = _validated_kept_tools(tools, include_instructions=include_instructions)
+        self._kept_tools = _validated_kept_tools(
+            tools, include_instructions=include_instructions, include_skills=include_skills
+        )
+        # Assigned before the client is built: `_build_client` reads it to declare the Skills extension.
+        self.include_skills = include_skills
+        if include_skills:
+            _skills_client_extensions()
         # FastMCP 4 folds registered client extensions into a session when it connects. Import the
         # optional task package here, rather than at module import time, so only an MCPToolset opts
         # the process into that extension and a pre-built but not-yet-entered Client still sees it.
@@ -1202,6 +1232,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self._server_capabilities = None
         self._instructions = None
         self._cached_tools = None
+        self._cached_skills = None
         self._cached_resources = None
         self._cached_prompts = None
         self._running_count = 0
@@ -1257,6 +1288,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     @property
     def _explicit_id(self) -> str | None:
         return self._id if self._id_explicit else None
+
+    @property
+    def _chosen_id(self) -> str | None:
+        """The `id` the application chose, leaving out one derived from the server URL, which telemetry masks."""
+        return None if self._telemetry_url_derived_id else self._explicit_id
 
     @property
     def label(self) -> str:
@@ -1353,6 +1389,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             init_timeout=options['init_timeout'],
             timeout=options['read_timeout'],
             roots=options['roots'],
+            **({'extensions': _skills_client_extensions()} if self.include_skills else {}),
         )
 
     @property
@@ -1426,6 +1463,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def _invalidate_tools_cache(self) -> None:
         self._tools_cache_generation += 1
         self._cached_tools = None
+        self._cached_skills = None
 
     def _invalidate_resources_cache(self) -> None:
         self._resources_cache_generation += 1
@@ -1588,6 +1626,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     self._session_run_context = None
                     self._calling_run_contexts = None
                     self._cached_tools = None
+                    self._cached_skills = None
                     self._cached_resources = None
                     self._cached_prompts = None
         return None
@@ -1625,6 +1664,18 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 self._cached_tools = tools
             return tools
 
+    async def _list_skills(self) -> list[Skill]:
+        """The skills `load_mcp_skill` offers, cached like the tools: the server sends no notice when they change."""
+        if self.cache_tools and self._cached_skills is not None:
+            return self._cached_skills
+        generation = self._tools_cache_generation
+        async with self._connected():
+            published = SKILLS_EXTENSION_ID in (self.capabilities.extensions or {})
+            skills = await list_skills(self.client) if published else []
+        if self.cache_tools and generation == self._tools_cache_generation:
+            self._cached_skills = skills
+        return skills
+
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         # A kept tool list is built from as it is, without connecting.
         mcp_tools = self._kept_tools if self._kept_tools is not None else await self.list_tools()
@@ -1659,6 +1710,13 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 ),
                 ctx=ctx,
             )
+        if self.include_skills and (skills := await self._list_skills()):
+            if SKILL_TOOL_NAME in tools:
+                raise exceptions.UserError(
+                    f'{self.label} has a tool named {SKILL_TOOL_NAME!r}, which `include_skills` also adds. '
+                    'Turn off `include_skills` for this server.'
+                )
+            tools[SKILL_TOOL_NAME] = self.tool_for_tool_def(skill_tool_def(skills, self._chosen_id), ctx=ctx)
         return tools
 
     async def get_tool_for_tool_def(
@@ -1850,6 +1908,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         ctx: RunContext[Any],
         tool: ToolsetTool[Any],
     ) -> Any:
+        if (tool.tool_def.metadata or {}).get(SKILL_TOOL_METADATA_KEY):
+            async with self._connected():
+                return await load_skill_file(
+                    self.client, self._list_skills, ctx, tool_args, raise_errors=self.tool_error_behavior == 'error'
+                )
         # `get_tools()` resolves the server's `execution.taskSupport` and the client's
         # `prefer_tasks` preference into the effective task path for this tool.
         use_task = bool((tool.tool_def.metadata or {}).get('task'))
@@ -2119,15 +2182,20 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
 
 def _validated_kept_tools(
-    tools: Sequence[mcp_types.Tool] | None, *, include_instructions: bool
+    tools: Sequence[mcp_types.Tool] | None, *, include_instructions: bool, include_skills: bool
 ) -> list[mcp_types.Tool] | None:
-    """A copy of the kept tool list, refusing one alongside `include_instructions`, which reads them as the session opens."""
+    """A copy of the kept tool list, refusing one alongside options that read the server as the tools are listed."""
     if tools is None:
         return None
     if include_instructions:
         raise ValueError(
             "`tools` and `include_instructions` are mutually exclusive: the server's instructions are only "
             'read when the toolset connects, which `tools` defers until the first tool call.'
+        )
+    if include_skills:
+        raise ValueError(
+            "`tools` and `include_skills` are mutually exclusive: the server's skills are listed with its tools, "
+            'which `tools` replaces.'
         )
     return list(tools)
 

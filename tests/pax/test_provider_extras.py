@@ -27,6 +27,7 @@ EXCLUDED: dict[str, str] = {
     'elevenlabs-realtime': 'Speech-to-speech sessions, which Pax does not run.',
     'mcp': 'Installed by default.',
     'mcp-tasks': 'Explicit MCP task execution pulls the FastMCP server stack; Pax does not use it.',
+    'mcp-skills': 'Skills that MCP servers publish, which Pax does not turn on with `include_skills`.',
     'evals': 'Pydantic Evals, which Pax does not use.',
     'ui': 'UI adapters mounted in your own app; Pax serves its own web UI.',
     'ag-ui': 'UI adapters mounted in your own app; Pax serves its own web UI.',

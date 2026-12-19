@@ -3477,6 +3477,7 @@ def test_model_json_schema_with_capabilities():
                         },
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'include_instructions': {'title': 'Include Instructions', 'type': 'boolean'},
+                        'include_skills': {'title': 'Include Skills', 'type': 'boolean'},
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                     },
                     'required': ['url'],
