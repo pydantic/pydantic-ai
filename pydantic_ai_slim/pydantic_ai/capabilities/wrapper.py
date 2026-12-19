@@ -33,6 +33,8 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from ._on_event import collect_on_event_methods, marked_listens_to
 from ._ordering import collect_leaves
 from .abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _VALIDATED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
     AbstractCapability,
     AgentModel,
     AgentNode,
@@ -51,6 +53,7 @@ from .abstract import (
     WrapToolValidateHandler,
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _ModelRequestHook,  # pyright: ignore[reportPrivateUsage]
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
@@ -442,6 +445,14 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     @property
     def _can_supply_model(self) -> bool:
         return type(self).get_model is not WrapperCapability.get_model or self.wrapped._can_supply_model
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        return _overrides_any(self, WrapperCapability, _EXECUTED_ARGS_HOOKS) or self.wrapped._can_change_executed_args
+
+    @property
+    def _can_change_validated_args(self) -> bool:
+        return _overrides_any(self, WrapperCapability, _VALIDATED_ARGS_HOOKS) or self.wrapped._can_change_validated_args
 
     def _model_is_default(self) -> bool:
         # A subclass that supplies its own model makes a selection of its own, not a stand-in.

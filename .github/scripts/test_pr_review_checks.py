@@ -97,9 +97,12 @@ def test_ui_check_owns_the_clai2_live_session_socket() -> None:
     assert select([_file(path)]) == {'ui': [path]}
 
 
-def test_telemetry_check_owns_the_version_check() -> None:
-    """The version check sends what Pydantic AI reports about its install to Pydantic, by default."""
-    path = 'pydantic_ai_slim/pydantic_ai/_version_check.py'
+@pytest.mark.parametrize(
+    'path',
+    ['pydantic_ai_slim/pydantic_ai/_version_check.py', 'pydantic_ai_slim/pydantic_ai/_tool_args_trace.py'],
+)
+def test_telemetry_check_owns_its_modules(path: str) -> None:
+    """The version check reports the install to Pydantic; `_tool_args_trace` decides which model values reach `gen_ai.tool.call.arguments`."""
     assert select([_file(path)]) == {'telemetry': [path]}
 
 
