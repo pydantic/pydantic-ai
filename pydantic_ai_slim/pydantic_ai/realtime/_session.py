@@ -44,7 +44,6 @@ from .._deferred_capabilities import (
 from .._enqueue import (
     EnqueueContent,
     PendingMessage,
-    PendingMessagePlacement,
     PendingMessagePriority,
     PendingMessageQueue,
 )
@@ -106,6 +105,7 @@ from ..messages import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    PendingMessagePlacement,
     RealtimeInputSpeechEndEvent,
     RealtimeInputSpeechStartEvent,
     RealtimeInputTranscriptionErrorEvent,

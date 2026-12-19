@@ -39,7 +39,6 @@ from ._enqueue import (
     EnqueueContent,
     EnqueueGuard,
     PendingMessage,
-    PendingMessagePlacement,
     PendingMessagePriority,
     PendingMessageQueue,
     QueueChangeMethod,
@@ -54,6 +53,7 @@ from ._run_durability import RunDurability
 from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
+from .messages import PendingMessagePlacement
 
 _DurableOperationDispatch = Callable[
     ['RunContext[Any]', tuple[Any, ...], dict[str, Any]],
