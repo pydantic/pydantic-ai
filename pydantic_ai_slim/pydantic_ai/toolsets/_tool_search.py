@@ -77,6 +77,7 @@ from ..tools import (
     matches_tool_selector,
 )
 from ._capability_owned import is_gated_by_deferred_capability
+from ._mcp_bridge import bridge_tool_of, fold_bridged_tools
 from .abstract import ToolsetTool
 from .wrapper import WrapperToolset
 
@@ -361,25 +362,25 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
     )
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        all_tools = await self.wrapped.get_tools(ctx)
+        # A lowered MCP server's tools are searched as its bridge, so no server definition reaches the model.
+        all_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx), folded_by=self)
 
         deferred: dict[str, ToolsetTool[AgentDepsT]] = {}
         visible: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in all_tools.items():
-            if tool.tool_def.defer_loading:
+            if bridge_tool_of(tool) is not None and not is_gated_by_deferred_capability(ctx, tool.tool_def):
+                # A bridge's catalog states its server's tools whether or not it's deferred, and search would only
+                # see the bridge's fixed description, so it's offered from the start, as `ToolBridge` offers its own.
+                visible[name] = replace(tool, tool_def=replace(tool.tool_def, defer_loading=False))
+            elif tool.tool_def.defer_loading:
                 deferred[name] = tool
-            elif (
-                self.tools is not None
-                and tool.tool_def.kind != 'output'
-                and tool.tool_def.tool_kind not in _FRAMEWORK_TOOL_KINDS
-                and await matches_tool_selector(self.tools, ctx, tool.tool_def)
-            ):
+            elif await self._selects(ctx, tool.tool_def):
                 deferred[name] = replace(tool, tool_def=replace(tool.tool_def, defer_loading=True))
             else:
                 visible[name] = tool
 
         if not deferred:
-            return all_tools
+            return visible
 
         if _SEARCH_TOOLS_NAME in all_tools:
             raise UserError(
@@ -423,6 +424,15 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
             result[_SEARCH_TOOLS_NAME] = self._build_search_tool(ctx, searchable)
 
         return result
+
+    async def _selects(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
+        """Whether `tools` defers this tool, which isn't marked `defer_loading` itself."""
+        return (
+            self.tools is not None
+            and tool_def.kind != 'output'
+            and tool_def.tool_kind not in _FRAMEWORK_TOOL_KINDS
+            and await matches_tool_selector(self.tools, ctx, tool_def)
+        )
 
     def _build_search_tool(
         self,
