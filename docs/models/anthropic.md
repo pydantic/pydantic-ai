@@ -119,7 +119,7 @@ The `AsyncAnthropic` client that the provider builds also retries failed request
 
 Claude reads JPEG, PNG, GIF and WebP images, and an `image/jpg` file is sent as `image/jpeg`, the spelling the API accepts. An image of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). `AnthropicModel` also takes PDF and plain-text documents, and no audio or video.
 
-An `ImageUrl` with `force_download=True` is labeled from the downloaded bytes when they are PNG, JPEG or WebP. Otherwise it keeps the type its URL implies, and uses a concrete image `Content-Type` from the server when the URL implies none Claude reads, such as a URL without an extension. GIF bytes behind a non-GIF URL keep the URL's type: pass `media_type='image/gif'` for those.
+An `ImageUrl` with `force_download=True` is labeled from the downloaded bytes when they are JPEG, PNG, GIF or WebP. Otherwise it uses the server's `Content-Type` when Claude reads it, and the type its URL implies when not.
 
 ## Model settings
 

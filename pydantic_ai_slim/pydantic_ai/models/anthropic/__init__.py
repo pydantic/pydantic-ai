@@ -4390,20 +4390,16 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
             downloaded = await _download_item(item, data_format='bytes')
-            # Label the bytes with the type they sniff to (`image_media_type_from_bytes`). Otherwise keep the
-            # type the URL implies, and use the server's type only where the URL implies none Anthropic
-            # reads (no extension, or one it doesn't read).
-            media_type = image_media_type_from_bytes(downloaded['data'])
+            # Label the bytes with the type they sniff to, which covers the four types Claude reads (the shared
+            # sniffer doesn't know GIF). Bytes that sniff to none of them can't be read, so the label only has to
+            # be the server's type when Claude reads it, else the type the URL implies.
+            data = downloaded['data']
+            media_type = image_media_type_from_bytes(data) or (
+                'image/gif' if data[:6] in (b'GIF87a', b'GIF89a') else None
+            )
             if media_type is None:
-                try:
-                    url_media_type = item.media_type
-                except ValueError:
-                    url_media_type = None
-                if url_media_type and media_type_supported(url_media_type, KNOWN_IMAGE_MEDIA_TYPES):
-                    media_type = url_media_type
-                elif media_type_supported(downloaded['data_type'], KNOWN_IMAGE_MEDIA_TYPES):
-                    media_type = downloaded['data_type']
-                else:
+                media_type = downloaded['data_type']
+                if not media_type_supported(media_type, KNOWN_IMAGE_MEDIA_TYPES):
                     media_type = item.media_type
             return self._map_binary_data(  # pyright: ignore[reportReturnType]
                 downloaded['data'], media_type, include_citations=include_citations
