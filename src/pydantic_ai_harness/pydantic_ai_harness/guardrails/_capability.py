@@ -604,30 +604,40 @@ def _recorded_screened(messages: Sequence[ModelMessage], owner: str) -> set[_Scr
     return recorded - unrecorded
 
 
-def _record_screened(ctx: RunContext[Any], owner: str, screened: set[_ScreeningKey]) -> None:
+def _record_screened(ctx: RunContext[Any], owner: str | None, screened: set[_ScreeningKey]) -> None:
     """Record on each request of the run's history the lowered system prompts in it that `owner` has screened.
 
     A later run that continues the history then doesn't screen them again: they're in every request it sends.
+    Every guard's record of a prompt that has since been rewritten, such as by another guard's `replace`, is dropped,
+    with or without an `owner` of its own: it no longer stands for the prompt, and its digest is of the text the
+    rewrite removed.
     """
     history = ctx.messages
     for index, message in enumerate(history):
         if not isinstance(message, ModelRequest):
             continue
-        keys = _recorded_keys(message, owner)
-        new = [
-            key
-            for part in message.parts
-            if _is_lowered_part(part) and (key := _screening_key(part)) in screened and key not in keys
-        ]
-        if not new:
+        current = [_screening_key(part) for part in message.parts if _is_lowered_part(part)]
+        existing = _own_record(message)
+        records = {guard: [key for key in _recorded_keys(message, guard) if key in current] for guard in existing}
+        if owner is not None:
+            recorded_keys = records.get(owner, [])
+            new = [key for key in current if key in screened and key not in recorded_keys]
+            records[owner] = [*recorded_keys, *new]
+        # Stored as lists, the form a key takes in JSON, so a history read back compares equal.
+        kept: dict[str, Any] = {guard: [list(key) for key in keys] for guard, keys in records.items() if keys}
+        if kept == existing:
             continue
         metadata = message.metadata or {}
         framework = metadata.get(_FRAMEWORK_METADATA_KEY)
-        framework = framework if is_str_dict(framework) else {}
-        # Stored as lists, the form a key takes in JSON, so a history read back compares equal.
-        own = {**_own_record(message), owner: [list(key) for key in (*keys, *new)]}
+        framework = {
+            key: value for key, value in (framework if is_str_dict(framework) else {}).items() if key != _NAMESPACE_KEY
+        }
+        if kept:
+            framework[_NAMESPACE_KEY] = kept
+        others = {key: value for key, value in metadata.items() if key != _FRAMEWORK_METADATA_KEY}
+        new_metadata = {**others, _FRAMEWORK_METADATA_KEY: framework} if framework else others or None
         # A new message rather than a changed one, since the caller's `message_history` may hold this object.
-        recorded = replace(message, metadata={**metadata, _FRAMEWORK_METADATA_KEY: {**framework, _NAMESPACE_KEY: own}})
+        recorded = replace(message, metadata=new_metadata)
         history[index] = recorded
         # And in the run's record of its history, which `result.conversation` is built from, so a conversation saved
         # and continued doesn't screen the prompt again.
@@ -909,11 +919,9 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         of it that the request or the history holds, found once for the request.
         """
         owner = self._record_owner()
-        if owner is None:
-            await self._screen_new_parts(ctx, request_context)
-            return
         # A lowered system prompt an earlier run of this guard screened is in every request the history sends.
-        self._screened.update(_recorded_screened(ctx.messages, owner))
+        if owner is not None:
+            self._screened.update(_recorded_screened(ctx.messages, owner))
         try:
             await self._screen_new_parts(ctx, request_context)
         finally:

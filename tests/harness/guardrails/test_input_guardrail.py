@@ -6,6 +6,7 @@ import asyncio
 import copy
 import dataclasses
 import functools
+import hashlib
 import inspect
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Sequence
@@ -3010,6 +3011,59 @@ class TestInputGuardrailEnteringParts:
         await agent.run('next', message_history=history)
 
         assert 'SECRET' not in sent[0] and '[redacted]' in sent[0]
+
+    @pytest.mark.parametrize('redactor_id', [None, 'redactor'], ids=['anonymous-redactor', 'redactor-with-id'])
+    @pytest.mark.parametrize('redactor_first', [False, True])
+    async def test_a_redaction_drops_another_guards_record_of_the_text_it_removed(
+        self, redactor_id: str | None, redactor_first: bool
+    ) -> None:
+        """A record of a lowered prompt holds a digest of its text, so it goes once another guard rewrites that text.
+
+        A reader of the redacted history could otherwise test guesses at a short secret against the digest.
+        """
+        secret_digest = hashlib.sha256(b'the SECRET value').hexdigest()[:24]
+
+        def recorded_digests(messages: list[ModelMessage]) -> set[str]:
+            return {
+                key[3]
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for keys in ((message.metadata or {}).get('__pydantic_ai__', {}).get('input_guardrail', {}).values())
+                for key in keys
+            }
+
+        def redact(prompt: str) -> GuardrailResult:
+            return GuardrailResult.replace('[redacted]') if 'SECRET' in prompt else GuardrailResult.allow()
+
+        def allow(prompt: str) -> GuardrailResult:
+            return GuardrailResult.allow()
+
+        def history() -> list[ModelMessage]:
+            with pytest.warns(UserWarning, match='lowered'):
+                return sanitize_messages(
+                    [ModelRequest(parts=[SystemPromptPart('the SECRET value')])], max_authority='user'
+                )
+
+        allowing = InputGuardrail[None](guard=allow, id='allowing')
+        alone = await Agent(TestModel(custom_output_text='ok'), deps_type=type(None), capabilities=[allowing]).run(
+            'next', message_history=history()
+        )
+        # The record holds the digest of the text screened.
+        assert secret_digest in recorded_digests(alone.all_messages())
+
+        redacting = InputGuardrail[None](guard=redact, id=redactor_id)
+        guards = [redacting, InputGuardrail[None](guard=allow, id='allowing')]
+        agent = Agent(
+            TestModel(custom_output_text='ok'),
+            deps_type=type(None),
+            capabilities=guards if redactor_first else guards[::-1],
+        )
+        result = await agent.run('next', message_history=history())
+
+        reloaded = ConversationTypeAdapter.validate_json(ConversationTypeAdapter.dump_json(result.conversation))
+        for messages in (result.all_messages(), list(reloaded.messages)):
+            assert 'SECRET' not in ModelMessagesTypeAdapter.dump_json(messages).decode()
+            assert secret_digest not in recorded_digests(messages)
 
     async def test_two_queued_messages_with_the_same_timestamp_are_each_screened(self) -> None:
         seen, guard = self._guard()
