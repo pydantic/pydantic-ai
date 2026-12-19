@@ -1029,6 +1029,54 @@ class TestStoredMessages:
         assert all(after[sha256] != hash_ for sha256, hash_ in before.items())
         assert _rows(database, format_sql) != previous
 
+    async def test_sources_on_two_releases_never_mix_their_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A long-lived source notices another release took the index over, and keeps only keys of its own release."""
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the TAPIR question'), _reply('an answer')], conversation_id='c1', minute=1)
+        older = _toolset(store, context_lines=0)
+        assert (await _search(older, 'tapir')).count('[run:') == 1
+        before = {row[0]: row[1] for row in _rows(database, 'SELECT sha256, hash FROM conversation_search_stored')}
+        format_sql = "SELECT value FROM conversation_search_meta WHERE key = 'format'"
+        previous = _rows(database, format_sql)
+
+        dump = ModelMessagesTypeAdapter.dump_json
+
+        def later_release(messages: list[ModelMessage]) -> bytes:
+            return dump(messages) + b' '
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ModelMessagesTypeAdapter, 'dump_json', later_release)
+            newer = _toolset(SqliteStepStore(database=database), context_lines=0)
+            assert (await _search(newer, 'tapir')).count('[run:') == 1
+        assert _rows(database, format_sql) != previous
+
+        # The older source, still alive, takes the index back instead of adding its keys to the newer release's.
+        await _seed_run(store, 'r2', [_user('a TAPIR follow-up')], conversation_id='c1', minute=2)
+        assert (await _search(older, 'tapir')).count('[run:') == 2
+        assert _rows(database, format_sql) == previous
+        after = {row[0]: row[1] for row in _rows(database, 'SELECT sha256, hash FROM conversation_search_stored')}
+        assert {sha256: after.get(sha256) for sha256 in before} == before
+
+    async def test_parts_that_differ_only_in_key_order_are_told_apart(self, tmp_path: Path) -> None:
+        """Reordered tool-call arguments hash differently, as in the scan, so neither copy hides the other."""
+        memory = InMemoryStepStore()
+        sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
+        question = _user('look it up')
+        first, again = ({'animal': 'wombat', 'n': 1}, {'n': 1, 'animal': 'wombat'})
+        for store in (memory, sqlite):
+            for minute, args in enumerate((first, again), start=1):
+                call = ModelResponse(parts=[ToolCallPart(tool_name='look', args=args, tool_call_id='t1')])
+                await _seed_run(store, f'r{minute}', [question, call], conversation_id='c1', minute=minute)
+
+        expected = _excerpts(await _search(_toolset(memory, context_lines=0), 'wombat'))
+
+        assert _excerpts(await _search(_toolset(sqlite, context_lines=0), 'wombat')) == expected
+        # Each run's call is its own: the second is not the first's inherited copy.
+        assert len(expected) == 2
+
 
 def _delta(
     database: Path, run_id: str, step_index: int, base_step: int, prefix_len: int, *, whole: bool = False

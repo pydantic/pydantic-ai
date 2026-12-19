@@ -95,6 +95,7 @@ from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEF
 from pydantic_ai_harness.media import MediaStore, restore_media
 from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore
 from pydantic_ai_harness.step_persistence._messages import keyed_messages, restore_instructions
+from pydantic_ai_harness.step_persistence._store import snapshot_references
 
 T = TypeVar('T')
 
@@ -208,8 +209,8 @@ _TABLES = (
     'run_id TEXT NOT NULL, position INTEGER NOT NULL, hash TEXT NOT NULL, deltas TEXT NOT NULL, '
     'PRIMARY KEY (run_id, position)) WITHOUT ROWID',
     'CREATE INDEX IF NOT EXISTS conversation_search_messages_document ON conversation_search_messages (hash, deltas)',
-    # What the record rebuild needs of each stored message, by the store's own key. Hashes only, no text.
-    # Hashes only: a message's words are rendered again when a document needs them, so no text is copied here.
+    # What the record rebuild needs of each stored message, by the store's own key. Hashes only: a message's
+    # words are rendered again when a document needs them, so no text is copied here.
     'CREATE TABLE IF NOT EXISTS conversation_search_stored ('
     'sha256 TEXT PRIMARY KEY, hash TEXT NOT NULL, parts TEXT NOT NULL, deltas TEXT NOT NULL, '
     'consumed INTEGER NOT NULL, artifacts INTEGER NOT NULL) WITHOUT ROWID',
@@ -486,42 +487,6 @@ def _rebuild(snapshots: Sequence[Sequence[_Item]], materialize: Callable[[_Item]
     return record.items
 
 
-def _references(conn: sqlite3.Connection, seqs: Sequence[int]) -> dict[int, list[str]]:
-    """Each of `seqs`' stored message keys in history order, as `SqliteStepStore` puts its history together.
-
-    A snapshot the store keeps as a delta of a newer one has `base_seq` and `prefix_len` set and no
-    reference at position 0: its first `prefix_len` messages are those of its `base_seq` snapshot, in
-    whatever state, which may be a delta itself. Its own references start at `prefix_len`. A snapshot
-    with `prefix_len` set that still references position 0 is whole. A store that predates deltas has
-    neither column. Bases are always newer, so resolving newest first finds each base already whole.
-    """
-    with_deltas = 'base_seq' in SqliteStepStore._snapshot_columns(conn)  # pyright: ignore[reportPrivateUsage]
-    deltas: dict[int, tuple[int, int]] = {}
-    read: set[int] = set()
-    pending = list(seqs)
-    while with_deltas and pending:
-        read.update(pending)
-        for seq, base_seq, prefix_len in conn.execute(
-            'SELECT seq, base_seq, prefix_len FROM snapshots s WHERE seq IN (SELECT value FROM json_each(?)) '
-            'AND base_seq IS NOT NULL AND prefix_len AND NOT EXISTS ('
-            'SELECT 1 FROM snapshot_message_refs r WHERE r.snapshot_seq = s.seq AND r.position = 0)',
-            (json.dumps(pending),),
-        ):
-            deltas[seq] = (base_seq, prefix_len)
-        pending = sorted({base_seq for base_seq, _ in deltas.values()} - read)
-    references: dict[int, list[str]] = {}
-    for seq, sha256 in conn.execute(
-        'SELECT snapshot_seq, sha256 FROM snapshot_message_refs WHERE snapshot_seq IN '
-        '(SELECT value FROM json_each(?)) ORDER BY snapshot_seq, position',
-        (json.dumps(sorted(read | set(seqs))),),
-    ):
-        references.setdefault(seq, []).append(sha256)
-    for seq in sorted(deltas, reverse=True):
-        base_seq, prefix_len = deltas[seq]
-        references[seq] = references.get(base_seq, [])[:prefix_len] + references.get(seq, [])
-    return references
-
-
 class _Undecodable(ValueError):
     """A stored message that is missing or does not decode, so the snapshots holding it are skipped."""
 
@@ -565,7 +530,7 @@ class _StoredRecords:
         rows: list[tuple[int, str]] = conn.execute(
             "SELECT seq, messages FROM snapshots WHERE run_id = ? AND state = 'complete' ORDER BY seq", (run_id,)
         ).fetchall()
-        references = _references(conn, [seq for seq, _ in rows])
+        references = snapshot_references(conn, [seq for seq, _ in rows])
         snapshots: list[list[_Item]] = []
         for seq, messages in rows:
             try:
@@ -773,7 +738,8 @@ class _StoredRecords:
         parts = value.get('parts')
         assert is_object_list(parts), 'not a stored message'
         kind = str(value.get('kind'))
-        keys = [(kind, json.dumps(part, separators=(',', ':'), sort_keys=True)) for part in parts]
+        # In stored order: parts that differ only in key order serialize, and so hash, differently.
+        keys = [(kind, json.dumps(part, separators=(',', ':'))) for part in parts]
         missing = [index for index, key in enumerate(keys) if key not in self._parts]
         (shell,) = ModelMessagesTypeAdapter.validate_python([{**value, 'parts': [parts[i] for i in missing]}])
         for index, part in zip(missing, shell.parts):
@@ -927,14 +893,30 @@ class _Loaded:
     stored: list[tuple[str, _Keys, list[str]]]
 
 
-def _store_derived(conn: sqlite3.Connection, derived: Sequence[tuple[str, _Keys, list[str]]]) -> None:
-    """Keep each stored message's derived keys, unless another process already did or the store released it."""
+def _store_derived(
+    conn: sqlite3.Connection, derived: Sequence[tuple[str, _Keys, list[str]]], format_version: str
+) -> None:
+    """Keep each stored message's derived keys, unless another process already did or the store released it.
+
+    Nothing is kept once a process on a release that serializes messages differently took the index over, so the
+    table never mixes keys of two serializations.
+    """
     conn.executemany(
         # A message released since it was read would leave keys behind that its delete trigger already missed.
         'INSERT OR IGNORE INTO conversation_search_stored (sha256, hash, parts, deltas, consumed, artifacts) '
-        'SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM snapshot_messages WHERE sha256 = ?)',
+        'SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM snapshot_messages WHERE sha256 = ?) '
+        "AND EXISTS (SELECT 1 FROM conversation_search_meta WHERE key = 'format' AND value = ?)",
         [
-            (sha256, keys.hash, ' '.join(keys.parts), ' '.join(keys.deltas), keys.consumed, keys.artifacts, sha256)
+            (
+                sha256,
+                keys.hash,
+                ' '.join(keys.parts),
+                ' '.join(keys.deltas),
+                keys.consumed,
+                keys.artifacts,
+                sha256,
+                format_version,
+            )
             for sha256, keys, _ in derived
         ],
     )
@@ -990,6 +972,8 @@ class _SqliteSearchIndex:
         `every_run` says `run_ids` are all the store's runs, so reading the whole store first pays off.
         """
         async with self._busy:
+            # Check the format again: a process on another release may have taken the index over since.
+            self._ready = False
             await self._refresh(run_ids, every_run=every_run)
 
     async def _refresh(self, run_ids: Sequence[str], *, every_run: bool) -> None:
@@ -1029,7 +1013,7 @@ class _SqliteSearchIndex:
                 prepared, next_after = self.records.prepare(conn, after, _PREPARE_BATCH)
             if prepared:
                 with _transaction(conn, 'BEGIN IMMEDIATE'):
-                    _store_derived(conn, prepared)
+                    _store_derived(conn, prepared, self._format_version)
         return next_after
 
     def _sync_stale(self, run_ids: list[str]) -> dict[str, tuple[_State, bool]]:
@@ -1121,7 +1105,7 @@ class _SqliteSearchIndex:
                 return
             if indexed in ((*state, self._run_format), (*current[1:], self._run_format)):
                 return
-            _store_derived(conn, loaded.stored)
+            _store_derived(conn, loaded.stored, self._format_version)
             conn.execute('DELETE FROM conversation_search_messages WHERE run_id = ?', (run_id,))
             conn.executemany(
                 # A document other runs hold keeps its row, so a rebuild after a format change refreshes its words.
