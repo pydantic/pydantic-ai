@@ -145,6 +145,7 @@ def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
 def test_cli_names_each_rejected_saved_setting_and_how_to_clear_it(
     tmp_path: Path, run_cli: CliRunner, args: list[str]
 ) -> None:
+    """Not a VCR test: the setting is read from a local SQLite settings database before any model request."""
     path = tmp_path / 'config.db'
     # Saved out of alphabetical order, as a later `/set` would leave them; Pax names them sorted.
     saved = {'run.request_limit': '0', 'model': '"test"', 'display.theme': '"light"'}
@@ -173,7 +174,10 @@ def test_cli_names_each_rejected_saved_setting_and_how_to_clear_it(
 def test_cli_reset_hint_names_the_command_and_leaves_out_the_default_database(
     tmp_path: Path, run_cli: CliRunner
 ) -> None:
-    """Under `python -m`, the hint still names the installed command, and the default database needs no `--database`."""
+    """Under `python -m`, the hint still names the installed command, and the default database needs no `--database`.
+
+    Not a VCR test: the setting is read from a local SQLite settings database before any model request.
+    """
     path = config_dir() / 'config.db'
     path.parent.mkdir(parents=True)
     with closing(sqlite3.connect(path)) as connection, connection:
@@ -191,7 +195,10 @@ def test_cli_reset_hint_names_the_command_and_leaves_out_the_default_database(
 def test_cli_names_a_rejected_saved_setting_without_a_command_it_cannot_quote(
     tmp_path: Path, run_cli: CliRunner
 ) -> None:
-    """A database path no shell quoting carries intact gets no reset command to paste, only the setting's name."""
+    """A database path no shell quoting carries intact gets no reset command to paste, only the setting's name.
+
+    Not a VCR test: the setting is read from a local SQLite settings database before any model request.
+    """
     folder = tmp_path / "it's"
     folder.mkdir()
     path = folder / 'config.db'

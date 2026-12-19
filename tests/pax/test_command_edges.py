@@ -265,7 +265,10 @@ def test_clai2_from_a_shell_can_still_narrow_what_the_agent_may_do(
 def test_clai2_from_a_shell_resets_only_a_saved_value_this_build_rejects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Pax cannot start to run `/config`, so the shell may clear the rejected value, but not set a new one."""
+    """Pax cannot start to run `/config`, so the shell may clear the rejected value, but not set a new one.
+
+    Not a VCR test: the setting is read from a local SQLite settings database before any model request.
+    """
     store = SettingsStore(tmp_path / 'config.db')
     store.set('run.instructions', 'Be brief.')
     with closing(sqlite3.connect(store.path)) as connection, connection:
