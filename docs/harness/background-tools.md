@@ -222,8 +222,9 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 - **Framing and return values:** Each follow-up wraps returned text, files, and
   [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] (adjacent text joined on separate
   lines) in a `<pyai:data kind="background_tools.tool_result" tool_name="..." tool_call_id="...">` frame (adding `outcome="failed"` on handled
-  failures and `outcome="denied"` when a hook refuses a call with `ToolDenied`), with a note that the tool wrote it, so the model can tell it apart from user or
-  application text. Text imitating the frame's own tag or an application frame such as `<system>` is
+  failures and `outcome="denied"` when a hook refuses a call with `ToolDenied`), with a note that the
+  tool wrote it, so the model can tell it apart from user or application text. Text imitating the frame's
+  own tag or an application frame such as `<system>` is
   left in place with the same authorship note, so it cannot close the frame or spoof the
   application.
   [`ToolReturn.metadata`][pydantic_ai.messages.ToolReturn.metadata] is kept in the follow-up part's `metadata`, which isn't sent to the model.
@@ -231,9 +232,10 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
   the tool or a `before_tool_execute` or `after_tool_execute` hook), plus a `ValidationError` from
   those hooks, are delivered as failed follow-ups. `ModelRetry` and `ValidationError` count toward
   `retries` on delivery, and a result resets the count (the started message does neither, so
-  `ctx.retry` and `ctx.last_attempt` match sequential tools). A `SkipToolExecution` raised by a hook is delivered
-  as the call's result, counts as a successful call, and resets the retry count. Other tool exceptions end the run with the original
-  exception, as for a sequential tool; raising `CancelledError` ends it as `RunCancelled`, like
+  `ctx.retry` and `ctx.last_attempt` match sequential tools). A `SkipToolExecution` raised by a hook is
+  delivered as the call's result, counts as a successful call, and resets the retry count. Other tool
+  exceptions end the run with the original exception, as for a sequential tool; raising `CancelledError`
+  ends it as `RunCancelled`, like
   `ctx.cancel()`; exhausted retries end it with `UnexpectedModelBehavior`. Either way, the run ends at its next step after
   any in-flight model request finishes. A tool can call `ctx.cancel()` to stop the run and its
   other background tasks.

@@ -529,10 +529,9 @@ class BackgroundCallCompletion:
     `outcome` is `'ok'` on a normal return or on a hook skip delivered as the call's result; for a
     `ToolDenied` skip, `part` carries the denial message with `part.outcome == 'denied'`. It is `'failed'`
     on a tool-signalled failure (such as `ModelRetry` or `ToolFailed`), `'cancelled'` when cancelled, and
-    `'error'` on an unhandled
-    exception (including failures raised after the originating run ends when a run-scoped toolset
-    or `wrap_run` cleanup closes its resources). In all failure modes, `part` is a failed
-    `BackgroundToolResultPart`; for `'error'`, its text names only the exception type.
+    `'error'` on an unhandled exception (including failures raised after the originating run ends when a
+    run-scoped toolset or `wrap_run` cleanup closes its resources). In all failure modes, `part` is a
+    failed `BackgroundToolResultPart`; for `'error'`, its text names only the exception type.
     """
 
     call_id: str
