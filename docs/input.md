@@ -264,7 +264,7 @@ VideoUrl(url='https://example.com/video.mp4', force_download=True)
 DocumentUrl(url='https://example.com/doc.pdf', force_download=True)
 ```
 
-When Pydantic AI downloads a file, it sends the `media_type` you passed if it differs from the one the URL's extension implies. Otherwise it uses the server's `Content-Type`, falling back to the URL's extension when the header is missing or generic (`application/octet-stream` or `binary/octet-stream`). Unless you pass such a `media_type`, [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] labels a downloaded image from its bytes first, as [its docs](models/anthropic.md#image-input) describe. Pass `media_type` explicitly for URLs without an extension, or for servers that report the wrong type:
+When Pydantic AI downloads a file, it sends the `media_type` you passed if it differs from the one the URL's extension implies. Otherwise it uses the server's `Content-Type`, falling back to the URL's extension when the header is missing or generic (`application/octet-stream` or `binary/octet-stream`). Unless you pass such a `media_type`, [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] labels a downloaded image from its bytes, falling back to the URL's extension, and ignores the server's `Content-Type`, as [its docs](models/anthropic.md#image-input) describe. Pass `media_type` explicitly for URLs without an extension, or for servers that report the wrong type:
 
 ```py {title="explicit_media_type.py" lint="skip"}
 from pydantic_ai import ImageUrl

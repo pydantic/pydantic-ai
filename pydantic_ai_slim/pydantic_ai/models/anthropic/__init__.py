@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, assert_never
 
 from ... import UnexpectedModelBehavior, _utils, usage
 from ..._context_size import mark_context_input_tokens
-from ..._file_input import KNOWN_IMAGE_MEDIA_TYPES, file_input_feature, media_type_supported, registered_media_type
+from ..._file_input import file_input_feature, registered_media_type
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
 from ..._media_types import guess_media_type
@@ -4391,28 +4391,20 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
             downloaded = await _download_item(item, data_format='bytes')
-            url_type = guess_media_type(item.url)
             # A media type the caller passed that the URL doesn't imply wins, as in `download_item`'s override check.
             media_type = item._media_type  # pyright: ignore[reportPrivateUsage]
-            if media_type == url_type:
+            if media_type == guess_media_type(item.url):
                 media_type = None
             # Otherwise label the bytes with the type they sniff to, which covers the four types Claude reads
-            # (`BetaBase64ImageSourceParam.media_type` in the SDK). The shared sniffer doesn't know GIF. Bytes that
-            # sniff to none of them can't be read, so the server's type labels them when Claude reads it and the URL
-            # implies an image or no type, else the URL's type does.
+            # (`BetaBase64ImageSourceParam.media_type` in the SDK). The shared sniffer doesn't know GIF. Bytes Claude
+            # can't read are rejected whatever the label, so they keep the type the URL implies.
             data = downloaded['data']
             media_type = (
                 media_type
                 or image_media_type_from_bytes(data)
                 or ('image/gif' if data[:6] in (b'GIF87a', b'GIF89a') else None)
+                or item.media_type
             )
-            if media_type is None:
-                media_type = downloaded['data_type']
-                if not (
-                    media_type_supported(media_type, KNOWN_IMAGE_MEDIA_TYPES)
-                    and (url_type is None or url_type.startswith('image/'))
-                ):
-                    media_type = item.media_type
             return self._map_binary_data(  # pyright: ignore[reportReturnType]
                 downloaded['data'], media_type, include_citations=include_citations
             )

@@ -4446,9 +4446,7 @@ UNRECOGNIZED_BYTES = b'opaque'
         pytest.param(
             'https://93.184.215.14/photo.jpg', 'image/webp; charset=binary', WEBP_BYTES, 'image/webp', id='webp-bytes'
         ),
-        pytest.param(
-            'https://93.184.215.14/render?id=42', 'image/png', UNRECOGNIZED_BYTES, 'image/png', id='no-extension'
-        ),
+        pytest.param('https://93.184.215.14/render?id=42', 'image/png', PNG_BYTES, 'image/png', id='no-extension'),
         pytest.param(
             'https://93.184.215.14/logo.png', 'image/webp', PNG_BYTES, 'image/png', id='server-type-contradicts-bytes'
         ),
@@ -4461,13 +4459,6 @@ UNRECOGNIZED_BYTES = b'opaque'
         ),
         pytest.param(
             'https://93.184.215.14/photo.jpg',
-            'image/png',
-            UNRECOGNIZED_BYTES,
-            'image/png',
-            id='unrecognized-bytes-take-server-type',
-        ),
-        pytest.param(
-            'https://93.184.215.14/photo.jpg',
             'application/octet-stream',
             UNRECOGNIZED_BYTES,
             'image/jpeg',
@@ -4475,13 +4466,6 @@ UNRECOGNIZED_BYTES = b'opaque'
         ),
         pytest.param(
             'https://93.184.215.14/photo.jpg', 'text/html', UNRECOGNIZED_BYTES, 'image/jpeg', id='non-image-type'
-        ),
-        pytest.param(
-            'https://93.184.215.14/logo.png',
-            'image/x-png',
-            UNRECOGNIZED_BYTES,
-            'image/png',
-            id='unregistered-image-type',
         ),
         pytest.param(
             'https://93.184.215.14/anim.gif', 'image/jpeg', GIF_BYTES, 'image/gif', id='gif-bytes-server-jpeg'
@@ -4502,8 +4486,7 @@ async def test_image_url_force_download_media_type(
     media_type: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A force-downloaded image is sent with the type its bytes sniff to, else the server's type when Anthropic
-    reads it, else the type its URL implies.
+    """A force-downloaded image is sent with the type its bytes sniff to, else the type its URL implies.
 
     The download is mocked, not recorded: it needs an image CDN that serves a type other than its URL's extension,
     which no provider endpoint can be made to record. The Anthropic client is mocked too, because the request has to
@@ -4529,31 +4512,24 @@ async def test_image_url_force_download_media_type(
 
 
 @pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
-async def test_image_url_force_download_pdf_url_server_image_png(
+async def test_image_url_force_download_unrecognized_bytes_without_url_type(
     allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A URL that implies a non-image type keeps its type when the server calls the unreadable bytes an image.
-
-    The server type only labels bytes whose URL implies an image type or none, so this stays the `application/pdf`
-    document block that it is on main.
-    """
-    pdf_bytes = b'%PDF-1.4'
+    """Bytes Claude can't read behind a URL with no extension still fail locally, as they did before the bytes were sniffed."""
     mock_downloads(
         monkeypatch,
-        lambda request: httpx2.Response(200, content=pdf_bytes, headers={'content-type': 'image/png'}, request=request),
+        lambda request: httpx2.Response(
+            200, content=UNRECOGNIZED_BYTES, headers={'content-type': 'image/png'}, request=request
+        ),
     )
     response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
     mock_client = MockAnthropic.create_mock(response)
     m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
 
-    await Agent(m).run([ImageUrl(url='https://93.184.215.14/doc.pdf', force_download=True)])
+    with pytest.raises(ValueError, match='Could not infer media type'):
+        await Agent(m).run([ImageUrl(url='https://93.184.215.14/render?id=42', force_download=True)])
 
-    assert content_blocks(get_mock_chat_completion_kwargs(mock_client)[0], 'document') == [
-        {
-            'type': 'document',
-            'source': {'type': 'base64', 'media_type': 'application/pdf', 'data': base64.b64encode(pdf_bytes).decode()},
-        }
-    ]
+    assert get_mock_chat_completion_kwargs(mock_client) == []
 
 
 @pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
