@@ -47,7 +47,7 @@ from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
-from pydantic_ai_pax.ui.telemetry_log import telemetry_log, unhandled_log
+from pydantic_ai_pax.ui.telemetry_log import runtime_log, telemetry_log, unhandled_log
 from pydantic_ai_pax.ui.terminal_background import TerminalBackground, terminal_background
 
 DepsT = TypeVar('DepsT')
@@ -245,6 +245,7 @@ async def chat(
             notice='The event loop reported problems, such as connections reset while closing',
             console=console,
         ),
+        runtime_log(shell.context.store.path.with_name('pax.log'), console=console),
         relay_stderr() if console.is_terminal else nullcontext(),
     ):
         async with AsyncExitStack() as stack:

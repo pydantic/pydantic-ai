@@ -59,7 +59,9 @@ from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .usage import RunUsage
 
 if TYPE_CHECKING:
+    from ._cancel import RunCancellation
     from .capabilities.abstract import AbstractCapability
+
 
 ParallelExecutionMode = Literal['parallel', 'sequential', 'parallel_ordered_events']
 """How tool calls from a single model response are executed — see
@@ -979,6 +981,10 @@ class ToolManager(Generic[AgentDepsT]):
         args = _copy_args(validated.validated_args)
 
         async def do_execute(args: dict[str, Any]) -> Any:
+            # Read via `__dict__`, like `RunContext.cancel()`: the controller never crosses a durable boundary.
+            cancellation: RunCancellation | None = ctx.__dict__.get('_cancellation')
+            if cancellation is not None:
+                await cancellation.deliver_requested()
             # Execute with potentially modified args
             modified_validated = replace(validated, validated_args=args)
             return await self._raw_execute(
