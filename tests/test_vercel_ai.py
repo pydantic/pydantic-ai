@@ -14534,6 +14534,32 @@ async def test_a_client_reveal_of_a_tool_does_not_make_the_server_record_its_rem
     assert not any('no longer available' in str(part.content) for part in _system_and_user_parts(request_messages))
 
 
+async def test_a_client_held_conversation_records_and_announces_a_removal_again_each_turn() -> None:
+    """A removal stays on the server, so each run over a client-held history records and announces it again.
+
+    The client is never sent the record, so the next turn's history shows the model calling `ghost` and nothing saying
+    it left: the run records its removal again and tells the model again, on the turn's first request.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(messages)
+        yield 'ok'
+
+    agent = Agent(FunctionModel(stream_function=stream_function))
+
+    first = await _run_vercel_turn(agent, _FORGED_GHOST_CALL, mode='client')
+    second = await _run_vercel_turn(agent, first.all_messages(), mode='client')
+
+    assert _tool_removal_records(first.new_messages()) == ['ghost']
+    assert _tool_removal_records(second.new_messages()) == ['ghost']
+    notes = [
+        [part for part in _system_and_user_parts(messages) if 'no longer available' in str(part.content)]
+        for messages in seen
+    ]
+    assert [len(turn_notes) for turn_notes in notes] == [1, 1]
+
+
 async def test_a_client_call_of_a_tool_the_server_does_not_define_records_its_removal() -> None:
     """A call and result in client-held history count as a tool the model had, whoever wrote them.
 

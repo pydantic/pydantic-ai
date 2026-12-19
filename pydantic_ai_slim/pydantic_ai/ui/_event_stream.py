@@ -823,7 +823,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 record_unloaded_tool_ui_visibilities(self._tool_ui_visibilities, event.part)
                 return event
             case ToolAvailabilityDeltaEvent():
-                # A `'private'` tool's name is no more the client's than its calls: neither its reveal nor its removal.
+                # A removal stays on the server; a reveal goes out without a `'private'` tool's name, which is no more
+                # the client's than its calls.
                 delta = client_tool_availability_delta(
                     event.part, self._tool_ui_visibilities, self.default_ui_visibility
                 )
