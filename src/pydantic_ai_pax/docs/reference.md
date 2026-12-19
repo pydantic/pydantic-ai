@@ -177,7 +177,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `GITHUB_COPILOT_CLIENT_ID` | Your own OAuth app for Copilot sign-in |
 | `GITHUB_COPILOT_INTEGRATION_ID` | The `Copilot-Integration-Id` Copilot requests carry, `vscode-chat` by default; see [Integration id](../../../docs/models/github-copilot.md#integration-id) |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where Claude Code and Codex sessions are read from for `/resume` |
-| `PYTHONWARNINGS` | `default` shows library warnings, which Pax hides |
+| `PYTHONWARNINGS` | `default` enables library warnings, which Pax hides by default (written to `pax.log` during interactive sessions, or stderr in `-p`) |
 
 ### Files
 
@@ -476,7 +476,8 @@ their initialization contributes to startup time.
 An enabled plugin whose module is not installed, such as a built-in saved by another
 Pax version, is skipped without a message; `/plugins list` shows why. Library
 warnings are hidden so they do not break up the display; pass `-W default` to
-Python or set `PYTHONWARNINGS=default` to see them. Log messages from Logfire and
+Python or set `PYTHONWARNINGS=default` to record them in `pax.log` during
+interactive sessions (or print them to stderr in `-p`). Log messages from Logfire and
 OpenTelemetry, such as export retries and timeouts, never print to the terminal
 either; logging handlers that a plugin configures still receive them.
 `/login` offers both Codex and GitHub Copilot without loading their integrations for

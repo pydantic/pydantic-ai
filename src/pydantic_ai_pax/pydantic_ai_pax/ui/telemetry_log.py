@@ -19,18 +19,14 @@ from contextlib import contextmanager
 from io import TextIOWrapper
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import TextIO
+from typing import Protocol, TextIO, runtime_checkable
 
 from rich.console import Console
-from rich.logging import RichHandler
 
 import pydantic_ai
 from pydantic_ai_pax.ui.rendering import theme
 
 _MAX_BYTES = 1_000_000
-_fastmcp_lock = threading.Lock()
-_fastmcp_depth = 0
-_fastmcp_saved: tuple[list[logging.Handler], bool] | None = None
 
 
 class _LogFile(RotatingFileHandler):
@@ -223,55 +219,85 @@ def _runtime_hooks() -> Generator[None]:
         threading.excepthook = previous_thread
 
 
+@runtime_checkable
+class _FastMCPDetacher(Protocol):
+    def detach_fastmcp(self) -> None: ...
+
+
 def _is_stderr_handler(handler: logging.Handler) -> bool:
     """Whether `handler` writes to stderr (such as FastMCP's default `RichHandler` or `StreamHandler`)."""
+    # Imported lazily here (only reached once `fastmcp` is loaded) so `rich.logging` stays off `app.py`'s startup path.
+    from rich.logging import RichHandler
+
     if isinstance(handler, RichHandler):
         return handler.console.stderr
+    # `logging.StreamHandler` is generic, so narrowing first makes `handler.stream` `Unknown` under strict Pyright.
     stream: object = getattr(handler, 'stream', None)
     return isinstance(handler, logging.StreamHandler) and stream in (sys.stderr, sys.__stderr__)
 
 
-def _detach_fastmcp_locked() -> None:
-    global _fastmcp_saved
-    if _fastmcp_saved is not None or 'FASTMCP_LOG_LEVEL' in os.environ or 'fastmcp' not in sys.modules:
-        return
-    logger = logging.getLogger('fastmcp')
-    if not logger.handlers or not all(_is_stderr_handler(handler) for handler in logger.handlers):
-        return
-    _fastmcp_saved = (list(logger.handlers), logger.propagate)
-    logger.handlers.clear()
-    logger.propagate = True
+class _FastMCPGuard(logging.Filter):
+    """Detaches FastMCP's stderr handlers while `runtime_log` is active, kept on the logger to survive `/reload`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._saved: tuple[list[logging.Handler], bool] | None = None
+
+    def detach_fastmcp(self) -> None:
+        with self._lock:
+            if (
+                self._closed
+                or self._saved is not None
+                or 'FASTMCP_LOG_LEVEL' in os.environ
+                or 'fastmcp' not in sys.modules
+            ):
+                return
+            logger = logging.getLogger('fastmcp')
+            if not logger.handlers or not all(_is_stderr_handler(handler) for handler in logger.handlers):
+                return
+            self._saved = (list(logger.handlers), logger.propagate)
+            logger.handlers.clear()
+            logger.propagate = True
+
+    def restore(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._saved is None:
+                return
+            handlers, propagate = self._saved
+            self._saved = None
+            logger = logging.getLogger('fastmcp')
+            logger.handlers[:0] = handlers
+            logger.propagate = propagate
 
 
 def detach_fastmcp_logger() -> None:
     """Detach `fastmcp`'s stderr handlers while an interactive `runtime_log` session is active.
 
     `pydantic_ai_pax.mcp.client` is imported lazily, so FastMCP may install its handlers after `runtime_log`
-    has already entered. Calling this on import keeps those handlers off the editor until `runtime_log` exits.
+    has already entered (including after `/reload`). Calling this on import attaches them to the active session
+    guard stored on the `fastmcp` logger so they stay off the editor until `runtime_log` exits.
     """
-    with _fastmcp_lock:
-        if _fastmcp_depth > 0:
-            _detach_fastmcp_locked()
+    for existing in list(logging.getLogger('fastmcp').filters):
+        if isinstance(existing, _FastMCPDetacher):
+            existing.detach_fastmcp()
+            return
 
 
 @contextmanager
 def _fastmcp_log() -> Generator[None]:
     """Detach FastMCP's stderr handlers for the duration of `runtime_log` and restore them on exit."""
-    global _fastmcp_depth, _fastmcp_saved
-    with _fastmcp_lock:
-        _fastmcp_depth += 1
-        _detach_fastmcp_locked()
+    logger = logging.getLogger('fastmcp')
+    guard = _FastMCPGuard()
+    logger.addFilter(guard)
+    detach_fastmcp_logger()
     try:
         yield
     finally:
-        with _fastmcp_lock:
-            _fastmcp_depth -= 1
-            if _fastmcp_depth == 0 and _fastmcp_saved is not None:
-                handlers, propagate = _fastmcp_saved
-                _fastmcp_saved = None
-                logger = logging.getLogger('fastmcp')
-                logger.handlers[:0] = handlers
-                logger.propagate = propagate
+        logger.removeFilter(guard)
+        guard.restore()
 
 
 @contextmanager

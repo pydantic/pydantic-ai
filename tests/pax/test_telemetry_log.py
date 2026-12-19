@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import importlib
 import io
 import logging
 import os
@@ -19,6 +20,7 @@ from rich.console import Console
 from rich.logging import RichHandler
 
 import pydantic_ai
+import pydantic_ai_pax.ui.telemetry_log as telemetry_log_module
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models.test import TestModel
@@ -547,3 +549,56 @@ def test_runtime_log_respects_fastmcp_env_absent_module_and_custom_handlers(
             assert fastmcp_logger.propagate is False
     finally:
         fastmcp_logger.handlers, fastmcp_logger.propagate = before
+
+
+def test_runtime_log_fastmcp_guard_survives_module_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reloading `ui.telemetry_log` (as `/reload` does) keeps the active FastMCP guard intact across lazy import and exit.
+
+    Local logging with no provider request, so not a VCR test.
+    """
+    monkeypatch.delenv('FASTMCP_LOG_LEVEL', raising=False)
+    fastmcp_logger = logging.getLogger('fastmcp')
+    before = (list(fastmcp_logger.handlers), fastmcp_logger.propagate, list(fastmcp_logger.filters))
+    unrelated_filter = logging.Filter()
+    stderr_handler = RichHandler(console=Console(stderr=True))
+    try:
+        fastmcp_logger.filters = [unrelated_filter]
+
+        # 1. Lazy FastMCP import after `/reload` while `runtime_log` is still open.
+        monkeypatch.delitem(sys.modules, 'fastmcp', raising=False)
+        fastmcp_logger.handlers = []
+        fastmcp_logger.propagate = False
+        with unconfigured_logging(), runtime_log(tmp_path / 'reload-lazy.log', console=Console(file=io.StringIO())):
+            importlib.reload(telemetry_log_module)
+            monkeypatch.setitem(sys.modules, 'fastmcp', sys.modules[__name__])
+            fastmcp_logger.handlers = [stderr_handler]
+            telemetry_log_module.detach_fastmcp_logger()
+            assert fastmcp_logger.handlers == []
+            assert fastmcp_logger.propagate is True
+        assert fastmcp_logger.handlers == [stderr_handler]
+        assert fastmcp_logger.propagate is False
+        assert fastmcp_logger.filters == [unrelated_filter]
+
+        # 2. Handlers detached before `/reload` are still restored on exit, and a later session still detaches.
+        with (
+            unconfigured_logging(),
+            telemetry_log_module.runtime_log(tmp_path / 'reload-active.log', console=Console(file=io.StringIO())),
+        ):
+            assert fastmcp_logger.handlers == []
+            assert fastmcp_logger.propagate is True
+            importlib.reload(telemetry_log_module)
+        assert fastmcp_logger.handlers == [stderr_handler]
+        assert fastmcp_logger.propagate is False
+        assert fastmcp_logger.filters == [unrelated_filter]
+
+        with (
+            unconfigured_logging(),
+            telemetry_log_module.runtime_log(tmp_path / 'after-reload.log', console=Console(file=io.StringIO())),
+        ):
+            assert fastmcp_logger.handlers == []
+            assert fastmcp_logger.propagate is True
+        assert fastmcp_logger.handlers == [stderr_handler]
+        assert fastmcp_logger.propagate is False
+        assert fastmcp_logger.filters == [unrelated_filter]
+    finally:
+        fastmcp_logger.handlers, fastmcp_logger.propagate, fastmcp_logger.filters = before
