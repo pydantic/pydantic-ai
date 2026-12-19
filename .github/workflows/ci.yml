@@ -1130,8 +1130,11 @@ jobs:
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
             # would compile our declared minimums from source on 3.15.
             if [[ "$python" != 3.15 ]]; then
+              lowest_versions_shards=2
+              # 3.14 runs three shards. `fetch` skips a run that has not uploaded all of them.
+              if [[ "$python" == 3.14 ]]; then lowest_versions_shards=3; fi
               baselines+=(--prefix "test-durations-$python-lowest-versions-"
-                --shards 2 --output "test-durations/$python-lowest-versions.json")
+                --shards "$lowest_versions_shards" --output "test-durations/$python-lowest-versions.json")
             fi
           done
           for leg in 3.11-durable-exec-locked 3.12-durable-exec-locked 3.12-durable-exec-lowest; do
@@ -1776,9 +1779,15 @@ jobs:
 
   # The harness declares minimum bounds for its own dependencies, so a `pydantic-ai-harness`-only
   # change still proves them here, running just `tests/harness` and `tests/pax`, in two shards like
-  # the full suite: as one shard, the 3.14 leg took a median 19.5 and up to 24 minutes of its 30.
+  # the full suite (three on 3.14, see below): as one shard, the 3.14 leg took a median 19.5 and up to
+  # 24 minutes of its 30.
+  # 3.14 runs three shards to the other versions' two: since the 2026-12-19 baseline refresh, its
+  # second shard repeatedly lost its runner at about 93% of the tests.
   test-lowest-versions:
-    name: test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/2)
+    name: >-
+      test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/${{
+        matrix.python-version == '3.14' && 3 || 2
+      }})
     needs: [classify, test-durations-baseline]
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
@@ -1793,6 +1802,10 @@ jobs:
         # No 3.15: our declared minimums (pydantic-core 2.41, numpy 2.3, tiktoken 0.12, ...) have no 3.15 wheels.
         python-version: ["3.11", "3.12", "3.13", "3.14"]
         shard: [1, 2]
+        # 3.14 runs a third shard; see the comment above the job.
+        include:
+          - python-version: "3.14"
+            shard: 3
         # A pull request runs only 3.14, the version that collects coverage (see the `test` job's
         # matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
@@ -1816,7 +1829,7 @@ jobs:
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-lowest-versions.json
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: 2
+      SPLITS: ${{ matrix.python-version == '3.14' && 3 || 2 }}
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1877,7 +1890,7 @@ jobs:
           name: test-durations-baseline
           path: ${{ runner.temp }}/test-durations-baseline
 
-      # `-n logical` (see note on the `test` job). Split into 2 shards by test module (see the
+      # `-n logical` (see note on the `test` job). Split into `SPLITS` shards by test module (see the
       # matching note in `test-all-extras` for why and how).
       # The durable-execution suites and harness `temporal` tests run in `test-durable-exec`
       # (its `lowest` leg covers this resolution), keeping their grouped xdist chains off this
