@@ -6468,13 +6468,16 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     itself would mislead the model or leak something.
     """
 
-    placement: Literal['before_prompt', 'after_prompt'] = 'before_prompt'
+    placement: Literal['before_prompt', 'append'] = 'before_prompt'
     """Where in its request the statement is recorded, when the request has a user prompt.
 
-    `'before_prompt'` records it after the request's instructions and right before the user's prompt, so the model
-    reads what's current before the question it answers. `'after_prompt'` records it after the prompt. A request without
-    a user prompt, such as one carrying tool results, gets it at its end either way. Where it's recorded is where it
-    stays in history, so either one leaves the prompt cache alone.
+    `'before_prompt'` records it right before the user's prompt, after the instructions and system prompt the request
+    opens with, so the model reads what's current before the question it answers. `'append'` records it at the end of
+    the request, after the prompt. The values are those of [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue]'s
+    `placement`, but a statement enqueued with `ctx.enqueue` is placed by this field, whatever `placement` it was
+    enqueued with: it's recorded with the request's other statements. A request without a user prompt, such as one
+    carrying tool results, gets it at its end either way. Where it's recorded is where it stays in history, so either
+    one leaves the prompt cache alone.
     """
 
     withdrawn: bool = False

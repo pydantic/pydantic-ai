@@ -544,7 +544,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         description: str | None = None,
         render: Callable[[Any], StructuredContent] | None = None,
         on_change: Literal['append', 'rewrite'] = 'append',
-        placement: Literal['before_prompt', 'after_prompt'] = 'before_prompt',
+        placement: Literal['before_prompt', 'append'] = 'before_prompt',
     ) -> StateDecorator[AgentDepsT]:
         """Decorator to register a function that generates the current value of a piece of state the model sees.
 

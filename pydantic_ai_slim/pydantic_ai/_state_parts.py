@@ -464,7 +464,7 @@ def placed(parts: Sequence[ModelRequestPart], statements: Sequence[ModelRequestP
     """`parts` with `statements` added where each one's `placement` puts it.
 
     A `'before_prompt'` statement goes right before the first `UserPromptPart`, after the instructions and system
-    prompts that open the request, and an `'after_prompt'` one at the end. Without a user prompt, as in a request that
+    prompts that open the request, and an `'append'` one at the end. Without a user prompt, as in a request that
     carries tool results, every statement goes at the end, in order.
     """
     prompt_at = next((i for i, part in enumerate(parts) if isinstance(part, UserPromptPart)), None)

@@ -358,7 +358,7 @@ def stated(
     id: str | None = None,
     description: str | None = None,
     defer_loading: bool = False,
-    placement: Literal['before_prompt', 'after_prompt'] = 'before_prompt',
+    placement: Literal['before_prompt', 'append'] = 'before_prompt',
 ) -> Capability[Any]:
     """A `Capability` stating what `value` returns under `key`, registered with `@capability.state`."""
     capability = Capability[Any](id=id, description=description, defer_loading=defer_loading)
@@ -3947,7 +3947,7 @@ async def test_operator_state_changed_mid_run_goes_in_the_request_with_the_tool_
     ]
 
 
-async def test_state_goes_before_the_users_prompt_by_default_and_after_it_with_after_prompt():
+async def test_state_goes_before_the_users_prompt_by_default_and_after_it_with_append():
     """`placement` decides where a statement goes in a request with a user prompt.
 
     `@agent.state` and `@capability.state` take it, and `get_state()` carries it on the `StatePart` it returns. A request without a user prompt,
@@ -3958,7 +3958,7 @@ async def test_state_goes_before_the_users_prompt_by_default_and_after_it_with_a
     @dataclass
     class Page(AbstractCapability[Deps]):
         def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any]:
-            return {'page': StatePart(content=ctx.deps.state['page'], placement='after_prompt', source=UserSource())}
+            return {'page': StatePart(content=ctx.deps.state['page'], placement='append', source=UserSource())}
 
     received = Received()
     agent = Agent(
@@ -3966,7 +3966,7 @@ async def test_state_goes_before_the_users_prompt_by_default_and_after_it_with_a
         deps_type=Deps,
         capabilities=[
             Page(id='page'),
-            stated('step', lambda ctx: ctx.deps.state['step'], authority='user', id='steps', placement='after_prompt'),
+            stated('step', lambda ctx: ctx.deps.state['step'], authority='user', id='steps', placement='append'),
         ],
     )
 
@@ -3974,7 +3974,7 @@ async def test_state_goes_before_the_users_prompt_by_default_and_after_it_with_a
     def cart(ctx: RunContext[Deps]) -> Any:
         return ctx.deps.state['cart']
 
-    @agent.state(authority='user', placement='after_prompt')
+    @agent.state(authority='user', placement='append')
     def mode(ctx: RunContext[Deps]) -> Any:
         return ctx.deps.state['mode']
 
@@ -3991,10 +3991,33 @@ async def test_state_goes_before_the_users_prompt_by_default_and_after_it_with_a
         assert sorted(names[prompt_at + 1 :]) == ['mode', 'page', 'step']
     assert {(part.key, part.placement) for part in records(second.all_messages())} == {
         ('cart', 'before_prompt'),
-        ('mode', 'after_prompt'),
-        ('page', 'after_prompt'),
-        ('step', 'after_prompt'),
+        ('mode', 'append'),
+        ('page', 'append'),
+        ('step', 'append'),
     }
+
+
+async def test_an_enqueued_state_part_is_placed_by_its_own_placement_not_the_enqueue_argument():
+    """A `StatePart` enqueued from a hook is recorded with the request's statements, where its `placement` puts it."""
+
+    @dataclass
+    class Enqueues(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.enqueue(StatePart(key='first', content='a', source=UserSource()))
+            ctx.enqueue(
+                StatePart(key='later', content='b', placement='append', source=UserSource()), placement='before_prompt'
+            )
+            return request_context
+
+    received = Received()
+    result = await Agent(recording_model(received), capabilities=[Enqueues(id='enqueues')]).run('One')
+
+    request = result.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    names = [part.key if isinstance(part, StatePart) else type(part).__name__ for part in request.parts]
+    assert names == ['first', 'UserPromptPart', 'later']
 
 
 @pytest.mark.parametrize('authority', ['user', 'operator'])

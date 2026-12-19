@@ -1559,6 +1559,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
                     system prompts keep `'append'`, since a model with sealed system blocks reads a
                     request's own system prompts after the user's words, and so does plain user content,
                     which ahead of the user's prompt would read as the user speaking.
+                A [`StatePart`][pydantic_ai.messages.StatePart] isn't placed by this argument: it's recorded with
+                the request's other statements, where its own
+                [`placement`][pydantic_ai.messages.StatePart.placement] puts it, which takes the same values
+                and defaults to `'before_prompt'`.
 
         Returns:
             The `enqueue_id` of the queued message, echoed on the

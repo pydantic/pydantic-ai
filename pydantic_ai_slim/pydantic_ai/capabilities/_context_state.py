@@ -90,7 +90,7 @@ class ContextState(AbstractCapability[AgentDepsT]):
     on_change: Literal['append', 'rewrite'] = 'append'
     """How the history keeps a changed value: see [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change]."""
 
-    placement: Literal['before_prompt', 'after_prompt'] = 'before_prompt'
+    placement: Literal['before_prompt', 'append'] = 'before_prompt'
     """Where in its request a statement is recorded: see [`StatePart.placement`][pydantic_ai.messages.StatePart.placement]."""
 
     def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | Awaitable[Mapping[str, Any]]:
@@ -177,7 +177,7 @@ def add_state_function(
     description: str | None,
     render: Callable[[Any], StructuredContent] | None,
     on_change: Literal['append', 'rewrite'],
-    placement: Literal['before_prompt', 'after_prompt'],
+    placement: Literal['before_prompt', 'append'],
 ) -> None:
     """Add the state capability that `@agent.state` or `@capability.state` builds from `func` to `states`.
 
