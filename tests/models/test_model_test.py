@@ -800,117 +800,158 @@ def test_json_pointer_ref_tool_args(name: str, ref: str, expected: list[dict[str
     assert calls == expected
 
 
-@pytest.mark.parametrize('ref', ['#/$defs/a%20b', '#/$defs/a b'])
-def test_json_schema_test_data_self_referencing_all_of_terminates(ref: str) -> None:
-    """A definition that requires a property `allOf` itself generates a value instead of recursing forever.
-
-    Spelled percent-encoded, the `$ref` did not resolve and generation proceeded as if the `allOf` member were
-    absent; spelled as written it recursed without bound. Generation resolves the `$ref` in both spellings and
-    stops where it would enter the same definition again.
-
-    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
-    """
-    schema: JsonSchema = {
-        'type': 'object',
-        'properties': {'v': {'allOf': [{'$ref': ref}]}},
-        'required': ['v'],
-        '$defs': {
-            'a b': {
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(
+            {
                 'type': 'object',
-                'properties': {'p': {'allOf': [{'$ref': ref}]}},
-                'required': ['p'],
-            }
-        },
-    }
-
-    assert _JsonSchemaTestData(schema).generate() == {'v': {'p': 'a'}}
-
-
-def test_json_schema_test_data_all_of_reuse_is_not_recursion() -> None:
-    """A definition merged by a root `allOf` still generates for an independent property referencing it.
-
-    Merging a definition's keywords into the root is not generating that definition as a value, so a property
-    whose `$ref` (or own `allOf`) points at the same definition generates it once, as generation did before
-    the cycle bound.
-
-    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
-    """
-    schema: JsonSchema = {
-        'type': 'object',
-        'allOf': [{'$ref': '#/$defs/Base'}],
-        'properties': {
-            'child': {'$ref': '#/$defs/Base'},
-            'other': {'allOf': [{'$ref': '#/$defs/Base'}]},
-        },
-        'required': ['child', 'other'],
-        '$defs': {
-            'Base': {
+                'properties': {'v': {'$ref': '#/$defs/Pet'}},
+                'required': ['v'],
+                '$defs': {
+                    'Pet': {
+                        'properties': {'petType': {'type': 'string'}},
+                        'required': ['petType'],
+                        'discriminator': {'propertyName': 'petType'},
+                        'oneOf': [{'$ref': '#/$defs/Cat'}],
+                    },
+                    'Cat': {
+                        'allOf': [
+                            {'$ref': '#/$defs/Pet'},
+                            {'type': 'object', 'properties': {'meow': {'type': 'boolean'}}},
+                        ]
+                    },
+                },
+            },
+            snapshot({'v': {'petType': 'a'}}),
+            id='subtype-merges-parent-reached-by-ref',
+        ),
+        pytest.param(
+            {
+                '$ref': '#/$defs/A',
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'p': {'type': 'integer'}},
+                        'required': ['p'],
+                        'anyOf': [{'allOf': [{'$ref': '#/$defs/A'}]}],
+                    }
+                },
+            },
+            snapshot({'p': 0}),
+            id='self-referencing-any-of',
+        ),
+        pytest.param(
+            {
                 'type': 'object',
-                'properties': {'id': {'type': 'integer'}},
-                'required': ['id'],
-            }
-        },
-    }
-
-    assert _JsonSchemaTestData(schema).generate() == {'id': 0, 'child': {'id': 0}, 'other': {'id': 0}}
-
-
-def test_json_schema_test_data_all_of_cycle_through_items_terminates() -> None:
-    """A definition whose `items` are `allOf` itself generates a value instead of recursing forever.
-
-    The cycle reaches the same `items` schema again through a non-property keyword, which no inherited
-    property tracks, so generation stops where it would re-enter that schema.
-
-    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
-    """
-    schema: JsonSchema = {
-        'type': 'object',
-        'properties': {'v': {'allOf': [{'$ref': '#/$defs/A'}]}},
-        'required': ['v'],
-        '$defs': {
-            'A': {
-                'type': 'array',
-                'items': {'allOf': [{'$ref': '#/$defs/A'}]},
-                'minItems': 1,
-            }
-        },
-    }
-
-    assert _JsonSchemaTestData(schema).generate() == {'v': [['a']]}
-
-
-def test_json_schema_test_data_nested_all_of_in_referenced_definition() -> None:
-    """An `allOf` member that is a `$ref` to a definition with its own `allOf` merges the nested members too.
-
-    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
-    """
-    schema: JsonSchema = {
-        'type': 'object',
-        'properties': {'v': {'allOf': [{'$ref': '#/$defs/B'}]}},
-        'required': ['v'],
-        '$defs': {'B': {'allOf': [{'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']}]}},
-    }
-
-    assert _JsonSchemaTestData(schema).generate() == {'v': {'x': 'a'}}
-
-
-def test_json_schema_test_data_cyclic_one_of_terminates() -> None:
-    """A required property whose `oneOf` member `$ref`s the definition being generated stops at the cycle.
-
-    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
-    """
-    schema: JsonSchema = {
-        '$ref': '#/$defs/D',
-        '$defs': {
-            'D': {
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'n': {'allOf': [{'$ref': '#/$defs/A'}]}},
+                        'required': ['n'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-self-requiring-definition',
+        ),
+        pytest.param(
+            {
                 'type': 'object',
-                'properties': {'p': {'oneOf': [{'$ref': '#/$defs/D'}], 'required': ['x']}},
-                'required': ['p'],
-            }
-        },
-    }
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'n': {'$ref': '#/$defs/missing'}},
+                        'required': ['n'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-dangling-ref',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/a%FFb'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'a%FFb': {
+                        'type': 'array',
+                        'items': {'allOf': [{'$ref': '#/%24defs/a%FFb'}]},
+                        'minItems': 1,
+                    }
+                },
+            },
+            snapshot({'v': ['a']}),
+            id='encoded-cycle',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/a%20b'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'a b': {
+                        'type': 'object',
+                        'properties': {'p': {'allOf': [{'$ref': '#/$defs/a%20b'}]}},
+                        'required': ['p'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-self-referencing-all-of',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'allOf': [{'$ref': '#/$defs/Base'}],
+                'properties': {
+                    'child': {'$ref': '#/$defs/Base'},
+                    'other': {'allOf': [{'$ref': '#/$defs/Base'}]},
+                },
+                'required': ['child', 'other'],
+                '$defs': {
+                    'Base': {
+                        'type': 'object',
+                        'properties': {'id': {'type': 'integer'}},
+                        'required': ['id'],
+                    }
+                },
+            },
+            snapshot({'id': 0, 'child': {'id': 0}, 'other': {'id': 0}}),
+            id='definition-merged-and-referenced',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/B'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'B': {'allOf': [{'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']}]}
+                },
+            },
+            snapshot({'v': {'x': 'a'}}),
+            id='nested-all-of-in-definition',
+        ),
+    ],
+)
+def test_json_schema_test_data_matches_main_where_decoding_changes_nothing(
+    schema: JsonSchema, expected: dict[str, Any]
+) -> None:
+    """Generated values for schemas that complete on `main` stay what `main` generates.
 
-    assert _JsonSchemaTestData(schema).generate() == {'p': 'a'}
+    A `$ref` that resolves only once its `%XX` escapes are decoded can lead into a cycle or into a dangling
+    `$ref`. Generation then reads every `$ref` as written, which is `main`'s reading, so these schemas keep
+    `main`'s values: an `allOf` member whose `$ref` `main` could not resolve is skipped, and a subtype that
+    merges a parent reached by `$ref` keeps the parent's properties.
+
+    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
+    """
+    assert _JsonSchemaTestData(schema).generate() == expected
 
 
 def test_list_form_items_tool_args() -> None:

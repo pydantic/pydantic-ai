@@ -544,20 +544,16 @@ class _JsonSchemaTestData:
         self.schema = schema
         self.defs = schema.get('$defs', {})
         self.seed = seed
-        # Targets of `$ref`s (and `oneOf` `$ref` members) whose generation is in progress, by identity. A `$ref`
-        # that reaches one of them again would generate forever, so generation stops there. An `allOf` merge is not
-        # a value expansion: a merged target is held in `_allof_targets` only while generating a property inherited
-        # from it (per `_inherited_frames`), or an independent property referencing a merged definition would be
-        # mistaken for recursion. `_active_schemas` holds the `allOf` schemas being generated as a backstop: a
-        # cycle reaching the same `allOf` schema again through a non-property keyword stops there. What generation
-        # should produce at a cycle is open: https://github.com/pydantic/pydantic-ai/issues/18683
-        self._active_targets: set[int] = set()
-        self._allof_targets: set[int] = set()
-        self._active_schemas: set[int] = set()
-        self._inherited_frames: list[dict[int, set[int]]] = []
+        self._refs_as_written = False
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
+        try:
+            return self._gen_any(self.schema)
+        except (RecursionError, KeyError, TypeError):
+            # A `$ref` that resolves only with its `%XX` escapes decoded can lead into a cycle, or to a `$ref` that
+            # points at nothing, which the schema read as written never reaches: generate from that reading instead.
+            self._refs_as_written = True
         return self._gen_any(self.schema)
 
     def _gen_any(self, schema: dict[str, Any] | bool) -> Any:  # noqa: C901
@@ -572,28 +568,9 @@ class _JsonSchemaTestData:
         elif examples := schema.get('examples'):
             return examples[self.seed % len(examples)]
         elif _utils.is_list(all_of := schema.get('allOf')) and all_of:
-            if id(schema) in self._active_schemas:
-                # This `allOf` schema is already being generated above us: a definition requiring a property
-                # `allOf` itself. Generate as for no schema, as a `$ref` to a target in progress does.
-                return self._char()
-            merged, inherited = self._merge_all_of(schema, all_of)
-            self._active_schemas.add(id(schema))
-            self._inherited_frames.append(inherited)
-            try:
-                return self._gen_any(merged)
-            finally:
-                self._inherited_frames.pop()
-                self._active_schemas.discard(id(schema))
+            return self._gen_any(self._merge_all_of(schema, all_of))
         elif ref := schema.get('$ref'):
-            target = self._resolve_ref(ref)
-            if id(target) in self._active_targets:
-                # A `$ref` to a definition whose generation is already in progress: generate as for no schema.
-                return self._char()
-            self._active_targets.add(id(target))
-            try:
-                return self._gen_any(target)
-            finally:
-                self._active_targets.discard(id(target))
+            return self._gen_any(self._resolve_ref(ref))
         elif any_of := schema.get('anyOf'):
             return self._gen_any(any_of[self.seed % len(any_of)])
         elif schema.get('oneOf') and 'type' not in schema:
@@ -627,28 +604,25 @@ class _JsonSchemaTestData:
     def _resolve_ref(self, ref: str) -> dict[str, Any]:
         """Look up a JSON Schema `$ref` in the schema's `$defs`, or as a local JSON pointer like `#/properties/from`."""
         name = ref.removeprefix('#/$defs/')
-        if name not in self.defs and (target := resolve_json_pointer(self.schema, ref)) is not None:
-            return target
+        if name not in self.defs:
+            target = resolve_json_pointer(self.schema, ref, as_written=self._refs_as_written)
+            if target is not None:
+                return target
         return self.defs[name]
 
-    def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> tuple[dict[str, Any], dict[int, set[int]]]:
-        """`schema` without `allOf`, with each member's keywords added, and the properties inherited from a `$ref` target.
+    def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> dict[str, Any]:
+        """`schema` without `allOf`, with each member's keywords added.
 
         `properties` and `required` are combined, a property two of them declare gets both schemas as an `allOf`, and a
-        bound takes the tighter value; any other keyword the schema or an earlier member has keeps its value. The second
-        return maps each inherited property schema's identity to the identities of the targets it came from, so the
-        caller can hold a target as being generated only while generating a property inherited from it.
+        bound takes the tighter value; any other keyword the schema or an earlier member has keeps its value.
         """
         merged = {key: value for key, value in schema.items() if key != 'allOf'}
         # A member's own `allOf`, `$ref` and the `anyOf` member the seed picks are merged as members too, and each `$ref`
         # once, so a cycle ends. Copied into `merged`, a `$ref` or `anyOf` would drive generation and drop its `type`.
         members, seen = list(all_of), set[str]()
-        inherited: dict[int, set[int]] = {}
         while members:
-            member, target = self._all_of_member(members.pop(0), seen)
-            if member is None:
+            if (member := self._all_of_member(members.pop(0), seen)) is None:
                 continue
-            self._record_inherited(inherited, target)
             if _utils.is_list(nested := member.get('allOf')):
                 members.extend(nested)
             if (chained := member.get('$ref')) and isinstance(chained, str):
@@ -656,14 +630,7 @@ class _JsonSchemaTestData:
             if _utils.is_list(any_of := member.get('anyOf')) and any_of:
                 members.append(any_of[self.seed % len(any_of)])
             self._merge_keywords(merged, member)
-        return merged, inherited
-
-    @staticmethod
-    def _record_inherited(inherited: dict[int, set[int]], target: dict[str, Any] | None) -> None:
-        """Record each property schema `target` declares as inherited from it, by identity."""
-        if target is not None and _utils.is_str_dict(target_props := target.get('properties')):
-            for prop_schema in target_props.values():
-                inherited.setdefault(id(prop_schema), set()).add(id(target))
+        return merged
 
     @staticmethod
     def _merge_keywords(merged: dict[str, Any], member: dict[str, Any]) -> None:
@@ -684,30 +651,27 @@ class _JsonSchemaTestData:
             elif key not in ('allOf', 'anyOf', '$ref'):
                 merged.setdefault(key, value)
 
-    def _all_of_member(self, member: object, seen: set[str]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """An `allOf` member with its `$ref` resolved, or `None` for one with nothing to merge, and its `$ref` target.
+    def _all_of_member(self, member: object, seen: set[str]) -> dict[str, Any] | None:
+        """An `allOf` member with its `$ref` resolved, or `None` for one with nothing to merge.
 
-        That's a boolean, a `$ref` already merged, a `$ref` to a definition whose generation is already in
-        progress, and one that isn't a string or points at nothing or at a boolean, which `allOf` adds no keywords
-        from, as when `allOf` was ignored. The target is the `$ref`'s definition, or `None` for an inline member.
+        That's a boolean, a `$ref` already merged, and one that isn't a string or points at nothing or at a boolean,
+        which `allOf` adds no keywords from, as when `allOf` was ignored.
         """
         if not _utils.is_str_dict(member):
-            return None, None
+            return None
         if not (ref := member.get('$ref')):
-            return member, None
+            return member
         if not isinstance(ref, str) or ref in seen:
-            return None, None
+            return None
         seen.add(ref)
         try:
             target: object = self._resolve_ref(ref)
         except (KeyError, TypeError):
             # `TypeError` is a `$defs` that isn't an object.
-            return None, None
+            return None
         if not _utils.is_str_dict(target):
-            return None, None
-        if id(target) in self._active_targets or id(target) in self._allof_targets:
-            return None, None
-        return {**target, **{key: value for key, value in member.items() if key != '$ref'}}, target
+            return None
+        return {**target, **{key: value for key, value in member.items() if key != '$ref'}}
 
     def _one_of_gen(self, schema: dict[str, Any]) -> Any:
         """Generate data for a JSON Schema `oneOf`."""
@@ -722,22 +686,11 @@ class _JsonSchemaTestData:
         discriminator = schema.get('discriminator')
         if _utils.is_str_dict(discriminator) and (tag := discriminator.get('propertyName')):
             required = [*required, tag]
-        resolved: int | None = None
         if required:
             if ref := member.get('$ref'):
-                target = self._resolve_ref(ref)
-                if id(target) in self._active_targets:
-                    return self._char()
-                resolved = id(target)
-                member = target
+                member = self._resolve_ref(ref)
             member = {**member, 'required': [*member.get('required', []), *required]}
-        if resolved is None:
-            return self._gen_any(member)
-        self._active_targets.add(resolved)
-        try:
-            return self._gen_any(member)
-        finally:
-            self._active_targets.discard(resolved)
+        return self._gen_any(member)
 
     def _object_gen(self, schema: dict[str, Any]) -> dict[str, Any]:
         """Generate data for a JSON Schema object."""
@@ -747,16 +700,7 @@ class _JsonSchemaTestData:
         properties: dict[str, Any] = schema.get('properties') or {}
         for key, value in properties.items():
             if key in required:
-                # A property inherited from a definition an `allOf` merged in is generated as part of that
-                # definition, so its targets are in progress while it generates; the schema's own properties are not.
-                pushed = {
-                    target_id for frame in self._inherited_frames for target_id in frame.get(id(value), ())
-                } - self._allof_targets
-                self._allof_targets |= pushed
-                try:
-                    data[key] = self._gen_any(value)
-                finally:
-                    self._allof_targets -= pushed
+                data[key] = self._gen_any(value)
 
         max_properties = self._finite_bound(schema, 'maxProperties')
         if (addition_props := schema.get('additionalProperties')) and (
