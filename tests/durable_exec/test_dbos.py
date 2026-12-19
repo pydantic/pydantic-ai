@@ -1241,6 +1241,7 @@ async def test_dbos_refuses_a_call_to_a_withdrawn_still_defined_tool_behind_a_pa
         )
 
 
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_dbos_refuses_a_call_to_a_withdrawn_still_defined_tool_outside_a_workflow(
     allow_model_requests: None, dbos: DBOS
 ) -> None:

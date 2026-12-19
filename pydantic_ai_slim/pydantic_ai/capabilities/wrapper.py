@@ -469,6 +469,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             and self.wrapped._wrapper_toolset_only_relocates_tools
         )
 
+    @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        # A wrapper capability, like `prefix_tools()`, stands in for the capability it wraps in the run's tree.
+        return self.wrapped._moves_tools_behind_its_own
+
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # Every hook here delegates to `wrapped`, which the session asks for itself.
         return self._realtime_uncalled_hooks_overriding(WrapperCapability)
