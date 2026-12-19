@@ -2623,11 +2623,11 @@ def _named_guard(prompt: str) -> GuardrailResult:
     return GuardrailResult.allow()
 
 
-class _EnqueueBeforeFirstRequest(AbstractCapability[Any]):
+class _EnqueueBeforeFirstRequest(AbstractCapability[None]):
     """Queues a user message from its `before_model_request` hook, which runs once: the guard blocks the request."""
 
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         ctx.enqueue('FORBIDDEN: queued while the request was prepared')
         return request_context
@@ -3252,10 +3252,10 @@ class TestInputGuardrailEnteringParts:
             calls += 1  # pragma: no cover
             return ModelResponse(parts=[TextPart('sent')])  # pragma: no cover
 
-        guardrail = InputGuardrail[Any](guard=guard)
+        guardrail = InputGuardrail[None](guard=guard)
         enqueuer = _EnqueueBeforeFirstRequest()
         capabilities = [enqueuer, guardrail] if enqueuer_first else [guardrail, enqueuer]
-        agent = Agent(FunctionModel(respond), capabilities=capabilities)
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=capabilities)
 
         result = await agent.run('hello')
 
@@ -3274,10 +3274,10 @@ class TestInputGuardrailEnteringParts:
             sent.append(repr(messages))
             return ModelResponse(parts=[TextPart('sent')])
 
-        guardrail = InputGuardrail[Any](guard=guard)
+        guardrail = InputGuardrail[None](guard=guard)
         enqueuer = _InnermostEnqueuer()
         capabilities = [enqueuer, guardrail] if enqueuer_first else [guardrail, enqueuer]
-        agent = Agent(FunctionModel(respond), capabilities=capabilities)
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=capabilities)
 
         result = await agent.run('hello')
 
