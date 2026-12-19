@@ -475,6 +475,14 @@ def test_a_rejected_call_no_validation_hook_changed_gives_the_models_own_json():
     assert trace.masked_rejected_arguments(call) == call.args_as_json_str()
 
 
+def test_a_rejected_call_without_validation_hooks_gives_the_models_own_json():
+    trace = ToolArgsTrace(validation_hooks=False)
+
+    call = ToolCallPart('tool', '{"url":  "u"}')
+
+    assert trace.masked_rejected_arguments(call) == call.args_as_json_str()
+
+
 def test_a_rejected_call_whose_arguments_are_not_json_and_were_changed_marks_the_whole_attribute():
     trace = ToolArgsTrace(validation_hooks=True)
     trace.raw_validated({'url': 'x'})
