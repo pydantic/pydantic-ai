@@ -1,5 +1,6 @@
 """Actionable terminal messages without changing exceptions delivered to plugins."""
 
+import re
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -42,16 +43,42 @@ def _connection_message(*, error: 'ModelConnectionError', chain: list[BaseExcept
     return f'{message} ({detail})'
 
 
+# Core's missing-key advice is for code, such as `OpenAIProvider(api_key=...)`; in Pax a key is saved with `/keys`.
+# Providers word it alike whether or not they add core's hint about the keyless test model.
+_MISSING_KEY = re.compile(r'Set the `(\w+)` environment variable or pass it via `\w+\([^`]*api_key=\.\.\.\)`')
+
+
+def _advice(chain: list[BaseException]) -> str | None:
+    """Pax's own advice for the first error in `chain` it has advice for, or `None`."""
+    from pydantic_ai.exceptions import ModelRateLimitError, UserError
+    from pydantic_ai.providers.openai_codex import CredentialsRefreshError
+    from pydantic_ai_pax.models.retry_after import retry_after_message
+
+    for current in chain:
+        if isinstance(current, UserError) and (found := _MISSING_KEY.search(str(current))):
+            return (
+                f'No API key for this model. Save one with /keys or set `{found[1]}`, or use /login or /model add '
+                'for another provider.'
+            )
+        if isinstance(current, ModelRateLimitError) and (veto := retry_after_message(error=current)) is not None:
+            return veto
+        if isinstance(current, CredentialsRefreshError):
+            return (
+                # The error does not say which account failed, so point to every way back in.
+                'Could not refresh your Codex login. Sign in again with /login openai-codex, or press Enter on '
+                'the account in /accounts, then retry your message.'
+            )
+    return None
+
+
 def error_message(error: BaseException) -> str:
     """Explain Codex refresh failures and Pax's rate-limit veto, including wrapped errors.
 
     A fallback chain or `PROVIDER@*` that failed on every model lists why each one failed, in order. A connection
     error names its model, transport phase and innermost transport cause.
     """
-    from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError, ModelRateLimitError
+    from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError
     from pydantic_ai.models._transport_errors import redact_echoed_header_value
-    from pydantic_ai.providers.openai_codex import CredentialsRefreshError
-    from pydantic_ai_pax.models.retry_after import retry_after_message
 
     if isinstance(error, BaseExceptionGroup):
         group = cast('BaseExceptionGroup[BaseException]', error)
@@ -66,15 +93,14 @@ def error_message(error: BaseException) -> str:
         seen.add(id(current))
         chain.append(current)
         current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
-    for current in chain:
-        if isinstance(current, ModelRateLimitError) and (veto := retry_after_message(error=current)) is not None:
-            return veto
-        if isinstance(current, CredentialsRefreshError):
-            return (
-                # The error does not say which account failed, so point to every way back in.
-                'Could not refresh your Codex login. Sign in again with /login openai-codex, or press Enter on '
-                'the account in /accounts, then retry your message.'
-            )
+    if (advice := _advice(chain)) is not None:
+        return advice
     if isinstance(error, ModelConnectionError) and not isinstance(error, ModelHTTPError):
         return _connection_message(error=error, chain=chain)
-    return redact_echoed_header_value(str(error))
+    message = str(error)
+    if isinstance(error, ModelHTTPError) and isinstance(error.body, str):
+        # A raw text body is often a gateway's whole HTML page; a parsed JSON body holds the provider's message.
+        # Redacted whole first: shortening can cut the closing quote an echoed header value is matched by.
+        body = _shorten(redact_echoed_header_value(error.body))
+        message = message.replace(f'body: {error.body}', f'body: {body}', 1)
+    return redact_echoed_header_value(message)

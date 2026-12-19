@@ -28,10 +28,13 @@ from pydantic_ai.exceptions import (
     ModelRateLimitError,
     ModelTimeoutError,
     TransportPhase,
+    UserError,
 )
 from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.gateway import gateway_provider
+from pydantic_ai.providers.groq import GroqProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openai_codex import CredentialsPersistenceError, CredentialsRefreshError
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
@@ -111,6 +114,62 @@ async def test_provider_error_message(
     saved = await SqliteSessionStore(database=tmp_path / 'sessions.db').listing()
     assert len(saved) == 1
     assert saved[0].outcome == 'failed'
+
+
+@pytest.mark.parametrize('mode', ['interactive', 'headless'])
+async def test_missing_api_key_points_at_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    class NoKey(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            # Core's own error, so a change to its wording fails here rather than reaching users unnoticed.
+            OpenAIProvider()
+            raise AssertionError('OpenAIProvider() should raise without OPENAI_API_KEY')  # pragma: no cover
+
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[NoKey()])
+    store = SettingsStore(tmp_path / 'config.db')
+    if mode == 'headless':
+        monkeypatch.setattr(headless, 'create_agent', lambda: agent)
+        monkeypatch.setattr(headless, 'STOCK_PLUGINS', ())
+        settings = Settings(model='test')
+        assert await headless.run_headless(text='hi', settings=settings, store=store, project=ProjectSettings()) == 1
+        output = capsys.readouterr().err
+    else:
+        inputs(monkeypatch, ['hi', '/exit'])
+        stream = io.StringIO()
+        await chat(agent, deps=None, store=store, console=Console(file=stream, width=200))
+        output = stream.getvalue()
+    output = ' '.join(output.split())
+    assert (
+        'No API key for this model. Save one with /keys or set `OPENAI_API_KEY`, or use /login or /model add for '
+        'another provider.'
+    ) in output
+    assert "Agent('test')" not in output and 'OpenAIProvider(api_key=' not in output
+
+
+def test_missing_key_advice_for_providers_without_core_hint_and_other_user_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Groq, Mistral, DeepSeek and others raise a plain `UserError` in the same words, without core's test-model hint.
+    # The errors come from the providers themselves, so a change to their wording fails here.
+    for name in ('GROQ_API_KEY', 'PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY'):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(UserError) as groq:
+        GroqProvider()
+    assert error_message(groq.value) == (
+        'No API key for this model. Save one with /keys or set `GROQ_API_KEY`, or use /login or /model add for '
+        'another provider.'
+    )
+    with pytest.raises(UserError) as gateway:
+        gateway_provider('openai')
+    assert error_message(gateway.value) == (
+        'No API key for this model. Save one with /keys or set `PYDANTIC_AI_GATEWAY_API_KEY`, or use /login or '
+        '/model add for another provider.'
+    )
+    assert error_message(UserError('Unknown model: nope')) == 'Unknown model: nope'
 
 
 def connection_error(
@@ -347,3 +406,22 @@ def test_connection_error_renders_a_rejected_header_value_once_and_redacted(
 def test_group_message_redacts_a_rejected_header_value() -> None:
     group = ExceptionGroup(f'failed: {ECHO}', [ValueError('x')])
     assert error_message(group).splitlines()[0] == f'failed: {REDACTED} (1 sub-exception)'
+
+
+def test_http_error_shortens_a_raw_text_body_but_keeps_a_parsed_one() -> None:
+    page = '<html><body>' + '<div>Bad gateway</div>' * 500 + '</body></html>'
+    rendered = error_message(ModelHTTPError(502, 'gpt-x', body=page))
+    assert rendered.startswith('status_code: 502, model_name: gpt-x, body: <html><body><div>Bad gateway</div>')
+    assert rendered.endswith('...')
+    assert len(rendered) == len('status_code: 502, model_name: gpt-x, body: ') + 200
+    parsed = {
+        'error': {'type': 'invalid_request_error', 'message': 'messages.1: ' + 'tool_use ids must be unique. ' * 10}
+    }
+    assert (
+        error_message(ModelHTTPError(400, 'gpt-x', body=parsed))
+        == f'status_code: 400, model_name: gpt-x, body: {parsed}'
+    )
+    # Redacted before it is shortened, which would cut the closing quote the redaction matches.
+    echoed = f"Illegal header value b'Bearer SI_SECRET_TOKEN_{'A' * 400}'"
+    rendered = error_message(ModelHTTPError(400, 'gpt-x', body=echoed))
+    assert rendered == "status_code: 400, model_name: gpt-x, body: Illegal header value '[redacted]'"

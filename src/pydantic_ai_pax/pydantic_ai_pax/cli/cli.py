@@ -192,7 +192,6 @@ def _prune_sessions(arguments: list[str], *, settings: Path | None) -> None:
     from datetime import UTC, datetime, timedelta
 
     from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
-    from pydantic_ai_pax.config.settings_store import SettingsStore
 
     parser = argparse.ArgumentParser(
         prog='pax sessions prune',
@@ -203,10 +202,29 @@ def _prune_sessions(arguments: list[str], *, settings: Path | None) -> None:
     parser.add_argument('--older-than', metavar='DAYS', type=_days, required=True)
     parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
     args = parser.parse_args(arguments)
-    store = SqliteSessionStore(database=SettingsStore(args.database).path.with_name('sessions.db'))
-    pruned = asyncio.run(store.prune_runs(finished_before=datetime.now(UTC) - timedelta(days=args.older_than)))
+    database = _sessions_database(parser, args.database)
+    before = datetime.now(UTC) - timedelta(days=args.older_than)
+    pruned = (
+        asyncio.run(SqliteSessionStore(database=database).prune_runs(finished_before=before))
+        if database.exists()
+        else 0
+    )
     runs = 'run' if pruned == 1 else 'runs'
     print(f'Deleted the step data of {pruned} finished {runs}. Run `VACUUM` with every Pax closed to shrink the file.')
+
+
+def _sessions_database(parser: argparse.ArgumentParser, settings: Path | None) -> Path:
+    """`sessions.db` beside the `settings` database, without creating either.
+
+    A `--database` with neither settings nor sessions there is most likely a typo, so it is an error rather than
+    nothing to do.
+    """
+    from pydantic_ai_pax.paths import config_dir
+
+    database = (settings or config_dir() / 'config.db').with_name('sessions.db')
+    if settings is not None and not settings.exists() and not database.exists():
+        parser.error(f'no Pax settings or sessions at {settings}; --database names the config.db Pax uses')
+    return database
 
 
 def _days(value: str) -> int:
@@ -223,7 +241,6 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
     import sqlite3
 
     from pydantic_ai_harness.step_persistence import SqliteStepStore
-    from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 
     parser = argparse.ArgumentParser(
@@ -231,7 +248,7 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
         description='Shrink the step checkpoints Pax saved in sessions.db before 0.81. Sessions keep running meanwhile.',
     )
     parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
-    database = SettingsStore(parser.parse_args(arguments).database).path.with_name('sessions.db')
+    database = _sessions_database(parser, parser.parse_args(arguments).database)
     store = SqliteStepStore(database=database, media_store=None)
     try:
         compacted = asyncio.run(store.compact_inline_snapshots()) if database.exists() else 0
@@ -370,7 +387,12 @@ def run(*, splash: Splash | None = None) -> None:
         help='With acp, serve the stock agent alone without saved or drop-in plugins',
     )
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
-    parser.add_argument('--request-limit', type=int)
+    parser.add_argument(
+        '--request-limit',
+        type=int,
+        metavar='N',
+        help='Most model requests one prompt may make (run.request_limit)',
+    )
     parser.add_argument('--database', type=Path, help='Settings database location')
     parser.set_defaults(database_as_typed=())
     parser.add_argument(
@@ -966,6 +988,9 @@ def _settings_for(
     layer (its `locked` keys); a launch flag naming a locked key raises. With `agent`, launched with `--agent`:
     code mode off. With `agent_model`, no model: the agent's own one is used.
     """
+    from pydantic import ValidationError
+
+    from pydantic_ai_pax.config import resolve_settings, validation_reason
     from pydantic_ai_pax.config.managed import LaunchSettings, load_managed_settings
 
     flags: dict[str, JsonValue] = {}
@@ -973,11 +998,17 @@ def _settings_for(
         flags['model'] = model
     if request_limit is not None:
         flags['run.request_limit'] = request_limit
+    managed = load_managed_settings()
+    try:
+        # A locked key is left to `LaunchSettings`, whose refusal says the organization locked it.
+        resolve_settings({key: value for key, value in flags.items() if managed is None or key not in managed.locked})
+    except ValidationError as exc:
+        raise ValueError(validation_reason(exc)) from None
     return LaunchSettings(
         store=store,
         flags=flags,
         implied={'run.code_mode': False, 'run.speculative_code_mode': False} if agent else {},
-        managed=load_managed_settings(),
+        managed=managed,
         agent_model=agent_model,
     )
 

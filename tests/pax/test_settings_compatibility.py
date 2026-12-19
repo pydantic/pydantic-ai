@@ -40,7 +40,9 @@ from pydantic_ai_pax.config import (
     PluginSettings,
     Settings,
     features,
+    resolve_settings,
     settings_store,
+    validation_reason,
 )
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.input_bindings import InputBindings
@@ -554,10 +556,12 @@ def test_future_layout_fields_are_read_without_rewriting_saved_or_project_values
     for write in (
         lambda: store.set(FOOTER_SETTING, list(fields)),
         lambda: context.set_setting([FOOTER_SETTING, raw]),
-        lambda: config_command(store, ['set', FOOTER_SETTING, raw]),
     ):
         with pytest.raises(ValidationError):
             write()
+    # From a shell, the error names the setting and the entry instead of pydantic's dump.
+    with pytest.raises(ValueError, match=rf'^{FOOTER_SETTING}\.\d+: Input should be'):
+        config_command(store, ['set', FOOTER_SETTING, raw])
     context.set_setting([FOOTER_SETTING, '["activity"]'])
     assert store.load().footer_fields == ['activity']
     config_command(store, ['reset', FOOTER_SETTING])
@@ -2964,3 +2968,26 @@ def test_saved_read_only_choice_survives_the_read_only_default(
         NotionSettings if name == 'notion' else PylonSettings
     )
     assert settings.read_only is read_only
+
+
+def test_validation_reason_names_settings_by_key_and_keeps_other_locations() -> None:
+    """Not a VCR test: settings validation and error formatting make no model request."""
+    with pytest.raises(ValidationError) as limit:
+        resolve_settings({'run.request_limit': 0})
+    assert validation_reason(limit.value) == 'run.request_limit: Input should be greater than 0'
+
+    class Whole(BaseModel):
+        other: int = 0
+
+        @model_validator(mode='after')
+        def refuse(self) -> 'Whole':
+            raise ValueError('never valid')
+
+    with pytest.raises(ValidationError) as other:
+        Whole(other='x')  # pyright: ignore[reportArgumentType]
+    assert (
+        validation_reason(other.value) == 'other: Input should be a valid integer, unable to parse string as an integer'
+    )
+    with pytest.raises(ValidationError) as whole:
+        Whole()
+    assert validation_reason(whole.value) == 'never valid'

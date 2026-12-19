@@ -1108,3 +1108,25 @@ def test_pax_project_file_wins_over_legacy_clai_fallback(tmp_path: Path) -> None
     assert loaded_pax.path == pax_file
     assert loaded_pax.root == tmp_path
     assert loaded_pax.overrides == {'display.shell_lines': 11}
+
+
+@pytest.mark.parametrize(
+    ('contents', 'reason'),
+    [
+        ({'request_limit': 0}, 'request_limit: Input should be greater than 0'),
+        ({'plugins': [{'id': 'mine'}]}, 'plugins.0.factory: Field required'),
+        ({'hooks': []}, 'hooks: Input should be a valid dictionary'),
+    ],
+)
+def test_project_file_errors_name_the_entry_as_written(tmp_path: Path, contents: JsonValue, reason: str) -> None:
+    """A rejected value is named by the key in the file, with no pydantic report around it.
+
+    Not a VCR test: the project file is parsed locally, with no model request.
+    """
+    (tmp_path / '.git').mkdir()
+    (tmp_path / PROJECT_FILE).parent.mkdir()
+    (tmp_path / PROJECT_FILE).write_text(json.dumps(contents))
+    with pytest.raises(ValueError) as error:
+        load_project_settings(tmp_path)
+    assert str(error.value).startswith(f'{tmp_path / PROJECT_FILE}: {reason}')
+    assert 'pydantic' not in str(error.value)

@@ -189,6 +189,19 @@ def test_sessions_prune_deletes_runs_finished_before_the_cutoff(
         assert result.returncode == 0
         assert f'Deleted the step data of {deleted}.' in result.stdout
     assert [run.run_id for run in asyncio.run(steps.list_runs())] == ['new']
+    typo = tmp_path / 'typo' / 'config.db'
+    result = run_cli('sessions', 'prune', '--older-than', '30', '--database', str(typo))
+    assert result.returncode == 2
+    assert f'no Pax settings or sessions at {typo}' in result.stderr
+    assert not typo.parent.exists()
+    # Settings with no session run yet are not a typo: nothing to prune, and no sessions file is made for it.
+    unused = tmp_path / 'unused' / 'config.db'
+    unused.parent.mkdir()
+    unused.touch()
+    result = run_cli('sessions', 'prune', '--older-than', '30', '--database', str(unused))
+    assert result.returncode == 0
+    assert 'Deleted the step data of 0 finished runs.' in result.stdout
+    assert not unused.with_name('sessions.db').exists()
     for days in ('-1', '36501'):
         result = run_cli('sessions', 'prune', '--older-than', days)
         assert result.returncode == 2
@@ -203,7 +216,16 @@ def test_sessions_compact_stores_old_checkpoints_once(
     option = ['--database', str(tmp_path / 'custom' / 'config.db')] if database_at else []
     command = ['sessions', 'compact', *option] if database_at == 'after' else [*option, 'sessions', 'compact']
     database = (tmp_path / 'custom' if database_at else config_dir()) / 'sessions.db'
-    assert run_cli(*command).stdout == 'Nothing to compact.\n'
+    nothing = run_cli(*command)
+    if database_at:
+        assert nothing.returncode == 2
+        assert f'no Pax settings or sessions at {database.with_name("config.db")}' in nothing.stderr
+    else:
+        assert nothing.stdout == 'Nothing to compact.\n'
+        pruned = run_cli('sessions', 'prune', '--older-than', '1')
+        assert pruned.stdout.startswith('Deleted the step data of 0 finished runs.')
+    # Neither the settings database nor the sessions one is created just to find nothing there.
+    assert not database.exists() and not database.with_name('config.db').exists()
     asyncio.run(SqliteStepStore(database=database).latest_snapshot(run_id='r1'))
     with closing(sqlite3.connect(database)) as conn, conn:
         # A checkpoint as Pax saved it before 0.58, with its history inline.
@@ -354,3 +376,24 @@ def test_a_launch_imports_with_the_collector_off_and_stops_its_splash(
         cli.run(splash=StoppedSplash(enabled=False))
     # The imports ran between `disable` and `freeze`; the paths resolve with the collector back on.
     assert calls == ['disable', 'freeze', 'enable', 'stop', 'resolve']
+
+
+def test_config_errors_name_the_setting_without_pydantic_details(tmp_path: Path, run_cli: CliRunner) -> None:
+    database = ['--database', str(tmp_path / 'config.db')]
+    unknown = run_cli(*database, 'config', 'set', 'totally.unknown', 'abc')
+    assert unknown.returncode == 2
+    assert unknown.stderr.endswith('pax: error: Unknown setting: totally.unknown\n')
+    not_json = run_cli(*database, 'config', 'set', 'run.request_limit', 'abc')
+    assert not_json.stderr.endswith('pax: error: run.request_limit: Invalid JSON: expected value at line 1 column 1\n')
+    rejected = run_cli(*database, 'config', 'set', 'run.request_limit', '0')
+    assert rejected.returncode == 2
+    assert rejected.stderr.endswith('pax: error: run.request_limit: Input should be greater than 0\n')
+    flag = run_cli(*database, '--request-limit', '0', '-m', 'test', '-p', 'hi', cwd=tmp_path)
+    assert flag.returncode == 2
+    assert flag.stderr.endswith('pax: error: run.request_limit: Input should be greater than 0\n')
+    project = tmp_path / 'repo' / '.pax' / 'settings.json'
+    project.parent.mkdir(parents=True)
+    project.write_text('{bad json')
+    result = run_cli(*database, '-m', 'test', '-p', 'hi', cwd=project.parent.parent)
+    assert result.returncode == 2
+    assert result.stderr.endswith(f'pax: error: {project}: Invalid JSON: key must be a string at line 1 column 2\n')
