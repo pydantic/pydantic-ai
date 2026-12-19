@@ -12,20 +12,20 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
-from pydantic_ai import RunContext
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
-    ToolAvailabilityDeltaPart,
     ToolReturnPart,
 )
-from pydantic_ai_harness.compaction import ResetNoticePart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.compaction import ResetNoticePart, SlidingWindowCompaction
 
 from .c4_transforms_runlevel import is_receipt, is_reset_notice, rebuilt, run_with_processor
-from .capability_runs import PROBES, run_native
+from .capability_runs import PROBES, build_lowered, run_native
 from .test_history_transformations import (
     TRANSFORMS,
     Compared,
@@ -87,11 +87,18 @@ async def test_summarizing_replaces_history_with_a_summary(tmp_path: Path) -> No
 
 async def test_the_sliding_window_keeps_the_opening_prompt_and_the_newest_message(tmp_path: Path) -> None:
     """The tool call and its result make way for a receipt naming what was dropped; the first prompt stays."""
-    native, output = await _transformed('sliding_window', tmp_path)
-    # The compacting agent defines none of the probe's tools, so its run records them as withdrawn, which can put a
-    # request after the newest message: only the parts each kept message had are compared.
-    kept = [[part for part in message.parts if not isinstance(part, ToolAvailabilityDeltaPart)] for message in output]
-    assert list(native.messages[0].parts) in kept and list(native.messages[-1].parts) in kept
+    calls = PROBES[_PROBE]
+    native = await run_native(calls, tmp_path / 'native')
+    # Compacted by an agent with the probe's capabilities, in the workspace the history ran in: one without the probe's
+    # tool would record it as withdrawn on a request of its own, which the window of one message would keep instead.
+    capabilities, _ = await build_lowered(calls, tmp_path / 'native')
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[*capabilities, SlidingWindowCompaction[None](keep_messages=1, receipts=True)],
+    )
+    output = (await agent.compact_history(list(native.messages))).all_messages()
+    assert native.messages[0] in output and output[-1] == native.messages[-1]
     assert native.messages[1] not in output and native.messages[2] not in output
     receipts = [
         part
