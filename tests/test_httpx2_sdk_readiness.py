@@ -179,6 +179,42 @@ asyncio.run(construct_provider())
 assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modules), 'Mistral provider imported httpx'
 """
 
+# google-genai 3 makes legacy HTTPX an extra of its own, so `pydantic-ai-slim[google]` installs without it.
+_HTTPX_FREE_GOOGLE = """
+import asyncio
+
+import httpx2
+
+from pydantic_ai.messages import ModelRequest
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.models.google_interactions import GoogleInteractionsModel
+from pydantic_ai.providers.google import GoogleProvider
+
+timeouts = []
+
+
+def handle(request):
+    timeouts.append(request.extensions['timeout'])
+    return httpx2.Response(
+        200, json={'status': 'completed', 'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': 'hi'}]}]}
+    )
+
+
+async def request_interaction():
+    async with httpx2.AsyncClient(timeout=600, transport=httpx2.MockTransport(handle)) as client:
+        provider = GoogleProvider(api_key='test', http_client=client)
+        GoogleModel('gemini-3.8-flash', provider=provider)
+        model = GoogleInteractionsModel('gemini-3.8-flash', provider=provider)
+        await model.request([ModelRequest.user_text_prompt('hello')], {'timeout': 5}, ModelRequestParameters())
+
+
+asyncio.run(request_interaction())
+assert timeouts == [dict.fromkeys(['connect', 'read', 'write', 'pool'], 5)], timeouts
+
+assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modules), 'Google models imported httpx'
+"""
+
 # The public download boundary, with `_ssrf`'s resolver and client stood in for: it patches module
 # globals, so it runs last.
 _HTTPX_FREE_SAFE_DOWNLOAD = """
@@ -235,6 +271,14 @@ assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modu
 """
 
 
+def _google_runs_without_httpx() -> bool:
+    """Whether the installed google-genai leaves legacy HTTPX out, as 3.x does, so the httpx-free run can import it."""
+    return google_imports_successful() and not any(
+        requirement.name == 'httpx' and (requirement.marker is None or requirement.marker.evaluate({'extra': ''}))
+        for requirement in map(Requirement, requires('google-genai') or [])
+    )
+
+
 @pytest.fixture(scope='module')
 def httpx_free_run() -> subprocess.CompletedProcess[str]:
     """Run every stage in one interpreter, printing each stage's name once it passes.
@@ -248,6 +292,8 @@ def httpx_free_run() -> subprocess.CompletedProcess[str]:
         stages['anthropic'] = _HTTPX_FREE_ANTHROPIC
     if mistral_imports_successful():
         stages['mistral'] = _HTTPX_FREE_MISTRAL
+    if _google_runs_without_httpx():
+        stages['google'] = _HTTPX_FREE_GOOGLE
     stages['safe_download'] = _HTTPX_FREE_SAFE_DOWNLOAD
     script = _BLOCK_HTTPX + ''.join(f'{code}\nprint({name!r}, flush=True)\n' for name, code in stages.items())
     return subprocess.run([sys.executable, '-W', 'error', '-c', script], capture_output=True, text=True)
@@ -279,6 +325,12 @@ def test_anthropic_providers_run_without_httpx(httpx_free_run: subprocess.Comple
 @pytest.mark.skipif(not mistral_imports_successful(), reason='mistral not installed')
 def test_mistral_provider_runs_without_httpx(httpx_free_run: subprocess.CompletedProcess[str]) -> None:
     _assert_stage_passed(httpx_free_run, 'mistral')
+
+
+@pytest.mark.xdist_group(name='httpx_free_run')
+@pytest.mark.skipif(not _google_runs_without_httpx(), reason='google-genai not installed, or requires legacy httpx')
+def test_google_models_run_without_httpx(httpx_free_run: subprocess.CompletedProcess[str]) -> None:
+    _assert_stage_passed(httpx_free_run, 'google')
 
 
 @pytest.mark.xdist_group(name='httpx_free_run')
