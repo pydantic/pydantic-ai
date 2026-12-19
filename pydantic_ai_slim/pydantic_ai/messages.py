@@ -6174,7 +6174,7 @@ class CapabilityPart:
             # The validator takes over the dataclass schema's `ref`, so pydantic still defines the kind once, under its
             # usual name, and refers to it at every use site rather than copying the kind into each one.
             schema = dict(handler(source))
-            ref = schema.pop('ref', None)
+            ref = cast(str | None, schema.pop('ref', None))
             return pydantic_core.core_schema.no_info_before_validator_function(
                 _stored_without_compaction_survival, cast(pydantic_core.CoreSchema, schema), ref=ref
             )
