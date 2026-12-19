@@ -463,7 +463,8 @@ def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages:
     for message in messages:
         assert isinstance(message, ModelRequest)  # Parts and user content always build one request.
         for part in message.parts:
-            if not isinstance(part, DataCapabilityPart):
+            # A statement of state is placed by its own `placement` when it's recorded, whatever it's enqueued with.
+            if not isinstance(part, DataCapabilityPart | StatePart):
                 raise UserError(
                     "`placement='before_prompt'` is for data the model reads before the user's question: a "
                     f'`DataCapabilityPart` kind, not `{type(part).__name__}`. Instructions, system prompts and '
