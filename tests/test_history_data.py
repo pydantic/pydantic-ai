@@ -29,7 +29,9 @@ from pydantic_ai.messages import (
     InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     NativeToolReturnPart,
     OperatorSource,
     OperatorText,
@@ -615,6 +617,21 @@ def test_the_opening_cut_scans_the_history_once_not_once_per_run() -> None:
 
     assert rendered
     assert messages.lookups < 20 * len(messages)
+
+
+def test_the_measure_stops_rendering_as_soon_as_the_limit_is_passed() -> None:
+    described: list[object] = []
+
+    def spy(part: ModelRequestPart | ModelResponsePart) -> None:
+        described.append(part)
+        return None
+
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('a request the measure need not finish rendering')]) for _ in range(100)
+    ]
+
+    assert rendered_history_exceeds(messages, tag=ENTRY, describe=spy, limit=10)
+    assert len(described) == 1
 
 
 def test_the_opening_request_stays_ahead_of_the_newest_elements_a_long_tool_result_would_push_it_out() -> None:

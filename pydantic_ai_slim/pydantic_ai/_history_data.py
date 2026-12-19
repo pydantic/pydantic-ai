@@ -274,7 +274,7 @@ def _opening_request(messages: Sequence[ModelMessage], *, asking: set[int]) -> r
 
 
 def _run_starts(messages: Sequence[ModelMessage]) -> list[int]:
-    """Where each run starts: its first request's index, or `[0]` when the history carries no run ids."""
+    """Where each run starts: its first request's index, or `[0]` when the last message carries no run id."""
     if not messages or messages[-1].run_id is None:
         return [0]
     seen: set[str] = set()

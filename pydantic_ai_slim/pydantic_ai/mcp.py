@@ -115,7 +115,8 @@ def _status_error_at_origin(
     The text of such an error carries the server's full URL, path and query included, and the request it
     carries can hold credentials in its URL and headers, so the request is rebuilt with only its method and
     the origin. The response itself is kept and its request rebound to that copy, so its headers and its
-    body, read or still streaming, pass through exactly as they arrived: only the URL it reports changes.
+    body, read or still streaming, pass through exactly as they arrived: only its request changes, keeping
+    its method and origin and dropping its headers.
     `type(error)` is one of two HTTPX families' errors, and pyright can't pair it with its own `request` and
     `response`, so it flags the arguments below as the other family's.
     """
@@ -1544,9 +1545,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             try:
                 keeps_connection, session_run_context = await self._enter_client(exit_stack)
             except _HTTP_STATUS_ERRORS as e:
-                # Report only the status and the origin: an error's text, and everything it carries, can
-                # reach logs and UI clients. The copy is raised below, outside this handler, so no link in
-                # its cause chain reaches the error it was cut from.
+                # Report only the status and the origin: the error's text and request carry only those, and
+                # its response passes through as it arrived. The copy is raised below, outside this handler,
+                # so no link in its cause chain reaches the error it was cut from.
                 status_error = _status_error_at_origin(e)
             if status_error is not None:
                 raise status_error
