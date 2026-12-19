@@ -249,10 +249,11 @@ async def _read_definition_file(
     except (WorkspaceError, OSError) as exc:
         _warn_unreadable(path, exc)
         return None
-    if source.authority == 'none':
+    level = source.authority
+    if level == 'none':
         lowered.append(path)
         return None
-    at_user = source.authority == 'user'
+    at_user = level == 'user'
     if at_user:
         # Bound the read before it happens, as bundled `Skills` discovery bounds a `SKILL.md`: a file whose
         # size is known and over the limit is skipped unread. A backend that reports no size, or a file that
@@ -273,7 +274,7 @@ async def _read_definition_file(
     if at_user and (size := len(text.encode())) > _MAX_USER_DEFINITION_BYTES:
         _warn_oversized(path, size)
         return None
-    return text, None if source.authority == 'operator' else source
+    return text, None if level == 'operator' else source
 
 
 async def _load_folder(workspace: Workspace, folder: str, lowered: list[str]) -> list[DiskDefinition]:
