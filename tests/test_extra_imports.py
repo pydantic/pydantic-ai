@@ -4,8 +4,8 @@ An extra installs its requirements and theirs, so it stops installing a package 
 google-genai 3 dropped legacy HTTPX, and `GoogleInteractionsModel` failed to import on a fresh
 `pydantic-ai-slim[google]` install, while every CI environment still had HTTPX through another extra
 (https://github.com/pydantic/pydantic-ai/issues/18813). This test reads what each extra installs from the installed
-distributions' metadata, so it checks the SDK versions each environment installs: the lock, the declared minimums,
-and the newest releases.
+distributions' metadata, so each CI leg checks the SDK versions it installs: the lock, the declared minimums in
+`test-lowest-versions`, and the newest releases in the latest-versions canary.
 
 It checks module-level imports outside `if TYPE_CHECKING:` and outside a `try` that carries on when the import fails.
 A module passes when an extra that requires one of the packages it imports installs all of them. A module that imports
@@ -38,7 +38,10 @@ INSTALLED_ALONGSIDE: dict[str, tuple[str, str]] = {
 
 # Editable workspace installs list no package files, so their packages are named here.
 _WORKSPACE_PACKAGES = {'pydantic_ai': 'pydantic-ai-slim', 'pydantic_graph': 'pydantic-graph'}
-_PACKAGE_DISTRIBUTIONS = packages_distributions()
+
+
+# Cached here rather than at module level, so collection doesn't pay for reading every distribution.
+_package_distributions = cache(packages_distributions)
 
 
 @cache
@@ -86,7 +89,7 @@ def _distributions(module: str) -> frozenset[NormalizedName]:
     top, _, rest = module.partition('.')
     if top in _WORKSPACE_PACKAGES:
         return frozenset({canonicalize_name(_WORKSPACE_PACKAGES[top])})
-    names = _PACKAGE_DISTRIBUTIONS.get(top, [])
+    names = _package_distributions().get(top, [])
     subpackage = rest.partition('.')[0]
     if len(names) > 1 and subpackage:
         names = [name for name in names if (top, subpackage) in _subpackages(name)]

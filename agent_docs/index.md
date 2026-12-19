@@ -97,7 +97,7 @@
 <!-- rule:464 -->
 - Place all imports at the top of the file, not inline within functions or test bodies — Ensures imports are visible at module load time, prevents hidden dependencies, and follows Python conventions for clarity and consistency
 <!-- rule:77 -->
-- Handle optional dependencies: (1) import inside functions to defer requirements, OR (2) use `try`/`except ImportError` at module level with helpful errors directing to install groups like `[web]`, `[bedrock]` — Keeps the package installable without all dependencies while providing clear guidance when optional features are used. Everything else a module imports at module level must be installed by the extra it belongs to: an SDK's new major can stop installing a package, as google-genai 3 did legacy `httpx`, and `tests/test_extra_imports.py` fails a module whose imports no single extra installs
+- Handle optional dependencies: (1) import inside functions to defer requirements, OR (2) use `try`/`except ImportError` at module level with helpful errors directing to install groups like `[web]`, `[bedrock]` — Keeps the package installable without all dependencies while providing clear guidance when optional features are used. All of a module's module-level imports must be installed by one extra that requires one of them, since an SDK release can stop installing a package its SDK used to bring in: `tests/test_extra_imports.py` enforces it from the installed metadata
 <!-- rule:141 -->
 - Remove unused imports — reduces dependency bloat and keeps the module namespace clean — Prevents accidental dependencies, reduces cognitive load when reading code, and avoids circular import issues
 <!-- rule:223 -->
