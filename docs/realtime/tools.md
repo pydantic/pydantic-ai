@@ -47,6 +47,7 @@ silently degraded: OpenAI and Azure OpenAI deliver it as a follow-up user messag
 delegated backend, which also takes documents), and Gemini Live inside the tool result, as a standard
 Gemini 3 request does. Media the model can't carry raises [`UserError`][pydantic_ai.exceptions.UserError]
 before anything is sent.
+Content a capability's tool attaches through `ToolReturn.content` is held to that capability's [authority](../capabilities/custom.md) as in a standard run: below full authority, it's recorded as that capability's data and sent in a `<pyai:data capability="<id>">` frame behind a `<system>`-tagged note naming the capability, rendered for the live channel as [Framework frames and content fidelity](../message-history.md#framework-frames-and-content-fidelity) describes.
 If the provider cancels an in-flight call, Pydantic AI cancels the task
 and records a synthetic cancellation result locally without sending that result back to the
 provider.

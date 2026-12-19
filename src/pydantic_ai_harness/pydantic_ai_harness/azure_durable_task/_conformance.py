@@ -14,15 +14,18 @@ from pydantic_ai.durable_exec._support import Recovery, Support
 
 __all__ = ('RECOVERY', 'SUPPORT')
 
-_NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
-_WAIT_REFUSED = 'does not support waiting for external events yet'
+_PLAIN_HANDLER = (
+    "the scenario's handler is a plain callable, which orchestrator code can't run: a `HandleDeferredToolCalls` with an "
+    '`id`, or `AskUser`, waits durably'
+)
+_PLAIN_HANDLER_REFUSED = 'needs `ask` to be a durable operation'
 
 RECOVERY = Recovery()
 
 SUPPORT: Mapping[str, Support] = {
     'FunctionToolset.returns_file_shaped_data': Support('supported'),
     'BackgroundTools.runs_in_background': Support('supported'),
-    'BackgroundTools.survives_approval_wait': Support('refused', _NO_DURABLE_WAIT, match=_WAIT_REFUSED),
+    'BackgroundTools.survives_approval_wait': Support('refused', _PLAIN_HANDLER, match=_PLAIN_HANDLER_REFUSED),
     'Timers': Support(
         'refused',
         'in-process timers cannot survive replay or worker restart',

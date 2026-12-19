@@ -126,7 +126,7 @@ is the question's call. Treat the history as read-only.
 The context reaches only the answerer; it is not part of the request, its events or deferred
 calls. With `answerer=None`, no answerer is called: deferred hosts supply context from their own
 state. Durable execution can restrict access to context fields; see
-[Temporal's run-context rules](../durable_execution/temporal.md#agent-run-context-and-dependencies).
+[Temporal's run-context rules](temporal.md#agent-run-context-and-dependencies).
 
 ## Adding notes to an answer
 
@@ -213,7 +213,7 @@ makes the wait durable on an engine that supports it:
 - On [AWS Lambda durable functions](aws-lambda.md#approvals), the answerer runs in a step that records its response, so
   a replay doesn't ask again. Since it runs in a step, it must return quickly: a person who may take a
   while should answer through a resume token, below.
-- On [Temporal](../durable_execution/temporal.md#waiting-for-approvals-and-answers), the answerer runs in an
+- On [Temporal](temporal.md#waiting-for-approvals-and-answers), the answerer runs in an
   activity of the capability, `agent__<name>__capability__ask_user__ask`, on the worker's own agent, and its
   response is recorded, so a replay doesn't ask again, and the workflow waits for an answer sent through a
   resume token without holding a worker. The same rule applies: return quickly. The answerer gets the
@@ -221,11 +221,14 @@ makes the wait durable on an engine that supports it:
   on it. Keep the capability's `id` stable, since the history records it. The tool runs in an activity, whose
   result can carry events back to the workflow but not one dispatched immediately, like `AskUserRequestedEvent`,
   so that isn't emitted; `AskUserAnsweredEvent` is.
-- On [DBOS](../durable_execution/dbos.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a
+- On [DBOS](dbos.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a
   recovered workflow doesn't ask again, and the workflow waits for an answer sent through a resume
   token. The same rule applies: return quickly.
 - On [Absurd](absurd.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a replay doesn't ask again, and the task is suspended on an Absurd event while it waits for an answer sent through a resume token. The same rule applies: return quickly.
-- On [Prefect](../durable_execution/prefect.md#waiting-for-approvals-and-answers), the answerer runs in a
+- On [Hatchet](../durable_execution/hatchet.md#waiting-for-approvals-and-answers), the answerer runs in a child task
+  that the durable task's event log records, so a replay doesn't ask again, and the durable task waits for a Hatchet
+  event sent through a resume token. The same rule applies: return quickly.
+- On [Prefect](prefect.md#waiting-for-approvals-and-answers), the answerer runs in a
   cached task, so a retried flow run doesn't ask again, and the flow polls the Prefect API, in its own
   process, for an answer sent through a resume token. The same rule applies: return quickly. The tool runs
   in a task, which can't carry an event dispatched immediately, so `AskUserRequestedEvent` isn't emitted;
@@ -241,8 +244,8 @@ Slack message, and return `None`. The answer then arrives when your code resolve
 JSON form of an `AskUserResponse`: with `resolve_external_event` from `pydantic_ai.external_events` in
 process, or through the engine's API, such as `resolve_external_event(client, token, payload)` from
 `pydantic_ai.durable_exec.temporal`, `resolve_external_event(token, payload)` from
-`pydantic_ai.durable_exec.dbos` or `pydantic_ai.durable_exec.prefect`, or AWS Lambda's
-`SendDurableExecutionCallbackSuccess`.
+`pydantic_ai.durable_exec.dbos` or `pydantic_ai.durable_exec.prefect`, `resolve_external_event(client, token, payload)`
+from `pydantic_ai_harness.azure_durable_task`, or AWS Lambda's `SendDurableExecutionCallbackSuccess`.
 
 ```python
 from pydantic import TypeAdapter
@@ -403,7 +406,7 @@ share it are one answerer stated twice: they become one when they agree, and the
 in [PrefixTools](../capabilities/prefix-tools.md), since both register `ask_user_question`.
 To serve several UIs, pass one answerer that dispatches to them.
 
-## Tracing
+## Telemetry
 
 `AskUser` emits no spans. Core's tool-call span records the questions as the tool's arguments,
 and the two events above carry what was asked and answered. The answers, custom text, notes and

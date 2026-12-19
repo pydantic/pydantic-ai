@@ -309,3 +309,14 @@ async def test_a_sign_in_for_another_app_is_not_used() -> None:
     assert await app.turn_token() is None
     assert not app.source().session() or not app.source().session().signed_in()  # pyright: ignore[reportOptionalMemberAccess]
     await app.plugins.close('exit')
+
+
+async def test_slack_status_follows_the_browser_sign_in() -> None:
+    signed_out = await browser_shell()
+    assert await signed_out.command('/slack') == 'Not signed in to Slack. Run /plugins configure slack to sign in.'
+    await signed_out.plugins.close('exit')
+    signed_in = await browser_shell(signed_in=True)
+    assert await signed_in.command('/slack') == 'Slack uses the browser sign-in.'
+    await signed_in.plugins.close('exit')
+    no_app = slack_plugin.SlackSettings(auth='browser')
+    assert slack_plugin.status(no_app) == 'Slack has no app for browser sign-in yet. Run /plugins configure slack.'

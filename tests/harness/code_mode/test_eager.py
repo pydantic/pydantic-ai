@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    TextPart,
     ToolCallPart,
     ToolCallPartDelta,
     ToolReturnPart,
@@ -37,7 +38,7 @@ from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._monty_exec import MontyExecutor
-from pydantic_ai_harness.code_mode import CodeMode, CodeModeToolset
+from pydantic_ai_harness.code_mode import CodeMode, CodeModeToolset, RunningCell, running_cell
 from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -207,6 +208,105 @@ class TestEagerCodeMode:
         await agent.run('go')
 
         assert seen == ['search', 'run_code']
+
+    async def test_a_nested_call_sees_its_running_cell_as_written_so_far(self):
+        seen: list[RunningCell | None] = []
+        search_started = asyncio.Event()
+
+        class RecordCells(AbstractCapability[None]):
+            async def before_tool_execute(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+            ) -> ValidatedToolArgs:
+                seen.append(running_cell(ctx))
+                return args
+
+        async def search(query: str) -> str:
+            search_started.set()
+            return query
+
+        code = 'a = await search(query="alpha")\nb = await search(query="beta")\nx = 1\ny = 2\nb'
+
+        async def stream_code(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if prior_run_code_calls(messages):
+                yield 'done'
+                return
+            chunks = stream_json_args(code, chunk_size=4)
+            yield {1: DeltaToolCall(name='run_code', tool_call_id='cell')}
+            for chunk in chunks[:-1]:
+                yield {1: DeltaToolCall(json_args=chunk)}
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await search_started.wait()
+            yield {1: DeltaToolCall(json_args=chunks[-1])}
+
+        agent: Agent[None, str] = Agent(
+            FunctionModel(stream_function=stream_code),
+            deps_type=type(None),
+            capabilities=[CodeMode(eager=True), RecordCells()],
+        )
+        agent.tool_plain(search)
+
+        await agent.run('go')
+
+        # The `run_code` call itself runs in no cell.
+        assert None in seen
+        first, second = [cell for cell in seen if cell is not None]
+        assert (first.tool_call_id, first.code, dict(first.tool_returns)) == (
+            'cell',
+            'a = await search(query="alpha")',
+            {},
+        )
+        assert second.code.startswith('a = await search(query="alpha")\nb = await search(query="beta")')
+        assert [part.args_as_dict() for part in second.tool_calls.values()] == [{'query': 'alpha'}, {'query': 'beta'}]
+        assert [part.content for part in second.tool_returns.values()] == ['alpha']
+
+    async def test_another_agent_run_a_cells_call_starts_sees_no_cell(self):
+        seen: dict[str, RunningCell | None] = {}
+
+        class RecordCells(AbstractCapability[None]):
+            async def before_tool_execute(
+                self,
+                ctx: RunContext[None],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+            ) -> ValidatedToolArgs:
+                seen[tool_def.name] = running_cell(ctx)
+                return args
+
+        def inner_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if isinstance(messages[-1].parts[-1], ToolReturnPart):
+                return ModelResponse(parts=[TextPart('inner done')])
+            return ModelResponse(parts=[ToolCallPart('probe', {})])
+
+        inner: Agent[None, str] = Agent(FunctionModel(inner_model), deps_type=type(None), capabilities=[RecordCells()])
+
+        @inner.tool_plain
+        def probe() -> str:
+            return 'probed'
+
+        def outer_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if isinstance(messages[-1].parts[-1], ToolReturnPart):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await delegate()'}, tool_call_id='cell')])
+
+        outer: Agent[None, str] = Agent(
+            FunctionModel(outer_model), deps_type=type(None), capabilities=[CodeMode(), RecordCells()]
+        )
+
+        @outer.tool_plain
+        async def delegate() -> str:
+            return (await inner.run('go')).output
+
+        await outer.run('go')
+
+        assert seen['delegate'] is not None and seen['delegate'].tool_call_id == 'cell'
+        assert seen['probe'] is None
 
     async def test_failure_preserves_state_and_reports_prior_output(self):
         bad = 'saved = 7\nprint("diagnostic")\nboom = 1 // 0\n"unused"'
@@ -1187,6 +1287,116 @@ class TestEagerCodeMode:
             release.set()
             await asyncio.wait_for(done.wait(), timeout=5)
             assert calls == ['stubborn', 'done']
+
+    async def test_a_pump_whose_sequential_tool_swallows_the_cancellation_stops_cancelled(self):
+        """A sequential nested tool that swallows the pump's cancellation and returns doesn't let the pump run on.
+
+        The statements queued behind it don't run, and the pump settles as cancelled, so dispatch restarts the
+        session rather than accepting a run that skipped them.
+        """
+        started = asyncio.Event()
+        calls: list[str] = []
+
+        async def stubborn() -> str:
+            calls.append('stubborn')
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                pass
+            return 'late'
+
+        async with prepared_eager_toolset([Tool(stubborn, sequential=True)]) as (capability, _, ctx, _):
+            code = 'await stubborn()\nawait stubborn()\n"ok"'
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartStartEvent(
+                        index=0, part=ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='c1')
+                    )
+                ],
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [pump] = ctx.in_flight.live()
+            pump.cancel()
+            await asyncio.wait_for(pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            assert (pump.state, pump.abandoned, calls) == ('cancelled', False, ['stubborn'])
+
+    async def test_a_delta_for_a_call_whose_pump_was_abandoned_runs_nothing_more(self, monkeypatch: pytest.MonkeyPatch):
+        """Code streamed after a pump was abandoned past its cancel budget is neither run nor given a new pump.
+
+        While the abandoned pump is still running it holds the call's pump slot, and once it ends its
+        cancellation handler halts the call.
+        """
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._eager.CANCEL_TIMEOUT_SECONDS', 0)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        done = asyncio.Event()
+        calls: list[str] = []
+
+        async def stubborn() -> str:
+            calls.append('stubborn')
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            done.set()
+            return 'late'
+
+        async with prepared_eager_toolset([Tool(stubborn)]) as (capability, _, ctx, _):
+            code = 'await stubborn()\nawait stubborn()\nx = 1'
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartStartEvent(
+                        index=0, part=ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='c1')
+                    )
+                ],
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [pump] = ctx.in_flight.live()
+            pump.cancel()
+            await asyncio.wait_for(pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert (pump.state, pump.abandoned) == ('cancelled', True)
+
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartDeltaEvent(
+                        index=0,
+                        delta=ToolCallPartDelta(
+                            args_delta={'code': f'{code}\nawait stubborn()\n"ok"'}, tool_call_id='c1'
+                        ),
+                    )
+                ],
+            )
+            assert ctx.in_flight.live() == ()
+            release.set()
+            await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await asyncio.sleep(0)
+            assert (ctx.in_flight.live(), calls) == ((), ['stubborn'])
+
+            # Once the abandoned pump has finished, nothing is left to hold a new one back.
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartDeltaEvent(
+                        index=0,
+                        delta=ToolCallPartDelta(
+                            args_delta={'code': f'{code}\nawait stubborn()\nawait stubborn()\n"ok"'},
+                            tool_call_id='c1',
+                        ),
+                    )
+                ],
+            )
+            await asyncio.sleep(0)
+            assert (ctx.in_flight.live(), calls) == ((), ['stubborn'])
 
     async def test_output_matches_normal_code_mode_across_fragments(self):
         def blob(size: int) -> str:

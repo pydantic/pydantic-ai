@@ -129,6 +129,7 @@ These tools stay regular tool calls:
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model never quotes shell inside Python) and `CapabilityCreation`'s `author_capability` (its argument is a whole module). Their other tools, such as `read_file`, are folded in.
 - Tools whose metadata sets `NATIVE_IN_CODE_MODE` to `True`, such as `Shell`'s `check_command` and `stop_command`, so a background command is started, checked, and stopped the same way.
 - Every tool of a capability class listed in `native_capabilities`, also behind a wrapper such as `PrefixTools`: `CodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native without naming them. A deferred `CombinedCapability` contributes its children's tools itself, so they match only its own class.
+- Tools whose definition was written below `'operator'` (`description_authority`), such as a lowered [`MCP`](../capabilities/mcp.md#lowering-an-untrusted-server) server's, which the agent offers through their gate tool with the catalog as data. A gate call runs the tool through every wrapper toolset, as a native call does, so a wrapper outside Code Mode, such as an approval wrapper, handles it.
 
 To fold a code-execution tool, or one marked `NATIVE_IN_CODE_MODE`, anyway, set `FOLD_INTO_CODE_MODE` (from `pydantic_ai_harness`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so instrumentation and other capabilities still treat it as code.
 
@@ -169,7 +170,7 @@ Tools or whole toolsets marked `defer_loading=True` ([Tool Search](../tools-adva
 
 With the default `dynamic_catalog=True`, the signatures of sandboxed tools live in the instructions, not in `run_code`'s description. Each discovery appends to them ([`on_change='append'`](../agent.md#appending-instruction-changes)) and sends the model a short note naming the new functions, so earlier messages stay as sent and the prompt cache survives. A deferred tool that `run_code` will take over isn't declared to the model until found, and is then callable only from `run_code`.
 
-The catalog puts tool definitions, including MCP-supplied names, descriptions, and schemas, into the instructions. The model already receives tool definitions with the same authority, so this grants nothing new; connect only MCP servers you trust.
+The catalog text is each sandboxed tool's name, description, and schema as its toolset defines them, and the instructions give it the application's authority. A tool whose definition was written below `'operator'` stays a regular tool call, as listed above, so its text isn't in the catalog. An MCP server at the default `'operator'` authority, or a non-MCP capability lowered with `with_authority()`, still has its tool definitions in the catalog as written, as the model already receives them in its tool definitions; connect only MCP servers you trust, or lower them.
 
 Two setups still move the cached prefix on discovery, as with `dynamic_catalog=False`:
 
@@ -198,6 +199,8 @@ from pydantic_ai_harness import CodeMode
 CodeMode(tools=lambda ctx, td: td.with_native is None)
 ```
 
+`CodeMode` can itself be an [on-demand capability](../capabilities/on-demand.md), with `CodeMode(defer_loading=True)`. Until the model loads it, its wrapper is skipped: the agent's tools are offered and called directly, and `run_code` isn't offered. On the request after the load, the tools move behind `run_code`, which moves the cached prefix once. A subclass that overrides `get_wrapper_toolset` applies its wrapper before the load instead, and so does a realtime session on a model that keeps its opening tools. See [Wrapper toolsets](../capabilities/on-demand.md#wrapper-toolsets).
+
 ## Return values
 
 The snippet's last expression is its return value, so no `print()` is needed. An assignment returns nothing, so put the name on the last line:
@@ -223,6 +226,8 @@ A file reaches the model natively when a tool returned it and the snippet return
 When a nested tool returns a [`ToolReturn`](../tools-advanced.md#advanced-tool-returns), the snippet gets its `return_value`. Its `content`, such as a screenshot, never enters the sandbox: it goes to the model with the `run_code` result, in call order, as for a direct tool call.
 
 A nested tool that raises [`ToolFailed`](../tools-advanced.md#tool-failed) the snippet doesn't catch ends `run_code` with a failed tool result instead of a retry, as for a direct call, and doesn't spend `run_code`'s retries. The result is the tool's message, after any printed output and followed by a summary of the other nested calls, if the snippet made any. A hook on the nested tool receives the tool's exception; the `ToolFailed` that `run_code` raises is a new one carrying the extra text, with the tool's exception as its `__cause__`, so a hook around `run_code` that needs a `ToolFailed` subclass's attributes walks the `__cause__` chain one step further than for a direct call. An uncaught nested `ModelRetry` is still a retry.
+
+A nested tool that raises [`ToolBlocked`](guardrails.md#tool-calls) from a tool guardrail ends the run with it, as for a direct call, even if the snippet catches it. The snippet sees only a short error naming the tool, and any further call it makes fails.
 
 Printed output over 10 MiB makes `run_code` return a model retry.
 
@@ -251,7 +256,7 @@ CodeMode(
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a warning.
 
-In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd or pgtask workflow, or a workflow of a [custom engine](../durable_execution/backends.md) that doesn't declare [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code], `CodeMode` disables `max_duration_seconds`, even an explicit override, because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, suspension, and recursion caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
+In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd or pgtask workflow, or a workflow of a [custom engine](../durable_execution/backends.md) that doesn't declare [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code], `CodeMode` disables `max_duration_seconds`, even an explicit override (which warns once per engine per process that it's ignored), because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, suspension, and recursion caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
 
 ## Submitting the final output
 
@@ -305,6 +310,8 @@ Sandboxed tools render as `async def` functions, so code can start several calls
 - `'sequential'` runs them one at a time, in the order the code started them.
 
 A `sequential=True` tool renders as `async def` and is awaited like every other tool. It runs alone in every mode: when the code calls it, after the calls started before it finish and before any later call starts. Its result and any error arrive at the `await`, which is a second pause for the host, so each sequential call uses two entries from `max_suspensions`.
+
+A call the code doesn't `await` still runs (in `'sequential'` mode, only if it's a `sequential=True` tool's call, or once the code calls a `sequential=True` tool or awaits another call), but the code only gets an unresolved future for it. Once the code finishes, Code Mode stops any such call still running, and the `run_code` output lists the calls whose results never reached the code, with what each returned, or that it was stopped and may already have applied its change, so the model doesn't repeat them. A call left unawaited before the code awaits another call isn't listed, because that `await` settles it too.
 
 Durable engines that record nested calls as steps number them as they start, so if a tool or a hook such as `before_tool_execute` awaits before its step starts, concurrent calls can start steps in a different order on recovery. Pass `parallel_execution_mode='sequential'` to the durability capability to prevent this.
 
@@ -375,7 +382,7 @@ Resource limits still apply, but `max_duration_seconds` and the sleep allowance 
 Limitations:
 
 - Side effects from code that already ran can't be undone.
-- With a [parallel `InputGuardrail`](guardrails.md#parallel-input-guards), nested calls and host module calls from eager statements wait for its verdict, so a blocked prompt runs no tool or module function.
+- With a [parallel `InputGuardrail`](guardrails.md#parallel-input-guards), eager execution starts once the guard allows the prompt, so a blocked prompt runs none of the snippet: no statement, mount write, `os_access` call, tool or module function, and no REPL state is saved.
 - If the model later requests `restart: true`, some work may run again.
 - If the model changes an earlier line while streaming, `CodeMode` resets the REPL and asks it to resend the code.
 - Eager mode trusts the provider to keep the streamed `run_code` part and its tool name; if a provider removes or renames it, work already run can't be undone.
@@ -591,7 +598,7 @@ agent = Agent(
 )
 ```
 
-Follow the [Pydantic AI Temporal guide](../durable_execution/temporal.md) to call the plain agent from a workflow and register its activities with `PydanticAIPlugin` and either `__pydantic_ai_agents__` or `AgentPlugin`.
+Follow the [Pydantic AI Temporal guide](temporal.md) to call the plain agent from a workflow and register its activities with `PydanticAIPlugin` and either `__pydantic_ai_agents__` or `AgentPlugin`.
 
 `run_code` executes in workflow code and runs again on replay, which rebuilds the REPL from the recorded snippets and activity results. Model requests and, by default, nested tool calls are activities, and `asyncio.gather` can schedule nested tool activities concurrently. This works with local workers and `monty_sandbox`; a remote worker whose snippets run in workflow code must be reachable whenever the workflow replays.
 
@@ -720,6 +727,8 @@ agent = Agent('{{ anthropic:medium }}', capabilities=[CodeMode(), RecordSnippets
 ```
 
 `run_code` calls recorded before `CodeMode` declared this kind load as plain [`ToolCallPart`][pydantic_ai.messages.ToolCallPart]s; `ToolCallPart.narrow_type(part, tool_kind='code_mode.run_code')` promotes one.
+
+A hook on a tool the code calls can read the cell it runs inside with `running_cell(ctx)` (from `pydantic_ai_harness.code_mode`): the `run_code` call's `tool_call_id`, the `code` run so far (with `eager=True`, only the statements the model has written yet), and the cell's `tool_calls` and `tool_returns` so far. It returns `None` outside a cell, including for the calls of another agent run that a cell's call started, such as a delegate's. A call `speculate` launches early sees the cell's code as streamed so far, and only itself among its calls.
 
 ## In practice
 
@@ -856,7 +865,7 @@ Calls into a module behave like this:
 - **Values** cross as Monty converts them, so tuples, sets, `bytes` and dates arrive unchanged. A value it can't convert fails the snippet with a `TypeError`. Return plain data.
 - **Not tool calls**: module calls don't count toward `max_tool_calls` (each one counts toward `max_suspensions`, as every sandbox pause does), and they don't appear in the message history or in the `run_code` metadata. They emit no spans of their own; instrument your functions if you want them traced.
 
-Under durable execution, module functions run in workflow code, as `os_access` does, so they run again when a [Temporal](#temporal-durability) workflow or an [Azure Durable Task](#azure-durable-task-durability) orchestration replays, or a DBOS or Prefect workflow recovers. Keep them to cheap reads that return the same result each time: under Azure Durable Task they run on the orchestrator thread, outside the snippet's time limit. Put side effects in a tool the engine records as an activity, step or task (under DBOS, one decorated with `@DBOS.step`; see [Tools with side effects](../durable_execution/dbos.md#tools-with-side-effects)), and make it idempotent, since a recorded call can still run again if it fails before its result is saved.
+Under durable execution, module functions run in workflow code, as `os_access` does, so they run again when a [Temporal](#temporal-durability) workflow or an [Azure Durable Task](#azure-durable-task-durability) orchestration replays, or a DBOS or Prefect workflow recovers. Keep them to cheap reads that return the same result each time: under Azure Durable Task they run on the orchestrator thread, outside the snippet's time limit. Put side effects in a tool the engine records as an activity, step or task (under DBOS, one decorated with `@DBOS.step`; see [Tools with side effects](dbos.md#tools-with-side-effects)), and make it idempotent, since a recorded call can still run again if it fails before its result is saved.
 
 ## Sandbox restrictions
 

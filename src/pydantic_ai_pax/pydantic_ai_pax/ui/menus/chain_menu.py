@@ -193,16 +193,13 @@ def _pick_member(context: CommandContext, models: list[str], runners: Runners) -
     # Only models a chain can run: provider-qualified, installed, not chains, and not in it already.
     saved = [model for model in context.store.models() if _member_problem(model, models) is None]
     rows = [MenuItem(model, value=model) for model in saved]
-    picked = runners.run_list(
+    builder = (
         MenuBuilder('Add a model to the chain')
         .style(markdown_style())
         .items([*rows, MenuItem('Type a model name...', value=_Row.TYPE)])
-        .searchable()
         .preview(lambda item: 'Saved models come from /model add.' if item.value is _Row.TYPE else str(item.value))
-        .footer_hint('type to filter - Enter add - Esc back')
-        .key_source(menu_key)
-        .build()
     )
+    picked = runners.run_list(slash_search(builder, footer='Enter add - Esc back', key_source=menu_key))
     value = None if picked.cancelled or picked.item is None else picked.item.value
     if value is not _Row.TYPE:
         return value if isinstance(value, str) else None

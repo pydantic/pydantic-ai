@@ -455,11 +455,13 @@ def test_menu_validates_resets_and_flags_a_missing_key() -> None:
     assert source.reset(rows['read_only']) == 'Reset Tools.'
     assert source.current(rows['read_only']) == 'true'
     assert source.current(rows['features']) == 'every group'
-    assert source.reset(rows['key']).startswith('The API key has no default')
     api_keys.save_key(name=KEY, value='saved')
     save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     rows = {row.key: row for row in source.rows()}
     assert rows['key'].note == '' and source.current(rows['key']) == KEY
+    assert source.reset(rows['key']).startswith('PostHog no longer uses a /keys entry')
+    assert source.current(rows['key']) == '(none)' and KEY in api_keys.load_keys(), 'the key itself stays in /keys'
+    save_credentials(account='posthog', value=f'{{"token": {{"name": "{KEY}"}}}}')
     api_keys.delete_key(name=KEY)
     assert {row.key: row for row in source.rows()}['key'].note == 'needs a key'
     browser = PostHogSource(PluginHost[None](name='posthog', console=Console(), settings={'auth': 'browser'}))

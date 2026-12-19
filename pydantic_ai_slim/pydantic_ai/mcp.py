@@ -9,8 +9,8 @@ import ssl
 import warnings
 import weakref
 from abc import ABC
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -26,8 +26,10 @@ from typing import (
     cast,
     overload,
 )
+from urllib.parse import urlsplit
 
 import anyio
+import httpx2
 import pydantic_core
 from pydantic import AnyUrl, Field, TypeAdapter
 from typing_extensions import TypedDict
@@ -40,7 +42,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefin
 # importing a family that the other generation's installs don't ship.
 from ._context_size import context_input_tokens
 from ._genai_prices import fill_response_cost
-from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout
+from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout, legacy_httpx
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets.abstract import AbstractToolset, ToolsetTool
@@ -78,6 +80,7 @@ from mcp import types as mcp_types
 # (`fastmcp-slim[client]`) does NOT ship, so guard that import separately — `MCPToolsetClient` widens to `Any`
 # for it, and code that takes an in-process server is unreachable in that environment.
 if TYPE_CHECKING:
+    import httpx
     from fastmcp.client.client import CallToolResult
     from fastmcp.server import FastMCP
 else:
@@ -88,12 +91,20 @@ else:
 
 
 # after mcp imports so any import error maps to this file, not _mcp.py
-from . import _mcp, _usage_attribution, _utils, exceptions, messages, models
+from . import _mcp, _run_user, _usage_attribution, _utils, exceptions, messages, models
 from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult, app_resource_uri
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from ._usage_reservations import RequestReservation
 from .settings import ModelSettings
+
+# fastmcp 3 raises legacy `httpx`'s `HTTPStatusError`, fastmcp 4 `httpx2`'s; legacy `httpx` may not be installed.
+_HTTP_STATUS_ERRORS: tuple[type[httpx2.HTTPStatusError], type[httpx.HTTPStatusError]] = (
+    httpx2.HTTPStatusError,
+    # Without legacy `httpx` the second entry repeats the first, which an `except` clause accepts.
+    httpx2.HTTPStatusError if legacy_httpx is None else legacy_httpx.HTTPStatusError,  # pyright: ignore[reportAssignmentType]
+)
 
 
 class _MCPSDKServer(Protocol):
@@ -1466,13 +1477,15 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # A kept-alive stdio transport starts a connection task that outlives this run, and
         # `asyncio.create_task` snapshots the current context into it: the run's
         # `RunContext` would pin the agent, toolset and transport until the server stops,
-        # and the run's span would be credited with sampling served for later runs.
-        # Connect it without the ambient run context or usage accumulator; every other transport keeps them.
+        # the run's span would be credited with sampling served for later runs, and a run a
+        # handler starts would inherit the opening run's `user_id`.
+        # Connect it without the ambient run context, usage accumulator or user; every other transport keeps them.
         keeps_connection = isinstance(transport, StdioTransport) and transport.keep_alive
         session_run_context = get_current_run_context() if keeps_connection else None
         with (
             set_current_run_context(None) if keeps_connection else nullcontext(),
             _usage_attribution.accumulate(None) if keeps_connection else nullcontext(),
+            _run_user.bind_user_id(None) if keeps_connection else nullcontext(),
         ):
             await exit_stack.enter_async_context(self.client)
         return keeps_connection, session_run_context
@@ -1502,7 +1515,19 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # once initialization fully succeeds, so `_initialized` can't see stale data from a
         # session that got torn down mid-setup.
         async with AsyncExitStack() as exit_stack:
-            keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            try:
+                keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            except _HTTP_STATUS_ERRORS as e:
+                # The text of an HTTP status error carries the server's full URL, path and query included,
+                # and an error's text can reach logs and UI clients: report only the status and the origin.
+                # `type(e)` is one of two HTTPX families' errors, and pyright can't pair it with its own
+                # `request` and `response`, so it flags the arguments below as the other family's.
+                origin = urlsplit(str(e.request.url))
+                raise type(e)(
+                    f'HTTP status {e.response.status_code} from {origin.scheme}://{origin.netloc.rpartition("@")[2]}',
+                    request=e.request,  # pyright: ignore[reportArgumentType]
+                    response=e.response,  # pyright: ignore[reportArgumentType]
+                ) from e
             # A modern (sessionless) session has no `initialize` handshake, so server
             # metadata comes from era-neutral client properties; older clients only populate
             # `initialize_result`.
@@ -2299,18 +2324,15 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
             run_context = current_toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
         # The server picks how many requests to make and their `max_tokens`, so each one is checked against the run's
         # limits and counted in its usage, like the run's own model requests.
-        if run_context is not None and run_context.usage_limits is not None:
-            run_context.usage_limits.check_before_request(run_context.usage)
-            # A server that catches the error a crossed limit raises can ask again, which the run's own requests can't.
-            run_context.usage_limits.check_tokens(run_context.usage)
-        # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
-        with (
-            set_current_run_context(run_context),
-            suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
-        ):
-            model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
-        if run_context is not None:
-            _record_sampling_request(run_context, model_response)
+        with _reserved_sampling_request(run_context) as reservation:
+            # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
+            with (
+                set_current_run_context(run_context),
+                suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
+            ):
+                model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
+            if run_context is not None and reservation is not None:
+                _record_sampling_request(run_context, model_response, reservation)
         return mcp_types.CreateMessageResult(
             role='assistant',
             content=_mcp.map_from_model_response(model_response),
@@ -2320,13 +2342,38 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
     return handler
 
 
-def _record_sampling_request(run_context: RunContext[object], response: messages.ModelResponse) -> None:
+@contextmanager
+def _reserved_sampling_request(run_context: RunContext[object] | None) -> Generator[RequestReservation | None]:
+    """Check a sampling request against the run's limits and reserve it until it's counted, or the block ends.
+
+    Each request is checked and counted in the usage of the run it's served in, like the run's own model requests, so
+    the requests a server asks for at once, or while the run's own request is in flight, can't all pass the check.
+    """
+    if run_context is None:
+        yield None
+        return
+    reservation = RequestReservation(run_context.usage)
+    try:
+        if (usage_limits := run_context.usage_limits) is not None:
+            reservation.reserve(usage_limits)
+            # A server that catches the error a crossed limit raises can ask again, which the run's own requests can't.
+            usage_limits.check_tokens(run_context.usage)
+        yield reservation
+    finally:
+        reservation.release()
+
+
+def _record_sampling_request(
+    run_context: RunContext[object], response: messages.ModelResponse, reservation: RequestReservation
+) -> None:
     """Count a sampling request in the usage of the run it was served in, then check the run's token and cost limits.
 
     A kept-alive stdio connection serves it outside any run's span (see `MCPToolset._enter_client`), so the run's
     usage counts it and the run's span leaves it out.
     """
     _usage_attribution.record_request(run_context.usage)
+    # With no `await` since the count, so no other run sees the request both reserved and counted.
+    reservation.release()
     fill_response_cost(response)
     _usage_attribution.record_usage(run_context.usage, response.usage)
     if (usage_limits := run_context.usage_limits) is not None:

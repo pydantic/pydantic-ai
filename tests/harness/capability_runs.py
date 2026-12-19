@@ -34,10 +34,11 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.sub_agents import ParentMessagePart
 
 from .. import capability_cases as core
 from ..append_only import OneCallPerResponse, build_calls, discover_capabilities, drain_events
-from ..capability_cases import CORE_CAPABILITY_PACKAGES, CapabilityCase
+from ..capability_cases import CORE_CAPABILITY_PACKAGES, CapabilityCase, lowered
 from .capability_cases import CASES as HARNESS_CASES, HARNESS_CAPABILITY_PACKAGES
 
 CASES: dict[str, CapabilityCase] = {**core.CASES, **HARNESS_CASES}
@@ -161,7 +162,12 @@ def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = Fals
     prompt's, which a history sent again stores as one request with it.
     """
     requests = [message for message in messages if isinstance(message, ModelRequest)]
-    prompt = next(i for i, request in enumerate(requests) if any(isinstance(p, UserPromptPart) for p in request.parts))
+    # A sub-agent's task reaches it as the delegating agent's message, not a user prompt.
+    prompt = next(
+        i
+        for i, request in enumerate(requests)
+        if any(isinstance(p, UserPromptPart | ParentMessagePart) for p in request.parts)
+    )
     return [
         seen_part(part, with_content=with_content)
         for request in requests[prompt + 1 :]
@@ -207,7 +213,7 @@ class RouteRun:
 
 
 async def build_lowered(calls: Calls, directory: Path) -> tuple[list[AbstractCapability[None]], Observer]:
-    capabilities = await build_calls(calls.build, directory)
+    capabilities = await build_calls(lowered(calls).build, directory)
     return [capability.with_authority('none') for capability in capabilities], Observer()
 
 
@@ -219,7 +225,11 @@ def tools_ran(calls: Calls, observer: Observer) -> list[str]:
 async def run_native(calls: Calls, directory: Path) -> RouteRun:
     """What `calls` do as plain tool calls."""
     capabilities, observer = await build_lowered(calls, directory)
-    agent = Agent(OneCallPerResponse(calls.made).model, deps_type=type(None), capabilities=[*capabilities, observer])
+    agent = Agent(
+        OneCallPerResponse(lowered(calls).made).model,
+        deps_type=type(None),
+        capabilities=[*capabilities, observer],
+    )
     result = await agent.run('go', event_stream_handler=drain_events)
     return RouteRun(result.all_messages(), tools_ran(calls, observer), observer.params[-1])
 

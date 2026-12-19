@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import re
 import warnings
 from abc import ABC, abstractmethod
@@ -28,13 +29,19 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypeVar
 
 from pydantic_ai import CancellationToken, DeferredToolRequests, DeferredToolResults, _instructions
+from pydantic_ai._capability_loads import keep_capability_revocations
 from pydantic_ai._conversation_marks import mark_stored
+from pydantic_ai._deferred_capabilities import (
+    code_unloaded_capability_ids,
+    filter_revoked_loads,
+    without_tool_removals,
+)
 from pydantic_ai._instrumentation import record_exception
 from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.abstract import AgentMetadata
-from pydantic_ai.capabilities import AbstractCapability, ReinjectSystemPrompt
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ReinjectSystemPrompt
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationStore
 from pydantic_ai.exceptions import UserError
@@ -100,6 +107,8 @@ from ._utils import (
 )
 
 if TYPE_CHECKING:
+    from types import FrameType
+
     from starlette.requests import Request
     from starlette.responses import Response, StreamingResponse
 
@@ -412,7 +421,11 @@ def is_request_compaction_part(part: CompactionPart) -> bool:
 
 
 def tool_availability_delta_payload(part: ToolAvailabilityDeltaPart) -> dict[str, Any]:
-    """Serialize a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] for a UI data channel."""
+    """Serialize a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] for a UI data channel.
+
+    `tools_removed` stays on the server: it names the tools of a capability the application unloaded, which is
+    server-side policy, and `sanitize_messages` resets it on every part a client sends back anyway.
+    """
     return {'added': part.tools_added, 'tool_call_id': part.tool_call_id}
 
 
@@ -428,6 +441,8 @@ def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvai
     except ValidationError:
         return ToolAvailabilityDeltaPart()
     part.tools_added = [name for name in part.tools_added if _TOOL_NAME_PATTERN.fullmatch(name)]
+    # A removal is the server's record of an unload, which it never sends: one a client sends is ignored.
+    part.tools_removed = []
     if part.tool_call_id is not None and not part.tool_call_id.strip():
         part.tool_call_id = None
     return part
@@ -435,7 +450,7 @@ def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvai
 
 RejectedResponseOutcome: TypeAlias = Literal['retried', 'replaced']
 """What followed a rejected response, as a UI rejection payload's `outcome` reports it: `'retried'` when the model was
-asked again, or `'replaced'` when a capability answered instead."""
+asked again, or `'replaced'` when a capability or another attempt at the request answered instead."""
 
 
 def model_response_rejected_payload(event: ModelResponseRejectedEvent) -> dict[str, Any]:
@@ -463,7 +478,8 @@ def capability_load_delta_payload(part: CapabilityLoadDeltaPart) -> dict[str, An
     The part rides through the client like a `ToolAvailabilityDeltaPart`, because it's what keeps a capability
     loaded from code loaded: leaving it out would unload the capability on the request after a round trip. An unload
     rides along too, as `unloaded` when there is one, for the client to show; `sanitize_messages` never takes one back
-    from a client, as unloads are enforced from the history the server holds.
+    from a client, as unloads are enforced from the history the server holds. Whether the model can load it again,
+    `reloadable`, stays on the server: it's the application's policy, and a client couldn't send it back either.
     """
     payload: dict[str, Any] = {'loaded': part.loaded, 'tool_call_id': part.tool_call_id}
     if part.unloaded:
@@ -484,6 +500,7 @@ def capability_load_delta_from_payload(payload: Mapping[str, Any]) -> Capability
             {
                 'loaded': payload.get('loaded'),
                 'unloaded': payload.get('unloaded') or [],
+                # `reloadable` is the server's policy, which it never sends: one a client sends is ignored.
                 'tool_call_id': payload.get('tool_call_id'),
             }
         )
@@ -627,6 +644,27 @@ class _ServerHeldTurn:
     """
 
 
+def _revoked_capability_ids(messages: Sequence[ModelMessage]) -> set[str]:
+    """The capabilities the application unloaded for good in `messages`, which neither the model nor a client can load."""
+    return {id_ for id_, reloadable in code_unloaded_capability_ids(messages).items() if not reloadable}
+
+
+def _drop_revoked_capability_loads(
+    messages: Sequence[ModelMessage], revoked: set[str], trusted_history: Sequence[ModelMessage] = ()
+) -> list[ModelMessage]:
+    """Drop the loads of the `revoked` capabilities from client-supplied messages: `CapabilityLoadDeltaPart`s and `load_capability` exchanges.
+
+    A capability the application unloaded for good can't be loaded again by the model, so a client-supplied record
+    of a load, which would end the unload, mustn't either. The exchanges dropped are those of the calls that name a
+    revoked capability, whether the client supplied the call or `trusted_history` holds it, so a client can't answer a
+    trusted load call with a return of its own. A part left with no loads and no unloads is dropped, and so is a
+    message left with no parts.
+    """
+    if not revoked:
+        return list(messages)
+    return filter_revoked_loads((*trusted_history, *messages), revoked, client_start=len(trusted_history))
+
+
 def _take_new_turn(
     message_history: Sequence[ModelMessage],
     client_messages: Sequence[ModelMessage],
@@ -652,12 +690,20 @@ def _take_new_turn(
     Tool results in the new turn are kept only for calls the stored history's last response is still
     waiting on, and a kept `ToolReturnPart` is rebuilt from the stored call it answers, so it takes that call's tool
     name, not the one the client sent. A deprecated `RetryPromptPart`, which no built-in adapter loads, is kept as
-    sent. Copies of the results kept from the cut request are dropped without a warning, as an
-    honest client resubmits them too, and other results with one. Compaction parts are never kept, as
+    sent. Two kinds of result are dropped without a warning, because an honest client sends them: copies of the
+    results kept from the cut request, and results for calls of the last response that the history already
+    answers, which a plain continuation sends when it echoes the stored history back. Other results drop with
+    one. Compaction parts are never kept, as
     the client doesn't own the history they would cut off. See `_drop_compaction_parts`. Nor are
     `CapabilityLoadDeltaPart`s: the stored history has the loads the server recorded, and a client-supplied one would
     load a capability no part of the run loaded, as a client-made `load_capability` exchange would if it weren't
-    dropped with the response it's in.
+    dropped with the response it's in. A client's return for a stored `load_capability` call naming a capability the
+    application unloaded for good is dropped too, so the call stays pending: see `_drop_revoked_capability_loads`.
+
+    An unload the application made for good (`reloadable=False`) that the cut drops is recorded again at the end of
+    the kept history, after the last load of its capability, as a compaction does: only the application can end it,
+    and a client resubmitting an earlier message mustn't. A reloadable unload the cut drops stays dropped, as it
+    would for an application that runs from an earlier point of the history itself.
 
     `waiting_on` is the stored conversation's deferred tool requests, when a conversation store says what
     each pending call is waiting for: a tool result is then kept only for a call waiting on one, not for a
@@ -667,11 +713,14 @@ def _take_new_turn(
     new_turn = client_messages[last_response + 1 :]
 
     history = list(message_history)
+    # Read from the whole stored history: a resubmission must not end an unload the application made for good.
+    revoked = _revoked_capability_ids(history)
     resubmitted_results: set[str] = set()
     ui_message_id = get_ui_message_id(new_turn[0]) if new_turn else None
     cut_at = _resubmitted_request_index(history, ui_message_id)
     if cut_at is not None:
         history, resubmitted_results = _cut_history(history, cut_at)
+        history = keep_capability_revocations(message_history, history, index=len(history), deferred_ids=None)
     elif regenerate:
         raise UserError(
             f'The message to regenerate ({ui_message_id!r}) is not in the stored conversation. Either the server never '
@@ -680,14 +729,16 @@ def _take_new_turn(
             f'or reload the conversation from the server.'
         )
 
+    new_turn = _drop_revoked_capability_loads(new_turn, revoked, history)
     calls = {call.tool_call_id: call for call in pending_tool_calls(history)}
     pending = set(calls)
     answerable = _waiting_for_results(pending, waiting_on)
+    quiet_call_ids = resubmitted_results | answered_tool_call_ids(history)
     kept: list[ModelMessage] = []
     dropped = 0
     for message in new_turn:
         assert isinstance(message, ModelRequest)
-        parts, message_dropped = _answering_parts(message, calls, answerable, pending, resubmitted_results)
+        parts, message_dropped = _answering_parts(message, calls, answerable, pending, quiet_call_ids)
         dropped += message_dropped
         if parts == message.parts:
             kept.append(message)
@@ -731,22 +782,25 @@ def _answering_parts(
     calls: Mapping[str, ToolCallPart],
     answerable: set[str],
     pending: set[str],
-    resubmitted_results: set[str],
+    quiet_call_ids: set[str],
 ) -> tuple[list[ModelRequestPart], int]:
     """The parts of a new-turn `message` that `_take_new_turn` keeps, and how many tool results it drops with a warning.
 
     Each kept tool result answers its call, so the call is discarded from `answerable` and `pending`. A kept
     `ToolReturnPart` that doesn't match that call, found by its id in `calls`, is rebuilt from it, so it takes the
     stored call's tool name.
+    A result whose call is in `quiet_call_ids` drops without a warning: the calls of the cut request's
+    results, and the calls of the stored history's last response that the history already answers.
     """
     parts: list[ModelRequestPart] = []
     dropped = 0
     for part in message.parts:
         if isinstance(part, CapabilityLoadDeltaPart):
             continue
+        part = without_tool_removals(part)
         if _is_tool_result_part(part):
             if part.tool_call_id not in answerable:
-                dropped += part.tool_call_id not in resubmitted_results
+                dropped += part.tool_call_id not in quiet_call_ids
                 continue
             answerable.discard(part.tool_call_id)
             pending.discard(part.tool_call_id)
@@ -811,6 +865,10 @@ _CONVERSATION_CHANGED_WHILE_LOADING = (
     'The conversation was changed by another request while it was being loaded, so this request did not run. '
     'Reload the conversation from the server and try again.'
 )
+_CONVERSATION_MOVED_ON = (
+    'The stored conversation has changed since the client last saw it, say on another branch or in another tab, '
+    'so this request did not run. Reload the conversation from the server and try again.'
+)
 _CONVERSATION_LOAD_FAILED = 'The conversation could not be loaded, so this request did not run. Try again later.'
 _CONVERSATION_SAVE_FAILED = 'The conversation could not be saved, so this turn was not saved. Try again later.'
 
@@ -868,6 +926,16 @@ def pending_tool_calls(message_history: Sequence[ModelMessage]) -> list[ToolCall
     return _dangling_tool_calls_by_response(history).get(last_response, [])
 
 
+def answered_tool_call_ids(message_history: Sequence[ModelMessage]) -> set[str]:
+    """The ids of the tool calls of `message_history`'s last response that a request after it answers."""
+    history = list(message_history)
+    last_response = [m for m in history if isinstance(m, ModelResponse)][-1:]
+    called = {
+        part.tool_call_id for response in last_response for part in response.parts if isinstance(part, ToolCallPart)
+    }
+    return called - {call.tool_call_id for call in pending_tool_calls(history)}
+
+
 def warn_dropped_tool_results(dropped: int, *, stacklevel: int) -> None:
     """Warn that a server-held history dropped client tool results for calls that aren't waiting on one.
 
@@ -890,10 +958,11 @@ class _DefaultUIVisibility(AbstractCapability[AgentDepsT]):
     stream sent.
     """
 
-    # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
-    _safe_at_runtime: ClassVar[bool] = True
-
     visibility: ToolUIVisibility
+
+    # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return [
@@ -1349,6 +1418,27 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         """
         return None
 
+    @cached_property
+    def conversation_entry_id(self) -> str | None:
+        """The id of the last stored entry the client was told about, if the request says.
+
+        That's the last of the `entry_ids` sent after the client's latest save, or the stored conversation's
+        last entry id when the client loaded it. An edit or a regenerate sends that same id, not the id
+        of the message it resubmits.
+
+        With a [`conversation_store`][pydantic_ai.ui.UIAdapter.conversation_store], a request whose
+        entry isn't the stored conversation's last one is rejected before the run: the client shows a
+        history the stored conversation has moved on from, as a tab on another branch does, so its turn
+        would follow messages it doesn't show. A request that doesn't say is appended to the stored
+        conversation as it is.
+
+        The client gets the entry ids from the `data-conversation-saved` part or `pydantic_ai_conversation_saved`
+        event sent after each save, and from the app when it loads the conversation, say as the
+        [`ConversationRecord.head_id`][pydantic_ai.conversation_store.ConversationRecord.head_id].
+        Subclasses for protocols that carry it should override this.
+        """
+        return None
+
     def sanitize_messages(
         self,
         messages: Sequence[ModelMessage],
@@ -1456,7 +1546,12 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 # A client-supplied compaction part would trim the trusted server-side history off the
                 # wire, so only the server's own boundaries are honored. See `_drop_compaction_parts`.
                 frontend_messages = _drop_compaction_parts(frontend_messages)
-                # A client-supplied unload is never taken either: `sanitize_messages` below resets it.
+                # A client-supplied unload is never taken: `sanitize_messages` below resets it. Its loads stay, except
+                # those of a capability the application unloaded for good, which the model can't undo either: a
+                # client can already load a capability it was offered.
+                frontend_messages = _drop_revoked_capability_loads(
+                    frontend_messages, _revoked_capability_ids(message_history), message_history
+                )
         # `sanitize_messages` must be the last step that drops or merges client messages. Its final step
         # strips unresolved tool calls from the end of the history, and a run without a new prompt
         # executes the tool calls of whatever response ends up last. Dropping or merging a message after
@@ -1582,6 +1677,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             raise UserError(f'Conversation {conversation_id!r} was not found.')
         if loaded is not None and (record is None or record.revision != loaded.revision):
             raise UserError(_CONVERSATION_CHANGED_WHILE_LOADING)
+        if (entry_id := self.conversation_entry_id) is not None and entry_id != (
+            record.head_id if record is not None else None
+        ):
+            raise UserError(_CONVERSATION_MOVED_ON)
         return loaded
 
     async def _save_conversation(self, result: AgentRunResult[Any]) -> None:
@@ -1757,11 +1856,13 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             metadata: Optional metadata to attach to this run. Accepts a dictionary or a callable taking
                 [`RunContext`][pydantic_ai.tools.RunContext]; merged with the agent's configured metadata.
             infer_name: Whether to try to infer the agent name from the call frame if it's not set.
+                An override that calls `super()` is skipped, so the name comes from the override's caller.
             toolsets: Optional additional toolsets for this run.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
                 Use `capabilities=[NativeTool(...)]` to add provider-side native tools per request.
             workspace: Optional [workspace](../../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
         """
+        self._infer_agent_name(infer_name, inspect.currentframe())
         if conversation_id is None:
             conversation_id = self.conversation_id
         self._check_conversation_store_run(message_history, conversation_id, usage)
@@ -1839,7 +1940,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 usage_limits=usage_limits,
                 usage=usage,
                 metadata=metadata,
-                infer_name=infer_name,
+                infer_name=False,
                 toolsets=toolsets,
                 capabilities=run_capabilities,
                 workspace=workspace,
@@ -1859,6 +1960,27 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         if self._client_holds_history:
             warn_client_held_history_with_hidden_tools(stacklevel=4)
         return [_DefaultUIVisibility(self.default_ui_visibility)]
+
+    def _infer_agent_name(self, infer_name: bool, entry_frame: FrameType | None) -> None:
+        """Infer the agent's name from the caller of this adapter, given the frame of the method inferring it.
+
+        The caller is the first frame outside the adapter: a method of this adapter, like a subclass's `run_stream`
+        that calls `super().run_stream()`, or a classmethod of its class, like `dispatch_request`, holds the agent
+        as its own local or parameter and would name it after that.
+        """
+        if not infer_name or self.agent.name is not None:
+            return
+        frame = entry_frame
+        while frame is not None and (caller := frame.f_back) is not None and caller.f_code.co_argcount:
+            receiver_name = caller.f_code.co_varnames[0]
+            receiver = caller.f_locals.get(receiver_name)
+            if receiver_name == 'self' and receiver is self:
+                frame = caller
+            elif receiver_name == 'cls' and isinstance(receiver, type) and isinstance(self, receiver):
+                frame = caller
+            else:
+                break
+        self.agent._infer_name(frame)  # pyright: ignore[reportPrivateUsage]
 
     def run_stream(
         self,
@@ -1910,6 +2032,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             metadata: Optional metadata to attach to this run. Accepts a dictionary or a callable taking
                 [`RunContext`][pydantic_ai.tools.RunContext]; merged with the agent's configured metadata.
             infer_name: Whether to try to infer the agent name from the call frame if it's not set.
+                An override that calls `super()` is skipped, so the name comes from the override's caller.
             toolsets: Optional additional toolsets for this run.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
                 Use `capabilities=[NativeTool(...)]` to add provider-side native tools per request.
@@ -2015,6 +2138,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             metadata: Optional metadata to attach to this run. Accepts a dictionary or a callable taking
                 [`RunContext`][pydantic_ai.tools.RunContext]; merged with the agent's configured metadata.
             infer_name: Whether to try to infer the agent name from the call frame if it's not set.
+                An override that calls `super()` is skipped, so the name comes from the override's caller.
             toolsets: Optional additional toolsets for this run.
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/) for this run, merged with the agent's configured capabilities.
                 Use `capabilities=[NativeTool(...)]` to add provider-side native tools per request.

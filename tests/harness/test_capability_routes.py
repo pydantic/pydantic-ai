@@ -33,6 +33,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import BackgroundTools, CodeMode, SubAgent, SubAgents, ToolBridge
 
 from ..append_only import OneCallPerResponse, ToolArgs, ToolCall, drain_events, run_through_ui, ui_imports_successful
+from ..capability_cases import lowered
 from ..conftest import try_import
 from .capability_runs import (
     CASES,
@@ -101,7 +102,10 @@ _WRAPS: dict[Route, Callable[[str, ToolArgs, AgentInfo], ToolCall]] = {
 
 
 _PULL = 'https://github.com/pydantic/pydantic-ai/pull/'
-_CONTENT = f"{_PULL}14327: a nested call's `ToolReturn.content` is attributed to the route's own tool"
+_CONTENT = (
+    f"{_PULL}14327: a nested call's `str` `ToolReturn.content` is stored as a one-item list, which the model sees the "
+    'same, framed and attributed alike (`_code_tools.py`, `segment_content`)'
+)
 _ISSUE = 'https://github.com/pydantic/pydantic-ai/issues/'
 _BACKGROUND_NAME = (
     f'{_ISSUE}12391: `BackgroundTools` folds `ToolReturn.content` into its result frame, which keeps the frame but drops the '
@@ -130,12 +134,11 @@ _CODE_MODE_PAIRS: tuple[tuple[str, Route], ...] = (
 )
 
 KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
+    ('probe:tool_return_content', 'code_mode'): (_CONTENT, AssertionError),
+    ('probe:tool_return_content', 'ipython_code_mode'): (_CONTENT, AssertionError),
     **{pair: (_CODE_MODE_TWICE, UserError) for pair in _CODE_MODE_PAIRS},
     ('Coder', 'sub_agent'): (_DELEGATES_TO_SELF, UserError),
     ('Permissions', 'background_tools'): (_BACKGROUND_SKIP, SkipToolExecution),
-    ('probe:tool_return_content', 'code_mode'): (_CONTENT, AssertionError),
-    ('probe:tool_return_content', 'ipython_code_mode'): (_CONTENT, AssertionError),
-    ('probe:tool_return_content', 'tool_bridge'): (_CONTENT, AssertionError),
     ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
@@ -212,7 +215,7 @@ async def _through(
         return RouteRun(loaded, native.ran)
     capabilities, observer = await build_lowered(calls, directory)
     # A sub-agent's run doesn't stream.
-    script = OneCallPerResponse(calls.made, wrap=_WRAPS.get(route), unstreamed=route == 'sub_agent')
+    script = OneCallPerResponse(lowered(calls).made, wrap=_WRAPS.get(route), unstreamed=route == 'sub_agent')
     if route in ('vercel_ai', 'ag_ui'):
         agent = Agent(script.model, deps_type=type(None), capabilities=[*capabilities, observer])
         protocol: Literal['vercel', 'agui'] = 'vercel' if route == 'vercel_ai' else 'agui'
