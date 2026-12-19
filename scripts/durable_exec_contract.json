@@ -3423,6 +3423,17 @@
         "src/pydantic_ai_harness/pydantic_ai_harness/render/_capability.py::<module>"
       ]
     },
+    "AbstractCapability._can_change_executed_args": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._can_change_executed_args"
+      ]
+    },
     "AbstractCapability._can_supply_model": {
       "engines": [
         "durable_exec"
@@ -4186,6 +4197,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>"
       ]
     },
+    "_EXECUTED_ARGS_HOOKS": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>"
+      ]
+    },
     "_RunIdInputsFactory": {
       "engines": [
         "prefect"
@@ -4217,6 +4239,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::<module>"
+      ]
+    },
+    "_overrides_any": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>"
       ]
     },
     "leaf_capabilities": {

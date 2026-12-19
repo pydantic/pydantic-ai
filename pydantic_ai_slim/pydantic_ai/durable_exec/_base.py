@@ -46,6 +46,7 @@ from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.agent.wrapper import WrapperAgent
 from pydantic_ai.capabilities import ModelFallback, ProcessEventStream, SetToolMetadata
 from pydantic_ai.capabilities.abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
     AbstractCapability,
     AgentNode,
     CapabilityOrdering,
@@ -53,6 +54,7 @@ from pydantic_ai.capabilities.abstract import (
     WrapModelRequestHandler,
     WrapRunHandler,
     WrapToolExecuteHandler,
+    _overrides_any,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
     select_workspace,
 )
@@ -2155,6 +2157,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         tool makes itself, such as `CodeMode`'s, run one at a time. Here, they run as they always have.
         """
         return False
+
+    @property
+    def _can_change_executed_args(self) -> bool:
+        # Its own `wrap_tool_execute` hands the arguments to the handler unchanged on every exit.
+        return _overrides_any(self, BaseDurabilityCapability, _EXECUTED_ARGS_HOOKS)
 
     async def wrap_tool_execute(
         self,

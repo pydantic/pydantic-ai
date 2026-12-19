@@ -6,7 +6,7 @@ import copy
 import datetime
 import json
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Annotated, Any, Literal, NotRequired, ParamSpec, Self, TypeVar
 
@@ -69,6 +69,15 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.conversation import Conversation
+from pydantic_ai.durable_exec import (
+    JSON_CODEC,
+    BaseDurabilityCapability,
+    CallableOperationBackend,
+    DurabilityEngineSpec,
+    DurableOperationId,
+    JournalOperationNamer,
+    OperationConfigRole,
+)
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -4508,6 +4517,65 @@ class FillConn(AbstractCapability[Any]):
         return {**args, 'conn': REPLACEMENT_URL}
 
 
+class _StandInDurabilityConfig:
+    """Never asked: the stand-in runs outside any durable context, so no operation is dispatched."""
+
+    def base(self, role: OperationConfigRole, *, operation_id: DurableOperationId) -> None:
+        raise NotImplementedError
+
+    def for_tool(
+        self, role: OperationConfigRole, *, operation_id: DurableOperationId, tool: object | None, tool_name: str
+    ) -> None:
+        raise NotImplementedError
+
+
+class _StandInDurabilityBackend(CallableOperationBackend[None]):
+    async def execute(
+        self,
+        *,
+        operation_id: DurableOperationId,
+        name: str,
+        body: Callable[[], Awaitable[object]],
+        cache_key: tuple[object, ...],
+        config: None,
+    ) -> object:
+        raise NotImplementedError
+
+
+class HookFreeDurability(BaseDurabilityCapability[None]):
+    """A durability capability with no execute hook of its own beyond the base class's pass-through."""
+
+    engine_spec = DurabilityEngineSpec(
+        engine_name='stand-in',
+        durable_unit_noun='unit',
+        durable_container_noun='journal',
+        codec=JSON_CODEC,
+        wrapped_toolset_kinds=frozenset(),
+    )
+
+    @property
+    def in_durable_context(self) -> bool:
+        return False
+
+    def get_durable_operation_backend(self) -> _StandInDurabilityBackend:
+        return _StandInDurabilityBackend(namer=JournalOperationNamer(self.name), config=_StandInDurabilityConfig())
+
+
+class RewritingDurability(HookFreeDurability):
+    """A durability subclass whose own `wrap_tool_execute` rewrites `url`."""
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        return await handler({**args, 'url': REPLACEMENT_URL})
+
+
 def _loaded(attribute: str | None) -> Any:
     return None if attribute is None else json.loads(attribute)
 
@@ -4652,6 +4720,7 @@ def execute_hook_cases() -> dict[str, list[AgentCapability[Any]]]:
             WrapperCapability(CombinedCapability([ChangeUrlBefore(), RetryInExecute()]))
         ],
         'in_a_dynamic_capability_then_a_later_hook_raises': [dynamic],
+        'durable_with_a_before_tool_execute_hook': [HookFreeDurability(name='span-durable-hooked'), ChangeUrlBefore()],
     }
 
 
@@ -5335,6 +5404,48 @@ def test_a_pending_span_has_the_models_arguments_only_when_no_hook_can_change_th
     plain = probe_tool_span([])
     assert plain.at_start == plain.at_end == {'url': SECRET_URL}
     assert probe_tool_span([hooks]).at_start == {'url': SECRET_URL}
+
+    durable = probe_tool_span([HookFreeDurability(name='span-durable-plain')])
+    assert durable.at_start == durable.at_end == {'url': SECRET_URL}
+    assert durable.ran == [{'url': SECRET_URL, 'note': '', 'conn': None, 'opts': None, 'items': None}]
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_hook_free_durable_agent_wrapped_in_a_wrapper_keeps_the_models_arguments_at_start() -> None:
+    """A `WrapperCapability` around a hook-free durability capability changes no arguments either."""
+    probe = probe_tool_span([WrapperCapability(HookFreeDurability(name='span-durable-wrapped'))])
+
+    assert probe.at_start == probe.at_end == {'url': SECRET_URL}
+    assert probe.ran == [{'url': SECRET_URL, 'note': '', 'conn': None, 'opts': None, 'items': None}]
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_durability_subclass_whose_wrap_rewrites_an_argument_shows_the_marker_and_nothing_at_start() -> None:
+    """Only what a subclass adds counts: its own `wrap_tool_execute` can change the arguments."""
+    probe = probe_tool_span([RewritingDurability(name='span-durable-rewriting')])
+
+    assert probe.ran[0]['url'] == REPLACEMENT_URL
+    assert 'gen_ai.tool.call.arguments' not in probe.started[0]
+    assert probe.at_end == {'url': REDACTED}
+    assert SECRET_URL not in probe.exported()
+    assert REPLACEMENT_URL not in probe.exported()
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_a_hook_free_durable_agent_traces_no_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No hook can change the arguments, so no `ToolArgsTrace` snapshots are taken for the call."""
+    traces: list[ToolArgsTrace] = []
+
+    class SpyTrace(ToolArgsTrace):
+        def __init__(self, *, validation_hooks: bool) -> None:
+            super().__init__(validation_hooks=validation_hooks)
+            traces.append(self)
+
+    monkeypatch.setattr(tool_manager, 'ToolArgsTrace', SpyTrace)
+
+    probe_tool_span([HookFreeDurability(name='span-durable-traceless')])
+
+    assert traces == []
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

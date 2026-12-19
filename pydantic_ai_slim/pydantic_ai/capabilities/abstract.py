@@ -617,6 +617,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     def _can_change_executed_args(self) -> bool:
         """Whether this capability overrides `before_tool_execute` or `wrap_tool_execute`, which can change the arguments a tool runs with.
 
+        A class whose own execute hooks hand the arguments on unchanged overrides against itself instead
+        (`_overrides_any(self, <ThisClass>, _EXECUTED_ARGS_HOOKS)`), so only what a subclass adds counts.
+
         It does not see a toolset from `get_wrapper_toolset` whose `call_tool` rewrites them.
 
         `Instrumentation` puts no arguments on a call's `execute_tool` span when the span starts if this is true

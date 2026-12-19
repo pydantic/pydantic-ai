@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -23,6 +24,8 @@ from unittest.mock import AsyncMock, patch
 import httpx2
 import pytest
 from httpx import AsyncClient
+from opentelemetry.context import Context
+from opentelemetry.sdk.trace import Span, SpanProcessor, TracerProvider
 from pydantic import BaseModel
 
 from pydantic_ai import (
@@ -3607,6 +3610,53 @@ async def test_dbos_durability_simple_agent(dbos: DBOS) -> None:
     output = await run_durable_agent()
     # The response records the model the request went to, not the DBOS wrapper around it.
     assert output == ('Echo: Hello DBOS', _durability_fn_model.model_id)
+
+
+async def test_dbos_hook_free_agent_execute_tool_span_has_the_models_arguments_at_start(dbos: DBOS) -> None:
+    """A real engine adds no hook that can change the arguments, so the pending span carries them, as on main.
+
+    Not a VCR test: the span's start attributes are what a span processor sees in-process, with no provider
+    exchange to record.
+    """
+    started: list[dict[str, Any]] = []
+
+    class RecordStarts(SpanProcessor):
+        def on_start(self, span: Span, parent_context: Context | None = None) -> None:
+            attributes = dict(span.attributes or {})
+            if attributes.get('gen_ai.operation.name') == 'execute_tool':
+                started.append(attributes)
+
+    provider = TracerProvider()
+    provider.add_span_processor(RecordStarts())
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('fetch', {'url': 'https://example.com/secret'}, tool_call_id='c1')])
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        name='durability_span_args',
+        capabilities=[
+            DBOSDurability(),
+            Instrumentation(
+                settings=InstrumentationSettings(version=5, include_content=True, tracer_provider=provider)
+            ),
+        ],
+    )
+
+    @agent.tool_plain
+    def fetch(url: str) -> str:
+        return 'ok'
+
+    @DBOS.workflow()
+    async def run_durable_agent() -> str:
+        return (await agent.run('Hello DBOS')).output
+
+    assert await run_durable_agent() == 'done'
+
+    [attributes] = started
+    assert json.loads(str(attributes['gen_ai.tool.call.arguments'])) == {'url': 'https://example.com/secret'}
 
 
 async def test_dbos_durability_max_tool_concurrency(dbos: DBOS) -> None:

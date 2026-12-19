@@ -71,6 +71,8 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from .abstract import (
+    _EXECUTED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
+    _VALIDATED_ARGS_HOOKS,  # pyright: ignore[reportPrivateUsage]
     AbstractCapability,
     CapabilityOrdering,
     DurableTraits,
@@ -255,16 +257,12 @@ class Instrumentation(AbstractCapability[Any]):
     @property
     def _can_change_executed_args(self) -> bool:
         # Its own `wrap_tool_execute` only observes the call.
-        return type(self).before_tool_execute is not AbstractCapability.before_tool_execute or (
-            type(self).wrap_tool_execute is not Instrumentation.wrap_tool_execute
-        )
+        return _overrides_any(self, Instrumentation, _EXECUTED_ARGS_HOOKS)
 
     @property
     def _can_change_validated_args(self) -> bool:
         # Its own `on_tool_validate_error` re-raises.
-        return _overrides_any(
-            self, AbstractCapability, ('before_tool_validate', 'wrap_tool_validate', 'after_tool_validate')
-        ) or (type(self).on_tool_validate_error is not Instrumentation.on_tool_validate_error)
+        return _overrides_any(self, Instrumentation, _VALIDATED_ARGS_HOOKS)
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # A realtime session builds its own session and response spans from these settings.
