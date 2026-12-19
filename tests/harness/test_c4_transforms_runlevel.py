@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
+    ToolAvailabilityDeltaPart,
     ToolReturnPart,
 )
 from pydantic_ai_harness.compaction import ResetNoticePart
@@ -87,7 +88,10 @@ async def test_summarizing_replaces_history_with_a_summary(tmp_path: Path) -> No
 async def test_the_sliding_window_keeps_the_opening_prompt_and_the_newest_message(tmp_path: Path) -> None:
     """The tool call and its result make way for a receipt naming what was dropped; the first prompt stays."""
     native, output = await _transformed('sliding_window', tmp_path)
-    assert native.messages[0] in output and output[-1] == native.messages[-1]
+    # The compacting agent defines none of the probe's tools, so its run records them as withdrawn, which can put a
+    # request after the newest message: only the parts each kept message had are compared.
+    kept = [[part for part in message.parts if not isinstance(part, ToolAvailabilityDeltaPart)] for message in output]
+    assert list(native.messages[0].parts) in kept and list(native.messages[-1].parts) in kept
     assert native.messages[1] not in output and native.messages[2] not in output
     receipts = [
         part

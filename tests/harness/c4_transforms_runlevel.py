@@ -36,7 +36,6 @@ from pydantic_ai.models.function import (
     DeltaToolCalls,
     FunctionModel,
 )
-from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai_harness.compaction import (
     CompactionReceiptPart,
@@ -144,19 +143,8 @@ async def _summarizing(native: RouteRun, directory: Path) -> list[ModelMessage]:
 
 
 async def _sliding_window(native: RouteRun, directory: Path) -> list[ModelMessage]:
-    """`SlidingWindowCompaction` keeping only the newest message, with a receipt for what it dropped.
-
-    Compacted by an agent with the probe's own capabilities, so its run doesn't record the probe's tool as withdrawn.
-    """
-    assert isinstance(native, NativeRun)
-    capabilities, _ = await build_lowered(native.calls, directory)
-    agent = Agent(
-        TestModel(),
-        deps_type=type(None),
-        capabilities=[*capabilities, SlidingWindowCompaction[None](keep_messages=1, receipts=True)],
-    )
-    result = await agent.compact_history(list(native.messages))
-    output = result.all_messages() if result.compactions else list(native.messages)
+    """`SlidingWindowCompaction` keeping only the newest message, with a receipt for what it dropped."""
+    output = await compacted(SlidingWindowCompaction[None](keep_messages=1, receipts=True), list(native.messages))
     assert output != native.messages, 'the strategy declined to compact'
     return output
 
