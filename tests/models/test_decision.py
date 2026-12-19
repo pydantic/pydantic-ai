@@ -11,7 +11,16 @@ from typing import Annotated, Any, ClassVar, Literal, cast
 
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, Field, JsonValue, TypeAdapter, WithJsonSchema, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    JsonValue,
+    StrictFloat,
+    TypeAdapter,
+    ValidationError,
+    WithJsonSchema,
+    field_validator,
+)
 
 from pydantic_ai import (
     Agent,
@@ -1547,6 +1556,258 @@ async def test_an_optional_marked_rubric_is_refused(allow_model_requests: None):
 
     with pytest.raises(UserError, match="Output field 'level' is a rubric, and a rubric cannot be optional"):
         await Agent(InMemoryDecisionModel(), output_type=Review).run('Triage this.')
+
+
+ZeroBasedImpact = Rubric(CRITERIA)
+OneBasedImpact = Rubric(dict(enumerate(CRITERIA, 1)))
+
+
+class PositionReview(BaseModel):
+    impact: Annotated[float, ZeroBasedImpact] = Field(description='How urgent is this?')
+
+
+class OneBasedPositionReview(BaseModel):
+    impact: Annotated[float, OneBasedImpact] = Field(description='How urgent is this?')
+
+
+async def test_a_float_rubric_is_the_unrounded_position(allow_model_requests: None):
+    """A rubric typed `float` is filled with the scored position, counted from its lowest level.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+    model = ScoringDecisionModel()
+    zero_based = await Agent(model, output_type=PositionReview).run('Triage this.')
+    one_based = await Agent(model, output_type=OneBasedPositionReview).run('Triage this.')
+
+    assert zero_based.output == PositionReview(impact=1.5)
+    assert one_based.output == OneBasedPositionReview(impact=2.5)
+    expected = ScoreQuestion(
+        instructions={'field': 'impact', 'question': 'How urgent is this?'}, criteria=list(CRITERIA)
+    )
+    assert [request.questions['impact'] for request in model.requests] == [expected, expected]
+    assert zero_based.response.provider_details is not None
+    assert zero_based.response.provider_details['scores'] == {'impact': 1.5}
+    assert one_based.response.provider_details is not None
+    assert one_based.response.provider_details['scores'] == {'impact': 2.5}
+    assert one_based.response.provider_details['probabilities'] == snapshot({'impact': {'1': 0.1, '2': 0.8, '3': 0.1}})
+
+
+class OvershootingDecisionModel(InMemoryDecisionModel):
+    """Scores every rubric a rounding error past its top level, as probabilities summing to a hair over 1 can."""
+
+    async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+        response = await super().decide(request, model_settings)
+        for name, question in request.questions.items():
+            if isinstance(question, ScoreQuestion):  # pragma: no branch
+                top = len(question.criteria) - 1
+                response.answers[name] = ScoreAnswer(
+                    score=top + 4e-16,
+                    confidence=0.9,
+                    probabilities={level: float(level == top) for level in range(top + 1)},
+                )
+        return response
+
+
+async def test_a_float_rubric_position_stays_within_its_levels(allow_model_requests: None):
+    """Not a VCR test: the overshoot is a rounding error a recording can't be made to show on demand."""
+    result = await Agent(OvershootingDecisionModel(), output_type=OneBasedPositionReview).run('Triage this.')
+
+    assert result.output == OneBasedPositionReview(impact=3.0)
+    assert result.response.provider_details is not None
+    assert result.response.provider_details['scores'] == {'impact': 3 + 4e-16}
+
+
+class UndershootingDecisionModel(InMemoryDecisionModel):
+    """Scores every rubric below its lowest level, which no probabilities over its levels can give."""
+
+    async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+        response = await super().decide(request, model_settings)
+        for name, question in request.questions.items():
+            if isinstance(question, ScoreQuestion):  # pragma: no branch
+                response.answers[name] = ScoreAnswer(score=-1000, confidence=0.9, probabilities={0: 1.0})
+        return response
+
+
+async def test_a_float_rubric_score_under_its_lowest_level_is_refused(allow_model_requests: None):
+    """A score under the lowest level is a broken answer, not noise to clamp into a valid position.
+
+    Not a VCR test: no provider can be made to send a malformed score on demand.
+    """
+    with pytest.raises(UnexpectedModelBehavior):
+        await Agent(UndershootingDecisionModel(), output_type=OneBasedPositionReview).run('Triage this.')
+
+
+async def test_an_unmarked_number_field_is_still_rounded_to_a_level(allow_model_requests: None):
+    """Only a marked rubric gives the position: an inferred one keeps today's nearest level until it is a pick-one.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class Review(BaseModel):
+        impact: Annotated[
+            float,
+            WithJsonSchema(
+                {
+                    'type': 'number',
+                    'anyOf': [{'const': level, 'description': text} for level, text in enumerate(CRITERIA)],
+                }
+            ),
+        ]
+
+    with pytest.warns(PydanticAIDeprecationWarning, match='An output field is scored as a rubric only because'):
+        result = await Agent(ScoringDecisionModel(), output_type=Review).run('Triage this.')
+
+    assert result.output == Review(impact=2)
+
+
+async def test_a_number_field_that_allows_only_its_levels_is_rounded_to_a_level(allow_model_requests: None):
+    """A marked rubric typed `number` whose schema lists only its levels, as a tool's own schema may, gets a level.
+
+    Its schema allows nothing between the levels, so the position is only given where the range is allowed too, as
+    `Annotated[float, MyRubric]` says. Not a VCR test: `DecisionModel` builds its questions locally and the in-memory
+    backend makes no HTTP request, so there is no provider exchange to record.
+    """
+
+    class Review(BaseModel):
+        impact: Annotated[
+            float,
+            WithJsonSchema(
+                {
+                    'type': 'number',
+                    'anyOf': [{'const': level, 'description': text} for level, text in enumerate(CRITERIA)],
+                    'minimum': 0,
+                    'maximum': len(CRITERIA) - 1,
+                }
+            ),
+        ]
+
+    result = await Agent(ScoringDecisionModel(), output_type=Review).run('Triage this.')
+
+    assert result.output == Review(impact=2)
+
+
+async def test_a_float_probability_is_still_a_probability(allow_model_requests: None):
+    """A bounded `float` without described levels is not a rubric, so it is asked as before.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class Review(BaseModel):
+        likely: Annotated[float, Field(ge=0, le=1, description='How likely?')]
+
+    model = InMemoryDecisionModel()
+    await Agent(model, output_type=Review).run('Triage this.')
+    assert isinstance(model.requests[0].questions['likely'], NoulQuestion)
+
+
+async def test_an_optional_float_rubric_is_refused(allow_model_requests: None):
+    """A `float` rubric that may be `None` is refused, like an optional `int` rubric.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class Review(BaseModel):
+        impact: Annotated[float, OneBasedImpact] | None
+
+    with pytest.raises(UserError, match="Output field 'impact' is a rubric, and a rubric cannot be optional"):
+        await Agent(InMemoryDecisionModel(), output_type=Review).run('Triage this.')
+
+
+async def test_a_float_rubric_over_the_score_limit_is_refused(allow_model_requests: None):
+    """A `float` rubric with more levels than the model can score is refused rather than asked as a pick-one.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class Review(BaseModel):
+        impact: Annotated[float, Rubric([str(n) for n in range(11)])]
+
+    model = TenLevelDecisionModel()
+    with pytest.raises(UserError, match="Output field 'impact' is a rubric of 11 levels"):
+        await Agent(model, output_type=Review).run('Score this.')
+
+
+def test_a_float_rubric_schema_and_validation():
+    """Not a VCR test: the bounds live in the core schema and the generated JSON schema, which a recording holds only as the request body it was sent in."""
+    adapter = TypeAdapter(Annotated[float, OneBasedImpact])
+    assert adapter.json_schema(schema_generator=GenerateToolJsonSchema) == snapshot(
+        {
+            'type': 'number',
+            'anyOf': [
+                {'const': 1, 'description': 'It can wait a few days.'},
+                {'const': 2, 'description': 'It should be handled today.'},
+                {'const': 3, 'description': 'Money is at risk until someone acts.'},
+                {'maximum': 3, 'minimum': 1, 'type': 'number'},
+            ],
+            'minimum': 1,
+            'maximum': 3,
+        }
+    )
+    assert adapter.validate_python(1.04) == 1.04
+    assert adapter.validate_python(3) == 3.0
+    for outside in (0.9, 3.1):
+        with pytest.raises(ValueError):
+            adapter.validate_python(outside)
+    # The `int` spelling is unchanged.
+    assert TypeAdapter(Annotated[int, OneBasedImpact]).validate_python(2) == 2
+    assert TypeAdapter(Annotated[int, OneBasedImpact]).json_schema()['type'] == 'integer'
+
+
+def test_a_float_rubric_keeps_the_fields_own_constraints_and_strictness():
+    """A `Field` constraint can't widen the scale, and `StrictFloat` stays strict.
+
+    Not a VCR test: the bounds and strictness live in the core schema, which no request shows.
+    """
+    wider = TypeAdapter(Annotated[float, OneBasedImpact, Field(le=10)])
+    assert wider.validate_python(2.5) == 2.5
+    with pytest.raises(ValidationError) as exc_info:
+        wider.validate_python(9)
+    assert exc_info.value.errors()[0]['type'] == 'rubric_position'
+
+    strict = TypeAdapter(Annotated[StrictFloat, OneBasedImpact])
+    assert strict.validate_json('2.5') == 2.5
+    with pytest.raises(ValidationError) as exc_info:
+        strict.validate_json('"2"')
+    assert exc_info.value.errors()[0]['type'] == 'float_type'
+
+
+async def test_a_float_rubric_span_beside_another_constraint_is_refused(allow_model_requests: None):
+    """A schema that lists a rubric's levels and span but also another constraint, like a hand-written tool parameter
+    with `exclusiveMaximum`, isn't filled with a position, which couldn't be held to that constraint.
+
+    Not a VCR test: `DecisionModel` refuses the field while building its questions, before any request.
+    """
+    levels = [
+        {'const': 1, 'description': 'Low.'},
+        {'const': 2, 'description': 'Mid.'},
+        {'const': 3, 'description': 'High.'},
+    ]
+    schema = {
+        'type': 'number',
+        'anyOf': [*levels, {'type': 'number', 'minimum': 1, 'maximum': 3}],
+        'minimum': 1,
+        'maximum': 3,
+        'exclusiveMaximum': 2,
+    }
+
+    class Review(BaseModel):
+        level: Annotated[float, WithJsonSchema(schema)]
+
+    with pytest.raises(UserError, match="Output field 'level' is not supported by this model"):
+        await Agent(InMemoryDecisionModel(), output_type=Review).run('Triage this.')
+
+
+def test_a_rubric_is_an_int_or_a_float_and_choices_are_not_a_float():
+    """Not a VCR test: these are refused while the type is built, before any request is made."""
+    with pytest.raises(UserError, match='A `Rubric` can only be used as `int` or `float`'):
+        TypeAdapter(Annotated[str, OneBasedImpact])
+    with pytest.raises(UserError, match='`Choices` are not on a scale'):
+        TypeAdapter(Annotated[float, Choices({1: 'one', 2: 'two'})])
 
 
 def test_use_as_rubric_schema():
