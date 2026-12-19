@@ -6,10 +6,10 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import Any, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
 from pydantic_ai import _utils
-from pydantic_ai._enqueue import PendingMessagePlacement
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
+    PendingMessagePlacement,
     StatePart,
     StructuredContent,
     _check_state_key,  # pyright: ignore[reportPrivateUsage]

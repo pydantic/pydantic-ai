@@ -7,7 +7,6 @@ from typing import Any, Literal, overload
 
 from pydantic.json_schema import GenerateJsonSchema
 
-from pydantic_ai._enqueue import PendingMessagePlacement
 from pydantic_ai._instructions import (
     AgentInstructions,
     InstructionFunc,
@@ -37,6 +36,7 @@ from pydantic_ai.messages import (
     InstructionChangePolicy,
     InstructionId,
     InstructionPart,
+    PendingMessagePlacement,
     StructuredContent,
     ToolKind,
     ToolKindLike,

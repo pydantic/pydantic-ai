@@ -3950,8 +3950,8 @@ async def test_operator_state_changed_mid_run_goes_in_the_request_with_the_tool_
 async def test_state_goes_before_the_users_prompt_by_default_and_after_it_with_append():
     """`placement` decides where a statement goes in a request with a user prompt.
 
-    `@agent.state` and `@capability.state` take it, and `get_state()` carries it on the `StatePart` it returns. A request without a user prompt,
-    such as one carrying tool results, gets every statement at its end:
+    `@agent.state` and `@capability.state` take it, and `get_state()` carries it on the `StatePart` it returns. A
+    request without a user prompt, such as one carrying tool results, gets every statement at its end:
     `test_operator_state_changed_mid_run_goes_in_the_request_with_the_tool_results`.
     """
 
