@@ -396,3 +396,37 @@ async def test_a_run_started_as_the_run_ends_is_still_asked_about_by_it() -> Non
     await agent.run('go', deps='acme')
     assert reviews == ['approved']
     assert reviewer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'reviewer'}}]
+
+
+@dataclass
+class ReviewsInABlock(AbstractCapability[Any]):
+    """Has `reviewer` review the conversation from inside the caller's block of a run of `inner`."""
+
+    inner: Agent[None, str]
+    reviewer: Agent[None, str]
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        async with self.inner.iter('review') as run:
+            await self.reviewer.run('review this')
+            async for _ in run:
+                pass
+        return request_context
+
+
+async def test_a_run_started_in_the_block_of_a_run_a_hook_started_is_asked_about_by_the_hooks_run() -> None:
+    """The caller's block of a run that a hook started belongs to that hook's run, so the outer run is asked."""
+    reviewer_sent: list[ModelSettings | None] = []
+    inner = Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]), model_name='inner'))
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='outer'),
+        deps_type=str,
+        capabilities=[
+            TenantCredentials(),
+            ReviewsInABlock(inner, _settings_recording_agent('reviewer', reviewer_sent)),
+        ],
+    )
+
+    await agent.run('go', deps='acme')
+    assert reviewer_sent == [{'extra_headers': {'Authorization': f'Bearer {SECRET}', 'X-Agent': 'reviewer'}}]
