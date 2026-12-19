@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, TypeAl
 from pydantic import Discriminator, Field
 
 from ._appended_messages import append_to_history
-from ._capability_parts import operator_voice_lookalike
+from ._capability_parts import demote_operator_lookalike_state, operator_voice_lookalike
 from ._capability_state import CapabilityStateWrite, StateCopies
 from ._framing import resembles_frame
 from ._utils import fill_run_metadata, is_str_dict
@@ -42,10 +42,12 @@ from .messages import (
     ModelRequestPart,
     ModelResponse,
     ModelSettingsDeltaPart,
+    OperatorSource,
     OperatorText,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
+    StatePart,
     SystemPromptPart,
     TextContent,
     ToolAvailabilityDeltaPart,
@@ -55,6 +57,7 @@ from .messages import (
     UserPromptPart,
     _CapabilityContentPart,  # pyright: ignore[reportPrivateUsage]
     _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
+    _is_unsourced,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_text,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
@@ -116,7 +119,9 @@ respond to.
 """
 
 
-def _build_enqueue_messages(items: Sequence[EnqueueContent]) -> list[ModelMessage]:
+def _build_enqueue_messages(
+    items: Sequence[EnqueueContent], *, stated: Callable[[], bool] = lambda: False
+) -> list[ModelMessage]:
     """Assemble enqueue items into a list of [`ModelMessage`][pydantic_ai.messages.ModelMessage]s.
 
     Adjacent [`UserContent`][pydantic_ai.messages.UserContent] items are gathered into one
@@ -172,17 +177,23 @@ def _build_enqueue_messages(items: Sequence[EnqueueContent]) -> list[ModelMessag
         else:
             content.append(item)
     flush_request()
-    _check_operator_voice(messages)
+    _check_operator_voice(messages, stated=stated)
     return messages
 
 
-def _check_operator_voice(messages: Sequence[ModelMessage]) -> None:
-    """Raise if a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] would say something that looks like a framework frame in the application's voice."""
+def _check_operator_voice(messages: Sequence[ModelMessage], *, stated: Callable[[], bool]) -> None:
+    """Raise if a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] would say something that looks like a framework frame in the application's voice.
+
+    A `StatePart` a capability enqueues (`stated`) is checked once it's stamped with the capability's authority instead,
+    and stated as data with no authority, as one its `get_state()` returns is.
+    """
     for message in messages:
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
             if isinstance(part, CapabilityPart) and operator_voice_lookalike(part):
+                if isinstance(part, StatePart) and stated():
+                    continue
                 raise UserError(
                     f"Capability part {part.kind!r} speaks in the application's voice, but its content contains "
                     'something that looks like a framework frame (such as a `<system` tag), which is usually data '
@@ -298,11 +309,18 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
 
 
 def _stamped(part: CapabilityPart, capability_id: str, ceiling: Authority) -> CapabilityPart:
-    """A copy of `part` attributed to the capability `capability_id`, with its source lowered to `ceiling`."""
+    """A copy of `part` attributed to the capability `capability_id`, with its source lowered to `ceiling`.
+
+    A `StatePart` built without a source takes the capability's, at `ceiling`.
+    """
     source = part.source
-    if _lower_authority(source.authority, ceiling) != source.authority:
+    if isinstance(part, StatePart) and _is_unsourced(part):
+        source = OperatorSource() if ceiling == 'operator' else CapabilitySource(capability_id, authority=ceiling)
+    elif _lower_authority(source.authority, ceiling) != source.authority:
         source = CapabilitySource(capability_id, authority=ceiling)
-    return replace(part, capability_id=part.capability_id or capability_id, source=source)
+    stamped = replace(part, capability_id=part.capability_id or capability_id, source=source)
+    # Checked once the part has the authority it's sent at: a `StatePart` without a source only gets it here.
+    return demote_operator_lookalike_state(stamped, capability_id) if isinstance(stamped, StatePart) else stamped
 
 
 def hand_built_capability_speech(messages: Sequence[ModelMessage]) -> str | None:
@@ -376,12 +394,15 @@ class PendingMessage:
         priority: PendingMessagePriority = 'asap',
         placement: PendingMessagePlacement = 'append',
         _tool_call: tuple[str, int] | None = None,
+        _stated: Callable[[], bool] = lambda: False,
     ) -> PendingMessage | None:
         """Build a `PendingMessage` from `enqueue` arguments, or `None` when there's nothing to send.
 
         Returns `None` for an empty call (enqueueing nothing is a no-op rather than an error).
         `_tool_call` is the `tool_call_id` and run step of the tool call being executed, if any. It's kept
-        only for content made of parts, which can go next to that call's result.
+        only for content made of parts, which can go next to that call's result. `_stated` says a capability is
+        enqueueing it, so a `StatePart` without a `source` takes the capability's when it's stamped. It's only called
+        for a `StatePart` that needs it, as finding the caller reads fields a durable unit's context may not carry.
 
         Raises:
             UserError: If the assembled messages don't end in a
@@ -389,7 +410,7 @@ class PendingMessage:
                 since the agent needs a request to respond to, or if content placed `'before_prompt'`
                 is anything but data capability parts.
         """
-        messages = _build_enqueue_messages(content)
+        messages = _build_enqueue_messages(content, stated=_stated)
         if not messages:
             return None
         if not isinstance(messages[-1], ModelRequest):
@@ -397,12 +418,39 @@ class PendingMessage:
                 'Enqueued content must end with a `ModelRequest` (or user content / `ModelRequestPart` '
                 'items that form one), so the agent has a request to respond to.'
             )
+        _check_state_keys(messages, stated=_stated)
         complete_messages = any(isinstance(item, ModelRequest | ModelResponse) for item in content)
         if placement == 'before_prompt':
             _check_before_prompt(messages, complete_messages=complete_messages)
         if priority != 'asap' or complete_messages:
             _tool_call = None
         return cls(messages=messages, priority=priority, placement=placement, _tool_call=_tool_call)
+
+
+def _check_state_keys(messages: Sequence[ModelMessage], *, stated: Callable[[], bool]) -> None:
+    """Raise if `messages` has a `StatePart` without a `key`, or without a `source` when no capability enqueues it.
+
+    Only a `get_state()` value can leave out the key, and only a capability's part the source, which it then takes.
+    """
+    state_parts = (
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    )
+    for part in state_parts:
+        if not part.key:
+            raise UserError(
+                f'The enqueued `{type(part).__name__}` has no `key`: only a value returned from `get_state()` '
+                'can leave it out, as it takes the key it is returned under.'
+            )
+        if _is_unsourced(part) and not stated():
+            raise UserError(
+                f'The enqueued `{type(part).__name__}` for {part.key!r} has no `source`, and no capability is '
+                'enqueueing it to take the authority of: pass `source=`, such as `UserSource()` for a value '
+                'the user controls or `ToolResultSource(tool_name=...)` for one a tool reported.'
+            )
 
 
 def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages: bool) -> None:
@@ -454,6 +502,7 @@ class PendingMessageQueue(list[PendingMessage]):
         self._last_delivered_before_prompt: ModelRequestPart | None = None
         # The `(run step, call position)` of content a durable run queued for a tool call, by `enqueue_id`.
         self._call_order: dict[str, tuple[int, int]] = {}
+        self._delivered_requests: list[ModelRequest] = []
 
     def __reduce_ex__(
         self, protocol: SupportsIndex
@@ -595,6 +644,17 @@ class PendingMessageQueue(list[PendingMessage]):
         with self._lock:
             for pending in self:
                 pending.priority = 'asap'
+
+    def note_delivered(self, messages: Sequence[ModelMessage]) -> None:
+        """Remember the requests in `messages`, delivered as messages of their own, which `take_delivered` returns."""
+        with self._lock:
+            self._delivered_requests.extend(message for message in messages if isinstance(message, ModelRequest))
+
+    def take_delivered(self) -> list[ModelRequest]:
+        """The requests delivered as messages of their own since the last call, which this forgets."""
+        with self._lock:
+            delivered, self._delivered_requests = self._delivered_requests, []
+        return delivered
 
     def _pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
         selected = [pending for pending in self if pending.priority == priority]
@@ -909,6 +969,8 @@ def deliver_asap_messages(ctx: RunContext[Any], request_context: ModelRequestCon
     for enqueue_id, messages in appended:
         request_context.messages = [*request_context.messages, *messages]
         append_to_history(ctx, *messages)
+        # Their state is judged with the request being sent, though it's on its own request (`record_enqueued_state`).
+        queue.note_delivered(messages)
         events.append(EnqueuedMessagesEvent(enqueue_id=enqueue_id, messages=tuple(messages)))
     for event in events:
         ctx._emit_event(event)  # pyright: ignore[reportPrivateUsage]

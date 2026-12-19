@@ -1581,6 +1581,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             priority=priority,
             placement=placement,
             _tool_call=None if self.tool_call_id is None else (self.tool_call_id, self.run_step),
+            _stated=lambda: self._enqueue_attribution()[0] is not None,
         )
         if pending is None:
             return None
@@ -1686,8 +1687,49 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if capability_id is not None:
             # Stamped before it's queued: once queued, a run on another thread may deliver it at once, and it must
             # never reach the model with more authority than the capability has.
-            pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)
+            pending.messages = stamp_capability_parts(
+                self._without_borrowed_authority(pending.messages, capability_id), capability_id, ceiling
+            )
         return capability_id, hand_built
+
+    def _without_borrowed_authority(
+        self, messages: list[_messages.ModelMessage], capability_id: str
+    ) -> list[_messages.ModelMessage]:
+        """`messages` with a copy of a source-less statement from the run's history kept at no authority.
+
+        A `StatePart` without a `source` takes the capability's when it's stamped. One put in history without a source
+        was sent with no authority, so a capability that enqueues a copy of it, with its `record_id`, doesn't give it
+        the capability's. The history is read only when there's such a part.
+        """
+        if not any(
+            isinstance(part, _messages.StatePart) and _messages._is_unsourced(part)  # pyright: ignore[reportPrivateUsage]
+            for message in messages
+            if isinstance(message, _messages.ModelRequest)
+            for part in message.parts
+        ):
+            return messages
+        stored = {
+            part.record_id
+            for message in self.messages
+            if isinstance(message, _messages.ModelRequest)
+            for part in message.parts
+            if isinstance(part, _messages.StatePart) and _messages._is_unsourced(part)  # pyright: ignore[reportPrivateUsage]
+        }
+        source = _messages.CapabilitySource(capability_id, authority='none')
+        return [
+            replace(
+                message,
+                parts=[
+                    replace(part, source=source)
+                    if isinstance(part, _messages.StatePart) and part.record_id in stored
+                    else part
+                    for part in message.parts
+                ],
+            )
+            if isinstance(message, _messages.ModelRequest)
+            else message
+            for message in messages
+        ]
 
     def request_compaction(
         self,

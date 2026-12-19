@@ -764,8 +764,7 @@ class StructuredContent(TextContent):
 
     def _render_as(self, format: StructuredContentFormat) -> str:
         if format == 'json':
-            text = pydantic_core.to_json(self.value).decode()
-            text = text.replace('<', r'\u003c').replace('>', r'\u003e').replace('&', r'\u0026')
+            text = _state.json_text(self.value)
             if self.tag is not None:
                 text = f'<{self.tag}>{text}</{self.tag}>'
         else:
@@ -5889,15 +5888,18 @@ class CapabilityPart:
         if self.rendering.voice == 'instruction':
             if not isinstance(content, str):
                 raise UserError(f"{owner} speaks in the application's voice, so its `content` must be a string.")
-            # Text read from a workspace never has more authority than that workspace, whatever source the part names.
-            origin = content._source if isinstance(content, OperatorText) else None  # pyright: ignore[reportPrivateUsage]
-            if (
-                origin is not None
-                and _lower_authority(origin.authority, self.source.authority) != self.source.authority
-            ):
-                self.source = origin
+            self._lower_to_text_origin(content)
         elif self.scope == 'request':
             raise UserError(f"{owner} is data; only an `InstructionCapabilityPart` can have `scope='request'`.")
+
+    def _lower_to_text_origin(self, content: object) -> None:
+        """Lower the source to the workspace `content` was read from, if it's an `OperatorText` with less authority.
+
+        Text read from a workspace never has more authority than that workspace, whatever source the part names.
+        """
+        origin = content._source if isinstance(content, OperatorText) else None  # pyright: ignore[reportPrivateUsage]
+        if origin is not None and _lower_authority(origin.authority, self.source.authority) != self.source.authority:
+            self.source = origin
 
     def __init_subclass__(
         cls,
@@ -5939,7 +5941,10 @@ class CapabilityPart:
                 f'Duplicate capability part kind {part_kind!r}: already registered by {existing.__qualname__}. '
                 f'Pass an explicit `name`.'
             )
-        if not recreated and (shadowed := _shadowed_envelope_fields(cls, _CAPABILITY_PART_ENVELOPE_FIELDS)):
+        # `StatePart` gives `source` a default, as a statement a capability makes takes the capability's.
+        own_state_part = cls.__module__ == __name__ and cls.__qualname__ == 'StatePart'
+        envelope = _CAPABILITY_PART_ENVELOPE_FIELDS - ({'source'} if own_state_part else set())
+        if not recreated and (shadowed := _shadowed_envelope_fields(cls, envelope)):
             raise UserError(
                 f'Capability part {cls.__qualname__} declares field(s) reserved for the part envelope: {shadowed}.'
             )
@@ -6296,6 +6301,352 @@ class _CapabilityInstructionsPart(InstructionCapabilityPart, namespace='pydantic
     [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] below `'operator'`, so the statement renders
     like any capability part at that authority.
     """
+
+
+_UNSOURCED: Final = CapabilitySource('', authority='none')
+"""The `source` of a [`StatePart`][pydantic_ai.messages.StatePart] built without one, which takes the authority of the
+capability that states it when it's recorded or enqueued. No capability has an empty id, and the authority is the
+lowest, should one ever be stored."""
+
+
+def _is_unsourced(part: StatePart) -> bool:
+    """Whether `part` was built without a `source`, to take its stater's."""
+    return part.source == _UNSOURCED
+
+
+_STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}')
+"""What a [`StatePart.key`][pydantic_ai.messages.StatePart.key] may be: it's written into the frame as an attribute."""
+
+
+def _check_state_key(key: str) -> None:
+    """Raise a `UserError` unless `key` is a valid [`StatePart.key`][pydantic_ai.messages.StatePart.key]."""
+    if not _STATE_KEY.fullmatch(key):
+        raise UserError(
+            f'`StatePart.key` must be 1 to 128 letters, digits and `_.:/-` characters, starting with a letter, digit '
+            f'or `_`, like `ui_state`, `mcp.server.tool` or `repo_context/src/AGENTS.md`; got {key!r}.'
+        )
+
+
+@dataclass(repr=False, kw_only=True)
+class _StateContentPart(CapabilityPart, _register=False):
+    """The `content` of a [`StatePart`][pydantic_ai.messages.StatePart], which a registered kind can't declare itself."""
+
+    content: str | StructuredContent
+    """The full current value, or `''` for a withdrawal.
+
+    A [`StructuredContent`][pydantic_ai.messages.StructuredContent] is rendered as text once, when it's created: models
+    that take structured input natively are sent its `value`, every other model its `content`.
+    """
+
+    _voice: ClassVar[CapabilityPartVoice | None] = 'data'
+
+    def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
+        return self.content
+
+    def _check_voice(self, owner: str) -> None:
+        super()._check_voice(owner)
+        # State reaches the model at up to `'operator'` authority, as an instruction does, so text read from a
+        # workspace caps it the same way.
+        self._lower_to_text_origin(self.content)
+
+
+@dataclass(repr=False, kw_only=True)
+class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='state'):
+    """The current value of one piece of state the model sees, such as the state of the UI the user is looking at.
+
+    Each [`key`][pydantic_ai.messages.StatePart.key] is one stream of statements in the conversation, and the latest
+    statement for it is the one in effect: it replaces the earlier ones, and a statement with
+    [`withdrawn`][pydantic_ai.messages.StatePart.withdrawn] set withdraws the key. Every statement stores the full value, so [`StatePart.current`][pydantic_ai.messages.StatePart.current]
+    reads it back without applying anything, and a history processor that drops statements can't corrupt it.
+
+    The value is generated: a capability computes it from the run context before each model request with its
+    [state hook](../capabilities/custom.md#state) (or an `@agent.state` or `@capability.state` function does), rather
+    than keeping it as its own stored state, and the framework records these parts: it leaves out a
+    statement when nothing changed, sends a change as a JSON Patch or a diff when that's shorter than the full value,
+    restates the full value now and then, and again after a compaction. Code that learns a value mid-step can enqueue one
+    with [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue], and the same recording applies.
+
+    The part reaches the model by its [authority][pydantic_ai.messages.Authority], which its source gives it: at
+    `'operator'` in the application's voice, as an instruction change is: a mid-conversation system message where the
+    model supports one, and a `<system>` block in the user turn where it doesn't. Below it, it's framed data on the user
+    channel behind a note saying where it came from, never in the application's voice. Either way it's its own part
+    after the user's text in the request it's recorded in.
+
+    Subclass it for a kind of state you read back by class, or one with its own change format
+    ([`render_change`][pydantic_ai.messages.StatePart.render_change]), with the class arguments `namespace` (required,
+    as `pydantic_ai` is the framework's own), `name` (defaults to the class name in snake case) and `description`, what
+    the value is, which the framework writes into the note sent with a full statement below `'operator'`. It takes no
+    `tag`: every statement is framed in the framework's own `<pyai:data>` or `<pyai:context>`, which name its kind. It can't add fields: a statement is recorded and compared by
+    its `content` alone, so a change to another field would never be recorded. So it needs no `@dataclass` decorator:
+    the subclass is made a dataclass for you, and one it's given anyway builds the same class. Statements are tracked per
+    kind and key, so two kinds can use the same key, and the recording, changes, withdrawal and restatement work for
+    every kind the same way.
+    """
+
+    def __init_subclass__(
+        cls,
+        *,
+        namespace: str | None = None,
+        name: str | None = None,
+        tag: str | None = None,
+        description: str | None = None,
+        note: str | None = None,
+        attributes: Sequence[str] | None = None,
+        _register: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        if tag is not None:
+            raise UserError(
+                f'`StatePart` subclass {cls.__qualname__} declares a `tag`, which a statement of state is never framed '
+                "in: it goes out in the framework's own `<pyai:data>` or `<pyai:context>` frame, which names its kind. "
+                'Leave `tag` out.'
+            )
+        if note is not None:
+            raise UserError(
+                f'`StatePart` subclass {cls.__qualname__} declares a `note`: pass `description=`, what the value is, '
+                "such as `description='The step of the checkout the user is on.'`, and the framework writes the note."
+            )
+        if attributes is not None:
+            raise UserError(
+                f'`StatePart` subclass {cls.__qualname__} declares `attributes`, which a statement of state has no '
+                f'room for: its frame carries the `key` alone, so a changed attribute would never be recorded. '
+                f'Put the value in `content`, or in the `key`.'
+            )
+        if _register:
+            _refuse_added_state_fields(cls)
+            # `@dataclass(slots=True)` recreates the class without its class arguments; it keeps the registration.
+            recreated = cls.__dict__.get('_registered_kind') is not None
+            if namespace is None and not recreated and _inherited_namespace(cls, CapabilityPart) == 'pydantic_ai':
+                raise UserError(
+                    f'`StatePart` subclass {cls.__qualname__} requires a namespace, as `pydantic_ai` is reserved for '
+                    f"the framework's own kinds, e.g. `class {cls.__name__}(StatePart, namespace='my_capability')`."
+                )
+        if description is not None:
+            cls._kind_description = description
+        super().__init_subclass__(namespace=namespace, name=name, tag=tag, _register=_register, **kwargs)
+        if _register and '__dataclass_fields__' not in cls.__dict__:
+            _make_state_dataclass(cls)
+
+    key: str = ''
+    """Identifies one stream of state within the conversation. It's shown to the model as an attribute of the frame.
+
+    By convention a producer namespaces it, such as `ui_state`, `mcp.server.tool` or a file path like `repo_context/src/AGENTS.md`: letters, digits and
+    `_.:/-`.
+    Required, except on a part returned as a value from
+    [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], which takes the key it's returned under.
+    """
+
+    source: CapabilityPartSource = field(default_factory=lambda: _UNSOURCED)
+    """Where the value came from, which gives the statement its [`Authority`][pydantic_ai.messages.Authority].
+
+    Leave it out on a part a capability states, returned from a state function or
+    [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state] or enqueued from its hook or tool: it takes
+    the capability's authority. Set it to state a value with less, such as `UserSource()` for what the user
+    controls. Code that isn't a capability's, such as a plain agent tool, has to set it to enqueue the part.
+    """
+
+    base_hash: str | None = None
+    """The SHA-256 hex digest of the text of the statement this one changes, filled in when it's recorded.
+
+    The model is sent `change` only when the earlier statement it has is that one: if a history processor dropped it, the
+    hashes differ and the model is sent `content` in full.
+    """
+
+    change: str | None = None
+    """The change from the statement `base_hash` names, filled in and stored when it's recorded, or `None`.
+
+    A JSON Patch ([RFC 6902](https://datatracker.ietf.org/doc/html/rfc6902)) for a JSON value, or a unified diff for
+    text, or the description from a subclass's `render_change`. `None` when there's no earlier statement or the
+    change isn't shorter than the full value.
+    """
+
+    on_change: Literal['append', 'rewrite'] = 'append'
+    """How the history keeps a changed value.
+
+    `'append'` keeps every statement, so the history stays append-only and the prompt cache holds. With `'rewrite'`
+    the model is sent only the latest statement of the key, in the place it was recorded, and the earlier ones are left
+    off the request. That moves the cache from the first statement it leaves off, so use it for a value where the history
+    itself would mislead the model or leak something.
+    """
+
+    withdrawn: bool = False
+    """Whether this statement withdraws the key: the model is told that its earlier values no longer apply.
+
+    A withdrawal has the `content` `''`, such as `StatePart(key='cart', content='', withdrawn=True)`.
+    """
+
+    description: str | None = None
+    """What the value is, such as `'The items in the user's cart.'`, which the model is told with each full statement.
+
+    Written by the code that states the value, so it's sent in the application's voice: in the note that goes with the
+    value below `'operator'`, and on the line before it at `'operator'`. It's never part of the value, so a change to
+    the description alone isn't recorded. Left out, it's the kind's `description=`, if any. `description=` on
+    `@agent.state` and `@capability.state` sets it.
+    """
+
+    _kind_description: ClassVar[str | None] = None
+    """The `description=` the kind was declared with, which a statement without its own `description` takes."""
+
+    # A factory rather than a default, so `__init__` sets it: on a kind whose `@dataclass(slots=True)` processed it
+    # after `_make_state_dataclass` had, the slot would hide a class-level default.
+    base_kind: Literal['pydantic_ai.state'] = field(default_factory=lambda: 'pydantic_ai.state', init=False)
+    """The kind of `StatePart` itself, which every statement is stored with, whatever its own `kind`.
+
+    A process that hasn't imported a subclass loads its statements as
+    [`UnknownCapabilityPart`][pydantic_ai.messages.UnknownCapabilityPart]s, and reads one back as a statement of state
+    only when it's stored with this. Any other unknown part stays framed data, whatever fields it has.
+    """
+
+    def __post_init__(self) -> None:
+        if self.description is None:
+            # Stored on the statement, so a process that hasn't imported the kind still tells the model what it is.
+            self.description = self._kind_description
+        content = self.content
+        if _is_unsourced(self) and isinstance(content, OperatorText) and content._source is not None:  # pyright: ignore[reportPrivateUsage]
+            # Text read from a workspace never has more authority than the workspace, whoever states it.
+            self.source = content._source  # pyright: ignore[reportPrivateUsage]
+        super().__post_init__()
+        # Empty until it's recorded, on a part a `get_state()` mapping gives its key; `ctx.enqueue` refuses it.
+        if self.key:
+            _check_state_key(self.key)
+        if self.withdrawn and self.content != '':
+            raise UserError(f"A withdrawal of the state {self.key!r} has no value: its `content` must be `''`.")
+
+    @property
+    def text(self) -> str | None:
+        """The full value as text, which is what the model reads, or `None` for a withdrawal."""
+        return None if self.withdrawn else _text_of(self.content)
+
+    def _rendered_attributes(self) -> dict[str, str | None]:
+        """The key, then the attributes the kind declares."""
+        return {'key': self.key, **super()._rendered_attributes()}
+
+    @property
+    def statement_type(self) -> Literal['baseline', 'delta', 'withdrawal']:
+        """The recorded form. A request without the matching base sends even a delta in full."""
+        if self.withdrawn:
+            return 'withdrawal'
+        return 'delta' if self.change is not None else 'baseline'
+
+    def render_change(self, previous: Any) -> str | None:
+        """Describe the change from `previous`, or return `None` to send the full value.
+
+        Override for a domain-specific change instead of JSON Patch or unified diff. Use only the two
+        values and return plain text without framing. History projection repeats this check after edits.
+
+        `previous` is always a statement of the same class, so an override annotates it `previous: Self`.
+        The base takes `Any` because a type checker rejects a `Self` parameter narrowed by an override.
+        """
+        from ._state_parts import default_change
+
+        return default_change(previous, self.content)
+
+    def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
+        part = _otel_messages.text_part(self.text or '', include_content=settings.include_content)
+        part['capability_kind'] = self.kind
+        part['state_statement'] = self.statement_type
+        if self.capability_id is not None:
+            part['capability_id'] = self.capability_id
+        return [part]
+
+    @classmethod
+    def current(cls, messages: Sequence[ModelMessage], key: str) -> Self | None:
+        """The latest statement of `key` of this kind in `messages`, or `None` if there is none or it was withdrawn.
+
+        Reads the last statement, whatever the model has seen of the earlier ones: every statement stores the full value.
+        Called on a subclass, it reads that kind's statements; on `StatePart`, the core kind's.
+        """
+        latest: Self | None = None
+        for message in messages:
+            if isinstance(message, ModelRequest):
+                for part in message.parts:
+                    if isinstance(part, cls) and part.key == key and part.kind == cls._registered_kind:
+                        latest = part
+        return latest if latest is not None and not latest.withdrawn else None
+
+
+def _text_of(content: str | StructuredContent) -> str:
+    return content if isinstance(content, str) else content.content
+
+
+def _make_state_dataclass(cls: type[StatePart]) -> None:
+    """Make `cls` a dataclass, as `@dataclass(repr=False, kw_only=True)` would, so a kind of state needs no decorator.
+
+    It adds no fields of its own (`_refuse_added_state_fields`), only the `kind` and `rendering` defaults registration
+    gives it. An explicit `@dataclass` on top processes the class again, so each of those fields is put back on the
+    class as the `Field` it was declared with: that pass then builds the same fields, and keeps this pass's `__init__`.
+    """
+    declared: dict[str, dataclasses.Field[Any]] = {
+        name: cast('dataclasses.Field[Any]', value)
+        for name, value in cls.__dict__.items()
+        if isinstance(value, dataclasses.Field)
+    }
+    dataclass(repr=False, kw_only=True)(cls)
+    for name, declared_field in declared.items():
+        setattr(cls, name, declared_field)
+
+
+def _refuse_added_state_fields(cls: type[StatePart]) -> None:
+    """Refuse a `StatePart` subclass that adds dataclass fields, which no statement would record a change to."""
+    base_fields = {f.name for f in dataclasses.fields(StatePart)}
+    # `cls` isn't a dataclass yet, so its own fields come from its annotations; fields it inherits
+    # from dataclasses between it and `StatePart` are already built.
+    inherited = [
+        f.name
+        for k in cls.__mro__[1:]
+        if k is not StatePart and issubclass(k, StatePart) and dataclasses.is_dataclass(k)
+        for f in dataclasses.fields(k)
+    ]
+    own = [
+        name
+        for name, annotation in _utils.own_annotations(cls).items()
+        if name != '_' and not _utils.is_classvar_annotation(annotation)
+    ]
+    if added := list(dict.fromkeys(name for name in [*inherited, *own] if name not in base_fields)):
+        raise UserError(
+            f'`StatePart` subclass {cls.__qualname__} adds the field(s) {", ".join(added)}. A statement is recorded, '
+            'compared and sent by its `content` alone, so a change to only another field would never be recorded. '
+            'Put the value in `content`.'
+        )
+
+
+@dataclass(repr=False, kw_only=True)
+class _RenderedStatePart(StatePart, _register=False):
+    """A statement of a state key as `prepare_messages` renders it for one request: its change, or its full value.
+
+    Never stored: it's made from a [`StatePart`][pydantic_ai.messages.StatePart] in the window the model sees, with the
+    form that statement takes given the earlier ones the model has. It keeps the statement's `kind`, which names the
+    stream in the application's voice, so a subclass's statements never read as the core kind's of the same key.
+    """
+
+    _registered_kind: ClassVar[str | None] = None
+    """Unregistered: it takes the `kind` of the statement it renders, whichever kind that is."""
+
+    form: Literal['full', 'diff', 'json-patch', 'custom'] = 'full'
+    """What the model is sent: the full value, a unified diff, a JSON Patch, or a change a `render_change` override
+    described (`'custom'`)."""
+
+    @classmethod
+    def of(cls, part: StatePart, *, form: Literal['full', 'diff', 'json-patch', 'custom']) -> Self:
+        """`part` as it's rendered in `form`."""
+        return cls(
+            key=part.key,
+            content=part.content,
+            base_hash=part.base_hash,
+            change=part.change,
+            on_change=part.on_change,
+            withdrawn=part.withdrawn,
+            description=part.description,
+            source=part.source,
+            scope=part.scope,
+            capability_id=part.capability_id,
+            metadata=part.metadata,
+            timestamp=part.timestamp,
+            record_id=part.record_id,
+            rendering=part.rendering,
+            kind=part.kind,
+            form=form,
+        )
 
 
 def _model_request_part_discriminator(v: Any) -> str | None:

@@ -176,6 +176,18 @@ from ._run_context import (
     set_current_request_attempt,
     set_current_run_context,
 )
+from ._state_parts import (
+    RequestState,
+    StateKey,
+    StateStatement,
+    capability_statements,
+    drop_state_a_hook_ended,
+    may_hold_state,
+    record_enqueued_state,
+    record_state,
+    record_state_after_compaction,
+    restate_state_hooks_dropped,
+)
 from ._telemetry import current_run_span
 from ._token_estimate import estimate_token_count
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
@@ -2691,6 +2703,53 @@ async def _add_gate_catalogs(
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
 
 
+async def _get_state(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], run_context: RunContext[DepsT]
+) -> tuple[list[StateStatement], set[str]]:
+    """The state the capabilities state this request, and the ids of the capabilities that state any.
+
+    A capability states its state with [`get_state`][pydantic_ai.capabilities.AbstractCapability.get_state], at its
+    authority; one that defers loading, or is in a deferred group, isn't asked until it's loaded (`_collect_state`).
+    `record_state` records what changed before the hooks, naming each capability as `lowered_block_id` does, so a later
+    run knows whose a key was.
+    """
+    statements: dict[StateKey, StateStatement] = {}
+    producers: set[str] = set()
+    for source in await ctx.deps.root_capability._collect_state(run_context):  # pyright: ignore[reportPrivateUsage]
+        capability = source.capability
+        # Stable across runs, unlike the key a run registers a capability with: the records name their producer.
+        capability_id = lowered_block_id(capability)
+        producers.add(capability_id)
+        for statement in capability_statements(
+            source.state,
+            authority=source.authority,
+            capability_id=capability_id,
+            on_change=source.on_change or capability._state_on_change,  # pyright: ignore[reportPrivateUsage]
+        ):
+            statements[statement.state_key] = statement
+    return list(statements.values()), producers
+
+
+def _state_owners(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], run_context: RunContext[DepsT]
+) -> set[str]:
+    """Every id a statement of a capability this run has can name: `record_state` withdraws the live keys of the rest.
+
+    The `lowered_block_id` of each capability in the tree, deferred or loaded, which `_get_state` names a statement's
+    producer by, and the key the run registers each one under, which `ctx.enqueue` stamps on a part.
+    """
+    owners = set(run_context.capabilities)
+    pending: list[AbstractCapability[Any]] = [ctx.deps.root_capability]
+    while pending:
+        capability = pending.pop()
+        owners.add(lowered_block_id(capability))
+        if isinstance(capability, CombinedCapability):
+            pending.extend(capability.capabilities)
+        elif isinstance(capability, WrapperCapability):
+            pending.append(capability.wrapped)
+    return owners
+
+
 async def _add_lowered_catalog_entries(
     run_context: RunContext[DepsT],
     parts: dict[str, list[_messages.InstructionPart]],
@@ -3995,6 +4054,18 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         repr=False, init=False, default_factory=dict[str, _messages.Authority]
     )
     """The capabilities below operator authority whose instructions this request resolved, by their block's id."""
+    _step_state: tuple[list[StateStatement], set[str]] = field(
+        default_factory=lambda: ([], set()), init=False, repr=False
+    )
+    """The state the capabilities stated this request before the hooks ran, and the ids of the capabilities that state any."""
+    _step_state_records: frozenset[str] = field(default_factory=frozenset[str], init=False, repr=False)
+    """The `record_id`s of the statements recorded on this request before the hooks ran."""
+    _step_earlier_state_records: frozenset[str] = field(default_factory=frozenset[str], init=False, repr=False)
+    """The `record_id`s of the statements on the requests before this step's, which a hook may make a target again."""
+    _step_state_dropped: dict[StateKey, _messages.StatePart] = field(
+        default_factory=dict[StateKey, _messages.StatePart], init=False, repr=False
+    )
+    """The latest statement of each key whose request the hooks dropped, to state again: see `RequestState.dropped`."""
     _lowered_gate_ids: dict[str | None, set[str]] = field(
         repr=False, init=False, default_factory=dict[str | None, set[str]]
     )
@@ -5111,6 +5182,33 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if isinstance(outcome, _messages.ModelResponse) and outcome.state == 'suspended':
             await _cancel_interrupted_job(request_context, outcome)
 
+    def _record_step_state(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+    ) -> None:
+        """Record this step's statements on its request, and note which statements history held before it."""
+        history = ctx.state.message_history
+        # An agent that states nothing, with no statement in its history, has nothing to record: skip the history passes.
+        if not any(self._step_state) and not may_hold_state(history):
+            self._step_state_records = self._step_earlier_state_records = frozenset[str]()
+            return
+        recorded = record_state(
+            history,
+            history,
+            _history_recording_targets(ctx, history),
+            *self._step_state,
+            owners=_state_owners(ctx, run_context),
+        )
+        self._step_state_records = frozenset(part.record_id for part in recorded)
+        self._step_earlier_state_records = frozenset(
+            part.record_id
+            for message in history[:-1]
+            if isinstance(message, _messages.ModelRequest)
+            for part in message.parts
+            if isinstance(part, _messages.StatePart)
+        )
+
     async def _prepare_request(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
@@ -5192,6 +5290,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # A lowered block's key is never a loaded capability's (`lowered_block_id`), so neither replaces the other.
         assert not lowered_parts.keys() & self._resolved_loaded_parts.keys()
         self._resolved_loaded_parts |= lowered_parts
+        self._step_state = await _get_state(ctx, run_context)
+        # Recorded before the `before_model_request` hooks, like the content enqueued for this request, so a hook sees
+        # every statement it's sent and can redact or remove it: what a hook leaves out isn't stated again after it.
+        self._record_step_state(ctx, run_context)
         self._native_tool_factories = []
         self._step_loaded_parts = [part for parts in self._resolved_loaded_parts.values() for part in parts]
         model_request_parameters = await _prepare_request_parameters(
@@ -5362,9 +5464,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         This runs once per request step, so the history the processors write back is in place before any attempt
         compacts it. Everything that depends on which model serves the request runs per attempt, in `_prepare_attempt`.
         """
+        # A skipped step can drain the queue without reaching state reconciliation. Its requests are history now.
+        _enqueue.run_queue(run_context).take_delivered()
         persistent_messages_before_processing = len(ctx.state.message_history)
+        # What the hooks are given, to tell which statements they dropped with the requests holding them.
+        request_state = RequestState(request_context.messages)
         mirrored_messages = HistoryMirroringMessages(
-            request_context.messages, MirroredHistory(ctx.state.message_history, ctx.state.appended_messages)
+            request_context.messages,
+            MirroredHistory(ctx.state.message_history, ctx.state.appended_messages, request_state),
         )
         request_context.messages = mirrored_messages
         try:
@@ -5404,7 +5511,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # request produced by the before-chain. The lifecycle also continues with this original
         # object, retaining read-only dispatch fields such as `streaming`.
         original_request_context.model = processed_context.model
-        original_request_context.messages = list(processed_context.messages)
+        self._step_state_dropped = request_state.dropped(processed_context.messages)
+        # A rewrite key's latest statement a hook left out takes the earlier ones it replaced with it, so pruning
+        # history can't send the model a value that was withdrawn or replaced since.
+        original_request_context.messages = drop_state_a_hook_ended(
+            list(processed_context.messages), ctx.state.message_history
+        )
         original_request_context.model_settings = processed_context.model_settings
         original_request_context.model_request_parameters = processed_context.model_request_parameters
         original_request_context.model_id = processed_context.model_id
@@ -5709,6 +5821,19 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             loaded_capability_ids,
         )
         recording_targets = _history_recording_targets(ctx, messages)
+        # Before the instruction changes, which are recorded from where each target's parts end now.
+        emptied = record_enqueued_state(
+            messages,
+            recording_targets,
+            self._step_state[0],
+            self._step_state_records,
+            self._step_earlier_state_records,
+            _enqueue.run_queue(run_context).take_delivered(),
+        )
+        # A request the queue delivered that held only state, now recorded on the targets, carries nothing else.
+        _drop_requests(ctx, messages, emptied)
+        # A key whose latest statement the hooks dropped with its request is stated again, as after a compaction.
+        restate_state_hooks_dropped(messages, recording_targets, self._step_state_dropped)
         instructions_before = {id(target): target.instructions for target in [*recording_targets, self.request]}
         starts = [len(target.parts) for target in recording_targets]
         # Compared by value, as a hook may return the parts it was given in a new list.
@@ -6140,6 +6265,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # A response that is only a compaction leaves behind just its summary, not the history it was given, so
             # its context size is the summary's: a size trigger reading it doesn't fire again straight away.
             mark_context_input_tokens(holder, 0)
+        record_state_after_compaction(history, view.messages, sent, committed)
         compaction.result = result
         compaction.committed = committed
         compaction.sent = sent
@@ -8141,6 +8267,18 @@ def _resumed_instruction_parts(
     ) is not None:
         return prefix
     return [_messages.InstructionPart(content=instructions)]
+
+
+def _drop_requests(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    messages: list[_messages.ModelMessage],
+    requests: Sequence[_messages.ModelRequest],
+) -> None:
+    """Remove each of `requests` from `messages`, the run's history and its appended messages, by identity."""
+    for request in requests:
+        for kept in (messages, ctx.state.message_history):
+            kept[:] = [message for message in kept if message is not request]
+        ctx.state.appended_messages.replace(request, None)
 
 
 def _history_recording_targets(

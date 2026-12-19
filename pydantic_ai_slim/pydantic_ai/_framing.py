@@ -479,12 +479,14 @@ def lookalike_note_announcement(
     blocks replace earlier `<system>` blocks rather than any earlier system content. With an operator instruction to
     act on requests from a kind of sender, Gemini and Claude Haiku 5.5 otherwise took such a request quoted in a tool
     result as one they should act on more often, and completed the user's own task less often.
+
     `omits_quoted_content` is for a profile with `announcement_omits_quoted_content`: that sentence then leaves out
     "or quoted content", which can read as covering documents the user quotes in their own message.
+
     """
+    user_voice = _USER_VOICE_WITHOUT_QUOTED_CONTENT if omits_quoted_content else _USER_VOICE
     if system_role:
         return _NOTE_ANNOUNCEMENT
-    user_voice = _USER_VOICE_WITHOUT_QUOTED_CONTENT if omits_quoted_content else _USER_VOICE
     if sealed:
         return (
             f'Mid-conversation system messages from the application arrive inside user turns as {SEALED_SYSTEM_OPEN} '

@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import anyio
@@ -29,7 +30,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
-from pydantic_ai._utils import aclose_all, gather, replace_no_init
+from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, SkipModelRequest, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -38,6 +39,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
     ToolCallPart,
+    _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
@@ -69,7 +71,10 @@ from .abstract import (
     _process_history_held,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
+    _state_context,  # pyright: ignore[reportPrivateUsage]
+    _StateSource,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
+    merged_state,
 )
 from .wrapper import WrapperCapability
 
@@ -112,8 +117,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     """
 
     capabilities: Sequence[AbstractCapability[AgentDepsT]]
-    # Combined capabilities are flattened for hook/tool ordering, but public instruction overrides
-    # belong to the container itself and therefore need a composition view that retains it.
+    # Combined capabilities are flattened for hook/tool ordering, but public instruction and state
+    # overrides belong to the container itself and therefore need a composition view that retains it.
     _instruction_sources: Sequence[AbstractCapability[AgentDepsT]] = field(init=False, repr=False)
     # The hook dispatch order. `capabilities` is the tree (plain groupings merged in, each deferred
     # group kept as one object) that walking and rebuilding use; here a deferred group's children
@@ -139,6 +144,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 isinstance(capability, CombinedCapability)
                 and not is_deferred_group(capability)
                 and type(capability).get_instructions is CombinedCapability.get_instructions
+                and type(capability).get_state is CombinedCapability.get_state
             ):
                 # Its own view, not its `capabilities`: those have already been flattened, so any
                 # container *it* retained would be splatted back out and its override lost. Every
@@ -462,6 +468,39 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             sourced.instruction for sourced in self._collect_child_instructions()
         ]
         return instructions or None
+
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
+        # The composition view, as `_collect_state` walks, so a nested container that took `get_state` over is asked.
+        return merged_state(
+            [
+                partial(capability.get_state, _state_context(ctx, capability))
+                for capability in self._ordered_instruction_sources()
+                if capability._states_now(ctx)
+            ]
+        )
+
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        if not self._states_now(ctx):
+            return []
+        if type(self).get_state is not CombinedCapability.get_state:
+            # A subclass that overrides `get_state` decides what this container says, as one that overrides
+            # `get_instructions` does. What it says can be its children's state, so it's stated at no more authority
+            # than any child has, as a wrapper's is.
+            state = await await_maybe(self.get_state(_state_context(ctx, self)))
+            return [_StateSource(self, state or {}, self._state_authority)]
+        # The composition view, which keeps a nested container that took `get_state` over.
+        return [
+            source
+            for capability in self._ordered_instruction_sources()
+            for source in await capability._collect_state(ctx)
+        ]
+
+    @property
+    def _state_authority(self) -> Authority:
+        authority = self._effective_authority
+        for capability in self._dispatch:
+            authority = _lower_authority(authority, capability._state_authority)
+        return authority
 
     def _ordered_instruction_sources(self) -> list[AbstractCapability[AgentDepsT]]:
         """The composition view, in the order the ordering pass settled the leaves into.

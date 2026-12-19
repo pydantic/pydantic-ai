@@ -16,6 +16,7 @@ import pytest
 
 from .decision_sites import (
     AUTHORITY_READ,
+    CORE,
     FRAME_MATCH,
     HARNESS,
     PAX_CAPABILITIES,
@@ -28,6 +29,12 @@ from .manifests import Exempt, assert_classified
 _BUILDS_A_WORKSPACE = (
     "the level of a workspace, not of a source: it decides how far to lower the workspace or the capability's own "
     'operator-voice text before anything is read, so a file can only lose authority by it'
+)
+
+_STATE_CEILING = (
+    "lowers the authority a capability's state is stated at to the least of the capability's ceiling and each state "
+    "function's declared `authority`; the levels come from the capability's configuration, never from a part's "
+    'text, and can only lower what the state may do'
 )
 
 _SKILL_LISTED_AS_DATA = (
@@ -46,6 +53,9 @@ _DEFINITION_FROM_WORKSPACE = (
 )
 
 DECISION_SITES: dict[Site, str] = {
+    (CORE + 'capability.py', 'Capability._collect_state', AUTHORITY_READ): _STATE_CEILING,
+    (CORE + 'capability.py', 'Capability._state_authority', AUTHORITY_READ): _STATE_CEILING,
+    (CORE + 'wrapper.py', 'WrapperCapability._collect_state', AUTHORITY_READ): _STATE_CEILING,
     (HARNESS + 'coder/_capability.py', '_CoderGuidance.for_run', AUTHORITY_READ): (
         "reads the run workspace's level and its configured `path_authority` zones to choose which instruction-file "
         "note `Coder` appends; the note only says files may be kept out of the instructions, so it can't raise what "
