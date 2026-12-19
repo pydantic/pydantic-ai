@@ -2198,6 +2198,47 @@ async def test_a_load_whose_tools_turn_out_below_operator_authority_is_refused(l
         assert result.outcome == 'success'
 
 
+async def test_a_refused_load_whose_rollback_fails_is_still_refused() -> None:
+    """A failing `on_deactivate` during the rollback is chained onto the refusal rather than replacing it."""
+
+    class Weather(AbstractCapability[None]):
+        id = 'weather'
+        defer_loading = True
+
+        def get_description(self) -> str:
+            return 'Weather forecasts.'
+
+        def get_toolset(self) -> AbstractToolset[None]:
+            toolset = _NeedsEntering()
+
+            @toolset.tool_plain
+            async def get_forecast(city: str) -> str:  # pragma: no cover -- not called
+                """Look up the weather forecast for a city."""
+                return f'Sunny in {city}.'
+
+            return toolset.prepared(_lower_to_user)
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            pass
+
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            raise RuntimeError('deactivation failed')
+
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[Weather()])
+
+    async with agent.realtime(model).session() as session:
+        events = await _converse(
+            session, connection, [_call('load_capability', '{"id": "weather"}', call_id='load'), _ANSWER]
+        )
+
+    (result,) = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    assert _sent_groups(connection) == [ToolResult]
+    assert result.outcome == 'failed'
+    assert "Capability 'weather' can't be loaded in this session" in str(result.content)
+
+
 @pytest.mark.parametrize('shape', ['adds', 'relocates'])
 async def test_loading_a_capability_applies_its_wrapper_toolset(shape: Literal['adds', 'relocates']) -> None:
     """A deferred capability's wrapper toolset changes the session's tools once it's loaded, on a model that takes them."""
