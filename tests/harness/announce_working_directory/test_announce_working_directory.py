@@ -160,13 +160,30 @@ class TestAnnounceWorkingDirectory:
 
         `AnnounceWorkingDirectory` states it as data instead, at the workspace's authority.
         """
+        asked: list[str] = []
+
+        class Counting(LocalWorkspaceBackend):
+            async def working_dir(self) -> str:  # pragma: no cover
+                asked.append('working_dir')
+                return await super().working_dir()
+
         deferred = capability()
         assert deferred.id is not None
         stated: list[list[str]] = []
         agent = Agent(_load_then_finish(stated, deferred.id), deps_type=type(None), capabilities=[deferred])
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user')
+        workspace = AuthorityWorkspace(Workspace(Counting(tmp_path)), authority='user')
         result = await agent.run('go', workspace=workspace)
+        assert result.output == 'done'
+        # The capability loaded, so its block was resolved, without asking the workspace for its directory.
+        assert [
+            part.tool_name
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ] == ['load_capability']
         assert stated == [[], []]
+        assert asked == []
         assert not [
             part
             for message in result.all_messages()
