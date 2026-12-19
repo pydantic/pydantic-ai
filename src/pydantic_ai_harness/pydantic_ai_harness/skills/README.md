@@ -82,6 +82,8 @@ agent = Agent(
 )
 ```
 
+[Why the workspace is a separate capability](https://pydantic.dev/docs/ai/core-concepts/workspace/#why-the-workspace-is-a-separate-capability) explains why none is picked for you.
+
 `Skills` does not search `.agents`, `.claude`, or your home directory
 automatically. Pass each library you want it to load; to layer several the way
 coding agents do, see [Layer project and personal skills](#layer-project-and-personal-skills).
@@ -174,7 +176,8 @@ tool output rather than as your instructions:
 
 - `list_skills` returns those skills' names and descriptions, with any
   `when_to_use` text.
-- `load_skill` returns one skill's instructions.
+- `load_skill` returns one skill's instructions (for a skill at `'user'`, see
+  [Skills from the user's files](#skills-from-the-users-files)).
 
 With `read_files=True`, `read_skill_file` also reads the files of a skill
 `list_skills` lists, without loading it first. Each of these costs a tool call
@@ -190,6 +193,38 @@ the workspace its library is read from. So with a run workspace at
 keeps its skills in the catalog, while `Skills('skills')`, read from the run's
 workspace, offers its skills through `list_skills`; and a `path_authority` entry
 such as `{'skills/vendored': 'none'}` moves just those skills.
+
+When two libraries have a skill with the same name, one at `'operator'` and the
+other below it, the `'operator'` skill wins, whichever library comes first, and
+the other is skipped with a `UserWarning`, whatever `duplicate_names` says. So a
+file the operator doesn't control can't take the place of a skill the operator
+configured. Two clashing skills that are both at `'operator'`, or both below it,
+are settled by `duplicate_names` as usual.
+
+## Skills from the user's files
+
+A skill whose `SKILL.md` is at `'user'` authority, such as one in the user's own
+workspace (`LocalWorkspace(..., authority='user')` or a `path_authority` entry of
+`'user'`), works without the model calling `list_skills` first. It still stays
+out of the catalog, the instructions and every tool definition, but:
+
+- Each such skill is listed in the conversation: its name, description and
+  `when_to_use`, framed on the user channel with a note attributing it to the
+  user's `SKILL.md`. A conversation lists a skill once, again when its listing
+  changes, and again after a compaction drops it.
+- `load_skill` adds the skill's instructions to the conversation right after its
+  result, framed the same way, rather than returning them as tool output.
+
+Realtime sessions don't call `before_model_request`, so they warn instead of
+adding these listings to the conversation. The model can still call `list_skills`.
+
+`list_skills` lists these skills as well, and `read_skill_file` returns their
+files as tool output, as for any skill below `'operator'`. Like all framing, this
+is best-effort hardening: the model still
+reads the text. Find the parts in a conversation's history by their
+[`kind`](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts): `'skills.listing'`
+(namespace `skills`, name `listing`) for a listing, and `'skills.skill'` for a
+skill's instructions.
 
 ## Choose which skills to expose
 
@@ -315,7 +350,9 @@ skills = Skills(
 - `duplicate_names='keep_first'` keeps the skill from the earlier directory when
   two valid skills with different `SKILL.md` files share a name, and skips the
   other with a `UserWarning`. An invalid `SKILL.md` is skipped first, so it does
-  not hide a valid skill with its name.
+  not hide a valid skill with its name. Either way, a skill at `'operator'`
+  authority wins over one below it, in any order (see
+  [Skills from files you didn't write](#skills-from-files-you-didnt-write)).
 
 Directories are listed in precedence order. Paths are workspace paths, and `~`
 is not expanded, because the workspace may be a sandbox with a home directory of
@@ -325,6 +362,14 @@ If `.agents/skills` is a symlink to `.claude/skills`, or holds byte-identical
 copies of its `SKILL.md` files, as in many repositories, each skill is listed
 once. Only `SKILL.md` is compared: the first directory's bundled files are the
 ones the model is pointed at.
+
+[`Coder`](../coder/) bundles `Skills('.agents/skills', '.claude/skills')`. A
+`Skills` you bind yourself, on the agent or the run, replaces that discovery
+rather than adding to it, even when it reads other folders: list the project
+folders in yours, or pass `Coder(skills=False)` and keep only yours.
+A `Skills` a capability function or `DynamicCapability` returns is only known
+once the run starts, too late for that: with a `Coder` passed to the run, pass
+`Coder(skills=False)` there.
 
 ## Bundled files
 
@@ -446,8 +491,8 @@ a `reason`, and the `message` a run would warn with, for the host to show:
 
 | `reason` | Left out |
 |---|---|
-| `'invalid'` | A `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name |
-| `'duplicate_name'` | A `SKILL.md` named like a skill found earlier, with `duplicate_names='keep_first'` |
+| `'invalid'` | A `SKILL.md` with malformed frontmatter, invalid UTF-8, or an invalid or mismatched name, or past [`Coder`](../coder/)'s bundled-discovery limits (or the rest of a library past them) |
+| `'duplicate_name'` | A `SKILL.md` named like a skill found earlier, with `duplicate_names='keep_first'`, or one below `'operator'` authority named like a skill at `'operator'` |
 | `'not_a_directory'` | A library path that is a file, unless `missing_directories='error'` |
 | `'skill_package'` | A library path that holds a `SKILL.md` itself, unless `missing_directories='error'` |
 | `'unreadable'` | A skill directory or `SKILL.md` the workspace raises `PermissionError` for, or such a library directory, such as a local one without permission (the library unless `missing_directories='error'`) |
@@ -546,6 +591,12 @@ whether a missing library, a duplicate skill name, or an unknown `include` or
 `exclude` name fails the run at its start.
 
 Two `Skills` on one agent combine into one catalog.
+
+## Telemetry
+
+`Skills` emits no spans of its own, apart from the scan decision below. It reads skill libraries through the run's workspace at the start of a run, and the model's `load_capability` and file reads are ordinary tool calls in core's tool spans.
+
+With an `ArtifactScanner`, each flagged skill adds a zero-duration `artifact_scan flagged` span with `pydantic_ai.skills.artifact_scan.*` attributes (see [Artifact Scanning](https://pydantic.dev/docs/ai/harness/artifact-scanning/)), plus `pydantic_ai.capability.id` and `pydantic_ai.capability.namespace` (`skills`). A skill the scan keeps out of the run is recorded with the action `skipped` when the run reads its libraries, which is before the run's `invoke_agent` span opens, so the record sits outside that span. A bundled file withheld from `read_skill_file` is recorded with `withheld`. The matched text is recorded only when the run captures content. A skill that is skipped or flagged is also reported once at the start of the run as a `UserWarning`.
 
 ## Further reading
 

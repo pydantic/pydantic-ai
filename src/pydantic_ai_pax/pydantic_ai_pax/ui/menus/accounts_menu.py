@@ -21,21 +21,34 @@ from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.terminal import terminal_size
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_pax.config import AccountSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models.accounts import Account, LoginChoice, accounts, login_choices, sign_out
+from pydantic_ai_pax.models.accounts import (
+    Account,
+    LoginChoice,
+    accounts,
+    login_choices,
+    login_target,
+    movable,
+    move,
+    pooled,
+    sign_out,
+)
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, check_name, provider_of, with_profile
 from pydantic_ai_pax.models.usage import UsageFetch
 from pydantic_ai_pax.plugins import PluginLogin
-from pydantic_ai_pax.plugins.menus import Action, Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Action, ActionFieldSource, Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.account_usage import UsageBoard
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import (
     SAVE_AND_CLOSE_DETAILS,
     TERMINAL,
+    RowHandlers,
     Runners,
     is_save_and_close,
     save_and_close_item,
 )
+from pydantic_ai_pax.ui.menus.frame import pane_width
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.plugin_menu import Redrawable
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
@@ -46,6 +59,7 @@ _ADD = 'add'
 _REDRAW = 'accounts:usage'
 """A key no keyboard sends and no handler takes: termflow repaints after it, showing new usage."""
 _LIST_WIDTH = 46
+_LISTED = 'Its place comes from the accounts.list setting.'
 
 
 @dataclass(frozen=True)
@@ -61,9 +75,12 @@ class _SignOut:
 class AccountsMenu:
     """Rows, details, and key actions; `build()` wires them into a termflow menu."""
 
-    def __init__(self, store: SettingsStore, usage: UsageBoard | None = None) -> None:
+    def __init__(
+        self, store: SettingsStore, usage: UsageBoard | None = None, listed: Sequence[AccountSettings] = ()
+    ) -> None:
         """Read accounts from `store` on every redraw, so changes show at once; `usage` fills in as it loads."""
         self._store = store
+        self._listed = listed
         self.usage = usage if usage is not None else UsageBoard()
         self._menu: Redrawable | None = None
         """The open menu, once built, so `read_key` can swap in rows with new usage."""
@@ -72,11 +89,11 @@ class AccountsMenu:
         """Arrow keys queued for the menu's key reader, so the cursor follows a moved account."""
         self.focus: str | None = None
         """The `/login` name of the account to highlight when the menu opens again."""
-        self._accounts = accounts(store)
+        self._accounts = accounts(store, listed)
 
     def items(self) -> list[MenuItem]:
         """A heading per provider and a row per account, then add, then Save & close."""
-        self._accounts = accounts(self._store)
+        self._accounts = accounts(self._store, self._listed)
         rows: list[MenuItem] = []
         for provider, group in groupby(self._accounts, key=lambda item: item.provider):
             rows.append(MenuItem(provider, disabled=True))
@@ -104,12 +121,11 @@ class AccountsMenu:
         elif is_save_and_close(item):
             lines = [SAVE_AND_CLOSE_DETAILS]
         if self.notice:
-            width = max(20, terminal_size()[0] - _LIST_WIDTH - 4)
+            width = pane_width(terminal_size()[0], _LIST_WIDTH)
             lines += ['', *textwrap.wrap(self.notice, width)]
         return '\n'.join(lines)
 
     def _account_details(self, item: Account) -> list[str]:
-        siblings = [other for other in self._accounts if other.provider == item.provider and other.signed_in]
         lines = [
             f'{item.provider} · {item.name}',
             'signed in' if item.signed_in else f'signed out: Enter signs in ({item.login})',
@@ -117,9 +133,8 @@ class AccountsMenu:
             f'use      {item.pinned("MODEL")}',
             f'login    /login {item.login}',
         ]
-        if item in siblings and len(siblings) > 1:
-            place = siblings.index(item) + 1
-            lines += ['', f'{item.provider}@*:MODEL tries {len(siblings)} accounts;', f'this one is number {place}.']
+        if place := _place(item, self._accounts):
+            lines += ['', *place]
         if usage := self.usage.details(item.login):
             lines += ['', *usage]
         if item.plugin_login is not None:
@@ -153,11 +168,15 @@ class AccountsMenu:
     def _move(self, menu: Redrawable, item: MenuItem, offset: int) -> None:
         if not isinstance(item.value, Account):
             return
-        siblings = [other for other in self._accounts if other.provider == item.value.provider]
+        if item.value.listed:
+            self.notice = _LISTED
+            menu.replace_items(self.items())
+            return
+        siblings = movable(self._accounts, item.value)
         index = siblings.index(item.value)
         if not 0 <= index + offset < len(siblings):
             return
-        self._store.move_account(provider=item.value.provider, profile=item.value.profile, offset=offset)
+        move(self._store, self._accounts, item.value, offset)
         menu.replace_items(self.items())
         self._pending.append(Key.UP if offset < 0 else Key.DOWN)
 
@@ -204,9 +223,10 @@ async def open_accounts_menu(
     *,
     login: Login,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     usage: Callable[[Account], UsageFetch | None] = lambda _: None,
     runners: Runners = TERMINAL,
+    listed: Sequence[AccountSettings] = (),
 ) -> str:
     """Show the menu until it closes; sign-ins run between its openings. Returns what changed.
 
@@ -214,7 +234,7 @@ async def open_accounts_menu(
     cached provider once its account signs out. `usage` says how to fetch an account's usage;
     fetches run in the background while the menu is open and stop when it closes.
     """
-    menu = await to_thread.run_sync(AccountsMenu, store)
+    menu = await to_thread.run_sync(partial(AccountsMenu, store, listed=listed))
     result = ''
     async with create_task_group() as fetches:
         try:
@@ -225,6 +245,7 @@ async def open_accounts_menu(
                 plugins=plugins,
                 forget=forget,
                 runners=runners,
+                listed=listed,
                 load_usage=lambda items: menu.usage.load(fetches, items, usage),
             )
         finally:
@@ -238,24 +259,25 @@ async def _run_menu(
     *,
     login: Login,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     runners: Runners,
+    listed: Sequence[AccountSettings],
     load_usage: Callable[[list[Account]], None],
 ) -> str:
     messages: list[str] = []
     dialogs = TerminalDialogs(runners)
     while True:
-        load_usage(await to_thread.run_sync(accounts, store))
+        load_usage(await to_thread.run_sync(accounts, store, listed))
         result = await run_worker(lambda: runners.run_list(menu.build()))
         value = result.item.value if not result.cancelled and result.item is not None else None
         if value == _ADD:
             try:
-                target = await new_account(store, plugins(), dialogs)
+                target = await new_account(store, plugins(), dialogs, listed)
             except ValueError as exc:
                 menu.notice = str(exc)
                 continue
         elif isinstance(value, Account):
-            target = value.login
+            target = login_target(value, plugins())
         elif isinstance(value, _Rename):
             menu.focus = value.account.login
             menu.notice = await rename_account(store, value.account, dialogs) or None
@@ -274,7 +296,7 @@ async def _sign_out(
     leaving: Account,
     *,
     dialogs: Dialogs,
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     messages: list[str],
 ) -> None:
     """Sign out of `leaving` once the user confirms, and drop its cached provider."""
@@ -282,7 +304,7 @@ async def _sign_out(
     await menu.usage.stop(leaving.login)
     menu.notice = await sign_out_account(store, leaving, dialogs) or None
     if menu.notice is not None:
-        forget(leaving.login)
+        await forget(leaving.login)
         messages.append(menu.notice)
 
 
@@ -292,15 +314,17 @@ async def _sign_in(menu: AccountsMenu, target: str | None, *, login: Login, mess
         menu.notice = None
         return
     menu.focus = target
+    await menu.usage.stop(target)
     try:
         menu.notice = await login([target])
     except (UserError, ValueError) as exc:
         menu.notice = str(exc)
-    menu.usage.forget(target)
     messages.append(menu.notice)
 
 
-async def new_account(store: SettingsStore, plugins: Mapping[str, PluginLogin], dialogs: Dialogs) -> str | None:
+async def new_account(
+    store: SettingsStore, plugins: Mapping[str, PluginLogin], dialogs: Dialogs, listed: Sequence[AccountSettings] = ()
+) -> str | None:
     """Pick a provider and a free name; returns the `/login` argument, or `None` when cancelled."""
     choices = await to_thread.run_sync(login_choices, plugins)
     login = await dialogs.choose(
@@ -312,7 +336,7 @@ async def new_account(store: SettingsStore, plugins: Mapping[str, PluginLogin], 
     choice = next((choice for choice in choices if choice.login == login), None)
     if choice is None:
         return None
-    taken = [item for item in await to_thread.run_sync(accounts, store) if item.provider == choice.provider]
+    taken = [item for item in await to_thread.run_sync(accounts, store, listed) if item.provider == choice.provider]
     if choice.has_default and not any(item.profile is None and item.signed_in for item in taken):
         return choice.login
     if not choice.profiles:
@@ -401,33 +425,45 @@ def account_key(item: Account) -> str:
 
 def _summary(item: Account, found: Sequence[Account]) -> str:
     """What the page says about an account: how to use it, and its place among the provider's."""
-    lines = [f'Use {item.pinned("MODEL")}.']
-    siblings = [other for other in found if other.provider == item.provider and other.signed_in]
-    if item in siblings and len(siblings) > 1:
-        place = siblings.index(item) + 1
-        lines.append(f'{item.provider}@*:MODEL tries {len(siblings)} accounts; this one is number {place}.')
+    lines = [f'Use {item.pinned("MODEL")}.', *_place(item, found)]
     if item.plugin_login is not None:
         lines.append('Its plugin keeps the sign-in.')
     return ' '.join(lines)
+
+
+def _place(item: Account, found: Sequence[Account]) -> list[str]:
+    """Where `PROVIDER@*` tries `item`, or why it skips it; nothing for a provider's only account."""
+    siblings = pooled(found, item.provider)
+    if item in siblings:
+        if len(siblings) < 2:
+            return []
+        return [
+            f'{item.provider}@*:MODEL tries {len(siblings)} accounts;',
+            f'this one is number {siblings.index(item) + 1}.',
+        ]
+    if item.signed_in and not item.listed:
+        return [f'{item.provider}@*:MODEL skips it: accounts.list lists the ones it tries.']
+    return []
 
 
 def _state(item: Account) -> str:
     return 'signed in' if item.signed_in else 'signed out'
 
 
-class AccountsSource:
+class AccountsSource(ActionFieldSource):
     """Every account as a row, in the order `@*` tries them, and a row that adds one."""
 
     title = 'Accounts'
 
-    def __init__(self, store: SettingsStore) -> None:
+    def __init__(self, store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> None:
         """Read accounts from `store` each time the rows are read."""
         self._store = store
+        self._listed = listed
         self._found: dict[str, Account] = {}
 
     def rows(self) -> list[FieldRow]:
         """A row per account, then the row that adds one."""
-        found = accounts(self._store)
+        found = accounts(self._store, self._listed)
         self._found = {account_key(item): item for item in found}
         # Its state is its default too: there is nothing to reset an account to.
         rows = [
@@ -451,10 +487,6 @@ class AccountsSource:
         """Accounts change through their action, not typed text."""
         return 'Choose the account to change it.'
 
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Accounts change through their action, not typed text."""
-        raise ValueError('Choose the account to change it.')
-
     def reset(self, row: FieldRow) -> str:
         """Signing out asks first, through the account's action."""
         raise ValueError('Choose the account to sign out of it.')
@@ -470,48 +502,63 @@ async def _signed_in(sign_in: SignIn, target: str, dialogs: Dialogs) -> list[str
 
 
 async def _add(
-    dialogs: Dialogs, *, store: SettingsStore, sign_in: SignIn, plugins: Callable[[], Mapping[str, PluginLogin]]
+    dialogs: Dialogs,
+    *,
+    store: SettingsStore,
+    sign_in: SignIn,
+    plugins: Callable[[], Mapping[str, PluginLogin]],
+    listed: Sequence[AccountSettings],
 ) -> list[str]:
-    target = await new_account(store, plugins(), dialogs)
+    target = await new_account(store, plugins(), dialogs, listed)
     return [] if target is None else await _signed_in(sign_in, target, dialogs)
 
 
+def _moves(item: Account, found: Sequence[Account]) -> list[Option]:
+    """Moving `item` earlier or later among its provider's accounts, where it can go; never for a listed one."""
+    if item.listed:
+        return []
+    siblings = movable(found, item)
+    place = siblings.index(item)
+    order = f'{item.provider}@*:MODEL tries accounts in this order.'
+    moves = [('earlier', 'Try it earlier', place > 0), ('later', 'Try it later', place < len(siblings) - 1)]
+    return [Option(value=value, label=label, description=order) for value, label, possible in moves if possible]
+
+
 async def _change(
-    dialogs: Dialogs, *, key: str, store: SettingsStore, sign_in: SignIn, forget: Callable[[str], None]
+    dialogs: Dialogs,
+    *,
+    key: str,
+    store: SettingsStore,
+    sign_in: SignIn,
+    forget: Callable[[str], Awaitable[None]],
+    plugins: Callable[[], Mapping[str, PluginLogin]],
+    listed: Sequence[AccountSettings],
 ) -> list[str]:
-    found = await to_thread.run_sync(accounts, store)
+    found = await to_thread.run_sync(accounts, store, listed)
     item = next((item for item in found if account_key(item) == key), None)
     if item is None:
         raise LookupError(f'{key} is no longer an account.')
-    siblings = [other for other in found if other.provider == item.provider]
-    place = siblings.index(item)
-    order = f'{item.provider}@*:MODEL tries accounts in this order.'
     options = [
         Option(value='sign-in', label='Sign in again' if item.signed_in else 'Sign in'),
         Option(value='rename', label='Rename...', description='Change the name shown for it.'),
+        *_moves(item, found),
     ]
-    if place > 0:
-        options.append(Option(value='earlier', label='Try it earlier', description=order))
-    if place < len(siblings) - 1:
-        options.append(Option(value='later', label='Try it later', description=order))
     leave = 'Remove from the list' if item.plugin_login is not None else 'Sign out...'
     options.append(Option(value='sign-out', label=leave))
     title = f'{item.provider} · {item.name}'
     match await dialogs.choose(title=title, options=options, description=_summary(item, found)):
         case 'sign-in':
-            return await _signed_in(sign_in, item.login, dialogs)
+            return await _signed_in(sign_in, login_target(item, plugins()), dialogs)
         case 'rename':
             message = await rename_account(store, item, dialogs)
         case 'earlier' | 'later' as direction:
             offset = -1 if direction == 'earlier' else 1
-            await to_thread.run_sync(
-                partial(store.move_account, provider=item.provider, profile=item.profile, offset=offset)
-            )
+            await to_thread.run_sync(move, store, found, item, offset)
             message = f'{item.provider}@*:MODEL now tries {item.login} {direction}.'
         case 'sign-out':
             message = await sign_out_account(store, item, dialogs)
             if message:
-                forget(item.login)
+                await forget(item.login)
         case _:
             message = ''
     return [message] if message else []
@@ -522,20 +569,24 @@ def accounts_settings_menu(
     *,
     sign_in: SignIn,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
+    listed: Sequence[AccountSettings] = (),
 ) -> SettingsMenu:
     """`/accounts` as a declared menu: a row per account to sign in, rename, reorder, or sign out, and one to add one.
 
     `sign_in` is `/login`'s handler for one target, `plugins` the loaded plugins' sign-ins, and `forget`
-    drops a cached provider once its account signs out. Reads the accounts, so call it off the loop.
+    drops a cached provider once its account signs out.
     """
-    change = partial(_change, store=store, sign_in=sign_in, forget=forget)
-    actions: dict[str, Action] = {account_key(item): partial(change, key=account_key(item)) for item in accounts(store)}
-    actions[ADD] = partial(_add, store=store, sign_in=sign_in, plugins=plugins)
-    return SettingsMenu(source=AccountsSource(store), actions=actions, searchable=False)
+    change = partial(_change, store=store, sign_in=sign_in, forget=forget, plugins=plugins, listed=listed)
+    add: Action = partial(_add, store=store, sign_in=sign_in, plugins=plugins, listed=listed)
+    source = AccountsSource(store, listed)
+    actions = RowHandlers[Action](source, lambda key: add if key == ADD else partial(change, key=key))
+    return SettingsMenu(source=source, actions=actions, searchable=False)
 
 
-def choose_account(store: SettingsStore, model: str, runners: Runners) -> str | None:
+def choose_account(
+    store: SettingsStore, model: str, runners: Runners, listed: Sequence[AccountSettings] = ()
+) -> str | None:
     """Ask which account runs `model` when its provider has more than one; `None` when cancelled.
 
     Offers each account, the default when it is not listed (an API key from the environment), and
@@ -543,7 +594,7 @@ def choose_account(store: SettingsStore, model: str, runners: Runners) -> str | 
     account is returned as it is. A picked account is pinned, the default one as `PROVIDER@default`,
     so `accounts.pool` does not spread it over the others.
     """
-    options = account_options(store, model)
+    options = account_options(store, model, listed)
     if not options:
         return model
     result = runners.run_choice(
@@ -560,17 +611,17 @@ def choose_account(store: SettingsStore, model: str, runners: Runners) -> str | 
     return result.item.value
 
 
-def account_options(store: SettingsStore, model: str) -> list[Option]:
+def account_options(store: SettingsStore, model: str, listed: Sequence[AccountSettings] = ()) -> list[Option]:
     """The accounts `choose_account` offers to run `model`, each the model name it picks; none when there is no choice."""
     provider, _, name = model.partition(':')
     if '@' in provider:
         return []
-    found = [item for item in accounts(store) if item.provider == provider_of(model)]
+    found = [item for item in accounts(store, listed) if item.provider == provider_of(model)]
     if not any(item.profile is not None for item in found):
         return []
     choices = [(item.pinned(name), f'{item.name}  ({item.login})') for item in found if item.signed_in]
     if not any(item.profile is None for item in found):
         choices.insert(0, (with_profile(model, DEFAULT), 'default'))
-    if sum(item.signed_in for item in found) > 1:
+    if len(pooled(found, provider_of(model))) > 1:
         choices.append((with_profile(model, ALL), 'all accounts, in /accounts order'))
     return [Option(value=value, label=label, description=f'Runs as {value}') for value, label in choices]

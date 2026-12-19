@@ -33,7 +33,7 @@ The model gets four tools:
 
 | Tool | Purpose |
 | --- | --- |
-| `write_memory` | Append to a file or replace one unique text fragment. In a file with `\r\n` line endings, an `old_text` with `\n` line endings, as the injected snapshot shows them, matches too. Writes use optimistic concurrency and an idempotency identifier derived from the run, its step, and the tool call. |
+| `write_memory` | Append to a file or replace one unique text fragment. When an exact match is not found, `old_text` is matched after normalizing `\r\n`/`\n` line endings and trailing spaces or tabs before line breaks (still requiring a unique match), keeping the file's line endings. Writes use optimistic concurrency and an idempotency identifier derived from the run, its step, and the tool call. |
 | `read_memory` | Read a bounded prefix of one memory file. Left out when `FileSystem` can read the files ([Reading memory with `FileSystem`](#reading-memory-with-filesystem)). |
 | `delete_memory` | Delete a file. The main notebook is protected. |
 | `search_memory` | Search across notebook files, subject to configured result, character, and file-scan limits. |
@@ -57,9 +57,13 @@ The namespace is resolved by application code, not supplied to the tools. The mo
 
 ### Reading memory with `FileSystem`
 
-When the store is a `FileMemoryStore` that keeps its files in the run's workspace (no `workspace=` of its own, and a relative `directory` inside the working directory) and `FileSystem` is on the agent, `read_memory` steps aside for `FileSystem`'s `read_file`. The tool is marked with [`unless_tool_kind`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#unless-tool-kind) set to `READ_FILE_KIND`, so it is left out of every run step that has a tool of that kind. With a `store_resolver`, the store it returns for the run decides. The guidance in the instructions doesn't name a reader, so it is the same in every run and stays in the cached prefix. An instruction block of its own, named `directory`, says where this scope's files are, for example "Memory files are in `.agent-memory/main/` in the workspace; read them with the file-reading tool.", so the model knows even in a run that records no snapshot. The block is there from the first request, empty while no file reader is on the run, and appended to the history when one joins. Its text counts against `max_tokens` with the guidance and the snapshot: when it doesn't fit, `read_memory` stays and the block says nothing; the injected `<memory>` block says so too, and the notices that pointed at `read_memory` (lines left out of the injected notebook, an `old_text` that was not found) name a `read_file` call on the file's path instead.
+When the store is a `FileMemoryStore` that keeps its files in the run's workspace (no `workspace=` of its own, and a relative `directory` inside the working directory) and `FileSystem` is on the agent, `read_memory` steps aside for `FileSystem`'s `read_file`. The tool is marked with [`unless_tool_kind`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#unless-tool-kind) set to `READ_FILE_KIND`, so it is left out of every run step that has a tool of that kind. With a `store_resolver`, the store it returns for the run decides.
 
-`InMemoryMemoryStore`, `SqliteMemoryStore`, `PostgresMemoryStore` and a `FileMemoryStore` with a `workspace=` of its own keep their files where `FileSystem` cannot see them, so with those `read_memory` stays. With `inject_memory=False`, or when the guidance alone fills `max_tokens` so no snapshot fits, `read_memory` stays too: the injected `<memory>` block is where the model learns the files' directory.
+An instruction block named `directory` tells the model where this scope's files are (for example, "Memory files are in `.agent-memory/main/` in the workspace; read them with the file-reading tool."), so the model knows even in a run that records no snapshot. The block is present from the first request, empty while no file reader is on the run, and appended to the history when one joins. The usage guidance does not name a reader, so it stays unchanged across runs in the cached prefix.
+
+The `directory` block shares `max_tokens` with the guidance and the snapshot. When it does not fit, the block is empty and `read_memory` stays. While a file reader is on the run, the injected memory block also names the files' directory, and notices that would point at `read_memory` (lines left out of the injected notebook, or an `old_text` that was not found) name a `read_file` call on the file's path instead.
+
+`InMemoryMemoryStore`, `SqliteMemoryStore`, `PostgresMemoryStore` and a `FileMemoryStore` with a `workspace=` of its own keep their files where `FileSystem` cannot see them, so with those `read_memory` stays. With `inject_memory=False`, or when the guidance alone fills `max_tokens` so no snapshot fits, `read_memory` stays too: the injected memory block is where the model learns the files' directory.
 
 The decision is made from the store, not from `FileSystem`'s access rules. A `FileSystem` whose `denied_patterns` cover the memory directory, or whose `allowed_patterns` leave it out, still replaces `read_memory` but cannot open the files. Give the store a `workspace=` of its own to keep `read_memory` in that setup.
 
@@ -67,7 +71,9 @@ The directory includes the namespace. With file tools over the run's workspace, 
 
 ## Injection modes and limits
 
-Automatic injection is on by default. The usage guidance goes in the model instructions, and stored memory goes in a `<memory>` block, a user-role part recorded before the user's prompt. The guidance, `MEMORY.md`, and the list of other files share `max_tokens` (default 2,000, estimated at four characters per token); the default guidance alone uses about 200 of them. `max_lines` also caps the `MEMORY.md` lines shown, and `max_memory_size` caps each backend read. The file listing is bounded by the same budget, so the capability never requests an unbounded file or listing. Whatever does not fit is left out, with a note pointing the model to `read_memory` (or `read_file`, where it replaces `read_memory`) or `search_memory`. When the guidance alone fills the budget, nothing is injected and the `memory.inject` span records `memory.outcome='budget_exhausted'`.
+Automatic injection is on by default. The usage guidance goes in the model instructions, and stored memory goes in a `<pyai:data kind="memory.snapshot">` block, a user-role part recorded before the user's prompt. The guidance, `MEMORY.md`, and the list of other files share `max_tokens` (default 2,000, estimated at four characters per token); the default guidance alone uses about 200 of them. `max_lines` also caps the `MEMORY.md` lines shown, and `max_memory_size` caps each backend read. The file listing is bounded by the same budget, so the capability never requests an unbounded file or listing. Whatever does not fit is left out, with a note pointing the model to `read_memory` (or `read_file`, where it replaces `read_memory`) or `search_memory`. When the guidance alone fills the budget, nothing is injected and the `memory.inject` span records `pydantic_ai.memory.outcome='budget_exhausted'`.
+
+The budget counts the snapshot's frame, `<pyai:data kind="memory.snapshot">` and its closing tag, about 12 of those tokens. That frame is longer than the `<memory>` tag earlier versions used, so after upgrading, a snapshot under a tight `max_tokens` (a few dozen tokens) has that much less room and may show less of `MEMORY.md` or the file listing; raise `max_tokens` by about 8 to keep the same room for content.
 
 When `heading` is set, the same `## {heading}` labels both the trusted guidance and the user-role memory block.
 
@@ -82,11 +88,19 @@ memory = Memory(
 )
 ```
 
-The snapshot is added to the conversation's message history, so every later request sends it unchanged and the cached prompt prefix holds. `Memory` adds one on the first request of a run, [before the user's prompt](https://pydantic.dev/docs/ai/core-concepts/message-history/#placing-context-before-the-prompt) in the same request, so the question comes last, and only when memory changed since the latest snapshot in the history (or there is none yet). A conversation therefore carries one snapshot per run in which memory changed; earlier ones stay where they were sent, and the default guidance tells the model that a later `<memory>` block for the same memory supersedes its earlier ones. When memory is emptied, the new snapshot says so, under the memory's `heading`. An empty snapshot is skipped only in a fresh conversation, whose history is just the current prompt: anything earlier, such as an older snapshot a provider still sends after another provider's compaction or a summary that kept memory's facts, could still show what was deleted. A snapshot before the latest compaction boundary no longer counts, so the next run records the current memory again.
+The snapshot is added to the conversation's message history, so every later request sends it unchanged and the cached prompt prefix holds. `Memory` adds one on the first request of a run, [before the user's prompt](https://pydantic.dev/docs/ai/core-concepts/message-history/#placing-context-before-the-prompt) in the same request, so the question comes last, and only when memory changed since the latest snapshot in the history (or there is none yet). A conversation therefore carries one snapshot per run in which memory changed; earlier ones stay where they were sent, and the default guidance tells the model that a later memory block for the same memory supersedes its earlier ones. When memory is emptied, the new snapshot says so, under the memory's `heading`. An empty snapshot is skipped only in a fresh conversation, whose history is just the current prompt: anything earlier, such as an older snapshot a provider still sends after another provider's compaction or a summary that kept memory's facts, could still show what was deleted. A snapshot before the latest compaction boundary no longer counts, so the next run records the current memory again.
 
-New or changed memory is not added after tool results, where a model could read it as a new message from the user. The one exception is restoring the run's own snapshot when compaction drops it in the middle of a tool loop, described below. Memory that changes during a run, through `write_memory` or an external update, reaches the model with the next user prompt; the model's own writes are already in the conversation as its tool calls. A snapshot is only added before the model has responded in the run, so a run that starts without a prompt from history ending in tool results or a response (resuming after a deferred tool approval, or continuing a provider-suspended response), or a `Memory` loaded mid-run with `defer_loading=True`, adds none, even if a hook retries its first request; if compaction drops the snapshot such a run started with, that same snapshot is enqueued again, even when the history has none yet: memory reaches the model with the next prompt. A run with no prompt and no tool results, such as `agent.run()` on an empty history, gets its snapshot on that request. If an earlier capability's `before_model_request` retries the run's first request, the request being sent holds the retry feedback rather than the prompt, so the snapshot follows the feedback, still ahead of any response. Every snapshot is enqueued, so UI adapters stream it as an `EnqueuedMessagesEvent`.
+New or changed memory is not added after tool results, where a model could read it as a new message from the user. The one exception is restoring the run's own snapshot when compaction drops it mid-loop, described below. Memory that changes during a run, through `write_memory` or an external update, reaches the model with the next user prompt; the model's own writes are already in the conversation as its tool calls.
 
-Stored memory and the listed file names go into the snapshot as data, with a note in the application's voice that the agent wrote it in an earlier run, not the user or the application. They go in as stored: text in them that looks like the framework's framing tags, such as `<system>`, or opens or closes `<memory>` itself, gets a further note saying the agent wrote it, so memory can't close its block or read as the application speaking.
+A snapshot is only added before the model has responded in the run:
+
+- A run with no prompt and no tool results, such as `agent.run()` on an empty history, gets its snapshot on its first request.
+- A run that resumes without a new prompt from history ending in tool results or a response (such as after a deferred tool approval or a provider-suspended response) adds no new snapshot, even if a hook retries its first request. A `Memory` capability loaded mid-run with `defer_loading=True` adds none either. In both cases, updated memory reaches the model with the next user prompt.
+- If an earlier capability's `before_model_request` retries the run's first request, the request holds the retry feedback rather than the prompt, so the snapshot follows the feedback, still ahead of any response.
+
+Every snapshot is enqueued, so UI adapters stream it as an `EnqueuedMessagesEvent`.
+
+Stored memory and the listed file names go into the snapshot as data, with a note in the application's voice that the agent wrote it in an earlier run, not the user or the application. They go in as stored: text in them that looks like the framework's framing tags, such as `<system>`, or opens or closes its `<pyai:data>` frame, gets a further note saying the agent wrote it, so memory can't close its block or read as the application speaking.
 
 Each snapshot is a `MemorySnapshotPart`, a [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) holding data the agent wrote in an earlier run, never trusted, and recognized by its type and its `scope_hash` and `memory_id` fields (the hashed scope and the capability's `id`), never by its text. The UI adapters keep capability parts on the server, so a history that goes through a UI client comes back without its snapshots and gets a fresh one on every run. Keep the history on the server when that matters. Snapshots saved by earlier releases, as user text marked with metadata or a plain string, are recognized and kept, and so are ones those releases recorded after the prompt, where they were sent.
 
@@ -103,7 +117,42 @@ from pydantic_ai_harness.memory import FileMemoryStore
 memory = Memory(FileMemoryStore('.agent-memory'), inject_memory=False)
 ```
 
-With `injection_errors='ignore'` (the default), a store failure skips automatic injection and emits content-safe telemetry. Spans record the backend type and a hash of the resolved scope; successful injection records counts and whether a snapshot was appended (`memory.appended`), and failures record the exception type. They do not record memory content. Set `injection_errors='raise'` when a run must fail rather than proceed without injected memory. Namespace and store resolver failures always propagate. This setting controls automatic injection only. In the tools, a path that resolves outside the store asks the model to retry, and a workspace failure during `write_memory` or `delete_memory` is returned as a failed tool call unless the workspace is unavailable. The failure message names only the memory file, so backend paths and the namespace stay out of the model's context. A write or delete that keeps conflicting with concurrent changes asks the model to retry. Any other store error ends the run.
+`injection_errors` controls automatic injection only:
+
+- `'ignore'` (the default): a store failure skips automatic injection and emits content-safe telemetry.
+- `'raise'`: the run fails rather than proceed without injected memory.
+
+Namespace and store resolver failures always propagate.
+
+Telemetry spans record the backend type and a hash of the resolved scope, never memory content. Successful injections record counts and whether a snapshot was appended (`pydantic_ai.memory.appended`); failures record the exception type.
+
+Errors in the tools are handled separately:
+
+- A path that resolves outside the store asks the model to retry.
+- A workspace failure during `write_memory` or `delete_memory` returns a failed tool call, unless the workspace is unavailable. The error names only the memory file, keeping backend paths and the namespace out of the model's context.
+- A write or delete that keeps conflicting with concurrent changes asks the model to retry.
+- Any other store error ends the run.
+
+## Changing your instructions between runs
+
+`Memory`'s guidance is fixed text, sent after the agent's own `instructions` and before its instruction functions. On some models, a rule you change between runs of a conversation, such as a new language or a tightened policy, is weakened when it sits in `instructions` ahead of that guidance: the model keeps following the earlier version. Put such a rule in its own instruction function instead, so its current version comes after `Memory`'s guidance. In our measurements, a changed rule in its own instruction function was followed about as reliably as with `Memory` off, and moving `Memory`'s guidance instead did no better. Give it `on_change='append'` too, as [appending instruction changes](https://pydantic.dev/docs/ai/core-concepts/agent/#appending-instruction-changes) recommends for operator state that changes partway through a conversation: each change is added to the conversation where it happens, instead of rewriting the instructions the earlier replies were given under.
+
+For example:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import Memory
+from pydantic_ai_harness.memory import InMemoryMemoryStore
+
+settings = {'language': 'English'}
+
+agent = Agent('anthropic:claude-opus-5-5', capabilities=[Memory(InMemoryMemoryStore())], defer_model_check=True)
+
+
+@agent.instructions(name='language', on_change='append')
+def language() -> str:
+    return f'Reply only in {settings["language"]}.'
+```
 
 ## Persistence and concurrency
 
@@ -114,8 +163,8 @@ Every `read` call passes a finite `max_chars` and every `list_paths` call a fini
 | Store | Persistence and concurrency boundary |
 | --- | --- |
 | `InMemoryMemoryStore()` | Process lifetime; atomic across tasks using that store instance. Receipts for the 1,024 most recent mutations are kept. |
-| `FileMemoryStore(directory)` | Markdown files in the run's workspace, or in `workspace=`. Versions are content hashes, and receipts for recent mutations are kept beside the files. One writer per directory. |
-| `SqliteMemoryStore(database=...)` | Durable single-host storage; compare-and-swap and idempotency are enforced in database transactions. Receipts accumulate in the `memory_operations` table until you delete old rows. |
+| `FileMemoryStore(directory)` | Markdown files in the run's workspace, or in `workspace=`. An absolute `directory` is a path inside that workspace too; pass `workspace=LocalWorkspaceBackend(...)` to keep the files on this machine. Versions are content hashes, and receipts for recent mutations are kept beside the files. One writer per directory. |
+| `SqliteMemoryStore(database=...)` | Durable single-host storage, on the machine running the agent, not in the workspace; compare-and-swap and idempotency are enforced in database transactions. Receipts accumulate in the `memory_operations` table until you delete old rows. |
 | `PostgresMemoryStore(pool)` | Durable shared storage; compare-and-swap and idempotency are enforced in database transactions. Receipts accumulate in the `{table}_operations` table until you delete old rows. The caller owns the pool lifecycle. |
 | `PixeltableMemoryStore(table_name=...)` | Durable shared storage in a Pixeltable catalog; receipts and table history are retained. Install `[pixeltable]` on Python 3.11 to 3.14. See the [Pixeltable guide](../pixeltable/). |
 
@@ -199,7 +248,7 @@ agent = Agent(
 
 Namespace isolation controls which records the capability addresses. It is not an authorization system for a custom or shared backing store. Validate the identity in application dependencies, restrict backend credentials, and ensure custom stores cannot escape the resolved namespace.
 
-A namespace is one or more `/`-separated segments of letters, digits, `_`, `-`, and `.`; a segment of `.` or one containing `..` raises `ValueError` when the run starts. `FileMemoryStore` keeps each namespace in a directory, so on a case-insensitive filesystem, the macOS and Windows default, `Alice` and `alice` share files: normalize the case of the identity before returning it. Windows also drops trailing dots from directory names, so there `alice.` and `alice` share files too. Spans record `memory.scope_hash`, an unsalted hash of the namespace and `agent_name`. It keeps the identity out of telemetry, but anyone who can guess an identity can confirm it.
+A namespace is one or more `/`-separated segments of letters, digits, `_`, `-`, and `.`; a segment of `.` or one containing `..` raises `ValueError` when the run starts. `FileMemoryStore` keeps each namespace in a directory, so on a case-insensitive filesystem, the macOS and Windows default, `Alice` and `alice` share files: normalize the case of the identity before returning it. Windows also drops trailing dots from directory names, so there `alice.` and `alice` share files too. Spans record `pydantic_ai.memory.scope_hash`, an unsalted hash of the namespace and `agent_name`. It keeps the identity out of telemetry, but anyone who can guess an identity can confirm it.
 
 ## Write metadata
 
@@ -365,7 +414,7 @@ Each model request that uses automatic snapshot loading records one bounded snap
 
 ## Security and provenance
 
-Memory is model-written, untrusted content that can re-enter future prompts. Keeping it in a delimited user-role part lowers its authority relative to model instructions, but this is not a hard prompt-injection boundary. Stored content goes in as written, and a `<memory>` or `</memory>` tag in it gets a note saying the agent wrote it, not the application, so stored text cannot end the block early. Use `inject_memory=False` when less-trusted actors can write to the store, and expose memory only through application-controlled retrieval when stronger isolation is required. Do not store secrets unless the backend, retention policy, and access controls are appropriate. Sanitize content before rendering it into another trust domain.
+Memory is model-written, untrusted content that can re-enter future prompts. Keeping it in a delimited user-role part lowers its authority relative to model instructions, but this is not a hard prompt-injection boundary. Stored content goes in as written, and a `<pyai:data>` or `</pyai:data>` tag in it gets a note saying the agent wrote it, not the application, so stored text cannot end the block early. Use `inject_memory=False` when less-trusted actors can write to the store, and expose memory only through application-controlled retrieval when stronger isolation is required. Do not store secrets unless the backend, retention policy, and access controls are appropriate. Sanitize content before rendering it into another trust domain.
 
 Memory records do not carry source citations. To record who wrote a file, such as the user in your product or the agent, use [write metadata](#write-metadata) with a `MetadataMemoryStore` rather than a header in the note. Metadata records which writer produced the current version; it does not establish that a remembered claim is true, and neither does optimistic concurrency, which prevents lost updates.
 
@@ -384,11 +433,26 @@ With a scanner set:
 - `write_memory` refuses flagged text with a tool failure that names the threats but does not quote the text, and stores nothing. Only the text being written is scanned, so a correction that removes a passage still succeeds.
 - A flagged `MEMORY.md` is left out of the injected snapshot, with a notice in its place, so the model can tell the user. The list of other files is still shown.
 - `read_memory` refuses a flagged file, and `search_memory` replaces a flagged snippet with a notice.
-- Each decision records a zero-duration `artifact_scan flagged` span, and the `memory.inject` span gains `memory.main_withheld`.
+- Each decision records a zero-duration `artifact_scan flagged` span, and the `memory.inject` span gains `pydantic_ai.memory.main_withheld`.
 
 The scan runs outside the durable operations `Memory` routes its tools through, so under Temporal, Prefect, or DBOS a refusal fails the tool call rather than an operation the engine would retry.
 
 Files that `FileSystem`'s `read_file` reads in place of `read_memory`, or that other tools open, are not scanned. The scan is pattern matching: it misses paraphrased instructions and can flag a note that quotes an attack, so treat it as one layer next to `inject_memory=False` for less-trusted writers.
+
+## Telemetry
+
+`Memory` records a span for each memory operation, with no memory content in its attributes:
+
+| Span | Covers |
+| --- | --- |
+| `memory.inject` | loading the store's snapshot before a run's first model request |
+| `memory.write`, `memory.read`, `memory.delete`, `memory.search` | the matching tool call, nested under core's tool span |
+
+Every span has `pydantic_ai.memory.backend` (the store class name), `pydantic_ai.memory.scope_hash` (a hash of the resolved scope), and `pydantic_ai.memory.outcome`, plus `pydantic_ai.capability.id` and `pydantic_ai.capability.namespace` (`memory`); a failure adds `pydantic_ai.memory.exception_type`. Injection also records counts and flags such as `pydantic_ai.memory.files`, `pydantic_ai.memory.injected_chars`, and `pydantic_ai.memory.appended`, and the tool spans record sizes such as `pydantic_ai.memory.chars` and whether a call was a `pydantic_ai.memory.replayed` replay.
+
+A span whose operation raises is marked as an error with `error.type`, including a tool's `ModelRetry`, such as reading a file that doesn't exist; the error's message is recorded only when the run captures content. A snapshot load that fails without failing the run (`injection_errors='ignore'`) leaves `memory.inject` unmarked, with `pydantic_ai.memory.outcome='error'`.
+
+With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_scan flagged` span with `pydantic_ai.memory.artifact_scan.*` attributes, and `memory.inject` gains `pydantic_ai.memory.main_withheld` (see [Security and provenance](#security-and-provenance)). `Memory` emits no events or callbacks and makes no model or network calls of its own. Store problems such as an invalid operation journal are logged through `logging`, and `FileMemoryStore` warns with a `HarnessDeprecationWarning` when given an absolute path.
 
 ## API reference
 

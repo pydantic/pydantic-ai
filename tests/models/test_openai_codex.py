@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any, cast
 
 import httpx2
 import pytest
@@ -10,6 +11,7 @@ from cassetter import Cassette, RecordMode
 
 from pydantic_ai import (
     Agent,
+    BinaryContent,
     CachePoint,
     ModelRequest,
     ModelResponse,
@@ -24,13 +26,21 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from .._inline_snapshot import snapshot
 from ..conftest import RequestCapture, try_import
+from ..providers.oauth_helpers import make_jwt
 
 with try_import() as imports_successful:
     import logfire
     from logfire.testing import CaptureLogfire
 
     from pydantic_ai.models.openai_codex import OpenAICodexModel
-    from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexProvider
+    from pydantic_ai.providers.openai_codex import (
+        CredentialsPersistenceError,
+        OpenAICodexCredentials,
+        OpenAICodexProvider,
+    )
+
+with try_import() as botocore_imports_successful:
+    from botocore.exceptions import CredentialRetrievalError
 
 pytestmark = [
     pytest.mark.vcr,
@@ -281,3 +291,75 @@ async def test_codex_calls_additional_tool(
             ],
         }
     )
+
+
+async def test_codex_reads_audio_input(
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+    codex_credentials: OpenAICodexCredentials,
+    audio_content: BinaryContent,
+):
+    """GPT-6.3 Astra reads audio sent as `input_audio`, in the prompt and in a tool result."""
+    request_capture.client.event_hooks['request'].insert(0, reject_refresh)
+    provider = OpenAICodexProvider(credentials=codex_credentials, http_client=request_capture.client)
+    agent = Agent(
+        OpenAICodexModel('gpt-6.3-astra', provider=provider),
+        instructions='Answer in one short sentence.',
+    )
+
+    @agent.tool_plain
+    def get_recording() -> BinaryContent:
+        """Return the second recording."""
+        return audio_content
+
+    result = await agent.run(
+        [
+            'Whose name is mentioned in this recording? Then call get_recording and say whose name is mentioned in it.',
+            audio_content,
+        ]
+    )
+
+    assert 'marcelo' in result.output.lower()
+    bodies = request_capture.bodies('/responses')
+    first = cast(list[dict[str, Any]], bodies[0]['input'])
+    last = cast(list[dict[str, Any]], bodies[-1]['input'])
+    prompt = next(item['content'] for item in first if isinstance(item.get('content'), list))
+    tool_output = next(item['output'] for item in last if item.get('type') == 'function_call_output')
+    assert {
+        'prompt': [part['type'] for part in prompt],
+        'tool_output': [part['type'] for part in tool_output],
+    } == snapshot({'prompt': ['input_text', 'input_audio'], 'tool_output': ['input_audio']})
+
+
+@pytest.mark.skipif(not botocore_imports_successful(), reason='botocore not installed')
+async def test_codex_persistence_error_from_aws_store_not_wrapped(allow_model_requests: None):
+    """A token store kept in AWS fails its save with botocore's `CredentialRetrievalError`, and the error stays raw.
+
+    `CredentialsPersistenceError` is an `OpenAIError` from that botocore error, like the one the OpenAI SDK's Bedrock
+    client raises for a failed credential refresh, which becomes a `ModelConnectionError`. A failed save must surface
+    as itself, never as an error a retry or fallback would swallow.
+
+    Not a VCR test: the save fails right after the token refresh, before the model request is sent.
+    """
+    error = CredentialRetrievalError(provider='container-role', error_msg='Read timed out')
+
+    class AwsBackedStore:
+        async def load(self) -> OpenAICodexCredentials:
+            return OpenAICodexCredentials(
+                access_token=make_jwt({'exp': 0}), refresh_token='refresh-1', account_id='acc-1'
+            )
+
+        async def save(self, credentials: OpenAICodexCredentials) -> None:
+            raise error
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.host == 'auth.openai.com'
+        return httpx2.Response(200, json={'access_token': 'access-new', 'refresh_token': 'refresh-2'})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = OpenAICodexProvider(credential_source=AwsBackedStore(), http_client=http_client)
+        model = OpenAICodexModel('gpt-6-astra', provider=provider)
+        with pytest.raises(CredentialsPersistenceError) as exc_info:
+            await model.request([ModelRequest.user_text_prompt('hi')], None, ModelRequestParameters())
+
+    assert exc_info.value.__cause__ is error

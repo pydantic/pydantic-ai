@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import posixpath
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from typing import TypeVar
+from uuid import uuid4
 
 import anyio
 
+from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._telemetry import open_core_span
+from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
-from pydantic_ai.workspaces import WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
+from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
 try:
@@ -81,6 +86,44 @@ def check_provider(ref: WorkspaceRef, provider: str) -> None:
         raise ValueError(f'unsupported workspace provider {ref.provider!r}; expected {provider!r}')
 
 
+@contextmanager
+def lifecycle_span(backend: WorkspaceBackend, provider: str, *, attach: bool) -> Generator[None]:
+    """Trace the backend creating its environment, or attaching to the one its `ref` names, as `workspace create` or `workspace attach`.
+
+    Opened on the run making the call, like the `workspace {operation}` span of the call that needed the
+    environment, which it nests under. A backend wraps all of its startup in it (building its client, creating or
+    reconnecting, making `working_dir`), so its duration is the whole startup cost and the rest of the call's
+    span is the operation itself. Outside a run, such as on `result.workspace` after it, it records nothing; under Temporal, a call on
+    `result.workspace` runs in an activity on the saved run context, so it is recorded there.
+    The id is read from `backend.ref` at the end, so the block should end once the backend has recorded its ref.
+    """
+    run = get_current_run_context()
+    if run is None:
+        yield
+        return
+    with open_core_span(run, 'workspace attach' if attach else 'workspace create') as span:
+        try:
+            yield
+        finally:
+            if span.is_recording():
+                span.set_attribute('pydantic_ai.workspace.provider', provider)
+                if (ref := backend.ref) is not None:
+                    span.set_attribute('pydantic_ai.workspace.id', ref.id)
+
+
+def new_create_name() -> str:
+    """The name for a sandbox a backend is about to create: `pydantic-ai-` and 32 hex digits.
+
+    Inside a durable `ensure` whose engine draws a replay-stable token, the name is derived from it, so a
+    retry of that `ensure`, in another worker included, finds the sandbox an earlier attempt created
+    instead of creating a second one. The token is hashed so the name fits the providers' name rules.
+    Anywhere else the name is random.
+    """
+    if (token := workspace_create_token()) is None:
+        return f'pydantic-ai-{uuid4().hex}'
+    return f'pydantic-ai-{hashlib.sha256(token.encode()).hexdigest()[:32]}'
+
+
 # asyncio holds only weak references to tasks, so a detached stop needs a strong one until it ends.
 _pending_stops: set[asyncio.Task[None]] = set()
 # Extra wait past the stop grace so a stop cut off at the deadline can finish its cleanup.
@@ -140,13 +183,17 @@ async def command_deadline(
     *,
     stop: Callable[[], Awaitable[object]],
     output: Callable[[], tuple[str, str]] = lambda: ('', ''),
+    grace: float = 2.0,
 ) -> AsyncGenerator[None, None]:
-    """Bound only the command phase, after sandbox acquisition; stop on timeout or cancellation."""
+    """Bound only the command phase, after sandbox acquisition.
+
+    On timeout or cancellation, stop the command within `grace` seconds.
+    """
     with anyio.move_on_after(timeout) as scope:
         try:
             yield
         except BaseException:
-            await stop_shielded(stop)
+            await stop_shielded(stop, grace=grace)
             raise
     if scope.cancelled_caught:
         stdout, stderr = output()

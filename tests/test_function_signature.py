@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ast
+import tracemalloc
 import typing
+from collections.abc import Callable
+from copy import deepcopy
 from enum import Enum
 from typing import Any, Optional, Union
 
@@ -16,6 +19,7 @@ from pydantic_ai.function_signature import (
     FunctionParam,
     FunctionSignature,
     GenericTypeExpr,
+    LiteralTypeExpr,
     SimpleTypeExpr,
     TypeFieldSignature,
     TypeSignature,
@@ -917,6 +921,275 @@ class Inner(TypedDict):
     emitted = '\n'.join([rendered, *definitions])
     assert [name for name in ('PageLimit', 'Status', 'Tags', 'Meta', 'MaybeInt', 'Stamp') if name in emitted] == []
     compile(rendered, '<test>', 'exec')
+
+
+# The tests down to `test_recursive_non_object_type_ref_renders_any` hand-build `$defs` shapes that no provider
+# request produces, so no recorded exchange can stand in for them and none is a VCR test: each calls
+# `FunctionSignature.from_schema` directly.
+def _chain_of_non_object_defs(depth: int) -> dict[str, Any]:
+    """A schema whose non-object defs each `$ref` the next one twice."""
+    defs: dict[str, Any] = {
+        f'D{i}': {'anyOf': [{'$ref': f'#/$defs/D{i + 1}'}, {'type': 'array', 'items': {'$ref': f'#/$defs/D{i + 1}'}}]}
+        for i in range(depth)
+    }
+    defs[f'D{depth}'] = {'type': 'string'}
+    return {'type': 'object', 'properties': {'x': {'$ref': '#/$defs/D0'}}, '$defs': defs}
+
+
+def test_ref_chain_of_non_object_defs_stops_expanding_at_the_budget(monkeypatch: pytest.MonkeyPatch):
+    """Once a call has taken the limit's resolutions, each further `$ref` resolves to `Any`, so a doubling chain is bounded."""
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
+    within_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(3))
+    assert str(within_budget.params['x'].type) == snapshot(
+        'str | list[str] | list[str | list[str]] | list[str | list[str] | list[str | list[str]]] | None'
+    )
+
+    # At depth 10 the chain takes over two thousand resolutions, so the rest of it renders `Any`.
+    over_budget = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(10))
+    assert 'Any' in str(over_budget.params['x'].type)
+
+    # The budget belongs to one call: the next call resolves the same schema in full.
+    again = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(3))
+    assert 'Any' not in str(again.params['x'].type)
+
+
+def test_mutually_recursive_non_object_defs_render_in_any_order():
+    """A def cut short by the one still being resolved is resolved again where it is next referred to."""
+
+    def render(order: list[str]) -> dict[str, str]:
+        sig = FunctionSignature.from_schema(
+            name='mutual',
+            parameters_schema={
+                'type': 'object',
+                'properties': {name.lower(): {'$ref': f'#/$defs/{name}'} for name in order},
+                'required': [name.lower() for name in order],
+                '$defs': {
+                    'A': {'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#/$defs/B'}}]},
+                    'B': {'anyOf': [{'type': 'integer'}, {'type': 'array', 'items': {'$ref': '#/$defs/A'}}]},
+                },
+            },
+        )
+        return {name: str(param.type) for name, param in sig.params.items()}
+
+    assert (
+        render(['A', 'B'])
+        == render(['B', 'A'])
+        == snapshot({'a': 'str | list[int | list[Any]]', 'b': 'int | list[str | list[Any]]'})
+    )
+
+
+def test_a_long_chain_of_non_object_defs_resolves_within_the_recursion_limit():
+    """A chain of 250 non-object defs, each one `allOf` member of the one before, renders within the recursion limit."""
+    depth = 250
+    defs: dict[str, Any] = {f'D{i}': {'allOf': [{'$ref': f'#/$defs/D{i + 1}'}]} for i in range(depth)}
+    defs[f'D{depth}'] = {'type': 'string'}
+    sig = FunctionSignature.from_schema(
+        name='chain',
+        parameters_schema={'type': 'object', 'properties': {'x': {'$ref': '#/$defs/D0'}}, '$defs': defs},
+    )
+    assert str(sig.params['x'].type) == 'str | None'
+
+
+def _rendered_with_types(parameters_schema: dict[str, Any]) -> tuple[str, list[str]]:
+    sig = FunctionSignature.from_schema(name='tool', parameters_schema=parameters_schema)
+    return sig.render('...'), FunctionSignature.render_type_definitions([sig], frozenset())
+
+
+def test_refs_to_defs_that_are_not_expanded_add_nothing_to_a_def():
+    """A `$ref` to a missing def, an object def or a def that is itself a `$ref` is a name, not an expansion."""
+    assert _rendered_with_types(
+        {
+            'type': 'object',
+            'properties': {'x': {'$ref': '#/$defs/A'}},
+            'required': ['x'],
+            '$defs': {
+                'A': {
+                    'anyOf': [
+                        {'$ref': '#/$defs/Missing'},
+                        {'$ref': '#/$defs/Obj'},
+                        {'$ref': '#/$defs/Alias'},
+                        {'type': 'null'},
+                    ]
+                },
+                'Alias': {'$ref': '#/$defs/Obj'},
+                'Obj': {'type': 'object', 'properties': {'a': {'type': 'integer'}}},
+            },
+        }
+    ) == snapshot(
+        (
+            """\
+def tool(*, x: Missing | Obj | Alias | None) -> Any:
+    ...\
+""",
+            [
+                """\
+class Obj(TypedDict):
+    a: NotRequired[int]\
+"""
+            ],
+        )
+    )
+
+
+def _doubling_defs(prefix: str, depth: int, wrap: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+    """Defs that each refer to the next twice, once through `wrap`, ending in a string."""
+    defs: dict[str, Any] = {
+        f'{prefix}{i}': {
+            'anyOf': [
+                wrap({'$ref': f'#/$defs/{prefix}{i + 1}'}),
+                {'type': 'array', 'items': {'$ref': f'#/$defs/{prefix}{i + 1}'}},
+            ]
+        }
+        for i in range(depth)
+    }
+    defs[f'{prefix}{depth}'] = {'type': 'string'}
+    return defs
+
+
+@pytest.mark.parametrize(
+    ('keyword_schema', 'expected'),
+    [
+        ({'type': 'string', 'not': {'$ref': '#/$defs/B0'}}, 'str'),
+        ({'type': 'integer', 'if': {'$ref': '#/$defs/B0'}}, 'int'),
+        ({'type': 'string', 'properties': {'a': {'$ref': '#/$defs/B0'}}}, 'str'),
+        ({'anyOf': [{'type': 'string'}, {'allOf': [{'$ref': '#/$defs/B0'}, {'type': 'string'}]}]}, 'str | Any'),
+    ],
+)
+def test_refs_the_resolver_does_not_enter_add_nothing_to_a_def(
+    monkeypatch: pytest.MonkeyPatch, keyword_schema: dict[str, Any], expected: str
+):
+    """A `$ref` under a keyword that is not resolved is not expanded, so it spends nothing of the call's budget."""
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
+    sig = FunctionSignature.from_schema(
+        name='keyword',
+        parameters_schema={
+            'type': 'object',
+            'properties': {'x': {'$ref': '#/$defs/D'}, 'y': {'$ref': '#/$defs/Y'}},
+            'required': ['x', 'y'],
+            '$defs': {'D': keyword_schema, 'Y': {'type': 'string'}, **_doubling_defs('B', 10, lambda ref: ref)},
+        },
+    )
+    assert str(sig.params['x'].type) == expected
+    # Counting the refs above would have spent the budget, and `y` would render `Any`.
+    assert str(sig.params['y'].type) == 'str'
+
+
+def test_doubling_chain_through_object_fields_stops_at_the_limit(monkeypatch: pytest.MonkeyPatch):
+    """A field named like a keyword is still a field: the only refs that double the chain are under such fields."""
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
+    depth = 10
+    defs: dict[str, Any] = {
+        f'B{i}': {
+            'anyOf': [
+                {'type': 'object', 'properties': {'default': _ref(f'B{i + 1}'), 'examples': _ref(f'B{i + 1}')}},
+                {'type': 'null'},
+            ]
+        }
+        for i in range(depth)
+    }
+    defs[f'B{depth}'] = {'type': 'string'}
+    sig = FunctionSignature.from_schema(
+        name='fields', parameters_schema={'type': 'object', 'properties': {'x': _ref('B0')}, '$defs': defs}
+    )
+    assert 'Any' in ''.join(FunctionSignature.render_type_definitions([sig], frozenset()))
+
+
+def _ref(name: str) -> dict[str, str]:
+    return {'$ref': f'#/$defs/{name}'}
+
+
+@pytest.mark.parametrize('keyword', ['examples', 'default', '$defs'])
+def test_values_the_resolver_does_not_read_do_not_count_toward_the_limit(monkeypatch: pytest.MonkeyPatch, keyword: str):
+    """The limit counts inline resolutions, so a def with a large payload under an unread keyword still renders."""
+    # A count of the values in a def would pass the limit with this payload.
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
+    payload: list[int] | dict[str, dict[str, list[int]]] = (
+        {'Z': {'enum': list(range(300))}} if keyword == '$defs' else list(range(300))
+    )
+    sig = FunctionSignature.from_schema(
+        name='payload',
+        parameters_schema={
+            'type': 'object',
+            'properties': {f'p{i}': {'$ref': '#/$defs/D'} for i in range(20)},
+            'required': [f'p{i}' for i in range(20)],
+            '$defs': {'D': {'type': 'string', keyword: payload}},
+        },
+    )
+    assert {str(param.type) for param in sig.params.values()} == {'str'}
+
+
+@pytest.mark.parametrize(
+    ('limit', 'expected'),
+    [
+        (15, 'str | list[str] | list[str | list[str]] | list[str | list[str] | list[str | list[str]]] | None'),
+        (14, 'str | list[str] | list[str | list[str]] | list[str | list[str] | list[str | list[Any]]] | None'),
+    ],
+)
+def test_the_limit_counts_each_inline_resolution_of_a_def(monkeypatch: pytest.MonkeyPatch, limit: int, expected: str):
+    """A chain of 3 levels takes 15 resolutions, and the one past the limit alone renders `Any`, where it is."""
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', limit)
+    sig = FunctionSignature.from_schema(name='chain', parameters_schema=_chain_of_non_object_defs(3))
+    assert str(sig.params['x'].type) == expected
+
+
+def test_distinct_refs_to_an_over_budget_chain_share_one_budget_per_call(monkeypatch: pytest.MonkeyPatch):
+    """Wrapper defs in front of one chain take the call's budget between them, the return schema's `$ref`s included."""
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 100)
+    wrappers = 20
+    defs = _doubling_defs('B', 10, lambda ref: ref)
+    defs.update({f'W{k}': {'anyOf': [_ref('B0'), {'type': 'null'}]} for k in range(wrappers)})
+    sig = FunctionSignature.from_schema(
+        name='wrappers',
+        parameters_schema={
+            'type': 'object',
+            'properties': {f'p{k}': _ref(f'W{k}') for k in range(wrappers)},
+            'required': [f'p{k}' for k in range(wrappers)],
+            '$defs': defs,
+        },
+        return_schema={'$ref': '#/$defs/W0', '$defs': defs},
+    )
+    # The first wrapper spends the budget, so each `$ref` after it, in the parameters and the return schema, is `Any`.
+    assert 'Any' in str(sig.params['p0'].type)
+    assert {str(sig.params[f'p{k}'].type) for k in range(1, wrappers)} == {'Any'}
+    assert str(sig.return_type) == 'Any'
+
+
+def test_unions_do_not_render_the_subtrees_they_compare_again_at_each_level(monkeypatch: pytest.MonkeyPatch):
+    """A union compares the text of its members, so a doubling chain renders each leaf a bounded number of times."""
+    renders: list[LiteralTypeExpr] = []
+    render = LiteralTypeExpr.__str__
+
+    def counting_render(self: LiteralTypeExpr) -> str:
+        renders.append(self)
+        return render(self)
+
+    monkeypatch.setattr(LiteralTypeExpr, '__str__', counting_render)
+    depth = 8
+    defs = _doubling_defs('B', depth, lambda ref: ref)
+    defs[f'B{depth}'] = {'enum': ['a']}
+    FunctionSignature.from_schema(
+        name='unions',
+        parameters_schema={'type': 'object', 'properties': {'x': _ref('B0')}, '$defs': defs},
+    )
+    # The chain resolves its leaf 2**depth times, and each level used to render every leaf below it again.
+    assert len(renders) < 2 ** (depth + 1)
+
+
+def test_comparing_union_members_keeps_no_more_text_than_the_output_holds(monkeypatch: pytest.MonkeyPatch):
+    """A union level that kept its text would keep a copy of the text below it for each level of the chain."""
+    monkeypatch.setattr('pydantic_ai.function_signature._MAX_INLINE_RESOLUTIONS', 64)
+    depth = 30
+    defs = _doubling_defs('B', depth, lambda ref: ref)
+    defs[f'B{depth}'] = {'type': 'string', 'const': 'a' * 1000}
+    tracemalloc.start()
+    try:
+        sig = FunctionSignature.from_schema(
+            name='memory', parameters_schema={'type': 'object', 'properties': {'x': _ref('B0')}, '$defs': defs}
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 10 * len(str(sig.params['x'].type))
 
 
 def test_recursive_non_object_type_ref_renders_any():
@@ -1955,7 +2228,7 @@ def b(*, user: b_User) -> Any:
 """)
 
 
-def test_resolving_again_replaces_the_names_of_the_last_set():
+def test_catalog_rebuilt_with_other_tools_gets_its_own_names():
     """A catalog gets rebuilt when its tools change, reusing their signatures."""
     item_a, item_c = _model('Item', a=str), _model('Item', c=str)
     a = _signature('a', user=USER_WITH_NAME, item=item_a)
@@ -1979,7 +2252,7 @@ def c(*, item: c_Item) -> Any:
 """)
 
 
-def test_resolved_name_is_not_part_of_the_type():
+def test_naming_a_type_does_not_change_it():
     """Comparing or printing a type gives the same result before and after it is named."""
     signatures = [_signature('a', user=USER_WITH_NAME), _signature('b', user=USER_WITH_ID)]
     resolved = signatures[0].referenced_types[0]
@@ -1987,6 +2260,93 @@ def test_resolved_name_is_not_part_of_the_type():
     FunctionSignature.get_conflicting_type_names(signatures)
     assert resolved == plain
     assert repr(resolved) == repr(plain)
+
+
+# No agent run, and so no VCR test, reaches the cases from here to the catalog resolved again: every in-repo caller
+# renders each signature under its own name, with the returned set, straight after `get_conflicting_type_names`.
+
+
+def _first_line(rendered: str) -> str:
+    return rendered.splitlines()[0]
+
+
+def _resolved_user_signature() -> tuple[FunctionSignature, frozenset[str]]:
+    """Tool `a`, whose `User` was named `a_User` for a catalog, and the set that names it."""
+    a, b = _signature('a', user=USER_WITH_NAME), _signature('b', user=USER_WITH_ID)
+    return a, FunctionSignature.get_conflicting_type_names([a, b])
+
+
+def test_returned_set_names_types_whatever_the_function_is_called():
+    a, names = _resolved_user_signature()
+    assert names == {'User'}
+    assert _first_line(a.render('...', name='x', conflicting_type_names=names)) == 'def x(*, user: a_User) -> Any:'
+    definition = a.referenced_types[0].render_definition(owner_name='x', conflicting_type_names=names)
+    assert _first_line(definition) == 'class a_User(TypedDict):'
+
+
+def test_hand_built_set_prefixes_with_the_function_name():
+    """https://github.com/pydantic/pydantic-ai/issues/12615: the names of an earlier catalog replaced the prefix."""
+    a, _ = _resolved_user_signature()
+    rendered = a.render('...', name='x', conflicting_type_names=frozenset({'User'}))
+    assert _first_line(rendered) == 'def x(*, user: x_User) -> Any:'
+
+
+def test_hand_built_set_prefixes_a_definition_with_the_owner_name():
+    a, _ = _resolved_user_signature()
+    definition = a.referenced_types[0].render_definition(owner_name='x', conflicting_type_names=frozenset({'User'}))
+    assert _first_line(definition) == 'class x_User(TypedDict):'
+
+
+def test_set_derived_from_the_returned_one_prefixes_with_the_function_name():
+    a, names = _resolved_user_signature()
+    for derived in (frozenset(names), type(names)(names), names | {'Item'}):
+        rendered = a.render('...', name='x', conflicting_type_names=derived)
+        assert _first_line(rendered) == 'def x(*, user: x_User) -> Any:'
+
+
+def test_deep_copy_of_the_returned_set_does_not_name_the_original_types():
+    """Its names belong to the copied types, though it finds them by the `id`s of the originals."""
+    a, names = _resolved_user_signature()
+    rendered = a.render('...', name='x', conflicting_type_names=deepcopy(names))
+    assert _first_line(rendered) == 'def x(*, user: x_User) -> Any:'
+
+
+def test_set_of_another_catalog_does_not_rename_types():
+    """A type keeps its name when the set it renders with does not have it."""
+    a, _ = _resolved_user_signature()
+    c, d = _signature('c', item=_model('Item', c=str)), _signature('d', item=_model('Item', d=str))
+    names = FunctionSignature.get_conflicting_type_names([c, d])
+    assert names == {'Item'}
+    assert _first_line(a.render('...', conflicting_type_names=names)) == 'def a(*, user: User) -> Any:'
+
+
+def test_catalog_keeps_its_names_after_a_tool_is_resolved_again():
+    """Bug 3 of #8816, with its catalog rendered after another one that shares `tool_b`."""
+    signatures = [
+        _signature('tool_a', user=USER_WITH_NAME),
+        _signature('tool_b', user=USER_WITH_NAME),
+        _signature('tool_c', user=USER_WITH_ID),
+    ]
+    names = FunctionSignature.get_conflicting_type_names(signatures)
+    FunctionSignature.get_conflicting_type_names([signatures[1], _signature('tool_d', item=_model('Item', d=str))])
+    definitions = FunctionSignature.render_type_definitions(signatures, names)
+    functions = [signature.render('...', conflicting_type_names=names) for signature in signatures]
+    assert '\n\n'.join([*definitions, *functions]) == snapshot("""\
+class tool_a_User(TypedDict):
+    name: str
+
+class tool_c_User(TypedDict):
+    id: int
+
+def tool_a(*, user: tool_a_User) -> Any:
+    ...
+
+def tool_b(*, user: tool_a_User) -> Any:
+    ...
+
+def tool_c(*, user: tool_c_User) -> Any:
+    ...\
+""")
 
 
 def test_ref_that_does_not_resolve_keeps_rendering():

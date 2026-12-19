@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Literal, Protocol, TypeVar, assert_never
+from urllib.parse import quote
 
 from check_api_compatibility import WAIVERS, read_waiver
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -34,6 +35,10 @@ class ChangedFile(BaseModel):
     filename: str
     # Set on a rename, which changes the old path as surely as an edit in place.
     previous_filename: str | None = None
+    # GitHub's file status (`added`, `removed`, `modified`, `renamed`, ...).
+    status: str | None = None
+    # The unified diff of the file; GitHub omits it for a binary file, a pure rename and a very large diff.
+    patch: str | None = None
 
 
 class Label(BaseModel):
@@ -150,15 +155,16 @@ FileT = TypeVar('FileT', bound=ChangedFile)
 
 
 class GhCli:
-    """`GitHub`, through `gh api` and the token in `GH_TOKEN`."""
+    """`GitHub`, through `gh api` and the token in `GH_TOKEN`, or the `token` a call passes."""
 
     def __init__(self, repo: str, number: int) -> None:
         self._repo = f'repos/{repo}'
         self._issue = f'repos/{repo}/issues/{number}'
         self._pull = f'repos/{repo}/pulls/{number}'
 
-    def _api(self, *args: str, input: str | None = None) -> str:
-        result = subprocess.run(['gh', 'api', *args], input=input, check=False, capture_output=True, text=True)
+    def _api(self, *args: str, input: str | None = None, token: str | None = None) -> str:
+        env = None if token is None else {**os.environ, 'GH_TOKEN': token}
+        result = subprocess.run(['gh', 'api', *args], input=input, check=False, capture_output=True, text=True, env=env)
         if result.returncode != 0:
             raise GateError(f'`gh api {args[-1]}` failed: {result.stderr.strip()}')
         return result.stdout
@@ -188,9 +194,12 @@ class GhCli:
 
     def file_text(self, path: str, ref: str) -> str | None:
         try:
-            return self._api('-H', 'Accept: application/vnd.github.raw+json', f'{self._repo}/contents/{path}?ref={ref}')
+            return self._api(
+                '-H', 'Accept: application/vnd.github.raw+json', f'{self._repo}/contents/{quote(path)}?ref={ref}'
+            )
         except GateError as error:
-            if 'HTTP 404' in str(error):
+            # A 404 for a commit the repository cannot resolve is not a missing file.
+            if 'HTTP 404' in str(error) and 'No commit found' not in str(error):
                 return None
             raise
 

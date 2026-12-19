@@ -16,10 +16,13 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, ModelRetry, RunContext, ToolOrOutput
 from pydantic_ai.capabilities import AbstractCapability, NativeTool, PrepareTools, ProcessHistory
 from pydantic_ai.messages import (
+    CapabilityLoadDeltaPart,
     CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolSearchCallPart,
+    NativeToolSearchReturnPart,
     SystemPromptPart,
     TextPart,
     ToolAvailabilityDeltaPart,
@@ -32,10 +35,10 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool, WebSearchTool, XSearchTool
 from pydantic_ai.profiles import ModelProfile, ToolAdditionMode, ToolDeferralMode
 from pydantic_ai.settings import ModelSettings, merge_model_settings
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import ToolDefinition, ToolPrepareFunc
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RequestUsage, UsageLimits
-from tests.function_model_prefix import HOOK_REWRITES_REQUEST
+from tests.function_model_prefix import HOOK_REWRITES_REQUEST, TOOLS_CHANGE_MID_RUN
 
 from .conftest import IsDatetime, IsStr, RequestCapture, try_import
 
@@ -46,7 +49,7 @@ with try_import() as imports_successful:
     from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
 
     from pydantic_ai.mcp import MCPToolset
-    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.models.openai import OpenAIResponsesModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -559,6 +562,55 @@ async def test_hook_filtered_tool_is_diffed_as_sent():
     assert seen[1].tool_visibility == {'unlock': 'visible', 'later': 'via_history'}
 
 
+def _unlock_then_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('unlock', {}, tool_call_id='c1')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def _deferred_from_second_step(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition | None:
+    return replace(tool_def, defer_loading=True) if ctx.run_step > 1 else None
+
+
+async def _deferred_on_first_step_only(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition | None:
+    return replace(tool_def, defer_loading=ctx.run_step == 1)
+
+
+@pytest.mark.parametrize(
+    ('prepare', 'expected_deltas', 'expected_introduced'),
+    [
+        pytest.param(
+            _deferred_from_second_step,
+            snapshot([['search_tools']]),
+            snapshot([set(), {'search_tools'}]),
+            id='deferred-newcomer-left-to-tool-search',
+        ),
+        pytest.param(
+            _deferred_on_first_step_only,
+            snapshot([['later']]),
+            snapshot([set(), {'later'}]),
+            id='deferred-tool-made-immediate',
+        ),
+    ],
+)
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_deferred_status_decides_what_is_a_newcomer(
+    prepare: ToolPrepareFunc[object],
+    expected_deltas: list[list[str]],
+    expected_introduced: list[set[str]],
+):
+    """Only immediately available tools count: a deferred tool appearing mid-run is left to tool search, and a deferred tool that becomes immediate is a newcomer."""
+    seen: list[ModelRequestParameters] = []
+    agent = Agent(FunctionModel(_recording(_unlock_then_done, seen)))
+    agent.tool_plain(name='unlock')(lambda: 'unlocked')
+    agent.tool_plain(name='later', prepare=prepare)(_later)
+
+    result = await agent.run('go')
+
+    assert _deltas(result.all_messages()) == expected_deltas
+    assert [params.introduced_tool_names for params in seen] == expected_introduced
+
+
 async def test_continuation_establishes_fresh_tools_and_keeps_announced_ones_on_their_channel():
     """A continuation is its run's first request and can't grow, so it establishes the tools it finds.
 
@@ -845,12 +897,13 @@ async def test_openai_responses_keeps_tools_byte_identical(allow_model_requests:
     assert requests[2]['input'][: len(requests[1]['input'])] == requests[1]['input']
 
 
-async def test_openai_responses_newcomer_before_a_compaction_is_declared_in_tools(allow_model_requests: None):
-    """Once a compaction summarizes the newcomer's delta away, the tool is declared in `tools` like any other.
+async def test_openai_responses_newcomer_before_a_compaction_is_added_again_after_it(allow_model_requests: None):
+    """Once a compaction summarizes the newcomer's delta away, the next run records the delta again after it.
 
     The Responses trim drops the history before the compaction, including the `additional_tools` item
-    that carried the newcomer, so the next run must establish it in `tools` rather than treat it as
-    already delivered.
+    that carried the newcomer, so the next run restores it on its first request: a new `additional_tools`
+    item after the compaction, while `tools` stays as it was. The hand-built compaction response has no
+    `run_id`, so it's restored by what the history records, not by which run produced it (#17183).
     """
     client = MockOpenAIResponses.create_mock(
         [_responses_call('unlock', 'c1'), _responses_call('later', 'c2'), _responses_text(), _responses_text()]
@@ -868,10 +921,14 @@ async def test_openai_responses_newcomer_before_a_compaction_is_declared_in_tool
     )
     second = await agent.run('again', message_history=[*first.all_messages(), compaction])
 
-    assert _deltas(second.new_messages()) == []
+    assert _deltas(second.new_messages()) == [['later']]
     request = get_mock_responses_kwargs(client)[-1]
-    assert [tool['name'] for tool in request['tools']] == ['unlock', 'later']
-    assert not [node for node in _walk(request['input']) if node.get('type') == 'additional_tools']
+    assert [tool['name'] for tool in request['tools']] == ['unlock']
+    assert [item.get('type') or item.get('role') for item in request['input']] == snapshot(
+        ['compaction', 'user', 'additional_tools']
+    )
+    additional = [node for node in _walk(request['input']) if node.get('type') == 'additional_tools']
+    assert [tool['name'] for item in additional for tool in item['tools']] == ['later']
 
 
 class _ForceLaterUntilCalled(AbstractCapability[Any]):
@@ -1167,3 +1224,94 @@ async def test_newcomer_left_out_for_its_native_tool_is_not_announced(
         for part in message.parts
         if isinstance(part, SystemPromptPart)
     ] == announced
+
+
+async def test_anthropic_search_hit_on_a_loaded_tool_leaves_it_in_the_cached_tools_section(allow_model_requests: None):
+    """A native tool search can name a tool that was never deferred; the next run keeps declaring it as before.
+
+    Only a tool an earlier delta named is a newcomer at a run's first request. Treating a search hit the same way
+    would move a plainly declared tool to the deferred tail, and the tools cache breakpoint with it.
+
+    Not a VCR test: it checks the exact `tools` order and `cache_control` placement of the outgoing request,
+    which cassette matching would not catch.
+    """
+    client = MockAnthropic.create_mock(
+        [completion_message([BetaTextBlock(text='again', type='text')], BetaUsage(input_tokens=1, output_tokens=1))]
+    )
+    model = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client))
+    agent = Agent(model, model_settings=AnthropicModelSettings(anthropic_cache_tool_definitions=True))
+    agent.tool_plain(name='first')(lambda: 'first ran')
+    agent.tool_plain(name='rare', defer_loading=True)(lambda: 'rare ran')
+    agent.tool_plain(name='last')(lambda: 'last ran')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('go')]),
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(args={'queries': ['q']}, tool_call_id='s1', provider_name='anthropic'),
+                NativeToolSearchReturnPart(
+                    content={'discovered_tools': [{'name': 'last'}, {'name': 'rare'}]},
+                    tool_call_id='s1',
+                    provider_name='anthropic',
+                ),
+                TextPart('found them'),
+            ],
+            provider_name='anthropic',
+        ),
+    ]
+
+    await agent.run('once more', message_history=history)
+
+    (request,) = get_mock_chat_completion_kwargs(client)
+    assert [
+        (tool.get('name', tool.get('type')), bool(tool.get('defer_loading')), 'cache_control' in tool)
+        for tool in request['tools']
+    ] == snapshot(
+        [('first', False, False), ('last', False, True), ('rare', True, False), ('tool_search_tool_bm25', False, False)]
+    )
+
+
+async def test_anthropic_reveal_an_unload_ended_leaves_the_tool_in_the_cached_tools_section(allow_model_requests: None):
+    """A tool whose reveal a capability unload ended is declared in the next run as it was before the reveal.
+
+    The unload withdrew the tool, so the reveal no longer counts as an announcement: when a later run declares the
+    tool plainly again, it is not a newcomer, and the tools cache breakpoint stays where it was.
+
+    Not a VCR test: it checks the exact `tools` order and `cache_control` placement of the outgoing request,
+    which cassette matching would not catch.
+    """
+    client = MockAnthropic.create_mock(
+        [completion_message([BetaTextBlock(text='again', type='text')], BetaUsage(input_tokens=1, output_tokens=1))]
+    )
+    model = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client))
+    agent = Agent(model, model_settings=AnthropicModelSettings(anthropic_cache_tool_definitions=True))
+    agent.tool_plain(name='first')(lambda: 'first ran')
+    agent.tool_plain(name='refund_status')(lambda: 'refund ran')
+    agent.tool_plain(name='last')(lambda: 'last ran')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('go')]),
+        ModelResponse(parts=[TextPart('loading')]),
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='load'),
+                ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='load'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('loaded')]),
+        ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=['refunds'])]),
+        ModelResponse(parts=[TextPart('unloaded')]),
+    ]
+
+    result = await agent.run('once more', message_history=history)
+
+    (request,) = get_mock_chat_completion_kwargs(client)
+    assert [
+        (tool.get('name', tool.get('type')), bool(tool.get('defer_loading')), 'cache_control' in tool)
+        for tool in request['tools']
+    ] == snapshot([('first', False, False), ('refund_status', False, False), ('last', False, True)])
+    assert [
+        part.tools_added
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ] == snapshot([])
