@@ -1,0 +1,317 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.anthropic.com/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "379"
+      content-type:
+      - application/json
+      host:
+      - api.anthropic.com
+    body:
+      type: json
+      content:
+        max_tokens: 128000
+        messages:
+        - role: user
+          content:
+          - text: >-
+              Search the web once for the Wikipedia article about Hallgrimskirkja. Reply with
+              exactly the single word DONE.
+            type: text
+        model: claude-haiku-5-5
+        stream: true
+        tools:
+        - name: web_search
+          type: web_search_20260209
+          max_uses: 1
+          allowed_domains: null
+          blocked_domains: null
+          user_location: null
+  response:
+    status: 200
+    headers:
+      accept-encoding:
+      - gzip, identity
+      cache-control:
+      - no-cache
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      server-timing:
+      - x-originResponse;dur=120
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      traceresponse:
+      - 00-c20c176255736e637690189a24155ccb-c048a4902bfbd4a1-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: text
+      content: |+
+        event: message_start
+        data: {"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011Ci7R5jvP28Eue3mRTAJfk","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":6012,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":4,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}   }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}               }
+
+        event: ping
+        data: {"type": "ping"}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"CAQSsgcKEAgkGAI4AUIIdGhpbmtpbmcSDKWtAwq0vDbR3JPNHxoMbpPabhuASdFfIVXjIjDwtPyt5x4YtaUI28FMewWsnwNMyFcXDEvqosgzX5zR6Fhur7+wRFP77bkTT5gEHjMqzwan1GhNg9qCGoqr8DPodf/ZEqDuqAYVBYXWWl/Yjs7I6TdLl5l73p+K87xWX2IQICESwR+URsTLxBQv0ic3rWEVAe7+pwzXUNLvLntGAsBz0lQyYycwh3AzU4dqY/9FOfvajrB3UfkdVvt6MzFb138UiWsph14W5O+yIEUdmaY72ZtZjwAaRKIMWEiC0WpQBOE+zP4gI/7opXO2otbhBl+mK5tPta6X0nSZCQFkuuKkeZ0kiY3uxQ79HbEmJiCpOdHV792hikqKGDM9X/Bz4bVTKbtgc7lQZaEqzXctt+ZZUNaBIGoNM3QpDGLzjySL4b+I75WN8AJzPHBKBFMpD99CxzPnNI7CTwh6i9PPWJsZPm6SHKgiJjckqYVPJ0Xwjm7Dn6fkLLsvng0D/VLcu5s0ThzP681obJU5qJbOMYwmOXinhXRx8E2mF6z/AoKFzXZe7EQlp+lp3nCirIF2edBq3i1qXUgT0dx1JUP3/Ge/htx8wHMgO0j4tfzNdbty9U4yXGNjrJcDLw39giAhJMtffNZai9B6yBYXjV+4O6GzSKMTAi1cr/bI0CxvVwHmILgEaZemiDEyp0G2mibWdEEPDWkHpLH4J/5Svcs/xcwvcjKr6XaxS1TB/gTDzNS9vmHvQT6RuAJyIcoSP1XgWHoNXPoxh7A+uybrh6MogcrzbvNscKZkE4SrV1oZSg1Gr9LSc9Qq9qjW8D1c8EbTMNTftWqq1OQvBx2DWSwnlqHvbPaWxdkzIPIWx5Z0K7XEIpUW0d1bR/Uj0xE9jH7yVqU9Fw/rJhvdHTXejW3pXvjVmXP14YImS1046MKRBUjQRi5ayTjTQ30/UIjZJ1T5LCcQSO7kJxuCceT4juMehkPRM5UYGAXCXJfx3O59b+aBlfjk1B6D9DT7iQjQezRFYzYSX4dw0phxHTVwCG2L4Eq61JYto+ojJUyrshFVat6hhOZLWnb7jPPQxpnNEXfkR00ZCqdKeBomuUj69JcV1odK7imZ4HbQYQvbkLqRNmeVgfXX4euDj9P7xKO/GL28mdEGT9opGAL8n29tCPTfs5FtBVyAzUV82iGPZ/4/1qTPD7SAhKB9hIUxH97jZZcsCd2lBxzBUoWCf7uLzG9zRKP4GAE="}          }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0          }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_012THWsPCGu7Je5E5JCpHfkJ","name":"code_execution","input":{},"caller":{"type":"direct"}}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"import"}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":" json\\nresult"}   }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":" = await web_search({\\\"query"}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\\\": \\\"Hallgrim"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"skirk"}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"ja Wikipedia\\\""}        }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"})\\nprint(result"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"[:500"}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"] if isinstance(result"}          }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":", str) else json"}               }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":".dumps(result)["}            }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":":500])"}              }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"}"}               }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":1            }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use","id":"srvtoolu_012QMPSAWUKHg3q2VRJijVGv","name":"web_search","input":{"query":"Hallgrimskirkja Wikipedia"},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_012THWsPCGu7Je5E5JCpHfkJ"}}    }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":2   }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_012QMPSAWUKHg3q2VRJijVGv","content":[{"type":"web_search_result","title":"Talk:Hallgrímskirkja","url":"https://en.wikipedia.org/wiki/Talk:Hallgr%C3%ADmskirkja","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"Hallgr%C3%ADmskirkja","url":"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"Hallgrímskirkja - Wikidata","url":"https://www.wikidata.org/wiki/Q5642953","encrypted_content":"EqMHCioIFhgCIiQ0NGFlNjc2Yy05NThmLTRkNjgtOTEwOC1lYWU5ZGU3YjM2NmISDDrLSCZagZikxCr4mhoM6ld9hPdZM9Zphj6ZIjCIBZZ04m8eYK02qum8ZKJ0murWN/ekjJ03ZRzyDVxfOZUB3n5U66AOOIi3BSFRu7AqpgbVz/Q0RGbnFo6pZlsPM5Shgam/xf+yeDdqE2wS3x1UN7fFjJ6Cqk9cjlHEjJx9z1/2TI8948+9LembaPd9iIpb3s7tRVQ7euh8peswWWTUpG1oRf8t6/VhsYgBWP+gr6idKKnegJ7L2Qd+m0KwvWLNyhokjq3fKjs54dKr4rtJjfDb5H5M8jC1Nak6wGe1kVdafKpZclqLgvX6HEHNu5C+oitgHaqdHj6QOf/3fp8wota1PvNafnRM1WaFhJ4Sz0m3FrGTrCJzd0UN5lkT34bR4zvC/xXv0YbmNUOCVraY6hDGWEnbJksWPTXnPKk9hQrKlmlTSZymHNqapTbNZ4vi2Jto+n0xUTwTnOIOAWg5m0iQyqMKUMQVpvDApfgWOUvUsHDlt0oS4UHQJUYz/zl0iDE79mbbAUClOE0lAhN7qUrGAvByDCZnxI5Lu1QUZB4bj7SHN5vsm2gD0lae0WRZ0dGaKERzOr1ekObDYSuICF/cMmioZBXpw8+DITbYoFFgp0hpp2TGJCdNp26VDXczeHaAAqNbnREzPeV3Lr3PzjZyhjKnxGVzSdEtkA3Grmg/p1MCU4hbZLSJCxmXVLQKRiHVduUF0Vm4BqUi8vAdezF9YdQ7ShobVR7TRruGAdGvPTXsNYM2KsSAtGDtHm5AHeG6zbhavbAhyWs5jxg0FerZd2FRNdo9Kj1SSof2q6gPiH70lqFgahJlIBxVE0FGISU//sj/vi1SOufvTR2VOP9qXYSjOltUhndJIAq5p+ZKbaQdmArWFzbGy+lWobENDKK4eQRxDN1GsHucvfdIJfggFCn6A4vbOlSkhG7P0hHXBkoNEBlzeXqlP6YGlxUEewxZtIL3jqgFqQ8zYBZqctU8z7CbDz66dcZvOMtT8asRwx7ruEeajA/ONH2k7Srk7wzhGHzpc5pq1FI15a+A+fwbQ5LySSU4gfHhKhTOUOlz1OHU56MKgRn4hYhW4Is31PGzksa5xYaK8RhVqsPZmxe/5G3onfHUjLqRdjps60Oe+evEMukcMgOWwSOOuLxnSHyNT2rqZ8aHsykOkf19KXZUL8CwtRgD","page_age":null},{"type":"web_search_result","title":"Hallgr%C3%ADmskirkja (Hvalfj%C3%B6r%C3%B0ur)","url":"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja_(Hvalfj%C3%B6r%C3%B0ur)","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"Hallgrímskirkja - Wikidata","url":"https://www.wikidata.org/wiki/Q271466","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"Hallgrímskirkja - Wikimapia","url":"http://wikimapia.org/55020/Hallgr%C3%ADmskirkja","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"Hallgrímskirkja - Wikiwand","url":"https://www.wikiwand.com/en/Hallgr%C3%ADmskirkja","encrypted_content":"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","page_age":"158 days ago"},{"type":"web_search_result","title":"Hallgrímskirkja Church","url":"https://www.greaticeland.com/place/hallgrimskirkja","encrypted_content":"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","page_age":null},{"type":"web_search_result","title":"hallgrimskirkja VA2048","url":"https://www.aaa.com/tripcanvas/attraction/hallgrimskirkja-VA2048","encrypted_content":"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","page_age":null}],"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_012THWsPCGu7Je5E5JCpHfkJ"}}   }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":3}
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":4,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_012THWsPCGu7Je5E5JCpHfkJ","content":{"type":"encrypted_code_execution_result","encrypted_stdout":"EoUFCioIFhgCIiQ0NGFlNjc2Yy05NThmLTRkNjgtOTEwOC1lYWU5ZGU3YjM2NmISDFhk79h34p1GuJ7f5BoMKSwi2TZIiflekqCpIjDeU1sY0soh/v2Bi5y1M5GOMIetq/SuVnsC3Nl7LGUdzKTugzLJBh60SpOtBGIUmRoqiARQ4ALaKs8mJZzLjgw4kZdEGYxB7lGsPuXeWSRPw7TdQAI7sZgffkEqGOXmRxCnELl5kETrvbxwRDGhRka+KeGi3+mssdqXtk8vORTLYWl9LBv5Hj6PXlNLbrkwg94OC0UM3fpd2ykNp+lpCXBu/fFQUiBRSTM2PVaL6a6xeC0N8T9QYAizeKgBaYrTSWP52//rWCYyCfPUoP8Yw3iFVFa7jstUnLVTVMnZh5MZBtHhuIin1fU80jeAL8dtoP0RGNP9hbSmzkS1QI6dXew9r+Gbih8fdoMKMvIvcNgEt8947p30kTg0flh4y3WCww9qWG3MuQ1xfq2fvPfgJVmnd6erpDHDcCkeOT423JQiiSS5JMB7tDFyJZkN0eEJOYMaUGGdPJC96bI5ZlfvZ6Vu5cak3zhEUE1NEJnVJ44dhPIp8RkVh+W6m5UWLudsPFYPMwe/1WHItTxhtlPlMkh7sEnR8gof/cUYueuNie2iP/bIVqQa+g2bFcyIYL5GtFwYy+3WJUNebkJ1+/Gly4FEgDYsp1b2oKxHZ4dE/Rdc2wKKhL8COu0fm8Vl5tqVNKNzEIUIo2v5ESEGfY5X7YnFz/c+1NqU23J6Wyk7mLQp2IGkB9Vywd9WKuBp6B4DAdSMdnAQzypRJOxmTeGTwS1mXFueMgmkbRtm2EusJQB0KAX5/Ts5VyivelmJGAM=","stderr":"","return_code":0,"content":[]}}   }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":4   }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":5,"content_block":{"type":"text","text":""}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":5,"delta":{"type":"text_delta","text":"DONE"}               }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":5         }
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":{"id":"container_01LeeCe9RX9nQwR3a2BZ9mPz","expires_at":"2026-12-17T14:58:13.804016Z"}},"usage":{"input_tokens":12489,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":215,"output_tokens_details":{"thinking_tokens":99},"server_tool_use":{"web_search_requests":1,"web_fetch_requests":0}}              }
+
+        event: message_stop
+        data: {"type":"message_stop"  }
+
+  recorded_at: 2026-12-17T13:58:14.246315+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "2170"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-astra
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: >-
+            Search the web once for the Wikipedia article about Hallgrimskirkja. Reply with
+            exactly the single word DONE.
+        - role: system
+          content: "Earlier turns may contain <pyai:native_tool_call> and <pyai:native_tool_result> elements. They record tools that the named provider ran on its own servers for an earlier model in this conversation. They are history: you can't call those tools. Use only the tools you are given."
+        - role: assistant
+          content: >-
+            <pyai:native_tool_call provider="anthropic" tool="web_search"
+            id="srvtoolu_012QMPSAWUKHg3q2VRJijVGv">{"query":"Hallgrimskirkja
+            Wikipedia"}</pyai:native_tool_call>
+        - role: assistant
+          content: >-
+            <pyai:native_tool_result provider="anthropic" tool="web_search"
+            id="srvtoolu_012QMPSAWUKHg3q2VRJijVGv">[{"title":"Talk:Hallgrímskirkja","url":"https://en.wikipedia.org/wiki/Talk:Hallgr%C3%ADmskirkja"},{"title":"Hallgr%C3%ADmskirkja","url":"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja"},{"title":"Hallgrímskirkja - Wikidata","url":"https://www.wikidata.org/wiki/Q5642953"},{"title":"Hallgr%C3%ADmskirkja (Hvalfj%C3%B6r%C3%B0ur)","url":"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja_(Hvalfj%C3%B6r%C3%B0ur)"},{"title":"Hallgrímskirkja - Wikidata","url":"https://www.wikidata.org/wiki/Q271466"},{"title":"Hallgrímskirkja - Wikimapia","url":"http://wikimapia.org/55020/Hallgr%C3%ADmskirkja"},{"title":"Hallgrímskirkja - Wikiwand","url":"https://www.wikiwand.com/en/Hallgr%C3%ADmskirkja","page_age":"158 days ago"},{"title":"Hallgrímskirkja Church","url":"https://www.greaticeland.com/place/hallgrimskirkja"},{"title":"hallgrimskirkja VA2048","url":"https://www.aaa.com/tripcanvas/attraction/hallgrimskirkja-VA2048"}]</pyai:native_tool_result>
+        - role: assistant
+          content: DONE
+        - role: user
+          content: >-
+            Without searching, give the URL of one page the earlier web search found, and
+            nothing else.
+        reasoning:
+          context: all_turns
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "1546"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1797515895
+        created_at: 1797515894
+        error: null
+        frequency_penalty: 0.0
+        id: resp_0bd63413a9a9e8ca006b23ea76718487d18cef9ded131fd2ad
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-astra
+        moderation: null
+        object: response
+        output:
+        - content:
+          - annotations: []
+            logprobs: []
+            text: https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja
+            type: output_text
+          id: msg_0bd63413a9a9e8ca006b23ea77712c87d19c2b3c36eb5f826d
+          phase: final_answer
+          role: assistant
+          status: completed
+          type: message
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        status: completed
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools: []
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 580
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 21
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 601
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-17T13:58:16.010549+00:00
