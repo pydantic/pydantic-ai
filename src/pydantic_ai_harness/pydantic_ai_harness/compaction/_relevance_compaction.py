@@ -43,7 +43,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness._inherited_settings import inherit_run_model_settings
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text, user_prompt_text
-from pydantic_ai_harness._usage import request_step_usage_limits
+from pydantic_ai_harness._usage import request_step_usage_limits, reserved_request
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
 from pydantic_ai_harness.compaction._handler import (
     check_uncounted_usage,
@@ -698,50 +698,57 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         pending = [index for index, judgement in enumerate(judgements) if judgement is None]
         if not pending:
             return _Judged([judgement for judgement in judgements if judgement is not None])
+        # Checked against the limit less the requests core reserved, as the summary's nested run is, so the error names
+        # the limit this request is held to; the reservation below checks the full limit.
         if (limits := request_step_usage_limits(ctx)) is not None:
             limits.check_before_request(ctx.usage)
-        usage = RunUsage()
-        gate = anyio.Semaphore(self.judge_concurrency)
-        error: Exception | None = None
-        extra_requests = 0
+        # The set counts as one request of the run, so that one is reserved against the shared usage while the
+        # judges run on usages of their own, and released once the set is counted (at settle, with no `await`
+        # between) or known not to be. A judge's further requests, such as retries, are not reserved; they
+        # are counted when the set settles, below.
+        with reserved_request(ctx):
+            usage = RunUsage()
+            gate = anyio.Semaphore(self.judge_concurrency)
+            error: Exception | None = None
+            extra_requests = 0
 
-        async def judge(index: int, cancel: anyio.CancelScope) -> None:
-            nonlocal error, extra_requests
-            own = RunUsage()
-            try:
-                async with gate:
-                    with second_model_prompt():
-                        result = await self._judge_agent.run(
-                            _judge_prompt(task, context, steps[index]),
-                            conversation_id=ctx.conversation_id,
-                            usage=own,
-                            # The run's own limits are checked around the whole set, not `Agent.run`'s default.
-                            usage_limits=UsageLimits(request_limit=None),
-                        )
-            except Exception as exc:
-                # Stop the other requests and raise this error itself, not an exception group around it.
-                error = error or exc
-                cancel.cancel()
-                return
-            finally:
-                usage.incr(own)
-                extra_requests += max(own.requests - 1, 0)
-            answer = result.output
-            judgements[index] = _Judgement(answer.needed_verbatim, answer.still_matters, cached=False)
-            self._remember(keys[index], (answer.needed_verbatim, answer.still_matters))
+            async def judge(index: int, cancel: anyio.CancelScope) -> None:
+                nonlocal error, extra_requests
+                own = RunUsage()
+                try:
+                    async with gate:
+                        with second_model_prompt():
+                            result = await self._judge_agent.run(
+                                _judge_prompt(task, context, steps[index]),
+                                conversation_id=ctx.conversation_id,
+                                usage=own,
+                                # The run's own limits are checked around the whole set, not `Agent.run`'s default.
+                                usage_limits=UsageLimits(request_limit=None),
+                            )
+                except Exception as exc:
+                    # Stop the other requests and raise this error itself, not an exception group around it.
+                    error = error or exc
+                    cancel.cancel()
+                    return
+                finally:
+                    usage.incr(own)
+                    extra_requests += max(own.requests - 1, 0)
+                answer = result.output
+                judgements[index] = _Judgement(answer.needed_verbatim, answer.still_matters, cached=False)
+                self._remember(keys[index], (answer.needed_verbatim, answer.still_matters))
 
-        async with anyio.create_task_group() as group:
-            for index in pending:
-                group.start_soon(judge, index, group.cancel_scope)
-        # One request of the run for the set, plus each further request a judge made; settles like a summary's usage.
-        counted = nested_usage(ctx)
-        counted.usage.incr(usage)
-        counted.usage.requests = counted.baseline.requests + 1 + extra_requests
-        if error is not None:
-            count_failed_nested_usage(ctx, counted)
-            raise error
-        judged = [judgement for judgement in judgements if judgement is not None]
-        return _Judged(judged, settle_nested_usage(ctx, counted))
+            async with anyio.create_task_group() as group:
+                for index in pending:
+                    group.start_soon(judge, index, group.cancel_scope)
+            # One request of the run for the set, plus each further request a judge made; settles like a summary's usage.
+            counted = nested_usage(ctx)
+            counted.usage.incr(usage)
+            counted.usage.requests = counted.baseline.requests + 1 + extra_requests
+            if error is not None:
+                count_failed_nested_usage(ctx, counted)
+                raise error
+            judged = [judgement for judgement in judgements if judgement is not None]
+            return _Judged(judged, settle_nested_usage(ctx, counted))
 
     def _cached_judgements(self, keys: Sequence[str]) -> list[_Judgement | None]:
         """The cached judgement of each step by its key, or `None`, marking each one found as recently used."""

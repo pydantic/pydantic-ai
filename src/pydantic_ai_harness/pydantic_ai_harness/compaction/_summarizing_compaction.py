@@ -55,7 +55,7 @@ from pydantic_ai_harness._inherited_settings import (
     inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
-from pydantic_ai_harness._usage import request_step_usage_limits
+from pydantic_ai_harness._usage import request_step_usage_limits, reserved_request
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
@@ -64,6 +64,7 @@ from pydantic_ai_harness._warn import (
 from pydantic_ai_harness.compaction._context_window import resolve_context_window
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
+    NestedUsage,
     context_for_compaction,
     count_failed_nested_usage,
     declines_for_request_limit,
@@ -113,6 +114,7 @@ from pydantic_ai_harness.compaction._summary import (
 )
 
 if TYPE_CHECKING:
+    from pydantic_ai import Agent, AgentRunResult
     from pydantic_ai.agent.abstract import AgentModelSettings
     from pydantic_ai.messages import AgentStreamEvent, ModelRequestPart, ModelResponsePart, UserContent
     from pydantic_ai.models import AbstractModel, ModelRequestContext
@@ -1129,6 +1131,43 @@ def _scope_summary_settings(
     return _for_model
 
 
+async def _run_reserved_summary_request(
+    agent: Agent[None, str],
+    prompt: str,
+    ctx: RunContext[Any],
+    usage: NestedUsage,
+    *,
+    run_settings: Callable[[RunContext[None]], ModelSettings] | None,
+    event_stream_handler: EventStreamHandler[object] | None,
+) -> tuple[AgentRunResult[str], int]:
+    """Run one summary request on *usage*'s copy, reserved against the shared usage while it runs.
+
+    The nested run counts in a deepcopy other runs can't see, so the request is reserved against `ctx.usage`
+    for the run's duration. With a `request_limit` set it is also counted in `ctx.usage.requests` as soon as
+    it completes, with no `await` before the reservation is released, and returned as the second value: a
+    chunked summary's earlier chunks then stay counted while later ones run, instead of surfacing only at
+    settle. Without a `request_limit` nothing can be exceeded, so it is counted only at settle.
+    The limits are taken before the reservation, so the nested run's check doesn't subtract this request's
+    own reservation.
+    """
+    limits = request_step_usage_limits(ctx)
+    counts_early = ctx.usage_limits is not None and ctx.usage_limits.request_limit is not None
+    before = usage.usage.requests
+    with reserved_request(ctx):
+        with second_model_prompt():
+            result = await agent.run(
+                prompt,
+                model_settings=run_settings,
+                conversation_id=ctx.conversation_id,
+                usage=usage.usage,
+                usage_limits=limits,
+                event_stream_handler=event_stream_handler,
+            )
+        counted = usage.usage.requests - before if counts_early else 0
+        ctx.usage.requests += counted
+    return result, counted
+
+
 async def write_summary(
     summarizer: SummarizingCompaction[AgentDepsT],
     messages: list[ModelMessage],
@@ -1209,6 +1248,7 @@ async def write_summary(
     start = 0
     calls = 0
     usage = nested_usage(ctx, uncounted=uncounted_usage)
+    counted_requests = 0
     try:
         while True:
             if requests.needs_more_requests_than(start, summary, max_requests - calls):
@@ -1221,24 +1261,26 @@ async def write_summary(
                 )
             prompt, start = requests.next(start, summary)
             if calls:
-                usage = usage.following(ctx, uncounted=uncounted_usage)
-            with second_model_prompt():
-                result = await agent.run(
-                    prompt,
-                    model_settings=run_settings,
-                    conversation_id=ctx.conversation_id,
-                    usage=usage.usage,
-                    usage_limits=request_step_usage_limits(ctx),
-                    event_stream_handler=summarizer.event_stream_handler,
-                )
+                usage = usage.following(ctx, uncounted=uncounted_usage, already_counted_requests=counted_requests)
+            result, counted = await _run_reserved_summary_request(
+                agent,
+                prompt,
+                ctx,
+                usage,
+                run_settings=run_settings,
+                event_stream_handler=summarizer.event_stream_handler,
+            )
+            counted_requests += counted
             summary = result.output
             calls += 1
             if start == len(messages):
                 break
     except BaseException:
-        count_failed_nested_usage(ctx, usage)
+        count_failed_nested_usage(ctx, usage, already_counted_requests=counted_requests)
         raise
-    return WrittenSummary(summary, datetime.now(UTC), calls, settle_nested_usage(ctx, usage))
+    return WrittenSummary(
+        summary, datetime.now(UTC), calls, settle_nested_usage(ctx, usage, already_counted_requests=counted_requests)
+    )
 
 
 def record_summary_calls(written: WrittenSummary | str) -> None:
