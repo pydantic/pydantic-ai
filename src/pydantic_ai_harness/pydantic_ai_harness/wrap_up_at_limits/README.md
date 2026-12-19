@@ -107,7 +107,7 @@ def report(result: AgentRunResult[str]) -> str:
 
 | Span | Attribute | Meaning |
 |---|---|---|
-| `run wrapped up` | `wrap_up_at_limits.limit` | The `LimitName` that made the request the last |
+| `run wrapped up` | `pydantic_ai.wrap_up_at_limits.limit` | The `LimitName` that made the request the last |
 
 The span carries no prompt text. The final request itself shows as an ordinary model request.
 

@@ -196,7 +196,10 @@ must contain the working directory. To work in a subdirectory, set it on the
 workspace instead (`LocalWorkspace('./repo')`).
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which states it once however
-many capabilities bring it, and starts a sandbox that isn't running to ask for it.
+many capabilities bring it, and starts a sandbox that isn't running to ask for it. With `defer_loading=True`, the
+working directory is named in the capability's own instructions when the model loads it instead, so the sandbox starts
+at the load rather than at the start of the run (unless an always-on `AnnounceWorkingDirectory` states it already).
+Under durable execution, the workspace is started at the start of the run anyway.
 
 [`PrefixTools`](../capabilities/prefix-tools.md) renames the tools so the model can tell two
 `FileSystem`s apart (`FileSystem().prefix_tools('wiki')` offers `wiki_read_file`), but it
@@ -332,8 +335,9 @@ very large change is not diffed at all, and its `diff` holds only the two file
 headers. A final line without a newline is marked the way `git diff` marks it,
 so a change to the final newline alone is visible. A `FilesSearchedEvent` counts
 the matches the model received; `truncated` says the search stopped at
-`max_search_results` or `max_find_results`. A payload saved under the earlier
-`search` key still loads into `search_kind`.
+`max_search_results` or `max_find_results`. `search` is the deprecated name of
+`search_kind`: it still reads, with a warning, and a payload saved under it
+still loads.
 
 `path` is the normalized location relative to `root_dir`, never an absolute
 path, so it is safe to echo to the model or a UI. `root_dir` is the emitting
@@ -490,6 +494,7 @@ A directory pattern also applies to descendants: `denied_patterns=['private']` d
 readable; add a path to `denied_patterns` to make it unreadable. Harness capabilities keep their own files,
 such as spilled tool output and background job status, under `.pydantic-ai-harness/`. Pass an empty list to
 make every path writable.
+`protected_patterns` is its deprecated name and still works, with a warning.
 
 ```python
 from pydantic_ai import Agent

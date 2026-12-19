@@ -5,7 +5,7 @@
 -    "unstated_loads": true
 -   },
 +   {},
-@@ -38,15 +35,0 @@
+@@ -38,16 +35,0 @@
 -    },
 -    {
 -     "kind": "capability-load-delta",
@@ -20,13 +20,14 @@
 -     "tools_added": [
 -      "refund_status"
 -     ],
+-     "tools_removed": [],
 -     "tool_call_id": "open-1"
-@@ -187,3 +170 @@
+@@ -188,3 +170 @@
 -   {
 -    "unstated_loads": true
 -   },
 +   {},
-@@ -197,15 +177,0 @@
+@@ -198,16 +177,0 @@
 -    },
 -    {
 -     "kind": "capability-load-delta",
@@ -41,4 +42,5 @@
 -     "tools_added": [
 -      "refund_status"
 -     ],
+-     "tools_removed": [],
 -     "tool_call_id": "open-7"

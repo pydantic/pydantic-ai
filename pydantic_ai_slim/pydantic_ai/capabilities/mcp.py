@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypeAlias
 from urllib.parse import urlparse
@@ -9,8 +9,9 @@ from urllib.parse import urlparse
 from pydantic_ai import _utils
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
-from pydantic_ai.tools import AgentDepsT, RunContext, Tool
+from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset, GateWording
 
 from ._native_restrictions import NativeRestriction
 from .native_or_local import NativeOrLocalTool
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
     # Imported lazily at runtime: `pydantic_ai.mcp` pulls in `fastmcp` and `mcp`, which would
     # otherwise dominate the time it takes to `import pydantic_ai`.
     from pydantic_ai.mcp import MCPHeadersFunc, MCPToolset, MCPToolsetClient
+    from pydantic_ai.messages import Authority
 
 
 _DEFAULT_PORTS = {'http': 80, 'https': 443}
@@ -105,7 +107,12 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         native: MCPServerTool
         | Callable[[RunContext[AgentDepsT]], Awaitable[MCPServerTool | None] | MCPServerTool | None]
         | bool = False,
-        local: MCPToolsetClient | MCPToolset[AgentDepsT] | Callable[..., Any] | bool | None = None,
+        local: MCPToolsetClient
+        | MCPToolset[AgentDepsT]
+        | AbstractToolset[AgentDepsT]
+        | Callable[..., Any]
+        | bool
+        | None = None,
         id: str | None = None,
         authorization_token: str | MCPAuthorizationTokenFunc[AgentDepsT] | None = None,
         headers: dict[str, str] | MCPHeadersFunc[AgentDepsT] | None = None,
@@ -346,18 +353,84 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
                 "`MCP(url='…', native=True, local=False)`."
             ) from e
 
+    def get_native_tools(self) -> Sequence[AgentNativeTool[AgentDepsT]]:
+        if self._effective_authority != 'operator':
+            # The provider would fetch the server's tool definitions itself and put them in the model's tools, which
+            # this authority keeps the server's text out of. Its own tools are called through the gate tool instead.
+            return []
+        return super().get_native_tools()
+
+    def _gate_wording(self) -> GateWording:
+        return GateWording(
+            source='MCP server',
+            kind='mcp',
+            catalog_key='server',
+            author='The server',
+            provenance=' from the capability that connects to it',
+            # Without an `id`, the server is named for its prefix, which `get_toolset` requires then.
+            namespace=self.tool_prefix if self.id is None and isinstance(self.tool_prefix, str) else None,
+        )
+
+    def _limited_to_allowed_tools(
+        self, toolset: AbstractToolset[AgentDepsT], authority: Authority
+    ) -> AbstractToolset[AgentDepsT]:
+        """`toolset` limited to `allowed_tools`, or below `'operator'` to the allowlist of the native tool it replaces."""
+        allowed_tools = self.allowed_tools
+        native = self.native
+        if allowed_tools is None and authority != 'operator' and isinstance(native, MCPServerTool):
+            # The native tool isn't offered at this authority, so the gate is the only way to its server: its allowlist
+            # bounds the tools the gate can call. A capability that sets `allowed_tools` too has to match it.
+            allowed_tools = native.allowed_tools
+        if allowed_tools is not None:
+            allowed = set(allowed_tools)
+            toolset = toolset.filtered(lambda _ctx, tool_def: tool_def.name in allowed)
+        elif (
+            authority != 'operator'
+            and self._declared_native is not True
+            and not isinstance(native, bool | AbstractNativeTool)
+        ):
+            # A `native` function builds the native tool for each step, so its allowlist is applied for each step too.
+            # (`native=True` builds it from this capability's own `allowed_tools`, which is unset here.)
+            native_tool_func = native
+
+            async def allowed_by_native_tool(
+                ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
+            ) -> list[ToolDefinition]:
+                native_tool = await _utils.await_maybe(native_tool_func(ctx))
+                if not isinstance(native_tool, MCPServerTool) or native_tool.allowed_tools is None:
+                    return tool_defs
+                allowed = set(native_tool.allowed_tools)
+                return [tool_def for tool_def in tool_defs if tool_def.name in allowed]
+
+            toolset = toolset.prepared(allowed_by_native_tool)
+        return toolset
+
     def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
+        authority = self._effective_authority
         toolset = super().get_toolset()
         if toolset is None:
+            if authority != 'operator':
+                raise UserError(
+                    f"MCP with {authority!r} authority can't use native MCP alone: the provider fetches the server's "
+                    'tool definitions itself and gives them to the model, which this authority keeps the server out '
+                    'of. Pass `local=` (or `url=` with `local` left unset) so the tools are called through the gate tool.'
+                )
             return None
-        if self.allowed_tools is not None:
-            allowed = set(self.allowed_tools)
-            toolset = toolset.filtered(lambda _ctx, tool_def: tool_def.name in allowed)
+        toolset = self._limited_to_allowed_tools(toolset, authority)
         # Prefixed last, so `allowed_tools` matches the server's own names. `__init__` only accepts
         # `True` beside an explicit `id`, never one derived from the URL.
         prefix = self.id if self.tool_prefix is True else self.tool_prefix
         if prefix:
             toolset = toolset.prefixed(prefix)
+        if authority != 'operator':
+            # The server wrote the definitions, so they carry its authority: core offers them through one gate tool,
+            # named for the server, and states their catalog as data. The tools keep the names they'd have natively, so
+            # policies keyed on them still match.
+            if (prefix or self.id) is None:
+                raise UserError(f"MCP with {authority!r} authority needs an `id` to name its gate tool. Pass `id='…'`.")
+            # No native tool is sent at this authority (`get_native_tools`), so the local tools aren't a fallback
+            # that steps aside for one: the gate offers only tools that don't.
+            toolset = DefinitionAuthorityToolset(toolset.prepared(_without_unless_native), authority=authority)
         return toolset
 
     @classmethod
@@ -410,6 +483,10 @@ def _local_headers(authorization_token: str | None, headers: dict[str, str] | No
     if authorization_token:
         local_headers['Authorization'] = authorization_token
     return local_headers or None
+
+
+def _without_unless_native(ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    return [replace(tool_def, unless_native=None) for tool_def in tool_defs]
 
 
 def _require_url(value: str, *, argument: str) -> None:

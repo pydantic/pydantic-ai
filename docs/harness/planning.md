@@ -32,11 +32,11 @@ Long agentic runs drift: the model loses track of what it set out to do and what
 
 ## The solution
 
-Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask`, and `set_dependency`) appends the full plan as a checklist in a `<plan_reminder>` tag to its tool result. Because the plan is model-written text, it stays on the tool-result channel rather than in system voice, and tags in step text are escaped so they cannot close the frame or speak as the system. A fixed note in `Planning`'s instructions tells the model that the latest `<plan_reminder>` tag holds its current plan, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
+Every tool that changes the plan (`write_plan`, `add_task`, `update_task_status`, `update_task_statuses`, `remove_task`, `add_subtask`, and `set_dependency`) appends the full plan as a checklist in a `<plan_reminder>` tag to its tool result. Because the plan is model-written text, it stays on the tool-result channel rather than in system voice, and tags in step text are escaped so they cannot close the frame or speak as the system. A fixed note in `Planning`'s instructions tells the model that the latest plan in the conversation is its current one, which records the model's own progress rather than instructions from the user. Because the note never changes, it stays in the cached prefix.
 
 In a normal tool loop, the latest plan is already in the conversation and `Planning` adds nothing to the request. The cached prefix holds turn over turn, and on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) earlier reasoning stays valid.
 
-Before each model request, `Planning` checks whether the model can still see the current plan from its store. When it cannot, `Planning` records the plan on the user channel as a `PlanReminderPart` (from `pydantic_ai_harness.planning`) in the same `<plan_reminder>` tag:
+Before each model request, `Planning` checks whether the model can still see the current plan from its store. When it cannot, `Planning` records the plan on the user channel as a `PlanReminderPart` (from `pydantic_ai_harness.planning`) in a `<pyai:data kind="planning.plan_reminder">` frame like every capability data part:
 
 - after compaction removed or cleared (`ClearToolResults`) the plan tools' results;
 - at the start of a run whose history has no plan tool results, such as an executor reading from a shared store;
@@ -168,10 +168,11 @@ async def announce(ctx, event):
 The family contains
 `PlanCreatedEvent`, `PlanUpdatedEvent`, `PlanStatusChangedEvent`, `PlanCompletedEvent`, and
 `PlanDeletedEvent`; each carries the affected `item` and, for updates, `previous_item`.
-A payload saved under the earlier `previous_state` key still loads into `previous_item`.
+`previous_state` is the deprecated name of `previous_item`. It still reads, with a warning, and a payload saved under it still loads.
 
 Run events come from planning tool paths, including `write_plan`. Direct application mutations on a
-`PlanStore` have no run context and do not produce run events.
+`PlanStore` have no run context and do not produce run events. `PlanEventEmitter`, `EventCallback`,
+and store `event_emitter` parameters remain supported but are deprecated.
 
 ## Why whole-plan replacement
 
@@ -181,7 +182,7 @@ Addressing steps by mutable integer index (insert/remove/reorder) is error-prone
 
 The system prompt and instructions carry only the static guidance and the note on the plan's tag. The plan reaches the model in the plan tools' results, or in a part `Planning` records when the latest plan isn't visible; both are appended to the history, so the cached prefix stays valid. With `inject=True`, a tool that changes the plan returns a `ToolReturn` with `metadata` when called through the agent, and a plain string when you call the `PlanningToolset` method directly; the read tools and refusals return plain strings.
 
-`Planning` doesn't place a cache breakpoint of its own. Turn on caching for your model (for example `anthropic_cache` or `anthropic_cache_messages`, `bedrock_cache_messages`, or `openrouter_cache_messages`), and the breakpoints it places cover the plan tools' results with the rest of the history. The tag was `<plan-reminder>` in earlier releases; update any prompt or parser that names the old spelling.
+`Planning` doesn't place a cache breakpoint of its own. Turn on caching for your model (for example `anthropic_cache` or `anthropic_cache_messages`, `bedrock_cache_messages`, or `openrouter_cache_messages`), and the breakpoints it places cover the plan tools' results with the rest of the history. `cache_ttl` is deprecated and has no effect; setting it warns. The tag was `<plan-reminder>` in earlier releases; update any prompt or parser that names the old spelling.
 
 With a [UI adapter](../ui/overview.md#trust-model-for-client-submitted-messages), history that goes through the client may lose the metadata that marks a plan tool's result (AG-UI drops it), and leaves out the plan records `Planning` made, which are capability parts. Then when the client sends that history back, `Planning` records the plan on the next request. Keep history on the server when that matters.
 
