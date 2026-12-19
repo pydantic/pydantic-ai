@@ -65,7 +65,6 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
-    RetryPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -1466,7 +1465,7 @@ def _unanswered_calls(response: ModelResponse, requests: Sequence[ModelRequest])
         (part.tool_name, part.tool_call_id)
         for request in requests
         for part in request.parts
-        if isinstance(part, ToolReturnPart | RetryPromptPart)
+        if isinstance(part, ToolReturnPart)
     )
     unanswered: list[ToolCallPart] = []
     for call in response.tool_calls:

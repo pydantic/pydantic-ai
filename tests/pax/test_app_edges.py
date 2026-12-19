@@ -20,7 +20,7 @@ from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import chat
@@ -113,23 +113,38 @@ async def test_chat_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
 async def test_a_turn_that_stops_while_a_tool_runs_names_it_as_unknown_outcome(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
-        yield {0: DeltaToolCall(name='send', json_args='{}', tool_call_id='send-1')}
+    calls: list[str] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield 'done'
+        else:
+            yield {0: DeltaToolCall(name='send', json_args='{}', tool_call_id='send-1')}
 
     agent = Agent(FunctionModel(stream_function=model), deps_type=type(None))
 
     @agent.tool_plain
     async def send() -> str:
+        calls.append('send')
         if mode == 'error':
             raise ConnectionError('connection dropped')
         signal.raise_signal(signal.SIGINT)
         await asyncio.Event().wait()
         return 'sent'  # pragma: no cover -- the turn is interrupted while `send` waits.
 
-    inputs(monkeypatch, ['send it', '/exit'])
+    inputs(monkeypatch, ['send it', 'continue', '/exit'])
     output = io.StringIO()
-    await chat(agent, deps=None, console=Console(file=output, width=120), store=SettingsStore(tmp_path / 'config.db'))
+    await chat(
+        agent,
+        deps=None,
+        console=Console(file=output, width=120),
+        settings=Settings(model=None, code_mode=False, session_namer=False),
+        store=SettingsStore(tmp_path / 'config.db'),
+    )
     assert 'Outcome unknown, not run again: send. Check their effects before continuing.' in output.getvalue()
+    # The next prompt continues from the unknown-outcome result instead of running `send` again.
+    assert calls == ['send']
+    assert 'done' in output.getvalue()
 
 
 def stock_shell(tmp_path: Path, output: io.StringIO, model: FunctionModel | None = None):

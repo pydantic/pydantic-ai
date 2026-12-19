@@ -146,7 +146,7 @@ def _two_tool_agent(
     """An agent whose model calls `push` then `send` once, and records the tool results it is sent."""
 
     async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        results = [
+        results: list[tuple[str, object, str]] = [
             (part.tool_name, part.content, part.outcome)
             for message in messages
             for part in message.parts
@@ -241,7 +241,10 @@ async def test_a_cancelled_turn_marks_the_tool_it_left_running_unknown_and_never
 
 
 def test_a_result_answers_only_one_of_the_calls_sharing_its_id() -> None:
-    """A model that repeats a call ID leaves unanswered each call no result of the same tool answered."""
+    """A model that repeats a call ID leaves unanswered each call no result of the same tool answered.
+
+    Not a VCR test: a provider doesn't repeat a call ID on demand, so the history is built by hand.
+    """
     first = ToolCallPart('send', {}, tool_call_id='same')
     second = ToolCallPart('send', {'again': True}, tool_call_id='same')
     other = ToolCallPart('push', {}, tool_call_id='same')
@@ -254,7 +257,10 @@ def test_a_result_answers_only_one_of_the_calls_sharing_its_id() -> None:
 
 
 def test_the_unknown_outcome_notice_makes_tool_names_inert() -> None:
-    """The model names the tools, so a control sequence in a name never reaches the terminal raw."""
+    """The model names the tools, so a control sequence in a name never reaches the terminal raw.
+
+    Not a VCR test: no recorded model names a tool with a terminal control sequence, so the name is hand-built.
+    """
     notice = unknown_outcome_notice(['send', 'x\x1b]52;c;cGF4\x07'])
     assert notice == (
         'Outcome unknown, not run again: send, x\\x1b]52;c;cGF4\\x07. Check their effects before continuing.'
