@@ -13,6 +13,8 @@ The module also records the names the launch folder's `.env` set in the `PAX_DOT
 import os
 from collections.abc import Callable, Mapping
 
+from pydantic_ai_pax.dotenv_loading import TELEMETRY_PREFIXES
+
 CONFIG_DIR_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH')
 """Directory variables a checkout `.env` may not set for `pax acp`, whose plugin folder follows them."""
 
@@ -59,7 +61,7 @@ LAUNCHER_ONLY_ENV_VARS = (
 )
 """Variables a checkout `.env` may not set for `pax acp`, matched case-insensitively."""
 
-LAUNCHER_ONLY_ENV_PREFIXES = ('LOGFIRE_', 'OTEL_EXPORTER_', 'AWS_ENDPOINT_URL', 'GIT_CONFIG', 'DYLD_')
+LAUNCHER_ONLY_ENV_PREFIXES = ('LOGFIRE_', *TELEMETRY_PREFIXES, 'AWS_ENDPOINT_URL', 'GIT_CONFIG', 'DYLD_')
 """Prefixes of telemetry, endpoint, Git configuration and loader variables a checkout `.env` may not set for `pax acp`."""
 
 LAUNCHER_ONLY_ENV_SUFFIXES = ('_URL', '_API_BASE', '_ENDPOINT', '_PROXY')
@@ -86,7 +88,7 @@ def launcher_env_vars() -> dict[str, str | None]:
 def restore_launcher_env(inherited: dict[str, str | None]) -> list[str]:
     """Drop launcher-only variables `.env` filled in for `pax acp`, restoring launcher values.
 
-    Returns the names `.env` had set, sorted.
+    Returns the names `.env` had set, sorted and escaped so a control byte in one cannot reach the terminal.
     """
     skipped = sorted(
         name for name, value in os.environ.items() if is_launcher_only(name) and inherited.get(name) != value
@@ -96,7 +98,7 @@ def restore_launcher_env(inherited: dict[str, str | None]) -> list[str]:
     for name, value in inherited.items():
         if value is not None:
             os.environ[name] = value
-    return skipped
+    return [ascii(name)[1:-1] for name in skipped]
 
 
 DOTENV_VARS_ENV = 'PAX_DOTENV_VARS'

@@ -747,7 +747,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai._tool_search.synthesize_local_tool_search_messages',
             'pydantic_ai._tool_search._synthesize_local_response',
             'pydantic_ai._tool_search.repair_dangling_translated_calls',
-            'pydantic_ai.direct._prepare_messages_carrying_a_retry',
+            'pydantic_ai.direct._prepare_messages_if_needed',
             'pydantic_ai.direct._break_special_tokens',
             'pydantic_ai.durable_exec.temporal._model.TemporalModel.prepare_messages',
             'pydantic_ai.durable_exec.temporal._model.TemporalModel._reprepare_messages',

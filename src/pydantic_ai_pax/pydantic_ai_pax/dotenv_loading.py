@@ -8,8 +8,8 @@ and `app._decide_trust` right after you answer Yes at a trust question about the
 says it is not loaded.
 
 A `.env` never changes where Pax keeps its own files, which browser it launches, or where it sends telemetry, so the
-variables that set them (`IGNORED_VARIABLES`) are read from your environment only, and the trust decision is read
-before any `.env` loads.
+variables that set them (`IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`) are read from your environment only, and the
+trust decision is read before any `.env` loads.
 
 Import-light, as the entry point cannot wait for the agent and UI dependencies.
 """
@@ -45,6 +45,25 @@ _IGNORED_BECAUSE = {
     'LOGFIRE_BASE_URL': 'a `.env` cannot pick where Pax sends telemetry',
 }
 """Why each of `IGNORED_VARIABLES` is ignored, for the notice that says so."""
+
+TELEMETRY_PREFIXES = ('LOGFIRE_TOKEN', 'OTEL_EXPORTER_')
+"""Prefixes of the variables that set where Pax exports telemetry, and with what token: a `.env` cannot set them.
+
+`LOGFIRE_API_KEY` and the other `LOGFIRE_*` settings are not here: they reach Pax's Logfire tools and the SDK, not
+the export destination.
+"""
+
+_TELEMETRY_BECAUSE = 'a `.env` cannot pick where Pax sends telemetry'
+
+
+def _is_ignored(name: str) -> bool:
+    """Whether a `.env` cannot set `name`: one of `IGNORED_VARIABLES`, or a telemetry variable."""
+    return name in IGNORED_VARIABLES or name.upper().startswith(TELEMETRY_PREFIXES)
+
+
+def _ignored_because(name: str) -> str:
+    return _IGNORED_BECAUSE.get(name, _TELEMETRY_BECAUSE)
+
 
 PREVIEW_BYTES = 64 * 1024
 """How much of a `.env` the trust prompt reads to name its variables, as it runs before the folder is trusted.
@@ -143,7 +162,9 @@ def _preview_names(path: str) -> tuple[list[str], bool]:
     if truncated:
         head, newline, _ = data[:PREVIEW_BYTES].rpartition(b'\n')
         data = head if newline else data[:PREVIEW_BYTES]  # Drop the line the budget cut off, unless it is the only one.
-    lines = data.decode(errors='ignore' if truncated else 'strict').splitlines()
+    # Break lines where python-dotenv does, which is not everywhere `str.splitlines()` does: a name it loads must not
+    # hide inside what the preview took for one line.
+    lines = re.split(r'\r\n|\r|\n', data.decode(errors='ignore' if truncated else 'strict'))
     if len(lines) > PREVIEW_LINES:
         lines, truncated = lines[:PREVIEW_LINES], True
     names, unreliable = _names(lines)
@@ -197,7 +218,7 @@ def pending_variables(folder: Path, *, limit: int = 8) -> str | None:
         if path is None:
             return None
         found, incomplete = _preview_names(path)
-        names = [name for name in found if name not in IGNORED_VARIABLES]
+        names = [name for name in found if not _is_ignored(name)]
     except (OSError, UnicodeDecodeError):
         return None
     if not names and not incomplete:
@@ -213,9 +234,10 @@ def pending_variables(folder: Path, *, limit: int = 8) -> str | None:
 
 
 def _say_ignored(path: str, ignored: list[str]) -> None:
-    """Say which of `IGNORED_VARIABLES` the `.env` at `path` set and were removed again, one line per reason."""
-    for reason in dict.fromkeys(_IGNORED_BECAUSE[name] for name in ignored):
-        names = [name for name in ignored if _IGNORED_BECAUSE[name] == reason]
+    """Say which ignored variables the `.env` at `path` set and were removed again, one line per reason."""
+    for reason in dict.fromkeys(_ignored_because(name) for name in ignored):
+        # A prefix match lists names the folder chose, so escape them: a control byte must not reach the terminal.
+        names = [ascii(name)[1:-1] for name in ignored if _ignored_because(name) == reason]
         them = 'it' if len(names) == 1 else 'them'
         print(
             f'Ignoring {", ".join(names)} in the `.env` at {path!r}: {reason}. Set {them} in your environment instead.',
@@ -226,18 +248,21 @@ def _say_ignored(path: str, ignored: list[str]) -> None:
 def load_launch_dotenv(folder: Path) -> None:
     """Load `folder`'s own `.env`, keeping what your environment sets.
 
-    Values for `IGNORED_VARIABLES` are ignored, with a notice: Pax's own folders, its browser and its telemetry endpoint
-    are set from your environment, not by a project's `.env`. The names it sets are recorded in `PAX_DOTENV_VARS`
-    (`cli.config_env.load_dotenv_vars`), so the commands Pax starts leave them out.
+    Values for `IGNORED_VARIABLES` and the telemetry variables (`TELEMETRY_PREFIXES`) are ignored, with a notice: Pax's
+    own folders, its browser and its telemetry export are set from your environment, not by a project's `.env`. The
+    names it sets are recorded in `PAX_DOTENV_VARS` (`cli.config_env.load_dotenv_vars`), so the commands Pax starts
+    leave them out.
     """
     path: str | None = None
     try:
         path = _launch_dotenv(folder)
         if path is not None:
-            unset = {name for name in IGNORED_VARIABLES if name not in os.environ}
+            before = set(os.environ)
             load_dotenv_vars(partial(load_dotenv, path))
             # `load_dotenv` keeps what the environment already sets, so only a variable that was unset can change.
-            ignored = [name for name in IGNORED_VARIABLES if name in unset and name in os.environ]
+            added = [name for name in os.environ if name not in before and _is_ignored(name)]
+            ignored = [name for name in IGNORED_VARIABLES if name in added]
+            ignored += sorted(name for name in added if name not in IGNORED_VARIABLES)
             for name in ignored:
                 del os.environ[name]
             _say_ignored(path, ignored)

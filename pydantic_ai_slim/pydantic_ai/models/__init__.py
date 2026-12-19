@@ -93,7 +93,6 @@ from .._framing import (
     in_second_model_prompt,
     lookalike_frame_note,
     lookalike_note_announcement,
-    neutralize_tags,
     system_frame,
 )
 from .._genai_prices import lookup_context_window, preload_pricing_data
@@ -420,7 +419,11 @@ class DeferredCapabilityEntry:
     """The id the capability is loaded by."""
 
     description: str | None = None
-    """What the capability is for, resolved for this step, as the catalog in the instructions states it."""
+    """What the capability is for, resolved for this step, as the catalog in the instructions states it.
+
+    `None` for a capability below `'operator'` authority: its description is text a lower authority wrote, so it's
+    stated as framed data in the history instead of in the catalog, and left out here.
+    """
 
     active: bool = False
     """Whether the capability is active on this step: loaded by the model or from code.
@@ -510,11 +513,13 @@ class ModelRequestParameters:
     """The catalog of [deferred capabilities](../../capabilities/on-demand.md) for this step, in catalog order.
 
     The same resolution the catalog in the instructions is rendered from, so a callable `description` is called
-    once per step. Empty when the run has no deferred capabilities. Never sent to a model as it is: a language
-    model reads the catalog in the instructions and calls the `load_capability` tool, whose schema doesn't depend
-    on what can be loaded, so the cached prompt doesn't either. A model that builds its own request from these
-    parameters, as a [decision model](../../models/decision.md#on-demand-capabilities) does, reads which
-    capabilities it can load from here.
+    once per step. It also lists a capability below `'operator'` authority, which the catalog in the instructions
+    leaves out, with its `description` left out too. Empty when the run has no deferred capabilities. Never sent
+    to a model as it is: a language model reads the catalog in the instructions and calls the `load_capability`
+    tool, whose schema doesn't depend on what can be loaded, so the cached prompt doesn't either. A model that
+    builds its own request from these parameters, as a
+    [decision model](../../models/decision.md#on-demand-capabilities) does, reads which capabilities it can load
+    from here.
 
     Its ids are those in [`deferred_capability_ids`][pydantic_ai.models.ModelRequestParameters.deferred_capability_ids],
     which tool visibility reads. Change both together.
@@ -4343,6 +4348,7 @@ def infer_model_profile(model: str) -> ModelProfile:
     provider, model_name = parse_model_id(model)
     if provider is None:
         return DEFAULT_PROFILE
+    provider_class_name = provider
     if provider.startswith('gateway/'):
         # Resolve the gateway prefix once, here: `infer_provider_class` would do it for the class lookup,
         # but genai-prices needs the upstream name too, and `gateway/chat` doesn't contain one.
@@ -4351,7 +4357,9 @@ def infer_model_profile(model: str) -> ModelProfile:
         provider = normalize_gateway_provider(provider)
 
     try:
-        provider_class = infer_provider_class(provider)
+        # Look the class up under the name as written: `gateway/doubleword` normalizes to `openai-chat`,
+        # which would resolve `OpenAIProvider` instead of the route's own provider class.
+        provider_class = infer_provider_class(provider_class_name)
     except ValueError:
         return DEFAULT_PROFILE
 
@@ -6536,7 +6544,7 @@ def _unprojected_instruction_delta_error() -> UserError:  # pyright: ignore[repo
     """Explain how direct model callers can project canonical instruction state."""
     return UserError(
         '`InstructionDeltaPart` and `InstructionBaselinePart` must be projected before calling this model. '
-        'Call `model.prepare_messages(messages)` first and pass the result. `Agent` does this for you.'
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the result.'
     )
 
 
@@ -6775,8 +6783,8 @@ def _unprepared_part_error(part: _UnpreparedPart) -> UserError:  # pyright: igno
     """
     return UserError(
         f'`{type(part).__name__}` cannot be rendered by this model. '
-        'Call `model.prepare_messages(messages)` first and pass the result — that translates the part '
-        'into the shape every model understands. `Agent` does this for you; a direct '
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the '
+        'result — that translates the part into the shape every model understands. A direct '
         '`Model.request()` or `Model.count_tokens()` call has to do it itself.'
     )
 
@@ -6797,8 +6805,8 @@ def _unconverted_speech_part_error() -> UserError:  # pyright: ignore[reportUnus
     """
     return UserError(
         '`SpeechPart` cannot be sent to this model as-is. '
-        'Call `model.prepare_messages(messages)` first and pass the result — that converts realtime '
-        'speech into the text and audio parts every model understands. `Agent` does this for you; a '
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the '
+        'result — that converts realtime speech into the text and audio parts every model understands. A '
         'direct `Model.request()` or `Model.count_tokens()` call has to do it itself.'
     )
 
@@ -6811,7 +6819,17 @@ the model can already see their schemas; what it can't see is *when* they appear
 leaves it unable to explain a list that grew mid-conversation. Naming them is enough, and anything
 more — urging the model to use them, explaining why they arrived — is an instruction nobody asked
 for, on a turn the user didn't write.
+
+Only a name of 1 to 64 `[A-Za-z0-9_-]` characters is named in it: a name can come from a remote
+MCP server or a toolset, and restating a non-identifier verbatim in the application's voice would
+put that text under operator authority. The rest are counted instead, so the model still learns
+that tools arrived.
 """
+
+_TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT = '{count} more tool(s) are now available'
+"""The count form of `TOOL_AVAILABILITY_ANNOUNCEMENT`, for tools whose names aren't identifiers."""
+
+_TOOL_NAME_IDENTIFIER = re.compile(r'[A-Za-z0-9_-]{1,64}')
 
 
 def _translate_retry_parts(messages: list[ModelMessage], *, keep_feedback: bool, sealed: bool) -> list[ModelMessage]:
@@ -7002,6 +7020,26 @@ def _replace_tool_search_exchanges_with_deltas(
     return transformed
 
 
+def _tool_availability_announcement(
+    part: ToolAvailabilityDeltaPart, deferred_tool_names: set[str] | None
+) -> SystemPromptPart | None:
+    """The announcement for one delta, or `None` when it adds nothing currently revealed.
+
+    Only an identifier-shaped name is named in system voice (see `TOOL_AVAILABILITY_ANNOUNCEMENT`);
+    the rest are counted, not restated. A name that isn't currently revealed isn't announced at all,
+    counted or named. The tools themselves still go on the wire in the request's tool definitions
+    either way.
+    """
+    added = [name for name in part.tools_added if deferred_tool_names is None or name in deferred_tool_names]
+    named = [name for name in added if _TOOL_NAME_IDENTIFIER.fullmatch(name)]
+    sentences: list[str] = []
+    if named:
+        sentences.append(TOOL_AVAILABILITY_ANNOUNCEMENT.format(names=', '.join(f'`{name}`' for name in named)))
+    if unnamed := len(added) - len(named):
+        sentences.append(_TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT.format(count=unnamed))
+    return SystemPromptPart(content='. '.join(sentences)) if sentences else None
+
+
 def _announce_tool_availability_delta_messages(
     messages: list[ModelMessage], deferred_tool_names: set[str] | None
 ) -> list[ModelMessage]:
@@ -7046,19 +7084,9 @@ def _announce_tool_availability_delta_messages(
             if not isinstance(part, ToolAvailabilityDeltaPart):
                 replacement_parts.append(part)
                 continue
-            # A delta that adds nothing has nothing to announce, so it drops out entirely. A name can come
-            # from a remote MCP server, so one that carries a framing tag (which could end the `<system>`
-            # wrap on a fallback model, or open a frame of its own) isn't named. Its content gains nothing
-            # otherwise: the model sees the same name in the request's tool definitions. The tool itself
-            # still goes on the wire; it just isn't announced.
-            added = [
-                name
-                for name in part.tools_added
-                if (deferred_tool_names is None or name in deferred_tool_names) and neutralize_tags(name) == name
-            ]
-            if added:
-                names = ', '.join(f'`{name}`' for name in added)
-                replacement_parts.append(SystemPromptPart(content=TOOL_AVAILABILITY_ANNOUNCEMENT.format(names=names)))
+            # A delta that adds nothing has nothing to announce, so it drops out entirely.
+            if announcement := _tool_availability_announcement(part, deferred_tool_names):
+                replacement_parts.append(announcement)
         # A request whose only part was an empty delta would otherwise reach the adapter with no
         # parts at all, which providers reject.
         if replacement_parts:

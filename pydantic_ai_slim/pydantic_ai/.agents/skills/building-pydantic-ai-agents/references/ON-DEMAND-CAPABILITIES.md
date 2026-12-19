@@ -45,7 +45,9 @@ A genuine search records a query chosen by the model and the matches it received
 as `tool_addition` or `additional_tools`, which would recast discovery as application-driven
 control. Use those provider-native control items only for `ToolAvailabilityDeltaPart`. Where the
 target has no availability-change primitive and the schema is already visible, announce
-`The following tool(s) are now available: {names}`. Synthesize a complete local search exchange only
+`The following tool(s) are now available: {names}`, naming only identifier-shaped tool names
+(`[A-Za-z0-9_-]{1,64}`) and counting any others instead (`{count} more tool(s) are now available`).
+Synthesize a complete local search exchange only
 when its result must reveal a schema that is actually withheld; the tool must not remain locked
 behind `defer_loading`.
 
@@ -99,7 +101,7 @@ agent = Agent(
 )
 ```
 
-`Capability` is a convenience helper for simple bundles of instructions, descriptions, function tools, and toolsets. It accepts callable descriptions, dynamic instruction functions, and dynamic toolset functions. Use a custom `AbstractCapability` for model settings, hooks, native tools, wrapper toolsets, reusable public behavior, or custom per-run logic. Wrapper toolsets are applied during per-run toolset assembly; if wrapper behavior should wait for a deferred capability to load, gate that behavior inside the wrapper.
+`Capability` is a convenience helper for simple bundles of instructions, descriptions, function tools, and toolsets. It accepts callable descriptions, dynamic instruction functions, and dynamic toolset functions. Use a custom `AbstractCapability` for model settings, hooks, native tools, wrapper toolsets, reusable public behavior, or custom per-run logic. Wrapper toolsets are applied during per-run toolset assembly, and a deferred capability's wrapper applies before the load too, so one that hides or guards the agent's tools keeps doing so. Only the tools the wrapper adds (ones the toolset it wraps doesn't have, including tools it renames) aren't listed until the capability loads, so calls to them are refused as unknown tools; if other wrapper behavior, such as rewriting tool definitions, should wait for the load, gate it inside the wrapper with `ctx.active_capability_ids`. Harness `CodeMode`, `IPythonCodeMode` and `ToolBridge` only move the agent's tools behind tools of their own, so while one of them is deferred and not loaded its wrapper is skipped and the agent's tools are offered as without it.
 
 To defer existing capabilities together (built-in, harness, or custom ones), wrap them instead of rebuilding them as one bundle: `CombinedCapability([WebSearch(), WebFetch()], id='web-research', description='...', defer_loading=True)`. Loading `web-research` activates every member at once. Each member keeps its own ordering position among the agent's capabilities. A `CombinedCapability` without `defer_loading=True` is only a grouping and is merged into the agent's capabilities.
 

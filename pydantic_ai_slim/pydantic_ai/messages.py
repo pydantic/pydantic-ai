@@ -283,9 +283,10 @@ def _multi_modal_content_identifier(identifier: str | bytes) -> str:
 
 
 _validating_tool_args: ContextVar[bool] = ContextVar('_validating_tool_args', default=False)
-"""Whether a function tool's arguments from the model are being validated, so a `FileUrl` in them is untrusted.
+"""Whether a value the model chose is being validated, so a `FileUrl` in it is untrusted.
 
-Only the validators `function_schema` builds for a tool set it: see `_function_schema._ToolArgsValidator`.
+That is a function tool's or output function's arguments, or a structured output. Only the validators that
+`function_schema` and `ObjectOutputProcessor` build set it: see `_function_schema._ModelChosenValueValidator`.
 """
 
 
@@ -368,7 +369,7 @@ class FileUrl(ABC):
 
     @pydantic.model_validator(mode='after')
     def _reset_tool_arg_force_download(self) -> Self:
-        # The model chose a tool's arguments, so a file in them gets the `force_download` that
+        # The model chose these values (a tool's arguments or an output), so a file in them gets the `force_download` that
         # `sanitize_messages` gives one a client submits: other values are the application's choice only.
         if _validating_tool_args.get():
             return _sanitize_file_url(self, set(), set())
@@ -3920,9 +3921,20 @@ def _lowered_capability_id(instruction_id: InstructionId | str | dict[str, Any] 
 
     A capability with no `id` is keyed `capability::<snake_class_name>`, which gives `':<snake_class_name>'`: stable
     across runs, and never a real capability id, since those can't contain a colon.
+    A lowered deferred capability's catalog entry is keyed by that capability's id, so it names that capability; one
+    keyed by a hash of its id names none.
     """
     id_text = str(instruction_id) if instruction_id is not None else ''
-    return id_text.removeprefix('capability:') if id_text.startswith('capability:') else ''
+    block_id = id_text.removeprefix('capability:') if id_text.startswith('capability:') else ''
+    if block_id.startswith(_LOWERED_CATALOG_HASHED_BLOCK_PREFIX):
+        return ''
+    return block_id.removeprefix(_LOWERED_CATALOG_BLOCK_PREFIX)
+
+
+_LOWERED_CATALOG_BLOCK_PREFIX = ':deferred_description.'
+"""What a lowered deferred capability's catalog block id starts with, before the capability's id."""
+_LOWERED_CATALOG_HASHED_BLOCK_PREFIX = ':deferred_description_hashed.'
+"""What a lowered deferred capability's catalog block id starts with when it holds a hash of the capability's id."""
 
 
 _instruction_delta_init = InstructionDeltaPart.__init__

@@ -151,7 +151,15 @@ def _send_to_live_session(arguments: list[str]) -> None:
     )
     parser.add_argument('target', help='A session ID prefix, as `pax sessions` lists it, or its conversation ID')
     parser.add_argument('text', help='The message; - reads it from stdin')
-    parser.add_argument('--steer', action='store_true', help='Deliver it to a running turn at its next model request')
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument(
+        '--steer', action='store_true', help='Deliver it to a running turn at its next model request (the default)'
+    )
+    timing.add_argument(
+        '--when-idle',
+        action='store_true',
+        help='Deliver it only when the running turn would end, not at its next request',
+    )
     parser.add_argument(
         '--as',
         dest='sender',
@@ -166,7 +174,7 @@ def _send_to_live_session(arguments: list[str]) -> None:
 
     async def send() -> str:
         socket, target = await _live_target(args.target)
-        frame = SendRequest(session=target, text=text, sender=args.sender, steer=args.steer)
+        frame = SendRequest(session=target, text=text, sender=args.sender, steer=not args.when_idle)
         reply = await request(socket, frame)
         return reply.delivered if reply.waiting_for is None else f'{reply.delivered}, waiting for {reply.waiting_for}'
 
@@ -208,7 +216,7 @@ def _days(value: str) -> int:
 
 
 def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
-    """`pax sessions compact`: store each message of step checkpoints saved before Pax 0.58 once, as newer ones are.
+    """`pax sessions compact`: store the repeated parts of step checkpoints saved before Pax 0.81 once, as newer ones do.
 
     The sessions are the ones beside the `settings` database, where Pax opens them.
     """
@@ -220,7 +228,7 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
 
     parser = argparse.ArgumentParser(
         prog='pax sessions compact',
-        description='Shrink the step checkpoints Pax saved in sessions.db before 0.58. Sessions keep running meanwhile.',
+        description='Shrink the step checkpoints Pax saved in sessions.db before 0.81. Sessions keep running meanwhile.',
     )
     parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
     database = SettingsStore(parser.parse_args(arguments).database).path.with_name('sessions.db')
@@ -232,10 +240,10 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
             raise
         raise SystemExit(f'{database} stayed locked by another Pax; run it again to compact the rest.') from exc
     if not compacted:
-        print('No step checkpoints to compact.')
+        print('Nothing to compact.')
         return
     print(
-        f'Step checkpoints compacted: {compacted}. To return the freed space to the disk, close every Pax '
+        f'Stored checkpoints and messages compacted: {compacted}. To return the freed space to the disk, close every Pax '
         f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}."
     )
 
