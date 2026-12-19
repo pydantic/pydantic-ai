@@ -350,12 +350,11 @@ async def test_background_logs_warnings_and_hooks_go_to_pax_log_not_stderr(
             store=SettingsStore(tmp_path / 'config.db'),
         )
         assert capsys.readouterr().err == ''
-
-    assert warnings.showwarning is before_warning
-    assert sys.unraisablehook is before_unraisable
-    assert threading.excepthook is before_thread
-    assert logging.lastResort is before_last_resort
-    assert pydantic_ai.BANNER_ENABLED is before_banner
+        assert warnings.showwarning is before_warning
+        assert sys.unraisablehook is before_unraisable
+        assert threading.excepthook is before_thread
+        assert logging.lastResort is before_last_resort
+        assert pydantic_ai.BANNER_ENABLED is before_banner
 
     log = (tmp_path / 'pax.log').read_text(encoding='utf-8')
     assert 'WARNING pydantic_ai_harness.tool_output_limits._store: ToolOutputLimits could not spill a result:' in log
@@ -376,7 +375,10 @@ async def test_background_logs_warnings_and_hooks_go_to_pax_log_not_stderr(
 def test_non_propagating_logger_with_no_handlers_goes_to_pax_log(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A logger with `propagate=False` and no handlers (such as OTel's `.propagate.false`) hits `lastResort`."""
+    """A logger with `propagate=False` and no handlers (such as OTel's `.propagate.false`) hits `lastResort`.
+
+    Local logging with no provider request, so not a VCR test.
+    """
     isolated = logging.getLogger('pax_test.isolated_no_propagate')
     before = (isolated.propagate, list(isolated.handlers))
     isolated.propagate = False
@@ -404,7 +406,10 @@ class _UnraisableArgs:
 def test_runtime_log_respects_disabled_last_resort_explicit_warning_file_and_nesting_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cover edge paths: `lastResort=None`, explicit warning `file`, `None` hook metadata, and reversed nesting."""
+    """Cover edge paths: `lastResort=None`, explicit warning `file`, `None` hook metadata, and reversed nesting.
+
+    Local logging with no provider request, so not a VCR test.
+    """
     explicit_file = io.StringIO()
     forwarded: list[tuple[Warning | str, type[Warning], str, int, object, str | None]] = []
 
