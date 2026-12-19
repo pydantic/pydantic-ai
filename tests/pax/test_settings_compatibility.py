@@ -1126,6 +1126,9 @@ def test_saved_cdp_browser_and_playwright_browser_follow_the_browser_name(tmp_pa
     assert upgraded.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
     validated = CDPBrowserSettings.model_validate(upgraded.settings)
     assert (validated.headless, validated.chrome_sandbox, validated.allowed_domains) == (False, False, ['example.com'])
+    # Non-dict inputs pass through the before-validator and fail standard model validation.
+    with pytest.raises(ValidationError):
+        CDPBrowserSettings.model_validate('not-a-dict')
 
 
 def test_database_without_requirement_tags_loads_unchanged(tmp_path: Path) -> None:
