@@ -789,7 +789,7 @@ def _validate_selection(
 async def skill_source(workspace: Workspace, skill_file: str) -> WorkspaceSource:
     """The source of the skill whose `SKILL.md` is `skill_file`, with its directory counted as part of `workspace`.
 
-    `authority_of` puts a path outside the working directory at `'none'` unless a `path_authority` entry covers it,
+    `authority_of` puts a path outside the working directory at `'none'` unless an `authority` mapping entry covers it,
     but a library is configured by the operator, and a skill directory in it may link elsewhere, such as to skills
     shared between projects. Naming the skill's directory at `'operator'` in a wrapper gives it the level of the entry
     covering it, if any, and otherwise the workspace's own; its link target gets no more than the link's location.
@@ -799,5 +799,5 @@ async def skill_source(workspace: Workspace, skill_file: str) -> WorkspaceSource
     usually carries the skill's name, which the user wrote.
     """
     directory = workspace.paths.dirname(await workspace.resolve(skill_file))
-    view = AuthorityWorkspace(workspace, authority='operator', path_authority={directory: 'operator'})
+    view = AuthorityWorkspace(workspace, authority={directory: 'operator'})
     return await WorkspaceSource.from_workspace(view, skill_file, label='SKILL.md')

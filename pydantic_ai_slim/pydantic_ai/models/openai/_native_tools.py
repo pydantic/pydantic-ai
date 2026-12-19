@@ -13,6 +13,7 @@ from pydantic_core import to_json
 
 from ..._utils import is_str_dict
 from ...exceptions import UserError
+from ...images._media_type import image_media_type_from_bytes
 from ...messages import BinaryImage, FilePart, ModelResponse, NativeToolCallPart, NativeToolReturnPart
 from ...native_tools import (
     CodeExecutionTool,
@@ -321,6 +322,17 @@ def map_file_search_tool_call(
     )
 
 
+def image_generation_media_type(output_format: str | None, image_data: bytes) -> str:
+    """Media type of a generated image: the reported `output_format`, else the one sniffed from the bytes.
+
+    The API may omit `output_format` or send `null`. Bytes that match no known signature fall back to
+    `image/png` rather than raising: an unrecognized image is still usable as bytes, so it is not an error.
+    """
+    if output_format:
+        return f'image/{output_format}'
+    return image_media_type_from_bytes(image_data) or 'image/png'
+
+
 def map_image_generation_tool_call(
     item: responses.response_output_item.ImageGenerationCall, provider_name: str
 ) -> tuple[NativeToolCallPart, NativeToolReturnPart, FilePart | None]:
@@ -338,14 +350,14 @@ def map_image_generation_tool_call(
         result['size'] = size
     if revised_prompt := getattr(item, 'revised_prompt', None):
         result['revised_prompt'] = revised_prompt
-    output_format = getattr(item, 'output_format', 'png')
 
     file_part: FilePart | None = None
     if item.result:
+        image_data = base64.b64decode(item.result)
         file_part = FilePart(
             content=BinaryImage(
-                data=base64.b64decode(item.result),
-                media_type=f'image/{output_format}',
+                data=image_data,
+                media_type=image_generation_media_type(item.output_format, image_data),
             ),
             id=item.id,
         )

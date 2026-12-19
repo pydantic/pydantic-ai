@@ -3,11 +3,11 @@ from __future__ import annotations
 import warnings
 from abc import ABC
 from collections import Counter
-from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Generator, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime
 from itertools import chain
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, Self, TypeAlias, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, Self, TypeAlias, cast, get_args
 
 from pydantic import ValidationError
 from typing_extensions import TypedDict, deprecated
@@ -364,7 +364,8 @@ class _CapabilityAuthority:
     capability at `'operator'`.
 
     For a workspace capability, such as [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], it's also the
-    default authority of the workspace's files. A file another capability reads through a workspace carries the
+    default authority of the workspace's files. It can map paths to levels there, and then what the capability
+    enqueues itself gets the working directory's level, `'.'`. A file another capability reads through a workspace carries the
     workspace's authority for that file, capped again by the reader's own `authority`.
     """
 
@@ -889,9 +890,21 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         enqueues a capability part. That lowers its instructions and the tool definitions from its `get_toolset`
         too, as for `'none'`.
         """
-        authority: Authority = self.authority if self.authority in _AUTHORITIES else 'none'
+        # A subclass can declare `authority` as a mapping of paths to levels, which the base's type doesn't say.
+        own = cast('Authority | Mapping[str, Authority]', self.authority)
+        if isinstance(own, Mapping):
+            # Only a workspace capability's `authority` maps paths to levels: what it enqueues itself gets the working
+            # directory's, `'.'`, which is `'operator'` when left out. Another capability's mapping means something
+            # else, so it carries no authority.
+            own = own.get('.', 'operator') if self._supplies_workspace else 'none'
+        authority: Authority = own if own in _AUTHORITIES else 'none'
         ceiling = self._authority_ceiling
         return authority if ceiling is None else _lower_authority(authority, ceiling)
+
+    @property
+    def _supplies_workspace(self) -> bool:
+        """Whether this capability supplies a workspace, by overriding `get_workspace`."""
+        return type(self).get_workspace is not AbstractCapability.get_workspace
 
     def _lowered_instruction_sources(
         self, *, wrappers_relay: bool = True
