@@ -1277,16 +1277,15 @@ class _ActedOn:
 
 
 def _says_the_same_acted_on(new: _ActedOn, old: _ActedOn) -> bool:
-    """Whether `new` holds the acted-on entries `old` did, on the same call: `True` is only `True`, as its readers have it.
+    """Whether `new` holds no acted-on entry `old` didn't hold, on the same call: `True` is only `True`, as its readers have it.
 
-    Without such entries on either, the call doesn't matter: the rest of the return is tool output.
+    Removing an entry only lowers what the return claims, so it isn't a change. Without such entries, the call
+    doesn't matter: the rest of the return is tool output.
     """
-    if not new.entries and not old.entries:
+    if not new.entries:
         return True
-    return (
-        (new.tool_call_id, new.tool_name) == (old.tool_call_id, old.tool_name)
-        and new.entries.keys() == old.entries.keys()
-        and all(says_the_same(value, old.entries[path]) for path, value in new.entries.items())
+    return (new.tool_call_id, new.tool_name) == (old.tool_call_id, old.tool_name) and all(
+        path in old.entries and says_the_same(value, old.entries[path]) for path, value in new.entries.items()
     )
 
 

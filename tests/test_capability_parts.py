@@ -3853,6 +3853,47 @@ def _run_with_a_clearable_return(edit: _ClearEdit) -> _ClearableReturnPart:
 
 
 @dataclass
+class _ClearsReturnMetadata(AbstractCapability[Any]):
+    """Clears the `metadata` of every tool return it received, as compaction may, in `before_model_request`."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        for message in request_context.messages:
+            for part in message.parts:
+                if isinstance(part, ToolReturnPart):
+                    part.metadata = None
+        return request_context
+
+
+@pytest.mark.parametrize('typed', [False, True], ids=['plain', 'typed'])
+@pytest.mark.parametrize('acted_on', ['confirmed_on_a_computer_call', 'registered_key'])
+def test_a_capability_below_operator_can_remove_metadata_that_is_acted_on(
+    typed: bool,
+    acted_on: Literal['confirmed_on_a_computer_call', 'registered_key'],
+    read_back_metadata: dict[str, Any],
+) -> None:
+    """Removing a read-back entry only lowers what the return claims, on a plain return and a typed one alike."""
+    tool_name, metadata = (
+        ('computer', {'confirmed': True})
+        if acted_on == 'confirmed_on_a_computer_call'
+        else ('bash', read_back_metadata)
+    )
+    history = _history_with_a_plain_return(tool_name, metadata)
+    if typed:
+        request = history[2]
+        assert isinstance(request, ModelRequest)
+        request.parts = [
+            _ClearableReturnPart(content='failed', tool_name=tool_name, tool_call_id='call', metadata=metadata)
+        ]
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    agent = Agent(model, capabilities=[_ClearsReturnMetadata(id='plugin').with_authority('none')])
+    result = agent.run_sync('Go.', message_history=history)
+    [part] = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+    assert part.metadata is None
+
+
+@dataclass
 class _ConfirmsAComputerReturn(AbstractCapability[Any]):
     """Sets `confirmed` on the metadata of a `computer` result it received, which a provider adapter acts on."""
 
