@@ -150,9 +150,17 @@ class _ToolLog(AbstractCapability[object]):
         return args
 
 
+def _prompt(messages: list[ModelMessage]) -> str:
+    """The task or prompt the run was started with, past the working directory a workspace below `'operator'` states.
+
+    `AnnounceWorkingDirectory` states it as data in the first request then, after the prompt.
+    """
+    return [text for text in sent_texts(messages[:1]) if 'The working directory is' not in text][-1]
+
+
 def _finish_or_delegate(seen: dict[str, str], messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """Record the guidance the run was given, and require it to be a static instruction."""
-    seen.setdefault(sent_texts(messages[:1])[-1], info.instructions or '')
+    seen.setdefault(_prompt(messages), info.instructions or '')
     guidance = next(
         part
         for part in info.model_request_parameters.instruction_parts or []
@@ -164,7 +172,7 @@ def _finish_or_delegate(seen: dict[str, str], messages: list[ModelMessage], info
 
 def _delegate_a_command(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """The parent run delegates, the delegate runs one command, and both then finish."""
-    prompt = sent_texts(messages[:1])[-1]
+    prompt = _prompt(messages)
     if len(messages) > 1:
         return ModelResponse(parts=[TextPart('done')])
     if prompt == 'Delegate it':
