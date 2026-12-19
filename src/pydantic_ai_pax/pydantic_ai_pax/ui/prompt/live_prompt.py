@@ -521,10 +521,18 @@ class LivePrompt:
                 self.feed(key, data)
         self.paint()
 
-    def _interrupts_turn(self) -> bool:
-        """Whether Ctrl+C or Esc now cancels the running turn, with no edit or open overlay to take the key first."""
+    def _closes_on_escape(self) -> bool:
+        """Whether history search or shown suggestions take the next Esc before the turn does."""
+        return self.buffer.search is not None or bool(self._completions)
+
+    def _interrupts_turn(self, key: str) -> bool:
+        """Whether `key` (Ctrl+C or Esc) now cancels the running turn, with no edit or open overlay to take it first.
+
+        History search and shown suggestions take only Esc; Ctrl+C cancels the turn behind them.
+        """
         return (
             self.interrupts.active
+            and not (key == 'escape' and self._closes_on_escape())
             and self._editing is None
             and self.calibration.test is None
             and not self.queue_panel.open
@@ -537,7 +545,7 @@ class LivePrompt:
         if (
             self._pasted_keys is None
             or key in TRANSCRIPT_KEYS
-            or (key in ('ctrl-c', 'escape') and self._interrupts_turn())
+            or (key in ('ctrl-c', 'escape') and self._interrupts_turn(key))
         ):
             return False
         self._pasted_keys.append((key, data))
@@ -749,16 +757,19 @@ class LivePrompt:
         return 'Showing command output.' if self.output.toggle_details() else 'Hiding command output.'
 
     def escape(self) -> None:
-        """Stop editing a queued prompt, then cancel or dismiss; only consecutive idle presses request a rewind."""
+        """Stop editing a queued prompt or close search or suggestions, then cancel; consecutive idle presses rewind."""
         previous, self._last_escape = self._last_escape, None
         if self._editing is not None:
             self.stop_editing()
-        elif self.interrupts.active:
-            cancelled = self.interrupts.cancel(exit_on_repeat=False)
-            telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)
         elif self.buffer.search is not None:
             self.search('escape')
-        elif self._completions or self._completion_pending:
+        elif self._completions:
+            self.dismiss_completions()
+        elif self.interrupts.active:
+            # A lookup that has shown nothing yet does not take Esc from the turn.
+            cancelled = self.interrupts.cancel(exit_on_repeat=False)
+            telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)
+        elif self._completion_pending:
             self.dismiss_completions()
         elif not self._submissions:
             now = self.clock()
@@ -1242,17 +1253,19 @@ class LivePrompt:
             keys = self.working_keys()
             candidates = [[elapsed, *keys], keys, [stop_editing]]
         else:
-            # Esc, unlike Ctrl+C, never counts toward the double press that quits.
-            candidates = [[elapsed, interrupt]]
+            # Esc closes the search or suggestions first, so the Esc hint waits until they close. Esc, unlike
+            # Ctrl+C, never counts toward the double press that quits.
+            esc = [] if self._closes_on_escape() else [interrupt]
+            candidates = [[elapsed, *esc]]
             # Queue and steer hints only matter once there is something to send.
             if keys := self.working_keys():
-                candidates = [[elapsed, interrupt, *keys], [elapsed, *keys], keys]
-                if self.queued_messages and self.questions.menu is None:
+                candidates = [[elapsed, *esc, *keys], [elapsed, *keys], keys]
+                # History search takes Ctrl+N as a search key, so the steer hint shows only outside it.
+                if self.queued_messages and self.questions.menu is None and self.buffer.search is None:
                     # Ctrl+N is the first hint to give way when the row is full.
-                    candidates.insert(
-                        0, [elapsed, interrupt, *keys, controls.hint('steer-next').render(separator=' to ')]
-                    )
-            candidates.append([interrupt])
+                    candidates.insert(0, [elapsed, *esc, *keys, controls.hint('steer-next').render(separator=' to ')])
+            if esc:
+                candidates.append(esc)
         title = truncate(head + glyph, width)
         for parts in candidates:
             candidate = f'{head}{glyph} {" · ".join(parts)} '
