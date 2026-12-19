@@ -274,6 +274,8 @@ class ToolArgsTrace:
 
         Validation gave no arguments to compare, so only the raw comparison applies.
         """
+        if not self._validation_hooks:
+            return call.args_as_json_str()
         model = _raw_snapshot(call.args)
         raw_diff = self._raw_diff(model)
         if raw_diff is None:
@@ -284,10 +286,12 @@ class ToolArgsTrace:
 
     def masked_arguments(self, call: ToolCallPart) -> str:
         """The model's arguments as JSON, with `'[REDACTED]'` for each value a hook changed or removed."""
-        model = _raw_snapshot(call.args)
-        raw_diff = self._raw_diff(model)
         left = self._left if self._handed_over or self._live is None else _snapshot(self._live)
         validated_diff = _CHANGED if self._baseline is None or left is None else _diff(self._baseline, left)
+        if not self._validation_hooks and validated_diff is None:
+            return call.args_as_json_str()
+        model = _raw_snapshot(call.args)
+        raw_diff = self._raw_diff(model)
         if raw_diff is None and validated_diff is None:
             return call.args_as_json_str()
         if isinstance(model, _Changed):
