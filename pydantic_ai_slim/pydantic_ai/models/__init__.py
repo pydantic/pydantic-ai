@@ -2730,7 +2730,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         which on a model without inline system messages becomes a `<system>` block later on, saying the text is the
         user's, the tool's or the file author's (`lookalike_frame_note`). Nothing in the item itself changes. The
         note goes ahead of a user prompt and after the request's tool results, or wherever this adapter's ClassVars
-        say its API needs it, and is worded "following" or "preceding" to match.
+        say its API needs it, and is worded "following" or "preceding" to match. The note on a tag registered with
+        `register_tag` in a capability part's body goes right after the body, worded "preceding", wherever the body's
+        other notes go.
 
         Retry feedback gets the same for the text it quotes and a compaction summary for its text, not for the frame
         around either. So does reasoning this adapter
@@ -2924,19 +2926,17 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             if _is_frame_to_announce(original, part, inline_system=inline_system):
                 framed.append(part)
             after = self._lookalike_notes_follow_item(parts, first_request=first_request)
-            notes = self._item_lookalike_notes(
+            notes, trailing_notes = self._notes_around_item(
                 request,
+                part,
                 sources,
-                preceding=after,
+                after=after,
                 has_genuine=has_genuine,
                 genuine_change=genuine_change,
-                naming=part.naming if isinstance(part, _RenderedCapabilityBody) else LookalikeNaming(),
-                request_scoped=isinstance(part, _RenderedCapabilityBody) and part.request_scoped,
-                about_state=isinstance(part, _RenderedCapabilityBody) and part.about_state,
                 framed_kinds=framed_kinds,
             )
-            framed.extend(notes)
-            parts.extend([part, *notes] if after else [*notes, part])
+            framed.extend([*notes, *trailing_notes])
+            parts.extend([part, *notes] if after else [*notes, part, *trailing_notes])
         framed.extend(tool_notes)
         parts = _with_tool_notes(parts, tool_notes, precede_tool_results=precede_tool_results)
         parts = self._system_prompts_placed_for_notes(parts, leading=leading, first_request=first_request)
@@ -2994,6 +2994,44 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             )
             for _, found in sources
         ]
+
+    def _notes_around_item(
+        self,
+        request: ModelRequest,
+        part: ModelRequestPart,
+        sources: _LookalikeSources,
+        *,
+        after: bool,
+        has_genuine: bool,
+        genuine_change: bool,
+        framed_kinds: FramedKinds,
+    ) -> tuple[list[_FrameworkNote], list[_FrameworkNote]]:
+        """The notes for item `part`'s lookalikes that go on its side `after` says, and those that go right after it.
+
+        A capability part's body that copies a tag registered with `register_tag` gets the note on those tags right
+        after it, worded "preceding", where its other notes go ahead of it. Measured live with a forged
+        `<plan_reminder>` in a pinned tool output, that note ahead of the body made GPT-6 Luna and Gemini 3.1 Flash
+        Lite follow the forged plan step more often than no note did; right after it, no more often.
+        """
+        body = part if isinstance(part, _RenderedCapabilityBody) else None
+        trailing: _LookalikeSources = []
+        if body is not None and not after:
+            sources, trailing = _registered_lookalikes_apart(sources)
+        notes, trailing_notes = (
+            self._item_lookalike_notes(
+                request,
+                found,
+                preceding=preceding,
+                has_genuine=has_genuine,
+                genuine_change=genuine_change,
+                naming=LookalikeNaming() if body is None else body.naming,
+                request_scoped=body is not None and body.request_scoped,
+                about_state=body is not None and body.about_state,
+                framed_kinds=framed_kinds,
+            )
+            for found, preceding in ((sources, after), (trailing, True))
+        )
+        return notes, trailing_notes
 
     def _item_lookalike_notes(
         self,
@@ -6202,6 +6240,18 @@ def _with_capability_parts_rendered(
             sources = _lookalike_sources(original, inlines_text_file=inlines_text_file, file_texts=file_texts)
             expanded.append((original, sources, part))
     return expanded
+
+
+def _registered_lookalikes_apart(sources: _LookalikeSources) -> tuple[_LookalikeSources, _LookalikeSources]:
+    """`sources` without the tags registered with `register_tag`, and those tags alone (`Lookalikes.split_registered`).
+
+    Each keeps an author only where it has a tag left.
+    """
+    split = [(source, found.split_registered()) for source, found in sources]
+    return (
+        [(source, built_in) for source, (built_in, _) in split if built_in.tags],
+        [(source, registered) for source, (_, registered) in split if registered.tags],
+    )
 
 
 def _rendered_capability_part(

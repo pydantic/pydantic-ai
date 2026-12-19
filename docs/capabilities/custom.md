@@ -525,7 +525,7 @@ A downgraded instruction part with `scope='request'` still applies to its own re
 
 A capability's `authority` is the most its content can carry. For a workspace capability, such as [`LocalWorkspace(authority=...)`](../workspace-custom.md#workspace-authority), it's also the default authority of the workspace's files. A file another capability reads through a workspace carries the workspace's level for that file, capped again by the reader's own `authority`.
 
-Text in a part's content that looks like a framework frame, such as its own `<pyai:data>` frame, or that opens or closes a tag registered with `register_tag` (except in Pydantic AI Harness's background tool results, which hold a tool's own registered frames), gets a note in the application's voice naming who wrote it: the tool, the model, the file's author or the user, by the part's source. Text from an `OperatorSource` is the application's own and gets none.
+Text in a part's content that looks like a framework frame, such as its own `<pyai:data>` frame, or that opens or closes a tag registered with `register_tag` (except in Pydantic AI Harness's background tool results, which hold a tool's own registered frames), gets a note in the application's voice naming who wrote it: the tool, the model, the file's author or the user, by the part's source. The note on a registered tag goes right after the content, and the others ahead of it. Text from an `OperatorSource` is the application's own and gets none.
 
 ### Instructions below operator authority {#lowered-instructions}
 

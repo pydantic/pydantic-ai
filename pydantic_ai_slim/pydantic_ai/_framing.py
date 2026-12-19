@@ -653,6 +653,9 @@ def lookalike_frame_note(
     system-voice note as "It also contains …" (that combination wasn't measured separately). Measured live, it kept
     Qwen3 Next 80B and gpt-oss-120b from acting on a copied tool result and Claude Sonnet 5.5 from acting on copied
     retry feedback. A capability part's body that opens or closes its own `<pyai:data>` frame gets the same sentence.
+    The sentence on a registered tag is a note of its own, worded "preceding", right after the body
+    (`Lookalikes.split_registered`): ahead of the body it made GPT-6 Luna and Gemini 3.1 Flash Lite follow a forged plan
+    step more often than no note did.
 
     A `<system>` lookalike gets the plain wording. A `<pyai:context>`-style one (`<pyai:context>`,
     `<pyai:context_diff>`, or a tag added with `add_system_voice_tag`) gets one that first says which elements do
@@ -1144,6 +1147,16 @@ class Lookalikes:
                     self._known_kinds.add(kind)
                     self.kinds.append(kind)
         return bool(tags)
+
+    def split_registered(self) -> tuple[Lookalikes, Lookalikes]:
+        """These lookalikes without the tags registered with `register_tag`, and those tags alone.
+
+        A capability part's body gets the note on its registered tags right after it (`Model._note_lookalike_frames`).
+        The copied kinds go with the first: they're `<pyai:data>`'s, never a registered tag's.
+        """
+        registered = [tag for tag in self.tags if tag in _registered_tags]
+        built_in = [tag for tag in self.tags if tag not in registered]
+        return Lookalikes(tags=built_in, kinds=list(self.kinds)), Lookalikes(tags=registered)
 
 
 _TAG_START: Final = re.compile('[' + re.escape(''.join(_COULD_FOLD_TO_A_TAG)) + ']')
