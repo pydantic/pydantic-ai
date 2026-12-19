@@ -322,6 +322,16 @@ def map_file_search_tool_call(
     )
 
 
+def image_generation_media_type(output_format: str | None, image_data: bytes) -> str:
+    """Media type of a generated image: the reported `output_format`, else the one sniffed from the bytes.
+
+    `output_format` is optional and nullable in the API, so `getattr(item, 'output_format', 'png')` still returns `None`.
+    """
+    if output_format:
+        return f'image/{output_format}'
+    return image_media_type_from_bytes(image_data) or 'image/png'
+
+
 def map_image_generation_tool_call(
     item: responses.response_output_item.ImageGenerationCall, provider_name: str
 ) -> tuple[NativeToolCallPart, NativeToolReturnPart, FilePart | None]:
@@ -343,13 +353,11 @@ def map_image_generation_tool_call(
     file_part: FilePart | None = None
     if item.result:
         image_data = base64.b64decode(item.result)
-        # `output_format` is optional and nullable in the API, so `getattr(item, 'output_format', 'png')` still returns `None`.
-        if output_format := getattr(item, 'output_format', None):
-            media_type = f'image/{output_format}'
-        else:
-            media_type = image_media_type_from_bytes(image_data) or 'image/png'
         file_part = FilePart(
-            content=BinaryImage(data=image_data, media_type=media_type),
+            content=BinaryImage(
+                data=image_data,
+                media_type=image_generation_media_type(getattr(item, 'output_format', None), image_data),
+            ),
             id=item.id,
         )
 

@@ -21609,8 +21609,8 @@ async def test_openai_responses_image_generation_output_format_missing(
 ):
     """An omitted or null `output_format` takes the media type from the returned bytes, not `image/None`.
 
-    A mock transport stands in for a cassette because every recorded response carries `output_format`
-    (https://github.com/pydantic/pydantic-ai/issues/18358). An explicit `output_format` stays as sent.
+    A mock transport stands in for a cassette because the API's recorded image generation calls all report
+    an `output_format` (https://github.com/pydantic/pydantic-ai/issues/18358). An explicit `output_format` stays as sent.
     """
     item: dict[str, Any] = {
         'id': 'ig_1',
@@ -21647,3 +21647,42 @@ async def test_openai_responses_image_generation_output_format_missing(
 
     assert image.data == image_data
     assert image.media_type == media_type
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_responses_image_generation_partial_image_output_format_null(allow_model_requests: None):
+    """A partial image whose `output_format` is null takes its media type from the bytes, not `image/None`.
+
+    A mock transport stands in for a cassette because the API's recorded partial images all report an
+    `output_format` (https://github.com/pydantic/pydantic-ai/issues/18358).
+    """
+    partial = {
+        'type': 'response.image_generation_call.partial_image',
+        'item_id': 'ig_1',
+        'output_index': 0,
+        'partial_image_b64': base64.b64encode(b'\xff\xd8\xff\xe0').decode(),
+        'partial_image_index': 0,
+        'output_format': None,
+        'sequence_number': 1,
+    }
+    completed = {**_failed_response_json(None), 'status': 'completed'}
+    content = _sse(_CREATED_EVENT, partial, {'type': 'response.completed', 'response': completed, 'sequence_number': 2})
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=content, headers={'content-type': 'text/event-stream'})
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://api.openai.com/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        async with model.request_stream(
+            [ModelRequest(parts=[UserPromptPart(content='Draw a square')])],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+        ) as streamed:
+            async for _ in streamed:
+                pass
+
+    assert [part.content.media_type for part in streamed.get().parts if isinstance(part, FilePart)] == ['image/jpeg']
