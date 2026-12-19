@@ -1563,18 +1563,15 @@ def test_parsing_a_tool_docstring_leaves_logging_alone(caplog: LogCaptureFixture
     assert logging.root.level == root_level
 
 
-def test_tool_func_context_docstring_usage_names_real_alias() -> None:
-    # These alias docstrings live in the module source, not on runtime objects: extract them with griffe.
-    docstring = load('pydantic_ai.tools').members['ToolFuncContext'].docstring
+@pytest.mark.parametrize(
+    ('alias', 'usage'),
+    [('ToolFuncContext', 'ToolFuncContext[AgentDepsT, ToolParams]'), ('ToolFuncPlain', 'ToolFuncPlain[ToolParams]')],
+)
+def test_tool_func_alias_docstring_usage_names_real_alias(alias: str, usage: str) -> None:
+    # Not a VCR test: these alias docstrings live in the module source, not on runtime objects, so griffe reads them.
+    docstring = load('pydantic_ai.tools').members[alias].docstring
     assert docstring is not None
-    assert 'Usage `ToolFuncContext[AgentDepsT, ToolParams]`.' in docstring.value
-
-
-def test_tool_func_plain_docstring_usage_names_real_alias() -> None:
-    # Not a VCR test: the docstring lives in module source, so it is read with griffe.
-    docstring = load('pydantic_ai.tools').members['ToolFuncPlain'].docstring
-    assert docstring is not None
-    assert 'Usage `ToolFuncPlain[ToolParams]`.' in docstring.value
+    assert f'Usage `{usage}`.' in docstring.value
 
 
 async def missing_parameter_descriptions_docstring(foo: int, bar: str) -> str:  # pragma: no cover
