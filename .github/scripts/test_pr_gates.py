@@ -3290,6 +3290,8 @@ def cooldown_github(
             '[tool.uv.pip]\nexclude-newer = 0.0\n',
             True,
         ),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = ["7 days"]\n', True),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = { days = 7 }\n', True),
         # uv rejects these spellings and then ignores the whole `[tool.uv]` table, which lifts the cooldown.
         (pyproject('7 days'), pyproject('7 Days'), True),
         (pyproject('7 days'), pyproject(' 7 days'), True),
@@ -3360,6 +3362,8 @@ def cooldown_github(
         'global-zero-unchanged',
         'package-false-to-zero',
         'pip-false-to-zero-float',
+        'global-false-to-list',
+        'global-false-to-table',
         'global-capitalized-unit',
         'global-leading-space',
         'global-units-out-of-order',

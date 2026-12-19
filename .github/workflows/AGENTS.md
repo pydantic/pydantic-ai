@@ -314,8 +314,9 @@ window. An exemption lets a release that is hours old into the lock, and from th
     Removing or tightening an exemption does not trigger it. A bare date counts as its latest possible instant on the
     new side and its earliest on the old one, because uv reads it in the machine's time zone.
   - **A cutoff the gate cannot order.** It counts as later. That includes every spelling uv rejects (a capitalized or
-    misordered unit, a leading space, an ISO week date) and every value of a type uv rejects (a number, a list), because
-    uv then ignores the whole `[tool.uv]` table. A changed file that does not parse fails this gate only, and the job.
+    misordered unit, a leading space, an ISO week date) and every value of a type uv rejects (a number, a list, a
+    table), because uv then ignores the whole `[tool.uv]` table. A changed file that does not parse fails this gate
+    only, and the job.
   - **Where uv looks.** uv takes `uv.toml` over `pyproject.toml`, skips a `pyproject.toml` with no `[tool.uv]` and reads
     the nearest parent directory's file, so a nested project that gains a `[tool.uv]` table of its own stops
     inheriting the parent's cutoffs; the gate compares what each directory inherits. A workspace member keeps no
