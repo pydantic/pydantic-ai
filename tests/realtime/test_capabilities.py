@@ -2148,6 +2148,55 @@ async def test_loading_a_capability_reveals_its_tools() -> None:
     assert load_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['get_forecast'], tool_call_id='load')
 
 
+class _NeedsEntering(FunctionToolset[None]):
+    """A toolset that has to be entered before it lists, like an MCP server, so a session can't list it when it opens."""
+
+    async def __aenter__(self) -> Self:
+        return self
+
+
+async def _lower_to_user(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    return [replace(tool_def, description_authority='user') for tool_def in tool_defs]
+
+
+@pytest.mark.parametrize('lowered', [True, False])
+async def test_a_load_whose_tools_turn_out_below_operator_authority_is_refused(lowered: bool) -> None:
+    """Definitions lowered only once the toolset is entered can't be refused when the session opens, so the load is.
+
+    The load fails without loading the capability or sending its tools; the same toolset at operator authority loads.
+    """
+    toolset = _NeedsEntering()
+
+    @toolset.tool_plain
+    async def get_forecast(city: str) -> str:  # pragma: no cover -- not called
+        """Look up the weather forecast for a city."""
+        return f'Sunny in {city}.'
+
+    capability = Capability[None](
+        id='weather',
+        description='Weather forecasts.',
+        toolsets=[toolset.prepared(_lower_to_user) if lowered else toolset],
+        defer_loading=True,
+    )
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[capability])
+
+    async with agent.realtime(model).session() as session:
+        events = await _converse(
+            session, connection, [_call('load_capability', '{"id": "weather"}', call_id='load'), _ANSWER]
+        )
+
+    (result,) = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    if lowered:
+        assert _sent_groups(connection) == [ToolResult]
+        assert result.outcome == 'failed'
+        assert "Capability 'weather' can't be loaded in this session" in str(result.content)
+    else:
+        assert _sent_groups(connection) == [UpdateTools, ToolResult]
+        assert result.outcome == 'success'
+
+
 @pytest.mark.parametrize('shape', ['adds', 'relocates'])
 async def test_loading_a_capability_applies_its_wrapper_toolset(shape: Literal['adds', 'relocates']) -> None:
     """A deferred capability's wrapper toolset changes the session's tools once it's loaded, on a model that takes them."""
