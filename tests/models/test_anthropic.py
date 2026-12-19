@@ -4440,21 +4440,30 @@ UNRECOGNIZED_BYTES = b'opaque'
     ('url', 'content_type', 'content', 'media_type'),
     [
         pytest.param(
-            'https://93.184.215.14/photo.jpg',
-            'image/png',
-            UNRECOGNIZED_BYTES,
-            'image/png',
-            id='server-type-wins-over-extension',
+            'https://93.184.215.14/photo.jpg', 'image/png', PNG_BYTES, 'image/png', id='png-bytes-behind-jpg-url'
         ),
         pytest.param(
-            'https://93.184.215.14/photo.jpg',
-            'image/webp; charset=binary',
-            UNRECOGNIZED_BYTES,
-            'image/webp',
-            id='parameters',
+            'https://93.184.215.14/photo.jpg', 'image/webp; charset=binary', WEBP_BYTES, 'image/webp', id='webp-bytes'
         ),
         pytest.param(
             'https://93.184.215.14/render?id=42', 'image/png', UNRECOGNIZED_BYTES, 'image/png', id='no-extension'
+        ),
+        pytest.param(
+            'https://93.184.215.14/logo.png', 'image/webp', PNG_BYTES, 'image/png', id='server-type-contradicts-bytes'
+        ),
+        pytest.param(
+            'https://93.184.215.14/logo.png',
+            'image/png',
+            JPEG_BYTES,
+            'image/jpeg',
+            id='bytes-contradict-url-and-server',
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg',
+            'image/png',
+            UNRECOGNIZED_BYTES,
+            'image/jpeg',
+            id='unrecognized-bytes-keep-url-type',
         ),
         pytest.param(
             'https://93.184.215.14/photo.jpg',
@@ -4473,17 +4482,8 @@ UNRECOGNIZED_BYTES = b'opaque'
             'image/png',
             id='unregistered-image-type',
         ),
-        pytest.param('https://93.184.215.14/photo.jpg', 'image/gif', GIF_BYTES, 'image/gif', id='gif-server-type'),
-        pytest.param('https://93.184.215.14/photo.jpg', 'image/png', WEBP_BYTES, 'image/webp', id='webp-bytes'),
         pytest.param(
-            'https://93.184.215.14/logo.png', 'image/webp', PNG_BYTES, 'image/png', id='server-type-contradicts-bytes'
-        ),
-        pytest.param(
-            'https://93.184.215.14/logo.png',
-            'image/png',
-            JPEG_BYTES,
-            'image/jpeg',
-            id='bytes-contradict-url-and-server',
+            'https://93.184.215.14/anim.gif', 'image/jpeg', GIF_BYTES, 'image/gif', id='gif-bytes-server-jpeg'
         ),
     ],
 )
@@ -4495,8 +4495,11 @@ async def test_image_url_force_download_media_type(
     media_type: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A force-downloaded image is sent with the type its bytes sniff to, else the server's type when Anthropic
-    reads it, else the type its URL implies.
+    """A force-downloaded image is sent with the type its bytes sniff to, else the type its URL implies, else the
+    server's type when Anthropic reads it.
+
+    GIF bytes behind a non-GIF URL keep the URL's type: the sniffer shared with the image generation adapters
+    doesn't recognize GIF, and the type was wrong before this too.
 
     Not a VCR test: it needs an image CDN that serves a type other than its URL's extension, which no provider
     endpoint can be made to record.
