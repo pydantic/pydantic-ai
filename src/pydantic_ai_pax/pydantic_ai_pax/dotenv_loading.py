@@ -43,8 +43,12 @@ _IGNORED_BECAUSE = {
 }
 """Why each of `IGNORED_VARIABLES` is ignored, for the notice that says so."""
 
-TELEMETRY_PREFIXES = ('LOGFIRE_', 'OTEL_EXPORTER_')
-"""Prefixes of the variables that set where Pax exports telemetry, and with what token: a `.env` cannot set them."""
+TELEMETRY_PREFIXES = ('LOGFIRE_TOKEN', 'OTEL_EXPORTER_')
+"""Prefixes of the variables that set where Pax exports telemetry, and with what token: a `.env` cannot set them.
+
+`LOGFIRE_API_KEY` and the other `LOGFIRE_*` settings are not here: they reach Pax's Logfire tools and the SDK, not
+the export destination.
+"""
 
 _TELEMETRY_BECAUSE = 'a `.env` cannot pick where Pax sends telemetry'
 

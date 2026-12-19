@@ -56,7 +56,7 @@ LAUNCHER_ONLY_ENV_VARS = (
 )
 """Variables a checkout `.env` may not set for `pax acp`, matched case-insensitively."""
 
-LAUNCHER_ONLY_ENV_PREFIXES = (*TELEMETRY_PREFIXES, 'AWS_ENDPOINT_URL', 'GIT_CONFIG', 'DYLD_')
+LAUNCHER_ONLY_ENV_PREFIXES = ('LOGFIRE_', *TELEMETRY_PREFIXES, 'AWS_ENDPOINT_URL', 'GIT_CONFIG', 'DYLD_')
 """Prefixes of telemetry, endpoint, Git configuration and loader variables a checkout `.env` may not set for `pax acp`."""
 
 LAUNCHER_ONLY_ENV_SUFFIXES = ('_URL', '_API_BASE', '_ENDPOINT', '_PROXY')

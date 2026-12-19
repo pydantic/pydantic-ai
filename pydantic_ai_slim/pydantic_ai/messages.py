@@ -283,9 +283,10 @@ def _multi_modal_content_identifier(identifier: str | bytes) -> str:
 
 
 _validating_tool_args: ContextVar[bool] = ContextVar('_validating_tool_args', default=False)
-"""Whether a function tool's arguments from the model are being validated, so a `FileUrl` in them is untrusted.
+"""Whether a value the model chose is being validated, so a `FileUrl` in it is untrusted.
 
-Only the validators `function_schema` builds for a tool set it: see `_function_schema._ModelChosenValueValidator`.
+That is a function tool's or output function's arguments, or a structured output. Only the validators that
+`function_schema` and `ObjectOutputProcessor` build set it: see `_function_schema._ModelChosenValueValidator`.
 """
 
 
@@ -368,7 +369,7 @@ class FileUrl(ABC):
 
     @pydantic.model_validator(mode='after')
     def _reset_tool_arg_force_download(self) -> Self:
-        # The model chose a tool's arguments, so a file in them gets the `force_download` that
+        # The model chose these values (a tool's arguments or an output), so a file in them gets the `force_download` that
         # `sanitize_messages` gives one a client submits: other values are the application's choice only.
         if _validating_tool_args.get():
             return _sanitize_file_url(self, set(), set())
