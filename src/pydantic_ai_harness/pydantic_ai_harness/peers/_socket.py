@@ -50,6 +50,11 @@ PROTOCOL: Literal[1] = 1
 
 _ID = re.compile(r'[0-9a-f]{16}')
 
+_MAX_RECORD_BYTES = 4_096
+"""Bound on a registration file: join caps handle, workspace and title at 512 bytes in total."""
+
+_ACCEPT_RETRY_SECONDS = 0.1
+
 
 @dataclass(frozen=True, kw_only=True)
 class Hello:
@@ -166,10 +171,6 @@ def peer_uid(connection: socket.socket) -> int | None:
     return uid_value
 
 
-_MAX_RECORD_BYTES = 4_096
-"""Bound on a registration file: join caps handle, workspace and title at 512 bytes in total."""
-
-
 def read_registration(record_path: Path, directory: Path) -> tuple[Record, int, int] | None:
     """A private record, with its inode and its private socket's inode; a record with no socket is removed."""
     try:
@@ -206,7 +207,7 @@ async def probe_record(record_path: Path, directory: Path, ping: Ping) -> HelloR
     """The reply of the live member a record registers, removing a stale record and its socket.
 
     A record is stale when its socket refuses connections or is gone. A record whose socket answers as another
-    instance belongs to a reused PID: only the record is removed. A record or socket that is not private to this
+    instance belongs to a reused PID: its record and handle claim are removed, and the socket stays. A record or socket that is not private to this
     user is skipped and left in place.
     """
     registration = await run_sync(read_registration, record_path, directory)
@@ -228,13 +229,6 @@ async def probe_record(record_path: Path, directory: Path, ping: Ping) -> HelloR
         await run_sync(unlink_if_unchanged, claim_path(directory, record.handle), record_inode)
         return None
     return reply
-
-
-async def live_sender(directory: Path, sender_id: str, ping: Ping) -> HelloReply | None:
-    """The live member a registration names, verified by its socket answering as the registered instance."""
-    if not _ID.fullmatch(sender_id):
-        return None
-    return await probe_record(directory / f'{sender_id}.json', directory, ping)
 
 
 def secure_socket(path: Path) -> int:
@@ -271,9 +265,6 @@ def remove_member(directory: Path, record: Record, claim_path: Path, inode: int,
         leftover.unlink(missing_ok=True)
 
 
-_ACCEPT_RETRY_SECONDS = 0.1
-
-
 @dataclass(kw_only=True)
 class _Member:
     """One joined peer: what it serves, and where."""
@@ -298,10 +289,6 @@ class _Member:
                         await sleep(_ACCEPT_RETRY_SECONDS)
                     else:
                         connections.start_soon(self.serve, stream)
-
-    def close(self) -> None:
-        self.closed = True
-        self.accepting.cancel()
 
     def info(self) -> PeerInfo:
         return PeerInfo(
@@ -338,7 +325,11 @@ class _Member:
         if not isinstance(frame, Send):
             return Error(error='unsupported', message='Unsupported request.')
         message = frame.message
-        sender = await live_sender(self.directory, message.sender.id, self.transport.ping)
+        sender = (
+            await probe_record(self.directory / f'{message.sender.id}.json', self.directory, self.transport.ping)
+            if _ID.fullmatch(message.sender.id)
+            else None
+        )
         reason = (
             'not a recipient'
             if message.recipient != self.record.id or self.closed
@@ -460,7 +451,7 @@ class _Transport:
                 return await self.exchange(path, frame)
             except TRANSPORT_ERRORS as exc:
                 failure = exc
-        raise LookupError(f'Peer at {path.name} is not reachable.') from failure
+        raise LookupError(f'Peer at {path.name!r} is not reachable.') from failure
 
     async def register(self, record: Record, claim: Path) -> int:
         """Publish `record` under its handle's claim; the inode of the record file."""
@@ -490,6 +481,13 @@ class LocalSocketPeerNetwork:
     """
 
     def __init__(self, directory: Path, *, max_message_bytes: int = MAX_MESSAGE_BYTES, timeout: float = 0.5) -> None:
+        """Group the peers that share `directory`; every peer of a group passes the same limits.
+
+        Args:
+            directory: Absolute path of the group's directory, created when missing.
+            max_message_bytes: Longest message text, in UTF-8 bytes, a peer sends or accepts.
+            timeout: Seconds a peer waits for each step of one request before treating the other side as unreachable.
+        """
         if max_message_bytes < 1 or timeout <= 0:
             raise UserError('Socket network limits must be positive.')
         # A text of control characters escapes to six bytes each; the rest covers the frame around it.
@@ -502,14 +500,17 @@ class LocalSocketPeerNetwork:
 
     @property
     def directory(self) -> Path:
+        """The group's directory."""
         return self._transport.directory
 
     @property
     def max_message_bytes(self) -> int:
+        """Longest message text, in UTF-8 bytes, a peer of this group sends or accepts."""
         return self._transport.max_message_bytes
 
     @property
     def timeout(self) -> float:
+        """Seconds a peer waits for each step of one request before treating the other side as unreachable."""
         return self._transport.timeout
 
     @asynccontextmanager
@@ -560,7 +561,8 @@ class LocalSocketPeerNetwork:
                         inode = await transport.register(record, claim)
                         yield _Connection(member=member)
                     finally:
-                        member.close()
+                        member.closed = True
+                        member.accepting.cancel()
             except BaseExceptionGroup as group:
                 if len(group.exceptions) != 1:
                     raise

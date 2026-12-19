@@ -15,6 +15,7 @@ import stat
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -139,7 +140,6 @@ def send_frame(message: PeerMessage) -> bytes:
 
 
 def peer_message(recipient: str, sender_id: str, *, text: str = 'hi', handle: str = 'alice') -> PeerMessage:
-    from datetime import UTC, datetime
 
     return PeerMessage(
         id='m1',
@@ -766,7 +766,8 @@ class TestServer:
 
             def getpeereid(descriptor: int, uid: object, gid: object) -> int:
                 if succeeds:
-                    uid._obj.value = os.geteuid()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # `byref` wraps the `c_uint` it points at
+                    # `byref` wraps the `c_uint` it points at.
+                    uid._obj.value = os.geteuid()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
                 return 0 if succeeds else -1
 
             monkeypatch.setattr('pydantic_ai_harness.peers._socket.sys.platform', 'darwin')

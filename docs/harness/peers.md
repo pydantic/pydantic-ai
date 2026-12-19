@@ -85,7 +85,7 @@ alice = Agent('{{ anthropic:large }}', capabilities=[Peers(connection, inbox=inb
 
 ### Across processes on one machine
 
-`LocalSocketPeerNetwork` connects agents that run as separate processes of one user on one machine. Each process calls `join()` and keeps the block open while the peer is reachable; pass the connection and the same inbox to `Peers`. The group is a directory the host chooses, and every process of the group passes the same one.
+[LocalSocketPeerNetwork][pydantic_ai_harness.peers.LocalSocketPeerNetwork] connects agents that run as separate processes of one user on one machine. Each process calls `join()` and keeps the block open while the peer is reachable; pass the connection and the same inbox to [Peers][pydantic_ai_harness.peers.Peers]. The group is a directory the host chooses, and every process of the group passes the same one.
 
 ```python
 import asyncio
