@@ -1571,6 +1571,7 @@ def test_tool_func_context_docstring_usage_names_real_alias() -> None:
 
 
 def test_tool_func_plain_docstring_usage_names_real_alias() -> None:
+    # Not a VCR test: the docstring lives in module source, so it is read with griffe.
     docstring = load('pydantic_ai.tools').members['ToolFuncPlain'].docstring
     assert docstring is not None
     assert 'Usage `ToolFuncPlain[ToolParams]`.' in docstring.value
