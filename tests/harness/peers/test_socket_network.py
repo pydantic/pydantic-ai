@@ -14,7 +14,7 @@ import socket
 import stat
 import sys
 import threading
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -165,6 +165,58 @@ def peer_message(recipient: str, sender_id: str, *, text: str = 'hi', handle: st
 async def only_peer(connection: PeerConnection) -> str:
     (peer,) = await connection.peers()
     return peer.id
+
+
+class Owners:
+    """The inodes reported as owned by another user, so a test can play one without a second account."""
+
+    def __init__(self) -> None:
+        self.users: dict[tuple[int, int], int] = {}
+
+    def own(self, info: os.stat_result, uid: int) -> None:
+        self.users[info.st_dev, info.st_ino] = uid
+
+    def report(self, info: os.stat_result) -> os.stat_result:
+        uid = self.users.get((info.st_dev, info.st_ino), info.st_uid)
+        return os.stat_result((info.st_mode, *info[1:4], uid, *info[5:]))
+
+
+def report_owners(monkeypatch: pytest.MonkeyPatch) -> Owners:
+    owners = Owners()
+    real_stat, real_fstat = os.stat, os.fstat
+
+    def stat(path: str | Path, *, dir_fd: int | None = None, follow_symlinks: bool = True) -> os.stat_result:
+        return owners.report(real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks))
+
+    def fstat(fd: int) -> os.stat_result:
+        return owners.report(real_fstat(fd))
+
+    monkeypatch.setattr(os, 'stat', stat)
+    monkeypatch.setattr(os, 'fstat', fstat)
+    return owners
+
+
+def shared_directory(group: Path, owners: Owners) -> Path:
+    """A world-writable sticky directory reported as root's, like `/tmp`."""
+    shared = group / 'shared'
+    shared.mkdir()
+    shared.chmod(0o1777)
+    owners.own(shared.stat(), 0)
+    return shared
+
+
+def before_mkdir(monkeypatch: pytest.MonkeyPatch, name: str, plant: Callable[[int | None], None]) -> None:
+    """Run `plant`, once, as another user's step right before the walk creates `name`."""
+    mkdir = os.mkdir
+    planted: list[bool] = []
+
+    def planting_mkdir(path: str, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        if path == name and not planted:
+            planted.append(True)
+            plant(dir_fd)
+        mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, 'mkdir', planting_mkdir)
 
 
 class TestLocalSocketPeerNetwork:
@@ -456,65 +508,87 @@ class TestLocalSocketPeerNetwork:
             async with LocalSocketPeerNetwork(link / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
 
-    async def test_a_parent_another_user_wins_the_race_to_create_is_refused(
+    async def test_a_parent_another_user_creates_first_is_refused(
         self, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        mkdir = Path.mkdir
+        owners = report_owners(monkeypatch)
+        shared = shared_directory(group, owners)
 
-        def mkdir_then_open_up(path: Path, mode: int = 0o777) -> None:
-            mkdir(path, mode)
-            if path.name == 'x':
-                path.chmod(0o777)  # What a directory another user created first looks like.
+        def plant(directory_fd: int | None) -> None:
+            os.mkdir('a', 0o777, dir_fd=directory_fd)
+            os.chmod('a', 0o777, dir_fd=directory_fd)
+            owners.own(os.stat('a', dir_fd=directory_fd, follow_symlinks=False), os.geteuid() + 1)
 
-        monkeypatch.setattr(Path, 'mkdir', mkdir_then_open_up)
+        before_mkdir(monkeypatch, 'a', plant)
         with pytest.raises(UserError, match=r'above peer directory'):
-            async with LocalSocketPeerNetwork(group / 'x' / 'peers').join(handle='alice'):
+            async with LocalSocketPeerNetwork(shared / 'a' / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
+        assert names(shared / 'a') == []
 
-    async def test_a_symlink_swapped_in_while_a_parent_is_created_is_refused(
+    async def test_a_symlink_planted_at_a_missing_name_is_not_followed(
         self, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        trusted = group / 'trusted'
-        trusted.mkdir()
-        mkdir = Path.mkdir
+        owners = report_owners(monkeypatch)
+        shared = shared_directory(group, owners)
+        victim = group / 'victim'
+        victim.mkdir(mode=0o700)
 
-        def mkdir_then_swap(path: Path, mode: int = 0o777) -> None:
-            mkdir(path, mode)  # Only `x` is missing, so only `x` is created.
-            path.rmdir()  # What another user racing the creation of `x` leaves behind.
-            path.symlink_to(trusted)
+        def plant(directory_fd: int | None) -> None:
+            os.symlink(victim, 'peers', dir_fd=directory_fd)
+            owners.own(os.stat('peers', dir_fd=directory_fd, follow_symlinks=False), os.geteuid() + 1)
 
-        monkeypatch.setattr(Path, 'mkdir', mkdir_then_swap)
-        with pytest.raises(UserError, match=r'above peer directory'):
-            async with LocalSocketPeerNetwork(group / 'x' / 'peers').join(handle='alice'):
+        before_mkdir(monkeypatch, 'peers', plant)
+        with pytest.raises(UserError, match='symlink another user owns'):
+            async with LocalSocketPeerNetwork(shared / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
-        assert names(trusted) == []
+        assert names(victim) == []
 
-    async def test_a_symlink_flipped_in_after_a_missing_component_is_not_followed(
-        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize('planted', [False, True])
+    async def test_nothing_is_created_through_a_symlink_another_user_owns_in_a_middle_component(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch, planted: bool
     ) -> None:
-        trusted = group / 'trusted'
-        trusted.mkdir(mode=0o700)
-        lstat = Path.lstat
-        flipped: list[Path] = []
+        owners = report_owners(monkeypatch)
+        shared = shared_directory(group, owners)
+        victim = group / 'victim'
+        victim.mkdir(mode=0o700)
 
-        def lstat_then_flip(path: Path) -> os.stat_result:
-            try:
-                info = lstat(path)
-            except FileNotFoundError:
-                flipped.append(path)  # Only `x` is missing.
-                path.symlink_to(trusted)  # What another user does between the check and the use.
-                raise
-            if path in flipped:
-                return os.stat_result(
-                    (info.st_mode, *info[1:4], info.st_uid + 1, *info[5:])
-                )  # The link is another user's.
-            return info
+        def plant(directory_fd: int | None) -> None:
+            os.symlink(victim, 'a', dir_fd=directory_fd)
+            owners.own(os.stat('a', dir_fd=directory_fd, follow_symlinks=False), os.geteuid() + 1)
 
-        monkeypatch.setattr(Path, 'lstat', lstat_then_flip)
-        with pytest.raises(UserError, match='above peer directory'):
-            async with LocalSocketPeerNetwork(group / 'x' / 'peers').join(handle='alice'):
+        if planted:
+            before_mkdir(monkeypatch, 'a', plant)
+        else:
+            (shared / 'a').symlink_to(victim)
+            owners.own((shared / 'a').lstat(), os.geteuid() + 1)
+        with pytest.raises(UserError, match='symlink another user owns'):
+            async with LocalSocketPeerNetwork(shared / 'a' / 'b' / 'c' / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
-        assert names(trusted) == []
+        assert names(victim) == []
+
+    async def test_a_symlink_with_another_hard_link_is_not_followed(self, group: Path) -> None:
+        victim = group / 'victim'
+        victim.mkdir(mode=0o700)
+        (group / 'link').symlink_to(victim)
+        os.link(group / 'link', group / 'twin', follow_symlinks=False)
+        with pytest.raises(UserError, match='other hard links'):
+            async with LocalSocketPeerNetwork(group / 'twin' / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        assert names(victim) == []
+
+    @pytest.mark.skipif(
+        not hasattr(os, 'O_PATH') or os.geteuid() == 0, reason='needs Linux and a user permissions bind'
+    )
+    async def test_a_directory_above_the_group_that_can_be_searched_but_not_read_is_accepted(self, group: Path) -> None:
+        above = group / 'above'
+        above.mkdir()
+        above.chmod(0o300)
+        try:
+            async with LocalSocketPeerNetwork(above / 'peers').join(handle='alice'):
+                pass
+        finally:
+            above.chmod(0o700)
+        assert names(above / 'peers') == []
 
     async def test_a_symlink_through_a_directory_others_can_change_is_refused(self, group: Path) -> None:
         private = group / 'private'
@@ -606,69 +680,6 @@ class TestLocalSocketPeerNetwork:
                 async with LocalSocketPeerNetwork(path).join(handle='alice'):
                     raise AssertionError('joined')  # pragma: no cover
 
-    async def test_a_symlink_another_user_owns_behind_one_of_ours_is_refused(
-        self, group: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        trusted = group / 'trusted'
-        trusted.mkdir()
-        (group / 'trap').symlink_to(trusted)
-        (group / 'mine').symlink_to(group / 'trap')
-        lstat = Path.lstat
-
-        def lstat_as_another_user(path: Path) -> os.stat_result:
-            info = lstat(path)
-            if path.name != 'trap':
-                return info
-            fields = list(info)
-            fields[4] = info.st_uid + 1  # `st_uid`
-            return os.stat_result(fields)
-
-        monkeypatch.setattr(Path, 'lstat', lstat_as_another_user)
-        with pytest.raises(UserError, match='symlink another user owns'):
-            async with LocalSocketPeerNetwork(group / 'mine' / 'peers').join(handle='alice'):
-                raise AssertionError('joined')  # pragma: no cover
-        assert names(trusted) == []
-
-    @pytest.mark.skipif(os.geteuid() == 0, reason='root owns every symlink the check would refuse')
-    async def test_a_symlink_another_user_owns_in_the_path_is_refused(
-        self, group: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        target = group / 'trusted'
-        target.mkdir()
-        (group / 'link').symlink_to(target)
-        lstat = Path.lstat
-
-        def lstat_as_another_user(path: Path) -> os.stat_result:
-            info = lstat(path)
-            if path.name == 'link':  # The link is another user's.
-                return os.stat_result((info.st_mode, *info[1:4], info.st_uid + 1, *info[5:]))
-            return info
-
-        monkeypatch.setattr(Path, 'lstat', lstat_as_another_user)
-        with pytest.raises(UserError, match='symlink another user owns'):
-            async with LocalSocketPeerNetwork(group / 'link' / 'peers').join(handle='alice'):
-                raise AssertionError('joined')  # pragma: no cover
-        assert names(target) == []
-
-    async def test_a_socket_swapped_after_the_check_is_not_chmodded(
-        self, group: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        victim = group / 'victim'
-        victim.touch()
-        victim.chmod(0o644)
-        chmod = os.chmod
-
-        def swap_then_chmod(path: str | Path, mode: int, **kwargs: bool) -> None:
-            for socket_path in group.glob('*.sock'):
-                socket_path.unlink()
-                socket_path.symlink_to(victim)
-            chmod(path, mode, **kwargs)
-
-        monkeypatch.setattr(os, 'chmod', swap_then_chmod)
-        async with LocalSocketPeerNetwork(group).join(handle='alice'):
-            pass
-        assert stat.S_IMODE(victim.stat().st_mode) == 0o644
-
     async def test_a_join_cancelled_between_bind_and_chmod_leaves_nothing(
         self, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -689,8 +700,8 @@ class TestLocalSocketPeerNetwork:
     ) -> None:
         link = os.link
 
-        def link_then_cancel(source: Path, target: Path) -> None:
-            link(source, target)
+        def link_then_cancel(source: str, target: str, *, src_dir_fd: int, dst_dir_fd: int) -> None:
+            link(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
             anyio.from_thread.run_sync(scope.cancel)
 
         monkeypatch.setattr(os, 'link', link_then_cancel)
@@ -726,35 +737,10 @@ class TestLocalSocketPeerNetwork:
             finally:
                 release.set()
 
-    async def test_a_socket_swapped_for_a_symlink_is_not_chmodded(
-        self, group: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        victim = group / 'victim'
-        victim.touch()
-        victim.chmod(0o644)
-        bind = socket.socket.bind
-
-        def bind_then_swap(sock: socket.socket, address: str) -> None:
-            bind(sock, address)
-
-            def swap() -> None:
-                Path(address).unlink()
-                Path(address).symlink_to(victim)
-
-            worker = threading.Thread(target=swap)
-            worker.start()
-            worker.join()
-
-        monkeypatch.setattr(socket.socket, 'bind', bind_then_swap)
-        with pytest.raises(UserError, match='not a socket'):
-            async with LocalSocketPeerNetwork(group).join(handle='alice'):
-                raise AssertionError('joined')  # pragma: no cover
-        assert stat.S_IMODE(victim.stat().st_mode) == 0o644
-
     async def test_a_file_or_relative_path_is_refused(self, group: Path) -> None:
         file = group / 'file'
         file.touch()
-        for path, message in ((file, '0700'), (Path('relative'), 'absolute')):
+        for path, message in ((file, 'cannot be checked'), (Path('/'), '0700'), (Path('relative'), 'absolute')):
             with pytest.raises(UserError, match=message):
                 async with LocalSocketPeerNetwork(path).join(handle='alice'):
                     raise AssertionError('joined')  # pragma: no cover

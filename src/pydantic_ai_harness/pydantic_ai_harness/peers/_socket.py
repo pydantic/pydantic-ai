@@ -11,11 +11,11 @@ import socket
 import stat
 import struct
 import sys
-from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, uuid5
@@ -138,17 +138,17 @@ Ping = Callable[[Path], Awaitable[HelloReply]]
 """Send `hello` to a socket and return the member's reply."""
 
 
-def unlink_if_unchanged(path: Path, inode: int) -> None:
+def unlink_if_unchanged(directory_fd: int, name: str, inode: int) -> None:
     try:
-        if path.lstat().st_ino == inode:
-            path.unlink()
+        if os.stat(name, dir_fd=directory_fd, follow_symlinks=False).st_ino == inode:
+            os.unlink(name, dir_fd=directory_fd)
     except FileNotFoundError:
         pass
 
 
-def claim_path(directory: Path, handle: str) -> Path:
-    """The file whose hard link to a registration makes `handle` unique in `directory`."""
-    return directory / f'{hashlib.sha256(handle.encode("utf-8")).hexdigest()[:32]}.claim'
+def claim_name(handle: str) -> str:
+    """The file whose hard link to a registration makes `handle` unique in the group directory."""
+    return f'{hashlib.sha256(handle.encode("utf-8")).hexdigest()[:32]}.claim'
 
 
 async def read_line(stream: SocketStream, limit: int) -> bytes:
@@ -176,10 +176,10 @@ def peer_uid(connection: socket.socket) -> int | None:
     return uid_value
 
 
-def read_registration(record_path: Path, directory: Path) -> tuple[Record, int, int] | None:
+def read_registration(directory_fd: int, record_name: str) -> tuple[Record, int, int] | None:
     """A private record, with its inode and its private socket's inode; a record with no socket is removed."""
     try:
-        descriptor = os.open(record_path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+        descriptor = os.open(record_name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd)
     except OSError:
         return None
     try:
@@ -196,12 +196,11 @@ def read_registration(record_path: Path, directory: Path) -> tuple[Record, int, 
         os.close(descriptor)
     if not _ID.fullmatch(record.id):
         return None
-    socket_path = directory / f'{record.id}.sock'
     try:
-        socket_info = socket_path.lstat()
+        socket_info = os.stat(f'{record.id}.sock', dir_fd=directory_fd, follow_symlinks=False)
     except FileNotFoundError:
-        unlink_if_unchanged(record_path, record_info.st_ino)
-        unlink_if_unchanged(claim_path(directory, record.handle), record_info.st_ino)
+        unlink_if_unchanged(directory_fd, record_name, record_info.st_ino)
+        unlink_if_unchanged(directory_fd, claim_name(record.handle), record_info.st_ino)
         return None
     if not stat.S_ISSOCK(socket_info.st_mode) or socket_info.st_uid != os.geteuid() or socket_info.st_mode & 0o077:
         return None
@@ -225,7 +224,7 @@ def thread_limiter() -> CapacityLimiter:
         return limiter
 
 
-async def probe_record(record_path: Path, directory: Path, ping: Ping) -> HelloReply | None:
+async def probe_record(transport: _Transport, record_name: str) -> HelloReply | None:
     """The reply of the live member a record registers, removing a stale record and its socket.
 
     A record is stale when its socket refuses connections or is gone. A record whose socket answers as another
@@ -233,23 +232,24 @@ async def probe_record(record_path: Path, directory: Path, ping: Ping) -> HelloR
     user is skipped and left in place.
     """
     limiter = thread_limiter()
-    registration = await run_sync(read_registration, record_path, directory, limiter=limiter)
+    fd = transport.fd
+    registration = await run_sync(read_registration, fd, record_name, limiter=limiter)
     if registration is None:
         return None
     record, record_inode, socket_inode = registration
-    socket_path = directory / f'{record.id}.sock'
+    socket_name = f'{record.id}.sock'
     try:
-        reply = await ping(socket_path)
+        reply = await transport.ping(transport.directory / socket_name)
     except (ConnectionRefusedError, FileNotFoundError):
-        await run_sync(unlink_if_unchanged, socket_path, socket_inode, limiter=limiter)
-        await run_sync(unlink_if_unchanged, record_path, record_inode, limiter=limiter)
-        await run_sync(unlink_if_unchanged, claim_path(directory, record.handle), record_inode, limiter=limiter)
+        await run_sync(unlink_if_unchanged, fd, socket_name, socket_inode, limiter=limiter)
+        await run_sync(unlink_if_unchanged, fd, record_name, record_inode, limiter=limiter)
+        await run_sync(unlink_if_unchanged, fd, claim_name(record.handle), record_inode, limiter=limiter)
         return None
     except TRANSPORT_ERRORS:
         return None
     if reply.instance != record.instance or reply.info.id != record.id:
-        await run_sync(unlink_if_unchanged, record_path, record_inode, limiter=limiter)
-        await run_sync(unlink_if_unchanged, claim_path(directory, record.handle), record_inode, limiter=limiter)
+        await run_sync(unlink_if_unchanged, fd, record_name, record_inode, limiter=limiter)
+        await run_sync(unlink_if_unchanged, fd, claim_name(record.handle), record_inode, limiter=limiter)
         return None
     # The registration, not the socket's reply, decides how a peer is named.
     return replace(
@@ -257,26 +257,11 @@ async def probe_record(record_path: Path, directory: Path, ping: Ping) -> HelloR
     )
 
 
-def secure_socket(path: Path) -> int:
-    """Restrict the socket at `path` to this user; its inode. A path that is not a socket of this user is refused.
+_TRAVERSE = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_SEARCH_ONLY = getattr(os, 'O_PATH', 0)
+"""Linux opens a directory it can search but not read with `O_PATH`; macOS has no such flag."""
 
-    The mode changes through the checked inode, never through the path, so a swap after the check cannot redirect it.
-    """
-    if sys.platform == 'darwin':  # pragma: no cover
-        info = path.lstat()
-        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
-            raise UserError(f'Peer socket {path} is not a socket of this user.')
-        path.chmod(0o600, follow_symlinks=False)
-        return info.st_ino
-    descriptor = os.open(path, os.O_PATH | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
-            raise UserError(f'Peer socket {path} is not a socket of this user.')
-        os.chmod(f'/proc/self/fd/{descriptor}', 0o600)
-    finally:
-        os.close(descriptor)
-    return info.st_ino
+_MAX_LINKS = 40
 
 
 def changeable(info: os.stat_result) -> bool:
@@ -285,135 +270,137 @@ def changeable(info: os.stat_result) -> bool:
     return info.st_uid not in (os.geteuid(), 0) or bool(info.st_mode & 0o022 and not sticky_root)
 
 
-def above_error(parent: Path, directory: Path) -> UserError:
-    return UserError(
-        f'{parent}, above peer directory {directory}, can be changed by another user or group: '
-        'use a directory under one only you can change.'
-    )
+def check_directory(info: os.stat_result, shown: str, directory: Path, *, group: bool) -> None:
+    """Refuse a directory the walk goes on into that others can change, or a group directory that is not 0700."""
+    if group:
+        mode = stat.S_IMODE(info.st_mode) & ~stat.S_ISGID  # Linux hands a setgid parent's bit to a new directory.
+        if info.st_uid != os.geteuid() or mode != 0o700:
+            raise UserError(f'Peer directory {directory} must be a directory only this user can access (mode 0700).')
+    elif changeable(info):
+        raise UserError(
+            f'{shown}, above peer directory {directory}, can be changed by another user or group: '
+            'use a directory under one only you can change.'
+        )
 
 
-def read_own_link(candidate: Path, directory: Path, entered: bool) -> Path | None:
-    """What `candidate` links to, `None` when it is no symlink; a missing `candidate` raises `FileNotFoundError`.
-
-    A symlink another user owns is refused, and so is a directory the walk goes on into (`entered`) that another
-    user or group can change: once every directory passed is closed to them, the lookups that follow it are stable.
-    """
+def create_missing(name: str, directory_fd: int, shown: str, directory: Path) -> None:
+    """Create `name` with mode 0700 in the directory `directory_fd` holds; one that appeared meanwhile is read next."""
     try:
-        info = candidate.lstat()
-    except FileNotFoundError:
-        raise
+        with suppress(FileExistsError):
+            os.mkdir(name, 0o700, dir_fd=directory_fd)
     except OSError as error:
-        raise UserError(f'Peer directory {directory} cannot be checked at {candidate}: {error.strerror}.') from error
-    if not stat.S_ISLNK(info.st_mode):
-        if entered and stat.S_ISDIR(info.st_mode) and changeable(info):
-            raise above_error(candidate, directory)
-        return None
+        raise UserError(f'Peer directory {directory} cannot be created at {shown}: {error.strerror}.') from error
+
+
+def read_symlink(name: str, info: os.stat_result, directory_fd: int, shown: str, directory: Path) -> str:
+    """Where the symlink `name` points, refusing one that another user owns or that has another hard link."""
     if info.st_uid not in (os.geteuid(), 0):
-        raise UserError(f'{candidate}, in peer directory {directory}, is a symlink another user owns.')
-    return Path(os.readlink(candidate))
+        raise UserError(f'{shown}, in peer directory {directory}, is a symlink another user owns.')
+    if info.st_nlink != 1:
+        raise UserError(f'{shown}, in peer directory {directory}, is a symlink with other hard links.')
+    return os.readlink(name, dir_fd=directory_fd)
 
 
-def resolve_checked(directory: Path) -> Path:
-    """`directory` with every symlink followed, refusing one that another user owns.
+def enter_directory(
+    name: str, info: os.stat_result, directory_fd: int, shown: str, directory: Path, *, group: bool
+) -> int:
+    """A descriptor of the directory `name`, checked before and after it is opened; the parent's is closed on success."""
+    if stat.S_ISDIR(info.st_mode):  # Anything else fails to open as a directory.
+        check_directory(info, shown, directory, group=group)
+    child = os.open(name, _TRAVERSE | (0 if group else _SEARCH_ONLY), dir_fd=directory_fd)
+    try:
+        check_directory(os.fstat(child), shown, directory, group=group)
+    except BaseException:
+        os.close(child)
+        raise
+    os.close(directory_fd)
+    return child
 
-    This is the one walk that both checks and resolves: `Path.resolve` would follow a symlink another user planted
-    in a sticky directory, or flipped after a separate check. A component that does not exist yet keeps the rest of
-    the path as written, and `prepare_directory` checks what it creates. At most 40 links are followed, as the
-    kernel does.
+
+def take_step(name: str, names: list[str], fd: int, trail: list[str], directory: Path) -> tuple[int, list[str], bool]:
+    """Handle `name` in the directory `fd` holds: the descriptor and trail after it, and whether it was a link or a creation."""
+    shown = '/' + '/'.join([*trail, name])
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        create_missing(name, fd, shown, directory)
+        names.append(name)
+        return fd, trail, True
+    if not stat.S_ISLNK(info.st_mode):
+        child = enter_directory(name, info, fd, shown, directory, group=not names)
+        return child, trail[:-1] if name == '..' else [*trail, name], False
+    target = read_symlink(name, info, fd, shown, directory)
+    names.extend(part for part in reversed(target.split('/')) if part not in ('', '.'))
+    if not target.startswith('/'):
+        return fd, trail, True
+    root = os.open('/', _TRAVERSE | _SEARCH_ONLY)
+    os.close(fd)
+    return root, [], True
+
+
+def open_group_directory(directory: Path) -> int:
+    """A descriptor of the group directory, once it and every directory the walk passes through are checked.
+
+    The walk starts at `/` and takes one name at a time with the descriptor of the directory it is in, so a name
+    another user adds, replaces or links while it runs is looked at once, by the same step that checks it. A missing
+    name is created with mode 0700 and read again. A symlink is followed by the walk, never by the kernel, and only
+    when you or root own it and nothing else links to it. Every directory passed through must be owned by you or
+    root and closed to others, apart from a root-owned sticky one, so none can be swapped once it is accepted. The
+    group directory must be yours and mode 0700; its mode is never changed.
     """
-    current = Path(directory.anchor)
-    parts = deque(directory.parts[1:])
-    links = 0
-    while parts:
-        name = parts.popleft()
-        if name == '..':
-            current = current.parent
-            continue
-        candidate = current / name
-        try:
-            target = read_own_link(candidate, directory, entered=bool(parts))
-        except FileNotFoundError:
-            return candidate.joinpath(*parts)
-        if target is None:
-            current = candidate
-            continue
-        links += 1
-        if links > 40:
-            raise UserError(f'Peer directory {directory} passes through too many symlinks.')
-        if target.is_absolute():
-            current = Path(target.anchor)
-            parts.extendleft(reversed(target.parts[1:]))
-        else:
-            parts.extendleft(reversed(target.parts))
-    return current
-
-
-def create_missing(resolved: Path, directory: Path) -> None:
-    """Create each missing directory of `resolved` with mode 0700, refusing one that became a symlink meanwhile."""
-    for missing in reversed([resolved, *resolved.parents]):
-        try:
-            missing.lstat()
-        except FileNotFoundError:
-            try:
-                with suppress(FileExistsError):
-                    missing.mkdir(mode=0o700)
-            except OSError as error:
-                raise UserError(
-                    f'Peer directory {directory} cannot be created at {missing}: {error.strerror}.'
-                ) from error
-        if stat.S_ISLNK(missing.lstat().st_mode):  # Planted since the walk: a link goes elsewhere.
-            raise above_error(missing, directory)
-
-
-def prepare_directory(directory: Path) -> Path:
-    """The resolved group directory, once every directory above it and the directory itself have passed the checks.
-
-    The network uses the resolved path from here on, so a symlink in the given path cannot route around the walk.
-    """
-    if not directory.is_absolute():
-        raise UserError(f'Peer directory {directory} must be an absolute path.')
-    uid = os.geteuid()
-    resolved = resolve_checked(directory)
-    create_missing(resolved, directory)
-    for parent in resolved.parents:
-        above = parent.lstat()  # A symlink swapped in after the walk is not a directory.
-        if not stat.S_ISDIR(above.st_mode) or changeable(above):
-            raise above_error(parent, directory)
-    info = resolved.lstat()
-    mode = stat.S_IMODE(info.st_mode) & ~stat.S_ISGID  # Linux hands a setgid parent's bit to a new directory.
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or mode != 0o700:
+    names = list(reversed(directory.parts[1:]))
+    if not names:
         raise UserError(f'Peer directory {directory} must be a directory only this user can access (mode 0700).')
-    return resolved
+    trail: list[str] = []
+    links = 0
+    fd = os.open('/', _TRAVERSE | _SEARCH_ONLY)
+    try:
+        check_directory(os.fstat(fd), '/', directory, group=False)
+        while names:
+            fd, trail, counted = take_step(names.pop(), names, fd, trail, directory)
+            links += counted
+            if links > _MAX_LINKS:
+                raise UserError(
+                    f'Peer directory {directory} passes through too many symlinks, or entries that keep changing.'
+                )
+    except OSError as error:
+        os.close(fd)
+        raise UserError(f'Peer directory {directory} cannot be checked: {error.strerror}.') from error
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
-def stage_record(directory: Path, record: Record) -> tuple[Path, int]:
-    """Write `record` to a private temporary file; its path and inode."""
-    staged = directory / f'.{record.id}.{secrets.token_hex(4)}.tmp'
-    descriptor = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+def stage_record(directory_fd: int, record: Record) -> tuple[str, int]:
+    """Write `record` to a private temporary file; its name and inode."""
+    staged = f'.{record.id}.{secrets.token_hex(4)}.tmp'
+    descriptor = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
     with os.fdopen(descriptor, 'wb') as stream:
         stream.write(RECORD.dump_json(record))
-    return staged, staged.lstat().st_ino
+        return staged, os.fstat(stream.fileno()).st_ino
 
 
-def remove_member(directory: Path, record: Record, claim_path: Path, inode: int, socket_inode: int) -> None:
-    unlink_if_unchanged(directory / f'{record.id}.json', inode)
-    unlink_if_unchanged(claim_path, inode)
-    socket_path = directory / f'{record.id}.sock'
+def remove_member(directory_fd: int, record: Record, claim: str, inode: int, socket_inode: int) -> None:
+    unlink_if_unchanged(directory_fd, f'{record.id}.json', inode)
+    unlink_if_unchanged(directory_fd, claim, inode)
+    socket_name = f'{record.id}.sock'
     if socket_inode:
-        unlink_if_unchanged(socket_path, socket_inode)
-    else:  # Cancelled between `bind` and `secure_socket`: the id is random, so a socket at the path is ours.
+        unlink_if_unchanged(directory_fd, socket_name, socket_inode)
+    else:  # Cancelled between `bind` and its `chmod`: the id is random, so a socket at the path is ours.
         with suppress(FileNotFoundError):
-            if stat.S_ISSOCK(socket_path.lstat().st_mode):
-                socket_path.unlink()
-    for leftover in directory.glob(f'.{record.id}.*.tmp'):
-        leftover.unlink(missing_ok=True)
+            if stat.S_ISSOCK(os.stat(socket_name, dir_fd=directory_fd, follow_symlinks=False).st_mode):
+                os.unlink(socket_name, dir_fd=directory_fd)
+    for leftover in os.listdir(directory_fd):
+        if leftover.startswith(f'.{record.id}.') and leftover.endswith('.tmp'):
+            with suppress(FileNotFoundError):
+                os.unlink(leftover, dir_fd=directory_fd)
 
 
 @dataclass(kw_only=True)
 class _Member:
     """One joined peer: what it serves, and where."""
 
-    directory: Path
     record: Record
     inbox: LocalPeerInbox
     transport: _Transport
@@ -470,11 +457,7 @@ class _Member:
             return Error(error='unsupported', message='Unsupported request.')
         message = frame.message
         sender = (
-            await probe_record(
-                self.directory / f'{message.sender.id}.json',
-                self.directory,
-                self.transport.ping,
-            )
+            await probe_record(self.transport, f'{message.sender.id}.json')
             if _ID.fullmatch(message.sender.id)
             else None
         )
@@ -510,12 +493,14 @@ class _Connection(PeerConnection):
 
     async def peers(self) -> Sequence[PeerInfo]:
         transport = self.member.transport
-        records = await run_sync(list, self.member.directory.glob('*.json'), limiter=thread_limiter())
+        entries = await run_sync(os.listdir, transport.fd, limiter=thread_limiter())
         replies = await gather(
             *(
-                probe_record(path, self.member.directory, transport.ping)
-                for path in records
-                if _ID.fullmatch(path.stem) and path.stem != self.member.record.id
+                probe_record(transport, name)
+                for name in entries
+                if name.endswith('.json')
+                and _ID.fullmatch(name.removesuffix('.json'))
+                and name.removesuffix('.json') != self.member.record.id
             )
         )
         return sorted((reply.info for reply in replies if reply is not None), key=lambda info: info.handle)
@@ -524,9 +509,11 @@ class _Connection(PeerConnection):
         transport = self.member.transport
         if not _ID.fullmatch(recipient):
             raise LookupError(f'No peer {recipient!r}.')
-        path = self.member.directory / f'{recipient}.sock'
+        path = transport.directory / f'{recipient}.sock'
         try:
-            socket_info = await run_sync(path.lstat, limiter=thread_limiter())
+            socket_info = await run_sync(
+                partial(os.stat, path.name, dir_fd=transport.fd, follow_symlinks=False), limiter=thread_limiter()
+            )
         except OSError:
             socket_info = None
         if (
@@ -566,9 +553,12 @@ class _Transport:
     """The requests a peer sends, and the limits they obey."""
 
     directory: Path
+    """The group directory as the host wrote it: sockets bind and connect by this path."""
     max_message_bytes: int
     timeout: float
     max_frame_bytes: int
+    fd: int = -1
+    """A descriptor of the group directory, set by `join`: every file operation in it goes through this."""
 
     async def exchange(self, path: Path, frame: Frame) -> Frame:
         """One request and its reply; the connection errors of a missing or unresponsive peer propagate."""
@@ -603,23 +593,24 @@ class _Transport:
                 failure = exc
         raise LookupError(f'Peer at {path.name!r} is not reachable.') from failure
 
-    async def register(self, record: Record, claim: Path) -> int:
+    async def register(self, record: Record, claim: str) -> int:
         """Publish `record` under its handle's claim; the inode of the record file."""
-        staged, inode = await run_sync(stage_record, self.directory, record)
+        fd = self.fd
+        staged, inode = await run_sync(stage_record, fd, record)
         try:
             for _ in range(2):  # The second claim follows the removal of a stale holder's.
                 try:
-                    await run_sync(os.link, staged, claim)
+                    await run_sync(partial(os.link, staged, claim, src_dir_fd=fd, dst_dir_fd=fd))
                 except FileExistsError:
-                    if await probe_record(claim, self.directory, self.ping) is not None:
+                    if await probe_record(self, claim) is not None:
                         break
                 else:
-                    await run_sync(os.replace, staged, self.directory / f'{record.id}.json')
+                    await run_sync(partial(os.replace, staged, f'{record.id}.json', src_dir_fd=fd, dst_dir_fd=fd))
                     return inode
             raise UserError(f'Peer handle {record.handle!r} is already in use.')
         except BaseException:
             with CancelScope(shield=True):  # A cancelled join must not leave its claim behind.
-                await run_sync(unlink_if_unchanged, claim, inode)
+                await run_sync(unlink_if_unchanged, fd, claim, inode)
             raise
 
 
@@ -685,8 +676,7 @@ class LocalSocketPeerNetwork:
             raise UserError('Peer handle must not be empty.')
         if len((handle + workspace + title).encode('utf-8')) > 512:
             raise UserError('A peer handle, workspace and title must total at most 512 UTF-8 bytes.')
-        directory = await run_sync(prepare_directory, self.directory)
-        transport = replace(self._transport, directory=directory)
+        directory = self.directory
         record = Record(
             id=secrets.token_hex(8),
             handle=handle,
@@ -695,20 +685,28 @@ class LocalSocketPeerNetwork:
             pid=os.getpid(),
             instance=secrets.token_hex(16),
         )
-        socket_path = directory / f'{record.id}.sock'
+        socket_name = f'{record.id}.sock'
+        socket_path = directory / socket_name
         if len(os.fsencode(socket_path)) > 103:  # `sun_path` on macOS and the BSDs; Linux allows 107.
             raise UserError(f'Peer socket path {socket_path} is longer than 103 bytes; use a shorter directory.')
-        claim = claim_path(directory, handle)
-        member = _Member(
-            directory=directory, record=record, inbox=inbox or LocalPeerInbox(accepting=False), transport=transport
-        )
+        if not directory.is_absolute():
+            raise UserError(f'Peer directory {directory} must be an absolute path.')
+        directory_fd = -1
+        with CancelScope(shield=True):  # A cancelled walk would drop the descriptor it returns.
+            directory_fd = await run_sync(open_group_directory, directory)
+        transport = replace(self._transport, fd=directory_fd)
+        claim = claim_name(handle)
+        member = _Member(record=record, inbox=inbox or LocalPeerInbox(accepting=False), transport=transport)
         listener = socket.socket(socket.AF_UNIX)
         inode = socket_inode = 0
         try:
             try:
                 async with create_task_group() as connections:
                     listener.bind(str(socket_path))
-                    socket_inode = await run_sync(secure_socket, socket_path)
+                    await run_sync(partial(os.chmod, socket_name, 0o600, dir_fd=directory_fd))
+                    socket_inode = (
+                        await run_sync(partial(os.stat, socket_name, dir_fd=directory_fd, follow_symlinks=False))
+                    ).st_ino
                     listener.listen()
                     connections.start_soon(member.accept, await SocketListener.from_socket(listener), connections)
                     try:
@@ -726,4 +724,7 @@ class LocalSocketPeerNetwork:
         finally:
             with CancelScope(shield=True):
                 listener.close()
-                await run_sync(remove_member, directory, record, claim, inode, socket_inode)
+                try:
+                    await run_sync(remove_member, directory_fd, record, claim, inode, socket_inode)
+                finally:
+                    os.close(directory_fd)
