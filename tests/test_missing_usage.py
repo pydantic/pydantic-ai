@@ -17,7 +17,7 @@ import httpx2
 import pytest
 from pydantic import JsonValue, TypeAdapter
 
-from pydantic_ai import Agent, UsageLimitUnavailableWarning
+from pydantic_ai import Agent, ConversationTypeAdapter, UsageLimitExceeded, UsageLimitUnavailableWarning
 from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.direct import model_request, model_request_stream
@@ -157,6 +157,50 @@ def test_unmeasured_requests_roundtrip_and_default_is_omitted() -> None:
     restored_messages = ModelMessagesTypeAdapter.validate_json(serialized_messages)
     assert isinstance(restored_messages[0], ModelResponse)
     assert restored_messages[0].usage.unmeasured_requests == 2
+
+
+def test_legacy_token_aliases_restore_run_usage_and_enforce_limits() -> None:
+    """Usage stored under the pre-rename token names still counts, and is written back under the current ones.
+
+    A `RunUsage` read from such a payload reported zero total tokens, so a `UsageLimits` check let a run
+    spend past a budget the stored totals had already crossed.
+    """
+    adapter = TypeAdapter(RunUsage)
+    legacy = adapter.validate_json(b'{"requests":1,"request_tokens":15,"response_tokens":6}')
+
+    assert legacy == RunUsage(requests=1, input_tokens=15, output_tokens=6)
+    assert legacy.total_tokens == 21
+    with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 20'):
+        UsageLimits(total_tokens_limit=20).check_before_request(legacy)
+
+    # The current names win when a payload carries both spellings, and a `None` legacy count reads as zero.
+    assert adapter.validate_python(
+        {'input_tokens': 7, 'request_tokens': 15, 'output_tokens': 8, 'response_tokens': 6}
+    ) == RunUsage(input_tokens=7, output_tokens=8)
+    assert adapter.validate_python({'request_tokens': None, 'response_tokens': None}) == RunUsage()
+
+    # Stored usage is written back under the current names only.
+    serialized = json.loads(adapter.dump_json(legacy))
+    assert (serialized['input_tokens'], serialized['output_tokens']) == (15, 6)
+    assert 'request_tokens' not in serialized
+    assert 'response_tokens' not in serialized
+
+
+def test_legacy_token_aliases_survive_persisted_conversation_round_trip() -> None:
+    """A conversation stored before the rename restores its token totals, and is re-saved under current names."""
+    stored = b'{"messages":[],"usage":{"requests":1,"request_tokens":15,"response_tokens":6}}'
+
+    conversation = ConversationTypeAdapter.validate_json(stored)
+
+    assert conversation.usage == RunUsage(requests=1, input_tokens=15, output_tokens=6)
+    with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 20'):
+        UsageLimits(total_tokens_limit=20).check_before_request(conversation.usage)
+
+    dumped_usage = json.loads(ConversationTypeAdapter.dump_json(conversation))['usage']
+    assert (dumped_usage['input_tokens'], dumped_usage['output_tokens']) == (15, 6)
+    assert 'request_tokens' not in dumped_usage
+    assert 'response_tokens' not in dumped_usage
+    assert ConversationTypeAdapter.validate_json(ConversationTypeAdapter.dump_json(conversation)) == conversation
 
 
 def test_unmeasured_requests_are_not_values_or_token_details() -> None:
