@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import sys
 import warnings
-from collections.abc import AsyncGenerator, Awaitable, Collection, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import timedelta
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, ClassVar, Self, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Self, TypeVar, cast, overload
 
 import anyio
 
@@ -16,9 +16,9 @@ from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
 from ..messages import ModelMessage, ModelResponse, ModelResponsePart
 from ..native_tools import AbstractNativeTool
-from ..profiles import ModelProfile
+from ..profiles import ModelProfile, ToolAdditionMode, ToolDeferralMode
 from ..providers import Provider
-from ..settings import ModelSettings, ThinkingEffort
+from ..settings import ModelSettingName, ModelSettings, ThinkingEffort
 from ..usage import RequestUsage
 from . import (
     KnownModelName,
@@ -93,6 +93,43 @@ async def serving_wrapper_scope(wrapper: Model, borrowed: Model) -> AsyncGenerat
             raise
         scope.shield = True
         await _leaving_borrowed_alone(borrowed, wrapper.__aexit__(None, None, None))
+
+
+class _ForwardedClassVar(Generic[_T]):
+    """Descriptor that forwards a `Model` `ClassVar` to `wrapped` on instances and returns `Model`'s default on the class."""
+
+    def __init__(self, attr: str) -> None:
+        self._attr = attr
+
+    @overload
+    def __get__(self, obj: None, objtype: type[WrapperModel]) -> _T: ...
+
+    @overload
+    def __get__(self, obj: WrapperModel, objtype: type[WrapperModel] | None = None) -> _T: ...
+
+    def __get__(self, obj: WrapperModel | None, objtype: type[WrapperModel] | None = None) -> _T:
+        if obj is None:
+            return cast(_T, getattr(Model, self._attr))
+        return cast(_T, getattr(obj.wrapped, self._attr))
+
+
+class _ForwardedSupportedNativeTools:
+    """Descriptor that forwards `supported_native_tools()` to `wrapped` on instances and to `Model` on the class."""
+
+    @overload
+    def __get__(self, obj: None, objtype: type[WrapperModel]) -> Callable[[], frozenset[type[AbstractNativeTool]]]: ...
+
+    @overload
+    def __get__(
+        self, obj: WrapperModel, objtype: type[WrapperModel] | None = None
+    ) -> Callable[[], frozenset[type[AbstractNativeTool]]]: ...
+
+    def __get__(
+        self, obj: WrapperModel | None, objtype: type[WrapperModel] | None = None
+    ) -> Callable[[], frozenset[type[AbstractNativeTool]]]:
+        if obj is None:
+            return Model.supported_native_tools
+        return obj.wrapped.supported_native_tools
 
 
 @dataclass(init=False)
@@ -246,6 +283,31 @@ class WrapperModel(Model):
         model_request_parameters: ModelRequestParameters | None = None,
     ) -> list[ModelMessage]:
         return self.wrapped.prepare_messages(messages, model_request_parameters)
+
+    supported_tool_deferral_modes = _ForwardedClassVar[frozenset[ToolDeferralMode]](  # pyright: ignore[reportAssignmentType]
+        'supported_tool_deferral_modes'
+    )
+    supported_tool_addition_modes = _ForwardedClassVar[frozenset[ToolAdditionMode]](  # pyright: ignore[reportAssignmentType]
+        'supported_tool_addition_modes'
+    )
+    compaction_retains_standing_prompt = _ForwardedClassVar[bool](  # pyright: ignore[reportAssignmentType]
+        'compaction_retains_standing_prompt'
+    )
+    unsupported_settings = _ForwardedClassVar[frozenset[ModelSettingName]](  # pyright: ignore[reportAssignmentType]
+        'unsupported_settings'
+    )
+    supported_native_tools = _ForwardedSupportedNativeTools()  # pyright: ignore[reportAssignmentType]
+
+    @property
+    def tool_deferral_mode(self) -> ToolDeferralMode | None:
+        return self.wrapped.tool_deferral_mode
+
+    @property
+    def tool_addition_mode(self) -> ToolAdditionMode | None:
+        return self.wrapped.tool_addition_mode
+
+    def _unsupported_settings(self) -> frozenset[str]:
+        return self.wrapped._unsupported_settings()
 
     def unsupported_native_tool_settings(self, native_tool: AbstractNativeTool) -> frozenset[str]:
         return self.wrapped.unsupported_native_tool_settings(native_tool)
