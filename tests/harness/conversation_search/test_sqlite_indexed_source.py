@@ -12,12 +12,11 @@ from __future__ import annotations
 import base64
 import re
 import sqlite3
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
-from typing import get_args
+from typing import Literal, get_args
 
 import anyio
 import pydantic
@@ -218,17 +217,30 @@ def _interleave(monkeypatch: pytest.MonkeyPatch, statement: str, action: Callabl
     async def run_action() -> None:
         await action()
 
+    connect = sqlite3.connect
     fired = False
 
-    class Connection(sqlite3.Connection):
-        def execute(self, sql: str, parameters: Sequence[object] | Mapping[str, object] = (), /) -> sqlite3.Cursor:
-            nonlocal fired
-            if not fired and statement in sql:
-                fired = True
-                anyio.from_thread.run(run_action)
-            return super().execute(sql, parameters)
+    def open_connection(
+        database: Path, *, isolation_level: Literal['DEFERRED', 'EXCLUSIVE', 'IMMEDIATE'] | None = 'DEFERRED', timeout: float = 5.0
+    ) -> sqlite3.Connection:
+        conn = connect(database, isolation_level=isolation_level, timeout=timeout)
 
-    monkeypatch.setattr(sqlite3, 'connect', partial(sqlite3.connect, factory=Connection))
+        def trace(sql: str) -> None:
+            # Called as the statement starts, before it reads or takes a lock.
+            nonlocal fired
+            if fired or statement not in sql:
+                return
+            fired = True
+            try:
+                anyio.from_thread.run(run_action)
+            except BaseException:
+                # SQLite ignores errors raised here; interrupting fails the statement instead.
+                conn.interrupt()
+
+        conn.set_trace_callback(trace)
+        return conn
+
+    monkeypatch.setattr(sqlite3, 'connect', open_connection)
 
 
 class TestSqliteIndexedHistorySource:
