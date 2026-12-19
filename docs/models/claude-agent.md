@@ -33,7 +33,7 @@ print(result.output)
 
 This resolves to [`ClaudeAgentModel`][pydantic_ai.models.claude_agent.ClaudeAgentModel] backed by [`ClaudeAgentProvider`][pydantic_ai.providers.claude_agent.ClaudeAgentProvider]. Model names are Claude model IDs, or one of Claude Code's aliases, such as `sonnet`.
 
-Use [`ClaudeAgentProvider`][pydantic_ai.providers.claude_agent.ClaudeAgentProvider] to pick the `claude` executable (`cli_path`, the one bundled with the SDK by default, else the `claude` on `PATH`) or the working directory Claude Code runs in (`cwd`, the current one by default):
+Use [`ClaudeAgentProvider`][pydantic_ai.providers.claude_agent.ClaudeAgentProvider] to pick the `claude` executable (`cli_path`, the one bundled with the SDK by default, else the `claude` on `PATH` or in Claude Code's usual install locations) or the working directory Claude Code runs in (`cwd`, the current one by default):
 
 ```python {title="claude_agent_provider.py" test="skip - requires a Claude Code sign-in"}
 from pydantic_ai import Agent
@@ -47,7 +47,7 @@ agent = Agent(ClaudeAgentModel('{{ anthropic:medium.name }}', provider=provider)
 `cwd` is where the Claude Code process runs, and the working directory it tells the model about (see [what Claude Code adds](#what-claude-code-adds-to-the-request)). It isn't your agent's workspace: Claude Code's own tools are turned off, so your agent's tools run in your Pydantic AI process, as with any other model, and capabilities that work with files, such as [`FileSystem`](../harness/filesystem.md) and [`Shell`](../harness/shell.md), use the directory you give them.
 
 !!! warning "Use Claude Code 2.1.248 or later"
-    Older versions of Claude Code may ignore the setting that keeps the text they're sent verbatim. With one of them as `cli_path`, or found on `PATH` when the SDK bundles none, an `@path` mention in a prompt or tool result may put that local file's contents in the request, and a leading `/command` may run a slash command. Claude Code only logs a warning.
+    Older versions of Claude Code may ignore the setting that keeps the text they're sent verbatim. With one of them as `cli_path`, or found on `PATH` or in Claude Code's usual install locations when the SDK bundles none, an `@path` mention in a prompt or tool result may put that local file's contents in the request, and a leading `/command` may run a slash command. Claude Code only logs a warning.
 
 ## How it works
 

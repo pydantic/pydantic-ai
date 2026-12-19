@@ -381,7 +381,7 @@ class ReviewsOnDeactivate(AbstractCapability[Any]):
 
 
 async def test_a_run_started_as_the_run_ends_is_still_asked_about_by_it() -> None:
-    """The run's own teardown is a step of the run, as its other hooks are, though it runs with the run's own context."""
+    """The run's own teardown is a step of the run, as its other hooks are, though it holds the run's own context."""
     reviewer_sent: list[ModelSettings | None] = []
     reviews: list[str] = []
     agent = Agent(

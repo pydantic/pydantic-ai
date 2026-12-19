@@ -163,7 +163,7 @@ _ENV = {
     # No session titles or other side requests that draw on the user's plan.
     'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1',
     # No `@file` expansion, turn-start attachments, CLAUDE.md files, memory, or compaction of the history we sent.
-    # Claude Code 2.1.248 or later honors this; an older one may ignore it, and then expand `@file` mentions.
+    # Verified for the Claude Code the SDK bundles; an older one may ignore this, and then expand `@file` mentions.
     'CLAUDE_CODE_DISABLE_ATTACHMENTS': '1',
     'CLAUDE_CODE_DISABLE_CLAUDE_MDS': '1',
     'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '1',

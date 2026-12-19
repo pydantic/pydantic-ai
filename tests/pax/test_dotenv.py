@@ -1380,7 +1380,7 @@ main()
     assert result.stdout.strip() == 'loaded before import'
 
 
-def test_each_ignored_variable_has_its_own_reason_and_telemetry_prefixes_match_pax_acp() -> None:
+def test_each_ignored_variable_has_its_own_reason_and_pax_acp_blocks_the_telemetry_prefixes() -> None:
     """A variable added to `IGNORED_VARIABLES` needs its notice, and `pax acp` blocks every telemetry prefix too."""
     assert set(IGNORED_VARIABLES) == set(_IGNORED_BECAUSE)
     assert set(TELEMETRY_PREFIXES) <= set(LAUNCHER_ONLY_ENV_PREFIXES)
