@@ -559,7 +559,7 @@ A [capability hook](capabilities/custom.md) can change what the tool receives. W
 
 - A validation hook's change is on the span from its start.
 - An approval's [`ToolApproved.override_args`][pydantic_ai.tools.ToolApproved.override_args] replace the model's arguments, so the span records them as given, in place of the model's.
-- With a capability whose `before_tool_execute` or `wrap_tool_execute` can change them, the span carries no arguments while the call runs and gets them when the call ends, also when a later `before_tool_execute` hook raises. A pending span in the Logfire live view therefore shows no arguments.
+- With a capability whose `before_tool_execute` or `wrap_tool_execute` can change them, the span carries no arguments while the call runs and gets them when the call ends, also when a later `before_tool_execute` hook raises. A pending span in the Logfire live view therefore shows no arguments. A capability that overrides either hook counts, also one that hands the arguments on unchanged; the framework's own pass-through hooks, such as a durable execution capability's, don't.
 - A call stopped or moved to the background by a `wrap_tool_execute` before those hooks run keeps the model's arguments. A call whose arguments `on_tool_validate_error` supplied shows `[REDACTED]` for the whole attribute.
 - The model's call also stays on the chat spans and in `all_messages`, in the run span's `final_result` for a deferred or approval-required call, and on the `invalid tool call` span of a call whose arguments fail validation when no `before_tool_validate` hook changed them.
 
