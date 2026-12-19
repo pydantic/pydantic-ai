@@ -121,7 +121,8 @@ the type is `Autonomy`),
 files as the agent reads, inlining up to 32,000 characters of them per conversation before switching to pointers; pass a
 `RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `skills=True` (`Skills` over
 the workspace's `.agents/skills` then `.claude/skills`; personal `~/` folders are not read, and a skill below `'operator'`
-authority is offered as data through `list_skills`/`load_skill`; pass a `Skills` to use it in place of the bundled one, or
+authority is offered as data through `list_skills`/`load_skill`, and one at `'user'` is also listed in the conversation
+with its instructions arriving as framed data; pass a `Skills` to use it in place of the bundled one, or
 `False` to leave it out; an explicit `Skills` with the same ID takes precedence), `sub_agents=True` (pass a
 `SubAgents` to use it in place of the bundled one while keeping `Coder`'s delegation guidance and tool settings),
 `agent_folders=None`, `task_control=None` (a `TaskControl`
@@ -394,7 +395,7 @@ watcher = ShellJobWatcher(
 
 ## AnnounceWorkingDirectory
 
-`AnnounceWorkingDirectory()` adds one instruction line naming the workspace's working directory (The working directory is `/repo`.), so the model uses relative paths. `Shell` and `FileSystem` bring it themselves (not when `defer_loading=True`), and copies merge by its fixed `id`, so the line appears once. Add it yourself when your own tools work in `ctx.workspace`. Asking the workspace starts a sandbox that isn't running before the first request; without a workspace, or with one that is gone, the line is left out.
+`AnnounceWorkingDirectory()` adds one instruction line naming the workspace's working directory (The working directory is `/repo`.), so the model uses relative paths. `Shell` and `FileSystem` bring it themselves (not when `defer_loading=True`: a deferred one names the directory in its own loaded instructions, starting the workspace at the load (at the run's start under durable execution), and leaves the line out when an always-on announcer is active), and copies merge by its fixed `id`, so the line appears once. Add it yourself when your own tools work in `ctx.workspace`. Asking the workspace starts a sandbox that isn't running before the first request; without a workspace, or with one that is gone, the line is left out.
 
 ```python
 from pydantic_ai import Agent
@@ -803,7 +804,8 @@ whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each d
 conversation, and again on a run's first traversal after the file a note inlined changed
 (`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
 prefix stays stable. Notes are workspace-sourced `DataCapabilityPart`s, `ContextFilePathPart`
-(`<context_file_path>`) or `ContextFilePart` (`<context_file path="...">`), from
+(`<pyai:data kind="repo_context.context_file_path">`) or `ContextFilePart`
+(`<pyai:data kind="repo_context.context_file" path="...">`), from
 `pydantic_ai_harness.repo_context`; find them by type, and their `directory` field. With it on, the
 instructions also gain one static sentence: each instruction file applies to its subtree, the deeper file
 wins, and the user's direct instructions win over all of them.

@@ -193,8 +193,9 @@ Without a `description`, the catalog line is `Tools from the NAME MCP server.`, 
 it stays the same when the server connects or fails: the catalog is part of the
 agent's instructions, so it never carries the server's own instructions or title.
 Write a `description`: the agent decides whether to load the server from it.
-A server below `"operator"` authority is listed as `Tools from the NAME MCP server.`
-instead, whatever its `description` (see below). `/mcp tools NAME` lists the tools either way.
+A server below `"operator"` authority is not in the catalog: its entry goes out as a block
+of framed data at the server's authority, reading `Tools from the NAME MCP server.` whatever
+its `description` (see below). `/mcp tools NAME` lists the tools either way.
 
 Set `"defer_loading": false` (or switch off **On demand** in the form) to keep a
 server eager when most prompts use it: loading it costs the agent an extra step.
@@ -264,19 +265,26 @@ Every server accepts `authority`: `"operator"`, `"user"` or `"none"`, how much
 authority what the server adds mid-conversation, such as its instructions, has with
 the model. Below `"operator"`, Pax lowers the server's capability with
 `with_authority`, so that content reaches the model as data rather than in your
-instructions. An on-demand server below `"operator"` is listed in the catalog as
-`Tools from the NAME MCP server.`, not by its `description` or its own instructions.
-An unrecognized value is an error. Its tool names and descriptions
-still reach the model as the server wrote them.
+instructions. An on-demand server below `"operator"` is left out of the catalog: its entry goes out as
+framed data at its authority, reading `Tools from the NAME MCP server.` rather than its
+`description` or its own instructions, and the model still loads it by its id.
+An unrecognized value is an error. At `"user"`, its tool names and descriptions
+still reach the model as the server wrote them. At `"none"`, the server's tool
+names and descriptions don't reach the model as tool definitions either: it gets
+one `call_mcp_<hash>_tool` bridge tool (named by a hash of the server id, which stays out of tool definitions) and the server's tools as a catalog sent as data.
 
 Where a server is configured only caps its `authority`, and never raises it. Your
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
 field means `"operator"`. A server from a project file is capped at what
 [folder trust](docs/reference.md#folder-trust) gives that folder's files: `"none"`
-in an untrusted or undecided folder, `"operator"` in a trusted one. Outside a Git
-repository, a file Pax finds in a folder above the session's is also capped at that
-folder's own decision, so trusting a subfolder doesn't extend to it. Omitted, it has
-as much as that allows. Accepting a file with `/mcp trust accept` lets its servers
+in an untrusted or undecided folder, `"operator"` in a trusted one. For `.mcp.json` and
+`.pax/mcp_servers.json` (including the `.clai` fallback) from the session folder
+up to the repository root, Pax uses the session
+folder's trust level, even when a `/workspace` conversation runs in a sandbox.
+Outside a Git repository, a file Pax finds in a parent
+folder is also capped by that folder's own trust decision. Trusting a subfolder
+doesn't extend trust to its parents. If you omit `authority`, the server gets the
+maximum its folder allows. Accepting a file with `/mcp trust accept` lets its servers
 run; it doesn't raise the cap. A server that asks for more than its folder allows
 is capped, and Pax prints a line naming the server, the level it asked for and the
 level it got.

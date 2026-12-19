@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, Self, cast
+from typing import Any, ClassVar, Literal, Self, cast
 from unittest.mock import AsyncMock, patch
 
 import anyio
@@ -208,7 +208,7 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('openai not installed', allow_module_level=True)
 
 from pydantic_ai import ExternalToolset, FunctionToolset
-from pydantic_ai.capabilities import ProcessEventStream, ResolveModelId, SelectModel, Toolset
+from pydantic_ai.capabilities import CapabilityState, ProcessEventStream, ResolveModelId, SelectModel, Toolset
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
 from pydantic_ai.toolsets._dynamic import DynamicToolset
@@ -5098,6 +5098,130 @@ async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_th
     assert await run_workflow() == expected
 
 
+@dataclass
+class _CopyCalls(AbstractCapability[object]):
+    """A tool counts its calls in `tool_access='copy'` state, from inside its step."""
+
+    @dataclass
+    class Counts:
+        calls: int = 0
+
+    counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, tool_access='copy')
+
+
+@pytest.mark.parametrize('where', ['workflow_code', 'step', 'child_workflow'])
+async def test_dbos_copy_capability_state_crosses_into_steps(
+    dbos: DBOS, where: Literal['workflow_code', 'step', 'child_workflow']
+) -> None:
+    """A tool counts in `tool_access='copy'` state wherever DBOS runs it.
+
+    A plain function tool runs in workflow code, which recovery runs again. A dynamic toolset's tool runs in a step,
+    and a tool with `child_workflow` metadata in a child workflow: each gets the value the workflow holds, and its
+    change comes back in the recorded result.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
+    """
+    counter = _CopyCalls()
+
+    async def count_call(ctx: RunContext[object]) -> int:
+        counts = counter.counts(ctx)
+        counts.calls += 1
+        return counts.calls
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if len(returns) < 2:
+            return ModelResponse(parts=[ToolCallPart('count_call', {})])
+        return ModelResponse(parts=[TextPart(f'counted {returns[-1].content}')])
+
+    tool = Tool(count_call, metadata={'dbos': {'child_workflow': {}}} if where == 'child_workflow' else None)
+    toolset: AbstractToolset[object] = FunctionToolset([tool], id=f'copy_calls_{where}')
+    if where == 'step':
+        toolset = DynamicToolset(lambda ctx: FunctionToolset([count_call]), id='copy_calls_dynamic')
+    agent = Agent(
+        FunctionModel(model_fn),
+        deps_type=object,
+        name=f'dbos_copy_state_{where}',
+        toolsets=[toolset],
+        capabilities=[counter, DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        return (await agent.run('run')).output
+
+    # The second call started from the change the first one made.
+    assert await run_workflow() == 'counted 2'
+
+
+@dataclass
+class _RecoverToolErrors(AbstractCapability[object]):
+    """Turns a tool's unexpected error into its result, so the run goes on after it."""
+
+    async def on_tool_execute_error(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        return f'recovered from {error}'
+
+
+@pytest.mark.parametrize('error', ['model_retry', 'unexpected'])
+@pytest.mark.parametrize('where', ['workflow_code', 'step', 'child_workflow'])
+async def test_dbos_copy_capability_state_of_a_tool_that_raises(
+    dbos: DBOS, where: Literal['workflow_code', 'step', 'child_workflow'], error: Literal['model_retry', 'unexpected']
+) -> None:
+    """A change a tool made before raising `ModelRetry` is kept, and one before an unexpected error is dropped.
+
+    Wherever DBOS runs the tool, as without durable execution: a step or child workflow that fails records no result
+    to carry the change back in.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
+    """
+    counter = _CopyCalls()
+    tool_runs: list[None] = []
+
+    async def count_call(ctx: RunContext[object]) -> int:
+        counts = counter.counts(ctx)
+        counts.calls += 1
+        tool_runs.append(None)
+        if len(tool_runs) == 1:
+            if error == 'model_retry':
+                raise ModelRetry('Count again.')
+            raise RuntimeError('boom')
+        return counts.calls
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) < 5:
+            return ModelResponse(parts=[ToolCallPart('count_call', {})])
+        last_return = messages[-1].parts[-1]
+        assert isinstance(last_return, ToolReturnPart)
+        return ModelResponse(parts=[TextPart(f'counted {last_return.content}')])
+
+    tool = Tool(count_call, metadata={'dbos': {'child_workflow': {}}} if where == 'child_workflow' else None)
+    toolset: AbstractToolset[object] = FunctionToolset([tool], id=f'copy_raises_{where}')
+    if where == 'step':
+        toolset = DynamicToolset(lambda ctx: FunctionToolset([count_call]), id='copy_raises_dynamic')
+    capabilities: list[AbstractCapability[object]] = [counter, _RecoverToolErrors(), DBOSDurability()]
+    agent = Agent(
+        FunctionModel(model_fn),
+        deps_type=object,
+        name=f'dbos_copy_raises_{where}_{error}',
+        toolsets=[toolset],
+        capabilities=capabilities,
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        return (await agent.run('run')).output
+
+    assert await run_workflow() == ('counted 2' if error == 'model_retry' else 'counted 1')
+
+
 @dataclass(kw_only=True)
 class DBOSCheckpointEvent(CapabilityEvent, namespace='dbos_test', name='checkpoint'):
     label: str
@@ -8345,6 +8469,28 @@ async def test_dbos_durability_override_capabilities_entered_inside_a_workflow(d
         await run_with_function_toolset()
 
 
+async def test_dbos_durability_nested_override_built_from_effective_root_capability(dbos: DBOS) -> None:
+    """A nested override built from `effective_root_capability.capabilities` that adds nothing runs in a workflow.
+
+    The outer list leaves out the agent's auto-injected capabilities, so the outer override builds them afresh. The
+    nested list passes them through from the outer tree, and they stay infrastructure rather than additions that
+    would be refused like `run(capabilities=[ToolSearch()])`.
+    """
+    agent = Agent(
+        TestModel(custom_output_text='Echo: Hello'), name='durability_override_nested', capabilities=[DBOSDurability()]
+    )
+    bound = DBOSDurability.from_agent(agent)
+    assert bound is not None
+
+    @DBOS.workflow()
+    async def run_nested() -> str:
+        with agent.override(capabilities=[*agent.effective_root_capability.capabilities]):
+            return (await agent.run('Hello')).output
+
+    with agent.override(capabilities=[bound]):
+        assert await run_nested() == snapshot('Echo: Hello')
+
+
 @pytest.mark.parametrize('kind', ['mcp', 'dynamic'])
 async def test_dbos_durability_rejects_overridden_executing_toolsets(dbos: DBOS, kind: str) -> None:
     toolsets = {
@@ -9168,6 +9314,61 @@ async def test_dbos_mcp_server_keeps_one_session_per_workflow(dbos: DBOS, deprec
     assert counts == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 2})
     # The workflow closed the session it held; nothing keeps the server connected between runs.
     assert not toolset.is_running
+
+
+def _call_bridge_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Call the server's `echo` through the bridge of the `MCP` capability `docs`, then answer with its result."""
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(str(returns[-1].content))])
+    return ModelResponse(
+        parts=[ToolCallPart('call_mcp_46b42b42_tool', {'tool_name': 'echo', 'args_json': '{"text": "hi"}'})]
+    )
+
+
+async def test_dbos_mcp_bridge_call_runs_the_server_tool_in_its_step_and_forks_from_every_step(dbos: DBOS) -> None:
+    """A bridge call of an `MCP` capability lowered to `'none'` runs the server's tool in the server's step.
+
+    The bridge itself runs in the workflow: it parses the model's arguments and calls the server's tool through the
+    durable toolset, as a native call would, so the steps are those of a native call, and a fork from any of them
+    replays the ones before it and finishes the run.
+
+    Not a VCR test: the model is a `FunctionModel` and the server is in-process, so the steps are what's pinned.
+    """
+    from .counting_mcp import counting_mcp_server
+
+    server, counts = counting_mcp_server()
+    agent = Agent(
+        FunctionModel(_call_bridge_then_finish),
+        name='dbos_mcp_bridge',
+        capabilities=[MCP(local=server, id='docs').with_authority('none'), DBOSDurability()],
+    )
+
+    @DBOS.workflow(name='mcp_bridge_workflow')
+    async def run_workflow() -> str:
+        return (await agent.run('Echo hi.')).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await run_workflow() == 'echo: hi'
+    assert counts['tools/call'] == 1
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert [step['function_name'] for step in steps] == snapshot(
+        [
+            'dbos_mcp_bridge__mcp_server__docs.get_tools',
+            'dbos_mcp_bridge__mcp_server__docs.get_instructions',
+            'dbos_mcp_bridge__model.request',
+            'dbos_mcp_bridge__mcp_server__docs.call_tool',
+            'dbos_mcp_bridge__mcp_server__docs.get_instructions',
+            'dbos_mcp_bridge__model.request',
+        ]
+    )
+
+    for step in steps:
+        fork = await dbos.fork_workflow_async(workflow_id, step['function_id'])
+        assert await fork.get_result() == 'echo: hi'
+        forked = await dbos.list_workflow_steps_async(fork.workflow_id)
+        assert [forked_step['function_name'] for forked_step in forked] == [s['function_name'] for s in steps]
 
 
 async def test_dbos_decide_span_nests_under_chat(

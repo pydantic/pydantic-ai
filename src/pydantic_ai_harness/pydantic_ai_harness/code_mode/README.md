@@ -147,6 +147,9 @@ These tools stay regular tool calls:
   `PrefixTools`: `CodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native
   without naming them. A deferred `CombinedCapability` contributes its children's tools itself, so they
   match only its own class.
+- The bridge tool of an [`MCP` server lowered to `'none'`](https://pydantic.dev/docs/ai/capabilities/mcp/#lowering-an-untrusted-server),
+  which stays a direct tool call and is never sandboxed, so wrappers outside Code Mode, such as an
+  approval wrapper, handle the server's tools.
 
 To fold a code-execution tool, or one marked `NATIVE_IN_CODE_MODE`, anyway, set `FOLD_INTO_CODE_MODE`
 (from `pydantic_ai_harness`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so
@@ -205,6 +208,15 @@ from pydantic_ai_harness import CodeMode
 
 CodeMode(tools=lambda ctx, td: td.with_native is None)
 ```
+
+`CodeMode` can itself be an [on-demand
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/), with
+`CodeMode(defer_loading=True)`. Until the model loads it, its wrapper is skipped: the
+agent's tools are offered and called directly, and `run_code` isn't offered. On the request after
+the load, the tools move behind `run_code`, which moves the cached prefix once. A subclass that
+overrides `get_wrapper_toolset` applies its wrapper before the load instead, and so does a realtime
+session on a model that keeps its opening tools. See [Wrapper
+toolsets](https://pydantic.dev/docs/ai/capabilities/on-demand/#wrapper-toolsets).
 
 ### Metadata-based selection
 

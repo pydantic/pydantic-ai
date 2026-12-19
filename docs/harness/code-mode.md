@@ -129,6 +129,7 @@ These tools stay regular tool calls:
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model never quotes shell inside Python) and `CapabilityCreation`'s `author_capability` (its argument is a whole module). Their other tools, such as `read_file`, are folded in.
 - Tools whose metadata sets `NATIVE_IN_CODE_MODE` to `True`, such as `Shell`'s `check_command` and `stop_command`, so a background command is started, checked, and stopped the same way.
 - Every tool of a capability class listed in `native_capabilities`, also behind a wrapper such as `PrefixTools`: `CodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native without naming them. A deferred `CombinedCapability` contributes its children's tools itself, so they match only its own class.
+- The bridge tool of an [`MCP` server lowered to `'none'`](../capabilities/mcp.md#lowering-an-untrusted-server), which stays a direct tool call and is never sandboxed, so wrappers outside Code Mode, such as an approval wrapper, handle the server's tools.
 
 To fold a code-execution tool, or one marked `NATIVE_IN_CODE_MODE`, anyway, set `FOLD_INTO_CODE_MODE` (from `pydantic_ai_harness`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so instrumentation and other capabilities still treat it as code.
 
@@ -197,6 +198,8 @@ from pydantic_ai_harness import CodeMode
 
 CodeMode(tools=lambda ctx, td: td.with_native is None)
 ```
+
+`CodeMode` can itself be an [on-demand capability](../capabilities/on-demand.md), with `CodeMode(defer_loading=True)`. Until the model loads it, its wrapper is skipped: the agent's tools are offered and called directly, and `run_code` isn't offered. On the request after the load, the tools move behind `run_code`, which moves the cached prefix once. A subclass that overrides `get_wrapper_toolset` applies its wrapper before the load instead, and so does a realtime session on a model that keeps its opening tools. See [Wrapper toolsets](../capabilities/on-demand.md#wrapper-toolsets).
 
 ## Return values
 

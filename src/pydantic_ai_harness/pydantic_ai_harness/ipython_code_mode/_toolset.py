@@ -18,16 +18,17 @@ from pydantic_ai.function_signature import FunctionSignature
 from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, ToolReturnPart
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
+from pydantic_ai.toolsets._mcp_bridge import fold_bridged_tools
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai_harness._code_tools import (
     BLOCKED_CALL_REFUSAL,
     RunEndingError,
-    can_be_sandboxed,
     contains_multimodal,
     from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
+    sandboxable,
     schema_arg_names,
     signatures_and_conflicts,
     strictest_ui_visibility,
@@ -272,13 +273,15 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Return the `run_code` tool plus the tools that stay native."""
-        wrapped_tools = await self.wrapped.get_tools(ctx)
+        # A lowered MCP server's tools are offered as its bridge, which stays native, so no server definition is
+        # listed in `run_code`'s description, and an approval wrapper outside this one handles the server's tools.
+        wrapped_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx), folded_by=self)
         in_kernel: dict[str, ToolsetTool[AgentDepsT]] = {}
         native: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in wrapped_tools.items():
             tool_def = tool.tool_def
             if (
-                can_be_sandboxed(tool_def)
+                sandboxable(tool)
                 and ctx.is_tool_available(tool_def)
                 and not from_native_capability(ctx, tool_def, self.native_capabilities)
                 and await matches_tool_selector(self.tool_selector, ctx, tool_def)
