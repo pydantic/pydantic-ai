@@ -769,8 +769,6 @@ from pydantic_ai.settings import ModelSettings
 
 # In practice, a secret store the worker can reach.
 GATEWAY_KEYS = {'acme': 'key-for-acme'}
-# The models served through the gateway, the only ones that should see its key.
-GATEWAY_MODELS = {'gpt-5'}
 
 
 @dataclass
@@ -784,7 +782,7 @@ class TenantCredentials(AbstractCapability[Tenant]):
     async def resolve_model_settings(
         self, ctx: ModelResolutionContext[Tenant], *, model: Model
     ) -> ModelSettings | None:
-        if model.model_name not in GATEWAY_MODELS:
+        if model.system != 'openai':  # only the provider the gateway fronts should see its key
             return None
         key = GATEWAY_KEYS[ctx.deps.name]
         return {'extra_headers': {'Authorization': f'Bearer {key}'}}
