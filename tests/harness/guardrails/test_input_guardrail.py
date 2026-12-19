@@ -3213,7 +3213,9 @@ class TestInputGuardrailEnteringParts:
         fail = False
         seen.clear()
         await agent.run('question 1', message_history=list(reloaded.messages))
-        assert sorted(seen) == ['question 1']
+        # The failed request was never answered, so its user prompt goes out, and is screened, again: only the
+        # lowered system prompt's screening is recorded.
+        assert sorted(seen) == ['question 0', 'question 1']
 
     async def test_a_client_cannot_mark_its_lowered_system_prompts_as_screened(self) -> None:
         """A history a client sends goes through `sanitize_messages`, which drops a record of screening it claims."""
