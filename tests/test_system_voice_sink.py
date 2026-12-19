@@ -127,7 +127,11 @@ def _history() -> list[ModelMessage]:
 
 
 def _as_system_message(
-    part: CapabilityPart, *, inlines_text_file: InlinesTextFile, file_texts: Callable[[UserPromptPart], list[str]]
+    part: CapabilityPart,
+    *,
+    inline_system: bool,
+    inlines_text_file: InlinesTextFile,
+    file_texts: Callable[[UserPromptPart], list[str]],
 ) -> RenderedCapabilityPart:
     """A broken renderer that sends a capability part's text as a system message."""
     content = part.model_content()

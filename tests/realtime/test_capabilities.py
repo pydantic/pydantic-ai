@@ -83,6 +83,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserContent,
     UserPromptPart,
+    sanitize_messages,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -565,8 +566,9 @@ async def test_lowered_deferred_capability_is_left_out_of_the_catalog_but_loads_
     assert "Capability 'pirate' loaded." in str(result_event.part.content)
 
 
-async def test_load_capability_from_tool_is_rejected_in_a_session() -> None:
-    """Loading a capability from code isn't supported in a session; the model's `load_capability` tool is.
+@pytest.mark.parametrize('method', ['load_capability', 'unload_capability'])
+async def test_load_capability_from_tool_is_rejected_in_a_session(method: str) -> None:
+    """Loading or unloading a capability from code isn't supported in a session; the model's `load_capability` tool is.
 
     The `UserError` ends the session, like any other `UserError` a session tool raises.
     """
@@ -582,14 +584,17 @@ async def test_load_capability_from_tool_is_rejected_in_a_session() -> None:
 
     @agent.tool
     async def open_case(ctx: RunContext[object]) -> str:
-        ctx.load_capability('pirate')
+        if method == 'load_capability':
+            ctx.load_capability('pirate')
+        else:
+            ctx.unload_capability('pirate')
         return 'Case opened.'  # pragma: no cover
 
     model = _RecordingModel(
         connection_events=[ToolCall(tool_call_id='tc_1', tool_name='open_case', args='{}'), ResponseDone()],
     )
 
-    with pytest.raises(UserError, match=r'`ctx.load_capability\(\)` is not supported in a realtime session\.'):
+    with pytest.raises(UserError, match=rf'`ctx.{method}\(\)` is not supported in a realtime session\.'):
         await _drain(agent, model, capabilities=[Pirate()])
 
 
@@ -2414,6 +2419,119 @@ async def test_a_processor_that_drops_the_load_unloads_the_capabilitys_tools() -
     assert result.content != 'Sunny in Oslo.'
 
 
+async def _revoked_refunds_history() -> tuple[Callable[[], Capability[None]], list[ModelMessage]]:
+    """A `refunds` capability factory, and the history of a run in which the model loaded it and the application
+    unloaded it with `reloadable=False`.
+    """
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    async def refund_status(order_id: str) -> str:  # pragma: no cover
+        """Look up a refund."""
+        return f'{order_id}: refunded'
+
+    def refunds() -> Capability[None]:
+        return Capability[None](
+            id='refunds',
+            description='Refund tools.',
+            instructions='Quote the refund policy.',
+            toolsets=[toolset],
+            defer_loading=True,
+        )
+
+    def load_then_revoke(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'})])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('close_for_good', {})])
+        return ModelResponse(parts=[TextPart('Closed.')])
+
+    seed_agent: Agent[None, str] = Agent(
+        FunctionModel(load_then_revoke), deps_type=type(None), capabilities=[refunds()]
+    )
+
+    @seed_agent.tool
+    def close_for_good(ctx: RunContext[None]) -> str:
+        return f'unloaded: {ctx.unload_capability("refunds", reloadable=False)}'
+
+    return refunds, (await seed_agent.run('Was I refunded?')).all_messages()
+
+
+async def test_a_revocation_a_processor_strips_from_the_seed_still_refuses_the_capability() -> None:
+    """A processor that strips a `reloadable=False` unload's record from the seed doesn't let the model load it again.
+
+    As in a standard run, the revocation is recorded again in the processed seed, so the session keeps it.
+    """
+    refunds, history = await _revoked_refunds_history()
+
+    def without_revocations(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [
+            replace(
+                message,
+                parts=[
+                    part for part in message.parts if not (isinstance(part, CapabilityLoadDeltaPart) and part.unloaded)
+                ],
+            )
+            if isinstance(message, ModelRequest)
+            else message
+            for message in messages
+        ]
+
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[refunds(), ProcessHistory(without_revocations)])
+    async with agent.realtime(model, message_history=history).session() as session:
+        events = await _converse(
+            session,
+            connection,
+            [
+                _call('load_capability', '{"id": "refunds"}', call_id='load'),
+                _call('refund_status', '{"order_id": "A1"}', call_id='status'),
+                _ANSWER,
+            ],
+        )
+
+    load, status = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    assert load.content == (
+        "Capability 'refunds' was unloaded and is no longer available: do not call `load_capability` for it again."
+    )
+    assert status.content == (
+        "Tool 'refund_status' is not available: its capability 'refunds' was unloaded and is no longer available."
+    )
+    assert model.last_instructions is not None
+    assert 'Quote the refund policy.' not in model.last_instructions
+
+
+async def test_a_client_load_in_the_seed_does_not_end_a_revocation_in_the_server_history() -> None:
+    """A load a client's sanitized history holds can't undo an application's revocation the server's history records.
+
+    The session drops the client's load before it reads which capabilities are loaded, as a standard run does, so the
+    capability's tool is refused.
+    """
+    refunds, history = await _revoked_refunds_history()
+    client_messages: list[ModelMessage] = [
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='c')]),
+        ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='c')]),
+    ]
+
+    connection = _ScriptedConnection()
+    model = FakeRealtimeModel(connection, profile=_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[refunds()])
+    seed = [*history, *sanitize_messages(client_messages)]
+    async with agent.realtime(model, message_history=seed).session() as session:
+        events = await _converse(
+            session, connection, [_call('refund_status', '{"order_id": "A1"}', call_id='status'), _ANSWER]
+        )
+
+    [status] = [event.part for event in events if isinstance(event, FunctionToolResultEvent)]
+    assert status.content == (
+        "Tool 'refund_status' is not available: its capability 'refunds' was unloaded and is no longer available."
+    )
+    assert model.last_instructions is not None
+    assert 'Quote the refund policy.' not in model.last_instructions
+
+
 @pytest.mark.parametrize('drop_the_load', [False, True])
 async def test_on_a_model_without_updates_a_processor_that_drops_the_load_refuses_the_session(
     drop_the_load: bool,
@@ -2898,6 +3016,47 @@ async def test_capability_with_uncalled_hook_warns() -> None:
     assert [str(warning.message) for warning in record] == [
         _uncalled_hooks_warning('`_ModelRequestCap`', '`before_model_request`')
     ]
+
+
+async def test_state_warns_that_a_session_does_not_collect_it() -> None:
+    """A session doesn't collect state yet, so `get_state` and the state decorators warn, and nothing else does.
+
+    A `Capability` with no state functions doesn't warn, and a state function below `'operator'` doesn't set off the
+    warning about lowered instructions: it has none.
+    """
+
+    class _Stated(AbstractCapability[None]):
+        def get_state(self, ctx: RunContext[None]) -> dict[str, str]:
+            return {'doc': 'The document.'}  # pragma: no cover
+
+    class Overriding(Capability[None]):
+        def get_state(self, ctx: RunContext[None]) -> dict[str, str]:
+            return {'doc': 'The document.'}  # pragma: no cover
+
+    shop = Capability[None](id='shop')
+
+    @shop.state(authority='user')
+    def cart() -> str:
+        return 'milk'  # pragma: no cover
+
+    agent = Agent[None, str](
+        capabilities=[_Stated(), Overriding(id='doc'), shop, Capability(id='plain')], deps_type=type(None)
+    )
+
+    @agent.state(authority='user')
+    def page() -> str:
+        return 'checkout'  # pragma: no cover
+
+    with pytest.warns(UserWarning) as record:
+        await _drain(agent, _RecordingModel())
+    assert sorted(str(warning.message) for warning in record) == sorted(
+        [
+            _uncalled_hooks_warning('`_Stated`', '`get_state`'),
+            _uncalled_hooks_warning("`Overriding` (id='doc')", '`get_state`'),
+            _uncalled_hooks_warning("`Capability` (id='shop')", '`get_state`'),
+            _uncalled_hooks_warning("`@agent.state` function for 'page'", '`get_state`'),
+        ]
+    )
 
 
 async def test_prepare_model_request_hook_warns() -> None:

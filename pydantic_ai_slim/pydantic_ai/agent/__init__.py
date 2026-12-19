@@ -86,12 +86,14 @@ from .._cancel import (
     take_run_binding,
 )
 from .._capability_activation import activate_capabilities, deactivate_capabilities
+from .._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
-from .._deferred_capabilities import registered_loaded_capability_ids
+from .._deferred_capabilities import registered_loaded_capability_ids, without_client_loads_of_revoked
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
+    CALLER_BLOCK_RUN_VAR,
     CURRENT_RUN_CONTEXT_VAR,
     RUN_STEP_VALUES_VAR,
     ContextValues,
@@ -116,6 +118,12 @@ from ..capabilities import (
     ModelSelection,
     ModelSelector,
     ToolSearch as ToolSearchCap,
+)
+from ..capabilities._context_state import (
+    ContextState,
+    StateDecorator,
+    StateFuncT,
+    add_state_function,
 )
 from ..capabilities._deactivation import suspends_run
 from ..capabilities._dynamic import (
@@ -394,8 +402,10 @@ class _WrapRunHandoff:
         with set_current_run_context(self.run_ctx):
             # Carried into the caller's task with what `before_run` sets: which run's values that task holds.
             RUN_STEP_VALUES_VAR.set(self.step_values)
-            # A load from code in `before_run` takes effect on the run's first request.
-            with capability_load_window(self.run_ctx.pending_messages):
+            # A load from code in `before_run` takes effect on the run's first request. When that only continues a
+            # suspended response, an unload can't, as from that request's `before_model_request`.
+            continues_suspended = _ends_in_suspended_response(self.run_ctx.messages)
+            with capability_load_window(self.run_ctx.pending_messages, continues_suspended=continues_suspended):
                 await self.run_capability.before_run(self.run_ctx)
             current_ctx = contextvars.copy_context()
         # Capture context vars set by wrap_run/before_run so they can be propagated to the
@@ -488,6 +498,10 @@ class _WrapRunHandoff:
                 run_error.__context__ = wrap_exc  # pragma: lax no cover
 
 
+def _ends_in_suspended_response(messages: Sequence[_messages.ModelMessage]) -> bool:
+    return bool(messages) and isinstance(messages[-1], _messages.ModelResponse) and messages[-1].state == 'suspended'
+
+
 def _step_context_values(wrap_context: ContextValues) -> list[tuple[ContextVar[Any], Any]]:
     """The values `wrap_run` and `before_run` set, to apply again for each of the run's steps.
 
@@ -505,7 +519,13 @@ def _restore_body_context(body_context: contextvars.Context, wrap_context: Conte
     run's own, or the marker of which run's values are current. Nor `wrap_context`'s variables, which the caller passes
     when its task held another run's values as the body ended, and sets to this run's itself.
     """
-    skipped = {_run_user.USER_ID_VAR, CURRENT_RUN_CONTEXT_VAR, RUN_STEP_VALUES_VAR, *(var for var, _ in wrap_context)}
+    skipped = {
+        _run_user.USER_ID_VAR,
+        CURRENT_RUN_CONTEXT_VAR,
+        RUN_STEP_VALUES_VAR,
+        CALLER_BLOCK_RUN_VAR,
+        *(var for var, _ in wrap_context),
+    }
     for var in body_context:
         if var not in skipped:
             var.set(body_context[var])
@@ -568,7 +588,8 @@ async def _run_lifecycle_hooks(
         raise
 
     # Propagate context vars set by wrap_run/before_run to the caller's task.
-    context_tokens = _set_context_vars(handoff.wrap_context)
+    # The caller's block is not a step of the run: runs it starts are not enclosed by it (see `current_enclosing_runs`).
+    context_tokens = _set_context_vars([*handoff.wrap_context, (CALLER_BLOCK_RUN_VAR, run_ctx)])
     if restore_context_on is not None:
         restore_context_on.callback(_reset_context_vars, context_tokens)
 
@@ -1225,6 +1246,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # instructions, tools or model settings, and while it holds no listeners `listens_to()` is
         # False and the dispatch gate skips it entirely.
         self._event_hooks: Hooks[AgentDepsT] = Hooks()
+        # State registered with `@agent.state`, by key. Like the listeners, it joins each run's capabilities in
+        # `_base_run_capability`, so it survives an overridden root capability as `@agent.instructions` do.
+        self._state: dict[str, ContextState[AgentDepsT]] = {}
 
         self._root_capability = CombinedCapability(capabilities)
         _validate_capability_ids(self._root_capability.capabilities)
@@ -2286,6 +2310,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     spec_metadata=resolved.metadata if resolved is not None else None,
                 )
             )
+        # A client's history can't undo an application's revocation in the history the server holds.
+        message_history = without_client_loads_of_revoked(message_history)
         resolved_run_id = _agent_graph.resolve_run_id(run_id, message_history)
         state = _agent_graph.GraphAgentState(
             message_history=list(message_history) if message_history else [],
@@ -3330,6 +3356,85 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         return decorator if func is None else decorator(func)
 
+    def state(
+        self,
+        *,
+        authority: _messages.Authority,
+        key: str | None = None,
+        description: str | None = None,
+        render: Callable[[Any], _messages.StructuredContent] | None = None,
+        on_change: Literal['append', 'rewrite'] = 'append',
+    ) -> StateDecorator[AgentDepsT]:
+        """Decorator to register a function that generates the current value of a piece of state the model sees.
+
+        The state is generated: the function computes it from the run context when each model request is made, such as
+        by looking something up, reading a cache or reading `deps`. It isn't somewhere for a capability to keep its own
+        run state, which is never sent to the model.
+
+        Values go in state, not in instructions: a value your code reads at run time rather than writes itself, such as
+        the user's name, a UI's state or a document's contents, belongs in state even when it doesn't change. The
+        instructions say how the agent behaves, and stay the same while what they're about changes. The function is
+        called before each model request, and Pydantic AI records what changed in the message history as
+        [`StatePart`][pydantic_ai.messages.StatePart]s, as
+        [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state] describes: a value that didn't change
+        adds nothing, and a change is appended rather than rewriting what the model saw before.
+
+        Optionally takes [`RunContext`][pydantic_ai.tools.RunContext] as its only argument, and can be sync or async.
+        It returns text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent], or any value Pydantic can
+        serialize to JSON; `None` withdraws the key, and an empty string, mapping or list is stated as its value. Under
+        [durable execution](../durable_execution/overview.md) it runs in workflow code, and again on every replay, so
+        it must be deterministic: read values from the run's `deps`, or fetch them through a
+        [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do
+        I/O directly.
+
+        Example:
+        ```python
+        from pydantic_ai import Agent, RunContext
+
+        agent = Agent('test', deps_type=str)
+
+        @agent.state(authority='user')
+        def current_user(ctx: RunContext[str]) -> str:
+            return ctx.deps
+        ```
+
+        Args:
+            authority: The [authority][pydantic_ai.messages.Authority] the state is stated with: `'user'` for
+                anything the user wrote or controls, such as their name or a UI's state, `'none'` for state a server or
+                tool reported, and `'operator'` only for state your own code decides, sent like an instruction change:
+                a mid-conversation system message where the model supports one, and a `<system>` block in the user
+                turn otherwise. Required: who the state comes from is the one thing the framework can't tell.
+            key: The key the state is stated under, shown to the model. Defaults to the function's name.
+            description: What the value is, such as `'The items in the user's cart.'`, which the model is told in
+                the application's voice with each full value. Stored as the statement's
+                [`description`][pydantic_ai.messages.StatePart.description], not in the value; a `StatePart` the
+                function returns keeps a description of its own.
+            render: How to render the value as text, in place of compact JSON: a function from the value to a
+                [`StructuredContent`][pydantic_ai.messages.StructuredContent], such as one with `format='xml'`, a
+                `tag` or a `description`. A change to a value rendered this way is sent as a unified diff of its text
+                rather than as a JSON Patch.
+            on_change: How the history keeps a changed value: see
+                [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change].
+
+        Raises:
+            UserError: If the key isn't a valid [`StatePart.key`][pydantic_ai.messages.StatePart.key], or a state
+                function for the same key is already registered on this agent.
+        """
+
+        def decorator(func: StateFuncT) -> StateFuncT:
+            add_state_function(
+                self._state,
+                func,
+                key=key,
+                authority=authority,
+                description=description,
+                render=render,
+                on_change=on_change,
+            )
+            return func
+
+        return decorator
+
     async def system_prompt_parts(
         self,
         *,
@@ -4157,12 +4262,15 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """
         override_cap = self._override_root_capability.get()
         base = self._effective_root_capability()
+        # Wrapped here rather than in `_root_capability` so an override of it cannot drop the state or the
+        # listeners; state functions and `Hooks` need no `for_agent` pass. `CombinedCapability` re-sorts, so they
+        # join after the agent's own capabilities but still yield to one that asks for `position='innermost'` —
+        # see `on_event`'s docstring.
+        agent_level: list[AbstractCapability[AgentDepsT]] = [*self._state.values()]
         if self._event_hooks.has_on_event:
-            # Wrapped here rather than in `_root_capability` so an override of it cannot drop the
-            # listeners; `Hooks` binds to itself, so it needs no `for_agent` pass. `CombinedCapability`
-            # re-sorts, so this joins after the agent's own capabilities but still yields to one that
-            # asks for `position='innermost'` — see `on_event`'s docstring.
-            base = CombinedCapability([base, self._event_hooks])
+            agent_level.append(self._event_hooks)
+        if agent_level:
+            base = CombinedCapability([base, *agent_level])
         return base, override_cap is not None
 
     def _run_capability_resolutions(self) -> dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]]:
@@ -4901,6 +5009,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             model = infer_realtime_model(model)
 
         deps = self._get_deps(deps)
+        # A client's history can't undo an application's revocation in the history the server holds, as in `iter`, so
+        # the session's context, loaded capabilities and seed all start from the filtered history.
+        message_history = without_client_loads_of_revoked(message_history)
         # Resolved, not passed through: a session inherits the conversation it continues and mints a fresh
         # id otherwise, so telemetry and a later handoff line up with a classic run — and `'new'` means
         # "fork off this history" here too rather than becoming a literal id shared by every such session.
@@ -6265,6 +6376,10 @@ async def _process_realtime_seed(
     # as a standard run's is before its processors run.
     run_context.messages[:] = seeded_history
     processed = await run_capability.process_history(run_context, list(seeded_history))
+    # A revocation outlives whatever the processors dropped, as it does in a standard run.
+    processed = keep_revocations_after_processing(
+        seeded_history, processed, deferred_ids=deferred_capability_ids(run_context)
+    )
     run_context.messages[:] = processed
     return list(processed)
 
@@ -6367,7 +6482,7 @@ def _warn_realtime_uncalled_hooks(run_capability: AbstractCapability[Any]) -> No
     run_capability.apply(visit)
     for capability, hooks in found.values():
         if hooks:
-            name = f'`{type(capability).__name__}`' + (f' (id={capability.id!r})' if capability.id else '')
+            name = capability._realtime_name  # pyright: ignore[reportPrivateUsage]
             warnings.warn(
                 f'Capability {name} implements {", ".join(f"`{hook}`" for hook in hooks)}, which realtime '
                 'sessions never call, so it may not work as intended in this session. See '
@@ -6875,7 +6990,12 @@ def _session_loaded_capability_ids(
     ]
     _warn_lowered_instructions_not_sent(
         [
-            *(lowered_block_id(source.capability) for source in run_capability._lowered_instruction_sources()),  # pyright: ignore[reportPrivateUsage]
+            # Only the ones with instructions to leave out: an `@agent.state` function's capability has none.
+            *(
+                lowered_block_id(source.capability)
+                for source in run_capability._lowered_instruction_sources()  # pyright: ignore[reportPrivateUsage]
+                if source.capability._collect_instructions()  # pyright: ignore[reportPrivateUsage]
+            ),
             *(capability_id for capability_id, _ in loaded if capability_id not in ids),
         ]
     )
