@@ -306,7 +306,9 @@ A path check, such as "only under `/app`", needs to know where a path really lea
 [`resolve(path)`][pydantic_ai.workspaces.Workspace.resolve], which collapses `..` as text, so check
 `realpath(await ws.resolve(path))`, as [`RootedWrites`](#wrapping-a-workspace) does.
 
-- `LocalWorkspaceBackend` uses `os.path.realpath`.
+- `LocalWorkspaceBackend` and `WindowsWorkspaceBackend` use
+  [`host_realpath`][pydantic_ai.workspaces.host_realpath], which on Windows stops at a link to a network share
+  rather than connect to it. Code resolving host paths synchronously can call it too.
 - A backend with commands but no [`SupportsRealpath`][pydantic_ai.workspaces.SupportsRealpath] follows links
   with `readlink`. If the image has no `readlink`, it raises `WorkspaceError`.
 - A backend with neither only normalizes the text. That is exact for storage without symlinks, such as an

@@ -70,7 +70,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceUnavailableError,
     WrapperWorkspace,
-    _host as host_module,
+    _host as host_module,  # pyright: ignore[reportPrivateUsage]
     lowest_authority_under,
 )
 from pydantic_ai.workspaces.workspace import workspace_layers
