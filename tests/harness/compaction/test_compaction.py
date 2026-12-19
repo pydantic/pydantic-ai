@@ -89,6 +89,7 @@ from pydantic_ai.messages import (
     TextPart as _TP,
     TextPartDelta,
     ThinkingPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolKind,
     ToolResultSource,
@@ -408,6 +409,10 @@ def _retry_history() -> list[ModelMessage]:
 
 _BASE64_PAYLOAD = base64.b64encode(b'binary blob 0123 4567 89ab' * 10).decode()
 _COMPACT_JSON = '{"id": 1, "name": "x", "tags": [1, 2, 3]}' * 10
+
+
+_LOOKUP_WITHDRAWN = ToolAvailabilityDeltaPart(tools_removed=['lookup'])
+"""What a run of an agent without `lookup` records about the history's calls to it, on the last request."""
 
 
 def _parts(messages: Sequence[ModelMessage]) -> list[ModelRequestPart | ModelResponsePart]:
@@ -832,7 +837,7 @@ class TestSlidingWindowCompaction:
         sw = SlidingWindowCompaction(keep_messages=5, preserve_first_user_message=False)
         messages = _retry_history()
         result = await compacted(sw, messages)
-        assert _parts(_kept(result)) == _parts(messages[1:])
+        assert _parts(_kept(result)) == [*_parts(messages[1:]), _LOOKUP_WITHDRAWN]
 
     @pytest.mark.parametrize(('tool_name', 'cutoff'), [('fn', 1), (None, 2)])
     async def test_keep_tokens_keeps_a_legacy_retry_with_its_call_only_when_it_names_a_tool(
@@ -1478,7 +1483,7 @@ class TestCompaction:
         summary, *kept = await compacted(comp, messages)
         assert isinstance(summary, ModelRequest)
         assert summary.parts == [_ours('summary')]
-        assert _parts(kept) == _parts(messages[1:])
+        assert _parts(kept) == [*_parts(messages[1:]), _LOOKUP_WITHDRAWN]
 
     async def test_keep_zero_keeps_the_request_being_answered(self):
         comp = SummarizingCompaction(

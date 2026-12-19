@@ -134,6 +134,7 @@ async def test_openai_chat_sends_the_json_string_field(allow_model_requests: Non
             },
             {'role': 'assistant', 'content': 'It is delayed.'},
             {'role': 'user', 'content': 'Thanks.'},
+            {'role': 'user', 'content': '<system>The following tool(s) are no longer available: `fetch_page`</system>'},
         ]
     )
 
@@ -188,7 +189,13 @@ async def test_bedrock_converse_sends_the_json_string_field(allow_model_requests
                 ],
             },
             {'role': 'assistant', 'content': [{'text': 'It is delayed.'}]},
-            {'role': 'user', 'content': [{'text': 'Thanks.'}]},
+            {
+                'role': 'user',
+                'content': [
+                    {'text': 'Thanks.'},
+                    {'text': '<system>The following tool(s) are no longer available: `fetch_page`</system>'},
+                ],
+            },
         ]
     )
 
@@ -234,6 +241,7 @@ async def test_groq_sends_the_json_string_field(allow_model_requests: None):
             },
             {'role': 'assistant', 'content': 'It is delayed.'},
             {'role': 'user', 'content': 'Thanks.'},
+            {'role': 'system', 'content': 'The following tool(s) are no longer available: `fetch_page`'},
         ]
     )
 
