@@ -153,10 +153,10 @@ class _ToolLog(AbstractCapability[object]):
 def _prompt(messages: list[ModelMessage]) -> str:
     """The task or prompt the run was started with, past what a workspace below `'operator'` states as data.
 
-    `AnnounceWorkingDirectory` states the working directory in a `<pyai:...>` frame in the first request then, after
-    the prompt.
+    `AnnounceWorkingDirectory` states the working directory as framed data in the first request then, after the
+    prompt, with a `<system>` note about the frame.
     """
-    return next(text for text in reversed(sent_texts(messages[:1])) if not text.lstrip().startswith('<pyai:'))
+    return next(text for text in reversed(sent_texts(messages[:1])) if not text.lstrip().startswith('<'))
 
 
 def _finish_or_delegate(seen: dict[str, str], messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1047,9 +1047,9 @@ Available sub-agents:
         """One conversation, stored as JSON between runs, at `'operator'`, then `'user'` (as after Pax's `/trust` is
         withdrawn), then `'operator'` with a `'none'` zone (as `pin_accepted_files` adds), then plain `'operator'`.
 
-        Each change of the note is appended to the history: the note, the qualified note, and then its withdrawal.
-        The instructions themselves are stated again when the authority crosses `'operator'`, as the working
-        directory `Shell` and `FileSystem` announce moves between them and the conversation (#18719). The first run's
+        The working directory `Shell` and `FileSystem` announce moves between the instructions and the conversation
+        when the authority crosses `'operator'`, so those runs state the instructions again, with the note they call
+        for (#18719). The note's withdrawal, at plain `'operator'` after the zone, is appended. The first run's
         instructions are the guidance as `Coder` sent it before the note existed, with nothing added.
         """
         backend = LocalWorkspaceBackend(tmp_path)
@@ -1070,24 +1070,31 @@ Available sub-agents:
             stored = ModelMessagesTypeAdapter.dump_json(result.all_messages())
         messages = ModelMessagesTypeAdapter.validate_json(stored)
         assert [
+            [
+                part.content
+                for part in baseline.instructions
+                if isinstance(part, InstructionPart) and part.name == 'instruction_files'
+            ]
+            for baseline in _instruction_records(messages, InstructionBaselinePart)
+            if isinstance(baseline, InstructionBaselinePart)
+        ] == [
+            [],
+            [
+                "At this workspace's authority, instruction files (AGENTS.md, CLAUDE.md), including a subdirectory's, "
+                "aren't loaded as instructions, so they aren't in your context as instructions, "
+                'whatever the guidance above says.'
+            ],
+            [
+                'Per-path authority in this workspace can keep instruction files (AGENTS.md, CLAUDE.md), including a '
+                "subdirectory's, from being loaded as instructions; only those that were loaded are in your context "
+                'as instructions.'
+            ],
+        ]
+        assert [
             (str(part.id), part.content)
             for part in _instruction_records(messages, InstructionDeltaPart)
             if isinstance(part, InstructionDeltaPart) and str(part.id).startswith('capability:coder_instructions')
-        ] == [
-            (
-                'capability:coder_instructions:instruction_files',
-                "At this workspace's authority, instruction files (AGENTS.md, CLAUDE.md), including a subdirectory's, "
-                "aren't loaded as instructions, so they aren't in your context as instructions, "
-                'whatever the guidance above says.',
-            ),
-            (
-                'capability:coder_instructions:instruction_files',
-                'Per-path authority in this workspace can keep instruction files (AGENTS.md, CLAUDE.md), including a '
-                "subdirectory's, from being loaded as instructions; only those that were loaded are in your context "
-                'as instructions.',
-            ),
-            ('capability:coder_instructions:instruction_files', None),
-        ]
+        ] == [('capability:coder_instructions:instruction_files', None)]
         guidance, _ = coder_instructions(autonomy='high', repo_context=RepoContext(walk_up='repo_root'))
         first = messages[0]
         assert isinstance(first, ModelRequest)
