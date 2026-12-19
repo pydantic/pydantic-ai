@@ -147,6 +147,9 @@ These tools stay regular tool calls:
   `PrefixTools`: `CodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native
   without naming them. A deferred `CombinedCapability` contributes its children's tools itself, so they
   match only its own class.
+- The bridge tool of an [`MCP` server lowered to `'none'`](https://pydantic.dev/docs/ai/capabilities/mcp/#lowering-an-untrusted-server),
+  which stays a direct tool call and is never sandboxed, so wrappers outside Code Mode, such as an
+  approval wrapper, handle the server's tools.
 
 To fold a code-execution tool, or one marked `NATIVE_IN_CODE_MODE`, anyway, set `FOLD_INTO_CODE_MODE`
 (from `pydantic_ai_harness`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so

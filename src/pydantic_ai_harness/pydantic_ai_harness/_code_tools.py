@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDenied, ToolUIVisibility
+from pydantic_ai.toolsets._mcp_bridge import bridge_tool_of
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
@@ -89,6 +90,16 @@ def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
     if metadata.get(FOLD_INTO_CODE_MODE) is True:
         return True
     return metadata.get(NATIVE_IN_CODE_MODE) is not True and not is_code_execution_tool(tool_def)
+
+
+def sandboxable(tool: ToolsetTool[Any]) -> bool:
+    """Whether `tool` may go inside `run_code`: `can_be_sandboxed`, and not a lowered MCP server's bridge.
+
+    Code calls a sandboxed tool through the toolset its code mode wraps, so a wrapper outside the code mode (an
+    approval wrapper, say) wouldn't handle the server's tool a sandboxed bridge call runs. Kept native, the bridge is
+    dispatched by the run's tool manager, which sends the server call through every wrapper, as a native call goes.
+    """
+    return can_be_sandboxed(tool.tool_def) and bridge_tool_of(tool) is None
 
 
 def check_native_capabilities(classes: Sequence[object]) -> None:

@@ -337,6 +337,8 @@ class ConstructModelInWorkflow:
         # Positive coverage of the `google.auth` (+`certifi`) passthrough: `google-genai` lazily
         # imports `google.auth` during construction, which the sandbox flags without it.
         pytest.param('gateway/google-cloud:gemini-2.5-pro', 'GoogleModel', id='gateway-google'),
+        # `gateway/doubleword:` imports its own provider class lazily while inferring the model's profile.
+        pytest.param('gateway/doubleword:deepseek-ai/DeepSeek-V4.1-Flash', 'OpenAIChatModel', id='gateway-doubleword'),
     ],
 )
 async def test_model_construction_in_workflow_passes_sandbox(

@@ -817,8 +817,15 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
     assert len(request_run_ids) == 1
 
 
-async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Path) -> None:
+async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Two jobs finishing while idle coalesce into one automated turn delivering both completion hints.
+
+    Each job has its own watcher task, so the first one to see its job finish wakes the session on its own.
+    The woken turn would race the second job's poll: if it starts first, the second notice arrives
+    `'when_idle'` into that turn and costs it an extra model request. The wake is held until both jobs
+    have reported, so both notices are pending when the woken turn starts.
 
     Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
     real background jobs, not a provider exchange.
@@ -872,6 +879,18 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
+    # The watcher calls `wake()` once per job it records finished while idle: hold the first call until
+    # the second, so the woken turn starts with both notices pending whichever job's poll comes first.
+    wake = shell.wake
+    wake_calls = 0
+
+    def wake_once_both_finished() -> bool:
+        nonlocal wake_calls
+        wake_calls += 1
+        return wake() if wake_calls == 2 else True
+
+    monkeypatch.setattr(shell, 'wake', wake_once_both_finished)
+
     async def drive() -> None:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             # The fakes are registered by `respond` step 1 above; finishing them wakes the session once.
@@ -886,13 +905,13 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
             shell.send_input('/exit')
 
     reason = None
-    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
 
     assert reason == 'exit'
     await shell.close(reason)
+    assert wake_calls == 2
     assert turn_step == 2
     notices = _job_notices(shell.session.messages)
     assert {part.tool_call_id for part in notices} == {'c1', 'c2'}

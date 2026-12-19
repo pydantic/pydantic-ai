@@ -46,6 +46,12 @@ from pydantic_ai_pax.runtime.session import scope_authority, set_folder_authorit
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 NOTE = 'Repository server note.'
+CATALOG = (
+    '{"bridge_tool": "call_mcp_66721893_tool", "server": "mcp_repo", "tools": [{"name": "repo_lookup", '
+    '"input_schema": {"additionalProperties": false, "properties": {}, "type": "object"}}]}'
+)
+STATED = f'{NOTE}\n\n{CATALOG}'
+"""What an untrusted server's capability states as data: its instructions, then its tool catalog."""
 
 
 def connect_in_process(monkeypatch: pytest.MonkeyPatch, *, include_instructions: bool = False) -> None:
@@ -207,32 +213,35 @@ async def test_an_on_demand_project_server_has_the_authority_folder_trust_gives_
 ) -> None:
     """`/mcp trust accept` lets the repository's servers run; the folder's trust decides their authority.
 
-    Your server `mine` is offered whatever the folder's trust, and the model loads `repo` on its first step.
+    Your server `mine` is offered whatever the folder's trust, and the model loads `repo` on its first step. Below
+    `'operator'` its tools are called through its bridge tool, not offered as themselves.
     """
     project_file(tmp_path, eager=False)
     recorded = Recorded(load='mcp_repo')
     await run_session(tmp_path, recorded, trusted=trusted)
     assert recorded.authorities == {'mcp_repo': expected}
-    assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
 
 
 @pytest.mark.parametrize(('trusted', 'expected'), [(True, None), (False, 'none')], ids=['trusted', 'untrusted'])
 async def test_an_eager_project_server_below_operator_is_its_own_lowered_capability(
     tmp_path: Path, trusted: bool, expected: Authority | None
 ) -> None:
-    """At `'operator'` an eager project server is offered with your eager servers, as before; below it, on its own."""
+    """At `'operator'` an eager project server is offered with your eager servers, as before; below it, on its own, through its bridge."""
     project_file(tmp_path, eager=True)
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=trusted)
     assert recorded.authorities == ({} if expected is None else {'mcp_repo': expected})
-    assert recorded.tools == ['mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected is None else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['mine_check', *repo_tools])
 
 
 async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """End to end: below `'operator'`, the server's instructions reach the model as framed user-voice data, never in
-    the instructions, and history records them as stated at `'none'`."""
+    """End to end: below `'operator'`, the server's instructions and tool catalog reach the model as framed user-voice
+    data, never in the instructions, and history records them as stated at `'none'`."""
     connect_in_process(monkeypatch, include_instructions=True)
     project_file(tmp_path, eager=True)
     recorded = Recorded()
@@ -247,11 +256,11 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
     assert stated == [
         InstructionDeltaPart(
             id=InstructionId(CapabilityInstructionSource('mcp_repo')),
-            content=NOTE,
+            content=STATED,
             source=CapabilitySource('mcp_repo', authority='none'),
         )
     ]
-    assert all(NOTE not in instructions for instructions in recorded.instructions)
+    assert all(NOTE not in instructions and CATALOG not in instructions for instructions in recorded.instructions)
     received = [
         (part.part_kind, ''.join(item.content for item in part.content if isinstance(item, TextContent)))
         for message in recorded.messages[-1]
@@ -262,7 +271,7 @@ async def test_an_untrusted_project_servers_instructions_are_stated_as_data(
     assert received == [
         (
             'user-prompt',
-            f'<pyai:data kind="pydantic_ai.capability_instructions" capability="mcp_repo">{NOTE}</pyai:data>',
+            f'<pyai:data kind="pydantic_ai.capability_instructions" capability="mcp_repo">\n{STATED}\n</pyai:data>',
         )
     ]
 
@@ -295,7 +304,8 @@ async def test_a_project_file_above_the_start_folder_has_the_level_of_the_folder
     recorded = Recorded(load='mcp_repo')
     await run_session(tmp_path, recorded, trusted=trusted, start=start)
     assert recorded.authorities == {'mcp_repo': expected}
-    assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
 
 
 @pytest.mark.parametrize('kind', ['claude', 'pax'])
@@ -313,7 +323,8 @@ async def test_a_sandboxed_run_still_gives_the_project_file_the_level_of_the_ses
     await run_session(folder, recorded, trusted=trusted, elsewhere=sandbox)
     assert recorded.working_dirs == [str(sandbox.resolve())]
     assert recorded.authorities == {'mcp_repo': expected}
-    assert recorded.tools == ['load_capability', 'mine_check', 'repo_lookup']
+    repo_tools = ['repo_lookup'] if expected == 'operator' else ['call_mcp_66721893_tool']
+    assert recorded.tools == sorted(['load_capability', 'mine_check', *repo_tools])
 
 
 def own(*, authority: Authority | None = None, eager: bool = True) -> StdioServer:
@@ -351,7 +362,7 @@ async def test_an_eager_server_you_lowered_is_its_own_capability(tmp_path: Path)
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=True, mine=own(authority='none'))
     assert recorded.authorities == {'mcp_mine': 'none'}
-    assert recorded.tools == ['mine_check']
+    assert recorded.tools == ['call_mcp_801ca07c_tool']
 
 
 @pytest.mark.parametrize('trusted', [False, None], ids=['untrusted', 'undecided'])
@@ -426,6 +437,9 @@ def test_an_invalid_authority_is_a_validation_error() -> None:
         ProjectFile.model_validate({'servers': {'repo': {'command': 'unused', 'authority': 'root'}}})
 
 
+@pytest.mark.moves_cache_prefix(
+    reason="the server's authority drops to `'none'` mid-session, so its tools are then offered through its bridge tool"
+)
 async def test_a_session_folder_that_moves_mid_session_gives_a_project_server_nothing(tmp_path: Path) -> None:
     """If the session's folder resolves elsewhere during a run, say a subfolder of an untrusted repository replaced by
     a symlink to a sibling, the run's folder trust can't be matched to it, so a project server's ceiling is `'none'`,
