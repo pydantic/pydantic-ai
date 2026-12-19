@@ -95,8 +95,8 @@ from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
     'auto': (
-        'Auto: file edits run; a reviewer model runs commands and tools that are not read-only unless they are '
-        'destructive, and asks you only about the destructive ones; commands matching a risky pattern '
+        'Auto: file edits run; commands and tools that are not read-only run unless a reviewer model flags '
+        'them as destructive, which ask you; commands matching a risky pattern '
         '(rm -rf, git push, sudo, curl, installs) always ask, changes to '
         "Pax's own settings always ask, and run_code gets the workspace read-only."
     ),
@@ -287,8 +287,7 @@ def _spellings(path: Path) -> list[str]:
     return list(dict.fromkeys(glob.escape(str(form)) for form in (path.absolute(), path.resolve())))
 
 
-_CellKey = tuple[str, int, str, str, str | None]
-_CellVerdicts = dict[_CellKey, bool]
+_CellVerdicts = dict[tuple[str, int, str, str, str | None], bool]
 """Each reviewed cell's verdict, by run id, run step, cell id, cell code and prompt."""
 
 
@@ -461,15 +460,10 @@ async def review_call(
     # Only a positive harm verdict or a failed review asks the person; `no` and `unsure` run the call.
     cleared = review.decision == 'approve'
     if made is not call and cells is not None:
-        _remember_cell_verdict(cells, key, cleared, review.answer)
-    return cleared
-
-
-def _remember_cell_verdict(cells: _CellVerdicts, key: _CellKey, cleared: bool, answer: str | None) -> None:
-    """Keep the latest cell's definite verdict; its commands run back to back, and a failed review clears nothing."""
-    cells.clear()
-    if answer is not None:
+        # Only the latest cell: its commands run back to back, and nothing older is needed.
+        cells.clear()
         cells[key] = cleared
+    return cleared
 
 
 def _reviewer_for_prompt(

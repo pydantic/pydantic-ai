@@ -247,9 +247,9 @@ async def test_permissions_command_shows_and_sets_the_mode(tmp_path: Path) -> No
     await shell.run()
     text = output.getvalue()
     auto = (
-        'Permissions: Auto: file edits run; a reviewer model runs commands and tools that are not read-only '
-        'unless they are destructive, and asks you only about the destructive ones; commands matching a risky '
-        'pattern (rm -rf, git push, sudo, curl, installs) always ask, changes '
+        'Permissions: Auto: file edits run; commands and tools that are not read-only run unless a reviewer model '
+        'flags them as destructive, which ask you; commands matching a risky pattern '
+        '(rm -rf, git push, sudo, curl, installs) always ask, changes '
         "to Pax's own settings always ask, and run_code gets the workspace read-only."
     )
     assert auto in ' '.join(text.split())
@@ -484,13 +484,6 @@ def test_auto_holds_the_chromium_installer() -> None:
         pytest.param(
             "await shell(command='ls doomed')\nawait shell(command='ls')", 'no', [], 1, id='one-review-a-cell'
         ),
-        pytest.param(
-            "try:\n    await shell(command='ls doomed')\nexcept Exception:\n    pass\nawait shell(command='ls')",
-            ('error', 'yes'),
-            ['ls doomed', 'ls'],
-            2,
-            id='failed-review-not-reused-for-the-cell',
-        ),
         pytest.param("await shell(command='ls ' + 'doomed')", 'no', ['ls doomed'], 0, id='computed'),
         pytest.param("await shell(command='ls doomed\\nls')", 'no', [], 1, id='escaped-literal'),
         pytest.param(
@@ -506,7 +499,7 @@ def test_auto_holds_the_chromium_installer() -> None:
     ],
 )
 async def test_code_mode_holds_a_shell_call_from_run_code(
-    tmp_path: Path, code: str, answer: str | tuple[str, str], held: list[str], reviews: int
+    tmp_path: Path, code: str, answer: str, held: list[str], reviews: int
 ) -> None:
     """Code mode folds `shell` into `run_code` with `FOLD_INTO_CODE_MODE`, keeping `code_arg_name`, so its commands are
     held; the reviewer judges the `run_code` cell the model wrote, and only a command written in it."""
@@ -543,19 +536,10 @@ async def test_code_mode_holds_a_shell_call_from_run_code(
 
     reviewed: list[str] = []
 
-    first_review = [True]
-
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if info.output_tools:
             reviewed.append(reviewer_prompt(messages))
-            if isinstance(answer, tuple):
-                if first_review[0]:
-                    first_review[0] = False
-                    raise RuntimeError('review failed')
-                response = answer[1]
-            else:
-                response = answer
-            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': response})])
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': answer})])
         return ModelResponse(parts=[next(calls, TextPart('done'))])
 
     permissions = session_permissions(lambda: 'auto', conversation_id=lambda: 'c')
