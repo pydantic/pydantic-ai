@@ -37,10 +37,9 @@ _NAMING_ENTRY = register_tag('naming_entry')
 
 
 def _naming_include(part: ModelRequestPart | ModelResponsePart) -> bool:
-    """Whether *part* is shown to a session namer: the user's prompts and the assistant's text, nothing else.
+    """Whether `part` is shown to a session namer: the user's prompts and the assistant's text, nothing else.
 
-    One predicate for the render and the measure that replaces a length comparison against it, so the two
-    cannot drift apart as the filter changes.
+    One predicate for the render and the measure, so the two cannot drift apart as the filter changes.
     """
     return isinstance(part, UserPromptPart | TextPart)
 
