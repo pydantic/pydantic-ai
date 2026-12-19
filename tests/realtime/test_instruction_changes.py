@@ -755,8 +755,8 @@ async def test_a_deferred_capability_below_operator_authority_the_history_loaded
 async def test_a_load_whose_tools_get_a_gate_only_once_listed_is_refused_by_the_session() -> None:
     """A capability whose own `prepare_tools` lowers its tools is only known to be gated once listed after the load.
 
-    The connect-time check doesn't see it, so the session refuses the load itself: the model gets a failed result rather
-    than a load that reports success with no tool behind it, and the application gets the connect-time check's error.
+    The connect-time check doesn't see it, so the load itself is refused: the model gets a failed result saying so,
+    rather than a load that reports success with no tool behind it, and the session goes on without the capability.
     """
 
     class Docs(AbstractCapability[None]):
@@ -779,17 +779,14 @@ async def test_a_load_whose_tools_get_a_gate_only_once_listed_is_refused_by_the_
     model = FakeRealtimeModel(connection, profile=_TOOL_UPDATES)
 
     async with agent.realtime(model).session() as session:
-        with pytest.raises(
-            UserError, match=r"^The tools of 'docs_cap' have definitions written below operator authority"
-        ):
-            _ = [event async for event in session]
+        _ = [event async for event in session]
 
     # Opened with only the load tool, and no gate tool went out after the load: only its failed result did.
     assert model.last_tools is not None
     assert [tool.name for tool in model.last_tools] == ['load_capability']
-    assert connection.sent == [
-        ToolResult(tool_call_id='load', output='{"error":"The tool raised an unhandled error."}', failed=True)
-    ]
+    (result,) = connection.sent
+    assert isinstance(result, ToolResult) and result.tool_call_id == 'load' and result.failed
+    assert "Capability 'docs_cap' can't be loaded in this session" in str(result.output)
     # Recorded as a failed call, not a load, so a run continuing the conversation doesn't take the capability as loaded.
     load_return = session.all_messages()[-1].parts[0]
     assert isinstance(load_return, ToolReturnPart)
