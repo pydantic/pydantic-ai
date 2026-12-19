@@ -223,6 +223,9 @@ def resolve_json_pointer(schema: JsonSchema, ref: str, *, as_written: bool = Fal
 
     Not every producer collects shared subschemas into `$defs`: `zod-to-json-schema`, which the MCP
     TypeScript SDK uses, points a reused subschema at its first occurrence instead.
+
+    A token that names no member as written is retried with its `%XX` escapes decoded. `as_written` turns that retry
+    off, for checking a `$ref` that a provider will match to a name exactly as spelled.
     """
     if ref != '#' and not ref.startswith('#/'):
         return None

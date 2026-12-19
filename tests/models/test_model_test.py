@@ -810,7 +810,7 @@ def test_json_schema_test_data_self_referencing_all_of_terminates(ref: str) -> N
 
     Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
     """
-    schema = {
+    schema: JsonSchema = {
         'type': 'object',
         'properties': {'v': {'allOf': [{'$ref': ref}]}},
         'required': ['v'],
@@ -835,7 +835,7 @@ def test_json_schema_test_data_all_of_reuse_is_not_recursion() -> None:
 
     Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
     """
-    schema = {
+    schema: JsonSchema = {
         'type': 'object',
         'allOf': [{'$ref': '#/$defs/Base'}],
         'properties': {
@@ -863,7 +863,7 @@ def test_json_schema_test_data_all_of_cycle_through_items_terminates() -> None:
 
     Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
     """
-    schema = {
+    schema: JsonSchema = {
         'type': 'object',
         'properties': {'v': {'allOf': [{'$ref': '#/$defs/A'}]}},
         'required': ['v'],
@@ -884,7 +884,7 @@ def test_json_schema_test_data_nested_all_of_in_referenced_definition() -> None:
 
     Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
     """
-    schema = {
+    schema: JsonSchema = {
         'type': 'object',
         'properties': {'v': {'allOf': [{'$ref': '#/$defs/B'}]}},
         'required': ['v'],
@@ -899,7 +899,7 @@ def test_json_schema_test_data_cyclic_one_of_terminates() -> None:
 
     Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
     """
-    schema = {
+    schema: JsonSchema = {
         '$ref': '#/$defs/D',
         '$defs': {
             'D': {

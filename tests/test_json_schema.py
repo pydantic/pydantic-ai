@@ -979,7 +979,7 @@ def test_inline_defs_recursive_root_ref_from_title():
     because a name as written is looked up first.
     Unit test: the walker writes the `$ref` before any request is built.
     """
-    schema = {
+    schema: JsonSchema = {
         'type': 'object',
         'title': '10%Cash',
         'properties': {'child': {'$ref': '#/$defs/Node'}},
