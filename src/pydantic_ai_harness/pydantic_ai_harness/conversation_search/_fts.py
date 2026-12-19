@@ -172,17 +172,18 @@ def _keys_fingerprint() -> str:
     # The dedup keys intentionally omit instruction bookkeeping. Include its wire representation too.
     digest = hashlib.sha256(ModelMessagesTypeAdapter.dump_json(probes))
     digest.update(json.dumps(keys).encode())
+    # The words the index stores, so a release that renders or tokenizes messages differently rebuilds it too.
+    digest.update(json.dumps([_words(probe) for probe in probes]).encode())
     return digest.hexdigest()[:16]
 
 
-# Bump for changes to rows, rendering, tokenization or keys not reflected by the fixed probes.
+# Bump for changes to rows or schema, or to rendering, tokenization or keys the fixed probes do not show.
 _FORMAT_VERSION = '4'
 
-_RECORD_VERSION = '2'
+_RECORD_VERSION = '1'
 """How a run's record is rebuilt from the store's snapshots; a change re-indexes every run, keeping stored keys.
 
-Bump it when the rebuild changes but a stored message's keys do not. Version 2 reads snapshots that
-`SqliteStepStore` keeps as deltas of newer ones, which version 1 skipped, so a run it indexed could miss messages.
+Bump it when the rebuild changes but a stored message's keys do not.
 """
 
 _State = tuple[str, int, int]
@@ -713,9 +714,9 @@ class _StoredRecords:
         """Keep the keys and words `_assemble` found for `message`, stored as `sha256`."""
         self.fresh_keys[sha256], self.fresh_words[sha256], shell, keys = self._assembled.pop(id(message))
         self._layouts[sha256] = (shell, keys)
-        # A production cache limit.
-        while len(self._layouts) > _MAX_LAYOUTS:  # pragma: no cover
-            self._layouts.popitem(last=False)
+        while len(self._layouts) > _MAX_LAYOUTS:
+            # A production cache limit.
+            self._layouts.popitem(last=False)  # pragma: no cover
 
     def _reassembled(self, sha256: str) -> ModelMessage | None:
         """A recently decoded message put together from its kept parts, or `None` when some were let go."""
@@ -753,9 +754,9 @@ class _StoredRecords:
             words.extend(part_words)
             if part_hash is not None:
                 hashes.append(part_hash)
-        # A production cache limit.
-        while len(self._parts) > _MAX_PARTS:  # pragma: no cover
-            self._parts.popitem(last=False)
+        while len(self._parts) > _MAX_PARTS:
+            # A production cache limit.
+            self._parts.popitem(last=False)  # pragma: no cover
         self._assembled[id(message)] = (_keys(message, hashes or None), words, replace(shell, parts=[]), keys)
         return message
 
