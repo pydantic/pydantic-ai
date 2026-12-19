@@ -4396,9 +4396,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             media_type = item._media_type  # pyright: ignore[reportPrivateUsage]
             if media_type == url_type:
                 media_type = None
-            # Otherwise label the bytes with the type they sniff to, which covers the four types Claude reads (the
-            # shared sniffer doesn't know GIF). Bytes that sniff to none of them can't be read, so the server's type
-            # labels them when Claude reads it and the URL implies an image or no type, else the URL's type does.
+            # Otherwise label the bytes with the type they sniff to, which covers the four types Claude reads
+            # (`BetaBase64ImageSourceParam.media_type` in the SDK). The shared sniffer doesn't know GIF. Bytes that
+            # sniff to none of them can't be read, so the server's type labels them when Claude reads it and the URL
+            # implies an image or no type, else the URL's type does.
             data = downloaded['data']
             media_type = (
                 media_type

@@ -4432,6 +4432,7 @@ PNG_BYTES = b'\x89PNG\r\n\x1a\n'
 JPEG_BYTES = b'\xff\xd8\xff\xe0'
 WEBP_BYTES = b'RIFF\x00\x00\x00\x00WEBP'
 GIF_BYTES = b'GIF89a'
+GIF87A_BYTES = b'GIF87a'
 UNRECOGNIZED_BYTES = b'opaque'
 
 
@@ -4488,6 +4489,9 @@ UNRECOGNIZED_BYTES = b'opaque'
         pytest.param(
             'https://93.184.215.14/photo.jpg', 'image/gif', GIF_BYTES, 'image/gif', id='gif-bytes-behind-jpg-url'
         ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/jpeg', GIF87A_BYTES, 'image/gif', id='gif87a-bytes-behind-jpg-url'
+        ),
     ],
 )
 async def test_image_url_force_download_media_type(
@@ -4502,7 +4506,9 @@ async def test_image_url_force_download_media_type(
     reads it, else the type its URL implies.
 
     The download is mocked, not recorded: it needs an image CDN that serves a type other than its URL's extension,
-    which no provider endpoint can be made to record. The `vcr` marker only lets the mocked host through.
+    which no provider endpoint can be made to record. The Anthropic client is mocked too, because the request has to
+    carry those mocked bytes; `test_image_url_input_force_download` records a real Anthropic exchange with a force-downloaded
+    image. The `vcr` marker only lets the mocked host through.
     """
     mock_downloads(
         monkeypatch,
