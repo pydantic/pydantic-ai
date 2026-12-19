@@ -16,7 +16,14 @@ from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai._history_data import render_relabeled_history_as_data, rendered_history_exceeds
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.framing import neutralize_tags, register_tag, second_model_prompt
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequestPart,
+    ModelResponse,
+    ModelResponsePart,
+    TextPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.compaction._shared import HARNESS_HISTORY_NOTE, describe_harness_data
@@ -27,6 +34,15 @@ from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 
 _NAMING_ENTRY = register_tag('naming_entry')
 """The tag of each message in the conversation a session namer is shown."""
+
+
+def _naming_include(part: ModelRequestPart | ModelResponsePart) -> bool:
+    """Whether *part* is shown to a session namer: the user's prompts and the assistant's text, nothing else.
+
+    One predicate for the render and the measure that replaces a length comparison against it, so the two
+    cannot drift apart as the filter changes.
+    """
+    return isinstance(part, UserPromptPart | TextPart)
 
 
 def _naming_transcript(
@@ -43,7 +59,7 @@ def _naming_transcript(
         tag=_NAMING_ENTRY,
         max_chars=max_chars,
         keep=keep,
-        include=lambda part: isinstance(part, UserPromptPart | TextPart),
+        include=_naming_include,
         describe=describe_harness_data,
     )
 
@@ -55,7 +71,7 @@ def _naming_transcript_exceeds(messages: Sequence[ModelMessage], *, limit: int) 
         tag=_NAMING_ENTRY,
         describe=describe_harness_data,
         limit=limit,
-        include=lambda part: isinstance(part, UserPromptPart | TextPart),
+        include=_naming_include,
     )
 
 
