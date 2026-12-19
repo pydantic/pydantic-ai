@@ -8132,7 +8132,11 @@ def _record_tool_population_changes(
     established = _established_tool_names(ctx, parameters, immediate, messages)
     # A tool withdrawn in the window no longer holds its place in `tools`: when it comes back, it's a newcomer.
     in_tools = established - withdrawn_tool_names(messages)
-    departed = sorted(_given_tool_names(ctx, parameters, messages, in_tools, discovered) - removed - population)
+    departed = (
+        []
+        if _relocates_tools(ctx.deps.root_capability)
+        else sorted(_given_tool_names(ctx, parameters, messages, in_tools, discovered) - removed - population)
+    )
     ctx.deps.offered_tool_names.update(population)
     introduced = [name for name in immediate if name not in in_tools]
     # A deferred tool the model found by search that's back after its withdrawal is revealed again: no search reveals
@@ -8150,6 +8154,26 @@ def _record_tool_population_changes(
     if (announced or departed) and requests:
         _record_tool_availability_delta(ctx, announced, departed, messages, requests)
     return replace(parameters, introduced_tool_names=set(introduced)) if introduced else parameters
+
+
+def _relocates_tools(root_capability: AbstractCapability[Any]) -> bool:
+    """Whether a capability of the run moves the agent's tools behind tools it adds, as code mode and a tool bridge do.
+
+    A tool it moves leaves the tools the model is sent but stays callable through the tool that took it, so leaving
+    the list isn't a withdrawal. Nothing tells a moved tool from one that left, so no withdrawal is recorded under
+    such a capability, loaded or not: a call to a tool that really left is refused as unknown, as before.
+    """
+    relocates = False
+
+    def visit(capability: AbstractCapability[Any]) -> None:
+        nonlocal relocates
+        relocates = relocates or (
+            capability._can_wrap_toolset  # pyright: ignore[reportPrivateUsage]
+            and capability._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
+        )
+
+    root_capability.apply(visit)
+    return relocates
 
 
 def _given_tool_names(
