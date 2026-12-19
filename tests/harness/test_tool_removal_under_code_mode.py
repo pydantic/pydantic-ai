@@ -47,7 +47,7 @@ def _removals(messages: list[ModelMessage]) -> list[list[str]]:
 @pytest.mark.parametrize(
     'capabilities',
     [
-        pytest.param(lambda: [], id='no-code-mode'),
+        pytest.param(lambda: list[AbstractCapability[None]](), id='no-code-mode'),
         pytest.param(lambda: [CodeMode()], id='code-mode'),
         pytest.param(lambda: [CodeMode(id='code', defer_loading=True)], id='deferred-code-mode'),
     ],
