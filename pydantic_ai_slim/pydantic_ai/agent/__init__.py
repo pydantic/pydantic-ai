@@ -92,6 +92,7 @@ from .._deferred_capabilities import registered_loaded_capability_ids
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
+    CALLER_BLOCK_RUN_VAR,
     CURRENT_RUN_CONTEXT_VAR,
     RUN_STEP_VALUES_VAR,
     ContextValues,
@@ -505,7 +506,13 @@ def _restore_body_context(body_context: contextvars.Context, wrap_context: Conte
     run's own, or the marker of which run's values are current. Nor `wrap_context`'s variables, which the caller passes
     when its task held another run's values as the body ended, and sets to this run's itself.
     """
-    skipped = {_run_user.USER_ID_VAR, CURRENT_RUN_CONTEXT_VAR, RUN_STEP_VALUES_VAR, *(var for var, _ in wrap_context)}
+    skipped = {
+        _run_user.USER_ID_VAR,
+        CURRENT_RUN_CONTEXT_VAR,
+        RUN_STEP_VALUES_VAR,
+        CALLER_BLOCK_RUN_VAR,
+        *(var for var, _ in wrap_context),
+    }
     for var in body_context:
         if var not in skipped:
             var.set(body_context[var])
@@ -568,7 +575,8 @@ async def _run_lifecycle_hooks(
         raise
 
     # Propagate context vars set by wrap_run/before_run to the caller's task.
-    context_tokens = _set_context_vars(handoff.wrap_context)
+    # The caller's block is not a step of the run: runs it starts are not enclosed by it (see `current_enclosing_runs`).
+    context_tokens = _set_context_vars([*handoff.wrap_context, (CALLER_BLOCK_RUN_VAR, run_ctx)])
     if restore_context_on is not None:
         restore_context_on.callback(_reset_context_vars, context_tokens)
 
