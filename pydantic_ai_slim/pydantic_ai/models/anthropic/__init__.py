@@ -4396,15 +4396,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             if media_type == guess_media_type(item.url):
                 media_type = None
             # Otherwise label the bytes with the type they sniff to, which covers the four types Claude reads
-            # (`BetaBase64ImageSourceParam.media_type` in the SDK). The shared sniffer doesn't know GIF. Bytes Claude
-            # can't read are rejected whatever the label, so they keep the type the URL implies.
+            # (`BetaBase64ImageSourceParam.media_type` in the SDK). Bytes Claude can't read are rejected whatever
+            # the label, so they keep the type the URL implies.
             data = downloaded['data']
-            media_type = (
-                media_type
-                or image_media_type_from_bytes(data)
-                or ('image/gif' if data[:6] in (b'GIF87a', b'GIF89a') else None)
-                or item.media_type
-            )
+            media_type = media_type or image_media_type_from_bytes(data) or item.media_type
             return self._map_binary_data(  # pyright: ignore[reportReturnType]
                 downloaded['data'], media_type, include_citations=include_citations
             )

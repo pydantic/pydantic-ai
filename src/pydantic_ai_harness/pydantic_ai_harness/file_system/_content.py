@@ -182,8 +182,8 @@ def sniff_media_type(data: bytes) -> str | None:
     under the wrong media type.
 
     The image signatures duplicate core's `image_media_type_from_bytes`
-    (`pydantic_ai/images/_media_type.py`), which is private and covers neither GIF
-    nor PDF. Change both together until core offers a public helper to use here.
+    (`pydantic_ai/images/_media_type.py`), which is private and does not cover
+    PDF. Change both together until core offers a public helper to use here.
     """
     return _image_or_pdf(data) or _video(data)
 

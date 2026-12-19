@@ -21600,8 +21600,11 @@ async def test_openai_service_tier_fast_and_ultrafast(
         pytest.param('omitted', b'\x89PNG\r\n\x1a\n', 'image/png', id='omitted-png'),
         pytest.param('omitted', b'\xff\xd8\xff\xe0', 'image/jpeg', id='omitted-jpeg'),
         pytest.param('null', b'RIFF\x00\x00\x00\x00WEBP', 'image/webp', id='null-webp'),
+        pytest.param('null', b'GIF89a', 'image/gif', id='null-gif89a'),
+        pytest.param('omitted', b'GIF87a', 'image/gif', id='omitted-gif87a'),
         pytest.param('null', b'not a recognized image', 'image/png', id='null-unrecognized'),
         pytest.param('jpeg', b'\x89PNG\r\n\x1a\n', 'image/jpeg', id='explicit-kept'),
+        pytest.param('svg', b'<svg/>', 'image/svg+xml', id='explicit-svg'),
     ],
 )
 async def test_openai_responses_image_generation_output_format_missing(

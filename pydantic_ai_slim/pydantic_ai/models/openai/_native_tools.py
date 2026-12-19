@@ -328,6 +328,8 @@ def image_generation_media_type(output_format: str | None, image_data: bytes) ->
     The API may omit `output_format` or send `null`. Bytes that match no known signature fall back to
     `image/png` rather than raising: an unrecognized image is still usable as bytes, so it is not an error.
     """
+    if output_format == 'svg':
+        return 'image/svg+xml'
     if output_format:
         return f'image/{output_format}'
     return image_media_type_from_bytes(image_data) or 'image/png'

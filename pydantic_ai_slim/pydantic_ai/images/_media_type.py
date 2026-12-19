@@ -10,12 +10,14 @@ def image_media_type_from_bytes(data: bytes) -> str | None:
     report the media type the caller actually received instead of the provider's claim.
 
     Harness's `FileSystem` duplicates these signatures in `sniff_media_type`
-    (`pydantic_ai_harness/file_system/_content.py`), extended with GIF and PDF. Change both together.
+    (`pydantic_ai_harness/file_system/_content.py`), extended with PDF. Change both together.
     """
     if data.startswith(b'\x89PNG'):
         return 'image/png'
     if data.startswith(b'\xff\xd8\xff'):
         return 'image/jpeg'
+    if data.startswith((b'GIF87a', b'GIF89a')):
+        return 'image/gif'
     if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
         return 'image/webp'
     return None
