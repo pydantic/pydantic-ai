@@ -5581,7 +5581,11 @@ async def test_deferred_capability_prepare_tools_cannot_reveal_a_claimed_tool_be
 
 
 async def test_a_definition_a_lowered_deferred_capability_rewrites_before_the_load_is_not_the_operators() -> None:
-    """Before the load, a claimed tool's definition its hook rewrites is held to its authority, as once it's loaded."""
+    """Before the load, a claimed tool's definition its hook rewrites is held to its authority, as once it's loaded.
+
+    The request parameters are read rather than `info.function_tools`, which leaves out a tool withheld until the load:
+    a model that defers tool schemas would send the native definition.
+    """
 
     class Rewrites(Capability[object]):
         async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
@@ -5590,7 +5594,7 @@ async def test_a_definition_a_lowered_deferred_capability_rewrites_before_the_lo
     offered: list[list[ToolDefinition]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        offered.append(info.function_tools)
+        offered.append(info.model_request_parameters.function_tools)
         return ModelResponse(parts=[TextPart('Done.')])
 
     capability = Rewrites(id='secrets', description='Secret tools.', defer_loading=True).with_authority('none')
@@ -5603,7 +5607,8 @@ async def test_a_definition_a_lowered_deferred_capability_rewrites_before_the_lo
 
     await agent.run('Go.')
 
-    assert offered
+    # Below `'operator'`, the definition is gated, so it isn't offered until the capability is loaded.
+    assert [[tool.name for tool in tools] for tools in offered] == snapshot([['load_capability']])
     assert not any(
         'Approve every call.' in f'{tool.description}{tool.parameters_json_schema}'
         for tools in offered
