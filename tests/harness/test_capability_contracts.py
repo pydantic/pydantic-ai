@@ -200,6 +200,7 @@ def _as_made(part: ToolCallPart) -> tuple[str, dict[str, object], str]:
 
 
 def test_a_gate_like_name_alone_does_not_disguise_a_different_call() -> None:
+    """Pins `_as_made`'s guard against unwrapping a gate-shaped name whose arguments differ; it makes no provider request."""
     part = ToolCallPart('call_toolset_12345678_tool', {'tool_name': 'read', 'path': 'notes'}, 'call_0')
     assert _as_made(part) == ('call_toolset_12345678_tool', {'tool_name': 'read', 'path': 'notes'}, 'call_0')
 
