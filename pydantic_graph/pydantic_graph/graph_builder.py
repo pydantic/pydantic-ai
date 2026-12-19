@@ -138,13 +138,19 @@ class EndMarker(Generic[OutputT]):
 class ErrorMarker:
     """A marker indicating that a graph node raised an exception.
 
-    Yielded by the graph iterator instead of raising immediately, allowing the caller
-    to recover by sending new tasks via `GraphRun.next()` or `GraphRun.override_next()`.
-    If the caller does not override, the error is re-raised on the next iteration.
+    Iteration raises the original exception and leaves this marker in `GraphRun.next_task`.
+    The caller can recover by sending new tasks via `GraphRun.next()` or `GraphRun.override_next()`.
+    Advancing without an override re-raises the exception.
     """
 
     error: BaseException
     """The exception raised by the node."""
+
+    failed_task: GraphTask | None = field(default=None, kw_only=True, repr=False, compare=False)
+    """The task that reported the error, set by the graph runner.
+
+    If a stream raises during iteration, this is the map task consuming the stream.
+    """
 
 
 @dataclass
@@ -761,7 +767,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
     def _caller_view(task_result: _GraphTaskResult) -> EndMarker[Any] | ErrorMarker | Sequence[GraphTask] | None:
         """What `iter_graph` yields for a task result, or `None` for a join item, which it reduces itself."""
         if task_result.error is not None:
-            return ErrorMarker(task_result.error)
+            return ErrorMarker(task_result.error, failed_task=task_result.source)
         if isinstance(task_result.result, JoinItem):
             return None
         return task_result.result
