@@ -578,6 +578,58 @@ agent = Agent(
 )
 ```
 
+By default the record request uses the serving attempt's settings and runs without streaming,
+even when the answer streams. Set `model_settings` to override individual settings for the
+record alone. For example, on OpenAI Responses, `tool_choice='none'` keeps web search declared
+while asking the model to write without calling tools. Changing tool choice can reduce cache reuse.
+
+Pass `event_stream_handler` to stream the record separately from the answer. The handler receives
+the conversation's run context and raw model events. This example uses Rich to show a temporary
+plain-text preview. The initial text and later deltas can split tags anywhere, and include
+`<compaction>`, `<summary>` and any `<quote>` elements.
+
+```python
+from collections.abc import AsyncIterable
+
+from rich.live import Live
+from rich.text import Text
+
+from pydantic_ai import RunContext
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+)
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai_harness.compaction import InContextCompaction
+
+
+async def preview(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+    text = Text()
+    with Live(text, transient=True) as live:
+        async for event in events:
+            if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                text.append(event.part.content)
+            elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                text.append(event.delta.content_delta)
+            live.update(text)
+
+
+compaction = InContextCompaction(
+    event_stream_handler=preview,
+    model_settings=ModelSettings(tool_choice='none', timeout=120, max_tokens=3000),
+)
+```
+
+Clear the preview when the handler exits, including on failure or cancellation. The transient
+display above does this automatically. A rejected record can have no `CompactionEndEvent`,
+and even a successful event describes one attempt that a fallback can replace. Read the
+committed `CompactionPart` from the run's history for the validated summary and framed quotes.
+For durable execution, attach the strategy when building the agent and keep its default or another
+stable `id`. The handler runs inside the record operation and replay reuses its result.
+
 The summary goes in a request-side `CompactionPart`, sent as historical context, and the quotes
 follow it as unverified data in `<compaction_quote>` tags. Under tool output the request no longer
 forces a tool call, which Anthropic counts as a cache miss on the history; native and prompted

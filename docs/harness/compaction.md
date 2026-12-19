@@ -633,9 +633,61 @@ agent = Agent(
 )
 ```
 
+By default the record request uses the serving attempt's settings and runs without streaming,
+even when the answer streams. Set `model_settings` to override individual settings for the
+record alone. For example, on OpenAI Responses, `tool_choice='none'` keeps web search declared
+while asking the model to write without calling tools. Changing tool choice can reduce cache reuse.
+
+Pass `event_stream_handler` to stream the record separately from the answer. The handler receives
+the conversation's run context and raw model events. This example uses Rich to show a temporary
+plain-text preview. The initial text and later deltas can split tags anywhere, and include
+`<compaction>`, `<summary>` and any `<quote>` elements.
+
+```python
+from collections.abc import AsyncIterable
+
+from rich.live import Live
+from rich.text import Text
+
+from pydantic_ai import RunContext
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+)
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai_harness.compaction import InContextCompaction
+
+
+async def preview(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+    text = Text()
+    with Live(text, transient=True) as live:
+        async for event in events:
+            if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                text.append(event.part.content)
+            elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                text.append(event.delta.content_delta)
+            live.update(text)
+
+
+compaction = InContextCompaction(
+    event_stream_handler=preview,
+    model_settings=ModelSettings(tool_choice='none', timeout=120, max_tokens=3000),
+)
+```
+
+Clear the preview when the handler exits, including on failure or cancellation. The transient
+display above does this automatically. A rejected record can have no `CompactionEndEvent`,
+and even a successful event describes one attempt that a fallback can replace. Read the
+committed `CompactionPart` from the run's history for the validated summary and framed quotes.
+For durable execution, attach the strategy when building the agent and keep its default or another
+stable `id`. The handler runs inside the record operation and replay reuses its result.
+
 The record is a third-person summary and up to `max_quotes` verbatim quotes of at most `max_quote_chars` characters each. The compacted history is the standing system prompt, a request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart], any [pinned](#pinning-content-that-survives-compaction) parts and the turn being answered: nothing else of the earlier history, not even the first user message, which the summary carries. The summary is sent as historical context, not new instructions, and the quotes as data in `<compaction_quote>` tags, with the source the model gave, unverified. A quote copied into the summary isn't taken as one.
 
-The model has to be able to answer in text, so the request differs from the conversation's beyond the instruction in two cases. Under tool output it no longer forces a tool call, and a `tool_choice` setting that forces one is relaxed to allow text, keeping its tools: Anthropic counts that `tool_choice` change as a cache miss on the history, so the prefix is read from the cache only up to the tools and system prompt. Native and prompted output are dropped, so their schema doesn't shape the record.
+The model has to be able to answer in text, so the request differs from the conversation's beyond the instruction even without overrides. Under tool output it no longer forces a tool call, and a `tool_choice` setting that forces one is relaxed to allow text, keeping its tools: Anthropic counts that `tool_choice` change as a cache miss on the history, so the prefix is read from the cache only up to the tools and system prompt. Native and prompted output are dropped, so their schema doesn't shape the record.
 
 When the record request fails with `ModelAPIError` or `FallbackExceptionGroup`, or the reply has no `<summary>`, a `'manual'` compaction raises the error ([`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] for a reply without one), and any other reason leaves the request to the next capability with a `compact_history` hook, such as a [`SummarizingCompaction`](#summarizingcompaction-compress-do-not-discard) or a [`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction] listed after it; with none, the history is left as it was. A compacted history that isn't estimated smaller is left to it the same way, as [a summary's](#a-summary-that-isnt-smaller) is, and applied on a `'manual'` compaction. It never handles a `'context_overflow'`, since its request carries the whole history, nor a turn being answered that holds a provider's compaction, since every model is sent the history from that one on.
 

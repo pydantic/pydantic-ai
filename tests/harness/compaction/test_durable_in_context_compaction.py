@@ -7,7 +7,7 @@ the request is recorded like the run's own, and the cancellation of a suspended 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Generator
+from collections.abc import AsyncIterable, AsyncIterator, Generator
 from pathlib import Path
 
 import pytest
@@ -19,14 +19,16 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     CompactionPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    PartStartEvent,
     TextPart,
     UserPromptPart,
 )
@@ -90,7 +92,7 @@ _agent: Agent[None, str] = Agent(
     _CancellingModel(_respond, model_name='in_context'),
     name='durable_in_context',
     deps_type=type(None),
-    capabilities=[CompactionThreshold(tokens=1), InContextCompaction[None](), DBOSDurability[None]()],
+    capabilities=[CompactionThreshold(tokens=1), InContextCompaction[None](id=None), DBOSDurability[None]()],
 )
 
 
@@ -170,3 +172,63 @@ async def test_dbos_records_the_cancellation_of_a_suspended_record(dbos: DBOS) -
     assert _contents(await fork.get_result()) == _contents(uncompacted)
     assert _record_requests == ['suspend']
     assert len(_cancelled) == 1
+
+
+_previews: list[str] = []
+_answers: list[str] = []
+
+
+async def _stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    last = messages[-1].parts[-1]
+    if isinstance(last, UserPromptPart) and '<compaction>' in str(last.content):
+        assert info.model_settings and info.model_settings.get('max_tokens') == 3000
+        yield f'<summary>{SUMMARY}</summary>'
+    else:
+        assert not info.model_settings or 'max_tokens' not in info.model_settings
+        yield 'done'
+
+
+async def _preview(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in events:
+        if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+            _previews.append(event.part.content)
+
+
+async def _answer(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+    async for event in events:
+        if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+            _answers.append(event.part.content)
+
+
+_streaming_agent = Agent(
+    FunctionModel(stream_function=_stream, model_name='streaming_record'),
+    name='streaming_record',
+    deps_type=type(None),
+    capabilities=[
+        CompactionThreshold(tokens=1),
+        InContextCompaction[None](event_stream_handler=_preview, model_settings={'max_tokens': 3000}),
+        DBOSDurability[None](event_stream_handler=_answer),
+    ],
+)
+
+
+@DBOS.workflow(name='streaming_record')
+async def _streaming_workflow() -> str:
+    result = await _streaming_agent.run('continue', message_history=_history('explore'))
+    assert result.usage.requests == 2
+    return result.all_messages_json().decode()
+
+
+async def test_dbos_replays_the_validated_history_without_repeating_the_preview(dbos: DBOS) -> None:
+    _previews.clear()
+    _answers.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        compacted = await _streaming_workflow()
+
+    assert _summaries(compacted) == [SUMMARY]
+    steps = await _steps(dbos, workflow_id)
+    fork = await dbos.fork_workflow_async(workflow_id, steps[-1][0] + 1)
+    assert _contents(await fork.get_result()) == _contents(compacted)
+    assert _previews == [f'<summary>{SUMMARY}</summary>']
+    assert _answers == ['done']

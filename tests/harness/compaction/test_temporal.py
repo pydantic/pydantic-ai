@@ -58,6 +58,7 @@ from pydantic_ai_harness.compaction import (
     RelevanceCompaction,
     SummarizingCompaction,
     TieredCompaction,
+    drain_summary_events,
 )
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._temporal import ignore_source_reads_left_open, skip_temporal_sandbox_on_314
@@ -429,9 +430,26 @@ in_context_agent = Agent(
 )
 
 
+async def _stream_record(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    assert info.model_settings and info.model_settings.get('max_tokens') == 3000
+    yield _respond_with_record(messages, info).text or ''
+
+
+streaming_record_agent = Agent(
+    FunctionModel(_respond_with_record, stream_function=_stream_record, model_name='in_context'),
+    name='streaming_record',
+    deps_type=type(None),
+    capabilities=[
+        CompactionThreshold(tokens=1),
+        InContextCompaction[None](event_stream_handler=drain_summary_events, model_settings={'max_tokens': 3000}),
+        TemporalDurability(activity_config={'start_to_close_timeout': timedelta(seconds=10)}),
+    ],
+)
+
+
 @workflow.defn
 class InContextCompactionWorkflow(PydanticAIWorkflow):
-    __pydantic_ai_agents__ = [in_context_agent]
+    __pydantic_ai_agents__ = [in_context_agent, streaming_record_agent]
 
     @workflow.run
     async def run(self, prompt: str) -> str:
@@ -439,7 +457,8 @@ class InContextCompactionWorkflow(PydanticAIWorkflow):
             ModelRequest(parts=[UserPromptPart(prompt)]),
             ModelResponse(parts=[TextPart('explored the repository ' * 50)]),
         ]
-        result = await in_context_agent.run('continue', message_history=history)
+        agent = streaming_record_agent if prompt == 'stream' else in_context_agent
+        result = await agent.run('continue', message_history=history)
         _in_context_results.append(result.all_messages_json().decode())
         return _in_context_results[-1]
 
@@ -452,6 +471,7 @@ def _parts(messages_json: str) -> list[ModelRequestPart | ModelResponsePart]:
 @pytest.mark.parametrize(
     ('prompt', 'summaries', 'activities'),
     [
+        ('stream', [_IN_CONTEXT_SUMMARY], ['capability__in_context_compaction__stream_record', 'model_request']),
         ('explore', [_IN_CONTEXT_SUMMARY], ['model_request', 'model_request']),
         ('suspend', [], ['model_request', 'model_cancel_suspended_response', 'model_request']),
     ],
@@ -459,10 +479,9 @@ def _parts(messages_json: str) -> list[ModelRequestPart | ModelResponsePart]:
 async def test_temporal_records_the_in_context_record_request_and_replays_it(
     prompt: str, summaries: list[str], activities: list[str]
 ) -> None:
-    """`InContextCompaction`'s record request is a model activity, and so is cancelling a suspended record.
+    """Streaming records run in their own activity. Other records and cancellations use the model activities.
 
-    Core sends it with the run's durable model, so it's recorded like the run's own request. The replay reads the
-    recorded responses: it doesn't ask the model again, and compacts the history as the run did.
+    Replay reads the recorded responses and compacts the same history without asking the model again.
     """
     _record_requests.clear()
     _cancelled.clear()
@@ -485,11 +504,12 @@ async def test_temporal_records_the_in_context_record_request_and_replays_it(
             compacted = await handle.result()
             recorded = await handle.fetch_history()
 
+        agent_name = 'streaming_record' if prompt == 'stream' else 'in_context_compaction'
         assert [
             event.activity_task_scheduled_event_attributes.activity_type.name
             for event in recorded.events
             if event.HasField('activity_task_scheduled_event_attributes')
-        ] == [f'agent__in_context_compaction__{name}' for name in activities]
+        ] == [f'agent__{agent_name}__{name}' for name in activities]
         assert [part.content for part in _parts(compacted) if isinstance(part, CompactionPart)] == summaries
         assert _record_requests == [(prompt, True)]
         assert _cancelled == ([True] if prompt == 'suspend' else [])

@@ -280,6 +280,15 @@ declines (`compaction.skipped='request_limit'`) when it would leave no request a
 Each compaction emits a `compact_messages` span with the record's token usage, and each fall-through one with
 `compaction.skipped` (`'no_record'`, `'summary_failed'`, `'not_smaller'` or `'request_limit'`).
 
+For a temporary preview, pass `event_stream_handler=` on `InContextCompaction`. It receives the
+conversation's run context and raw record events separately from the answer. Render text starts and
+deltas as plain text, including split tags and quotes. Clear the preview in `finally`, even on
+cancellation. A rejected record may have no end event. Use the committed `CompactionPart` for history.
+Without a handler the request stays non-streaming. Independently, `model_settings=` overrides the
+serving attempt for the record only. On OpenAI Responses, `ModelSettings(tool_choice='none', timeout=120,
+max_tokens=3000)` keeps tools declared but disables calls. Changing tool choice can reduce cache reuse.
+For durable streaming, attach the strategy at agent construction with a stable `id` (the default works).
+
 ### `RelevanceCompaction`
 
 `RelevanceCompaction(model, *, summarizer=None, target_tokens=None, target_fraction=None, context_window=None, fallback_context_window=200_000, keep_tokens=8_000, summary_input_tokens=30_000, judge_step_tokens=2_000, judge_context_tokens=500, judge_concurrency=8, truncated_result_chars=300, receipts=False, tokenizer=None, judge_capabilities=(), id='relevance_compaction')`:

@@ -3,15 +3,30 @@
 from __future__ import annotations
 
 import html
-from collections.abc import Iterator, Sequence
+from collections.abc import (
+    AsyncIterable,  # noqa: F401  # pyright: ignore[reportUnusedImport]
+    Iterator,
+    Sequence,
+)
 from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
-from typing import Literal
+from typing import Literal, cast
 
+# AgentSpec resolves the forward reference in EventStreamHandler in this module.
+from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[reportUnusedImport]
+from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
 from pydantic_ai._usage_reservations import RequestReservation
-from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
-from pydantic_ai.direct import model_request
+from pydantic_ai.agent import EventStreamHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    DurableTraits,
+    durable_operation,
+)
+from pydantic_ai.direct import model_request, model_request_stream
+from pydantic_ai.durable_exec._utils import consume_event_stream
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import (
@@ -32,6 +47,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._usage import request_step_usage_limits
 from pydantic_ai_harness.compaction._handler import (
+    context_for_compaction,
     current_standing,
     declines_for_request_limit,
     handler_result,
@@ -254,6 +270,19 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     max_quote_chars: int = 400
     """How long a kept quote, and its tool name or path, can be; a longer one is cut, with a `[...]` marker."""
 
+    model_settings: ModelSettings | None = None
+    """Overrides for the record request alone, merged over the serving attempt before relaxing forced tool calls.
+    Changing `tool_choice` can reduce prompt cache reuse.
+    """
+
+    event_stream_handler: EventStreamHandler[AgentDepsT] | None = None
+    """Stream the raw record to this handler with the conversation's run context. Defaults to a non-streaming request.
+
+    Text includes the record tags and any quotes. Clear temporary previews in the handler's `finally` block,
+    since validation and the decision to keep the record come after streaming. The answer handler isn't inherited.
+    For durable execution, configure the handler at agent construction and keep a stable capability `id`.
+    """
+
     id: str | None = 'in_context_compaction'
     """Fixed by default, like the other compaction strategies': two resolve to one, the later's settings kept."""
 
@@ -262,6 +291,11 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             raise ValueError('`max_quotes` must be non-negative.')
         if self.max_quote_chars <= len(_TRUNCATION_MARKER):
             raise ValueError(f'`max_quote_chars` must be more than {len(_TRUNCATION_MARKER)}.')
+
+    def durable_traits(self) -> DurableTraits:
+        # Without a preview the existing model operation handles the whole request, even for an id-less strategy.
+        streaming = self.event_stream_handler is not None
+        return DurableTraits(operations_need_id=streaming, safe_at_runtime=not streaming)
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         if request.reason == 'context_overflow':
@@ -340,13 +374,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         if ctx.usage_limits is not None:  # pragma: no branch
             reservation.reserve(ctx.usage_limits)
         try:
-            response = await model_request(
-                model,
-                sent,
-                model_settings=_text_settings(conversation.settings, parameters),
-                model_request_parameters=parameters,
-                instrument=False,
-            )
+            response = await self._send_record(ctx, request, sent, parameters)
         except (ModelAPIError, FallbackExceptionGroup) as error:
             if isinstance(error, FallbackExceptionGroup):
                 _count_attempts(ctx, error.attempts)
@@ -365,7 +393,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             # A background job this handler won't wait for.
             await model.cancel_suspended_response(response)
             return response, None
-        if response.finish_reason == 'content_filter':
+        if response.finish_reason == 'content_filter' or (
+            self.event_stream_handler is not None and response.state != 'complete'
+        ):
             return response, None
         record = _parse_record(
             response.text or '',
@@ -374,6 +404,50 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             max_quote_chars=self.max_quote_chars,
         )
         return response, record
+
+    async def _send_record(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request: CompactionRequest,
+        messages: list[ModelMessage],
+        parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        conversation = request.conversation_request
+        settings = conversation.settings
+        if self.event_stream_handler is None:
+            return await model_request(
+                conversation.model,
+                messages,
+                model_settings=_text_settings(settings, self.model_settings, parameters),
+                model_request_parameters=parameters,
+                instrument=False,
+            )
+        return await self._stream_record(
+            context_for_compaction(ctx, request), messages, parameters, dict(settings) if settings is not None else None
+        )
+
+    @durable_operation('stream_record')
+    async def _stream_record(
+        self,
+        ctx: RunContext[AgentDepsT],
+        messages: list[ModelMessage],
+        parameters: ModelRequestParameters,
+        settings: dict[str, object] | None,
+    ) -> ModelResponse:
+        """Keep the live preview inside one durable operation. The ordinary durable stream feeds the answer handler."""
+        model = cast(Model, ctx.model)  # The serving model passed to this operation is always a language model.
+        # A plain dict carries provider-specific settings through durable argument validation.
+        # Apply the capability's own overrides here so they needn't travel in the operation arguments.
+        request_settings = _text_settings(cast(ModelSettings | None, settings), self.model_settings, parameters)
+        if ctx._in_durable_unit:  # pyright: ignore[reportPrivateUsage]
+            if ctx.root_capability is not None:  # pragma: no branch
+                model = ctx.root_capability.get_wrapper_model(model) or model
+            request_settings = merge_request_settings(request_settings, await resolve_request_settings(ctx, model))
+        async with model_request_stream(
+            model, messages, model_settings=request_settings, model_request_parameters=parameters, instrument=False
+        ) as stream:
+            await consume_event_stream(run_context=ctx, stream=stream, handler=self.event_stream_handler)
+        return stream.get()
 
 
 def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
@@ -435,8 +509,11 @@ def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation
     return [*prefix, ModelRequest(parts=[part], conversation_id=conversation_id)]
 
 
-def _text_settings(settings: ModelSettings | None, parameters: ModelRequestParameters) -> ModelSettings | None:
-    """*settings* with a `tool_choice` that forces a tool call relaxed to allow text, keeping its tools."""
+def _text_settings(
+    base: ModelSettings | None, overrides: ModelSettings | None, parameters: ModelRequestParameters
+) -> ModelSettings | None:
+    """Apply the record overrides, then relax a forced tool call to allow text, keeping the tools."""
+    settings = merge_request_settings(base, overrides) if overrides else base
     choice = settings.get('tool_choice') if settings else None
     if choice == 'required':
         relaxed: ToolChoice = 'auto'
