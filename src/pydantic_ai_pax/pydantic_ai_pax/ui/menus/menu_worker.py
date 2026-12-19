@@ -38,6 +38,7 @@ _WINDOWS_SCAN_CODES: dict[str, str] = {
     'S': Key.DELETE,
 }
 _EXTRA_ESCAPE_SEQUENCES: dict[str, str] = {
+    '\x1b': Key.ESCAPE,
     '[1;1A': Key.UP,
     '[1;1B': Key.DOWN,
     '[1;1C': Key.RIGHT,

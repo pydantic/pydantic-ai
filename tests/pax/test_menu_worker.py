@@ -1,4 +1,8 @@
-"""Windows menu key decoding and console mode protection in `menu_worker`."""
+"""Windows menu key decoding and console mode protection in `menu_worker`.
+
+Not VCR tests: they drive the local Windows key decoder and console-mode helpers with a scripted console and make no
+model or provider request.
+"""
 
 from __future__ import annotations
 
@@ -78,6 +82,7 @@ class _FakeConsole:
         ('\x1b[9u', Key.TAB),
         ('\x1b[127u', Key.BACKSPACE),
         ('\x1b', Key.ESCAPE),
+        ('\x1b\x1b', Key.ESCAPE),
         ('\r', Key.ENTER),
         ('a', 'a'),
     ],
