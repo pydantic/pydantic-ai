@@ -346,14 +346,25 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('destination')
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         unset.add('pricing_provider')
-    if isinstance(obj, ToolDefinition) and obj.annotations is None:
-        unset.add('annotations')
+    if isinstance(obj, ToolDefinition):
+        unset |= _unset_newer_tool_definition_fields(obj)
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         unset.add('answered_by')
     if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
         # A set policy stays in the key: it decides which parts later requests carry after a compaction.
         unset.add('compaction_survival')
     return frozenset(unset)
+
+
+def _unset_newer_tool_definition_fields(tool: ToolDefinition) -> set[str]:
+    """The fields of `_unset_newer_fields` that only a tool definition has."""
+    unset: set[str] = set()
+    if tool.annotations is None:
+        unset.add('annotations')
+    if tool.description_authority == 'operator':
+        # A lowered one stays in the key.
+        unset.add('description_authority')
+    return unset
 
 
 def _strip_cache_excluded_fields(

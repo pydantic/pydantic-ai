@@ -9,6 +9,8 @@ import anyio
 
 from .._run_context import AgentDepsT, RunContext
 from ..messages import InstructionPart
+from ._definition_authority import DefinitionAuthorityToolset
+from ._definition_gate import _gets_gate  # pyright: ignore[reportPrivateUsage]
 from .abstract import AbstractToolset, ToolsetTool
 from .combined import CombinedToolset
 from .wrapper import WrapperToolset
@@ -144,6 +146,23 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         tools = await self.list_tools(ctx)
         return [tool.tool_def.tool_kind for tool in tools.values() if tool.tool_def.tool_kind is not None]
 
+    async def _unloaded_tools_get_gate(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether this deferred capability, not yet loaded, will offer tools through a gate tool once loaded.
+
+        Known without entering, as `_unloaded_tool_kinds` knows kinds: from a `DefinitionAuthorityToolset` below
+        `'operator'` beneath it, as a lowered `MCP` has, else from the definitions of a toolset that lists without
+        entering. Definitions only a `prepare_tools` hook or a wrapper toolset outside the capability lowers, or that a
+        toolset which needs entering lowers itself, aren't known until the load.
+        """
+        if self._gate is None or self._is_active(ctx):
+            return False
+        if _lowered_beneath(self.wrapped):
+            return True
+        if not self._lists_without_entering():
+            return False
+        tools = await self.list_tools(ctx)
+        return any(_gets_gate(tool.tool_def) for tool in tools.values())
+
     def _lists_without_entering(self) -> bool:
         """Whether every toolset beneath this one lists its tools without being entered, like a `FunctionToolset`."""
         needs_entering = False
@@ -203,6 +222,20 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     def apply(self, visitor: Callable[[AbstractToolset[AgentDepsT]], None]) -> None:
         visitor(self)
         self.live.apply(visitor)
+
+
+def _lowered_beneath(toolset: AbstractToolset[AgentDepsT]) -> bool:
+    """Whether a `DefinitionAuthorityToolset` below `'operator'` is in `toolset`'s tree.
+
+    Walked by hand: `apply` only visits the leaves, and this one is a wrapper.
+    """
+    if isinstance(toolset, DefinitionAuthorityToolset) and toolset.authority != 'operator':
+        return True
+    if isinstance(toolset, WrapperToolset):
+        return _lowered_beneath(toolset.wrapped)
+    if isinstance(toolset, CombinedToolset):
+        return any(_lowered_beneath(member) for member in toolset.toolsets)
+    return False
 
 
 def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> str:

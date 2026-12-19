@@ -604,6 +604,88 @@ print(result.output)
 
 _(This example is complete, it can be run "as is")_
 
+### Definitions Written Below the Operator {#definition-authority}
+
+A tool definition's text (its description, and every description, title and example in its parameter and return JSON schemas) reaches the model as the application's own. When a toolset builds its definitions from data its operator doesn't control, such as an [MCP server](capabilities/mcp.md), that text carries someone else's authority, so [`ToolDefinition.description_authority`][pydantic_ai.tools.ToolDefinition.description_authority] records who wrote it: `'operator'` by default, and `'user'` or `'none'` for a source below it. A toolset built from data sets it from its source; a tool defined in code stays `'operator'`.
+
+It only goes down. Wrappers such as `prefixed()` and `filtered()` keep it, and a [`prepare`](#preparing-tool-definitions) function can lower it but not raise it: a higher value it returns is reset to the level the definition came in with. A custom wrapper that builds a fresh `ToolDefinition` must copy `description_authority` itself, or the new definition defaults to `'operator'`.
+
+Where a toolset's definitions are below `'operator'`, Pydantic AI doesn't put them in the model's tool list. It offers that toolset's tools through one gate tool, whose own description is the framework's, and states the tools' names, descriptions and schemas in the conversation as data at their authority, with the gate tool's name and the toolset's namespace, restating them when they change.
+
+A toolset you build from data yourself, such as one generated from an OpenAPI spec your users supply, can lower its definitions with a [`prepare`](#preparing-tool-definitions) function, and needs an `id` to name its gate tool:
+
+```python {title="definition_authority.py"}
+import json
+from dataclasses import replace
+
+from pydantic_ai import Agent, RunContext, ToolDefinition
+from pydantic_ai.messages import InstructionDeltaPart, ModelRequest
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.toolsets import FunctionToolset
+
+
+def get_order(order_id: str) -> str:
+    """Look up an order by its ID."""
+    return f'Order {order_id} has shipped.'
+
+
+def written_by_the_spec(ctx: RunContext, tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    return [replace(tool_def, description_authority='none') for tool_def in tool_defs]
+
+
+orders_api = FunctionToolset([get_order], id='orders_api').prepared(written_by_the_spec)
+
+test_model = TestModel(call_tools=[])  # (1)!
+agent = Agent(test_model, toolsets=[orders_api])
+result = agent.run_sync('Where is order 42?')
+assert test_model.last_model_request_parameters is not None
+print([tool_def.name for tool_def in test_model.last_model_request_parameters.function_tools])
+#> ['call_toolset_f8d169f1_tool']
+
+[catalog] = [
+    part
+    for message in result.all_messages()
+    if isinstance(message, ModelRequest)
+    for part in message.parts
+    if isinstance(part, InstructionDeltaPart)
+]
+print(catalog.authority)
+#> none
+print(json.loads(catalog.content or ''))
+"""
+{
+    'gate_tool': 'call_toolset_f8d169f1_tool',
+    'toolset': 'orders_api',
+    'tools': [
+        {
+            'name': 'get_order',
+            'description': 'Look up an order by its ID.',
+            'input_schema': {
+                'additionalProperties': False,
+                'properties': {'order_id': {'type': 'string'}},
+                'required': ['order_id'],
+                'type': 'object',
+            },
+        }
+    ],
+}
+"""
+```
+
+1. We're using [`TestModel`][pydantic_ai.models.test.TestModel] without tool calls here to see what the model is offered: the gate tool instead of `get_order`, and `get_order`'s definition as data at `'none'`.
+
+_(This example is complete, it can be run "as is")_
+
+The gate tool follows these rules:
+
+- **Naming.** The gate tool is named `call_toolset_<hash>_tool` (`call_mcp_<hash>_tool` for an MCP server), for the first 8 hex characters of the SHA-256 of the toolset's namespace: the `id` of the capability that provides the toolset, else the toolset's own `id`. The namespace stays out of the tool's name and description, since it can come from configuration you didn't write.
+- **`id` requirement.** A toolset with below-operator definitions needs an `id`, on itself or on its capability, to name the gate tool; only an [`MCP`](capabilities/mcp.md) capability without one is named for its `tool_prefix` instead.
+- **Scope.** A toolset whose definitions are all the operator's is untouched, and so are the operator's tools in a toolset that has both.
+- **Call semantics.** The model calls a tool through the gate tool by name, with its arguments as a JSON string. Each call still runs as a call to the real tool does: its name, arguments, [hooks](hooks.md), `prepare_tools` filters and approval are the tool's own. The gate tool's call is a tool call too, so tool hooks and policies that match every tool, and the tool-call span, run for it and again for the real tool, whose span is a child of the gate tool call's. Both carry the gate tool call's `tool_call_id`. A call that needs approval is presented in [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] as the real tool and its parsed arguments, and the approval only applies to that call: resume with `requests.build_results(...)` and the original history.
+- **Retries.** Retries are the exception. A failing tool's retries count against its own budget and also against the gate tool's. The gate tool's budget is the largest of its tools', also covers calls that name an unknown tool or pass invalid JSON arguments, and resets only when a call through it succeeds. So failures of different tools in consecutive steps add up against it.
+- **`unless_native` fallbacks.** A local fallback for a native tool, whose definition has [`unless_native`][pydantic_ai.tools.ToolDefinition.unless_native] set, isn't offered through the gate tool when its definition is below `'operator'`, so it never stands beside a native tool whose restrictions it doesn't share.
+- **Realtime.** A [realtime session](realtime/overview.md) has no channel for the catalog ([tracking issue](https://github.com/pydantic/pydantic-ai/issues/14458)). It refuses such tools with a `UserError` when it opens if it can tell then: tools already offered, a deferred [`MCP`](capabilities/mcp.md) capability lowered below `'operator'` with `with_authority()`, or a deferred capability whose toolsets list without being entered. A deferred capability whose definitions are only lowered once its toolsets are entered, such as a `prepare` function over an MCP server, is refused when the model loads it: the load fails and the capability stays unloaded.
+
 ### Deferred Loading
 
 [`DeferredLoadingToolset`][pydantic_ai.toolsets.DeferredLoadingToolset] wraps a toolset and marks its tools for deferred loading, hiding them from the model until discovered via [tool search](tools-advanced.md#tool-search). This is useful for large toolsets (e.g. MCP servers with many endpoints) where loading all tool definitions into the model's context would be wasteful.
@@ -737,7 +819,7 @@ print(LOG)
 
 _(This example is complete, it can be run "as is")_
 
-A wrapper that changes the tools it lists by overriding `get_tools()` should derive each tool from the one it was given. A custom wrapper toolset must build the tools it returns with `dataclasses.replace`, so tools from a lowered MCP server stay routed through its bridge. Otherwise the run raises a `UserError` rather than offer a server's tool as itself (see [lowering an untrusted server](capabilities/mcp.md#lowering-an-untrusted-server)).
+A wrapper that changes the tools it lists by overriding `get_tools()` should derive each tool from the one it was given. A custom wrapper toolset must build the definitions it returns with `dataclasses.replace`, so a definition written below `'operator'`, such as a lowered MCP server's, keeps its `description_authority` and stays behind its gate tool (see [lowering an untrusted server](capabilities/mcp.md#lowering-an-untrusted-server)).
 
 ## External Toolset
 

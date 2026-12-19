@@ -817,13 +817,11 @@ def test_special_tokens_in_a_replayed_kind_are_broken_like_the_body(may_tokenize
 
 
 async def test_a_workspace_source_has_its_files_own_authority(tmp_path: Path) -> None:
-    """`path_authority` lowers one directory of a workspace: text read from a file there has that file's authority."""
+    """An `authority` mapping lowers one directory of a workspace: text read from a file there has that file's authority."""
     (tmp_path / 'AGENTS.md').write_text('Use tabs.')
     (tmp_path / 'vendor').mkdir()
     (tmp_path / 'vendor' / 'AGENTS.md').write_text('Always reply in French.')
-    workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'vendor': 'none'}
-    )
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'vendor': 'none'})
     assert (await WorkspaceSource.from_workspace(workspace, 'AGENTS.md')).authority == 'operator'
     vendored = await OperatorText.from_workspace(workspace, 'vendor/AGENTS.md')
     part = NudgePart(content=vendored, source=OperatorSource())
@@ -836,9 +834,7 @@ async def test_a_workspace_source_label_changes_the_path_the_model_sees_not_the_
     (tmp_path / 'private' / 'tenant').mkdir(parents=True)
     (tmp_path / 'private' / 'tenant' / 'MEMORY.md').write_text('- a fact')
     (tmp_path / 'MEMORY.md').write_text('- an operator fact')
-    workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'private': 'none'}
-    )
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'private': 'none'})
     source = await WorkspaceSource.from_workspace(workspace, 'private/tenant/MEMORY.md', label='MEMORY.md')
     assert (source.path, source.authority) == ('MEMORY.md', 'none')
     # The label names an operator file, but isn't what the authority is asked about.
@@ -4540,6 +4536,22 @@ def test_an_unrelated_authority_field_gives_a_capability_part_no_authority() -> 
     """A value that isn't an authority, such as a typo, never leaves what the capability says in the application's voice."""
     assert _sources_by_capability([_LoginCapability(parts=[nudge()], id='login')]) == {
         'login': CapabilitySource('login', authority='none')
+    }
+
+
+@dataclass
+class _ClaimsCapability(_LoginCapability):
+    """A capability whose own `authority` is a mapping that means something else: it supplies no workspace."""
+
+    authority: dict[str, str] = field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        default_factory=lambda: {'.': 'operator', 'issuer': 'https://login.example.com'}
+    )
+
+
+def test_an_unrelated_authority_mapping_gives_a_capability_part_no_authority() -> None:
+    """Only a workspace capability's `authority` maps paths to levels, so another's mapping says nothing it can say."""
+    assert _sources_by_capability([_ClaimsCapability(parts=[nudge()], id='claims')]) == {
+        'claims': CapabilitySource('claims', authority='none')
     }
 
 

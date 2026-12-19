@@ -8285,3 +8285,20 @@ async def test_prefect_per_step_drop_deactivates_at_the_same_step_when_the_flow_
 
     assert attempts == 2
     assert executions == [['activate at step 1', 'deactivate at step 2']] * 2
+
+
+def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowered_one_is_kept() -> None:
+    """Keys of operator-only agents stay what they were before the field existed; a lowered definition keys apart.
+
+    The digest was computed before `ToolDefinition.description_authority` existed. Unit test because key stability
+    across the upgrade can't be observed through a recorded run.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    tool_def = ToolDefinition(name='tool', description='Do it')
+
+    def key_for(value: ToolDefinition) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'tool_def': value}, flow_parameters={})
+
+    assert key_for(tool_def) == snapshot('b075d6fdfe3850c5171e8f4914a70f22')
+    assert key_for(replace(tool_def, description_authority='none')) != key_for(tool_def)
