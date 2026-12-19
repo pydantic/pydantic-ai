@@ -56,7 +56,6 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/detect_loops/_capability.py:_result_digest': 'a digest to compare calls, not a prompt',
     'pydantic_ai_harness/detect_loops/_capability.py:_start_part': 'a digest to compare calls, not a prompt',
     'pydantic_ai_harness/planning/_capability.py:_latest_plan': "reads the agent's own plan from its tool returns",
-    'pydantic_ai_pax/runtime/session_naming.py:_naming_transcript': 'renders with `render_history_as_data`',
     'pydantic_ai_harness/system_reminders/_capability.py:_first_user_text': 'the goal, quoted in a `reminder_goal` element',
     'pydantic_ai_harness/system_reminders/_capability.py:_recent_texts': 'renders with `render_history_as_data`',
     'pydantic_ai_harness/trajectory_judge/_capability.py:_steering_judge': 'names the judge a steering part came from',
