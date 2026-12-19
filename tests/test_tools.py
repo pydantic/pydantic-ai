@@ -21,7 +21,7 @@ from typing import Annotated, Any, Literal, cast
 import anyio
 import pydantic_core
 import pytest
-from griffe import Docstring
+from griffe import Docstring, load
 from pydantic import (
     AfterValidator,
     AliasChoices,
@@ -1561,6 +1561,17 @@ def test_parsing_a_tool_docstring_leaves_logging_alone(caplog: LogCaptureFixture
 
     assert caplog.messages == ['logged while another thread parses', 'griffe logged while another thread parses']
     assert logging.root.level == root_level
+
+
+@pytest.mark.parametrize(
+    ('alias', 'usage'),
+    [('ToolFuncContext', 'ToolFuncContext[AgentDepsT, ToolParams]'), ('ToolFuncPlain', 'ToolFuncPlain[ToolParams]')],
+)
+def test_tool_func_alias_docstring_usage_names_real_alias(alias: str, usage: str) -> None:
+    # Not a VCR test: these alias docstrings live in the module source, not on runtime objects, so griffe reads them.
+    docstring = load('pydantic_ai.tools').members[alias].docstring
+    assert docstring is not None
+    assert f'Usage `{usage}`.' in docstring.value
 
 
 async def missing_parameter_descriptions_docstring(foo: int, bar: str) -> str:  # pragma: no cover
