@@ -12,12 +12,11 @@ from __future__ import annotations
 import base64
 import re
 import sqlite3
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
-from typing import get_args
+from typing import Literal, get_args
 
 import anyio
 import pydantic
@@ -218,17 +217,34 @@ def _interleave(monkeypatch: pytest.MonkeyPatch, statement: str, action: Callabl
     async def run_action() -> None:
         await action()
 
+    connect = sqlite3.connect
     fired = False
 
-    class Connection(sqlite3.Connection):
-        def execute(self, sql: str, parameters: Sequence[object] | Mapping[str, object] = (), /) -> sqlite3.Cursor:
-            nonlocal fired
-            if not fired and statement in sql:
-                fired = True
-                anyio.from_thread.run(run_action)
-            return super().execute(sql, parameters)
+    def open_connection(
+        database: Path,
+        *,
+        isolation_level: Literal['DEFERRED', 'EXCLUSIVE', 'IMMEDIATE'] | None = 'DEFERRED',
+        timeout: float = 5.0,
+        check_same_thread: bool = True,
+    ) -> sqlite3.Connection:
+        conn = connect(database, isolation_level=isolation_level, timeout=timeout, check_same_thread=check_same_thread)
 
-    monkeypatch.setattr(sqlite3, 'connect', partial(sqlite3.connect, factory=Connection))
+        def trace(sql: str) -> None:
+            # Called as the statement starts, before it reads or takes a lock.
+            nonlocal fired
+            if fired or statement not in sql:
+                return
+            fired = True
+            try:
+                anyio.from_thread.run(run_action)
+            except BaseException:
+                # SQLite ignores errors raised here; interrupting fails the statement instead.
+                conn.interrupt()
+
+        conn.set_trace_callback(trace)
+        return conn
+
+    monkeypatch.setattr(sqlite3, 'connect', open_connection)
 
 
 class TestSqliteIndexedHistorySource:
@@ -741,19 +757,66 @@ class TestStoredMessages:
         await _write(tmp_path / 'sessions.db', "UPDATE conversation_search_runs SET format_version = 'old'")
         assert await _search(_toolset(store), 'mango') == expected
 
-    async def test_a_first_index_derives_the_store_front_to_back(self, tmp_path: Path) -> None:
+    async def test_a_first_index_derives_the_store_front_to_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
         for i in range(50):
             messages: list[ModelMessage] = [_user(f'mango {i} {j}') for j in range(5)]
             await _seed_run(sqlite, str(i), messages, minute=i)
+        # Only an interrupted snapshot holds this message, so no run's record derives its keys.
+        await sqlite.register_run(RunRecord(run_id='held', started_at=_started(50)))
+        held: list[ModelMessage] = [_user('a draft only an interrupted step holds')]
+        await sqlite.save_snapshot(ContinuableSnapshot(run_id='held', step_index=0, messages=held, state='interrupted'))
+        # More stored messages than one 200-message batch derives.
+        (total,) = _rows(tmp_path / 'sessions.db', 'SELECT COUNT(*) FROM snapshot_messages')[0]
+        assert total == 251
+        before_any_run: list[object] = []
+
+        async def count_derived() -> None:
+            (derived,) = _rows(tmp_path / 'sessions.db', 'SELECT COUNT(*) FROM conversation_search_stored')[0]
+            before_any_run.append(derived)
+
+        _interleave(monkeypatch, 'SELECT seq, messages FROM snapshots', count_derived)
+
         assert 'mango' in await _search(_toolset(sqlite), 'mango')
+        # Every stored message, over more than one batch, had its keys before the first run loaded.
+        assert before_any_run == [total]
         (stored,) = _rows(tmp_path / 'sessions.db', 'SELECT COUNT(*) FROM conversation_search_stored')[0]
-        assert stored == len(_rows(tmp_path / 'sessions.db', 'SELECT sha256 FROM snapshot_messages'))
+        assert stored == total
         # A message that does not decode is left for the run holding it.
         await _write(tmp_path / 'sessions.db', 'DELETE FROM conversation_search_stored')
         await _write(tmp_path / 'sessions.db', 'UPDATE snapshot_messages SET message = \'{"kind": "request"}\'')
         await _write(tmp_path / 'sessions.db', "UPDATE conversation_search_runs SET format_version = 'other'")
         assert 'No matches' in await _search(_toolset(sqlite), 'mango')
+
+    async def test_a_conversation_search_derives_only_its_own_messages(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        for i in range(50):
+            await _seed_run(store, str(i), [_user(f'kiwi {i}')], conversation_id='c1', minute=i)
+        await _seed_run(store, 'other', [_user('another conversation')], conversation_id='c2', minute=50)
+
+        assert 'kiwi' in await _search(_toolset(store, scope='conversation'), 'kiwi', conversation_id='c1')
+        # The store is not read front to back first, which would derive the other conversation's message too.
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_stored') == [(50,)]
+
+    async def test_a_sqlite_error_while_loading_a_run_propagates(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the IBEX note')], minute=1)
+
+        async def fail() -> None:
+            raise RuntimeError('the read is interrupted')
+
+        _interleave(monkeypatch, 'FROM conversation_search_stored WHERE sha256 IN', fail)
+
+        with pytest.raises(sqlite3.OperationalError, match='interrupted'):
+            await _search(_toolset(store), 'ibex')
+        # The run was not indexed without its message, so the next search finds it.
+        assert 'the IBEX note' in await _search(_toolset(store), 'ibex')
 
     async def test_keys_outlive_a_process_but_not_the_stored_message(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
@@ -835,6 +898,22 @@ class TestStoredMessages:
         await _seed_run(store, 'r1', [_user('a long OTTER note that the store keeps outside the message')], minute=1)
 
         assert 'a long OTTER note' in await _search(_toolset(store), 'otter')
+
+    async def test_a_sqlite_error_reading_externalized_text_propagates(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db', media_threshold_bytes=8)
+        await _seed_run(store, 'r1', [_user('a long BADGER note that the store keeps outside the message')], minute=1)
+
+        async def fail() -> None:
+            raise RuntimeError('the media read is interrupted')
+
+        _interleave(monkeypatch, 'SELECT bytes FROM', fail)
+
+        with pytest.raises(sqlite3.OperationalError, match='interrupted'):
+            await _search(_toolset(store), 'badger')
+        # Neither skipped as undecodable nor indexed without the message: the next search finds it.
+        assert 'a long BADGER note' in await _search(_toolset(store), 'badger')
 
     async def test_a_document_dropped_while_loading_leaves_the_run_for_the_next_search(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -967,6 +1046,54 @@ class TestStoredMessages:
         assert all(after[sha256] != hash_ for sha256, hash_ in before.items())
         assert _rows(database, format_sql) != previous
 
+    async def test_sources_on_two_releases_never_mix_their_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A long-lived source notices another release took the index over, and keeps only keys of its own release."""
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the TAPIR question'), _reply('an answer')], conversation_id='c1', minute=1)
+        older = _toolset(store, context_lines=0)
+        assert (await _search(older, 'tapir')).count('[run:') == 1
+        before = {row[0]: row[1] for row in _rows(database, 'SELECT sha256, hash FROM conversation_search_stored')}
+        format_sql = "SELECT value FROM conversation_search_meta WHERE key = 'format'"
+        previous = _rows(database, format_sql)
+
+        dump = ModelMessagesTypeAdapter.dump_json
+
+        def later_release(messages: list[ModelMessage]) -> bytes:
+            return dump(messages) + b' '
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ModelMessagesTypeAdapter, 'dump_json', later_release)
+            newer = _toolset(SqliteStepStore(database=database), context_lines=0)
+            assert (await _search(newer, 'tapir')).count('[run:') == 1
+        assert _rows(database, format_sql) != previous
+
+        # The older source, still alive, takes the index back instead of adding its keys to the newer release's.
+        await _seed_run(store, 'r2', [_user('a TAPIR follow-up')], conversation_id='c1', minute=2)
+        assert (await _search(older, 'tapir')).count('[run:') == 2
+        assert _rows(database, format_sql) == previous
+        after = {row[0]: row[1] for row in _rows(database, 'SELECT sha256, hash FROM conversation_search_stored')}
+        assert {sha256: after.get(sha256) for sha256 in before} == before
+
+    async def test_parts_that_differ_only_in_key_order_are_told_apart(self, tmp_path: Path) -> None:
+        """Reordered tool-call arguments hash differently, as in the scan, so neither copy hides the other."""
+        memory = InMemoryStepStore()
+        sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
+        question = _user('look it up')
+        first, again = ({'animal': 'wombat', 'n': 1}, {'n': 1, 'animal': 'wombat'})
+        for store in (memory, sqlite):
+            for minute, args in enumerate((first, again), start=1):
+                call = ModelResponse(parts=[ToolCallPart(tool_name='look', args=args, tool_call_id='t1')])
+                await _seed_run(store, f'r{minute}', [question, call], conversation_id='c1', minute=minute)
+
+        expected = _excerpts(await _search(_toolset(memory, context_lines=0), 'wombat'))
+
+        assert _excerpts(await _search(_toolset(sqlite, context_lines=0), 'wombat')) == expected
+        # Each run's call is its own: the second is not the first's inherited copy.
+        assert len(expected) == 2
+
 
 def _delta(
     database: Path, run_id: str, step_index: int, base_step: int, prefix_len: int, *, whole: bool = False
@@ -1095,7 +1222,7 @@ class TestDeltaSnapshots:
         assert 'No matches' in await _search(_toolset(store), 'mango')
         assert 'Skipping unparsable snapshot row for run r1' in caplog.text
 
-    async def test_a_run_indexed_before_deltas_were_read_is_indexed_again(self, tmp_path: Path) -> None:
+    async def test_a_run_indexed_by_an_earlier_record_version_is_indexed_again(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
         await _seed_deltas(store)
@@ -1106,7 +1233,8 @@ class TestDeltaSnapshots:
         format_sql = "SELECT value FROM conversation_search_meta WHERE key = 'format'"
         [(format_version,)] = _rows(database, format_sql)
 
-        # What a build that skipped delta snapshots indexed: the same state, without the message only one holds.
+        # What an earlier record version that skipped delta snapshots indexed: the same state, without the message
+        # only one holds.
         await _write(
             database,
             "DELETE FROM conversation_search_messages WHERE run_id = 'compacted' AND hash || ' ' || deltas IN "
@@ -1115,7 +1243,7 @@ class TestDeltaSnapshots:
         await _write(
             database,
             'UPDATE conversation_search_runs SET format_version = ?',
-            (f'{format_version}.1',),
+            (f'{format_version}.0',),
         )
         assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words LIKE '%mango%'") == [
             (0,)
