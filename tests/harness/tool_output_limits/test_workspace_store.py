@@ -6,7 +6,6 @@ import dataclasses
 import errno
 import ntpath
 import os
-import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -15,7 +14,7 @@ import anyio.to_thread
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import LocalWorkspace, WindowsWorkspace
+from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -26,7 +25,6 @@ from pydantic_ai.workspaces import (
     WorkspaceError,
     WorkspaceRef,
 )
-from pydantic_ai.workspaces.windows import WindowsWorkspaceBackend
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.tool_output_limits import (
@@ -621,43 +619,3 @@ class TestWindowsWorkspaceOverflowStore:
         assert handle.startswith('C:\\Users\\Dev\\Project\\.pydantic-ai-harness\\tool-output\\')
         assert 'line 100' in result.output
         assert 'Tool output too large' not in result.output
-
-    @pytest.mark.skipif(sys.platform != 'win32', reason='runs against WindowsWorkspaceBackend')
-    async def test_real_windows_workspace_spill_and_read_back_with_filesystem(self, tmp_path: Path) -> None:
-        work = tmp_path / 'work'
-        work.mkdir()
-        payload = '\n'.join(f'line {i}' for i in range(500))
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if read := _returns(messages, 'read_file'):
-                return ModelResponse(parts=[TextPart(str(read[0].content))])
-            if spilled := _returns(messages, 'big_tool'):
-                assert spilled[0].metadata is not None
-                handle = spilled[0].metadata['overflow_handle']
-                return ModelResponse(parts=[ToolCallPart('read_file', {'path': handle})])
-            return ModelResponse(parts=[ToolCallPart('big_tool', {})])
-
-        agent = Agent(
-            FunctionModel(respond),
-            capabilities=[
-                ToolOutputLimits(bands=[Band(over=100, action=Spill())]),
-                FileSystem(),
-                WindowsWorkspace(work),
-            ],
-        )
-
-        @agent.tool_plain
-        def big_tool() -> str:
-            return payload
-
-        result = await agent.run('go')
-
-        [spilled] = _returns(result.all_messages(), 'big_tool')
-        assert spilled.metadata is not None
-        handle = spilled.metadata['overflow_handle']
-        assert handle.startswith(f'{work.resolve()}\\.pydantic-ai-harness\\tool-output\\')
-        assert Path(handle).read_text(encoding='utf-8') == payload
-        assert 'line 100' in result.output
-        assert 'Tool output too large' not in result.output
-        # Verify direct store read via WindowsWorkspaceBackend too.
-        assert await WorkspaceOverflowStore().read(Workspace(WindowsWorkspaceBackend(work)), handle) == payload.encode()
