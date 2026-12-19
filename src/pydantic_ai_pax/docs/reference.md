@@ -437,7 +437,7 @@ for project MCP servers, even in a `/workspace` conversation. The same cap appli
 session folder up to the repository root. If you haven't
 trusted the session folder, the server's authority is `'none'`,
 even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more,
-and the model calls its tools through one bridge tool, with the server's tools as a catalog sent as data.
+and the model calls its tools through one gate tool, with the server's tools as a catalog sent as data.
 See [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted).
 
 ### Code in a trusted folder that is not yours

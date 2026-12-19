@@ -350,6 +350,9 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('annotations')
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         unset.add('answered_by')
+    if isinstance(obj, ToolDefinition) and obj.description_authority == 'operator':
+        # A lowered one stays in the key.
+        unset.add('description_authority')
     return frozenset(unset)
 
 

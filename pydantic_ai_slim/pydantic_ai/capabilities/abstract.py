@@ -46,6 +46,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset
+from pydantic_ai.toolsets._definition_authority import GateWording
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from ._merge import merge_capability_fields
@@ -861,11 +862,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         capability already has leaves it where it is. Like the class attribute, it covers what the capability sends
         mid-conversation and its instructions, its own and its toolsets', which then never enter the instruction
         prefix: they're stated in history as framed data at that authority, never in the application's voice. It
-        doesn't cover its tool definitions, except for an [`MCP`][pydantic_ai.capabilities.MCP] capability at
-        `'none'`, whose server's tools are called through one bridge tool, with their catalog sent as data
+        doesn't cover its tool definitions, except for an [`MCP`][pydantic_ai.capabilities.MCP] capability below
+        `'operator'`, whose server's tools are called through one gate tool, with their catalog sent as data
         (see [lowering an untrusted server](../capabilities/mcp.md#lowering-an-untrusted-server)). On a container or
         wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own authority and
-        `authority`, so an `MCP` inside a wrapper lowered to `'none'` goes through the bridge too.
+        `authority`, so an `MCP` inside a wrapper lowered below `'operator'` goes through the gate tool too.
         """
         return _utils.replace_no_init(self, _authority_ceiling=_lower_authority(self._effective_authority, authority))
 
@@ -919,6 +920,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
                 stacklevel=2,
             )
         return [replace(source, own=False) for source in sources]
+
+    def _gate_wording(self) -> GateWording:
+        """How the gate tool for this capability's below-`'operator'` definitions names it, in text the framework writes."""
+        return GateWording()
 
     def _keep_authority(self, resolved: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Carry this instance's authority to what its `for_run` or `for_agent` returned.
