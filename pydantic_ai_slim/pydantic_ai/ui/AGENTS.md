@@ -72,6 +72,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - A client tool result is kept only for a call the history waits on, and is rebuilt from the stored call, so the client can't rename the tool (#15865).
 - The store is keyed by an id the client picks. With `conversation_scope` set from the application's own authentication, the adapter only loads and saves that scope's conversations, and another scope's conversation answers like a missing one, with a 404 (#12326). Isolating tenants is the application's job: with no scope set, any conversation saved without one is reachable by its id.
 - A save that loses to a concurrent writer is not retried. The client is told to reload (#12326).
+- A turn whose client names a last-seen stored entry (`conversation_entry_id`: Vercel AI `pydanticAiEntryId`, AG-UI `forwardedProps.pydanticAiEntryId`) other than the stored head is rejected before the run, and the client is told to reload. A turn that names none is appended to the head (#14803).
 - A UI message id lives in the reserved metadata so `dump_messages()` returns it on the message the client will resend (#8632, #13161). Activity messages never take it.
 
 ### Deferred tools and approvals

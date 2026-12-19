@@ -1,17 +1,19 @@
 --- expected
 +++ actual
-@@ -45,7 +44,0 @@
+@@ -47,8 +46,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
 -     "tools_added": [
 -      "refund_status"
 -     ],
+-     "tools_removed": [],
 -     "tool_call_id": "load-1"
-@@ -178,6 +170,0 @@
+@@ -183,7 +174,0 @@
 -    },
 -    {
 -     "kind": "tool-availability-delta",
 -     "tools_added": [
 -      "refund_status"
--     ]
+-     ],
+-     "tools_removed": []

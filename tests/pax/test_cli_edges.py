@@ -221,7 +221,7 @@ def test_sessions_compact_stores_old_checkpoints_once(
         assert nothing.returncode == 2
         assert f'no Pax settings or sessions at {database.with_name("config.db")}' in nothing.stderr
     else:
-        assert nothing.stdout == 'No step checkpoints to compact.\n'
+        assert nothing.stdout == 'Nothing to compact.\n'
         pruned = run_cli('sessions', 'prune', '--older-than', '1')
         assert pruned.stdout.startswith('Deleted the step data of 0 finished runs.')
     # Neither the settings database nor the sessions one is created just to find nothing there.
@@ -237,7 +237,7 @@ def test_sessions_compact_stores_old_checkpoints_once(
     result = run_cli(*command)
     assert result.returncode == 0
     assert result.stdout == (
-        'Step checkpoints compacted: 1. To return the freed space to the disk, close every Pax '
+        'Stored checkpoints and messages compacted: 1. To return the freed space to the disk, close every Pax '
         f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
     )
     with closing(sqlite3.connect(database)) as conn:
@@ -299,7 +299,7 @@ def test_startup_saved_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, s
             requested.append(enabled)
             super().__init__(enabled=enabled)
 
-    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+    def run(*, splash: Splash | None = None) -> None:
         assert isinstance(splash, RecordingSplash)
 
     monkeypatch.setattr(pydantic_ai_pax.ui.rendering.splash, 'Splash', RecordingSplash)
@@ -343,7 +343,7 @@ def test_no_splash_env_prefers_pax_and_accepts_clai(
             requested.append(enabled)
             super().__init__(enabled=enabled)
 
-    def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+    def run(*, splash: Splash | None = None) -> None:
         assert isinstance(splash, RecordingSplash)
 
     monkeypatch.setattr(pydantic_ai_pax.ui.rendering.splash, 'Splash', RecordingSplash)

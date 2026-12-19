@@ -188,6 +188,7 @@ with workflow.unsafe.imports_passed_through():
         dynamic_toolset_temporal_agent,
         model,
         payload_limit_detail,
+        scheduled_activity_types,
         simple_temporal_agent,
         workflow_activity_raises,
         workflow_raises,
@@ -399,6 +400,84 @@ async def test_mcp_app_tool_input_crosses_into_its_activity(client: Client):
             task_queue=TASK_QUEUE,
         )
     assert output == "{'city': 'a'}"
+
+
+gated_mcp_server = FastMCP('gated')
+
+
+@gated_mcp_server.tool
+def add(a: int, b: int) -> int:
+    return a + b
+
+
+def _call_gate_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Call the server's `add` through the gate tool of the `MCP` capability `docs`, then answer with its result."""
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(f'sum: {returns[-1].content}')])
+    return ModelResponse(
+        parts=[ToolCallPart('call_mcp_46b42b42_tool', {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'})]
+    )
+
+
+mcp_gate_agent = Agent(
+    FunctionModel(_call_gate_then_finish),
+    name='mcp_gate',
+    capabilities=[
+        MCP(local=gated_mcp_server, id='docs').with_authority('none'),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class McpGateWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await mcp_gate_agent.run(prompt)).output
+
+
+async def test_mcp_gate_call_runs_the_server_tool_in_its_activity_and_replays(client: Client):
+    """A gate call of an `MCP` capability lowered to `'none'` runs the server's tool in the server's activity.
+
+    The gate itself runs in the workflow: it parses the model's arguments and calls the server's tool through a nested
+    tool manager over the durable toolset, as a native call would, so the activities are those of a native call, with
+    none for the gate tool, and the history replays.
+    Not a VCR test: the model is a `FunctionModel` and the server is in-process, so the activities are what's pinned.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[McpGateWorkflow],
+        plugins=[AgentPlugin(mcp_gate_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        wf = await client.start_workflow(
+            McpGateWorkflow.run,
+            args=['Add 1 and 2.'],
+            id=f'{McpGateWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await wf.result() == 'sum: 3'
+        history = await wf.fetch_history()
+
+    assert scheduled_activity_types(history) == snapshot(
+        [
+            'agent__mcp_gate__mcp_server__docs__get_tools',
+            'agent__mcp_gate__mcp_server__docs__get_instructions',
+            'agent__mcp_gate__model_request',
+            'agent__mcp_gate__mcp_server__docs__call_tool',
+            'agent__mcp_gate__mcp_server__docs__get_instructions',
+            'agent__mcp_gate__model_request',
+        ]
+    )
+
+    replay = await Replayer(
+        workflows=[McpGateWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
