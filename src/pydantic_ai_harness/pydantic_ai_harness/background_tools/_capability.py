@@ -431,6 +431,12 @@ async def _run_detached_call(
             outcome = ('failed', _format_background_failure(tool_name, task_id, exc), None)
         except anyio.get_cancelled_exc_class():
             outcome = ('cancelled', _format_background_cancelled(tool_name, task_id, adopted.cancel_reason), None)
+        except SkipToolExecution as exc:
+            # As in `_background_run._call`: a hook skipped the call, so deliver its result as core does for a
+            # skip, recording the call in the skip catch whatever stage raised it.
+            record_tool_call(ctx.usage)
+            skipped, frame_outcome = _skipped_delivery(exc.result)
+            outcome = ('ok', _format_background_result(tool_name, task_id, skipped, outcome=frame_outcome), None)
         except Exception as exc:
             part = make_background_result(
                 tool_name, task_id, f'Tool failed with {type(exc).__name__}.', outcome='failed'

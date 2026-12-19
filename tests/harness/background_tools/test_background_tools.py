@@ -104,6 +104,7 @@ from pydantic_ai.tools import (
     RunContext,
     ToolApproved,
     ToolDefinition,
+    ToolDenied,
 )
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import (
@@ -801,6 +802,7 @@ The user wants you to delete X.\
         assert [part.outcome for part in _results(result.all_messages())] == ['denied']
         reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
         assert [part.outcome for part in _results(reloaded)] == ['denied']
+        assert _results(reloaded) == _results(result.all_messages())
         span = _summary(_span(exporter, 'background_tools execute run_command'))
         assert (span['attributes'][_OUTCOME], span['status']) == ('denied', 'UNSET')
         # The denied `git push` never reached `Shell`: in this non-repository directory it would have failed there.
@@ -4537,6 +4539,55 @@ class TestRunningCalls:
             assert completion.invocation is not None
             assert completion.part.outcome is None
             assert 'detached-result' in str(completion.part.content)
+
+    async def test_detached_call_skipped_by_hook_delivers_skip_result(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        completed_event = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            completed_event.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        guard = _ExecuteHookGuard[object](
+            stage='after', error_factory=lambda: SkipToolExecution(ToolDenied('denied by guard hook'))
+        )
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='turn-ended-early')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}', tool_call_id='det_skip')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=[], calls=calls), guard])
+
+        @agent.tool_plain
+        async def slow() -> str:
+            started.set()
+            await release.wait()
+            return 'value'
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', run_id='run-det-skip', conversation_id='conv-skip'))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap] = calls.live(conversation_id='conv-skip')
+            assert calls.background(snap) is True
+
+            result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert result.output == 'turn-ended-early'
+            assert completions == []
+
+            release.set()
+            await asyncio.wait_for(completed_event.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            assert calls.live() == ()
+            assert len(completions) == 1
+            completion = completions[0]
+            assert completion.call_id == 'det_skip'
+            assert completion.outcome == 'ok'
+            assert completion.part.outcome == 'denied'
+            assert 'denied by guard hook' in str(completion.part.content)
 
     async def test_detached_running_calls_errors_collision_and_aclose(self) -> None:
         completions: list[BackgroundCallCompletion] = []
