@@ -23,6 +23,7 @@
             - AgentSpec
             - ModelSpec
             - CapabilityNamespace
+            - SpecPolicy
             - AgentModelSettings
             - AgentInstructions
             - UserPromptNode

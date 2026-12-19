@@ -254,6 +254,8 @@ A spec names a capability by bare class name; only the built-ins resolve by defa
 `custom_capability_types=[MyCapability]`, or `capability_namespace=CapabilityNamespace(...)` with
 `names={'Planning': 'pydantic_ai_harness.planning:Planning'}` (imported only when a spec uses it),
 `entry_points='pydantic_ai.capabilities'` (the group packages register their capabilities in), or `modules`. Tiers resolve `types` > `names` > `entry_points` > `modules` > built-ins.
+A spec has the authority of the code loading it, so load only trusted specs as they are. To limit which capabilities a spec may load, pass `spec_policy=SpecPolicy.strict()`
+(only `IncludeToolReturnSchemas`, `NativeCompaction`, `PrefixTools`, `ToolSearch`, and `RetryOnModelErrors` without `retry_on: ContentFilterError`), extended with `strict(allow=[...], config={...})` for what you've checked. A policy covers capabilities only, not the spec's model or instructions.
 
 ### Realtime (speech-to-speech) sessions
 
