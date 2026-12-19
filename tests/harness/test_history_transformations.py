@@ -427,7 +427,10 @@ def _matrix(check: Check) -> Iterator[ParameterSet]:
         for transformation, transform in transforms().items():
             marks: list[pytest.MarkDecorator] = []
             if (finding := _finding(transform, name, check)) is not None:
-                marks.append(pytest.mark.xfail(strict=True, raises=AssertionError, reason=finding.reason))
+                # No case has a known finding while the lowered probes keep typed returns out of the UI adapters.
+                marks.append(  # pragma: no cover
+                    pytest.mark.xfail(strict=True, raises=AssertionError, reason=finding.reason)
+                )
             if transformation in ('vercel_ai', 'ag_ui') and not ui_imports_successful():
                 marks.append(pytest.mark.skip(reason='the UI adapters are not installed'))
             # Running the calls rewrites earlier history, or launches a kernel, as the case says.
