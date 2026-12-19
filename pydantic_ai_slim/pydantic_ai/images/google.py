@@ -8,7 +8,6 @@ import httpx2
 
 from pydantic_ai._model_errors import (
     connection_error,
-    google_credential_error,
     google_status_error,
     google_transport_status_error,
 )
@@ -56,6 +55,7 @@ try:
     from pydantic_ai.models.google import (
         _GEMINI_API_PROVIDER_NAMES,  # pyright: ignore[reportPrivateUsage]
         _GOOGLE_CLOUD_PROVIDER_NAMES,  # pyright: ignore[reportPrivateUsage]
+        _google_credential_error,  # pyright: ignore[reportPrivateUsage]
         _metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
         _move_caller_user_agent,  # pyright: ignore[reportPrivateUsage]
     )
@@ -267,15 +267,7 @@ class GoogleImageGenerationModel(ImageGenerationModel):
             timeout = isinstance(e, httpx2.TimeoutException)
             raise connection_error(self.model_name, transport_error_message(e), e, timeout=timeout) from e
         except (GoogleAuthTransportError, GoogleAuthRefreshError) as e:
-            # `google.genai` refreshes credentials before sending, so a failed refresh surfaces as google-auth's
-            # own error, not an `APIError` or an httpx transport error (#17379).
-            raise google_credential_error(
-                self.model_name,
-                e,
-                permanent=isinstance(e, GoogleAuthRefreshError)
-                and not e.retryable  # pyright: ignore[reportUnknownMemberType]
-                and not isinstance(e.__cause__, GoogleAuthTransportError),
-            ) from e
+            raise _google_credential_error(self.model_name, e) from e
 
         return self._map_response(prompt, response)
 
