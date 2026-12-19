@@ -4523,6 +4523,34 @@ async def test_image_url_force_download_media_type(
 
 
 @pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+async def test_image_url_force_download_pdf_url_server_image_png(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A URL that implies a non-image type keeps its type when the server calls the unreadable bytes an image.
+
+    The server type only labels bytes whose URL implies an image type or none, so this stays the `application/pdf`
+    document block that it is on main.
+    """
+    pdf_bytes = b'%PDF-1.4'
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=pdf_bytes, headers={'content-type': 'image/png'}, request=request),
+    )
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(m).run([ImageUrl(url='https://93.184.215.14/doc.pdf', force_download=True)])
+
+    assert content_blocks(get_mock_chat_completion_kwargs(mock_client)[0], 'document') == [
+        {
+            'type': 'document',
+            'source': {'type': 'base64', 'media_type': 'application/pdf', 'data': base64.b64encode(pdf_bytes).decode()},
+        }
+    ]
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
 @pytest.mark.parametrize(
     ('url', 'explicit_media_type', 'media_type'),
     [
