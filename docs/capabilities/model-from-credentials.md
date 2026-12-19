@@ -6,7 +6,7 @@ description: "Pick a Pydantic AI agent's model from the provider API keys set wh
 
 [`ModelFromCredentials`][pydantic_ai.capabilities.ModelFromCredentials] is a [capability](overview.md) that picks an agent's model from the provider credentials set in the environment when a run starts. It suits an agent that runs somewhere other than where it was written, like a template, a shared [agent spec](../agent-spec.md) or a CI job, whose users have keys for one or two providers, not necessarily the one a fixed model would name:
 
-```python {title="model_from_credentials.py"}
+```python {title="model_from_credentials.py" run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ModelFromCredentials
 
@@ -15,7 +15,7 @@ agent = Agent(capabilities=[ModelFromCredentials()])
 
 With no arguments, the candidates are one model per provider, in this order: the [Pydantic AI Gateway](../gateway.md), Anthropic, OpenAI, Google and xAI. They're listed in [`ModelFromCredentials.default_models`][pydantic_ai.capabilities.ModelFromCredentials.default_models], and change between releases as new models come out. To pick the models and their order yourself, pass model IDs, in order of preference:
 
-```python {title="model_from_credentials_candidates.py"}
+```python {title="model_from_credentials_candidates.py" run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ModelFromCredentials
 
@@ -32,7 +32,7 @@ The environment variables are the ones the model ID's provider reads its API key
 
 Providers that authenticate in other ways, like Bedrock's and Google Cloud's credential chains, declare no variables, and neither do local servers like Ollama, which need no key. To use one, pass the environment variables that say it's set up as `credentials`, keyed by the model ID's provider prefix. A provider that declares its own variables is always checked with them, so naming it in `credentials` raises a [`UserError`][pydantic_ai.exceptions.UserError]:
 
-```python {title="model_from_credentials_credentials.py"}
+```python {title="model_from_credentials_credentials.py" run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ModelFromCredentials
 
