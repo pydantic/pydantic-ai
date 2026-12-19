@@ -497,9 +497,7 @@ def test_a_revealed_name_that_is_not_a_plain_tool_name_is_not_announced():
     ]
 
     # The other two are counted, not named (#18649).
-    assert announced == snapshot(
-        ['The following tool(s) are now available: `fresh`. 2 more tool(s) are now available']
-    )
+    assert announced == snapshot(['The following tool(s) are now available: `fresh`. 2 more tool(s) are now available'])
 
 
 async def test_a_client_reveal_does_not_bring_back_a_withdrawn_tool():
