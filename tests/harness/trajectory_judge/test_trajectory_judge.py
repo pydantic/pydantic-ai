@@ -2328,7 +2328,8 @@ class TestDurableExecution:
         seen: list[str] = []
 
         def judge_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return _all_good_response() if 'steered' in _all_user_text(messages) else _steer_response('cite the file')
+            steered = 'trajectory_judge.feedback' in _all_user_text(messages)
+            return _all_good_response() if steered else _steer_response('cite the file')
 
         def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             seen.append(_all_user_text(messages))

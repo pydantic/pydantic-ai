@@ -860,7 +860,9 @@ the change.
 ## TrajectoryJudge
 
 Every `every` model requests, sends the last `window` tokens of transcript to a judge model
-concurrently with the run. Verdict `AllGood` does nothing; `Steer(message)` is enqueued into the
+concurrently with the run, as `render_history_as_data` `<conversation_entry>` elements that keep the
+run's opening request ahead of the newest; earlier steering shows as a `data` element of kind
+`trajectory_judge.feedback` naming the judge, never as user text. Verdict `AllGood` does nothing; `Steer(message)` is enqueued into the
 run as a framework-note `SystemPromptPart` plus the message as user-channel data in
 `<pyai:data kind="trajectory_judge.feedback" judge="..." ref="...">`, delivered on the next request. A separate application-voice line, a
 `JudgeScopePart` (after the feedback on models with inline system prompts, before it otherwise), says tool calls still need the user's request. The framework note names that random `ref`
