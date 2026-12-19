@@ -688,9 +688,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     def _can_change_executed_args(self) -> bool:
         """Whether this capability's `before_tool_execute` or `wrap_tool_execute` can change the arguments a tool runs with.
 
-        By default, whether its class overrides either. A class whose own execute hooks hand the arguments on
-        unchanged overrides this property to compare against its own class
-        (`_overrides_any(self, <ThisClass>, _EXECUTED_ARGS_HOOKS)`), so only what a subclass adds counts.
+        By default, whether its class overrides either or one is assigned on the instance. A class whose own
+        execute hooks hand the arguments on unchanged overrides this property to compare against its own class
+        (`_overrides_any(self, <ThisClass>, _EXECUTED_ARGS_HOOKS)`), so only what a subclass or the instance adds counts.
 
         It does not see a toolset from `get_wrapper_toolset` whose `call_tool` rewrites them.
 
@@ -705,7 +705,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Whether this capability overrides `before_tool_validate`, `wrap_tool_validate`, `after_tool_validate` or `on_tool_validate_error`, which can change the arguments validation produces.
 
         A class whose own validation hooks hand the arguments on unchanged compares against its own class the
-        same way as `_can_change_executed_args`, so only what a subclass adds counts.
+        same way as `_can_change_executed_args`, so only what a subclass or the instance adds counts.
 
         Validation is done when the `execute_tool` span opens, so `Instrumentation` puts the masked arguments on
         the span when it starts if this is true and `_can_change_executed_args` is not.
