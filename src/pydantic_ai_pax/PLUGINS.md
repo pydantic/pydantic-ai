@@ -3594,7 +3594,8 @@ and `/model settings` remain as deprecated spellings.
 The list persists across sessions. The currently configured model is retained
 when upgrading; `/set model NAME` also saves the model in this list.
 Cloudflare suggestions include a representative verified set of native chat models and the Clef
-decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded.
+decision models, under `cloudflare-decisions:`; embedding and image IDs, and Clairic (`cloudflare-clairic:`, which answers only
+structured output), are excluded.
 
 ### Terminal themes
 

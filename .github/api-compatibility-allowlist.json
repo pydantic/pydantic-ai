@@ -65,6 +65,10 @@
       "symbol": "CloudflareChatModelName"
     },
     {
+      "path": "pydantic_ai_slim/pydantic_ai/models/cloudflare_clairic.py",
+      "symbol": "CloudflareClairicModelName"
+    },
+    {
       "path": "pydantic_ai_slim/pydantic_ai/models/cloudflare_decisions.py",
       "symbol": "CloudflareDecisionsModelName"
     },

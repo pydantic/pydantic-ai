@@ -59,6 +59,7 @@ PROVIDER_NAMES = (
     'system-one',
     'cloudflare',
     'cloudflare-decisions',
+    'cloudflare-clairic',
     'crusoe',
     'xai',
     'moonshotai',

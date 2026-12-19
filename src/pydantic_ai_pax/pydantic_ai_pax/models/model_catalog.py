@@ -58,6 +58,11 @@ def runnable_providers() -> frozenset[str]:
     return frozenset(name.partition(':')[0] for name in known_model_names()) | EXTRA_PROVIDERS
 
 
+def known_chat_model_names() -> tuple[str, ...]:
+    """Core model names the stock chat agent can answer, which leaves out the structured-output-only Clairic."""
+    return tuple(name for name in known_model_names() if not name.startswith('cloudflare-clairic:'))
+
+
 def check_installed(name: str) -> None:
     """Raise `ValueError` with install commands if the SDK for `name`'s provider is missing here.
 
@@ -89,7 +94,7 @@ def check_installed(name: str) -> None:
 def genai_prices_models() -> list[CatalogModel]:
     """Current (not deprecated) models from genai-prices, for providers core can run."""
     providers = runnable_providers()
-    known_names = frozenset(known_model_names())
+    known_names = frozenset(known_chat_model_names())
     found: list[CatalogModel] = []
     for provider in get_snapshot().providers:
         if provider.id not in providers:
@@ -135,7 +140,7 @@ def catalog(*, include: Iterable[str] = (), discovered: Iterable[CatalogModel] =
     """Merge sources; authenticated discovery replaces static entries for the providers it contains."""
     models = {model.name: model for model in genai_prices_models()}
     for name in (
-        *known_model_names(),
+        *known_chat_model_names(),
         *CODEX_MODELS,
         *hosted.MODELS,
         *include,

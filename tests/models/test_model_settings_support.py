@@ -76,8 +76,10 @@ from pydantic_ai import UnsupportedSettingWarning, models
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, UserContent, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models.cloudflare_clairic import CloudflareClairicModel
 from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.models.system_one import SystemOneModel
+from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
@@ -418,13 +420,24 @@ async def _observe(model: Model, request: Awaitable[object]) -> Observed:
 
 async def run_probe_request(model: Model, settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> Observed:
     """Make the one request the recorder is there to capture, swallowing its inevitable failure."""
+    parameters = (
+        ModelRequestParameters(
+            output_mode='native',
+            allow_text_output=False,
+            output_object=OutputObjectDefinition(
+                json_schema={'type': 'object', 'properties': {'text': {'type': 'string'}}}
+            ),
+        )
+        if isinstance(model, CloudflareClairicModel)
+        else ModelRequestParameters(function_tools=[PROBE_TOOL])
+    )
     return await _observe(
         model,
         model_request(
             model,
             [*shape.history(model), ModelRequest(parts=[UserPromptPart(shape.prompt)])],
             model_settings=settings,
-            model_request_parameters=shape.parameters or ModelRequestParameters(function_tools=[PROBE_TOOL]),
+            model_request_parameters=shape.parameters or parameters,
         ),
     )
 
@@ -877,6 +890,12 @@ def _system_one(client: httpx2.AsyncClient) -> Model:
     )
 
 
+def _cloudflare_clairic(client: httpx2.AsyncClient) -> Model:
+    return CloudflareClairicModel(
+        provider=CloudflareProvider(api_key=PROBE_KEY, account_id='probe-account', http_client=client),
+    )
+
+
 def _cloudflare(client: httpx2.AsyncClient) -> Model:
     return CloudflareDecisionsModel(
         '@cf/cloudflare/clef-flash',
@@ -1034,6 +1053,14 @@ CASES = [
         decision_probe(_system_one),
         (),
         DECISION_HOLDS_WITHOUT_SENDING,
+        takes_documents=False,
+    ),
+    Case(
+        'CloudflareClairicModel',
+        ('Cloudflare Clairic',),
+        http_probe(_cloudflare_clairic),
+        (),
+        frozenset({'parallel_tool_calls'}),
         takes_documents=False,
     ),
     Case(
@@ -1484,6 +1511,7 @@ RETRY_CASES = [
     ),
     RetryCase('SystemOneModel', ('System One',), _system_one, (1, 1, 1), decision=True),
     RetryCase('CloudflareDecisionsModel', ('Cloudflare Decisions',), _cloudflare, (1, 1, 1), decision=True),
+    RetryCase('CloudflareClairicModel', ('Cloudflare Clairic',), _cloudflare_clairic, (1, 1, 1)),
     RetryCase('CloudflareChatModel', ('Cloudflare',), _cloudflare_chat, (3, 1, 2), marks=_OPENAI),
 ]
 """Every model reached over a mockable HTTP client.

@@ -310,6 +310,7 @@ class ModelSettings(TypedDict, total=False):
     * TypeSafe
     * System One
     * Cloudflare Decisions
+    * Cloudflare Clairic
     * OpenAI Decisions
     * OpenRouter Decisions
     * Google Decisions
@@ -645,6 +646,7 @@ class ModelSettings(TypedDict, total=False):
     * TypeSafe
     * System One
     * Cloudflare Decisions
+    * Cloudflare Clairic
     * OpenAI Decisions
     * OpenRouter Decisions
     * Google Decisions
@@ -855,6 +857,7 @@ class ModelSettings(TypedDict, total=False):
     * TypeSafe
     * System One
     * Cloudflare Decisions
+    * Cloudflare Clairic
     * OpenAI Decisions
     * OpenRouter Decisions
     * Google Decisions

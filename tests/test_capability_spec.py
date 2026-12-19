@@ -1864,6 +1864,8 @@ def test_model_json_schema_with_capabilities():
                         'bedrock:zai.glm-4.7',
                         'cerebras:gpt-oss-120b',
                         'cerebras:qwen-3.8-27b',
+                        'cloudflare-clairic:@cf/cloudflare/clairic',
+                        'cloudflare-clairic:@cf/cloudflare/clairic-flash',
                         'cloudflare-decisions:@cf/cloudflare/clef',
                         'cloudflare-decisions:@cf/cloudflare/clef-flash',
                         'cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct',

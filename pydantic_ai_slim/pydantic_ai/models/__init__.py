@@ -4480,13 +4480,17 @@ def infer_model_profile(model: str) -> ModelProfile:
         # model for `generateContent`, and `CloudflareProvider` and `OpenRouterProvider` a chat model, so each
         # decisions endpoint's model class brings its own profile, as `OpenAIDecisionsModel._provider_model_profile`,
         # `GoogleDecisionsModel._provider_model_profile`, `CloudflareDecisionsModel._provider_model_profile` and
-        # `OpenRouterDecisionsModel._provider_model_profile` do.
+        # `OpenRouterDecisionsModel._provider_model_profile` do. `CloudflareClairicModel` does the same for Clairic.
         if provider in ('openai-decisions', 'google-decisions', 'openrouter-decisions'):
             provider_profile = decision_model_profile(model_name)
         elif provider == 'cloudflare-decisions':
             from ..profiles.cloudflare import cloudflare_decisions_model_profile
 
             provider_profile = cloudflare_decisions_model_profile(model_name)
+        elif provider == 'cloudflare-clairic':
+            from ..profiles.cloudflare import cloudflare_clairic_model_profile
+
+            provider_profile = cloudflare_clairic_model_profile(model_name)
         else:
             provider_profile = provider_class.model_profile(model_name)
     except (ValueError, UserError):
@@ -4509,6 +4513,22 @@ _DecisionsKind = Literal[
     'system-one', 'openrouter-decisions', 'openai-decisions', 'google-decisions', 'cloudflare-decisions'
 ]
 _DECISIONS_KINDS: tuple[_DecisionsKind, ...] = get_args(_DecisionsKind)
+
+
+_StructuredKind = _DecisionsKind | Literal['cloudflare-clairic']
+_STRUCTURED_KINDS: tuple[_StructuredKind, ...] = (*_DECISIONS_KINDS, 'cloudflare-clairic')
+
+
+def _structured_model(model_kind: _StructuredKind, model_name: str, provider: Provider[object]) -> Model:
+    """The model for an endpoint that answers structured output only: a decisions endpoint, or Clairic."""
+    if model_kind != 'cloudflare-clairic':
+        return _decisions_model(model_kind, model_name, provider)
+    from ..providers.cloudflare import CloudflareProvider
+    from .cloudflare_clairic import CloudflareClairicModel
+
+    if not isinstance(provider, CloudflareProvider):
+        raise UserError('Cloudflare Clairic models require a `CloudflareProvider`.')
+    return CloudflareClairicModel(model_name, provider=provider)
 
 
 def _decisions_model(
@@ -4683,8 +4703,8 @@ def infer_model(  # noqa: C901
             if not isinstance(provider, CloudflareProvider):
                 raise UserError('Cloudflare models require a `CloudflareProvider`.')
             return CloudflareChatModel(model_name, provider=provider)
-        case _ if model_kind in _DECISIONS_KINDS:
-            return _decisions_model(model_kind, model_name, provider)
+        case _ if model_kind in _STRUCTURED_KINDS:
+            return _structured_model(model_kind, model_name, provider)
         case 'anthropic':
             from .anthropic import AnthropicModel
 
@@ -4781,32 +4801,33 @@ class DownloadedItem(TypedDict, Generic[DataT]):
     """
 
 
-async def _download_within_request_budget(url: str, *, allow_local: bool) -> httpx2.Response:
-    """Download `url` within the per-file limit and what is left of the current model request's total."""
+async def _download_within_request_budget(url: str, *, allow_local: bool, max_bytes: int | None) -> httpx2.Response:
+    """Download `url` within the per-file limit, which `max_bytes` can lower, and what is left of the current model request's total."""
+    file_limit = _MAX_FILE_URL_DOWNLOAD_BYTES if max_bytes is None else min(max_bytes, _MAX_FILE_URL_DOWNLOAD_BYTES)
     budget = _request_download_budget.get()
     if budget is None:
-        return await safe_download(url, allow_local=allow_local, max_bytes=_MAX_FILE_URL_DOWNLOAD_BYTES)
+        return await safe_download(url, allow_local=allow_local, max_bytes=file_limit)
 
     async with budget.shared_lock if budget.shared_lock is not None else nullcontext():
         # Reserved before the download and the unused part refunded after, so downloads running at the same time
         # can't each claim what is left. Each reservation takes up to the per-file limit, so more downloads in flight
         # at once than the total holds per-file limits are refused however small they are: no model downloads
         # concurrently, and a shared total downloads one at a time.
-        max_bytes = min(_MAX_FILE_URL_DOWNLOAD_BYTES, budget.remaining)
-        budget.remaining -= max_bytes
+        reserved = min(file_limit, budget.remaining)
+        budget.remaining -= reserved
         downloaded = 0
         try:
-            response = await safe_download(url, allow_local=allow_local, max_bytes=max_bytes)
+            response = await safe_download(url, allow_local=allow_local, max_bytes=reserved)
             downloaded = len(response.content)
         except _DownloadTooLargeError as e:
-            if max_bytes == _MAX_FILE_URL_DOWNLOAD_BYTES:
+            if reserved == file_limit:
                 raise
             raise ValueError(
                 f'File URL downloads for one model request exceed the total of {_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES} bytes; '
                 'pass large files as `BinaryContent` instead.'
             ) from e
         finally:
-            budget.remaining += max_bytes - downloaded
+            budget.remaining += reserved - downloaded
         return response
 
 
@@ -4860,12 +4881,11 @@ async def download_item(
             IP address (unless allow-local is set), the body exceeds 50 MiB, or the downloads of one model
             request exceed 500 MiB in total.
     """
-    if isinstance(item, VideoUrl) and item.is_youtube:
-        raise UserError('Downloading YouTube videos is not supported.')
+    return await _download_file(item, data_format, type_format, max_bytes=None)
 
-    allow_local = item.force_download == 'allow-local'
-    response = await _download_within_request_budget(item.url, allow_local=allow_local)
 
+def _downloaded_media_type(item: FileUrl, response: httpx2.Response) -> str:
+    """The media type of a downloaded file: the caller's, else the server's, else the one the URL implies."""
     # A media type the caller passed explicitly is the only way to correct a wrong server type, so it wins.
     media_type = item._media_type or None  # pyright: ignore[reportPrivateUsage]
     if media_type is not None:
@@ -4883,6 +4903,24 @@ async def download_item(
             media_type = item.media_type
         else:
             media_type = content_type
+    return media_type
+
+
+async def _download_file(
+    item: FileUrl,
+    data_format: Literal['bytes', 'base64', 'base64_uri', 'text'],
+    type_format: Literal['mime', 'extension'],
+    *,
+    max_bytes: int | None,
+) -> DownloadedItem[str] | DownloadedItem[bytes]:
+    """Download `item` within the per-file limit, which `max_bytes` can lower."""
+    if isinstance(item, VideoUrl) and item.is_youtube:
+        raise UserError('Downloading YouTube videos is not supported.')
+
+    allow_local = item.force_download == 'allow-local'
+    response = await _download_within_request_budget(item.url, allow_local=allow_local, max_bytes=max_bytes)
+
+    media_type = _downloaded_media_type(item, response)
 
     data_type = media_type
     if type_format == 'extension':
@@ -4905,6 +4943,8 @@ async def _download_item(
     item: FileUrl,
     data_format: Literal['bytes'],
     type_format: Literal['mime', 'extension'] = 'mime',
+    *,
+    max_bytes: int | None = None,
 ) -> DownloadedItem[bytes]: ...
 
 
@@ -4913,6 +4953,8 @@ async def _download_item(
     item: FileUrl,
     data_format: Literal['base64', 'base64_uri', 'text'],
     type_format: Literal['mime', 'extension'] = 'mime',
+    *,
+    max_bytes: int | None = None,
 ) -> DownloadedItem[str]: ...
 
 
@@ -4920,6 +4962,8 @@ async def _download_item(  # pyright: ignore[reportUnusedFunction]
     item: FileUrl,
     data_format: Literal['bytes', 'base64', 'base64_uri', 'text'] = 'bytes',
     type_format: Literal['mime', 'extension'] = 'mime',
+    *,
+    max_bytes: int | None = None,
 ) -> DownloadedItem[str] | DownloadedItem[bytes]:
     """`download_item` for the library's own callers, which must run inside a per-request download budget.
 
@@ -4931,7 +4975,7 @@ async def _download_item(  # pyright: ignore[reportUnusedFunction]
             'File URLs must be downloaded within a per-request download budget; '
             'open one with `_open_request_download_budget()`.'
         )
-    return await download_item(item, data_format, type_format)
+    return await _download_file(item, data_format, type_format, max_bytes=max_bytes)
 
 
 @cache

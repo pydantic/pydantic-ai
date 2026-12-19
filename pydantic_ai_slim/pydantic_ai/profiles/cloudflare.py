@@ -6,6 +6,9 @@ from ._special_tokens import special_token_route_profile
 from .decision import DecisionModelProfile, decision_model_profile
 from .openai import OpenAIJsonSchemaTransformer, OpenAIModelProfile
 
+# Both models' context window, from https://developers.cloudflare.com/workers-ai/models/clairic/ and
+# https://developers.cloudflare.com/workers-ai/models/clairic-flash/.
+_CLAIRIC_CONTEXT_WINDOW = 65_536
 _CLEF_CONTEXT_WINDOWS = {'@cf/cloudflare/clef': 65_536, '@cf/cloudflare/clef-flash': 24_576}
 
 
@@ -54,4 +57,26 @@ def cloudflare_decisions_model_profile(model_name: str) -> ModelProfile:
             decision_max_score_levels=10,
             context_window=context_window,
         ),
+    )
+
+
+def cloudflare_clairic_model_profile(model_name: str) -> ModelProfile:
+    """Get the profile for a [Clairic](https://developers.cloudflare.com/workers-ai/models/clairic/) model on Workers AI.
+
+    Clairic answers one native structured output and takes no tools or free text. Clairic and Clairic Flash both
+    have a 65,536-token context window and take PNG, JPEG and WebP images and PDFs.
+    """
+    return ModelProfile(
+        context_window=_CLAIRIC_CONTEXT_WINDOW,
+        supports_tools=False,
+        supports_text_output=False,
+        supports_json_schema_output=True,
+        supports_json_object_output=False,
+        supports_image_input=True,
+        supported_image_media_types=frozenset({'image/png', 'image/jpeg', 'image/webp'}),
+        supports_document_input=True,
+        supported_document_media_types=frozenset({'application/pdf'}),
+        supports_audio_file_input=False,
+        supports_video_input=False,
+        default_structured_output_mode='native',
     )

@@ -1,0 +1,79 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://api.cloudflare.com/client/v4/accounts/ACCOUNT/ai/run/@cf/cloudflare/clairic
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "504"
+      content-type:
+      - application/json
+      host:
+      - api.cloudflare.com
+    body:
+      type: json
+      content:
+        model: clairic
+        state: "Estimate the typical invoice amount from these records: $40, $42, $44, $41, $43."
+        fields:
+          amount:
+            type: estimate
+            max: 100
+            min: 0
+            nullable: false
+            instructions: |-
+              Field: amount
+
+              Native numeric estimate, also used for each forecast step.
+
+              `value` and `median` are independent provider predictions. Extra native fields are
+              retained. Use `ClairicField(min=..., max=...)` when requesting an estimate.
+        options:
+          return_state_text: true
+          include_quantiles: false
+  response:
+    status: 200
+    headers:
+      api-version:
+      - 2026-10-01.epoch
+      cache-control:
+      - no-store
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        result:
+          model: clairic-27b
+          answers:
+            amount:
+              type: estimate
+              value: 42.29697559063644
+              mean: 42.29697559063644
+              median: 42.21556608815954
+              p10: 41.823854712445346
+              p90: 42.885174093878994
+              p_below: 0.0002306107198819518
+              p_above: 0.00005903389319428243
+          truncated: false
+          usage:
+            state_tokens: 30
+            image_tokens: 0
+            schema_tokens: 293
+            input_tokens: 323
+            output_tokens: 0
+            passes: 1
+          state_text: "Estimate the typical invoice amount from these records: $40, $42, $44, $41, $43."
+        success: true
+        errors: []
+        messages: []
+  recorded_at: 2026-12-14T17:04:22.926528+00:00

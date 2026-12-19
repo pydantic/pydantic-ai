@@ -571,7 +571,7 @@ SPEC_PROVIDERS: tuple[SpecProvider, ...] = (
     ),
     SpecProvider(
         class_key='Cloudflare',
-        names=('cloudflare', 'cloudflare-decisions'),
+        names=('cloudflare', 'cloudflare-decisions', 'cloudflare-clairic'),
         module='pydantic_ai.providers.cloudflare',
         attribute='CloudflareProvider',
         packages=(),
