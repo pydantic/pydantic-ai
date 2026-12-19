@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
+from _pytest.mark.structures import ParameterSet
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
@@ -47,8 +48,13 @@ from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from .conftest import try_import
 
 with try_import() as imports_successful:
-    from anthropic.types.beta import BetaTextBlock, BetaToolUseBlock, BetaUsage
-    from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
+    from anthropic.types.beta import BetaMessage, BetaTextBlock, BetaToolUseBlock, BetaUsage
+    from openai.types.responses import (
+        Response,
+        ResponseFunctionToolCall,
+        ResponseOutputMessage,
+        ResponseOutputText,
+    )
 
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.models.openai import OpenAIResponsesModel
@@ -164,14 +170,14 @@ def _request_hook_agent(model: Model, state: UsedUp) -> Agent[None, str]:
     return agent
 
 
-CAUSES: list[Any] = [
+CAUSES: list[ParameterSet] = [
     pytest.param(_prepare_tools_agent, id='prepare-tools'),
     pytest.param(_tool_prepare_agent, id='per-tool-prepare'),
     pytest.param(_dynamic_toolset_agent, id='dynamic-toolset'),
     pytest.param(_request_hook_agent, id='before-model-request'),
 ]
 
-PROFILES: list[Any] = [
+PROFILES: list[ParameterSet] = [
     pytest.param(None, None, id='no-channel'),
     pytest.param('with_definitions', None, id='with-definitions'),
     pytest.param('by_reference', 'standalone', id='by-reference'),
@@ -202,7 +208,7 @@ def _notes(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
-def _returns(messages: list[ModelMessage], tool_name: str) -> list[Any]:
+def _returns(messages: list[ModelMessage], tool_name: str) -> list[object]:
     return [
         part.content
         for message in messages
@@ -363,7 +369,7 @@ async def test_withdrawn_tool_that_comes_back_is_a_newcomer():
     )
 
 
-def _anthropic_tool_use(name: str, call_id: str) -> Any:
+def _anthropic_tool_use(name: str, call_id: str) -> BetaMessage:
     usage = BetaUsage(input_tokens=1, output_tokens=1)
     return completion_message([BetaToolUseBlock(id=call_id, input={}, name=name, type='tool_use')], usage)
 
@@ -401,7 +407,7 @@ async def test_anthropic_tool_addition_model_is_told_about_the_removal(allow_mod
     assert _returns(result.all_messages(), 'spent') == ['used up', _REFUSAL]
 
 
-def _responses_call(name: str, call_id: str) -> Any:
+def _responses_call(name: str, call_id: str) -> Response:
     return response_message(
         [ResponseFunctionToolCall(type='function_call', name=name, arguments='{}', call_id=call_id, id=f'fc_{call_id}')]
     )
