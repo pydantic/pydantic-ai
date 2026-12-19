@@ -2580,7 +2580,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return PrefixTools(wrapped=self, prefix=prefix)
 
 
-def _relocates_tools(root_capability: AbstractCapability[Any]) -> bool:
+def _relocates_tools(root_capability: AbstractCapability[Any]) -> bool:  # pyright: ignore[reportUnusedFunction]
     """Whether a capability in the tree moves the agent's tools behind tools it adds, as code mode and a tool bridge do.
 
     A tool it moves leaves the tools the model is sent but stays callable through the tool that took it, so leaving the
