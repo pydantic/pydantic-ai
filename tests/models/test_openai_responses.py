@@ -21612,7 +21612,7 @@ async def test_openai_responses_image_generation_output_format_missing(
     A mock transport stands in for a cassette because the API's recorded image generation calls all report
     an `output_format` (https://github.com/pydantic/pydantic-ai/issues/18358). An explicit `output_format` stays as sent.
     """
-    item: dict[str, Any] = {
+    item: dict[str, str | None] = {
         'id': 'ig_1',
         'type': 'image_generation_call',
         'status': 'completed',
