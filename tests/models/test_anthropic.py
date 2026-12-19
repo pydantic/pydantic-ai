@@ -4522,6 +4522,41 @@ async def test_image_url_force_download_media_type(
     ]
 
 
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+@pytest.mark.parametrize(
+    ('url', 'explicit_media_type', 'media_type'),
+    [
+        pytest.param('https://93.184.215.14/logo.png', 'image/jpeg', 'image/jpeg', id='explicit-differs-from-url'),
+        pytest.param('https://93.184.215.14/render?id=42', 'image/jpeg', 'image/jpeg', id='explicit-without-extension'),
+        pytest.param('https://93.184.215.14/photo.jpg', 'image/jpeg', 'image/png', id='explicit-equals-url'),
+    ],
+)
+async def test_image_url_force_download_explicit_media_type(
+    allow_model_requests: None, url: str, explicit_media_type: str, media_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit `media_type` that the URL doesn't imply is sent as passed, whatever the bytes sniff to.
+
+    One equal to the type the URL implies is not told apart from an inferred one that a serialized history loads
+    back as explicit, as in `download_item`, so the bytes decide.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=PNG_BYTES, headers={'content-type': 'image/png'}, request=request),
+    )
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(m).run([ImageUrl(url=url, media_type=explicit_media_type, force_download=True)])
+
+    assert content_blocks(get_mock_chat_completion_kwargs(mock_client)[0], 'image') == [
+        {
+            'type': 'image',
+            'source': {'type': 'base64', 'media_type': media_type, 'data': base64.b64encode(PNG_BYTES).decode()},
+        }
+    ]
+
+
 async def test_image_url_no_force_download() -> None:
     """Test that force_download=False does not call _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch

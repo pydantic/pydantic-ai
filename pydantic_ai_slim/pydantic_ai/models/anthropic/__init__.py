@@ -14,6 +14,7 @@ from ..._context_size import mark_context_input_tokens
 from ..._file_input import KNOWN_IMAGE_MEDIA_TYPES, file_input_feature, media_type_supported, registered_media_type
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
+from ..._media_types import guess_media_type
 from ..._run_context import RunContext
 from ..._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
@@ -4390,12 +4391,18 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
             downloaded = await _download_item(item, data_format='bytes')
-            # Label the bytes with the type they sniff to, which covers the four types Claude reads (the shared
-            # sniffer doesn't know GIF). Bytes that sniff to none of them can't be read, so the label only has to
-            # be the server's type when Claude reads it, else the type the URL implies.
+            # A media type the caller passed that the URL doesn't imply wins, as in `download_item`'s override check.
+            media_type = item._media_type  # pyright: ignore[reportPrivateUsage]
+            if media_type == guess_media_type(item.url):
+                media_type = None
+            # Otherwise label the bytes with the type they sniff to, which covers the four types Claude reads (the
+            # shared sniffer doesn't know GIF). Bytes that sniff to none of them can't be read, so the label only
+            # has to be the server's type when Claude reads it, else the type the URL implies.
             data = downloaded['data']
-            media_type = image_media_type_from_bytes(data) or (
-                'image/gif' if data[:6] in (b'GIF87a', b'GIF89a') else None
+            media_type = (
+                media_type
+                or image_media_type_from_bytes(data)
+                or ('image/gif' if data[:6] in (b'GIF87a', b'GIF89a') else None)
             )
             if media_type is None:
                 media_type = downloaded['data_type']
