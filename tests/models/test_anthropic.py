@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import base64
 import json
 import os
 import re
@@ -4427,31 +4428,71 @@ async def test_image_url_force_download() -> None:
         assert mock_download.call_args[0][0].url == 'https://example.com/image.png'
 
 
+PNG_BYTES = b'\x89PNG\r\n\x1a\n'
+JPEG_BYTES = b'\xff\xd8\xff\xe0'
+WEBP_BYTES = b'RIFF\x00\x00\x00\x00WEBP'
+GIF_BYTES = b'GIF89a'
+UNRECOGNIZED_BYTES = b'opaque'
+
+
 @pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
 @pytest.mark.parametrize(
-    ('url', 'content_type', 'media_type'),
+    ('url', 'content_type', 'content', 'media_type'),
     [
-        pytest.param('https://93.184.215.14/photo.jpg', 'image/png', 'image/png', id='server-type-wins-over-extension'),
-        pytest.param('https://93.184.215.14/photo.jpg', 'image/webp; charset=binary', 'image/webp', id='parameters'),
-        pytest.param('https://93.184.215.14/render?id=42', 'image/png', 'image/png', id='no-extension'),
-        pytest.param('https://93.184.215.14/photo.jpg', 'application/octet-stream', 'image/jpeg', id='generic-type'),
-        pytest.param('https://93.184.215.14/photo.jpg', 'text/html', 'image/jpeg', id='non-image-type'),
-        pytest.param('https://93.184.215.14/logo.png', 'image/x-png', 'image/png', id='unregistered-image-type'),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/png', PNG_BYTES, 'image/png', id='server-type-wins-over-extension'
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/webp; charset=binary', WEBP_BYTES, 'image/webp', id='parameters'
+        ),
+        pytest.param('https://93.184.215.14/render?id=42', 'image/png', PNG_BYTES, 'image/png', id='no-extension'),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg',
+            'application/octet-stream',
+            UNRECOGNIZED_BYTES,
+            'image/jpeg',
+            id='generic-type',
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'text/html', UNRECOGNIZED_BYTES, 'image/jpeg', id='non-image-type'
+        ),
+        pytest.param(
+            'https://93.184.215.14/logo.png',
+            'image/x-png',
+            UNRECOGNIZED_BYTES,
+            'image/png',
+            id='unregistered-image-type',
+        ),
+        pytest.param('https://93.184.215.14/photo.jpg', 'image/gif', GIF_BYTES, 'image/gif', id='gif-server-type'),
+        pytest.param(
+            'https://93.184.215.14/logo.png', 'image/webp', PNG_BYTES, 'image/png', id='server-type-contradicts-bytes'
+        ),
+        pytest.param(
+            'https://93.184.215.14/logo.png',
+            'image/png',
+            JPEG_BYTES,
+            'image/jpeg',
+            id='bytes-contradict-url-and-server',
+        ),
     ],
 )
 async def test_image_url_force_download_media_type(
-    allow_model_requests: None, url: str, content_type: str, media_type: str, monkeypatch: pytest.MonkeyPatch
+    allow_model_requests: None,
+    url: str,
+    content_type: str,
+    content: bytes,
+    media_type: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A force-downloaded image is sent with the server's image type, else the type its URL implies.
+    """A force-downloaded image is sent with the type its bytes sniff to, else the server's type when Anthropic
+    reads it, else the type its URL implies.
 
     Not a VCR test: it needs an image CDN that serves a type other than its URL's extension, which no provider
     endpoint can be made to record.
     """
     mock_downloads(
         monkeypatch,
-        lambda request: httpx2.Response(
-            200, content=b'\x89PNG\r\n\x1a\n', headers={'content-type': content_type}, request=request
-        ),
+        lambda request: httpx2.Response(200, content=content, headers={'content-type': content_type}, request=request),
     )
     response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
     mock_client = MockAnthropic.create_mock(response)
@@ -4460,7 +4501,10 @@ async def test_image_url_force_download_media_type(
     await Agent(m).run([ImageUrl(url=url, force_download=True)])
 
     assert content_blocks(get_mock_chat_completion_kwargs(mock_client)[0], 'image') == [
-        {'type': 'image', 'source': {'type': 'base64', 'media_type': media_type, 'data': 'iVBORw0KGgo='}}
+        {
+            'type': 'image',
+            'source': {'type': 'base64', 'media_type': media_type, 'data': base64.b64encode(content).decode()},
+        }
     ]
 
 
