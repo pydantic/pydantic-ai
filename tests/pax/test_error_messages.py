@@ -33,7 +33,8 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.providers import missing_api_key_error
+from pydantic_ai.providers.gateway import gateway_provider
+from pydantic_ai.providers.groq import GroqProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openai_codex import CredentialsPersistenceError, CredentialsRefreshError
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
@@ -123,11 +124,11 @@ async def test_missing_api_key_points_at_keys(
         async def before_model_request(
             self, ctx: RunContext[None], request_context: ModelRequestContext
         ) -> ModelRequestContext:
-            raise missing_api_key_error(
-                'Set the `OPENAI_API_KEY` environment variable or pass it via `OpenAIProvider(api_key=...)` '
-                'to use the OpenAI provider.'
-            )
+            # Core's own error, so a change to its wording fails here rather than reaching users unnoticed.
+            OpenAIProvider()
+            raise AssertionError('OpenAIProvider() should raise without OPENAI_API_KEY')  # pragma: no cover
 
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
     agent = Agent(TestModel(), deps_type=type(None), capabilities=[NoKey()])
     store = SettingsStore(tmp_path / 'config.db')
     if mode == 'headless':
@@ -149,17 +150,22 @@ async def test_missing_api_key_points_at_keys(
     assert "Agent('test')" not in output and 'OpenAIProvider(api_key=' not in output
 
 
-def test_missing_key_advice_for_providers_without_core_hint_and_other_user_errors() -> None:
+def test_missing_key_advice_for_providers_without_core_hint_and_other_user_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # Groq, Mistral, DeepSeek and others raise a plain `UserError` in the same words, without core's test-model hint.
-    groq = UserError('Set the `GROQ_API_KEY` environment variable or pass it via `GroqProvider(api_key=...)`.')
-    assert error_message(groq) == (
+    # The errors come from the providers themselves, so a change to their wording fails here.
+    for name in ('GROQ_API_KEY', 'PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY'):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(UserError) as groq:
+        GroqProvider()
+    assert error_message(groq.value) == (
         'No API key for this model. Save one with /keys or set `GROQ_API_KEY`, or use /login or /model add for '
         'another provider.'
     )
-    gateway = UserError(
-        'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable or pass it via `gateway_provider(..., api_key=...)`.'
-    )
-    assert error_message(gateway) == (
+    with pytest.raises(UserError) as gateway:
+        gateway_provider('openai')
+    assert error_message(gateway.value) == (
         'No API key for this model. Save one with /keys or set `PYDANTIC_AI_GATEWAY_API_KEY`, or use /login or '
         '/model add for another provider.'
     )

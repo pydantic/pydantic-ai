@@ -420,6 +420,7 @@ def _typed_value(key: str, raw: str) -> JsonValue:
         value = parse_setting_text(key, raw)
     except ValidationError as exc:
         raise ValueError(f'{key}: {validation_reason(exc)}') from None
+    # `store.set` checks again, but would show Pydantic's raw error text; this check gives the one-line reason first.
     try:
         resolve_settings({key: value})
     except ValidationError as exc:
