@@ -449,6 +449,10 @@ class _RelocateTools(AbstractCapability[object]):
     def _wrapper_toolset_only_relocates_tools(self) -> bool:
         return True
 
+    @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        return True
+
     def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
         return CombinedToolset([toolset.filtered(lambda ctx, tool_def: False), _audit_toolset()])
 

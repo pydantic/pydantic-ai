@@ -1972,15 +1972,19 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Safe to call from anywhere a `RunContext` is available — tools, `event_stream_handler`s,
         and capability hooks. This *requests* cancellation: it returns normally, and the calling
         code keeps running until its next `await`, where the cancellation is delivered — so the
-        caller can still do cleanup, but its return value (e.g. a tool's result) is discarded. The
-        run then stops what it is doing (the in-flight model request is torn down, sibling tool
-        tasks are cancelled and drained, a suspended server-side job is best-effort cancelled) and
-        ends with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled], preserving everything that
+        caller can still do cleanup, but its return value (e.g. a tool's result) is discarded
+        whether or not it awaits. A caller that returns without awaiting finishes normally, and
+        the model request or tool call it would reach next in that task isn't dispatched. The run
+        then stops what it is doing (the in-flight model request is torn down, sibling tool tasks
+        are cancelled and drained, a suspended server-side job is best-effort cancelled) and ends
+        with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled], preserving everything that
         completed before the cancellation took effect in message history. Idempotent; a no-op once
         the run has finished. Cancellation is terminal: capability hooks may observe it and clean
-        up, but cannot recover the run to success. Cancellation cannot forcibly stop synchronous
-        code running in a worker thread; it may continue and perform side effects, although its
-        result is discarded.
+        up, but cannot recover the run to success. Tasks the caller starts itself aren't cancelled
+        by it. Work started with [`in_flight.start()`][pydantic_ai.in_flight.InFlightRegistry.start]
+        keeps running until the ending run cancels or drains it. Cancellation cannot forcibly stop
+        synchronous code running in a worker thread; it may continue and perform side effects,
+        although its result is discarded.
 
         Raises:
             UserError: If this `RunContext` isn't backed by a running agent (e.g. the synthetic
@@ -1999,7 +2003,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 'or capability hooks) in the same process as the run itself. '
                 'This `RunContext` has no run to cancel.'
             )
-        cancellation.cancel()
+        cancellation.cancel_from_run_work()
 
     @property
     def in_flight(self) -> InFlightRegistry:

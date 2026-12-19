@@ -185,7 +185,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     async def test_keeps_the_tool_call_being_answered(self):
         recorder = Recorder(record='<quote source="user">never closed <summary>Searched.</summary>')
-        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+        agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction()])
         messages = [*history()[:2], ModelRequest(parts=[ToolReturnPart('search', 'FL123', tool_call_id='c1')])]
 
         await agent.run(message_history=messages, compact=True)
@@ -538,7 +538,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     async def test_a_tool_result_turn_keeps_its_call_request_instructions(self):
         recorder = Recorder(record='<summary>s</summary>')
-        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+        agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction()])
         messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('hi')], instructions='Be brief.'),
             ModelResponse(parts=[ToolCallPart('search', {'query': 'x'}, tool_call_id='c1')]),
