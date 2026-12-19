@@ -310,11 +310,7 @@ def _without_held_parts(messages: Sequence[ModelMessage], held: Counter[str]) ->
         # `part_hashes` skips the instruction bookkeeping, so its hashes line up with the other parts.
         keys = iter(part_hashes(message))
         if isinstance(message, ModelRequest):
-            kept = [
-                part
-                for part in message.parts
-                if is_bookkeeping(part) or is_new(next(keys))
-            ]
+            kept = [part for part in message.parts if is_bookkeeping(part) or is_new(next(keys))]
             if not all(is_bookkeeping(part) for part in kept):
                 out.append(replace(message, parts=kept))
         elif kept := [part for part in message.parts if is_new(next(keys))]:
