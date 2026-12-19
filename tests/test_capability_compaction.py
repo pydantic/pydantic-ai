@@ -4341,3 +4341,28 @@ async def test_resuming_on_an_in_request_compaction_response_restores_the_latest
 
     assert _capability_contents(_after_the_compaction(result.all_messages())) == ['a v2']
     assert 'a v2' in repr(_after_the_compaction(provider.sent[resumed]))
+
+
+async def test_a_history_stored_without_run_id_restores_the_latest_part():
+    """A store that drops message metadata loses `run_id`, but keeps the parts: the next run adds the latest again.
+
+    A UI adapter also drops `run_id`, but it keeps capability parts on the server, so its history has none to add.
+    """
+    provider = _InRequestCompaction(answers=True, then_calls=0)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    before: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('before'), _board('a', 'a v1'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    history = (await agent.run('hi', message_history=before)).all_messages()[:6]
+    for message in history:
+        message.run_id = None
+    assert isinstance(history[-1], ModelResponse) and isinstance(history[-1].parts[0], CompactionPart)
+    assert _capability_contents(_after_the_compaction(history)) == []
+
+    resumed = len(provider.offered)
+
+    result = await agent.run('again', message_history=history)
+
+    assert _capability_contents(_after_the_compaction(result.all_messages())) == ['a v2']
+    assert 'a v2' in repr(_after_the_compaction(provider.sent[resumed]))
