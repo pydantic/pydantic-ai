@@ -10,7 +10,7 @@ import anyio.lowlevel
 import pytest
 
 from pydantic_graph import GraphBuilder, StepContext
-from pydantic_graph.graph_builder import EndMarker, GraphTask, GraphTaskRequest
+from pydantic_graph.graph_builder import EndMarker, ErrorMarker, GraphTask, GraphTaskRequest
 from pydantic_graph.id_types import NodeID
 from pydantic_graph.join import reduce_list_append
 
@@ -548,6 +548,47 @@ async def test_iter_error_recovery_with_override_next():
 
     assert run.output == 42
     assert call_count == 2
+
+
+@pytest.mark.parametrize('failed_index', [0, 1])
+async def test_error_marker_identifies_failed_map_task(failed_index: int):
+    """Equal inputs can belong to different branches of the same step."""
+    g = GraphBuilder(input_type=list[list[str]], output_type=list[int])
+    inputs = [['dns'], ['dns']]
+    calls = [0, 0]
+    error = TimeoutError('offline')
+
+    @g.step
+    async def probe(ctx: StepContext[None, None, list[str]]) -> int:
+        index = 0 if ctx.inputs is inputs[0] else 1
+        calls[index] += 1
+        if index == failed_index and calls[index] == 1:
+            raise error
+        return index
+
+    join = g.join(reduce_list_append, initial_factory=list[int])
+    g.add(g.edge_from(g.start_node).map().to(probe), g.edge_from(probe).to(join), g.edge_from(join).to(g.end_node))
+
+    async with g.build().iter(inputs=inputs) as run:
+        batch = await run.next()
+        assert not isinstance(batch, EndMarker)
+        with pytest.raises(TimeoutError) as exc_info:
+            async for _ in run:
+                pass
+        marker = run.next_task
+        assert isinstance(marker, ErrorMarker)
+        assert marker.error is exc_info.value is error
+        failed = marker.failed_task
+        assert failed is not None and failed is batch[failed_index]
+        assert marker == ErrorMarker(error)
+        assert repr(marker) == repr(ErrorMarker(error))
+
+        run.override_next([GraphTaskRequest(failed.node_id, failed.inputs, failed.fork_stack)])
+        async for _ in run:
+            pass
+        assert run.output is not None and sorted(run.output) == [0, 1]
+    assert calls[failed_index] == 2
+    assert calls[1 - failed_index] == 1
 
 
 async def test_iter_error_recovery_with_different_node():
