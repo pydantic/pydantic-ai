@@ -524,6 +524,53 @@ History from a client is another matter: the [UI adapters](ui/overview.md) never
 
 The instructions of a capability below `'operator'` [authority][pydantic_ai.messages.Authority] are [rendered the same way](capabilities/custom.md#lowered-instructions), from an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] whose [`authority`][pydantic_ai.messages.InstructionDeltaPart.authority] field stores that authority. The field is `'operator'` for every other instruction change, which reaches the model in the application's voice, and for one stored before the field existed. Like the other instruction records, `sanitize_messages(strip_system_prompts=True)` strips these parts from a client's history whatever their authority, and the next request states the capability's current instructions again.
 
+### State the model sees {#state}
+
+A [`StatePart`][pydantic_ai.messages.StatePart] is the current value of one piece of state outside the agent, such as the state of a UI or a document your application has open. You state it with a function registered with [`@agent.state`][pydantic_ai.agent.Agent.state], or a capability states it with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], and Pydantic AI keeps the history's record of it: each key is a stream whose latest statement is in effect, a value that didn't change adds nothing, and a change is sent as a JSON Patch or a diff when that's shorter than the full value. See [State the model sees](capabilities/custom.md#state) for how to state it.
+
+```python {title="state_in_history.py"}
+from pydantic_ai import Agent, ModelRequest, RunContext, StatePart
+
+agent = Agent('test', deps_type=str)
+
+
+@agent.state(authority='user')
+def page(ctx: RunContext[str]) -> str:
+    return ctx.deps
+
+
+first = agent.run_sync('Where am I?', deps='cart')
+second = agent.run_sync('And now?', deps='checkout', message_history=first.all_messages())
+statements = [
+    part
+    for message in second.all_messages()
+    if isinstance(message, ModelRequest)
+    for part in message.parts
+    if isinstance(part, StatePart)
+]
+print([(part.key, part.statement_type, part.text) for part in statements])  # (1)!
+#> [('page', 'baseline', 'cart'), ('page', 'baseline', 'checkout')]
+current = StatePart.current(second.all_messages(), 'page')  # (2)!
+assert current is not None
+print(current.text)
+#> checkout
+```
+
+1. A short value is stated again in full when that's shorter than a diff; a longer one is recorded as a `delta`.
+2. The latest statement of the key, whatever form it was recorded in.
+
+_(This example is complete, it can be run "as is")_
+
+Every statement stores the full value, so [`StatePart.current(messages, key)`][pydantic_ai.messages.StatePart.current] reads the latest one without applying anything, and a history processor that drops statements can't corrupt it. A change is stored on the statement with the digest of the statement it's against, and the model is sent it only when that's the statement it has; otherwise it's sent the full value. After a compaction, or a history processor that leaves a key's statement out, every live key is stated again in full; when a history processor or `before_model_request` hook drops the whole request holding a key's latest statement, as a sliding window does, that's on the request being sent.
+
+You can put a full `StatePart` directly in a `ModelRequest` in history. The next update from `get_state()` or `ctx.enqueue()` uses it as a baseline. For a typed history, define a module-level subclass such as `CartPart` and use it for both updates. `CartPart.current(messages, 'cart')` returns `CartPart | None`, so properties you define on the class work on both baselines and deltas. Derive them from `content`, not extra fields. `statement_type` tells you what was recorded: `'baseline'`, `'delta'` or `'withdrawal'`.
+
+For a custom full value, supply text or use `StructuredContent(format=...)`. Override `render_change(self, previous: Self) -> str | None` on the state subclass to describe a change in plain text, such as `quantity: 2 -> 3`. Return `None` to send the full value. Use only the two values, handle redacted content and make the result deterministic: the framework checks the change again before sending it. It chooses the shorter rendering including the note. A process without the subclass cannot verify a custom change and falls back to the full value.
+
+In message telemetry, `capability_kind` identifies the state kind, `capability_id` identifies the producing capability when present (masked as `[REDACTED]` when it's derived from an MCP server's URL, as in the request's tools), and `state_statement` describes the record, not the rendering chosen for a particular window. Disabling content capture omits the value.
+
+State is rendered by its authority like any [capability part](#capability-parts), and is never in the instruction prefix, so changing it doesn't move the cached prefix. A client that holds the history gets the full value on every request, since [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops the parts it sends back: keep the history on the server to send changes.
+
 ### Identifying system prompts
 
 Code that adds a system prompt sometimes needs to find it again: to add a note only once, to count the reminders it has sent, to replace a note it wrote earlier, or to tell its own records apart from prompts that came from somewhere else. Give the [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] a [`metadata`][pydantic_ai.messages.SystemPromptPart.metadata] dictionary and identify it by that, never by its visible text:
@@ -896,7 +943,7 @@ async with agent.run_stream('Tell me a joke.') as streamed:
 
 The `message_history` parameter is trusted server-side state. If you load history that came from a browser request or another untrusted boundary, sanitize it before passing it to the agent.
 
-[`sanitize_messages`][pydantic_ai.messages.sanitize_messages] applies the same default message sanitization used by the [UI adapters](ui/overview.md): it strips client-supplied system prompts and request-level [`instructions`][pydantic_ai.messages.ModelRequest.instructions], pins client-returned retry feedback to the voice its cause allows, drops non-HTTP file URL schemes, resets non-allowlisted [`FileUrl.force_download`][pydantic_ai.messages.FileUrl.force_download] values to `False`, drops uploaded file references and [file URLs that name a file in the provider's storage](input.md#user-side-download-vs-direct-file-url), resets [workspace](workspace.md) references so a client can't point your agent at another environment, resets [`ModelResponse.model_id`][pydantic_ai.messages.ModelResponse.model_id] so a client can't pick which of your models a request is routed back to, drops [`TextContent.metadata`][pydantic_ai.messages.TextContent.metadata] from user prompts and tool return content so a client can't pass its text off as content your application or a capability added, drops the framework-reserved `__pydantic_ai__` key from message [`metadata`][pydantic_ai.messages.ModelRequest.metadata] (keeping your own keys) so a client can't set state Pydantic AI and its capabilities act on, and removes unresolved tool calls at the end of the history.
+[`sanitize_messages`][pydantic_ai.messages.sanitize_messages] applies the same default message sanitization used by the [UI adapters](ui/overview.md): it strips client-supplied system prompts and request-level [`instructions`][pydantic_ai.messages.ModelRequest.instructions], pins client-returned retry feedback to the voice its cause allows, drops non-HTTP file URL schemes, resets non-allowlisted [`FileUrl.force_download`][pydantic_ai.messages.FileUrl.force_download] values to `False`, drops uploaded file references and [file URLs that name a file in the provider's storage](input.md#user-side-download-vs-direct-file-url), resets [workspace](workspace.md) references so a client can't point your agent at another environment, resets [`ModelResponse.model_id`][pydantic_ai.messages.ModelResponse.model_id] so a client can't pick which of your models a request is routed back to, drops [`TextContent.metadata`][pydantic_ai.messages.TextContent.metadata] from user prompts and tool return content so a client can't pass its text off as content your application or a capability added, drops the framework-reserved `__pydantic_ai__` key from message [`metadata`][pydantic_ai.messages.ModelRequest.metadata] and [`ToolReturnPart.metadata`][pydantic_ai.messages.BaseToolReturnPart.metadata] (keeping your own keys) so a client can't set state Pydantic AI and its capabilities act on, and removes unresolved tool calls at the end of the history.
 
 `strip_system_prompts` strips [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s, and keeps the [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s that carry Pydantic AI's own [retry feedback](retries.md#feedback-that-belongs-to-no-tool-call), so the model still sees why it corrected itself. The client picks a submitted feedback part's cause, so what the part may say is pinned to that cause: `'validation_error'` and `'model_retry'` feedback reach the model in the user voice, fenced behind a line attributing it to the application, which a client could write as plain user text anyway. `'no_output'` is the one cause in the system voice, and a client can forge the part as easily as a system prompt, so a client-submitted one is demoted to the same fenced, attributed user text, whatever it says. A tool-less legacy [`RetryPromptPart`][pydantic_ai.messages.RetryPromptPart] is translated into the feedback part it always meant and takes the same rule. If stripping empties a `ModelRequest`, the request is dropped from the history entirely.
 
@@ -915,7 +962,7 @@ message_history = sanitize_messages(loaded_history)
 result = agent.run_sync('Tell me a different joke.', message_history=message_history)
 ```
 
-Most of these sanitizations can be turned off individually when the corresponding parts were created by trusted server-side code: pass `strip_system_prompts=False` to keep both the system prompts and the retry feedback, `strip_instructions=False` to keep request-level instructions, add schemes to `allowed_file_url_schemes`, add values to `allowed_file_url_force_download`, set `allow_uploaded_files=True`, or set `strip_workspace_refs=False`. The others can't: [`TextContent.metadata`][pydantic_ai.messages.TextContent.metadata] is always dropped from user prompts and tool return content, `model_id` is always reset on responses, [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by] is always reset on tool returns, and the framework-reserved `__pydantic_ai__` metadata key from every message, so pass history that should keep them as trusted server-side `message_history` instead. To continue client-supplied history in the same workspace, pass a reference you saved server-side as `workspace=` (see [Continuing in the same workspace](workspace.md#continuing-in-the-same-workspace)). See [file URL input security](input.md#user-side-download-vs-direct-file-url) for the file input trust model.
+Most of these sanitizations can be turned off individually when the corresponding parts were created by trusted server-side code: pass `strip_system_prompts=False` to keep both the system prompts and the retry feedback, `strip_instructions=False` to keep request-level instructions, add schemes to `allowed_file_url_schemes`, add values to `allowed_file_url_force_download`, set `allow_uploaded_files=True`, or set `strip_workspace_refs=False`. The others can't: [`TextContent.metadata`][pydantic_ai.messages.TextContent.metadata] is always dropped from user prompts and tool return content, `model_id` is always reset on responses, [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by] is always reset on tool returns, and the framework-reserved `__pydantic_ai__` metadata key is always dropped from every message and tool return, so pass history that should keep them as trusted server-side `message_history` instead. To continue client-supplied history in the same workspace, pass a reference you saved server-side as `workspace=` (see [Continuing in the same workspace](workspace.md#continuing-in-the-same-workspace)). See [file URL input security](input.md#user-side-download-vs-direct-file-url) for the file input trust model.
 
 The [UI adapters](ui/overview.md#trust-model-for-client-submitted-messages) also pass `strip_provider_part_state=True`, which drops [native tool](native-tools.md) call and return parts other than tool search's, the provider `id`s of the other response parts, and their `provider_details` keys beyond a short list of labels and signatures; [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] lists them. It's off by default, so pass it yourself to drop that state from history a client sent you too.
 
@@ -1486,7 +1533,7 @@ connects: see [processing seeded history](realtime/capabilities.md#processing-se
 !!! note "History processors are a `process_history` hook"
     [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] runs its processor as the
     [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] capability hook, once per request
-    step and right before that capability's `before_model_request`. A capability of your own can implement
+    step and before any capability's `before_model_request`. A capability of your own can implement
     `process_history` directly (see [processing history](capabilities/custom.md#processing-history)), or register a
     function with `capabilities=[Hooks(process_history=fn)]`. To change only what one request sends, or to
     short-circuit the model call, use [`before_model_request`](hooks.md#model-request-hooks) instead.

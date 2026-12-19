@@ -1357,6 +1357,29 @@ def get_event_loop() -> asyncio.AbstractEventLoop:
     return event_loop
 
 
+def json_nesting_exceeds(text: str, limit: int) -> bool:
+    """Whether the JSON in `text` nests objects and arrays deeper than `limit`, read without parsing it."""
+    depth = 0
+    in_string = escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in '[{':
+            depth += 1
+            if depth > limit:
+                return True
+        elif char in ']}':
+            depth -= 1
+    return False
+
+
 def is_str_dict(obj: Any) -> TypeGuard[dict[str, Any]]:
     """Check if obj is a dict, narrowing the type to `dict[str, Any]`."""
     return isinstance(obj, dict)
