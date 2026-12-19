@@ -38,7 +38,7 @@ from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_objec
 from pydantic_ai_harness._usage import limits_before_parent_request
 from pydantic_ai_harness._warn import positional_args_deprecated, renamed_selector
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
-from pydantic_ai_harness._workspace import METADATA_DIR, raise_tool_failure
+from pydantic_ai_harness._workspace import METADATA_DIR, is_inside_dir, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
 from pydantic_ai_harness.tool_output_limits._bands import (
@@ -64,7 +64,6 @@ from pydantic_ai_harness.tool_output_limits._store import (
     SPILL_DIR,
     OverflowStore,
     WorkspaceOverflowStore,
-    is_inside_dir,
     iter_payload,
 )
 
@@ -889,7 +888,7 @@ async def _reads_a_spill(ctx: RunContext[Any], tool_def: ToolDefinition, args: d
     if spill_marker not in paths.normcase(paths.normpath(path)) or not workspace.attached:
         return False
     spill_dir = paths.join(await workspace.working_dir(), METADATA_DIR, SPILL_DIR)
-    return is_inside_dir(await workspace.resolve(path), spill_dir, workspace)
+    return is_inside_dir(paths, await workspace.resolve(path), spill_dir)
 
 
 def _text_and_handle(reduction: _Reduction | None) -> tuple[str | None, str | None]:

@@ -31,6 +31,7 @@ from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 from pydantic_ai_harness._private_dir import check_private_dir
 from pydantic_ai_harness._workspace import (
     METADATA_DIR,
+    is_inside_dir,
     is_unattached,
     metadata_dir,
     restrict_metadata_dir,
@@ -146,7 +147,7 @@ class WorkspaceOverflowStore:
         paths = workspace.paths
         directory = await metadata_dir(workspace, SPILL_DIR)
         path = paths.normpath(paths.join(directory, handle))
-        if not is_inside_dir(path, directory, workspace):
+        if not is_inside_dir(paths, path, directory):
             raise PermissionError(f'Handle {handle!r} is outside the store directory.')
         target = await _confine(workspace, path, handle)
         await restrict_metadata_dir(workspace)
@@ -165,15 +166,6 @@ class _BoundWorkspaceStore:
         return await self.store.read(self.workspace, handle)
 
 
-def is_inside_dir(path: str, directory: str, workspace: Workspace) -> bool:
-    """Whether `path` is strictly inside `directory` under `workspace.paths` semantics."""
-    paths = workspace.paths
-    sep = paths.sep
-    norm_path = paths.normcase(paths.normpath(path))
-    norm_dir = paths.normcase(paths.normpath(directory)).rstrip(sep)
-    return norm_path.startswith(norm_dir + sep)
-
-
 async def _confine(workspace: Workspace, path: str, name: str) -> str:
     """Return `path` with symlinks resolved, refusing one that leaves the store directory.
 
@@ -183,7 +175,7 @@ async def _confine(workspace: Workspace, path: str, name: str) -> str:
     real_working_dir = await workspace.realpath(await workspace.working_dir())
     real_directory = workspace.paths.join(real_working_dir, METADATA_DIR, SPILL_DIR)
     real_path = await workspace.realpath(path)
-    if not is_inside_dir(real_path, real_directory, workspace):
+    if not is_inside_dir(workspace.paths, real_path, real_directory):
         raise PermissionError(f'Handle {name!r} is outside the store directory.')
     return real_path
 
