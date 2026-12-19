@@ -8641,7 +8641,7 @@ def _strip_dangling_tail_tool_calls(
 
 
 def _sanitized_response_keeping(response: ModelResponse, parts: list[ModelResponsePart]) -> ModelResponse:
-    """A sanitized `response` keeping only `parts`, marked only if they still name tools.
+    """A sanitized `response` keeping only `parts`, marked only if they still hold a load call.
 
     Its reserved namespace holds nothing but the mark `sanitize_messages` set, so it's set again from `parts`.
     """

@@ -88,6 +88,7 @@ from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     ModelSelector,
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+    relocates_tools,
 )
 from pydantic_ai.capabilities.capability import Capability
 from pydantic_ai.capabilities.combined import (
@@ -8337,7 +8338,7 @@ def _record_tool_population_changes(
     in_tools = established - withdrawn_tool_names(messages)
     departed = (
         []
-        if _relocates_tools(ctx.deps.root_capability)
+        if relocates_tools(ctx.deps.root_capability)
         else sorted(_given_tool_names(ctx, parameters, messages, in_tools, discovered) - removed - population)
     )
     ctx.deps.offered_tool_names.update(population)
@@ -8361,18 +8362,6 @@ def _record_tool_population_changes(
     if (announced or departed) and requests:
         _record_tool_availability_delta(ctx, announced, departed, messages, requests)
     return replace(parameters, introduced_tool_names=set(introduced)) if introduced else parameters
-
-
-def _relocates_tools(root_capability: AbstractCapability[Any]) -> bool:
-    """Whether a capability of the run moves the agent's tools behind tools it adds, as code mode and a tool bridge do.
-
-    A tool it moves leaves the tools the model is sent but stays callable through the tool that took it, so leaving
-    the list isn't a withdrawal. Nothing tells a moved tool from one that left, so no withdrawal is recorded under
-    such a capability, loaded or not: a call to a tool that really left is refused as unknown, as before.
-    """
-    capabilities: list[AbstractCapability[Any]] = []
-    root_capability.apply(capabilities.append)
-    return any(capability._moves_tools_behind_its_own for capability in capabilities)  # pyright: ignore[reportPrivateUsage]
 
 
 def _given_tool_names(

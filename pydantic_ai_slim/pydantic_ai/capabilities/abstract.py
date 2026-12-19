@@ -2580,6 +2580,20 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return PrefixTools(wrapped=self, prefix=prefix)
 
 
+def relocates_tools(root_capability: AbstractCapability[Any]) -> bool:
+    """Whether a capability in the tree moves the agent's tools behind tools it adds, as code mode and a tool bridge do.
+
+    A tool it moves leaves the tools the model is sent but stays callable through the tool that took it, so leaving the
+    list isn't a withdrawal. Nothing tells a moved tool from one that left, so under such a capability, loaded or not,
+    no withdrawal is recorded and a still-defined tool's earlier withdrawal isn't enforced: a call to a tool that really
+    left is refused as unknown.
+    """
+    return any(
+        capability._moves_tools_behind_its_own  # pyright: ignore[reportPrivateUsage]
+        for capability in leaf_capabilities(root_capability)
+    )
+
+
 def leaf_capabilities(capability: AbstractCapability[AgentDepsT]) -> list[AbstractCapability[AgentDepsT]]:
     """Collect the leaf capabilities in a capability tree, in application order."""
     leaves: list[AbstractCapability[AgentDepsT]] = []
