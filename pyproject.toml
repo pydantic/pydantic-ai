@@ -248,8 +248,8 @@ openai = "2026-12-16T04:00:00Z"
 
 [dependency-groups]
 dev = [
-    # `anyio_mode = "auto"` (pytest plugin) was added in 4.11.0.
-    "anyio>=4.11.0",
+    # `anyio_mode = "auto"` (pytest plugin) was added in 4.11.0, and before 4.15.0 the plugin crashes on pytest 9.2.
+    "anyio>=4.15.0",
     "trio>=0.34.0",
     "asgi-lifespan>=2.1.0",
     "httpx>=0.27",

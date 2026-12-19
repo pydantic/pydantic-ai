@@ -16,6 +16,7 @@ from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.peers._inbox import LocalPeerInbox
 from pydantic_ai_harness.peers._message import make_peer_message
 from pydantic_ai_harness.peers._network import InMemoryPeerNetwork
+from pydantic_ai_harness.peers._socket import LocalSocketPeerNetwork
 from pydantic_ai_harness.peers._types import MAX_MESSAGE_BYTES, PeerConnection, PeerInbox, PeerInfo
 
 if TYPE_CHECKING:
@@ -131,14 +132,19 @@ class Peers(AbstractCapability[AgentDepsT]):
     def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
         """Join an `InMemoryPeerNetwork` as this agent."""
         network = self.network
+        if isinstance(network, LocalSocketPeerNetwork):
+            raise UserError(
+                'Join a `LocalSocketPeerNetwork` with `async with network.join(...) as connection:` '
+                'and pass `Peers(connection, inbox=...)`.'
+            )
         if not isinstance(network, InMemoryPeerNetwork):
             if self.handle is not None:
                 raise UserError(
                     '`Peers(handle=...)` names an `InMemoryPeerNetwork` member; a host connection has its own.'
                 )
             return self
-        # Only the in-memory network is joined here: `PeerConnection` has no `join`. A protocol for joinable
-        # networks waits until a second joinable network exists to shape it; adding one then is additive.
+        # Only the in-memory network is joined here: `PeerConnection` has no `join`. `LocalSocketPeerNetwork` is
+        # joined by the host, since its `join()` is an async context manager whose lifetime `for_agent` cannot own.
         return self._join(network, agent)
 
     def _join(self, network: InMemoryPeerNetwork, agent: AbstractAgent[AgentDepsT, object]) -> Peers[AgentDepsT]:
