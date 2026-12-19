@@ -14,7 +14,7 @@ import pytest
 from pydantic_monty import AsyncSnapshot
 
 from pydantic_ai import Agent, RunContext, Tool, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapModelRequestHandler, WrapperCapability
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
     ToolCallPartDelta,
     ToolReturnPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tool_manager import ToolManager
@@ -173,18 +174,34 @@ class TestEagerCodeMode:
                 assert wrapped_toolset is not None
                 return FilteredToolset(wrapped_toolset, lambda ctx, tool_def: tool_def.name != 'run_code')
 
+        seen: list[tuple[bool, bool]] = []
+
+        class _RecordToolset(AbstractCapability[None]):
+            async def wrap_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                handler: WrapModelRequestHandler,
+            ) -> ModelResponse:
+                tools = ctx.tool_manager.tools if ctx.tool_manager is not None else None
+                seen.append((tools is not None, CodeModeToolset.from_run_context(ctx) is None))
+                return await handler(request_context)
+
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             yield 'done'
 
         agent: Agent[None, str] = Agent(
             FunctionModel(stream_function=stream),
             deps_type=type(None),
-            capabilities=[_DropRunCode(wrapped=CodeMode(eager=True))],
+            capabilities=[_DropRunCode(wrapped=CodeMode(eager=True)), _RecordToolset()],
         )
 
         result = await agent.run('go')
 
         assert result.output == 'done'
+        # With the run's tools prepared, the wrapper left no `run_code` toolset for the watcher to feed.
+        assert seen and all(prepared and missing for prepared, missing in seen)
 
     async def test_nested_tool_hooks_apply_to_eager_fragments(self):
         seen: list[str] = []
