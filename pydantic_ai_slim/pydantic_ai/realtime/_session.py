@@ -2093,7 +2093,7 @@ class RealtimeSession:
             placement: Accepted for parity with
                 [`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue], with the same restriction:
                 `'before_prompt'` takes only [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
-                kinds. A realtime session has no prompt request to place content in, so it's delivered as
+                kinds and [`StatePart`][pydantic_ai.messages.StatePart]s. A realtime session has no prompt request to place content in, so it's delivered as
                 `'append'` delivers it.
 
         Returns:
@@ -2102,7 +2102,7 @@ class RealtimeSession:
         Raises:
             UserError: If the session has not been entered or is closed, the content cannot be
                 delivered over the live input channel, or content placed `'before_prompt'` is anything
-                but data capability parts.
+                but data capability parts and statements of state.
         """
         if not self._entered:
             raise UserError('Enter the realtime session with `async with` before enqueuing content.')

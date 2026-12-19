@@ -439,7 +439,7 @@ def _check_state_keys(messages: Sequence[ModelMessage], *, stated: Callable[[], 
 
 
 def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages: bool) -> None:
-    """Raise unless `messages` is content that can go before the user's prompt: data capability parts.
+    """Raise unless `messages` is content that can go before the user's prompt: data capability parts and state.
 
     Instructions and system prompts are left out: on a model with sealed system blocks, a request's own system
     prompts are sent after the user's words on purpose (`_system_prompts_after_user_words`), so they stay with
@@ -448,7 +448,7 @@ def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages:
     if complete_messages:
         raise UserError(
             "`placement='before_prompt'` puts the content inside the request being sent, so enqueue "
-            '`DataCapabilityPart`s, not a complete `ModelRequest` or `ModelResponse`.'
+            '`DataCapabilityPart`s or `StatePart`s, not a complete `ModelRequest` or `ModelResponse`.'
         )
     for message in messages:
         assert isinstance(message, ModelRequest)  # Parts and user content always build one request.
@@ -457,7 +457,8 @@ def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages:
             if not isinstance(part, DataCapabilityPart | StatePart):
                 raise UserError(
                     "`placement='before_prompt'` is for data the model reads before the user's question: a "
-                    f'`DataCapabilityPart` kind, not `{type(part).__name__}`. Instructions, system prompts and '
+                    f'`DataCapabilityPart` kind or a `StatePart`, not `{type(part).__name__}`. Instructions, system '
+                    'prompts and '
                     "user content keep the default `placement='append'`."
                 )
 
