@@ -80,6 +80,7 @@ from ._response import (
     report_inference_geo,
     report_input_transformations,
 )
+from ._thinking_binding import mark_dropped_stale_thinking_blocks
 from ._threads import ThreadRecord, served_by_fallback_model
 
 if TYPE_CHECKING:
@@ -176,6 +177,7 @@ class AnthropicStreamedResponse(StreamedResponse):
             self.provider_details['input_transformations'] = report_input_transformations(
                 event.message.input_transformations
             )
+            mark_dropped_stale_thinking_blocks(self)
         # Diagnostics are only reported on the opening message.
         if event.message.diagnostics is not None:
             self.provider_details = self.provider_details or {}
@@ -398,6 +400,7 @@ class AnthropicStreamedResponse(StreamedResponse):
             # array, which repeats the entries `message_start` already reported.
             self.provider_details = self.provider_details or {}
             self.provider_details['input_transformations'] = report_input_transformations(event.input_transformations)
+            mark_dropped_stale_thinking_blocks(self)
 
     def _map_message_stop(self) -> None:
         self._current_block = None
