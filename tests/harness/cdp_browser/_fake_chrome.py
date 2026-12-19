@@ -107,6 +107,12 @@ class FakeChrome:
     attach_page: bool = True
     write_port: bool = True
     exit_on_start: bool = False
+    exit_code: int = 1
+    """The code a Chrome that `exit_on_start` exits with; 21 is a launch handed to a Chrome already on the profile."""
+    tab_url: str = 'about:blank'
+    """What `Target.getTargetInfo` answers as the tab's URL: the last one `Page.navigate` opened."""
+    windows: list[list[str]] = field(default_factory=list[list[str]])
+    """The arguments of each plain window `start_window` opened."""
     ignore_close: bool = False
     screenshot: bytes = b'\x89PNG fake image'
     driver_op_handler: Callable[[str, int | None, str | None], dict[str, object]] = lambda op, element_id, value: {}
@@ -174,8 +180,12 @@ class FakeChrome:
         if self.write_port:
             await anyio.Path(profile / 'DevToolsActivePort').write_text(f'{self.port}\n/devtools/browser/fake\n')
         if self.exit_on_start:
-            process.exit(21)
+            process.exit(self.exit_code)
         return process
+
+    async def start_window(self, args: list[str], profile: Path) -> None:
+        """Replaces `start_window`."""
+        self.windows.append(args)
 
     def killpg(self, pgid: int, sig: int) -> None:
         """Replaces `os.killpg`: an exited Chrome has no group left to signal, as on Linux."""
@@ -316,8 +326,11 @@ class FakeChrome:
             if outcome == 'fail':
                 await self._reply(message, {'frameId': PAGE_TARGET_ID, 'errorText': 'net::ERR_BLOCKED_BY_CLIENT'})
             else:
+                self.tab_url = self.redirects.get(url, url)
                 await self._reply(message, {'frameId': PAGE_TARGET_ID})
                 await self._event('Page.loadEventFired', {'timestamp': 1.0}, session_id)
+        elif method == 'Target.getTargetInfo':
+            await self._reply(message, {'targetInfo': {'targetId': params['targetId'], 'url': self.tab_url}})
         elif method == 'Page.getFrameTree':
             await self._reply(message, {'frameTree': {'frame': {'id': PAGE_TARGET_ID}}})
         elif method == 'Page.createIsolatedWorld':
