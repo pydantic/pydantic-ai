@@ -371,8 +371,9 @@ _VALIDATED_ARGS_HOOKS = ('before_tool_validate', 'wrap_tool_validate', 'after_to
 
 
 def _overrides_any(capability: object, base: type, hooks: tuple[str, ...]) -> bool:
-    """Whether `capability`'s class overrides any of `hooks` that `base` defines."""
-    return any(getattr(type(capability), hook) is not getattr(base, hook) for hook in hooks)
+    """Whether `capability` overrides any of `hooks` that `base` defines, on its class or assigned on the instance."""
+    own = getattr(capability, '__dict__', {})
+    return any(hook in own or getattr(type(capability), hook) is not getattr(base, hook) for hook in hooks)
 
 
 @dataclass(init=False)
