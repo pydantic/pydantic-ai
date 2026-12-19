@@ -15,7 +15,7 @@ import pytest
 from opentelemetry.trace import get_current_span
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai import Agent, CancellationToken, RunCancelled, RunTimedOut, ToolOutput, capture_run_messages
+from pydantic_ai import Agent, CancellationToken, RunCancelled, RunTimedOut, ToolKind, ToolOutput, capture_run_messages
 from pydantic_ai._deferred_capabilities import (
     parse_loaded_capabilities,
 )
@@ -23,9 +23,18 @@ from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability, Capability, NativeTool, ProcessHistory, WrapModelRequestHandler
+from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    NativeTool,
+    ProcessHistory,
+    RaiseContentFilterError,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord, InMemoryConversationStore
+from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -111,6 +120,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
 from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
+from pydantic_ai.ui._utils import set_ui_message_id
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -121,12 +131,15 @@ from .conftest import (
     IsSameStr,
     IsStr,
     conversation_view,
+    history_with_provider_part_state,
     history_with_server_system_prompts,
     iter_message_parts,
     legacy_retry_prompt_part,
     message,
     message_part,
+    provider_part_state_view,
     server_history_agent,
+    tool_return_identities,
     try_import,
 )
 from .rejected_response_utils import (
@@ -145,7 +158,7 @@ with try_import() as otel_sdk_installed:
 with try_import() as starlette_import_successful:
     from starlette.exceptions import HTTPException
     from starlette.requests import Request
-    from starlette.responses import StreamingResponse
+    from starlette.responses import Response, StreamingResponse
 
     from pydantic_ai.ui import DEFAULT_ALLOWED_CONTENT_TYPES, NativeEvent
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter, VercelAIEventStream
@@ -171,6 +184,7 @@ with try_import() as starlette_import_successful:
         SubmitMessage,
         TextUIPart,
         ToolApprovalRequested,
+        ToolApprovalRequestedPart,
         ToolApprovalResponded,
         ToolApprovalRespondedPart,
         ToolInputAvailablePart,
@@ -185,6 +199,7 @@ with try_import() as starlette_import_successful:
     from pydantic_ai.ui.vercel_ai.response_types import (
         BaseChunk,
         DataChunk,
+        DoneChunk,
         ErrorChunk,
         FileChunk,
         SourceDocumentChunk,
@@ -334,6 +349,73 @@ def test_submit_message_accepts_tool_parent_fields(part: dict[str, object], part
     assert isinstance(parsed_part, ToolUIPart | DynamicToolUIPart)
     assert parsed_part.title == 'Web Search'
     assert parsed_part.provider_executed is True
+
+
+def _streaming_tool_history_body(part: dict[str, object]) -> dict[str, object]:
+    """A client-held history containing one interrupted (`input-streaming`) tool call, as a dict."""
+    return {
+        'trigger': 'submit-message',
+        'id': 'req_123',
+        'messages': [
+            {'id': 'msg_1', 'role': 'user', 'parts': [{'type': 'text', 'text': 'look it up'}]},
+            {'id': 'msg_2', 'role': 'assistant', 'parts': [part]},
+            {'id': 'msg_3', 'role': 'user', 'parts': [{'type': 'text', 'text': 'never mind'}]},
+        ],
+    }
+
+
+@pytest.mark.parametrize('dynamic', [False, True])
+def test_build_run_input_accepts_raw_input_and_input_encoding_on_input_streaming_parts(dynamic: bool):
+    """An `input-streaming` tool part carrying `rawInput` and `inputEncoding` validates, in both part families.
+
+    The AI SDK sends the part back this way when the user stopped the turn while the call's arguments were still
+    streaming. It sets `inputEncoding` only when the server's stream declared one, which Pydantic AI's never does, so
+    the real-client round trip in `tests/ui_roundtrip` covers `rawInput` alone. Not a VCR test: request validation
+    makes no model request.
+    """
+    part: dict[str, object] = {
+        'type': 'dynamic-tool' if dynamic else 'tool-lookup',
+        'toolCallId': 'call_1',
+        'state': 'input-streaming',
+        'input': {'query': 'par'},
+        'rawInput': '{"query": "par',
+        'inputEncoding': 'json',
+    }
+    if dynamic:
+        part['toolName'] = 'lookup'
+
+    run_input = VercelAIAdapter.build_run_input(json.dumps(_streaming_tool_history_body(part)).encode())
+
+    assert isinstance(run_input, SubmitMessage)
+    parsed_part = run_input.messages[1].parts[0]
+    assert isinstance(parsed_part, DynamicToolInputStreamingPart if dynamic else ToolInputStreamingPart)
+    assert parsed_part.raw_input == '{"query": "par'
+    assert parsed_part.input_encoding == 'json'
+
+
+@pytest.mark.parametrize('dynamic', [False, True])
+def test_submit_message_still_rejects_non_spec_keys_on_input_streaming_parts(dynamic: bool):
+    """`extra='forbid'` still rejects keys the AI SDK never defined on the part, for both part families.
+
+    Not a VCR test: request validation makes no model request.
+    """
+    part: dict[str, object] = {
+        'type': 'dynamic-tool' if dynamic else 'tool-lookup',
+        'toolCallId': 'call_1',
+        'state': 'input-streaming',
+        'input': {'query': 'par'},
+        'nonsense_key': 'nope',
+    }
+    if dynamic:
+        part['toolName'] = 'lookup'
+
+    with pytest.raises(ValidationError) as exc_info:
+        VercelAIAdapter.build_run_input(json.dumps(_streaming_tool_history_body(part)).encode())
+
+    # `UIMessagePart` is an undiscriminated union, so every member that fails to match reports its
+    # own errors; only the ones located on `nonsense_key` itself say why the part was rejected.
+    errors = {error['type'] for error in exc_info.value.errors() if error['loc'][-1] == 'nonsense_key'}
+    assert errors == snapshot({'extra_forbidden'})
 
 
 @pytest.mark.skipif(not openai_import_successful(), reason='OpenAI not installed')
@@ -2976,8 +3058,9 @@ async def test_run_stream_native_tool_search_tool_kind_metadata(sdk_version: Lit
     assert tool_events == expectations[sdk_version]
 
 
-async def test_run_stream_tool_metadata_single_chunk():
-    """Test that a single data-carrying chunk in ToolReturnPart.metadata is yielded to the stream."""
+@pytest.mark.parametrize('durable_round_trip', [False, True], ids=['in-memory', 'durable'])
+async def test_run_stream_tool_metadata_single_chunk(durable_round_trip: bool):
+    """A metadata chunk is yielded both directly and after the `JSON_CODEC` round trip a durable engine journals it through."""
 
     async def stream_function(
         messages: list[ModelMessage], agent_info: AgentInfo
@@ -2991,10 +3074,13 @@ async def test_run_stream_tool_metadata_single_chunk():
 
     @agent.tool_plain
     async def send_data() -> ToolReturn:
-        return ToolReturn(
+        result = ToolReturn(
             return_value='Data sent',
             metadata=DataChunk(type='data-custom', data={'key': 'value'}),
         )
+        if durable_round_trip:
+            result = JSON_CODEC.load(ToolReturn, JSON_CODEC.dump(ToolReturn, result))
+        return result
 
     request = SubmitMessage(
         id='foo',
@@ -3032,6 +3118,52 @@ async def test_run_stream_tool_metadata_single_chunk():
             {'type': 'finish-step'},
             {'type': 'finish'},
             '[DONE]',
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'part',
+    [
+        ToolReturnPart(
+            tool_name='send_data', content={'type': 'data-custom', 'data': {'key': 'value'}}, tool_call_id='call_1'
+        ),
+        ToolReturnPart(
+            tool_name='send_data',
+            content={'type': 'data-custom', 'data': {'key': 'value'}},
+            tool_call_id='call_1',
+            metadata={'url': 'https://example.com/file.png', 'media_type': 'image/png'},
+        ),
+    ],
+    ids=['chunk-shaped-content', 'metadata-without-type'],
+)
+async def test_event_stream_does_not_interpret_non_chunks_as_serialized_metadata(part: ToolReturnPart):
+    """Tool content is never rehydrated, and a metadata dict without a chunk `type` is not a chunk.
+
+    Both are decided by the adapter's encoder alone, with no provider exchange involved, so the
+    tool result is fed to the event stream directly rather than through a recorded run.
+    """
+
+    async def event_generator():
+        yield FunctionToolResultEvent(part=part)
+
+    event_stream = VercelAIEventStream()
+    events = [
+        json.loads(event.removeprefix('data: '))
+        async for event in event_stream.encode_stream(event_stream.transform_stream(event_generator()))
+        if '[DONE]' not in event
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {
+                'type': 'tool-output-available',
+                'toolCallId': 'call_1',
+                'output': {'type': 'data-custom', 'data': {'key': 'value'}},
+            },
+            {'type': 'finish-step'},
+            {'type': 'finish'},
         ]
     )
 
@@ -3100,12 +3232,9 @@ async def test_run_stream_tool_metadata_multiple_chunks():
     )
 
 
-async def test_run_stream_tool_metadata_yields_data_chunks():
-    """Test that data-carrying chunks in ToolReturnPart.metadata are yielded to the stream.
-
-    Only data-carrying chunk types (DataChunk, SourceUrlChunk, SourceDocumentChunk,
-    FileChunk) are yielded; protocol-control chunks are filtered out by iter_metadata_chunks.
-    """
+@pytest.mark.parametrize('serialized', [False, True], ids=['instances', 'serialized'])
+async def test_run_stream_tool_metadata_yields_data_chunks(serialized: bool):
+    """Data-carrying metadata chunks are yielded, as instances or serialized dicts; protocol-control chunks are filtered out."""
 
     async def stream_function(
         messages: list[ModelMessage], agent_info: AgentInfo
@@ -3119,17 +3248,18 @@ async def test_run_stream_tool_metadata_yields_data_chunks():
 
     @agent.tool_plain
     async def send_data() -> ToolReturn:
-        return ToolReturn(
-            return_value='Data sent',
-            metadata=[
-                SourceUrlChunk(source_id='src_1', url='https://example.com', title='Example'),
-                SourceDocumentChunk(source_id='doc_1', media_type='application/pdf', title='Doc', filename='doc.pdf'),
-                FileChunk(url='https://example.com/file.png', media_type='image/png'),
-                # Protocol-control chunk — filtered out by iter_metadata_chunks
-                ToolInputStartChunk(tool_call_id='call_x', tool_name='other'),
-                DataChunk(type='data-valid', data={'survived': True}),
-            ],
-        )
+        metadata = [
+            SourceUrlChunk(source_id='src_1', url='https://example.com', title='Example'),
+            SourceDocumentChunk(source_id='doc_1', media_type='application/pdf', title='Doc', filename='doc.pdf'),
+            FileChunk(url='https://example.com/file.png', media_type='image/png'),
+            # Protocol-control chunk — filtered out by iter_metadata_chunks
+            ToolInputStartChunk(tool_call_id='call_x', tool_name='other'),
+            # Non-default fields, so a rebuild that dropped one would change the output
+            DataChunk(type='data-valid', id='d1', data={'survived': True}, transient=True),
+        ]
+        if serialized:
+            return ToolReturn(return_value='Data sent', metadata=[chunk.model_dump(mode='json') for chunk in metadata])
+        return ToolReturn(return_value='Data sent', metadata=metadata)
 
     request = SubmitMessage(
         id='foo',
@@ -3163,7 +3293,7 @@ async def test_run_stream_tool_metadata_yields_data_chunks():
                 'filename': 'doc.pdf',
             },
             {'type': 'file', 'url': 'https://example.com/file.png', 'mediaType': 'image/png'},
-            {'type': 'data-valid', 'data': {'survived': True}},
+            {'type': 'data-valid', 'id': 'd1', 'data': {'survived': True}, 'transient': True},
             {'type': 'finish-step'},
             {'type': 'start-step'},
             {'type': 'text-start', 'id': IsStr()},
@@ -3767,6 +3897,77 @@ async def test_run_stream_error_closes_open_text():
     )
 
 
+@pytest.mark.parametrize(
+    'chunks, raised, expected_types',
+    [
+        ([''], False, ['start', 'start-step', 'text-start', 'text-end', 'finish-step', 'finish', '[DONE]']),
+        (
+            [{0: DeltaThinkingPart(content='I should refuse.')}],
+            False,
+            [
+                'start',
+                'start-step',
+                'reasoning-start',
+                'reasoning-delta',
+                'reasoning-end',
+                'finish-step',
+                'finish',
+                '[DONE]',
+            ],
+        ),
+        (
+            ['I cannot help with that.'],
+            True,
+            ['start', 'start-step', 'text-start', 'text-delta', 'text-end', 'finish-step', 'finish', '[DONE]'],
+        ),
+    ],
+    ids=['empty', 'thinking-only', 'text-with-raise-capability'],
+)
+async def test_run_stream_content_filter_error_finishes_with_content_filter(
+    chunks: list[str | dict[int, DeltaThinkingPart]], raised: bool, expected_types: list[str]
+):
+    """A `ContentFilterError` finishes as `content-filter` with no `error` chunk, whatever raised it.
+
+    The agent loop raises it for a refusal with no text, and `RaiseContentFilterError` for one with text.
+
+    Not a VCR test: no provider recording yields these refusals on demand, so each is synthesized with a
+    `FunctionModel` and a capability that marks the response `content_filter`.
+    """
+
+    @dataclass
+    class MarkContentFilter(AbstractCapability[None]):
+        async def after_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            return replace(response, finish_reason='content_filter')
+
+    async def refuse(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaThinkingPart]]:
+        for chunk in chunks:
+            yield chunk
+
+    capabilities: list[AbstractCapability[None]] = [MarkContentFilter()]
+    if raised:
+        capabilities.insert(0, RaiseContentFilterError())
+    agent = Agent(model=FunctionModel(stream_function=refuse), deps_type=type(None), capabilities=capabilities)
+    request = SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    adapter = VercelAIAdapter(agent, request, sdk_version=6)
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream())
+    ]
+
+    event_types = [e if isinstance(e, str) else e['type'] for e in events]
+    # No `error` chunk, and an open reasoning part closes before `finish`.
+    assert event_types == expected_types
+    finish = next(e for e in events if not isinstance(e, str) and e['type'] == 'finish')
+    assert finish['finishReason'] == 'content-filter'
+
+
 async def test_run_stream_error_closes_open_thinking():
     """A mid-stream `UsageLimitExceeded` while a thinking part is open must emit `reasoning-end` before `error`."""
 
@@ -4134,7 +4335,7 @@ async def test_run_stream_closes_call_skipped_after_final_result_with_input_erro
                 'toolCallId': 'skipped_call',
                 'toolName': 'my_tool',
                 'input': {'query': 'hi'},
-                'providerMetadata': {'pydantic_ai': {'outcome': 'success'}},
+                'providerMetadata': {'pydantic_ai': {'outcome': 'skipped'}},
                 'errorText': 'Tool not executed - a final result was already processed.',
             },
             {
@@ -4232,7 +4433,7 @@ async def test_run_stream_closes_output_call_skipped_after_final_result_with_inp
                 'toolCallId': 'skipped_output',
                 'toolName': 'final_result',
                 'input': {'response': 'again'},
-                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output', 'outcome': 'success'}},
+                'providerMetadata': {'pydantic_ai': {'tool_kind': 'output', 'outcome': 'skipped'}},
                 'errorText': 'Output tool not used - a final result was already processed.',
             },
         ]
@@ -4531,6 +4732,57 @@ async def test_run_stream_cancelled():
         ]
     )
     assert not any(isinstance(event, dict) and event['type'] in {'error', 'finish'} for event in events)
+
+
+@pytest.mark.parametrize('sdk_version', [5, 6])
+async def test_run_stream_on_cancel_exception_mid_arguments(sdk_version: Literal[5, 6]):
+    """An exception `on_cancel` raises ends the stream with an `error` chunk in place of `abort`.
+
+    The run was still cancelled, so no `finish` chunk follows, as after `abort`.
+
+    The tool call the cancellation stopped mid-arguments is left as a cancelled run leaves it: `on_error` doesn't
+    announce it with `tool-input-available` on v5, which would have the client run it, or close it as failed on v6.
+    """
+
+    async def stream_function(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        # Cancel once the adapter has taken the partial arguments, so the call is still streaming when the run stops.
+        yield {0: DeltaToolCall(name='get_weather', json_args='{"location": ', tool_call_id='call-weather')}
+        ctx = get_current_run_context()
+        assert ctx is not None
+        ctx.cancel()
+        await asyncio.Event().wait()
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function))
+
+    @agent.tool_plain
+    def get_weather(location: str) -> str:
+        raise AssertionError('unreachable')  # pragma: no cover
+
+    def on_cancel(cancelled: RunCancelled) -> None:
+        raise ValueError('Could not save the conversation')
+
+    adapter = VercelAIAdapter(
+        agent,
+        SubmitMessage(id='foo', messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])]),
+        sdk_version=sdk_version,
+    )
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream(on_cancel=on_cancel))
+    ]
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {'type': 'start-step'},
+            {'type': 'tool-input-start', 'toolCallId': 'call-weather', 'toolName': 'get_weather'},
+            {'type': 'tool-input-delta', 'toolCallId': 'call-weather', 'inputTextDelta': '{"location": '},
+            {'type': 'error', 'errorText': 'Could not save the conversation'},
+            {'type': 'finish-step'},
+            '[DONE]',
+        ]
+    )
 
 
 async def test_run_stream_native_cancellation_token():
@@ -5368,6 +5620,185 @@ async def test_run_stream_with_explicit_deferred_tool_results():
     )
 
 
+def _hello_request() -> SubmitMessage:
+    return SubmitMessage(
+        id='foo',
+        messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+
+
+async def test_run_stream_infers_agent_name_from_caller():
+    """The name comes from the caller's variable, not from the adapter's own frames, where the agent is `self.agent`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
+
+    chunks = [chunk async for chunk in adapter.run_stream()]
+
+    assert isinstance(chunks[-1], DoneChunk)
+    assert served.name == 'served'
+
+
+async def test_run_stream_native_infers_agent_name_from_caller():
+    """`run_stream_native` names the agent after the caller's variable. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
+
+    events = [event async for event in adapter.run_stream_native()]
+
+    assert isinstance(events[-1], AgentRunResultEvent)
+    assert served.name == 'served'
+
+
+async def test_dispatch_request_infers_agent_name_from_caller():
+    """`dispatch_request` names the agent after the caller's variable, never after its own `agent` parameter. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    body = _hello_request().model_dump_json().encode('utf-8')
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=served)
+
+    assert isinstance(response, StreamingResponse)
+    assert served.name == 'served'
+
+
+async def test_run_stream_infer_name_false_leaves_agent_unnamed():
+    """`infer_name=False` leaves the agent unnamed. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    adapter = VercelAIAdapter(agent=served, run_input=_hello_request())
+
+    chunks = [chunk async for chunk in adapter.run_stream(infer_name=False)]
+
+    assert isinstance(chunks[-1], DoneChunk)
+    assert served.name is None
+
+
+class _OverridingAdapter(VercelAIAdapter[Any, Any]):
+    """Overrides the entry points the way a third-party adapter does, holding the agent as a local called `agent`."""
+
+    def run_stream(self, **kwargs: Any) -> AsyncIterator[BaseChunk]:
+        agent = self.agent
+        assert agent.name is None
+        return super().run_stream(**kwargs)
+
+    @classmethod
+    async def dispatch_request(cls, request: Request, *, agent: AbstractAgent[Any, Any], **kwargs: Any) -> Response:
+        return await super().dispatch_request(request, agent=agent, **kwargs)
+
+
+def _starlette_hello_request() -> Request:
+    body = _hello_request().model_dump_json().encode('utf-8')
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    return Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+
+async def test_run_stream_override_does_not_name_agent_after_its_own_local():
+    """A subclass's `run_stream` that calls `super()` is skipped: the name comes from its caller, or stays unset. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    chunks = [chunk async for chunk in _OverridingAdapter(agent=served, run_input=_hello_request()).run_stream()]
+    assert isinstance(chunks[-1], DoneChunk)
+    assert served.name == 'served'
+
+    unheld = [Agent(model=TestModel())]
+    chunks = [chunk async for chunk in _OverridingAdapter(agent=unheld[0], run_input=_hello_request()).run_stream()]
+    assert isinstance(chunks[-1], DoneChunk)
+    assert unheld[0].name is None
+
+
+class _UnrelatedOwner:
+    @classmethod
+    async def start(cls, adapter: VercelAIAdapter[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
+    async def start_instance(self, adapter: VercelAIAdapter[Any, Any], method_local: Agent[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
+
+async def test_run_stream_does_not_skip_an_unrelated_callers_frame():
+    """A caller whose first parameter is not this adapter or its class is not skipped: a classmethod or function leaves the agent unnamed, and an instance method of another object names it from its own frame. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+
+    async def start(request: object, *, adapter: VercelAIAdapter[Any, Any]) -> None:
+        [chunk async for chunk in adapter.run_stream()]
+
+    served = Agent(model=TestModel())
+    await start(None, adapter=VercelAIAdapter(agent=served, run_input=_hello_request()))
+    assert served.name is None
+
+    owned = Agent(model=TestModel())
+    await _UnrelatedOwner.start(VercelAIAdapter(agent=owned, run_input=_hello_request()))
+    assert owned.name is None
+
+    held = Agent(model=TestModel())
+    await _UnrelatedOwner().start_instance(VercelAIAdapter(agent=held, run_input=_hello_request()), held)
+    assert held.name == 'method_local'
+
+
+async def test_dispatch_request_override_does_not_name_agent_after_its_parameter():
+    """A subclass's `dispatch_request` that calls `super()` is skipped: the name comes from its caller, or stays unset. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    served = Agent(model=TestModel())
+    response = await _OverridingAdapter.dispatch_request(_starlette_hello_request(), agent=served)
+    assert isinstance(response, StreamingResponse)
+    assert served.name == 'served'
+
+    unheld = [Agent(model=TestModel())]
+    response = await _OverridingAdapter.dispatch_request(_starlette_hello_request(), agent=unheld[0])
+    assert isinstance(response, StreamingResponse)
+    assert unheld[0].name is None
+
+
+@pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
+async def test_adapter_dispatch_request_user_id_comes_from_the_server_only():
+    seen: list[str | None] = []
+    agent = Agent(model=TestModel(), name='recorder')
+
+    @agent.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    request = SubmitMessage(
+        id='foo',
+        messages=[
+            UIMessage(
+                id='bar',
+                role='user',
+                metadata={'user_id': 'u-metadata'},
+                parts=[TextUIPart(text='Hello')],
+            ),
+        ],
+    )
+    body = {**request.model_dump(mode='json', by_alias=True), 'user_id': 'u-body', 'userId': 'u-body'}
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': json.dumps(body).encode('utf-8')}
+
+    async def send(data: MutableMapping[str, Any]) -> None:
+        pass
+
+    for server_user_id in (None, 'u-server'):
+        starlette_request = Request(
+            scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+            receive=receive,
+        )
+        response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent, user_id=server_user_id)
+        assert isinstance(response, StreamingResponse)
+        await response.stream_response(send)
+
+    assert seen == [None, 'u-server']
+
+
 @pytest.mark.skipif(not starlette_import_successful, reason='Starlette is not installed')
 async def test_adapter_dispatch_request():
     agent = Agent(model=TestModel())
@@ -5471,6 +5902,34 @@ async def test_adapter_dispatch_request_returns_422_for_malformed_uploaded_file(
     assert response.status_code == 422
     assert response.media_type == 'application/json'
     assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
+
+
+@pytest.mark.parametrize('url', ['data:image/png;base64,abc', 'data:image/png,abc', 'https://example.com/a.png'])
+async def test_adapter_dispatch_request_returns_422_for_undecodable_assistant_file(url: str):
+    """An assistant file part whose URL isn't a decodable base64 data URI is answered with 422, not a 500 (#15939)."""
+    agent = Agent(model=TestModel())
+    request = SubmitMessage(
+        id='foo',
+        messages=[
+            UIMessage(
+                id='bar', role='assistant', parts=[FileUIPart(media_type='image/png', url=url), TextUIPart(text='hi')]
+            ),
+        ],
+    )
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': request.model_dump_json().encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert {error['type'] for error in json.loads(bytes(response.body))} == {'invalid_client_file'}
 
 
 async def test_adapter_dispatch_request_cancellation_token():
@@ -6163,6 +6622,64 @@ async def test_adapter_dump_messages():
             },
         ]
     )
+
+
+async def test_adapter_dump_messages_when_a_response_reuses_a_tool_call_id():
+    """A `tool_call_id` is unique within a response, not within a conversation, so each call keeps its own result.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='first')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={'q': 1}, tool_call_id='call_0')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-ONE', tool_call_id='call_0')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={'q': 2}, tool_call_id='call_0')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-TWO', tool_call_id='call_0')]),
+    ]
+
+    outputs = [
+        part.output
+        for message in VercelAIAdapter.dump_messages(messages)
+        if message.role == 'assistant'
+        for part in message.parts
+        if isinstance(part, ToolOutputAvailablePart)
+    ]
+
+    assert outputs == ['RESULT-ONE', 'RESULT-TWO']
+
+
+async def test_adapter_dump_messages_when_results_span_two_requests():
+    """One response's returns can ride in more than one consecutive request, so the dump keeps all of them.
+
+    Not VCR-backed: this pins local adapter serialization and makes no model request.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='first')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(tool_name='lookup', args={'q': 1}, tool_call_id='call_a'),
+                ToolCallPart(tool_name='lookup', args={'q': 2}, tool_call_id='call_b'),
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-A', tool_call_id='call_a')]),
+        ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='RESULT-B', tool_call_id='call_b')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='lookup', args={'q': 3}, tool_call_id='call_a')]),
+    ]
+
+    # Reusing the first ID must leave the final call pending.
+    dumped = VercelAIAdapter.dump_messages(messages, sdk_version=5)
+    assert isinstance(dumped[-1].parts[-1], ToolInputAvailablePart)
+    assert isinstance(VercelAIAdapter.dump_messages(messages, sdk_version=6)[-1].parts[-1], ToolApprovalRequestedPart)
+
+    outputs = [
+        part.output
+        for message in dumped
+        if message.role == 'assistant'
+        for part in message.parts
+        if isinstance(part, ToolOutputAvailablePart)
+    ]
+
+    assert outputs == ['RESULT-A', 'RESULT-B']
 
 
 async def test_adapter_dump_messages_omits_unset_optional_fields(tiny_image: BinaryImage):
@@ -7012,8 +7529,9 @@ async def test_adapter_tool_return_multimodal_always_serialized(tiny_image: Bina
     )
 
 
-async def test_adapter_dump_messages_with_tool_metadata_single_chunk():
-    """Test dumping messages where ToolReturnPart.metadata contains a single DataChunk."""
+@pytest.mark.parametrize('json_round_trip', [False, True], ids=['in-memory', 'persisted'])
+async def test_adapter_dump_messages_with_tool_metadata_single_chunk(json_round_trip: bool):
+    """A metadata chunk is dumped both directly and after documented history persistence."""
     messages = [
         ModelRequest(parts=[UserPromptPart(content='Send data')]),
         ModelResponse(
@@ -7038,6 +7556,9 @@ async def test_adapter_dump_messages_with_tool_metadata_single_chunk():
         ModelResponse(parts=[TextPart(content='Done')]),
     ]
 
+    if json_round_trip:
+        stored_messages = ModelMessagesTypeAdapter.dump_json(messages)
+        messages = ModelMessagesTypeAdapter.validate_json(stored_messages)
     ui_messages = VercelAIAdapter.dump_messages(messages)
     ui_message_dicts = [msg.model_dump() for msg in ui_messages]
 
@@ -9085,6 +9606,53 @@ async def test_from_request_threads_allow_uploaded_files(allow_uploaded_files: b
         assert sanitized_part.content == snapshot(['Quote the document exactly.'])
 
 
+@pytest.mark.parametrize(
+    'url',
+    [
+        'https://generativelanguage.googleapis.com/v1beta/files/abc123',
+        'https://GENERATIVELANGUAGE.googleapis.com/v1/files/abc123',
+        'files/abc123',
+        'https://storage.googleapis.com/bucket/uploads/u1/report.pdf',
+    ],
+)
+@pytest.mark.parametrize('allow_uploaded_files', [False, True])
+def test_provider_file_url_parts_follow_allow_uploaded_files(url: str, allow_uploaded_files: bool):
+    """A file part naming a file the model provider resolves with the application's credentials is dropped unless
+    `allow_uploaded_files` is set; a public file URL next to it is kept either way."""
+    run_input = SubmitMessage(
+        trigger='submit-message',
+        id='req_1',
+        messages=[
+            UIMessage(
+                id='msg1',
+                role='user',
+                parts=[
+                    FileUIPart(media_type='application/pdf', url=url),
+                    FileUIPart(media_type='application/pdf', url='https://example.com/report.pdf'),
+                    TextUIPart(text='Quote the documents exactly.'),
+                ],
+            )
+        ],
+    )
+    adapter = VercelAIAdapter(
+        agent=Agent(model=TestModel()), run_input=run_input, allow_uploaded_files=allow_uploaded_files
+    )
+
+    if allow_uploaded_files:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            sanitized = adapter.sanitize_messages(adapter.messages)
+    else:
+        with pytest.warns(UserWarning, match=r'1 client-submitted file URL\(s\) naming a file the model provider'):
+            sanitized = adapter.sanitize_messages(adapter.messages)
+
+    content = message_part(sanitized, UserPromptPart).content
+    assert isinstance(content, list)
+    urls = [item.url for item in content if isinstance(item, DocumentUrl)]
+    expected = [url, 'https://example.com/report.pdf'] if allow_uploaded_files else ['https://example.com/report.pdf']
+    assert urls == expected
+
+
 async def test_from_request_preserve_file_data_deprecated_alias():
     """The deprecated `preserve_file_data` argument to `from_request` maps onto `allow_uploaded_files`."""
     run_input = SubmitMessage(trigger='submit-message', id='req_1', messages=[])
@@ -9139,6 +9707,32 @@ async def test_dispatch_request_preserve_file_data_deprecated_alias():
     with pytest.warns(PydanticAIDeprecationWarning, match='preserve_file_data'):
         response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent, preserve_file_data=True)
     assert isinstance(response, StreamingResponse)
+
+
+async def test_request_entry_points_forward_keepalive_interval():
+    """`from_request()` sets `keepalive_interval` on the adapter, and `dispatch_request()` gets it to the event stream.
+
+    The stream rejects `0` before it sends anything, so no model request is made and there is nothing to record.
+    """
+    run_input = SubmitMessage(
+        trigger='submit-message',
+        id='req_1',
+        messages=[UIMessage(id='msg1', role='user', parts=[TextUIPart(text='Hello')])],
+    )
+    agent: Agent[None, str] = Agent(model=TestModel())
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': run_input.model_dump_json().encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    adapter = await VercelAIAdapter.from_request(starlette_request, agent=agent, keepalive_interval=None)
+    assert adapter.keepalive_interval is None
+    with pytest.raises(UserError, match='`keepalive_interval` must be positive or `None`, got 0'):
+        await VercelAIAdapter.dispatch_request(starlette_request, agent=agent, keepalive_interval=0)
 
 
 async def test_convert_user_prompt_part_uploaded_file_with_vendor_metadata():
@@ -10131,6 +10725,72 @@ async def test_adapter_load_filepart_ignores_non_dict_vendor_metadata():
     reloaded = VercelAIAdapter.load_messages(ui_messages)
     reloaded_part = message_part(reloaded, FilePart)
     assert reloaded_part.content.vendor_metadata is None
+
+
+def test_load_ignores_non_dict_provider_details():
+    """A client can send anything as `provider_details`, and models read it as a dict, so a non-dict is dropped.
+
+    https://github.com/pydantic/pydantic-ai/issues/12885
+    """
+    forged: dict[str, Any] = {'pydantic_ai': {'provider_name': 'openai', 'provider_details': 'not-a-dict'}}
+    native_forged: dict[str, Any] = {
+        'pydantic_ai': {
+            'provider_name': 'openai',
+            'provider_details': 'not-a-dict',
+            'call_meta': {'provider_details': 'not-a-dict'},
+            'return_meta': {'provider_details': 'not-a-dict'},
+        }
+    }
+    ui_messages = [
+        UIMessage(
+            id='assistant-1',
+            role='assistant',
+            parts=[
+                ReasoningUIPart(text='Thinking', provider_metadata=forged),
+                FileUIPart(url='data:image/png;base64,iVBORw0K', media_type='image/png', provider_metadata=forged),
+                ToolOutputAvailablePart(
+                    type='tool-get_weather',
+                    tool_call_id='call-1',
+                    input={},
+                    output='Sunny',
+                    call_provider_metadata=forged,
+                ),
+                ToolOutputAvailablePart(
+                    type='tool-web_search',
+                    tool_call_id='call-2',
+                    input={},
+                    output='Results',
+                    provider_executed=True,
+                    call_provider_metadata=native_forged,
+                ),
+                # A non-dict `call_meta`/`return_meta` value falls back to the valid top-level one.
+                ToolOutputAvailablePart(
+                    type='tool-web_search',
+                    tool_call_id='call-3',
+                    input={},
+                    output='Results',
+                    provider_executed=True,
+                    call_provider_metadata={
+                        'pydantic_ai': {**native_forged['pydantic_ai'], 'provider_details': {'status': 'completed'}}
+                    },
+                ),
+            ],
+        )
+    ]
+
+    response = VercelAIAdapter.load_messages(ui_messages)[0]
+    assert isinstance(response, ModelResponse)
+    assert [(type(part).__name__, part.provider_details) for part in response.parts] == snapshot(
+        [
+            ('ThinkingPart', None),
+            ('FilePart', None),
+            ('ToolCallPart', None),
+            ('NativeToolCallPart', None),
+            ('NativeToolReturnPart', None),
+            ('NativeToolCallPart', {'status': 'completed'}),
+            ('NativeToolReturnPart', {'status': 'completed'}),
+        ]
+    )
 
 
 async def test_adapter_builtin_tool_part_with_provider_metadata():
@@ -11736,6 +12396,86 @@ async def test_adapter_dump_messages_tool_return_interrupted_is_neutral():
     assert reloaded_return.tool_kind is None
 
 
+async def test_adapter_dump_load_skipped_calls_round_trip():
+    """Calls skipped because a final result was processed (an extra output call, a function call under
+    `end_strategy='early'`) dump as neutral output with a `'skipped'` claim that `load_messages` restores.
+
+    Not VCR-backed: it pins local adapter serialization, with a `FunctionModel` run for the history.
+    """
+
+    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools
+        return ModelResponse(
+            parts=[
+                ToolCallPart(info.output_tools[0].name, {'response': {'value': 1}}, tool_call_id='out1'),
+                ToolCallPart(info.output_tools[0].name, {'response': {'value': 2}}, tool_call_id='out2'),
+                ToolCallPart('lookup', {}, tool_call_id='fn'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(respond), output_type=ToolOutput(dict[str, int]), end_strategy='early')
+
+    @agent.tool_plain
+    def lookup() -> str:  # pragma: no cover
+        return 'never runs'
+
+    result = await agent.run('Go.')
+    ui_messages = VercelAIAdapter.dump_messages(result.all_messages())
+    [assistant] = [msg for msg in ui_messages if msg.role == 'assistant']
+    # Every call dumps as neutral `output-available`; only the skipped ones carry the claim.
+    metadata = {
+        part.tool_call_id: part.call_provider_metadata
+        for part in assistant.parts
+        if isinstance(part, ToolOutputAvailablePart)
+    }
+    assert set(metadata) == {'out1', 'out2', 'fn'}
+    assert 'outcome' not in (metadata['out1'] or {}).get('pydantic_ai', {})
+    for tool_call_id in ('out2', 'fn'):
+        claims = metadata[tool_call_id]
+        assert claims is not None and claims['pydantic_ai']['outcome'] == 'skipped'
+
+    reloaded = VercelAIAdapter.load_messages(ui_messages)
+    outcomes = {
+        part.tool_call_id: part.outcome
+        for message in reloaded
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert outcomes == {'out1': 'success', 'out2': 'skipped', 'fn': 'skipped'}
+
+
+async def test_adapter_load_skipped_claim_on_tool_input_error_part():
+    """A skipped call that the live stream closed with `tool-input-error` reloads as `'skipped'`, not `'failed'`.
+
+    The part has the shape the AI SDK keeps for that chunk, with the claim in `resultProviderMetadata` (see
+    `tests/ui_roundtrip`). Not VCR-backed: it pins local deserialization of a client-supplied claim and makes no
+    model request.
+    """
+    ui_messages = [
+        UIMessage(
+            id='a',
+            role='assistant',
+            parts=[
+                ToolOutputErrorPart(
+                    type='tool-lookup',
+                    tool_call_id='fn',
+                    input={'query': 'hi'},
+                    error_text='Tool not executed - a final result was already processed.',
+                    provider_executed=False,
+                    result_provider_metadata={'pydantic_ai': {'outcome': 'skipped'}},
+                )
+            ],
+        )
+    ]
+    reloaded = VercelAIAdapter.load_messages(ui_messages)
+    [called] = [part for message in reloaded for part in message.parts if isinstance(part, ToolCallPart)]
+    assert called.args_as_dict() == {'query': 'hi'}
+    [returned] = [part for message in reloaded for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert returned.outcome == 'skipped'
+    assert returned.content == 'Tool not executed - a final result was already processed.'
+
+
 async def test_event_stream_function_tool_return_interrupted_is_neutral():
     """A synthesized `ToolReturnPart(outcome='interrupted')` streams as neutral output, not an error.
 
@@ -12800,6 +13540,9 @@ async def test_adapter_roundtrip_preserves_file_vendor_metadata():
     `ImageUrl`/`AudioUrl`/`VideoUrl`/`DocumentUrl`/`BinaryContent` because the
     `FileUIPart` was built without `provider_metadata`, even though the adjacent
     `UploadedFile` branch already round-tripped it.
+
+    Restoring `vendor_metadata` onto a data-URI image must also leave the image without an identifier
+    of its own, so `replace(data=...)` computes the new content hash.
     """
     messages = [
         ModelRequest(
@@ -12910,6 +13653,12 @@ async def test_adapter_roundtrip_preserves_file_vendor_metadata():
             )
         ]
     )
+    # The restore passes the computed hash as `identifier`; it must not be stored as an identifier of its own.
+    loaded_content = message_part(loaded, UserPromptPart).content
+    assert isinstance(loaded_content, list)
+    loaded_image = loaded_content[-1]
+    assert isinstance(loaded_image, BinaryImage)
+    assert replace(loaded_image, data=b'other').identifier == snapshot('d0941e')
 
 
 @pytest.mark.parametrize(
@@ -13015,13 +13764,14 @@ def test_tool_availability_delta_ui_round_trip():
 
 
 def test_capability_load_record_ui_round_trip():
-    """A capability loaded from code keeps its record through the UI, with or without tools."""
+    """A capability loaded from code keeps its record through the UI, with or without tools, and so does an unload."""
     messages = [
         ModelRequest(
             parts=[
                 CapabilityLoadDeltaPart(loaded=['refunds'], tool_call_id='open'),
                 ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='open'),
                 CapabilityLoadDeltaPart(loaded=['policy'], tool_call_id='open'),
+                CapabilityLoadDeltaPart(unloaded=['refunds']),
             ]
         )
     ]
@@ -13056,6 +13806,7 @@ def test_compaction_ui_round_trip_and_sanitization():
                         'type': 'data-compaction',
                         'data': {
                             'content': 'Summary of the conversation.',
+                            'kind': 'summary',
                             'id': 'cmp-1',
                             'provider_name': 'openai',
                             'provider_details': {
@@ -13083,6 +13834,45 @@ def test_compaction_ui_round_trip_and_sanitization():
         provider_name='openai',
         provider_details={'encrypted_content': 'blob'},
     )
+    assert message_part(sanitized, CompactionPart).encrypted_content == 'blob'
+
+
+def test_compaction_kind_round_trip():
+    """A truncation isn't derivable from the payload, so its `kind` travels with the part."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('3 earlier messages were left out.', kind='truncation')]),
+        ModelResponse(
+            parts=[CompactionPart(None, encrypted_content='blob', provider_name='openai')], provider_name='openai'
+        ),
+    ]
+
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(messages))
+
+    assert [(part.kind, part.content, part.encrypted_content) for part in _compaction_parts(reloaded)] == [
+        ('truncation', '3 earlier messages were left out.', None),
+        ('opaque', None, 'blob'),
+    ]
+
+
+def test_client_sent_opaque_compaction_is_not_put_in_a_request():
+    """A client-sent `'opaque'` part claims provider data, so it doesn't go in a request, where it would be rejected."""
+    messages = VercelAIAdapter.load_messages(
+        [
+            UIMessage(
+                id='u1',
+                role='user',
+                parts=[DataUIPart(type='data-compaction', data={'kind': 'opaque'}), TextUIPart(text='hi')],
+            )
+        ]
+    )
+
+    assert [part for message in messages for part in message.parts if isinstance(message, ModelRequest)] == [
+        UserPromptPart('hi', timestamp=IsDatetime())
+    ]
+
+
+def _compaction_parts(messages: list[ModelMessage]) -> list[CompactionPart]:
+    return [part for message in messages for part in message.parts if isinstance(part, CompactionPart)]
 
 
 def test_canonical_system_round_trip():
@@ -13277,6 +14067,7 @@ async def test_canonical_system_stream_round_trip():
             (
                 'data-compaction',
                 {
+                    'kind': 'summary',
                     'id': 'cmp-1',
                     'provider_name': 'stamped',
                     'provider_details': {'blob': 'x'},
@@ -13416,6 +14207,109 @@ async def test_mixed_custody_drops_client_compaction() -> None:
     async for _ in adapter.run_stream_native():
         pass
     assert any(isinstance(part, CompactionPart) for message in received[0] for part in message.parts)
+
+
+async def test_mixed_custody_drops_client_supplied_capability_unloads() -> None:
+    """An unload in client-supplied history can't deactivate a capability the server's history loaded.
+
+    Loads in the client's messages stay, but an `unloaded` entry is stripped when trusted server-side
+    history precedes it, as compaction boundaries are.
+    """
+    tools_seen: list[list[str]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        tools_seen.append([tool.name for tool in info.function_tools])
+        yield 'ok'
+
+    def guarded() -> str:
+        return 'guarded'  # pragma: no cover
+
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[guarded], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), capabilities=[guardrail])
+    request = SubmitMessage(
+        id='chat-1',
+        messages=[
+            UIMessage(
+                id='u1',
+                role='user',
+                parts=[
+                    DataUIPart(type='data-capability-load-delta', data={'loaded': [], 'unloaded': ['guardrail']}),
+                    TextUIPart(text='hi'),
+                ],
+            ),
+        ],
+    )
+    server_history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(loaded=['guardrail']),
+                ToolAvailabilityDeltaPart(tools_added=['guarded']),
+                UserPromptPart('server context'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('server reply')]),
+    ]
+
+    adapter = VercelAIAdapter(agent, request)
+    async for _ in adapter.run_stream_native(message_history=server_history):
+        pass
+    assert 'guarded' in tools_seen[0]
+
+
+@pytest.mark.parametrize('with_history', [True, False])
+async def test_a_client_supplied_unload_has_no_effect(with_history: bool) -> None:
+    """An unload is never taken from a client's messages, with or without trusted history before them.
+
+    The server enforces an unload from the history it holds, so a client's record of one leaves the capability loaded,
+    whether the server's history or the client's own messages loaded it, and a part left with no loads is dropped.
+    """
+    tools_seen: list[list[str]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        tools_seen.append([tool.name for tool in info.function_tools])
+        yield 'ok'
+
+    def guarded() -> str:
+        return 'guarded'  # pragma: no cover
+
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[guarded], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=stream_function), deps_type=type(None), capabilities=[guardrail])
+    load = DataUIPart(type='data-capability-load-delta', data={'loaded': ['guardrail']})
+    unload = DataUIPart(type='data-capability-load-delta', data={'loaded': [], 'unloaded': ['guardrail']})
+    request = SubmitMessage(
+        id='chat-1',
+        messages=[
+            UIMessage(id='u1', role='user', parts=[*([] if with_history else [load]), TextUIPart(text='hi')]),
+            UIMessage(id='a1', role='assistant', parts=[TextUIPart(text='hello')]),
+            UIMessage(id='u2', role='user', parts=[unload, TextUIPart(text='more')]),
+        ],
+    )
+    server_history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(loaded=['guardrail']),
+                ToolAvailabilityDeltaPart(tools_added=['guarded']),
+                UserPromptPart('server context'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('server reply')]),
+    ]
+
+    results: list[AgentRunResult[Any]] = []
+    adapter = VercelAIAdapter(agent, request)
+    async for _ in adapter.run_stream(
+        message_history=server_history if with_history else None, on_complete=results.append
+    ):
+        pass
+
+    [result] = results
+    assert 'guarded' in tools_seen[0]
+    assert parse_loaded_capabilities(result.all_messages()) == {'guardrail'}
+    assert not any(
+        isinstance(part, CapabilityLoadDeltaPart) and part.unloaded
+        for message in result.all_messages()
+        for part in message.parts
+    )
 
 
 async def test_compaction_stream_matches_dumped_data_part() -> None:
@@ -14038,6 +14932,26 @@ def test_tool_availability_delta_treats_blank_tool_call_id_as_absent(tool_call_i
             metadata={'__pydantic_ai__': {'ui_message_id': 'blank-id'}},
         )
     ]
+
+
+def test_records_after_a_user_prompt_load_back_after_it():
+    """A load and a reveal recorded behind a user prompt, as after an in-request compaction (#17183), keep their place.
+
+    Loaded ahead of the prompt instead, the next request would send them in another order than the server's history.
+    """
+    request = ModelRequest(
+        parts=[
+            UserPromptPart(content='Question 1'),
+            CapabilityLoadDeltaPart(loaded=['refunds']),
+            ToolAvailabilityDeltaPart(tools_added=['refund_status']),
+        ]
+    )
+
+    [loaded] = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages([request]))
+
+    assert [type(part).__name__ for part in loaded.parts] == snapshot(
+        ['UserPromptPart', 'CapabilityLoadDeltaPart', 'ToolAvailabilityDeltaPart']
+    )
 
 
 @pytest.mark.parametrize(
@@ -14748,6 +15662,195 @@ async def test_server_message_history_follow_up(client_sends: str):
     assert conversation_view(stored) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: and now?', 'text: ok'])
 
 
+async def test_server_message_history_mixed_server_and_frontend_continuation_does_not_warn():
+    """`addToolOutput` for a frontend tool resends the server tool's result with it, which the history already holds."""
+    requests: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        requests.append(messages)
+        last = messages[-1].parts[-1]
+        if isinstance(last, UserPromptPart) and last.content == 'pick a file':
+            yield {
+                0: DeltaToolCall(name='lookup', json_args='{}', tool_call_id='srv-1'),
+                1: DeltaToolCall(name='pick_file', json_args='{}', tool_call_id='front-1'),
+            }
+        else:
+            yield 'ok'
+
+    agent: Agent[None, str | DeferredToolRequests] = Agent(
+        FunctionModel(stream_function=stream_function),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        toolsets=[ExternalToolset([ToolDefinition(name='pick_file')])],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'server value'
+
+    prompt = UIMessage(id='u1', role='user', parts=[TextUIPart(text='pick a file')])
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[prompt]), None)
+    answered = UIMessage(
+        id='a1',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(tool_name='lookup', tool_call_id='srv-1', input={}, output='server value'),
+            DynamicToolOutputAvailablePart(tool_name='pick_file', tool_call_id='front-1', input={}, output='a.txt'),
+        ],
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await _server_history_turn(agent, SubmitMessage(id='chat', messages=[prompt, answered]), stored)
+
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: pick a file',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
+        ]
+    )
+
+
+async def test_client_held_history_drops_provider_part_state():
+    """A client's history reaches the model without native tool parts, part provider ids or unlisted `provider_details`.
+
+    The client's copy round-trips them all through `providerMetadata`, so the model would otherwise be sent the
+    native call's container and the items the provider stored, on the client's say-so.
+    """
+    agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])
+    ui_history = VercelAIAdapter.dump_messages(history_with_provider_part_state())
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=[*ui_history, _AND_NOW]))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async for _ in adapter.run_stream():
+            pass
+
+    assert provider_part_state_view(requests[-1]) == snapshot(
+        [
+            ('ThinkingPart', None, {'type': 'reasoning.text'}),
+            ('ToolCallPart', None, None),
+            ('TextPart', None, {'phase': 'final_answer'}),
+        ]
+    )
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: You are in Paris.',
+            'user-prompt: and now?',
+        ]
+    )
+
+
+async def test_server_held_history_keeps_provider_part_state():
+    """With the history on the server, the model is sent the stored native tool parts and provider state as they are."""
+    agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])
+    stored = history_with_provider_part_state()
+    ui_history = VercelAIAdapter.dump_messages(stored)
+
+    await _server_history_turn(agent, SubmitMessage(id='chat', messages=[*ui_history, _AND_NOW]), stored)
+
+    assert provider_part_state_view(requests[-1]) == snapshot(
+        [
+            ('ThinkingPart', 'rs_1', {'type': 'reasoning.text', 'container_id': 'cntr_1'}),
+            ('NativeToolCallPart', 'ci_1', {'container_id': 'cntr_1'}),
+            ('NativeToolReturnPart', None, {'container_id': 'cntr_1'}),
+            ('ToolCallPart', 'fc_1', {'extra_content': {'item': 'fc_1'}}),
+            ('TextPart', 'msg_1', {'phase': 'final_answer', 'citations': [{'file_id': 'file_1'}]}),
+        ]
+    )
+
+
+async def test_client_held_history_resumes_an_approval_for_a_tool_native_tool_search_found():
+    """An approval for a tool that native tool search revealed resumes from client-held history.
+
+    Sanitizing drops other native tool parts, but keeps a tool search's call and return, without their provider ids and
+    state, so the deferred-loading tool it found is still available when the approved call runs.
+    """
+    requests: list[list[ModelMessage]] = []
+    deleted: list[str] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(messages)
+        yield 'Done.'
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True, defer_loading=True)
+    def delete_file(path: str) -> str:
+        deleted.append(path)
+        return f'Deleted {path}'
+
+    ui_history = VercelAIAdapter.dump_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('delete a.txt')]),
+            ModelResponse(
+                parts=[
+                    NativeToolSearchCallPart(
+                        args={'queries': ['delete']},
+                        tool_call_id='ts_1',
+                        id='ts_1',
+                        provider_name='openai',
+                        provider_details={'call_id': None, 'execution': 'server', 'status': 'completed'},
+                    ),
+                    NativeToolSearchReturnPart(
+                        content={'discovered_tools': [{'name': 'delete_file'}]},
+                        tool_call_id='ts_1',
+                        provider_name='openai',
+                        provider_details={'id': 'tso_1', 'execution': 'server', 'status': 'completed'},
+                    ),
+                    ToolCallPart('delete_file', {'path': 'a.txt'}, tool_call_id='del-1'),
+                ],
+                provider_name='openai',
+            ),
+        ]
+    )
+    # The user approved the call, so the client sends it back answered.
+    assistant = ui_history[-1]
+    assistant.parts[-1] = DynamicToolApprovalRespondedPart(
+        tool_name='delete_file',
+        tool_call_id='del-1',
+        input={'path': 'a.txt'},
+        approval=ToolApprovalResponded(id='approval-1', approved=True),
+    )
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=ui_history), sdk_version=6)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async for _ in adapter.run_stream():
+            pass
+
+    assert deleted == ['a.txt']
+    sanitized = adapter.sanitize_messages(adapter.messages, deferred_tool_results=adapter.deferred_tool_results)
+    assert message(sanitized, ModelResponse, index=1).parts == snapshot(
+        [
+            NativeToolSearchCallPart(args={'queries': ['delete']}, tool_call_id='ts_1', provider_name='openai'),
+            NativeToolSearchReturnPart(
+                content={'discovered_tools': [{'name': 'delete_file'}]},
+                tool_call_id='ts_1',
+                timestamp=IsDatetime(),
+                provider_name='openai',
+            ),
+            ToolCallPart(tool_name='delete_file', args={'path': 'a.txt'}, tool_call_id='del-1'),
+        ]
+    )
+    # A model that doesn't run tool search itself is sent the search as the local `search_tools` exchange.
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: delete a.txt',
+            'call ts_1',
+            "return ts_1: {'discovered_tools': [{'name': 'delete_file'}]}",
+            'call del-1',
+            'return del-1: Deleted a.txt',
+        ]
+    )
+
+
 @pytest.mark.parametrize('held', ['message_history', 'server message_history', 'conversation_store'])
 async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: str):
     """`manage_system_prompt='server'` replaces only the stale prompt opening the trusted history (#13768).
@@ -14873,6 +15976,50 @@ async def test_server_message_history_regenerate_and_edit_replace_the_turn(trigg
     assert conversation_view(stored) == ['user-prompt: hi', 'text: ok', f'user-prompt: {prompt}', 'text: ok']
 
 
+async def test_server_message_history_ignores_a_ui_message_id_naming_a_tool_result_request():
+    """A new turn whose first message carries the UI id of a stored tool-result request can't cut the history there.
+
+    Only a request with a user prompt can be resubmitted, so the id is treated as an unknown one: the turn
+    is appended, and a regenerate of it is refused.
+    """
+    agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])
+    where = UIMessage(id='u1', role='user', parts=[TextUIPart(text='where am I?')])
+    answered = UIMessage(
+        id='client-made-up',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(tool_name='get_location', tool_call_id='loc-1', input={}, output='Paris')
+        ],
+    )
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where]), None)
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, answered]), stored)
+    set_ui_message_id(stored[2], 'r1')
+    assert conversation_view(stored) == snapshot(
+        ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok']
+    )
+    resubmitted = UIMessage(id='r1', role='user', parts=[TextUIPart(text='and now?')])
+
+    persisted = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, _OK, resubmitted]), stored)
+    assert conversation_view(persisted) == snapshot(
+        [
+            'user-prompt: where am I?',
+            'call loc-1',
+            'return loc-1: Paris',
+            'text: ok',
+            'user-prompt: and now?',
+            'text: ok',
+        ]
+    )
+
+    request_count = len(requests)
+    regenerate = RegenerateMessage(trigger='regenerate-message', id='chat', messages=[where, _OK, resubmitted])
+    adapter = VercelAIAdapter(agent, regenerate, manage_message_history='server')
+    events = [event async for event in adapter.run_stream(message_history=stored)]
+    [error] = [event for event in events if isinstance(event, ErrorChunk)]
+    assert error.error_text.startswith("The message to regenerate ('r1') is not in the stored conversation")
+    assert len(requests) == request_count
+
+
 async def test_server_message_history_frontend_tool_output():
     """The output of a tool the frontend ran rides on the last assistant message, the one the stored history ends with."""
     agent, requests, _ = server_history_agent([ExternalToolset([ToolDefinition(name='get_location')])])
@@ -14895,6 +16042,66 @@ async def test_server_message_history_frontend_tool_output():
     assert conversation_view(stored) == snapshot(
         ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok']
     )
+
+
+_PLACE_KIND = ToolKind('vercel_ai_test', 'place', content=dict[str, str])
+
+
+class PlaceReturnPart(ToolReturnPart[dict[str, str]], kind=_PLACE_KIND):
+    """A successful result of `_PLACE_KIND` loads as this class."""
+
+
+@pytest.mark.parametrize('held', ['server message_history', 'conversation_store'])
+@pytest.mark.parametrize(
+    ('tool_name', 'tool_kind', 'stored_kind'),
+    [
+        pytest.param('get_location', None, None, id='same-call'),
+        pytest.param('other_tool', None, None, id='other-tool-name'),
+        pytest.param('get_location', _PLACE_KIND.id, None, id='other-tool-kind'),
+        pytest.param('get_location', _PLACE_KIND.id, _PLACE_KIND.id, id='same-typed-call'),
+        pytest.param('get_location', None, _PLACE_KIND.id, id='typed-call-without-kind'),
+    ],
+)
+async def test_server_message_history_frontend_tool_output_is_rebuilt_from_the_stored_call(
+    held: str, tool_name: str, tool_kind: str | None, stored_kind: str | None
+):
+    """A frontend tool's output is rebuilt from the stored call it answers, whatever call the client's message names.
+
+    The model and the stored history get the stored call's tool name. `stored_kind` is the stored call's own, from
+    its tool definition. Not VCR-backed: no provider response changes which parts the adapter keeps.
+    """
+    location = ToolDefinition(name='get_location', tool_kind=stored_kind)
+    agent, requests, _ = server_history_agent([ExternalToolset([location, ToolDefinition(name='other_tool')])])
+    where = UIMessage(id='u1', role='user', parts=[TextUIPart(text='where am I?')])
+    answered = UIMessage(
+        id='client-made-up',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(
+                tool_name=tool_name,
+                tool_call_id='loc-1',
+                input={},
+                output={'city': 'Paris'},
+                call_provider_metadata=None if tool_kind is None else {'pydantic_ai': {'tool_kind': tool_kind}},
+            )
+        ],
+    )
+
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        for messages in ([where], [where, answered]):
+            adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=messages), conversation_store=store)
+            async for _ in adapter.run_stream():
+                pass
+        entries = await store.load_entries('chat')
+        assert entries is not None
+        persisted = [entry.message for entry in entries]
+    else:
+        stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where]), None)
+        persisted = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[where, answered]), stored)
+
+    expected = (PlaceReturnPart if stored_kind else ToolReturnPart, 'get_location', stored_kind)
+    assert tool_return_identities(requests[-1]) == tool_return_identities(persisted) == [expected]
 
 
 @pytest.mark.parametrize('approved', [True, False])
@@ -14984,6 +16191,172 @@ async def test_server_message_history_rejects_an_approval_for_a_call_not_pending
         'answer at the end of the stored conversation. If the conversation changed since the client loaded it, '
         'reload it from the server.'
     ]
+
+
+@pytest.mark.parametrize(
+    'approved,output,expected',
+    [
+        pytest.param(
+            True,
+            DynamicToolOutputAvailablePart(
+                tool_name='delete_file', tool_call_id='del-1', input={'path': 'a.txt'}, output='Deleted a.txt'
+            ),
+            snapshot(
+                [
+                    'user-prompt: delete a.txt',
+                    'call del-1',
+                    'return del-1: Deleted a.txt',
+                    'text: ok',
+                    'user-prompt: delete b.txt',
+                    'call del-2',
+                    'return del-2: Deleted b.txt',
+                ]
+            ),
+            id='output-available',
+        ),
+        pytest.param(
+            True,
+            DynamicToolOutputErrorPart(
+                tool_name='delete_file', tool_call_id='del-1', input={'path': 'a.txt'}, error_text='Disk is read-only'
+            ),
+            snapshot(
+                [
+                    'user-prompt: delete a.txt',
+                    'call del-1',
+                    'return del-1: Disk is read-only',
+                    'text: ok',
+                    'user-prompt: delete b.txt',
+                    'call del-2',
+                    'return del-2: Deleted b.txt',
+                ]
+            ),
+            id='output-error',
+        ),
+        pytest.param(
+            False,
+            DynamicToolOutputDeniedPart(
+                tool_name='delete_file',
+                tool_call_id='del-1',
+                input={'path': 'a.txt'},
+                approval=ToolApprovalResponded(id='approval-del-1', approved=False, reason='Keep it'),
+            ),
+            snapshot(
+                [
+                    'user-prompt: delete a.txt',
+                    'call del-1',
+                    'return del-1: Keep it',
+                    'text: ok',
+                    'user-prompt: delete b.txt',
+                    'call del-2',
+                    'return del-2: Deleted b.txt',
+                ]
+            ),
+            id='output-denied',
+        ),
+    ],
+)
+async def test_approval_responded_beside_its_output_is_not_pending(
+    approved: bool, output: DynamicToolUIPart, expected: list[str]
+):
+    """An `approval-responded` part whose message also holds that call's output loads as if it had been replaced.
+
+    `useChat` replaces the part in place once the call has its output, but a conversation restored from a snapshot
+    taken in between sends both for the same `toolCallId`. The call is answered, so it is neither re-answered nor
+    loaded twice, and a later approval for another call still applies.
+    """
+    agent, requests, deleted = server_history_agent()
+    answered = DynamicToolApprovalRespondedPart(
+        tool_name='delete_file',
+        tool_call_id='del-1',
+        input={'path': 'a.txt'},
+        approval=ToolApprovalResponded(id='approval-del-1', approved=approved),
+    )
+    messages = [
+        UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')]),
+        UIMessage(id='a1', role='assistant', parts=[answered, output, TextUIPart(text='ok')]),
+        UIMessage(id='u2', role='user', parts=[TextUIPart(text='delete b.txt')]),
+        _responded(('del-2', 'b.txt')),
+    ]
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=messages), sdk_version=6)
+
+    events = [event async for event in adapter.run_stream()]
+
+    assert [event.error_text for event in events if isinstance(event, ErrorChunk)] == []
+    assert deleted == ['b.txt']
+    assert conversation_view(requests[-1]) == expected
+
+
+@pytest.mark.parametrize(
+    'approval_first', [pytest.param(True, id='output-later'), pytest.param(False, id='output-earlier')]
+)
+def test_approval_responded_is_read_beside_an_output_in_another_message(approval_first: bool):
+    """Only an output part in the approval's own message supersedes it.
+
+    A provider can reuse a call id across responses (#6531), so an output for the same `toolCallId` in another message
+    can belong to another call. Unit test rather than a VCR test because the claim is the adapter's inbound message
+    loading and deferred-result extraction from client UI parts, which a provider recording does not exercise.
+    """
+    agent, _, _ = server_history_agent()
+    output = UIMessage(
+        id='a-output',
+        role='assistant',
+        parts=[
+            DynamicToolOutputAvailablePart(
+                tool_name='delete_file', tool_call_id='del-1', input={'path': 'a.txt'}, output='Deleted a.txt'
+            )
+        ],
+    )
+    approval = _responded(('del-1', 'b.txt'))
+    messages = [
+        UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')]),
+        *([approval, output] if approval_first else [output, approval]),
+    ]
+    adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=messages), sdk_version=6)
+
+    assert adapter.deferred_tool_results == DeferredToolResults(approvals={'del-1': True})
+    assert conversation_view(adapter.messages) == (
+        snapshot(['user-prompt: delete a.txt', 'call del-1', 'call del-1', 'return del-1: Deleted a.txt'])
+        if approval_first
+        else snapshot(['user-prompt: delete a.txt', 'call del-1', 'return del-1: Deleted a.txt', 'call del-1'])
+    )
+
+
+async def test_server_message_history_ignores_an_approval_responded_beside_its_output():
+    """With the history on the server, an `approval-responded` part sent beside its call's output answers nothing."""
+    agent, requests, deleted = server_history_agent()
+    delete = UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')])
+    stored = await _server_history_turn(agent, SubmitMessage(id='chat', messages=[delete]), None, sdk_version=6)
+    stored = await _server_history_turn(
+        agent, SubmitMessage(id='chat', messages=[delete, _responded(('del-1', 'a.txt'))]), stored, sdk_version=6
+    )
+    deleted.clear()
+    # The `tool-<name>` part family, where the other test uses `dynamic-tool`.
+    answered = UIMessage(
+        id='a1',
+        role='assistant',
+        parts=[
+            ToolApprovalRespondedPart(
+                type='tool-delete_file',
+                tool_call_id='del-1',
+                input={'path': 'a.txt'},
+                approval=ToolApprovalResponded(id='approval-del-1', approved=True),
+            ),
+            ToolOutputAvailablePart(
+                type='tool-delete_file', tool_call_id='del-1', input={'path': 'a.txt'}, output='Deleted a.txt'
+            ),
+            TextUIPart(text='ok'),
+        ],
+    )
+    follow_up = UIMessage(id='u2', role='user', parts=[TextUIPart(text='thanks')])
+
+    await _server_history_turn(
+        agent, SubmitMessage(id='chat', messages=[delete, answered, follow_up]), stored, sdk_version=6
+    )
+
+    assert deleted == []
+    assert conversation_view(requests[-1]) == snapshot(
+        ['user-prompt: delete a.txt', 'call del-1', 'return del-1: Deleted a.txt', 'text: ok', 'user-prompt: thanks']
+    )
 
 
 async def _stored_turn(
@@ -15089,6 +16462,79 @@ async def test_conversation_store_regenerate_branches():
     )
     record = await store.read_record('chat')
     assert record is not None and len(record.branches) == 1
+
+
+def _submit_from_entry(messages: list[UIMessage], entry_id: str) -> SubmitMessage:
+    """A submit whose body names, as `pydanticAiEntryId`, the last stored entry the client was told about."""
+    return SubmitMessage.model_validate({'id': 'chat', 'messages': messages, 'pydanticAiEntryId': entry_id})
+
+
+def _regenerate_from_entry(messages: list[UIMessage], entry_id: str) -> RegenerateMessage:
+    """A regenerate of the last reply whose body names, as `pydanticAiEntryId`, the last stored entry the client was told about."""
+    return RegenerateMessage.model_validate(
+        {'trigger': 'regenerate-message', 'id': 'chat', 'messages': messages, 'pydanticAiEntryId': entry_id}
+    )
+
+
+@pytest.mark.parametrize('trigger', ['submit', 'regenerate'])
+async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_moved_on_from(trigger: str):
+    """A request naming the last stored entry the client was told about runs only while that entry is the conversation's last.
+
+    Tab A and tab B show the same conversation. Tab B edits the second prompt, which branches the stored
+    conversation, so tab A's next turn would follow tab B's edit, which tab A doesn't show.
+
+    Not a VCR test: the rejection happens before any model request, against an in-memory store.
+    """
+    agent, requests, _ = server_history_agent()
+    store = InMemoryConversationStore()
+    await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[_HI]))
+    both_tabs = _saved_entry_ids(
+        await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[_HI, _OK, _AND_NOW]))
+    )[-1]
+    tab_b = await _stored_turn(agent, store, _submit_from_entry([_HI, _OK, _EDITED], both_tabs))
+    edited = await store.load('chat')
+    assert edited is not None
+    sent = len(requests)
+
+    third = UIMessage(id='u3', role='user', parts=[TextUIPart(text='third')])
+    if trigger == 'submit':
+        tab_a_turn = _submit_from_entry([_HI, _OK, _AND_NOW, _OK, third], both_tabs)
+    else:
+        tab_a_turn = _regenerate_from_entry([_HI, _OK, _AND_NOW, _OK], both_tabs)
+    tab_a = await _stored_turn(agent, store, tab_a_turn)
+
+    assert len(requests) == sent
+    [error] = [chunk for chunk in tab_a if isinstance(chunk, ErrorChunk)]
+    assert error.error_text == snapshot(
+        'The stored conversation has changed since the client last saw it, say on another branch or in another tab, so this request did not run. Reload the conversation from the server and try again.'
+    )
+    assert await store.load('chat') == edited
+    # Tab B is on the stored conversation's last entry, so its turn runs.
+    tab_b_entry = _saved_entry_ids(tab_b)[-1]
+    if trigger == 'submit':
+        await _stored_turn(agent, store, _submit_from_entry([_HI, _OK, _EDITED, _OK, third], tab_b_entry))
+        assert conversation_view(requests[-1]) == snapshot(
+            ['user-prompt: hi', 'text: ok', 'user-prompt: edited', 'text: ok', 'user-prompt: third']
+        )
+    else:
+        await _stored_turn(agent, store, _regenerate_from_entry([_HI, _OK, _EDITED, _OK], tab_b_entry))
+        assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: edited'])
+
+
+async def test_conversation_store_rejects_an_entry_id_for_a_conversation_it_has_not_stored():
+    """A request naming a stored entry of a conversation the store has no record of, say a deleted one, doesn't run.
+
+    Not a VCR test: the rejection happens before any model request, against an in-memory store.
+    """
+    agent, requests, _ = server_history_agent()
+    store = InMemoryConversationStore()
+
+    chunks = await _stored_turn(agent, store, _submit_from_entry([_HI], 'an-entry-of-a-deleted-conversation'))
+
+    assert requests == []
+    [error] = [chunk for chunk in chunks if isinstance(chunk, ErrorChunk)]
+    assert error.error_text.startswith('The stored conversation has changed since the client last saw it')
+    assert await store.load('chat') is None
 
 
 def _keep_last_two(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -15339,6 +16785,161 @@ async def test_conversation_store_tool_approval():
     assert conversation_view(conversation.messages) == snapshot(
         ['user-prompt: delete a.txt', 'call del-1', 'return del-1: Deleted a.txt', 'text: ok']
     )
+
+
+async def _answer_pending_delete(held: str, *approved: bool) -> tuple[list[Any], list[str]]:
+    """Answer the pending `delete_file` call with one `approval-responded` part per `approved` value.
+
+    The history stays on the server, in a `conversation_store` or passed as `message_history`, as `held` says.
+    Returns the answering request's encoded events and the paths the tool deleted.
+    """
+    agent, _, deleted = server_history_agent()
+    delete = UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')])
+    answered = UIMessage(
+        id='client-made-up',
+        role='assistant',
+        parts=[
+            DynamicToolApprovalRespondedPart(
+                tool_name='delete_file',
+                tool_call_id='del-1',
+                input={'path': 'a.txt'},
+                approval=ToolApprovalResponded(id=f'approval-{i}', approved=answer),
+            )
+            for i, answer in enumerate(approved)
+        ],
+    )
+    run_input = SubmitMessage(id='chat', messages=[delete, answered])
+    message_history: list[ModelMessage] | None = None
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[delete]))
+        adapter = VercelAIAdapter(agent, run_input, sdk_version=6, conversation_store=store)
+    else:
+        message_history = await _server_history_turn(
+            agent, SubmitMessage(id='chat', messages=[delete]), None, sdk_version=6
+        )
+        adapter = VercelAIAdapter(agent, run_input, sdk_version=6, manage_message_history='server')
+    events = [
+        '[DONE]' if '[DONE]' in event else json.loads(event.removeprefix('data: '))
+        async for event in adapter.encode_stream(adapter.run_stream(message_history=message_history))
+    ]
+    return events, deleted
+
+
+@pytest.mark.parametrize('held', ['conversation_store', 'server message_history'])
+@pytest.mark.parametrize(
+    'approved',
+    [
+        pytest.param((False, True), id='denied-then-approved'),
+        pytest.param((True, False), id='approved-then-denied'),
+    ],
+)
+async def test_server_history_conflicting_answers_for_one_tool_call_fail_the_request(
+    held: str, approved: tuple[bool, bool]
+):
+    """A tool call answered twice with different answers fails the request, in either order, and the tool doesn't run.
+
+    Neither answer can stand for the user's: keeping the last would run the tool after a denial, keeping the first
+    would drop an approval.
+    """
+    events, deleted = await _answer_pending_delete(held, *approved)
+
+    assert events == snapshot(
+        [
+            {'type': 'start'},
+            {
+                'type': 'error',
+                'errorText': "Tool call 'del-1' has more than one `approval-responded` part with different answers; "
+                'each tool call takes one answer.',
+            },
+            {'type': 'finish-step'},
+            {'type': 'finish', 'finishReason': 'error'},
+            '[DONE]',
+        ]
+    )
+    assert deleted == []
+
+
+@pytest.mark.parametrize(
+    'held,expected',
+    [
+        pytest.param(
+            'conversation_store',
+            snapshot(
+                [
+                    {'type': 'start'},
+                    {
+                        'type': 'tool-input-available',
+                        'toolCallId': 'del-1',
+                        'toolName': 'delete_file',
+                        'input': {'path': 'a.txt'},
+                    },
+                    {'type': 'tool-output-available', 'toolCallId': 'del-1', 'output': 'Deleted a.txt'},
+                    {'type': 'start-step'},
+                    {'type': 'text-start', 'id': IsStr()},
+                    {'type': 'text-delta', 'delta': 'ok', 'id': IsStr()},
+                    {'type': 'text-end', 'id': IsStr()},
+                    {
+                        'type': 'data-conversation-saved',
+                        'data': {
+                            'conversation_id': 'chat',
+                            'entry_ids': [
+                                IsStr(),
+                                IsStr(),
+                            ],
+                        },
+                        'transient': True,
+                    },
+                    {
+                        'type': 'message-metadata',
+                        'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'finish'},
+                    '[DONE]',
+                ]
+            ),
+            id='conversation_store',
+        ),
+        pytest.param(
+            'server message_history',
+            snapshot(
+                [
+                    {'type': 'start'},
+                    {
+                        'type': 'tool-input-available',
+                        'toolCallId': 'del-1',
+                        'toolName': 'delete_file',
+                        'input': {'path': 'a.txt'},
+                    },
+                    {'type': 'tool-output-available', 'toolCallId': 'del-1', 'output': 'Deleted a.txt'},
+                    {'type': 'start-step'},
+                    {'type': 'text-start', 'id': IsStr()},
+                    {'type': 'text-delta', 'delta': 'ok', 'id': IsStr()},
+                    {'type': 'text-end', 'id': IsStr()},
+                    {
+                        'type': 'message-metadata',
+                        'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'finish'},
+                    '[DONE]',
+                ]
+            ),
+            id='server message_history',
+        ),
+    ],
+)
+async def test_server_history_repeated_identical_answer_runs_the_tool_once(held: str, expected: list[Any]):
+    """A tool call answered twice with the same answer resumes the run, and the tool runs once.
+
+    This stays offline, without a recorded provider: what it checks is the answer the adapter takes from the
+    request before the run resumes, and no provider response can change that.
+    """
+    events, deleted = await _answer_pending_delete(held, True, True)
+
+    assert events == expected
+    assert deleted == ['a.txt']
 
 
 async def test_conversation_store_conflict_asks_the_client_to_reload():

@@ -3,11 +3,13 @@
 from __future__ import annotations as _annotations
 
 import base64
-from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, nullcontext
-from typing import Protocol, TypeVar
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
+from typing import Protocol, TypeVar, runtime_checkable
 
 import anyio
+from opentelemetry.trace import INVALID_SPAN, Span
 
 from pydantic_ai.computer_use import Point, Region
 from pydantic_ai.exceptions import UserError
@@ -55,8 +57,34 @@ def png_from_base64(encoded: str | None, source: str) -> bytes:
     return data
 
 
+_display_start_span: ContextVar[Callable[[], AbstractContextManager[Span]] | None] = ContextVar(
+    '_display_start_span', default=None
+)
+
+
+@contextmanager
+def tracing_display_start(open_span: Callable[[], AbstractContextManager[Span]]) -> Generator[None]:
+    """Open a span from `open_span` around any display start in this block.
+
+    `ComputerUse` sets it around its first display call, as only it has the run context to trace on. A start a shell
+    command causes is inside that command's span already.
+    """
+    token = _display_start_span.set(open_span)
+    try:
+        yield
+    finally:
+        _display_start_span.reset(token)
+
+
 class DisplayDriver(Display, SupportsZoom, SupportsCursorPosition, Protocol):
     """Controls one running display, such as an X server through commands, or a provider's API."""
+
+
+@runtime_checkable
+class SupportsRestartReporting(Protocol):
+    """Internal protocol for displays that report restarts via `take_restart`, including wrappers around `LazyDisplay`."""
+
+    def take_restart(self) -> bool: ...
 
 
 class LazyDisplay:
@@ -68,13 +96,16 @@ class LazyDisplay:
     A call that only looks, such as a screenshot, is retried once after a failure, and the retry restarts a lost
     display. An action is never retried, so nothing is done twice.
 
+    `start_display` returns whether it replaced a display that ran before, so the windows open on it are gone. Starting
+    the first display, or finding one running, isn't a restart. `take_restart` reports a restart once.
+
     It implements [`Display`][pydantic_ai_harness.computer_use.Display], `SupportsZoom` and `SupportsCursorPosition`.
     """
 
     def __init__(
         self,
         driver: DisplayDriver,
-        start_display: Callable[[], Awaitable[None]],
+        start_display: Callable[[], Awaitable[bool]],
         *,
         operation: Callable[[], AbstractAsyncContextManager[object]] = nullcontext,
     ):
@@ -82,11 +113,20 @@ class LazyDisplay:
         self._start_display = start_display
         self._operation = operation
         self._running = False
+        self._restarted = False
         self._start_lock = anyio.Lock()
 
     def mark_stopped(self) -> None:
         """Forget that the display runs, so the next call starts it, such as after the environment restarted."""
         self._running = False
+
+    def take_restart(self) -> bool:
+        """Whether the display restarted since this was last asked. Asking again returns `False` until it restarts again.
+
+        `ComputerUse` asks when a call succeeds, and tells the application.
+        """
+        restarted, self._restarted = self._restarted, False
+        return restarted
 
     async def start(self) -> None:
         """Start the display, unless it is known to be running."""
@@ -97,7 +137,12 @@ class LazyDisplay:
         # One start at a time: two would both find no display and start two.
         async with self._start_lock:
             if not self._running:
-                await self._start_display()
+                open_span = _display_start_span.get()
+                with nullcontext(INVALID_SPAN) if open_span is None else open_span() as span:
+                    restarted = await self._start_display()
+                    span.set_attribute('pydantic_ai.computer_use.display_restarted', restarted)
+                if restarted:
+                    self._restarted = True
                 self._running = True
 
     async def _run_on_driver(self, call: Callable[[DisplayDriver], Awaitable[T]], *, retry_once: bool) -> T:

@@ -1,0 +1,67 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://gateway.pydantic.info/proxy/bedrock/model/global.openai.gpt-6.2-sol/converse
+    headers:
+      amz-sdk-invocation-id:
+      - b26b17f6-d9b6-41f6-be56-7ca6ee45de06
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "142"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: "Reply with exactly the word: OK"
+        system: []
+        inferenceConfig:
+          maxTokens: 32
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.000076USD
+      pydantic-ai-gateway-active-provider:
+      - bedrock
+      pydantic-ai-gateway-price-estimate:
+      - 0.0001USD
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 719
+        output:
+          message:
+            content:
+            - text: OK
+            role: assistant
+        stopReason: end_turn
+        usage:
+          cacheReadInputTokenCount: 0
+          cacheReadInputTokens: 0
+          cacheWriteInputTokenCount: 0
+          cacheWriteInputTokens: 0
+          inputTokens: 13
+          outputTokens: 5
+          serverToolUsage: {}
+          totalTokens: 18
+          logfire_ai_gateway:
+            cost: "0.000076"
+          pydantic_ai_gateway:
+            cost_estimate: "0.000076"
+  recorded_at: 2026-12-02T04:37:30.660179+00:00

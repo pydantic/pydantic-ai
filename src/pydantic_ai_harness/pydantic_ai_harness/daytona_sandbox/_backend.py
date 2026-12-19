@@ -41,6 +41,8 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    lifecycle_span,
+    new_create_name,
     require_asyncio,
     run_to_completion,
     running_on_asyncio,
@@ -157,6 +159,24 @@ def _in_deleted_state(sandbox: AsyncSandbox) -> bool:
     return sandbox.state in (daytona.SandboxState.DESTROYING, daytona.SandboxState.DESTROYED)
 
 
+_CHANGING_STATES = frozenset(
+    {
+        daytona.SandboxState.STOPPING,
+        daytona.SandboxState.ARCHIVING,
+        daytona.SandboxState.PAUSING,
+        daytona.SandboxState.RESIZING,
+        daytona.SandboxState.SNAPSHOTTING,
+        daytona.SandboxState.FORKING,
+    }
+)
+"""States a sandbox passes through on its way somewhere other than started, in which Daytona refuses to start it."""
+
+
+def _in_idle_state(sandbox: AsyncSandbox) -> bool:
+    """Whether Daytona stopped, archived or paused `sandbox` while idle; starting it brings it back."""
+    return sandbox.state in (daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED, daytona.SandboxState.PAUSED)
+
+
 def _unavailable_message(sandbox_id: str) -> str:
     return (
         f'The Daytona sandbox {sandbox_id!r} no longer exists (it was deleted). '
@@ -225,7 +245,7 @@ async def _probe(sandbox: AsyncSandbox) -> WorkspaceUnavailableError | None:
         return None
     if _in_deleted_state(sandbox):
         return WorkspaceUnavailableError(_unavailable_message(sandbox.id))
-    if sandbox.state in (daytona.SandboxState.STOPPED, daytona.SandboxState.ARCHIVED, daytona.SandboxState.PAUSED):
+    if _in_idle_state(sandbox):
         return WorkspaceUnavailableError(
             f'The Daytona sandbox {sandbox.id!r} was stopped while idle; a later run that attaches to it '
             "starts it again. Pass `workspace='new'` to start a fresh sandbox."
@@ -510,6 +530,8 @@ class DaytonaSandboxBackend(
                 DaytonaDisplayDriver(self._computer_use_api), self._start_display, operation=self._display_operation
             )
         )
+        # Whether this backend has seen the desktop running, so a later start of a stopped one is a restart.
+        self._desktop_seen = False
         self._secrets = dict(secrets) if secrets is not None else None
         self._working_dir = absolute_path('working_dir', working_dir)
         # `working_dir()` must return a canonical absolute path, resolved once with `pwd -P`.
@@ -539,13 +561,19 @@ class DaytonaSandboxBackend(
         require_asyncio(_ASYNCIO_ONLY)
         async with self._lock:
             if (sandbox := self._sandbox) is None:
-                sandbox = await self._acquire_locked()
-            if self._working_dir_pending:
-                # A caller cancelled during creation stops here; the next operation makes the directory.
-                await anyio.lowlevel.checkpoint_if_cancelled()
-                await self._make_working_dir(sandbox)
+                with lifecycle_span(self, 'daytona', attach=self._ref is not None):
+                    sandbox = await self._acquire_locked()
+                    await self._make_pending_working_dir(sandbox)
+            else:
+                await self._make_pending_working_dir(sandbox)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return sandbox
+
+    async def _make_pending_working_dir(self, sandbox: AsyncSandbox) -> None:
+        if self._working_dir_pending:
+            # A caller cancelled during creation stops here; the next operation makes the directory.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            await self._make_working_dir(sandbox)
 
     async def _acquire_locked(self) -> AsyncSandbox:
         """Create or attach to the sandbox; the caller holds `_lock`."""
@@ -575,10 +603,16 @@ class DaytonaSandboxBackend(
     async def _create(self, client: AsyncDaytona) -> AsyncSandbox:
         """Create a sandbox under a name kept across retries, so a lost reply is found rather than duplicated."""
         if self._create_name is None:
-            self._create_name = f'pydantic-ai-{uuid.uuid4().hex}'
+            self._create_name = new_create_name()
         name = self._create_name
-        if (existing := await self._find_created(client, name)) is not None:
-            return existing
+        if (existing := await self._lookup(client, name)) is not None:
+            if not _in_deleted_state(existing):
+                return await self._resume(existing)
+            # Daytona is deleting the sandbox an earlier attempt created under this name, and it can't
+            # come back. Its name may stay taken until the deletion completes, which nothing bounds, so
+            # this attempt creates under a fresh name instead of conflicting or waiting. Only this
+            # attempt then loses recovery by the run's name in another worker.
+            self._create_name = name = f'pydantic-ai-{uuid.uuid4().hex}'
         env_vars = dict(self._env)
         if self._desktop_size is not None:
             width, height = self._desktop_size
@@ -619,14 +653,37 @@ class DaytonaSandboxBackend(
         )
 
     async def _find_created(self, client: AsyncDaytona, name: str) -> AsyncSandbox | None:
-        """The sandbox an earlier create under `name` made, once it has started; `None` if Daytona has none."""
+        """The sandbox an earlier create under `name` made, once it runs; `None` if Daytona has none or is deleting it."""
+        sandbox = await self._lookup(client, name)
+        if sandbox is None or _in_deleted_state(sandbox):
+            return None
+        return await self._resume(sandbox)
+
+    async def _lookup(self, client: AsyncDaytona, name: str) -> AsyncSandbox | None:
+        """The sandbox Daytona has under `name`, in whatever state, or `None`."""
         async with _mapped_errors('Could not start Daytona sandbox'):
             try:
-                sandbox = await client.get(name, request_timeout=_REQUEST_TIMEOUT)
+                return await client.get(name, request_timeout=_REQUEST_TIMEOUT)
             except daytona.DaytonaNotFoundError:
                 return None
-            if sandbox.state != daytona.SandboxState.STARTED:
-                # The SDK's `create` stops waiting for a slow start once the sandbox exists.
+
+    async def _resume(self, sandbox: AsyncSandbox) -> AsyncSandbox:
+        """Bring a sandbox an earlier create made to the started state."""
+        state = sandbox.state
+        if state == daytona.SandboxState.STARTED:
+            return sandbox
+        if state in _CHANGING_STATES:
+            # Daytona refuses to start a sandbox mid-transition. Not mapped to a `WorkspaceError`, so a
+            # durable engine retries the `ensure` once the transition is over.
+            raise TimeoutError(
+                f'The Daytona sandbox {sandbox.id!r} is still changing state ({state}); retry once it has settled.'
+            )
+        async with _mapped_errors('Could not start Daytona sandbox'):
+            if _in_idle_state(sandbox):
+                # A retry can come long after the attempt that created it, once Daytona stopped it while idle.
+                await sandbox.start(timeout=_LIFECYCLE_TIMEOUT)
+            else:
+                # Still on its way to started: the SDK's `create` stops waiting for a slow start.
                 await sandbox.wait_for_sandbox_start(timeout=_LIFECYCLE_TIMEOUT)
         return sandbox
 
@@ -757,7 +814,9 @@ class DaytonaSandboxBackend(
                 )
             if result.exit_code != 0:
                 raise WorkspaceError(f'Could not resolve {path!r}: {result.result}')
-            return result.result.strip()
+            # Only the line terminator `realpath` prints is dropped: other whitespace belongs to the name.
+            output = result.result
+            return output.removesuffix('\r\n') if output.endswith('\r\n') else output.removesuffix('\n')
 
     async def read_bytes(self, path: str) -> bytes:
         async with self._operation():
@@ -909,12 +968,14 @@ class DaytonaSandboxBackend(
         assert self._sandbox is not None
         return self._sandbox.computer_use
 
-    async def _start_display(self) -> None:
+    async def _start_display(self) -> bool:
+        """Start the desktop unless it runs. Return whether it restarted after this backend saw it running."""
         sandbox = await self.get_sandbox()
         computer_use = sandbox.computer_use
         try:
             status = await computer_use.get_status(request_timeout=_REQUEST_TIMEOUT)
-            if status.status != 'active':
+            stopped = status.status != 'active'
+            if stopped:
                 await computer_use.start(request_timeout=_REQUEST_TIMEOUT)
         except daytona.DaytonaServiceUnavailableError as error:
             if not _is_desktop_broken(error):
@@ -924,6 +985,9 @@ class DaytonaSandboxBackend(
                 f'to bring it back. ({error})'
             ) from error
         await sandbox.process.exec(ADD_CHROMIUM_NO_SANDBOX_FLAG, timeout=_REQUEST_TIMEOUT)
+        # Daytona doesn't say whether the desktop ran before, so only a restart this backend saw is reported.
+        restarted, self._desktop_seen = stopped and self._desktop_seen, True
+        return restarted
 
 
 def _is_desktop_broken(error: daytona.DaytonaServiceUnavailableError) -> bool:

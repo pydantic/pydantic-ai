@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "False positive: `PlaywrightBrowser` still inherits `for_agent` from `AbstractCapability` with the same signature. Griffe reports the removed override; its durable-execution refusal moved to `durable_unsupported_reason`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15976"
+}

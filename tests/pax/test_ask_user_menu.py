@@ -11,7 +11,7 @@ import anyio
 import pytest
 from prompt_toolkit.input import PipeInput, create_pipe_input
 from rich.cells import cell_len
-from rich.console import Console
+from rich.console import Console, RenderableType
 from rich.style import Style
 from rich.text import Text
 from termflow.ansi import make_clipboard_copy
@@ -39,11 +39,15 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import (
     render_answer,
 )
 from pydantic_ai_pax.plugins import PluginHost, load_plugin
+from pydantic_ai_pax.plugins.loader import plugin_summary
+from pydantic_ai_pax.runtime.permissions import ApprovalHandler
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallStartedEvent
+from pydantic_ai_pax.ui.menus import question_menu
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key
 from pydantic_ai_pax.ui.menus.question_menu import QuestionMenu
 from pydantic_ai_pax.ui.prompt.prompt_surface import ENTER, INLINE_OFF, LEAVE, MODES_OFF, PromptSurface
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey
+from pydantic_ai_pax.ui.prompt.terminal import NOWHERE
 from pydantic_ai_pax.ui.rendering import theme
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -347,7 +351,7 @@ async def test_plugin_declares_capability_and_renderer() -> None:
     capability, approvals = loaded.capabilities
     assert isinstance(capability, AskUser)
     assert isinstance(approvals, HandleDeferredToolCalls)
-    assert loaded.plugin.has_render
+    assert '1 renderer' in plugin_summary(loaded)
     assert (
         loaded.plugin.render(AskUserAnsweredEvent(request_id='r', response=AskUserResponse(cancelled=True))) is not None
     )
@@ -359,6 +363,44 @@ async def test_plugin_asks_nothing_without_a_terminal() -> None:
     """A session with no terminal, such as one the browser runs, gets no question tool from this plugin."""
     host: PluginHost[None] = PluginHost(name='ask_user', console=Console(file=io.StringIO()), settings={})
     assert load_plugin(AskUserPlugin, host).capabilities == ()
+
+
+async def test_an_unattended_session_offers_no_questions_but_still_asks_approvals() -> None:
+    """With `questions` off, as in a session nobody watches, the model can't ask, and held calls still reach you.
+
+    Not a VCR test: the model has to call a tool the plugin did not offer, which no recorded exchange does.
+    """
+    console = Console(file=io.StringIO(), force_terminal=True)
+    host: PluginHost[None] = PluginHost(name='ask_user', console=console, settings={'questions': False})
+    capabilities = load_plugin(AskUserPlugin, host).capabilities
+    assert [type(capability) for capability in capabilities] == [ApprovalHandler]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            assert 'ask_user_question' not in [tool.name for tool in info.function_tools]
+            return ModelResponse(parts=[ToolCallPart('ask_user_question', {'questions': [APPROACH.model_dump()]})])
+        return ModelResponse(parts=[TextPart('went with the default')])
+
+    result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=capabilities).run('go')
+    # The call fails, so the model carries on with its own choice instead of waiting.
+    assert result.output == 'went with the default'
+    [refused] = result.all_messages()[2].parts
+    assert isinstance(refused, ToolReturnPart)
+    assert refused.content == "Unknown tool name: 'ask_user_question'. No tools available."
+
+
+async def test_question_timeout_bounds_questions_only() -> None:
+    """`question_timeout_seconds` goes to `AskUser`, whose timeout tells the model nobody answered; approvals keep waiting.
+
+    Unit test: `AskUser`'s own tests run the timeout; this pins that the setting reaches it, and the transcript line.
+    """
+    console = Console(file=io.StringIO(), force_terminal=True)
+    host: PluginHost[None] = PluginHost(name='ask_user', console=console, settings={'question_timeout_seconds': 600})
+    capability, approvals = load_plugin(AskUserPlugin, host).capabilities
+    assert isinstance(capability, AskUser) and capability.timeout == 600
+    assert isinstance(approvals, ApprovalHandler)
+    timed_out = AskUserAnsweredEvent(request_id='r', response=AskUserResponse(cancelled=True), timed_out=True)
+    assert str(render_answer(timed_out)) == '● Nobody answered in time; the model chooses for itself'
 
 
 async def test_declining_reaches_the_model_through_the_plugin() -> None:
@@ -716,6 +758,20 @@ def test_pasted_shortcuts_are_literal_and_history_search_is_disabled() -> None:
     assert menu.choose('enter') == 'first\nsecond'
 
 
+def test_typed_other_answer_wraps_at_word_boundaries() -> None:
+    """Typing the Other answer wraps it whole-word at the terminal edge."""
+    answer = 'Best pick for persistence layer in a multi-agent app'
+    menu = QuestionMenu(question=APPROACH, position=1, total=1)
+    menu.choose('up')
+    for key in answer:
+        assert menu.choose(key) is None
+    assert menu.editing_custom
+    rows = [Text.from_ansi(row).plain for row in menu.custom.rows(width=40, limit=8)]
+    assert rows == ['Best pick for persistence layer in a ', 'multi-agent app ']
+    painted = [Text.from_ansi(row).plain for row in menu.frame(width=40, height=24)]
+    assert all(cell_len(row) <= 40 for row in painted)
+
+
 async def test_question_decoder_eof_declines(question_pipe: PipeInput) -> None:
     question_pipe.close()
     response = await TerminalAnswerer(full_screen=ScreenLog(), console=Console(file=io.StringIO()))(
@@ -860,3 +916,79 @@ async def test_wheel_and_page_keys_scroll_the_transcript_while_answering(questio
     assert '\x1b]52;c;' in terminal.getvalue(), 'the drag copied the transcript'
     assert 'How should we do it?' not in terminal.lines()
     assert 'line 50' in terminal.lines()
+
+
+async def test_a_hidden_session_whose_composer_returns_none_never_opens_an_unseen_picker() -> None:
+    """When a hidden session's composer returns `None`, the picker parks instead of reading unseen keys.
+
+    This is not a VCR or shell test: no model request runs, and the `NOWHERE` guard only triggers when a
+    stub or non-waiting composer returns `None` without binding a terminal.
+    """
+
+    async def no_composer(
+        request: AskUserRequest, /, *, approval: bool, preamble: RenderableType | None
+    ) -> AskUserResponse | None:
+        return None
+
+    screen = ScreenLog()
+    answerer = TerminalAnswerer(full_screen=screen, console=Console(file=NOWHERE), composer=no_composer)
+    answers: list[AskUserResponse] = []
+
+    async def ask() -> None:
+        answers.append(await answerer(AskUserRequest(questions=(APPROACH,))))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(ask)
+        await anyio.wait_all_tasks_blocked()
+        assert screen.events == [] and answers == []
+        group.cancel_scope.cancel()
+
+
+async def test_answer_questions_uses_the_answerers_console_by_default() -> None:
+    """Calling `answer_questions` directly without `console=` keeps working for plugin callers.
+
+    This is not a VCR test: it exercises the public `TerminalAnswerer.answer_questions` signature directly.
+    """
+    output = io.StringIO()
+    answerer = TerminalAnswerer(full_screen=ScreenLog(), console=Console(file=output))
+    response = await answerer.answer_questions(
+        request=AskUserRequest(questions=(APPROACH,)), key_source=iter(['2']).__next__
+    )
+    assert response.answers == (AskUserAnswer(header='Approach', selected=('Patch',)),)
+    assert 'How should we do it?' in output.getvalue()
+
+
+def test_idle_polls_neither_repaint_nor_build_consoles(monkeypatch: pytest.MonkeyPatch) -> None:
+    console = Console(file=PromptSurface(output=io.StringIO(), size=lambda: (80, 24)))
+    menu = QuestionMenu(question=APPROACH, position=1, total=1)
+    frames: list[int] = []
+    frame = menu.frame
+
+    def counted(*, width: int, height: int) -> tuple[str, ...]:
+        frames.append(1)
+        return frame(width=width, height=height)
+
+    built: list[int] = []
+
+    def console_built() -> Console:
+        built.append(1)
+        return Console()
+
+    monkeypatch.setattr(menu, 'frame', counted)
+    monkeypatch.setattr(question_menu, 'Console', console_built)
+    question_menu._measure.cache_clear()  # pyright: ignore[reportPrivateUsage]
+
+    def keys() -> Generator[str]:
+        yield from ('', '')
+        assert len(frames) == 1, 'idle polls reuse the rows'
+        yield from ('down', '')
+        assert len(frames) == 2, 'a key rebuilds them'
+        console.size = (60, 24)
+        yield from ('', '')
+        assert len(frames) == 3, 'so does a resize'
+        yield 'enter'
+
+    assert menu.run(console=console, key_source=keys().__next__) == ('Patch',)
+    menu.frame(width=80, height=24)
+    assert len(built) == 1, 'wrapping reuses one console'
+    question_menu._measure.cache_clear()  # pyright: ignore[reportPrivateUsage]

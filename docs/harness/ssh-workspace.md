@@ -45,7 +45,7 @@ The capability runs the `ssh` client already on your machine, so it needs no ext
 
 ## Quick start
 
-```python {test="skip"}
+```python {test="skip - connects to an SSH host"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import Coder, SSHWorkspace
 
@@ -102,7 +102,7 @@ Passwords aren't supported. `ssh` runs with `BatchMode=yes`, so a host that asks
 
 ## Telemetry
 
-`SSHWorkspace` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` (`ssh`) and `pydantic_ai.workspace.id` (the host and directory) on the agent run span, and each command or file operation runs inside its tool call's span.
+`SSHWorkspace` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` (`ssh`) and `pydantic_ai.workspace.id` (the host and directory) on the agent run span, and each command or file operation is a [`workspace {operation}` span](../logfire.md#workspace-spans) under its tool call's span.
 
 ## API reference
 

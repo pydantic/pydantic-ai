@@ -1,4 +1,4 @@
-"""`/sandbox e2b`: the sandbox's network rules have E2B's proxy set GitHub's `Authorization` header.
+"""`/workspace e2b`: the sandbox's network rules have E2B's proxy set GitHub's `Authorization` header.
 
 The token is in the rules as written, so E2B holds it until the sandbox is deleted: a sandbox that times out
 is paused, rules and all. Until then, anyone with an API key for the E2B team can read the rules; an E2B secret
@@ -10,20 +10,19 @@ without a GitHub login, is told otherwise: a server started in it answers only r
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from importlib.util import find_spec
+from functools import partial
 from typing import TYPE_CHECKING
-
-import anyio
 
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     GITHUB_HOSTS,
     SANDBOX_ENV,
     GitHubCredential,
+    check_extra_or_key,
     saved_key,
+    undo,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
-from pydantic_ai_pax.cli.install import install_hint
 
 if TYPE_CHECKING:
     import e2b
@@ -44,11 +43,12 @@ class E2BProvider:
 
     def missing(self, *, desktop: bool = False) -> str | None:
         del desktop
-        if find_spec('e2b') is None:
-            return f'E2B support is not installed. Install Pax with it: {install_hint("e2b")}.'
-        if saved_key(KEY_NAME) is None:
-            return f'Add your E2B API key in /keys as {KEY_NAME}. Get one at https://e2b.dev/dashboard?tab=keys.'
-        return None
+        return check_extra_or_key(
+            title=self.title,
+            extra='e2b',
+            add_keys=f'Add your E2B API key in /keys as {KEY_NAME}. Get one at https://e2b.dev/dashboard?tab=keys.',
+            keys=[KEY_NAME],
+        )
 
     def _client(self) -> 'e2b.E2B':
         import e2b
@@ -77,9 +77,7 @@ class E2BProvider:
         except BaseException:
             # The backend records a sandbox before setting it up, so one whose setup failed is deleted here,
             # taking the token in its rules with it.
-            if backend.ref is not None:
-                with anyio.CancelScope(shield=True):
-                    await self.delete(backend.ref)
+            await undo(None if backend.ref is None else partial(self.delete, backend.ref))
             raise
         return WorkspaceRef(provider=self.name, id=sandbox.sandbox_id), backend
 

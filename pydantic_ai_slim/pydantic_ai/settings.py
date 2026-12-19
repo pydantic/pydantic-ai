@@ -190,6 +190,8 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Claude Agent
+    * Cloudflare
     """
 
     temperature: float
@@ -222,6 +224,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * System One
     """
 
@@ -255,6 +258,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     top_k: int
@@ -302,9 +306,12 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
     """
 
@@ -400,6 +407,7 @@ class ModelSettings(TypedDict, total=False):
     * OpenAI ChatGPT
     * OpenAI Codex
     * Anthropic
+    * Claude Agent (Claude Code itself is set not to retry)
     * Google GenerateContent (keeps the delays and status codes of the provider's `retry_options`)
     * Groq
     * Mistral (`0` only, which turns off a `retry_config` set on the client; other values are ignored without a
@@ -414,8 +422,10 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe (the request's other `RetryPolicy` options are the SDK defaults)
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
     """
 
@@ -440,6 +450,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     tool_choice: ToolChoice
@@ -469,6 +480,7 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic (`'required'` and specific tools not supported with thinking enabled)
+    * Claude Agent (`'none'` and `'auto'` only; a value that forces a tool call raises a `UserError`)
     * Google
     * Groq
     * Cohere (a named subset is honored by filtering the tool list, not sent as a parameter)
@@ -484,6 +496,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare (sent, but endpoint acceptance is unverified)
     """
 
     seed: int
@@ -500,12 +513,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     presence_penalty: float
@@ -522,12 +537,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     frequency_penalty: float
@@ -544,12 +561,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     logit_bias: dict[str, int]
@@ -561,12 +580,14 @@ class ModelSettings(TypedDict, total=False):
     * Groq
     * HuggingFace
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama (sent, but Ollama documents `logit_bias` as unsupported)
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     stop_sequences: list[str]
@@ -588,12 +609,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     extra_headers: dict[str, str]
@@ -607,6 +630,7 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic
     * Google
     * Groq
+    * Mistral
     * Bedrock
     * Cerebras
     * Crusoe
@@ -617,9 +641,12 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
     """
 
@@ -650,6 +677,7 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic
+    * Claude Agent
     * Google
     * Groq
     * Mistral
@@ -716,6 +744,7 @@ class ModelSettings(TypedDict, total=False):
       `20260209` or `20260318` web tools, which on the Anthropic API the setting has the model call directly unless the request
       needs code execution; see [Web Tool Callers](../models/anthropic.md#web-tool-callers))
     * Bedrock (TXT and PDF documents, including those returned by tools, on Anthropic models)
+    * Claude Agent (documents in a user prompt)
     * xAI (inline citations)
 
     Only used when the output is text. On Anthropic models, a `tool_choice` that forces a tool call raises a
@@ -795,6 +824,7 @@ class ModelSettings(TypedDict, total=False):
     * Z.AI
     * Bedrock Mantle
     * xAI (`'default'` and `'priority'` only; `'auto'` and `'flex'` are omitted)
+    * Cloudflare
 
     The OpenAI-derived model classes send the OpenAI value unchanged, so the OpenAI column of the
     mapping table applies to them.
@@ -821,9 +851,12 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
 
     On the models that build their own `extra_body` (Groq, and the OpenAI-derived Cerebras, OpenRouter,

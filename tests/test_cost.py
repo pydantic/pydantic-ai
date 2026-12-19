@@ -253,6 +253,36 @@ def test_service_tier_only_changes_openai_prices():
     assert prices == snapshot({'openai': Decimal('0.4'), 'google': Decimal('0.03')})
 
 
+def test_pricing_provider_wins_over_the_url_match():
+    """An explicit `pricing_provider` decides the prices even when genai-prices recognises the response's URL.
+
+    The URL here matches OpenAI, which also prices `gpt-4o`; without `pricing_provider` that's what prices it.
+    """
+    response = ModelResponse(
+        parts=[],
+        usage=RequestUsage(input_tokens=100, output_tokens=50),
+        model_name='gpt-4o',
+        provider_name='openai',
+        provider_url='https://api.openai.com/v1',
+    )
+    assert response.cost().provider.id == 'openai'
+
+    overridden = replace(response, pricing_provider='azure')
+    price = overridden.cost()
+    assert price.provider.id == 'azure'
+    # The other pricing paths read it the same way.
+    assert (
+        best_effort_price(
+            overridden.usage,
+            model_name=overridden.model_name,
+            provider_api_url=overridden.provider_url,
+            provider_name=overridden.provider_name,
+            pricing_provider=overridden.pricing_provider,
+        )
+        == price
+    )
+
+
 async def test_cost_is_silent_for_unpriceable_model(allow_model_requests: None):
     """`TestModel` isn't in `genai-prices`, so cost stays unknown and no warning is emitted."""
     agent = Agent(TestModel())
