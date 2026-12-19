@@ -437,10 +437,10 @@ re-evaluates it, and a status belongs to the head, not to the base it was judged
 after admission keeps the verdict it earned against its old base. As at admission, the run reads each pull request's
 reviews, review comments and resolved threads, and re-reads them with the pull request after evaluating, retrying up to
 three times and failing the gates it judges when they keep changing. It applies the admission rules to the pull
-request's current head and base: the size label checks and the clean douwebot approval below, the finding dispositions,
-and the cooldown exemptions. A lookup that fails fails the status. `Gate: review findings dispositioned` is not a
-required check, so its merge-group status only reports. A carried pull request that merged or closed adds nothing to
-these statuses.
+request's current head and base: the size label checks and the clean douwebot approval below, the compliance lock, the
+finding dispositions, and the cooldown exemptions. A lookup that fails fails the status. `Gate: review findings
+dispositioned` is not a required check, so its merge-group status only reports. A carried pull request that merged or
+closed adds nothing to these statuses.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
@@ -456,6 +456,23 @@ Maintainer-authorized protected-configuration reviews satisfy the same rule.
 A clean OpenCode fallback approval satisfies the same gate as a Claude approval. The review body and receipt identify the engine that served the review: `engine=claude`, `engine=opencode` for OpenCode Go, or `engine=opencode-refuseless` for OpenCode on Refuseless. Older reviews carry `engine=opencode-zai`, from the GLM Coding Plan, or `engine=opencode-deepinfra`, from before the Coding Plan replaced DeepInfra. The gate still reads both.
 An `engine=opencode-zai` review from before the Coding Plan moved to `glm-5.4` names `glm-5.3-flash` in its attribution.
 The gate and the `prior-findings` job read both attributions; `EARLIER_REVIEW_ATTRIBUTIONS` in `publish_douwebot_review.py` lists the earlier ones.
+
+`Gate: compliance lock` fails a PR that adds, changes, deletes or renames a file in `LOCKED_PATHS` of
+`.github/scripts/compliance_lock.py`, which lists the module itself, until a maintainer other than its author approves
+its head in a review. The approval counts when GitHub records it on the current head, from a `User` with write access,
+and after GitHub last received that head: after the newest push of it to the PR's branch in the repository activity
+log, and after any force push. The time check exists because GitHub can move an earlier review's `commit_id` to the
+head on a later push. It's the newest push, since a branch can leave a commit and later return to it by a
+fast-forward, which records no force push. The activity log is GitHub's own record, which deleting workflow runs
+doesn't change; commit dates aren't read. A push after the approval needs a new approval, and a head the log shows
+no push of fails closed. The gate runs default-branch code like the others, so a PR can't loosen it for itself.
+The two people are the PR's author and the approver; who pushed to the branch doesn't count. A maintainer's agents
+open and push PRs as that maintainer, so another maintainer approves those, and a maintainer's approval counts on a PR
+someone else opened even after their agents pushed to it. The verdict itself is `verdict` in `compliance_lock.py`, so
+changing it needs the same approval; `review_gates.py` only reads the reviews, pushes and changed files it needs.
+The `pydantic-ai-review-gates` app posts the status, and the `main` ruleset requires it from that app. In a merge
+group the gate judges each carried pull request that is still open again, so an approval dismissed or withdrawn after
+admission fails the group.
 
 `Gate: review findings dispositioned` applies at every size and counts findings on every head. Each inline
 thread a review bot starts needs a reply from a `User`: the pull request's author or a user with write access.
@@ -975,19 +992,24 @@ scheduled run reads the new value without a pull request.
 
 # Code owners review dependency, CI config and agent instruction changes
 
-`.github/CODEOWNERS` owns three scopes:
+`.github/CODEOWNERS` owns four scopes:
 
 - **Dependency and build config**, owned by `@DouweM`, `@adtyavrdhn`, `@mpfaffenberger` and
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
 - **Everything under `.github/`**, owned by `@dsfaccini` only: workflows, actions, scripts and the
-  rest of the directory, with two exceptions. `@DouweM` and `@adtyavrdhn` also own `CODEOWNERS`
-  itself, so the lead maintainers see every ownership change. `api-compatibility-waivers/` has no
+  rest of the directory, with three exceptions. `@DouweM` and `@adtyavrdhn` also own `CODEOWNERS`
+  itself, so the lead maintainers see every ownership change. `scripts/compliance_lock.py` is
+  another: its owners are listed below. `api-compatibility-waivers/` has no
   owner, so a PR that adds a waiver requests no review for it.
 - **Agent instructions and config**, owned by `@dsfaccini`: every `CLAUDE.md` and `AGENTS.md`,
   everything under an `agent_docs/` directory at any depth, and everything under the root
   `.agents/`, `.claude/`, `.gemini/` and `.macroscope/`. The skills a package ships in its own
   `.agents/` directory stay outside this scope. These lines follow the other scopes, so every such
   file requests `@dsfaccini`.
+- **The compliance-locked files** that `.github/scripts/compliance_lock.py` lists, owned by all four maintainers;
+  `Gate: compliance lock` gates them. Their lines come after the agent-instruction lines and before
+  `/.github/CODEOWNERS`, because the last matching pattern wins: `/.github/scripts/compliance_lock.py` has to
+  follow `/.github/` to get these owners.
 
 Code areas, such as the durable runtime and its harness engines, are not listed here. Ownership
 of code areas is moving to per-area review, where each area a PR touches gets an `area-review:<id>`

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import compliance_lock
 import pr_gates
 import publish_douwebot_review
 import pytest
@@ -31,6 +32,7 @@ GATE_LIST = json.dumps(
     [
         'Gate: clean douwebot approval',
         'Gate: .github changes by a maintainer',
+        'Gate: compliance lock',
         'Gate: review findings dispositioned',
         'Gate: dependency cooldown exemption approved',
     ],
@@ -734,6 +736,11 @@ class ReviewGitHub:
     statuses: list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]] = field(
         default_factory=list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]]
     )
+    events: list[review_gates.IssueEvent] = field(default_factory=list[review_gates.IssueEvent])
+    pushed: datetime | None = datetime(2026, 10, 26, tzinfo=UTC)
+    """When the default activity log's only push, the one that created the branch at the head, happened."""
+    permissions: dict[str, str] = field(default_factory=dict[str, str])
+    """The permission of each user other than the author."""
     # The other open PRs at the head.
     shared: list[int] = field(default_factory=list[int])
     # `None`: the queue cannot be read.
@@ -788,6 +795,9 @@ class ReviewGitHub:
     def changed_files(self) -> list[ChangedFile]:
         return self.files.copy()
 
+    def issue_events(self) -> list[review_gates.IssueEvent]:
+        return self.events.copy()
+
     def pulls_sharing_head(self, pull: review_gates.ReviewPullRequest) -> list[int]:
         return self.shared.copy()
 
@@ -825,8 +835,10 @@ class ReviewGitHub:
     def head_pushes(self, repo: str, ref: str) -> list[review_gates.Push]:
         assert (repo, ref) == ('head/r', 'feature')
         if self.pushes is None:
+            if self.pushed is None:
+                return []
             author = review_gates.ReviewUser(id=5, login=self.author[0], type=self.author[1])
-            return [push(review_gates.NO_COMMIT, self.head, author)]
+            return [push(review_gates.NO_COMMIT, self.head, author, self.pushed)]
         return self.pushes.copy()
 
     def protected_files(self, sha: str) -> dict[str, str]:
@@ -841,6 +853,8 @@ class ReviewGitHub:
     def permission(self, login: str) -> str:
         if login == self.author[0]:
             return self.author_permission
+        if login in self.permissions:
+            return self.permissions[login]
         return 'write' if login in self.writers else 'read'
 
     def status(
@@ -875,7 +889,7 @@ def test_review_bar_by_size(size: review_gates.Size):
     github = ReviewGitHub(size_label=size, current_reviews=[])
     result = verdicts(github)
     assert bool(result['douwebot'].failures) is (size != 'size: S')
-    assert set(result) == {'douwebot', 'github-dir', 'dispositions', 'cooldown'}
+    assert set(result) == {'douwebot', 'github-dir', 'compliance', 'dispositions', 'cooldown'}
     github.current_reviews = [review()]
     assert all(not item.failures for item in verdicts(github).values())
 
@@ -1147,18 +1161,16 @@ def test_reevaluation_replaces_a_failure_with_success_on_the_live_head():
     assert github.statuses == [
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'success'),
+        (HEAD, 'compliance', 'success'),
         (HEAD, 'dispositions', 'success'),
         (HEAD, 'cooldown', 'success'),
     ]
     github.current_reviews = [review()]
     assert review_gates.reconcile_reviews(github, ENV) == 0
-    assert github.statuses == [
-        (HEAD, 'douwebot', 'failure'),
-        (HEAD, 'github-dir', 'success'),
-        (HEAD, 'dispositions', 'success'),
-        (HEAD, 'cooldown', 'success'),
+    assert github.statuses[5:] == [
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
+        (HEAD, 'compliance', 'success'),
         (HEAD, 'dispositions', 'success'),
         (HEAD, 'cooldown', 'success'),
     ]
@@ -1174,6 +1186,7 @@ def test_a_failed_disposition_lookup_leaves_the_douwebot_status_its_own():
     assert github.statuses == [
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
+        (HEAD, 'compliance', 'success'),
         (HEAD, 'dispositions', 'failure'),
         (HEAD, 'cooldown', 'success'),
     ]
@@ -1193,6 +1206,7 @@ def test_errors_and_changing_snapshots_fail_closed(error: Exception):
     assert github.statuses == [
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
+        (HEAD, 'compliance', 'failure'),
         (HEAD, 'dispositions', 'failure'),
         (HEAD, 'cooldown', 'failure'),
     ]
@@ -1207,6 +1221,7 @@ def test_errors_and_changing_snapshots_fail_closed(error: Exception):
     assert moving.statuses == [
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
+        (HEAD, 'compliance', 'failure'),
         (HEAD, 'dispositions', 'failure'),
         (HEAD, 'cooldown', 'failure'),
     ]
@@ -1306,6 +1321,7 @@ def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries(
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github) == {
         'douwebot': 'success',
+        'compliance': 'success',
         'dispositions': 'success',
         'github-dir': 'success',
         'cooldown': 'success',
@@ -1336,6 +1352,7 @@ def test_merge_group_fails_the_github_dir_gate_for_a_carried_pull_request_that_f
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github) == {
         'douwebot': 'success',
+        'compliance': 'success',
         'dispositions': 'success',
         'github-dir': 'failure',
         'cooldown': 'success',
@@ -1391,10 +1408,11 @@ def test_merge_group_that_main_already_holds_reports_success_without_evaluation(
     assert github.statuses == [
         (GROUP, 'douwebot', 'success'),
         (GROUP, 'github-dir', 'success'),
+        (GROUP, 'compliance', 'success'),
         (GROUP, 'dispositions', 'success'),
         (GROUP, 'cooldown', 'success'),
     ]
-    assert descriptions == ['Already in `main`; merge-group evaluation skipped.'] * 4
+    assert descriptions == ['Already in `main`; merge-group evaluation skipped.'] * 5
 
 
 def test_merge_group_fails_closed_when_the_comparison_cannot_be_read():
@@ -1403,6 +1421,7 @@ def test_merge_group_fails_closed_when_the_comparison_cannot_be_read():
     # Nothing was read, so no judged gate reports a pass.
     assert merge_group_statuses(github) == {
         'douwebot': 'failure',
+        'compliance': 'failure',
         'dispositions': 'failure',
         'github-dir': 'failure',
         'cooldown': 'failure',
@@ -1508,6 +1527,7 @@ def test_a_failed_disposition_lookup_in_a_merge_group_fails_only_the_disposition
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
     assert merge_group_statuses(github) == {
         'douwebot': 'success',
+        'compliance': 'success',
         'dispositions': 'failure',
         'github-dir': 'success',
         'cooldown': 'success',
@@ -1531,6 +1551,7 @@ def test_a_review_landing_while_the_merge_group_reads_is_judged_before_the_group
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github) == {
         'douwebot': 'failure',
+        'compliance': 'success',
         'dispositions': 'success',
         'github-dir': 'success',
         'cooldown': 'success',
@@ -1551,6 +1572,7 @@ def test_a_merge_group_whose_pull_request_keeps_changing_fails_closed(monkeypatc
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
     assert merge_group_statuses(github) == {
         'douwebot': 'failure',
+        'compliance': 'failure',
         'dispositions': 'failure',
         'github-dir': 'failure',
         'cooldown': 'failure',
@@ -1567,6 +1589,7 @@ def test_merge_group_fails_the_dispositions_gate_for_a_carried_pull_request_with
     statuses = carried_statuses(queued_pull(comments=[finding()]))
     assert statuses == {
         'douwebot': 'success',
+        'compliance': 'success',
         'dispositions': 'failure',
         'github-dir': 'success',
         'cooldown': 'success',
@@ -1577,6 +1600,7 @@ def test_merge_group_fails_the_douwebot_gate_for_a_carried_pull_request_without_
     statuses = carried_statuses(queued_pull(current_reviews=[]))
     assert statuses == {
         'douwebot': 'failure',
+        'compliance': 'success',
         'dispositions': 'success',
         'github-dir': 'success',
         'cooldown': 'success',
@@ -1589,6 +1613,7 @@ def test_merge_group_passes_the_review_gates_for_a_clean_carried_pull_request():
     )
     assert statuses == {
         'douwebot': 'success',
+        'compliance': 'success',
         'dispositions': 'success',
         'github-dir': 'success',
         'cooldown': 'success',
@@ -2245,6 +2270,7 @@ def test_merge_group_fails_closed(github: ReviewGitHub):
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
     assert merge_group_statuses(github) == {
         'douwebot': 'failure',
+        'compliance': 'failure',
         'dispositions': 'failure',
         'github-dir': 'failure',
         'cooldown': 'failure',
@@ -2314,6 +2340,7 @@ def test_every_gate_fails_on_a_head_that_several_open_prs_share(opened: str):
     assert github.statuses == [
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
+        (HEAD, 'compliance', 'failure'),
         (HEAD, 'dispositions', 'failure'),
         (HEAD, 'cooldown', 'failure'),
     ]
@@ -3208,6 +3235,230 @@ def test_gate_uses_shared_calculator_with_base_attributes(
         assert review_gates.ReviewGhCli('o/r', 7, 'status-token').size(pull) == 'size: M'
 
 
+LOCKED = ChangedFile(filename='tests/models/test_claude_agent_compliance.py')
+# The default head push of the fake `ReviewGitHub`, before the reviews `review()` makes.
+COMPLIANCE_PUSHED_AT = datetime(2026, 10, 26, tzinfo=UTC)
+
+
+def approval(
+    at: datetime | None = COMPLIANCE_PUSHED_AT + timedelta(minutes=5),
+    user: review_gates.ReviewUser = MAINTAINER,
+    head: str = HEAD,
+    state: str = 'APPROVED',
+) -> review_gates.Review:
+    return review_gates.Review.model_validate(
+        {'id': 30, 'user': user, 'state': state, 'commit_id': head, 'body': '', 'submitted_at': at}
+    )
+
+
+def compliance(github: ReviewGitHub) -> pr_gates.Verdict:
+    return verdicts(github)['compliance']
+
+
+def locked_pr(*approvals: review_gates.Review, **kwargs: object) -> ReviewGitHub:
+    github = ReviewGitHub(files=[LOCKED], current_reviews=[review(), *approvals])
+    for name, value in kwargs.items():
+        setattr(github, name, value)
+    return github
+
+
+NEEDS_APPROVAL = (
+    'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
+    'a maintainer other than its author approves this head in a review.'
+)
+
+
+def test_a_pr_that_changes_no_locked_file_passes_the_compliance_lock():
+    assert compliance(ReviewGitHub()) == pr_gates.Verdict(summary=['No compliance-locked file changed.'])
+
+
+@pytest.mark.parametrize(
+    'file',
+    [
+        LOCKED,
+        ChangedFile(filename='.github/scripts/compliance_lock.py'),
+        ChangedFile(
+            filename='tests/models/test_other.py', previous_filename='tests/models/test_claude_agent_compliance.py'
+        ),
+    ],
+)
+def test_changing_a_locked_file_needs_an_approving_review(file: ChangedFile):
+    """An edit, a deletion, a rename out of the list and a change to the list itself are all locked."""
+    failures = compliance(ReviewGitHub(files=[file]))
+    assert failures.failures == [
+        f'Changes compliance-locked {file.previous_filename or file.filename}: '
+        'a maintainer other than its author approves this head in a review.'
+    ]
+
+
+def test_a_maintainers_approval_of_the_head_after_the_push_approves_it():
+    assert compliance(locked_pr(approval())) == pr_gates.Verdict(
+        summary=['@maintainer approved the compliance-locked changes on this head.']
+    )
+
+
+@pytest.mark.parametrize(
+    ('approvals', 'author_permission'),
+    [
+        pytest.param([], 'read', id='no review'),
+        pytest.param([approval(head=OLD_HEAD)], 'read', id='an approval of another commit'),
+        pytest.param([approval(state='COMMENTED')], 'read', id='a comment'),
+        pytest.param([approval(None)], 'read', id='an approval GitHub has no submission time for'),
+        pytest.param([approval(state='DISMISSED')], 'read', id='a dismissed approval'),
+        pytest.param([approval(user=STRANGER)], 'read', id='no write access'),
+        pytest.param([approval(user=BOT)], 'read', id='an app'),
+        pytest.param([approval(user=CONTRIBUTOR)], 'write', id='the author'),
+    ],
+)
+def test_only_a_maintainers_approval_of_the_head_counts(approvals: list[review_gates.Review], author_permission: str):
+    github = locked_pr(*approvals, author_permission=author_permission)
+    assert compliance(github).failures == [NEEDS_APPROVAL]
+
+
+def test_a_maintainers_later_request_for_changes_withdraws_their_approval():
+    github = locked_pr(approval(), approval(COMPLIANCE_PUSHED_AT + timedelta(minutes=10), state='CHANGES_REQUESTED'))
+    assert compliance(github).failures == [NEEDS_APPROVAL]
+
+
+def test_dismissing_a_maintainers_latest_approval_withdraws_their_earlier_one():
+    github = locked_pr(approval(), approval(COMPLIANCE_PUSHED_AT + timedelta(minutes=10), state='DISMISSED'))
+    assert compliance(github).failures == [NEEDS_APPROVAL]
+
+
+@pytest.mark.parametrize(
+    ('at', 'events'),
+    [
+        pytest.param(COMPLIANCE_PUSHED_AT - timedelta(minutes=5), [], id='approved before the push'),
+        pytest.param(
+            COMPLIANCE_PUSHED_AT + timedelta(minutes=5),
+            [
+                review_gates.IssueEvent(
+                    event='head_ref_force_pushed', created_at=COMPLIANCE_PUSHED_AT + timedelta(minutes=10)
+                )
+            ],
+            id='a force push after the approval',
+        ),
+    ],
+)
+def test_an_approval_from_before_the_head_doesnt_count(at: datetime, events: list[review_gates.IssueEvent]):
+    """GitHub can move an earlier review's `commit_id` to the head on a push, so the approval must postdate the head."""
+    failures = compliance(locked_pr(approval(at), events=events)).failures
+    assert failures == [
+        'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
+        "its approval predates the head's last push; a maintainer approves the head again."
+    ]
+
+
+def test_a_head_the_activity_log_shows_no_push_of_fails_closed():
+    failures = compliance(locked_pr(approval(), pushed=None)).failures
+    assert failures == [
+        'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
+        "the repository activity log shows no push of this PR's head."
+    ]
+
+
+def test_an_approval_from_before_the_branch_returned_to_the_head_doesnt_count():
+    """The newest push of the head dates it, so leaving the head and fast-forwarding back needs a new approval."""
+    maintainer = review_gates.ReviewUser(id=5, login='contributor', type='User')
+    pushes = [
+        push(OLD_HEAD, HEAD, maintainer, COMPLIANCE_PUSHED_AT + timedelta(minutes=10)),
+        push(HEAD, OLD_HEAD, maintainer, COMPLIANCE_PUSHED_AT + timedelta(minutes=8)),
+        push(review_gates.NO_COMMIT, HEAD, maintainer, COMPLIANCE_PUSHED_AT),
+    ]
+    failures = compliance(locked_pr(approval(), pushes=pushes)).failures
+    assert failures == [
+        'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
+        "its approval predates the head's last push; a maintainer approves the head again."
+    ]
+
+
+def locked_carried_pull(*approvals: review_gates.Review) -> ReviewGitHub:
+    return queued_pull(
+        author=(CONTRIBUTOR.login, 'User'),
+        author_permission='read',
+        files=[LOCKED.filename],
+        current_reviews=[review(), *approvals],
+    )
+
+
+def test_merge_group_passes_the_compliance_lock_for_a_carried_pull_request_a_maintainer_approved():
+    assert carried_statuses(locked_carried_pull(approval())) == {
+        'douwebot': 'success',
+        'compliance': 'success',
+        'dispositions': 'success',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
+
+
+def test_merge_group_fails_the_compliance_lock_for_a_carried_pull_request_whose_approval_was_dismissed():
+    """The admission status can predate the dismissal, so the merge group judges the approval live."""
+    dismissed = approval(COMPLIANCE_PUSHED_AT + timedelta(minutes=10), state='DISMISSED')
+    assert carried_statuses(locked_carried_pull(approval(), dismissed)) == {
+        'douwebot': 'success',
+        'compliance': 'failure',
+        'dispositions': 'success',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
+
+
+def test_merge_group_judges_the_compliance_lock_on_the_files_of_a_head_pushed_while_it_reads(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A push during the reads can add a locked file, so the files are read again for the new head."""
+    carried = queued_pull()
+    new_head = 'c' * 40
+    reads = 0
+    read_reviews = carried.reviews
+
+    def reviews() -> list[review_gates.Review]:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            carried.head = new_head
+            carried.files = [LOCKED]
+            carried.trees[new_head] = {}
+        return read_reviews()
+
+    monkeypatch.setattr(carried, 'reviews', reviews)
+    github = merge_group_with(carried)
+    review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP})
+    assert merge_group_statuses(github)['compliance'] == 'failure'
+
+
+def test_the_lock_covers_the_compliance_tests_and_itself():
+    assert compliance_lock.LOCKED_PATHS == {
+        'tests/models/test_claude_agent_compliance.py',
+        'tests/models/claude_code_fake.py',
+        '.github/scripts/compliance_lock.py',
+    }
+    owners = (Path(__file__).parents[1] / 'CODEOWNERS').read_text()
+    for path in compliance_lock.LOCKED_PATHS:
+        assert f'/{path} ' in owners, path
+    for path in compliance_lock.LOCKED_PATHS:
+        assert (Path(__file__).parents[2] / path).is_file(), path
+
+
+def test_the_gh_client_reads_the_prs_history(monkeypatch: pytest.MonkeyPatch):
+    responses = {
+        'repos/o/r/issues/7/events?per_page=100': [
+            [
+                {'event': 'labeled', 'actor': None, 'created_at': '2026-11-26T12:00:00Z', 'label': {'name': 'x'}},
+                {'event': 'head_ref_force_pushed', 'actor': None, 'created_at': '2026-11-26T12:01:00Z'},
+            ]
+        ],
+    }
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert args[:4] == ['gh', 'api', '--paginate', '--slurp']
+        return subprocess.CompletedProcess(args, 0, json.dumps(responses[args[-1]]), '')
+
+    monkeypatch.setattr(pr_gates.subprocess, 'run', fake_run)
+    client = review_gates.ReviewGhCli('o/r', 7, 'status-token')
+    assert [event.event for event in client.issue_events()] == ['labeled', 'head_ref_force_pushed']
+
+
 PYPROJECT = 'pyproject.toml'
 EARLIER = '2026-12-02T00:00:00Z'
 LATER = '2026-12-09T00:00:00Z'
@@ -4091,6 +4342,7 @@ def test_a_file_the_cooldown_gate_cannot_read_fails_only_its_own_status() -> Non
     assert {gate: state for _, gate, state in github.statuses} == {
         'douwebot': 'success',
         'github-dir': 'success',
+        'compliance': 'success',
         'dispositions': 'success',
         'cooldown': 'failure',
     }
@@ -4146,6 +4398,7 @@ def test_a_cooldown_file_that_is_not_utf8_fails_only_the_cooldown_status() -> No
     assert {gate: state for _, gate, state in github.statuses} == {
         'douwebot': 'success',
         'github-dir': 'success',
+        'compliance': 'success',
         'dispositions': 'success',
         'cooldown': 'failure',
     }

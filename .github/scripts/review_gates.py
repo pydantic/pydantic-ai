@@ -1,4 +1,4 @@
-"""Publish the review statuses and the `.github/` change gate from trusted default-branch code."""
+"""Publish the review statuses, and the `.github/` and compliance-lock gates, from trusted default-branch code."""
 
 from __future__ import annotations
 
@@ -17,10 +17,12 @@ import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, Protocol
 from urllib.parse import quote, urlencode
 
+import compliance_lock as compliance_lock_module
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
 from publish_douwebot_review import (
     APPROVAL_BODY,
@@ -32,12 +34,13 @@ from publish_douwebot_review import (
 from publish_pr_review_checks import MARKER as PR_REVIEW_CHECKS_MARKER
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-ReviewGate = Literal['douwebot', 'github-dir', 'dispositions', 'cooldown']
+ReviewGate = Literal['douwebot', 'github-dir', 'compliance', 'dispositions', 'cooldown']
 Size = Literal['size: S', 'size: M', 'size: L', 'size: XL']
 CommitStatus = Literal['pending', 'success', 'failure']
 REVIEW_CONTEXTS: dict[ReviewGate, str] = {
     'douwebot': 'Gate: clean douwebot approval',
     'github-dir': 'Gate: .github changes by a maintainer',
+    'compliance': 'Gate: compliance lock',
     'dispositions': 'Gate: review findings dispositioned',
     'cooldown': 'Gate: dependency cooldown exemption approved',
 }
@@ -324,6 +327,13 @@ class _SizeResult(BaseModel):
     score: int
 
 
+class IssueEvent(BaseModel):
+    """An event in a pull request's history, such as a force push, with when GitHub recorded it."""
+
+    event: str
+    created_at: datetime
+
+
 class ReviewGitHub(Protocol):
     """The metadata needed by the review gates."""
 
@@ -337,6 +347,7 @@ class ReviewGitHub(Protocol):
     def file_text(self, path: str, ref: str) -> str | None: ...
     def is_symlink(self, path: str, ref: str) -> bool: ...
     def permission(self, login: str) -> str: ...
+    def issue_events(self) -> list[IssueEvent]: ...
     def size(self, pull: ReviewPullRequest) -> Size: ...
     def reviews(self) -> list[Review]: ...
     def review_comments(self) -> list[ReviewComment]: ...
@@ -364,6 +375,7 @@ def review_verdicts(
     return {
         'douwebot': douwebot_verdict(github, pull, reviews, comments, resolved),
         'github-dir': github_dir_change(github, pull, files),
+        'compliance': compliance_lock(github, pull, reviews, files),
     }
 
 
@@ -438,7 +450,7 @@ def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest, files: list
 def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool:
     """A person with write access, or an allowlisted bot."""
     return user is not None and (
-        user.login in GITHUB_DIR_BOTS or (user.type == 'User' and github.permission(user.login) in {'write', 'admin'})
+        user.login in GITHUB_DIR_BOTS or (user.type == 'User' and _has_write_access(github, user.login))
     )
 
 
@@ -1285,6 +1297,53 @@ def cooldown_exemption(
     )
 
 
+def compliance_lock(
+    github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review], files: list[ChangedFile] | None = None
+) -> Verdict:
+    """`Gate: compliance lock`, whose verdict is the locked `compliance_lock.verdict`: this only reads what it needs.
+
+    `files` is the pull request's changed files when the caller has already read them. A review GitHub hasn't recorded
+    as submitted can't approve or withdraw anything, so it isn't passed on.
+    """
+    decisions = sorted(
+        (r for r in reviews if r.state in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')), key=review_order
+    )
+    return compliance_lock_module.verdict(
+        changed_paths=[
+            path
+            for file in (github.changed_files() if files is None else files)
+            for path in (file.filename, file.previous_filename)
+            if path
+        ],
+        author=pull.user.login,
+        head_sha=pull.head.sha,
+        decisions=[
+            compliance_lock_module.Decision(
+                reviewer=review.user.login,
+                reviewer_type=review.user.type,
+                state=review.state,
+                commit_id=review.commit_id,
+                submitted_at=review.submitted_at,
+            )
+            for review in decisions
+            if review.submitted_at is not None
+        ],
+        is_maintainer=partial(_has_write_access, github),
+        head_pushes=lambda: [
+            push.timestamp
+            for push in github.head_pushes(pull.head.repo.full_name, pull.head.ref)
+            if push.after == pull.head.sha
+        ],
+        force_pushes=lambda: [
+            event.created_at for event in github.issue_events() if event.event == 'head_ref_force_pushed'
+        ],
+    )
+
+
+def _has_write_access(github: ReviewGitHub, login: str) -> bool:
+    return github.permission(login) in {'write', 'admin'}
+
+
 def _douwebot_body_failures(review: Review, marker: re.Match[str]) -> list[str]:
     """Why the body of marked douwebot review `review` isn't a clean one, if it isn't."""
     failures: list[str] = []
@@ -1618,16 +1677,16 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[CarriedPull]:
 
 def _live_review_verdicts(
     queued: ReviewGitHub, pull: ReviewPullRequest, number: int
-) -> tuple[Verdict, Verdict, Verdict, bool, ReviewPullRequest, list[ChangedFile]]:
-    """The `douwebot`, `dispositions` and cooldown verdicts for a queued pull request, from one consistent read of its reviews.
+) -> tuple[dict[ReviewGate, Verdict], bool, ReviewPullRequest, list[ChangedFile]]:
+    """The live review verdicts for a queued pull request, from one consistent read of its reviews.
 
-    Also returns the pull request and changed files they were judged on, so the `.github/` verdict can use the same
-    snapshot: a retarget during the reads changes both.
+    These are `douwebot`, `compliance`, `dispositions` and `cooldown`. Also returns the pull request and changed
+    files they were judged on, so the `.github/` verdict can use the same snapshot: a retarget or a new head during
+    the reads changes both.
     """
     for _ in range(3):
         files = queued.changed_files()
         reviews, comments, resolved = queued.reviews(), queued.review_comments(), queued.resolved_comment_ids()
-        approval = douwebot_verdict(queued, pull, reviews, comments, resolved)
         dispositioned, lookup_failed = _disposition_verdict(queued, pull, reviews, comments, resolved)
         cooldown, cooldown_failed = _cooldown_verdict(queued, pull, reviews, files)
         if pull.base.ref != QUEUE_BASE:
@@ -1635,6 +1694,12 @@ def _live_review_verdicts(
             cooldown = Verdict(
                 failures=[f'It targets `{pull.base.ref}`, not `{QUEUE_BASE}`, which the merge queue merges into.']
             )
+        verdicts: dict[ReviewGate, Verdict] = {
+            'douwebot': douwebot_verdict(queued, pull, reviews, comments, resolved),
+            'compliance': compliance_lock(queued, pull, reviews, files),
+            'dispositions': dispositioned,
+            'cooldown': cooldown,
+        }
         # As at admission, a review, finding or thread resolution that lands during the reads must not let the group
         # commit pass on an old snapshot: nothing re-judges the group commit afterwards.
         latest = queued.pull_request()
@@ -1644,7 +1709,7 @@ def _live_review_verdicts(
             and queued.review_comments() == comments
             and queued.resolved_comment_ids() == resolved
         ):
-            return approval, dispositioned, cooldown, lookup_failed or cooldown_failed, pull, files
+            return verdicts, lookup_failed or cooldown_failed, pull, files
         pull = latest
     raise GateError(f'#{number} changed repeatedly while evaluating its reviews; retry the gate.')
 
@@ -1653,14 +1718,17 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
     """Judge every pull request that the merge group commit carries.
 
     Each pull request is judged with the rules at admission: the `.github/` changes against the base branch the queue
-    merges into, and, for a pull request still open, the clean douwebot approval and the finding dispositions on its
-    current head, read live because a status from admission can be stale by now, and the cooldown exemptions against
-    the pull request's current base.
+    merges into, and, for a pull request still open, the clean douwebot approval, the compliance lock and the finding
+    dispositions on its current head, read live because a status from admission can be stale by now, and the
+    cooldown exemptions against the pull request's current base.
     """
     verdict = Verdict()
-    douwebot = Verdict()
-    dispositions = Verdict()
-    cooldown = Verdict()
+    reviewed: dict[ReviewGate, Verdict] = {
+        'douwebot': Verdict(),
+        'compliance': Verdict(),
+        'dispositions': Verdict(),
+        'cooldown': Verdict(),
+    }
     failed = False
     try:
         queue = github.merge_queue(QUEUE_BASE)
@@ -1688,17 +1756,11 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
             elif pull.state != 'open':
                 verdict.failures.append(f'#{number} is closed without merging.')
             else:
-                approval, dispositioned, cooldown_result, lookup_failed, pull, files = _live_review_verdicts(
-                    queued, pull, number
-                )
+                results, lookup_failed, pull, files = _live_review_verdicts(queued, pull, number)
                 failed = failed or lookup_failed
-                for gate_verdict, result in (
-                    (douwebot, approval),
-                    (dispositions, dispositioned),
-                    (cooldown, cooldown_result),
-                ):
-                    gate_verdict.summary += [f'#{number}: {line}' for line in result.summary]
-                    gate_verdict.failures += [f'#{number}: {line}' for line in result.failures]
+                for gate, result in results.items():
+                    reviewed[gate].summary += [f'#{number}: {line}' for line in result.summary]
+                    reviewed[gate].failures += [f'#{number}: {line}' for line in result.failures]
                 result = github_dir_change(queued, pull, files)
                 verdict.summary += [f'#{number}: {line}' for line in result.summary]
                 verdict.failures += [f'#{number}: {line}' for line in result.failures]
@@ -1731,20 +1793,9 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                             )
     except (GateError, ValidationError, OSError) as error:
         failed = True
-        for gate_verdict in (verdict, douwebot, dispositions, cooldown):
+        for gate_verdict in (verdict, *reviewed.values()):
             gate_verdict.failures.append(f'{type(error).__name__}: {error}')
-    publish_verdicts(
-        github,
-        group,
-        {
-            'github-dir': verdict,
-            'douwebot': douwebot,
-            'dispositions': dispositions,
-            'cooldown': cooldown,
-        },
-        env,
-        url,
-    )
+    publish_verdicts(github, group, {'github-dir': verdict, **reviewed}, env, url)
     return int(failed)
 
 
@@ -1820,6 +1871,7 @@ _SIZED_FILES = TypeAdapter(list[_SizedFile])
 _REVIEW_PAGES = TypeAdapter(list[list[Review]])
 _COMMENT_PAGES = TypeAdapter(list[list[ReviewComment]])
 _PUSH_PAGES = TypeAdapter(list[list[Push]])
+_ISSUE_EVENT_PAGES = TypeAdapter(list[list[IssueEvent]])
 _JOB_PAGES = TypeAdapter(list[_Jobs])
 _THREAD_PAGES = TypeAdapter(list[_ThreadsPage])
 # A douwebot finding always starts its own thread, so the first comment identifies it.
@@ -2059,6 +2111,13 @@ class ReviewGhCli(GhCli):
             print(f'No repository permission for @{login}: {error}')
             return 'none'
         return permission.permission
+
+    def issue_events(self) -> list[IssueEvent]:
+        """Read every event of the PR's history, force pushes included."""
+        pages = _ISSUE_EVENT_PAGES.validate_json(
+            self._api('--paginate', '--slurp', f'{self._issue}/events?per_page=100')
+        )
+        return [event for page in pages for event in page]
 
     def size(self, pull: ReviewPullRequest) -> Size:
         """Use the same Git-attribute-aware calculation as PR Bots."""
