@@ -740,7 +740,8 @@ _DOUBLEWORD_BODY_KEYS = ('reasoning_effort', 'thinking', 'thinking_token_budget'
         ('deepseek-ai/DeepSeek-V4.1-Flash', 'high', {'reasoning_effort': 'high'}),
         ('deepseek-ai/DeepSeek-V4.1-Flash', 'xhigh', {'reasoning_effort': 'xhigh'}),
         ('deepseek-ai/DeepSeek-V4.1-Flash', 'max', {'reasoning_effort': 'max'}),
-        # R1 always reasons, so `thinking=False` sends its lowest accepted effort, not `'none'`.
+        # The family profile marks R1 as always reasoning, so `thinking=False` sends the lowest effort, not `'none'`.
+        # Doubleword doesn't list or serve R1: the row pins the profile's always-on flag, which no served model sets.
         ('deepseek-ai/DeepSeek-R1', False, {'reasoning_effort': 'minimal'}),
         # Qwen and GLM have no thinking control in the family profiles, so nothing is sent.
         ('Qwen/Qwen3-30B-A3B', False, {}),
@@ -755,7 +756,9 @@ async def test_gateway_doubleword_thinking(
     thinking: ThinkingLevel | None,
     expected: dict[str, JsonValue],
 ):
-    """Unit (not VCR): the claim is the request body we build, and there is no Doubleword cassette.
+    """Unit (not VCR): the claim is the request body built for every model family, including ones that are not served.
+
+    `test_gateway_doubleword_thinking_live` records the served DeepSeek V4.1 Flash cases against the Gateway.
 
     A thinking model gets a top-level `reasoning_effort` (`'none'` for `thinking=False`, or `'minimal'` on
     always-on models) and none of the provider-specific fields Doubleword rejects; a model the family profile
@@ -767,6 +770,37 @@ async def test_gateway_doubleword_thinking(
     await Agent(OpenAIChatModel(model_name, provider=provider), model_settings=settings).run('hi')
     body = request_capture.body()
     assert {key: body[key] for key in _DOUBLEWORD_BODY_KEYS if key in body} == expected
+
+
+@pytest.mark.parametrize(
+    'thinking, expected_effort',
+    [pytest.param(False, 'none', id='disabled'), pytest.param('high', 'high', id='high')],
+)
+async def test_gateway_doubleword_thinking_live(
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+    gateway_api_key: str,
+    thinking: ThinkingLevel,
+    expected_effort: str,
+):
+    """Doubleword accepts the `reasoning_effort` the route sends, and `thinking=False` turns its reasoning off.
+
+    The request is recorded against the Gateway's `doubleword` route; the body is read off the wire, since the
+    cassette's default matchers ignore it.
+    """
+    provider = gateway_provider(
+        'doubleword',
+        api_key=gateway_api_key,
+        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
+        http_client=request_capture.client,
+    )
+    agent = Agent(OpenAIChatModel('deepseek-ai/DeepSeek-V4.1-Flash', provider=provider))
+    result = await agent.run('Say hi.', model_settings={'thinking': thinking})
+
+    body = request_capture.body()
+    assert {key: body[key] for key in _DOUBLEWORD_BODY_KEYS if key in body} == {'reasoning_effort': expected_effort}
+    if thinking is False:
+        assert result.usage.details['reasoning_tokens'] == 0
 
 
 def test_gateway_doubleword_profile_with_gateway_prefix():
