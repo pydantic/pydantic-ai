@@ -75,8 +75,8 @@ out uncompacted), when one of these asks, each with a `reason`:
 (the same object the agent was given; a wrapper of it serves too, a strategy held only inside a
 `FallbackCompaction`/`TieredCompaction` doesn't count, so name the chain): only it compacts, and with
 `fallback=True` the others after it. A scoped `CompactionThreshold` has no default `id`, so it sits
-next to an unscoped one. `Coder`'s 70% threshold is scoped to its own `ClearToolResults`, so a
-summarizer next to `Coder` compacts only at its own threshold.
+next to an unscoped one. Only `Coder`'s own `ClearToolResults` serves its 70% threshold. A summarizer
+next to `Coder` keeps its own threshold even when `ClearToolResults` declines.
 
 The strategies' old trigger fields (`max_messages`, `max_tokens`, `max_fraction`, `context_window`,
 `fallback_context_window`) raise a `TypeError` pointing at `CompactionThreshold`; only the sizing
@@ -173,10 +173,10 @@ can't be reached: the outermost chain then logs a warning and sets `compaction.t
 
 ### `ClearToolResults`
 
-`ClearToolResults(*, keep_pairs=3, placeholder='[tool result cleared]', exclude_tools=frozenset(), clear_tool_inputs=False, min_clear_tokens=None, tokenizer=None, tools=None, keep_turns=None)`:
+`ClearToolResults(*, keep_pairs=3, placeholder='[tool result cleared]', exclude_tools=frozenset(), clear_tool_inputs=False, min_clear_tokens=None, min_clear_fraction=None, tokenizer=None, tools=None, keep_turns=None)`:
 blanks old tool results, keeping the newest `keep_pairs`, and writes a `CompactionPart` note: "N earlier
 tool results were cleared to save context. Call the tool again if you need its result." It returns `None`
-when nothing is cleared or the clear is under `min_clear_tokens`, and never clears the request being answered. `keep_turns=N` replaces that count: it
+when nothing is cleared or the clear is under `min_clear_tokens` or `min_clear_fraction`, and never clears the request being answered. `keep_turns=N` replaces that count: it
 keeps the results of the last N completed user turns plus the current one, which is never cleared;
 `keep_turns=0` clears every earlier turn's. Only genuine user prompts start a turn, not pinned
 messages, receipts, other harness-added prompts, or a `ToolReturn`'s `content` sent with a tool
@@ -186,10 +186,17 @@ pairs (shared across the listed tools), so `tools=['retrieve'], keep_pairs=2` ke
 toward `keep_pairs`. Setting `tools` with `exclude_tools`, or a non-default `keep_pairs` with
 `keep_turns`, raises `UserError`. `placeholder` can be a function of the `ToolReturnPart` (e.g.
 `lambda part: part.model_response_str().partition('\n')[0]` keeps the first line, so ids survive).
-It runs when a result is cleared (again on a later request when `min_clear_tokens` drops a clear
-that reclaims too little), must be deterministic so the cache prefix stays stable, skips results
+It runs when a result is cleared (again on a later request when `min_clear_tokens` or
+`min_clear_fraction` drops a clear that reclaims too little), must be deterministic so the cache prefix stays stable, skips results
 whose `metadata` isn't `None` or a `dict`, and can't be set from an agent spec (strings only).
-`min_clear_tokens` skips clears too small to be worth a cache bust. Core `search_tools` /
+`min_clear_tokens` skips clears too small to be worth a cache bust. `min_clear_fraction=0.25` (which `Coder`
+sets) applies to every `'threshold'` request. If clearing would reclaim less than a quarter of the
+history's estimated tokens, `ClearToolResults` returns `None`. Another capability can then compact if
+it's in scope. At `Coder`'s own threshold alone, clearing waits until enough old results accumulate.
+Requests with other reasons ignore the fraction. Past
+90% of the model's known context window (as `CompactionThreshold` measures it) the fraction never applies
+and it clears whatever it can, so the history stays bounded; with a default `CompactionThreshold()` at
+85%, a small clear hands over between 85% and 90%. With an unknown window it applies at any size. Core `search_tools` /
 `load_capability` returns are never cleared.
 
 ### `DeduplicateFileReads`

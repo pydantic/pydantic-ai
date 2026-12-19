@@ -29,7 +29,7 @@ import pydantic_ai
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
-from pydantic_ai._context_size import mark_context_input_tokens
+from pydantic_ai._context_size import mark_context_input_tokens, mark_context_window
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -3285,6 +3285,103 @@ class TestClearToolResults:
         rc = _make_request_context(messages)
         result = await _handle(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[tool result cleared]']
+
+    @pytest.mark.parametrize('fraction', [0, 1, -0.5])
+    def test_validation_min_clear_fraction(self, fraction: float):
+        with pytest.raises(ValueError, match='`min_clear_fraction` must be greater than 0 and less than 1'):
+            ClearToolResults(min_clear_fraction=fraction)
+
+    async def test_threshold_clears_a_small_gain_without_min_clear_fraction(self):
+        """Without `min_clear_fraction`, a threshold's request clears whatever is outside the kept pairs."""
+        messages: list[ModelMessage] = [_user('x' * 4_000), *_pair('fn', 'tc1', 'tiny')]
+        result = await compacted(ClearToolResults(keep_pairs=0), messages, reason='threshold')
+        assert _return_contents(result) == ['[tool result cleared]']
+
+    @pytest.mark.parametrize(
+        ('reason', 'clears'),
+        [
+            pytest.param('threshold', False, id='threshold'),
+            pytest.param('manual', True, id='manual'),
+            pytest.param('context_overflow', True, id='context-overflow'),
+        ],
+    )
+    async def test_min_clear_fraction_leaves_a_small_threshold_clear_to_the_next_capability(
+        self, reason: str, clears: bool
+    ):
+        """Past a threshold, a clear that reclaims less than `min_clear_fraction` of the history declines.
+
+        Requests with another reason clear as before.
+        """
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        messages: list[ModelMessage] = [_user('x' * 4_000), *_pair('fn', 'tc1', 'tiny')]
+        result = await compacted(cap, messages, reason=reason)
+        assert _return_contents(result) == (['[tool result cleared]'] if clears else ['tiny'])
+
+    @pytest.mark.parametrize(
+        ('scope', 'fallback'),
+        [
+            pytest.param('self', False, id='scoped-without-fallback'),
+            pytest.param('self', True, id='scoped-with-fallback'),
+            pytest.param('wrapper', False, id='scoped-to-a-wrapper'),
+            pytest.param('self-and-other', False, id='also-scoped-to-another'),
+        ],
+    )
+    async def test_min_clear_fraction_declines_a_small_clear_regardless_of_scope(self, scope: str, fallback: bool):
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        scopes: dict[str, tuple[AbstractCapability[Any], ...]] = {
+            'self': (cap,),
+            'wrapper': (WrapperCapability(cap),),
+            'self-and-other': (cap, SlidingWindowCompaction()),
+        }
+        model = TestModel()
+        request = CompactionRequest(
+            reason='threshold',
+            messages=[_user('x' * 4_000), *_pair('fn', 'tc1', 'tiny')],
+            conversation_request=CompactionModelRequest(
+                model=model, settings=None, parameters=ModelRequestParameters()
+            ),
+            capabilities=scopes[scope],
+            fallback=fallback,
+        )
+        result = await cap.compact_history(RunContext[None](deps=None, model=model, usage=RunUsage()), request)
+        assert result is None
+
+    @pytest.mark.parametrize(
+        ('context_window', 'recorded_window', 'clears'),
+        [
+            pytest.param(None, None, False, id='unknown-window-declines'),
+            pytest.param(100_000, None, False, id='under-ceiling-declines'),
+            pytest.param(1_100, None, True, id='past-ceiling-clears'),
+            pytest.param(100_000, 1_100, True, id='past-recorded-ceiling-clears'),
+        ],
+    )
+    async def test_min_clear_fraction_stops_applying_near_the_window(
+        self, context_window: int | None, recorded_window: int | None, clears: bool
+    ):
+        """Past 90% of the serving model's window a small clear still clears: no later handler may be left in time.
+
+        A window a durable request recorded is read first, as `CompactionThreshold` reads it.
+        """
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        model = TestModel(profile=ModelProfile(context_window=context_window))
+        call, tool_return = _pair('fn', 'tc1', 'tiny')
+        assert isinstance(call, ModelResponse)
+        mark_context_window(call, model.model_name, recorded_window)
+        request = CompactionRequest(
+            reason='threshold',
+            messages=[_user('x' * 4_000), call, tool_return],
+            conversation_request=CompactionModelRequest(
+                model=model, settings=None, parameters=ModelRequestParameters()
+            ),
+        )
+        result = await cap.compact_history(RunContext[None](deps=None, model=model, usage=RunUsage()), request)
+        assert (result is not None) == clears
+
+    async def test_min_clear_fraction_clears_a_large_threshold_clear(self):
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        messages: list[ModelMessage] = [_user('x' * 1_000), *_pair('fn', 'tc1', 'y ' * 2_000)]
+        result = await compacted(cap, messages, reason='threshold')
+        assert _return_contents(result) == ['[tool result cleared]']
 
     async def test_no_tool_pairs_is_noop(self):
         cap = ClearToolResults(keep_pairs=0)

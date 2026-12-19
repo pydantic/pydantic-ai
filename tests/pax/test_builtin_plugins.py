@@ -643,9 +643,11 @@ class _RecordCompactions(AbstractCapability[None]):
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The chain is listed before `coder`, whose `ClearToolResults` answers whenever it has old tool results to clear.
+    """The summarizer runs in a tool loop, and `coder`'s small clears don't rewrite the cache before it.
 
     The first handler to answer a compaction request wins, so with `coder` first the summarizer never ran in a tool loop.
+    Between `coder`'s 70% and the chain's threshold, clearing one result at a time frees less than a quarter of the
+    history, so `ClearToolResults` declines and nothing compacts until the summarizer's threshold.
     """
     usage = [10_000] * 8 + [72_000, 78_000, 84_000, 88_000, 92_000, 96_000, 97_000, 98_000]
     requests = 0
@@ -681,4 +683,4 @@ async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, mon
         ],
     )
     assert 'summarizing' in recorded.handlers
-    assert 'clear_tool_results' in recorded.handlers[: recorded.handlers.index('summarizing')]
+    assert 'clear_tool_results' not in recorded.handlers[: recorded.handlers.index('summarizing')]

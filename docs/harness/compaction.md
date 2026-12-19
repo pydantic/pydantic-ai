@@ -453,6 +453,12 @@ The function runs once per result, when it is cleared, and the history stores it
 
 Each clear also leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] right after the standing system prompt saying "N earlier tool results were cleared to save context. Call the tool again if you need its result.", so the model knows results are missing. A later clear takes the latest compaction part's place, keeping an earlier summary's text ahead of the note and adding up the counts. With nothing to clear, or less than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
 
+A history held at a [`CompactionThreshold`](../capabilities/compaction.md#compacting-past-a-size-threshold) crosses it again after a few requests, and each time only the results that just fell outside `keep_pairs` are left to clear: clearing them rewrites the prompt cache from the oldest of them on, for a few hundred tokens. `min_clear_fraction` applies to every `'threshold'` request. With `min_clear_fraction=0.25`, clearing must reclaim at least a quarter of the history's estimated tokens. Otherwise `ClearToolResults` declines. If another capability can serve the request, like a summarizer, it gets a turn. Requests with another reason, like a `/compact` command or a context overflow, ignore the fraction.
+
+Past 90% of the serving model's context window, as `CompactionThreshold` measures it, the fraction no longer applies: the next request may overflow, so `ClearToolResults` clears whatever it can. With an unknown window the fraction applies at any size.
+
+[`Coder`](coder.md) sets `min_clear_fraction=0.25`. Only its own `ClearToolResults` serves its 70% threshold, so a small clear waits until the old results add up to a quarter of the history or the history passes 90% of a known window. A summarizer next to `Coder` keeps its own threshold.
+
 ## `DeduplicateFileReads`: drop superseded reads
 
 When a file is read more than once, only the latest read keeps its content; earlier reads are blanked, keeping pairing. There is no default `file_key`, since identifying a file read is agent-specific and a wrong guess would drop live data. Pass a callable mapping a `ToolCallPart` to a stable key, or `None` for a call that is not a file read:
@@ -800,7 +806,7 @@ To tell the model on every request how much of the run's `UsageLimits` and spend
 
 ## Cache tradeoff
 
-Clearing, deduplicating, clamping, and summarizing rewrite message content, invalidating the provider's prompt cache from the edit onward, so the next request pays a cache write. `ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it. For `ClampOversizedMessages` the bust is unavoidable: the alternative is a failed request.
+Clearing, deduplicating, clamping, and summarizing rewrite message content, invalidating the provider's prompt cache from the edit onward, so the next request pays a cache write. `ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it, and `min_clear_fraction` leaves a threshold's clear that reclaims too small a share of the history to the next compaction capability. For `ClampOversizedMessages` the bust is unavoidable: the alternative is a failed request.
 
 `ResetCompaction` keeps the standing system prompt as it was, so the cached prefix stays valid through it, and rewrites what follows, which after a reset is short. Between resets the history only grows, so each request extends the previous one's prefix. Where `ClearToolResults` rewrites the prefix from the oldest result it clears on every clear, a reset rewrites it once, and the model reads back from the work log only what it still needs.
 

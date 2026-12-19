@@ -69,6 +69,7 @@ from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgents, TaskControl
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, wrapped_up_by
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._authority import untrusted
 from tests.harness._bundled_skills import shrink_bundled_skills_budget
 from tests.harness._strict_requests import PROVIDERS, capturing_model, strict_tools
@@ -1311,18 +1312,165 @@ async def test_coder_threshold_and_a_users_threshold_both_request(
     assert cleared_for == ['primary']
 
 
+_COMPACTS = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+
+
 @pytest.mark.parametrize(
-    ('ask', 'summarizes'),
+    ('users_threshold', 'summarizer', 'input_tokens', 'oldest_result', 'handler'),
     [
-        pytest.param(False, False, id='coders-threshold'),
-        pytest.param(True, True, id='model-requested'),
+        pytest.param(
+            'tokens', True, 60_000, 'found', 'summarizing', id='open-threshold-small-clear-hands-over', marks=_COMPACTS
+        ),
+        pytest.param(
+            'tokens',
+            True,
+            60_000,
+            'found ' * 10_000,
+            'clear_tool_results',
+            id='open-threshold-large-clear',
+            marks=_COMPACTS,
+        ),
+        pytest.param(None, False, 145_000, 'found', None, id='coders-own-threshold-alone-small-clear-skipped'),
+        pytest.param(
+            None,
+            False,
+            145_000,
+            'found ' * 10_000,
+            'clear_tool_results',
+            id='coders-own-threshold-alone-large-clear',
+            marks=_COMPACTS,
+        ),
+        pytest.param(
+            None,
+            False,
+            185_000,
+            'found',
+            'clear_tool_results',
+            id='coders-own-threshold-alone-past-ceiling',
+            marks=_COMPACTS,
+        ),
+        pytest.param(None, True, 145_000, 'found', None, id='coders-own-threshold-with-summarizer'),
+        pytest.param('default', True, 145_000, 'found', None, id='below-default-threshold'),
+        pytest.param(
+            'summarizers',
+            True,
+            145_000,
+            'found',
+            'summarizing',
+            id='coders-own-and-summarizers-own-small-clear-hands-over',
+            marks=_COMPACTS,
+        ),
+        pytest.param(
+            'summarizers',
+            True,
+            185_000,
+            'found',
+            'clear_tool_results',
+            id='coders-own-and-summarizers-own-past-ceiling',
+            marks=_COMPACTS,
+        ),
+        pytest.param('tokens', False, 60_000, 'found', None, id='open-threshold-alone-under-ceiling'),
+        pytest.param('tokens', False, 145_000, 'found', None, id='open-threshold-alone-merged-under-ceiling'),
+        pytest.param(
+            'tokens',
+            False,
+            185_000,
+            'found',
+            'clear_tool_results',
+            id='open-threshold-alone-past-ceiling',
+            marks=_COMPACTS,
+        ),
+        pytest.param(
+            'default', True, 175_000, 'found', 'summarizing', id='default-threshold-under-ceiling', marks=_COMPACTS
+        ),
+        pytest.param(
+            'default',
+            True,
+            185_000,
+            'found',
+            'clear_tool_results',
+            id='default-threshold-past-ceiling',
+            marks=_COMPACTS,
+        ),
+    ],
+)
+async def test_coder_clears_past_a_threshold_only_in_large_batches(
+    tmp_path: Path,
+    users_threshold: str | None,
+    summarizer: bool,
+    input_tokens: int,
+    oldest_result: str,
+    handler: str | None,
+) -> None:
+    """Past Coder's own threshold or one any capability may serve, its `ClearToolResults` clears only in large batches.
+
+    Coder waits until clearing frees a quarter of the history or the history passes 90% of the window.
+    A summarizer can serve an open request or one merged with its own, but not Coder's request alone.
+    """
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('Summary.')])
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(
+            isinstance(part, ToolReturnPart) and part.tool_call_id == 'now' for m in messages for part in m.parts
+        ):
+            # 60k is past the 50k threshold below and under Coder's own 70% of 200k; 145k is past Coder's own; 175k is
+            # past the default 85% threshold; 185k is past the 90% of the window past which a clear never declines.
+            return ModelResponse(
+                parts=[ToolCallPart('lookup', {}, tool_call_id='now')], usage=RequestUsage(input_tokens=input_tokens)
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    # The summarizer is listed after `Coder`, so it only runs where Coder's `ClearToolResults` declines.
+    summarizing = SummarizingCompaction[object](FunctionModel(summarize), keep_messages=1)
+    thresholds = {
+        None: [],
+        'tokens': [CompactionThreshold(tokens=50_000)],
+        'default': [CompactionThreshold()],
+        'summarizers': [CompactionThreshold(tokens=50_000, capability=summarizing)],
+    }
+    agent = Agent[object](
+        FunctionModel(respond, profile=ModelProfile(context_window=200_000)),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            *thresholds[users_threshold],
+            Coder[object](repo_context=False),
+            *([summarizing] if summarizer else []),
+        ],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    # An earlier turn whose oldest result is the only one outside the 3 newest once `lookup` returns.
+    earlier: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('earlier ' * 2_000)])]
+    for tool_call_id, content in [('a', oldest_result), ('b', 'found'), ('c', 'found')]:
+        earlier += [
+            ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=tool_call_id)]),
+            ModelRequest(parts=[ToolReturnPart('lookup', content, tool_call_id=tool_call_id)]),
+        ]
+    earlier.append(ModelResponse(parts=[TextPart('ok')]))
+    result = await agent.run('go', message_history=earlier)
+
+    assert result.output == 'done'
+    assert [record.handler for record in result.compactions] == ([handler] if handler else [])
+
+
+@pytest.mark.parametrize(
+    ('ask', 'input_tokens', 'summarizes'),
+    [
+        pytest.param(False, 135_000, False, id='under-coders-threshold'),
+        pytest.param(False, 145_000, False, id='coders-threshold-alone'),
+        pytest.param(True, 135_000, True, id='model-requested', marks=_COMPACTS),
     ],
 )
 async def test_coder_threshold_compacts_only_with_its_own_clear_tool_results(
-    tmp_path: Path, ask: bool, summarizes: bool
+    tmp_path: Path, ask: bool, input_tokens: int, summarizes: bool
 ) -> None:
-    """Coder's 70% threshold is for its bundled `ClearToolResults`: with nothing to clear, a summarizer next to it
-    isn't run. The model asking with `compact_context` is a request for any capability, so the summarizer serves it."""
+    """Coder's 70% threshold is for its bundled `ClearToolResults` alone. With nothing to clear, a summarizer
+    next to it runs only if the model asks with `compact_context`."""
     summaries: list[str] = []
 
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1332,8 +1480,8 @@ async def test_coder_threshold_compacts_only_with_its_own_clear_tool_results(
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
             tool = 'compact_context' if ask else 'lookup'
-            # Past 70% of the 200k Coder measures a model without a known window against.
-            return ModelResponse(parts=[ToolCallPart(tool, {})], usage=RequestUsage(input_tokens=145_000))
+            # 135k is under, and 145k past, 70% of the 200k Coder measures a model without a known window against.
+            return ModelResponse(parts=[ToolCallPart(tool, {})], usage=RequestUsage(input_tokens=input_tokens))
         return ModelResponse(parts=[TextPart('done')])
 
     agent = _coder_agent(

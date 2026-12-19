@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 
+from pydantic_ai._context_size import recorded_context_window
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolReturnPart
@@ -22,11 +23,21 @@ from pydantic_ai_harness.compaction._shared import (
     PartPosition,
     ToolPair,
     cleared_count,
+    estimate_context_tokens,
     estimate_token_count,
     iter_tool_pairs,
     rebuild_with_cleared,
     user_turn_starts,
 )
+
+_FRACTION_CEILING = 0.9
+"""Share of the serving model's context window past which `min_clear_fraction` no longer applies.
+
+Declining a threshold's request trusts a later capability to compact, but none may be left: a merged request can be
+open with nothing after `ClearToolResults`, and a summarizer can decline too. This close to the window the next
+request may overflow, and not every provider reports an overflow to compact on, so a clear here clears whatever it
+can. It's above `CompactionThreshold`'s default `0.85`, so past that threshold a small clear still hands over first.
+"""
 
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
@@ -57,7 +68,7 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
     Cache tradeoff: clearing rewrites message content, which invalidates the provider's
     prompt cache from the clear point onward (the next request pays a cache-write).  Use
     `min_clear_tokens` to skip clearing that reclaims too little to be worth busting the
-    cache.
+    cache, and `min_clear_fraction` to clear past a threshold only in large batches.
 
     Example:
         ```python
@@ -85,10 +96,10 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
     """Replacement content for a cleared tool result, or a function that builds it from the result.
 
     A function is called when the result is cleared, and its return value is stored as the result's
-    content; an already-cleared result is not passed to it again. With `min_clear_tokens`, it's called
-    before the reclaim is measured, so a clear that reclaims too little is dropped and the function
-    is called for the same results again on a later request. It must be deterministic:
-    the same result has to produce the same text on every run, or a history cleared again from its
+    content; an already-cleared result is not passed to it again. With `min_clear_tokens` or
+    `min_clear_fraction`, it's called before the reclaim is measured, so a clear that reclaims too
+    little is dropped and the function is called for the same results again on a later request.
+    It must be deterministic: the same result has to produce the same text on every run, or a history cleared again from its
     original (a resumed or replayed run) is sent with different content and the provider's prompt
     cache misses from that point on. A result whose `metadata` is something other than `None` or a
     `dict` is not cleared with a function, because the mark that records the clear can't be stored.
@@ -105,6 +116,23 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
     """Only clear if doing so reclaims at least this many estimated tokens.
 
     Protects the prompt cache from being invalidated for a trivial gain. `None` always clears.
+    """
+
+    min_clear_fraction: float | None = None
+    """For `'threshold'` requests: clear only to reclaim this share of the history.
+
+    The share is of the history's estimated tokens. A history held at a threshold, like `CompactionThreshold`'s,
+    crosses it again after a few requests, and each time only the results that just fell outside `keep_pairs` are
+    left to clear. Clearing those few invalidates the prompt cache from the oldest of them on for little gain, request
+    after request. With `0.25`, a clear must reclaim at least a quarter of the history or this capability declines.
+    If another capability can serve the request, like a summarizer, it gets a turn. If the threshold is scoped
+    to this capability alone, like `Coder`'s 70% threshold, nothing compacts until enough old results accumulate.
+    Requests with another reason, like a `/compact` command or a context overflow, ignore the fraction.
+
+    It never applies once the history is past 90% of the serving model's context window, as
+    `CompactionThreshold` measures both, since the next request may overflow before a later capability compacts:
+    there it clears whatever it can. When the model's window isn't known, it applies at any size. `None` always
+    clears.
     """
 
     tokenizer: Callable[[str], int] | None = None
@@ -145,11 +173,15 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
             raise ValueError('`keep_turns` must be non-negative.')
         if self.min_clear_tokens is not None and self.min_clear_tokens < 0:
             raise ValueError('min_clear_tokens must be non-negative.')
+        if self.min_clear_fraction is not None and not 0 < self.min_clear_fraction < 1:
+            raise ValueError('`min_clear_fraction` must be greater than 0 and less than 1.')
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         """Blank old tool results in place, with a note saying how many were cleared. A `focus` is ignored.
 
-        Returns `None` when there's nothing to clear, or it would reclaim less than `min_clear_tokens`.
+        Returns `None` when there's nothing to clear, or it would reclaim less than `min_clear_tokens`, or, for a
+        `'threshold'` request, less than `min_clear_fraction` of the history. The fraction stops applying past
+        90% of a known context window.
         """
         return await traced_compaction(
             ctx,
@@ -181,14 +213,37 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         clear_return_positions, clear_input_positions = self._positions(clearable, start)
         cleared = [*rebuild_with_cleared(older, clear_return_positions, clear_input_positions, self.placeholder), *kept]
         count = cleared_count(messages, cleared)
-        if not count:
+        if not count or self._reclaims_too_little(request, cleared):
             return None
-        if self.min_clear_tokens is not None:
-            reclaimed = estimate_token_count(messages, self.tokenizer) - estimate_token_count(cleared, self.tokenizer)
-            if reclaimed < self.min_clear_tokens:
-                return None
         compacted, part = with_cleared_note(cleared, count)
         return handler_result(self.strategy_id, request, compacted, part)
+
+    def _reclaims_too_little(self, request: CompactionRequest, cleared: list[ModelMessage]) -> bool:
+        """Whether *cleared* reclaims less than `min_clear_tokens`, or than `min_clear_fraction` where it applies."""
+        min_fraction = self.min_clear_fraction if request.reason == 'threshold' else None
+        if min_fraction is not None and self._near_window(request):
+            min_fraction = None
+        if self.min_clear_tokens is None and min_fraction is None:
+            return False
+        before = estimate_token_count(request.messages, self.tokenizer)
+        reclaimed = before - estimate_token_count(cleared, self.tokenizer)
+        if self.min_clear_tokens is not None and reclaimed < self.min_clear_tokens:
+            return True
+        return min_fraction is not None and reclaimed < before * min_fraction
+
+    def _near_window(self, request: CompactionRequest) -> bool:
+        """Whether the history is past `_FRACTION_CEILING` of the serving model's window, when that window is known."""
+        model = request.conversation_request.model
+        # The window and the size as `CompactionThreshold` reads them: a durable request's recorded window first.
+        window = recorded_context_window(request.messages, model.model_name)
+        if window is None:
+            window = model.context_window
+        if window is None:
+            return False
+        size = estimate_context_tokens(
+            request.messages, self.tokenizer, model_request_parameters=request.conversation_request.parameters
+        )
+        return size > window * _FRACTION_CEILING
 
     def _positions(self, pairs: list[ToolPair], start: int) -> tuple[set[PartPosition], set[PartPosition]]:
         """Where the results, and with `clear_tool_inputs` the calls, of *pairs* to clear are: after *start*."""
