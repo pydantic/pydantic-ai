@@ -39,6 +39,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
+from pydantic_ai.toolsets._mcp_bridge import fold_bridged_tools
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 
 try:
@@ -61,12 +62,12 @@ from pydantic_ai_harness._code_tools import (
     BLOCKED_CALL_REFUSAL,
     NestedCallOutcome,
     RunEndingError,
-    can_be_sandboxed,
     contains_multimodal,
     from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
+    sandboxable,
     sanitize_tool_name,
     schema_arg_names,
     signatures_and_conflicts,
@@ -1533,9 +1534,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         revealed = set(names) - current
         owners: dict[str, str] = {}
         for name, tool in run_code.wrapped_tools.items():
-            if name in current or (
-                name in revealed and can_be_sandboxed(tool.tool_def) and await self._selects(ctx, tool.tool_def)
-            ):
+            if name in current or (name in revealed and sandboxable(tool) and await self._selects(ctx, tool.tool_def)):
                 owners.setdefault(sanitize_tool_name(name), name)
         return {name: function for function, name in owners.items() if name in revealed}
 
@@ -1576,11 +1575,12 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Return the `run_code` tool plus any native (non-sandboxed) tools."""
-        wrapped_tools = await self.wrapped.get_tools(ctx)
+        # A lowered MCP server's tools are placed as its bridge, so no server definition reaches `run_code`'s catalog.
+        wrapped_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx), folded_by=self)
 
         placements: dict[str, _Placement] = {}
         for name, tool in wrapped_tools.items():
-            placements[name] = await self._place_tool(ctx, tool.tool_def)
+            placements[name] = await self._place_tool(ctx, tool)
         searched_locally = _place_hidden_tools(placements, wrapped_tools) if self.dynamic_catalog else set[str]()
         sandboxed_tools, native_tools = _split_by_placement(placements, wrapped_tools, searched_locally)
 
@@ -1706,9 +1706,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             output_names[safe_name] = tool_def.name
         return output_names
 
-    async def _place_tool(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> _Placement:
+    async def _place_tool(self, ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]) -> _Placement:
         """Where `get_tools` puts one wrapped tool, before `_place_hidden_tools` settles the hidden ones."""
-        if not can_be_sandboxed(tool_def):
+        tool_def = tool.tool_def
+        if not sandboxable(tool):
             return 'native'
         if not ctx.is_tool_available(tool_def):
             # Use the run's public availability predicate so Tool Search and deferred

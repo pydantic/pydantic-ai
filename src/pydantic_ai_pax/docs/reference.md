@@ -101,7 +101,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
-| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.58, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
+| `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.81, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
 | `pax acp` | Serve Pax's coding agent to an editor or another Agent Client Protocol client on stdin and stdout; takes `-m`, `--request-limit`, `--database`, `-x`/`--plugin`, and `--stock`; see [Serving it over ACP](#serving-it-over-acp) |
 
 ### Settings
@@ -410,18 +410,34 @@ Which capabilities change their output for an untrusted folder depends on their 
 workspace authority. Today `repo_context` keeps the walk-up `AGENTS.md` files out of the
 instructions: it names the folder's own file there for the model to read with its file tools,
 sends the ones above it as the repository's data, and marks the ones it surfaces as the agent
-works in a subfolder. Agent Skills, your own skill
-folders included, stay out of the skill catalog: the model lists them with `list_skills` and
-reads one with `load_skill`, as tool output, and a skill's `/command` sends it after your command
-line as the repository's data. The read-only Review specialist keeps the authority
-for the directory it is sent to. Agent folders are not loaded while the folder is untrusted.
+works in a subfolder. Agent Skills from the folder stay out of the skill catalog: the model lists
+them with `list_skills` and reads one with `load_skill`, as tool output, and a skill's `/command` sends it
+after your command line as the repository's data.
+
+Your own files in your home folder stay yours, whatever folder you work in: your `~` skill folders
+(`skill_folders` entries starting with `~/`, `~/.agents/skills` and `~/.claude/skills` by default),
+your personal agent folders (`~/.agents/agents`, `~/.claude/agents`, `~/.codex/agents` for each
+`agent_folders` name, and any `agent_folders` entry starting with `~/`), your instruction files in
+your home folder (`~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
+Codex's `~/.codex/AGENTS.override.md`. Pax names exactly these in the `LocalWorkspace`'s
+`path_authority` at `'operator'`, so your home skills are in the catalog and your home instruction
+files are in the instructions. The folders between the repository and your home are not on that
+list: their instruction files are still the repository's. The same holds for `pax acp`, with the
+settings of the `coder` plugin it loaded (the stock defaults when it loaded none). In your home
+folder itself, an untrusted session therefore treats these files as yours too. A file of yours
+inside a `workspace.untrusted_paths` entry, a dependency folder or a git submodule (see below) gets
+no authority, as it would in a trusted folder. A `/workspace` conversation does not keep these files
+yours: its workspace is a copy of the folder, and takes only the folder's trust. The read-only
+Review specialist keeps the authority for the directory it is sent to. The folder's own agent folders are
+not loaded while it is untrusted; your personal ones are.
 
 Pax uses the session folder, not the sandbox workspace, to set the maximum authority
 for project MCP servers, even in a `/workspace` conversation. The same cap applies to
 `.mcp.json` and `.pax/mcp_servers.json` (including the `.clai` fallback) from the
 session folder up to the repository root. If you haven't
 trusted the session folder, the server's authority is `'none'`,
-even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more.
+even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more,
+and the model calls its tools through one bridge tool, with the server's tools as a catalog sent as data.
 See [How much a server is trusted](../PLUGINS.md#how-much-a-server-is-trusted).
 
 ### Code in a trusted folder that is not yours
@@ -917,8 +933,11 @@ list you save.
 Missing files are skipped, identical targets or contents load once, and `self`
 delegates carry the same global instructions with `repo_context`. While the
 `repo_context` plugin is loaded with `global_files` on, these files receive
-`'operator'` authority on Pax's local workspace even in untrusted folders
-(skipping any entry that resolves to the workspace or one of its ancestors). Set
+`'operator'` authority on Pax's local workspace even in untrusted folders. An entry gets
+none when it resolves to the workspace or one of its ancestors, or when it sits inside a
+`workspace.untrusted_paths` entry, a dependency folder or a git submodule. Outside your home
+folder, an entry inside or linking into the workspace, its repository root, or the folder
+you answered No for gets none either. Set
 `repo_context.global_file_paths` to `[]` or set `{"global_files": false}` on the
 `repo_context` plugin to turn them off. `pax acp` honors saved
 `repo_context.global_file_paths` and saved `repo_context` plugin opt-outs on
@@ -4254,10 +4273,11 @@ it to the disk, close every Pax, then run `sqlite3 sessions.db 'VACUUM'` in the 
 that holds it. `VACUUM` locks the database until it finishes, minutes for a large file,
 and can need free disk of up to twice the file's size.
 
-Step checkpoints saved before Pax 0.58 each hold their whole conversation. `pax sessions compact`
-stores those messages once, as newer checkpoints do, while sessions keep running; run `VACUUM`
-afterwards to shrink the file.
-Pax builds before 0.58 can't read the compacted checkpoints, so outside `full` the agent asks before
+Step checkpoints saved before Pax 0.58 each hold their whole conversation, and those saved before
+0.81 repeat the full instructions in every request. `pax sessions compact` stores those messages and
+instructions once, as newer checkpoints do, while sessions keep running; run `VACUUM` afterwards to
+shrink the file.
+Pax builds before 0.81 can't read the compacted checkpoints, so outside `full` the agent asks before
 running it from its shell.
 
 ### Forking a conversation: `/fork`
@@ -5780,7 +5800,10 @@ pool or group, with fallback through its members, sending that model's own saved
 `model_settings=` merges over those for that turn (over the session's settings on a plain
 turn). Native `agent.run` drives the loop through tools to completion. Successful turns retain
 `result.all_messages()`; cancelled turns retain the prompt and messages captured by Pydantic AI,
-including interrupted responses and tool results. Failed turns leave the previous history intact.
+including interrupted responses and tool results. A failed turn is retained the same way once the
+model has answered, so the next prompt does not re-run tools that already finished; one that
+fails before that leaves the previous history intact. Drop a retained turn that keeps failing with
+`session.replace_messages(...)`.
 External tool side effects may already have occurred. History is in memory
 only. Structured outputs are supported and displayed after completion.
 

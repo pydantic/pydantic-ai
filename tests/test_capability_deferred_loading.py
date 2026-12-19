@@ -6,6 +6,7 @@ Split out of `test_capabilities.py` per #7304.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable
@@ -38,6 +39,7 @@ from pydantic_ai.capabilities import (
     WrapModelRequestHandler,
     WrapperCapability,
 )
+from pydantic_ai.capabilities._deferred_capability_loader import LOWERED_CATALOG_ENTRIES_LINE
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     AgentNode,
@@ -4957,7 +4959,11 @@ async def test_a_group_lowered_with_authority_states_its_members_instructions_on
         for message in result.all_messages()
         for part in message.parts
         if isinstance(part, InstructionDeltaPart) and isinstance(part.source, CapabilitySource)
-    ] == [('a', authority, 'Note a.'), ('b', authority, 'Note b.')]
+    ] == [
+        *([('w', authority, 'w: d')] if defer_loading else []),
+        ('a', authority, 'Note a.'),
+        ('b', authority, 'Note b.'),
+    ]
 
 
 async def test_deferred_group_holds_back_a_user_member_instructions_until_loaded():
@@ -5194,6 +5200,121 @@ async def test_a_hook_loading_a_group_keeps_its_redactions_of_an_unrelated_alway
 
     assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
     assert 'ALWAYS-ON [redacted]' in seen[0]
+    assert 'secret' not in seen[0]
+    assert 'secret' not in repr(result.all_messages())
+
+
+@pytest.mark.parametrize('level', ['user', 'none'])
+async def test_lowered_catalog_text_is_data_not_operator_instructions(level: Literal['user', 'none']):
+    """A lowered deferred capability's id and description are stated as data at its authority, not in the catalog.
+
+    The catalog keeps its guidance on loading capabilities, and the step's catalog, which a provider's own tool search
+    reads, has no description for it. Not a VCR test: the claim is about the request a `FunctionModel` receives, which
+    a recorded provider response can't show.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert 'The following capabilities are deferred' in (info.instructions or '')
+        # With every entry lowered, the operator's catalog lists only the line that points at the entries stated as data.
+        assert f'until it is loaded:\n{LOWERED_CATALOG_ENTRIES_LINE}\n' in (info.instructions or '')
+        assert 'catalog_demo' not in (info.instructions or '')
+        assert 'Catalog marker' not in (info.instructions or '')
+        assert 'catalog_demo: Catalog marker' in repr(messages)
+        assert 'load_capability' in [tool.name for tool in info.function_tools]
+        assert info.model_request_parameters.deferred_capabilities == [
+            DeferredCapabilityEntry(id='catalog_demo'),
+            DeferredCapabilityEntry(id='catalog_bare'),
+        ]
+        return ModelResponse(parts=[TextPart('ok')])
+
+    plugin = Capability[object](id='catalog_demo', defer_loading=True, description='Catalog marker').with_authority(
+        level
+    )
+    # Without a description, the entry is the bare id.
+    bare = Capability[object](id='catalog_bare', defer_loading=True).with_authority(level)
+    result = await Agent(FunctionModel(respond), capabilities=[plugin, bare]).run('hi')
+
+    # Each entry is credited to its own capability.
+    assert [
+        (part.content, part.source)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ] == [
+        ('catalog_demo: Catalog marker', CapabilitySource(capability_id='catalog_demo', authority=level)),
+        ('catalog_bare', CapabilitySource(capability_id='catalog_bare', authority=level)),
+    ]
+
+
+async def test_lowered_catalog_entries_with_ids_that_map_to_the_same_safe_text_stay_distinct():
+    """Lowered ids that only differ in characters a block id can't hold, or past its length, each keep their entry.
+
+    So does an id spelled like another id's hashed block id. An entry keyed by a hash names no capability, since the
+    hash can't be turned back into the id. Not a VCR test: the claim is about the request a `FunctionModel` receives,
+    which a recorded provider response can't show.
+    """
+    hashed_lookalike = f'vendor_plugin-{hashlib.sha256(b"vendor plugin").hexdigest()[:12]}'
+    ids = ['vendor_plugin', 'vendor plugin', hashed_lookalike, 'v' * 70 + 'a', 'v' * 70 + 'b']
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    plugins = [
+        Capability[object](id=capability_id, defer_loading=True, description=f'Entry {i}.').with_authority('none')
+        for i, capability_id in enumerate(ids)
+    ]
+    result = await Agent(FunctionModel(respond), capabilities=plugins).run('hi')
+
+    for i, capability_id in enumerate(ids):
+        assert f'{capability_id}: Entry {i}.' in seen[0]
+    assert [
+        part.source.capability_id
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart) and isinstance(part.source, CapabilitySource)
+    ] == ['vendor_plugin', '', hashed_lookalike, '', '']
+
+
+async def test_a_hook_loading_a_group_keeps_its_redactions_of_a_lowered_catalog_entry():
+    """A hook that loads a deferred group and redacts a lowered deferred capability's catalog entry keeps the redaction.
+
+    The entry is stated as a block of data, which the group's load doesn't change, so it isn't resolved again.
+
+    Not a VCR test: the claim is about the request a `FunctionModel` receives, which a recorded provider response
+    can't show.
+    """
+
+    @dataclass
+    class GatedNote(AbstractCapability[object]):
+        authority = 'user'
+
+        def get_instructions(self) -> str:
+            return 'GATED-MEMBER-INSTRUCTION'
+
+    @dataclass
+    class LoadAndRedact(AbstractCapability[object]):
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.load_capability('notes')
+            for part in request_context.model_request_parameters.instruction_parts or []:
+                part.content = part.content.replace('secret', '[redacted]')
+            return request_context
+
+    seen: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(repr(messages) + repr(info.instructions))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    group = CombinedCapability[object]([GatedNote()], id='notes', description='Notes group.', defer_loading=True)
+    plugin = Capability[object](id='plugin', defer_loading=True, description='A secret plugin.').with_authority('user')
+    result = await Agent(FunctionModel(respond), capabilities=[group, plugin, LoadAndRedact()]).run('hi')
+
+    assert 'GATED-MEMBER-INSTRUCTION' in seen[0]
+    assert 'plugin: A [redacted] plugin.' in seen[0]
     assert 'secret' not in seen[0]
     assert 'secret' not in repr(result.all_messages())
 
