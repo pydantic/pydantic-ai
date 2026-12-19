@@ -379,6 +379,7 @@ def test_a_launch_imports_with_the_collector_off_and_stops_its_splash(
 
 
 def test_config_errors_name_the_setting_without_pydantic_details(tmp_path: Path, run_cli: CliRunner) -> None:
+    """Not a VCR test: settings and project-file errors are raised before any model request."""
     database = ['--database', str(tmp_path / 'config.db')]
     unknown = run_cli(*database, 'config', 'set', 'totally.unknown', 'abc')
     assert unknown.returncode == 2

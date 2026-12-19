@@ -120,6 +120,8 @@ async def test_provider_error_message(
 async def test_missing_api_key_points_at_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
 ) -> None:
+    """Not a VCR test: the provider raises for the missing key before any request is sent."""
+
     class NoKey(AbstractCapability[None]):
         async def before_model_request(
             self, ctx: RunContext[None], request_context: ModelRequestContext
@@ -155,6 +157,7 @@ def test_missing_key_advice_for_providers_without_core_hint_and_other_user_error
 ) -> None:
     # Groq, Mistral, DeepSeek and others raise a plain `UserError` in the same words, without core's test-model hint.
     # The errors come from the providers themselves, so a change to their wording fails here.
+    """Not a VCR test: the providers raise for the missing key when built, before any request."""
     for name in ('GROQ_API_KEY', 'PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY'):
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(UserError) as groq:
@@ -409,6 +412,7 @@ def test_group_message_redacts_a_rejected_header_value() -> None:
 
 
 def test_http_error_shortens_a_raw_text_body_but_keeps_a_parsed_one() -> None:
+    """Not a VCR test: it formats error objects built in the test, with no request."""
     page = '<html><body>' + '<div>Bad gateway</div>' * 500 + '</body></html>'
     rendered = error_message(ModelHTTPError(502, 'gpt-x', body=page))
     assert rendered.startswith('status_code: 502, model_name: gpt-x, body: <html><body><div>Bad gateway</div>')
