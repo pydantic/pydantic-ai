@@ -292,15 +292,16 @@ Under durable execution, override `durable_traits()` to return a `DurableTraits`
 
 | When | `on_activate` | `on_deactivate` |
 |---|---|---|
-| Always-on, or deferred and already loaded in the history the run resumes from | As the run's first step begins | At run end |
-| Deferred, loaded by the model | In the `load_capability` call, after its toolsets are entered | At run end |
-| Deferred, loaded from code | Where the request that carries the load is prepared | At run end |
+| Always-on, or deferred and already loaded in the history the run resumes from | As the run's first step begins | At run end, or earlier if unloaded |
+| Deferred, loaded by the model | In the `load_capability` call, after its toolsets are entered | When unloaded or at run end |
+| Deferred, loaded from code | Where the request that carries the load is prepared | When unloaded or at run end |
 | Run fails or is cancelled | | Shielded from enclosing AnyIO cancel scopes. Direct `asyncio.Task.cancel()` can interrupt cleanup and skip later hooks. |
 
+- `ctx.unload_capability()` ends the activation when the unload takes effect. `on_deactivate` runs then instead of at run end, and reloading calls `on_activate` again.
 - Toolsets are entered before `on_activate` and exited after `on_deactivate`; capabilities deactivate in reverse order of activation, before `after_run`, once the run's `ctx.in_flight` work that doesn't outlive it has stopped.
 - `on_activate` runs with the toolsets already entered, so a check meant to keep them from connecting belongs before the load, not in `on_activate`.
 - A raising `on_activate` fails a load by the model like a toolset that can't be entered (readable `load_capability` failure, capability stays unloaded, no `on_deactivate`); elsewhere (run start, a load from code) it's raised from that step's node, so `on_node_run_error` and `on_run_error` see it and can recover the run.
-- Every `on_deactivate` runs even if another raises; the failures are raised afterwards, as an `ExceptionGroup` if several. A cancelled run still raises its cancellation, not those failures.
+- Every `on_deactivate` runs even if another raises; the failures are raised afterwards, as an `ExceptionGroup` if several. An unload propagates cleanup errors from that step without repeating cleanup at run end. A cancelled run still raises its cancellation, not those failures.
 - Don't rely on `on_activate` running in the task `on_deactivate` runs in: in an agent run it never does (at run start it's the first step's node's task, for a load by the model the `load_capability` tool call's own task), so a `ContextVar`, task group or cancel scope it sets up doesn't last until `on_deactivate`. Start background work on `ctx.in_flight` and keep what `on_deactivate` needs on the capability instance.
 - Both run in workflow code on durable engines, with `before_run`'s I/O rules: I/O goes through `@durable_operation`s. Whether they fire is decided from message history, so a replay fires them at the same points. An engine that suspends a run by ending it (AWS Lambda, Absurd, pgtask) doesn't fire `on_deactivate` at the suspension, nor roll back a load it interrupts: it fires once, at the end of the resumed run, on the resumed run's own copies. So on an engine whose worker keeps running (Absurd, pgtask), what `on_activate` set up in memory before the suspension isn't released: don't hold process resources that need an explicit release there. Toolsets still exit at the suspension. A realtime session is a run and fires them too.
 - `Hooks` registers them as `hooks.on.activate` and `hooks.on.deactivate`.

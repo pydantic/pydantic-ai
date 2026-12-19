@@ -86,9 +86,10 @@ from .._cancel import (
     take_run_binding,
 )
 from .._capability_activation import activate_capabilities, deactivate_capabilities
+from .._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
-from .._deferred_capabilities import registered_loaded_capability_ids
+from .._deferred_capabilities import registered_loaded_capability_ids, without_client_loads_of_revoked
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -401,8 +402,10 @@ class _WrapRunHandoff:
         with set_current_run_context(self.run_ctx):
             # Carried into the caller's task with what `before_run` sets: which run's values that task holds.
             RUN_STEP_VALUES_VAR.set(self.step_values)
-            # A load from code in `before_run` takes effect on the run's first request.
-            with capability_load_window(self.run_ctx.pending_messages):
+            # A load from code in `before_run` takes effect on the run's first request. When that only continues a
+            # suspended response, an unload can't, as from that request's `before_model_request`.
+            continues_suspended = _ends_in_suspended_response(self.run_ctx.messages)
+            with capability_load_window(self.run_ctx.pending_messages, continues_suspended=continues_suspended):
                 await self.run_capability.before_run(self.run_ctx)
             current_ctx = contextvars.copy_context()
         # Capture context vars set by wrap_run/before_run so they can be propagated to the
@@ -493,6 +496,10 @@ class _WrapRunHandoff:
             elif not isinstance(wrap_exc, asyncio.CancelledError) and wrap_exc is not run_error:
                 # Reached when `wrap_run` raises its own error, e.g. one that translates the handler's.
                 run_error.__context__ = wrap_exc  # pragma: lax no cover
+
+
+def _ends_in_suspended_response(messages: Sequence[_messages.ModelMessage]) -> bool:
+    return bool(messages) and isinstance(messages[-1], _messages.ModelResponse) and messages[-1].state == 'suspended'
 
 
 def _step_context_values(wrap_context: ContextValues) -> list[tuple[ContextVar[Any], Any]]:
@@ -2303,6 +2310,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     spec_metadata=resolved.metadata if resolved is not None else None,
                 )
             )
+        # A client's history can't undo an application's revocation in the history the server holds.
+        message_history = without_client_loads_of_revoked(message_history)
         resolved_run_id = _agent_graph.resolve_run_id(run_id, message_history)
         state = _agent_graph.GraphAgentState(
             message_history=list(message_history) if message_history else [],
@@ -5000,6 +5009,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             model = infer_realtime_model(model)
 
         deps = self._get_deps(deps)
+        # A client's history can't undo an application's revocation in the history the server holds, as in `iter`, so
+        # the session's context, loaded capabilities and seed all start from the filtered history.
+        message_history = without_client_loads_of_revoked(message_history)
         # Resolved, not passed through: a session inherits the conversation it continues and mints a fresh
         # id otherwise, so telemetry and a later handoff line up with a classic run — and `'new'` means
         # "fork off this history" here too rather than becoming a literal id shared by every such session.
@@ -6364,6 +6376,10 @@ async def _process_realtime_seed(
     # as a standard run's is before its processors run.
     run_context.messages[:] = seeded_history
     processed = await run_capability.process_history(run_context, list(seeded_history))
+    # A revocation outlives whatever the processors dropped, as it does in a standard run.
+    processed = keep_revocations_after_processing(
+        seeded_history, processed, deferred_ids=deferred_capability_ids(run_context)
+    )
     run_context.messages[:] = processed
     return list(processed)
 

@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from typing_extensions import TypedDict, deprecated
 
 from pydantic_ai import _utils
+from pydantic_ai._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from pydantic_ai._enqueue import hold_added_messages, snapshot_messages
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
@@ -1733,12 +1734,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         returning stops being active at the step that drops it: this fires for it as that step is prepared, before the
         step's model request and before the capability's toolsets are exited, and not again when the run ends.
 
+        An explicit unload fires this hook when the unload takes effect, not when it is queued. Loading the
+        capability again calls `on_activate` again.
+
         It fires once per activation. It isn't called for a capability whose `on_activate` raised, or that was never
         activated.
 
         If it raises, the other capabilities deactivated at the same point still are, and the exception is raised once
-        all of them were: several are raised together in an `ExceptionGroup`. At a step that drops a capability, it's
-        raised from that step, so it ends the run as an error from any other hook would. When the run is cancelled, the
+        all of them were: several are raised together in an `ExceptionGroup`. If an explicit unload or a per-step drop
+        triggers the hook, the error propagates from that step. Cleanup isn't retried at run end. When the run is cancelled, the
         cancellation is what the run raises, not the exception from this hook.
 
         Like `on_activate`, this runs in workflow code in a durable run, so it runs again when the run replays, at the
@@ -1958,6 +1962,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         # Containers and wrappers only reach here for a capability that has its own `process_history`.
         previous = request_context.messages
         messages = await _process_history_held(self, ctx, list(previous))
+        # A revocation outlives whatever the processor dropped, as it outlives compaction.
+        messages = keep_revocations_after_processing(previous, messages, deferred_ids=deferred_capability_ids(ctx))
         request_context.messages = messages.copy()
         ctx.messages[:] = messages
         # A `before_model_request` may still append to history the deprecated way.

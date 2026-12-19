@@ -35,6 +35,7 @@ from ._cancel import current_run_clock
 from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
+from ._deferred_capabilities import CodeUnloadedCache
 from ._enqueue import (
     EnqueueContent,
     EnqueueGuard,
@@ -527,6 +528,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     recreated for each agent run and reconstructed identically on durable replay/recovery — not on
     the process-shared toolset instance, so whether a wrapper schedules its `get_tools` activity/step
     depends only on the run's own history and stays replay-deterministic.
+    """
+
+    _code_unloaded_cache: CodeUnloadedCache = field(default_factory=CodeUnloadedCache, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The capabilities unloaded from code in `messages`, folded once per history for the step this context belongs to
+    and the copies made from it; read through `context_code_unloaded_capability_ids`.
     """
 
     tool_manager: ToolManager[RunContextAgentDepsT] | None = None
@@ -1902,6 +1910,59 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
         # Inside a durable unit, the guarded context refuses it.
         return load_capability(capability, self._in_unit())
+
+    def unload_capability(
+        self, capability: str | AbstractCapability[RunContextAgentDepsT], *, reloadable: bool = True
+    ) -> bool:
+        """Unload a loaded [on-demand capability](../capabilities/on-demand.md#unloading-from-code) on the model request that follows.
+
+        The mirror of [`load_capability`][pydantic_ai.tools.RunContext.load_capability], callable from the same places.
+        The unload is recorded in message history as a
+        [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] naming the capability in `unloaded`,
+        preceded by an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] withdrawing the instructions
+        it stated, if any, and followed by a
+        [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] recording its tools as removed.
+        It takes effect on the model request that follows: the capability's instructions are withdrawn, the model is
+        told in a note that it was unloaded, its tools are refused with an error, and its model settings and hooks stop
+        applying. Its tools keep the definitions the model was last given, as its `prepare_tools` left them: the record
+        holds what that hook changed in them, internally and a hash to check them against. Nothing already in
+        history is edited, so the unload survives
+        [resuming the conversation](../capabilities/on-demand.md#resumable-across-runs) and the cached prefix stays
+        intact.
+
+        With `reloadable=True`, the capability stays in the catalog, and the model can load it again with
+        `load_capability`. With `reloadable=False`, it leaves the catalog and `load_capability` refuses it. Either way,
+        the application can load it again with [`load_capability`][pydantic_ai.tools.RunContext.load_capability],
+        which also makes it reloadable again; a load records its tools as added again.
+
+        Only a deferred capability can be unloaded. The unload rides along with the model request and never causes one.
+        Regenerating from an earlier turn starts from that point's history, so an unload recorded in a later turn is
+        dropped, like any state read from history.
+
+        Args:
+            capability: The capability to unload: its `id` in this run, or the capability instance itself.
+            reloadable: Whether the model can load the capability again. If `False`, only the application can.
+
+        Returns:
+            `True` if the unload was queued, or `False` if there's nothing to unload: the capability isn't loaded,
+            its unload is already queued, or the model's own `load_capability` call in the response being handled is
+            loading it and it isn't loaded yet. Unloading a capability whose load is still queued cancels the load
+            instead, and returns `True`.
+
+        Raises:
+            UserError: If the capability isn't registered in this run, if it isn't deferred (an always-on capability,
+                or a member of a deferred group, which unloads with the group), or if this context can't change
+                loaded capabilities: where no model request follows (such as `after_model_request` on a final
+                response, or `after_run`), from an output tool, in a realtime session, or inside a durable
+                execution activity, step, or task. Also from `before_run` or `before_model_request` when the request
+                only continues a suspended response, or from `after_model_request` on a suspended response, which an
+                unload can't take effect on: unload it from the next step.
+        """
+        # Imported here: the loader module imports `RunContext`.
+        from .toolsets._deferred_capability_loader import unload_capability
+
+        # Inside a durable unit, the guarded context refuses it.
+        return unload_capability(capability, self._in_unit(), reloadable=reloadable)
 
     def cancel(self) -> None:
         """Cancel the agent run this context belongs to.
