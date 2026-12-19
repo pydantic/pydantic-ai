@@ -12,11 +12,12 @@ from __future__ import annotations
 import base64
 import re
 import sqlite3
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import Any, get_args
+from typing import get_args
 
 import anyio
 import pydantic
@@ -213,21 +214,21 @@ _QUERIES = (
 
 def _interleave(monkeypatch: pytest.MonkeyPatch, statement: str, action: Callable[[], Awaitable[None]]) -> None:
     """Run another client once, just before the search worker executes a matching SQLite statement."""
-    connect = sqlite3.connect
+
+    async def run_action() -> None:
+        await action()
+
     fired = False
 
     class Connection(sqlite3.Connection):
-        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        def execute(self, sql: str, parameters: Sequence[object] | Mapping[str, object] = (), /) -> sqlite3.Cursor:
             nonlocal fired
             if not fired and statement in sql:
                 fired = True
-                anyio.from_thread.run(action)
+                anyio.from_thread.run(run_action)
             return super().execute(sql, parameters)
 
-    def open_connection(*args: Any, **kwargs: Any) -> sqlite3.Connection:
-        return connect(*args, **kwargs, factory=Connection)
-
-    monkeypatch.setattr(sqlite3, 'connect', open_connection)
+    monkeypatch.setattr(sqlite3, 'connect', partial(sqlite3.connect, factory=Connection))
 
 
 class TestSqliteIndexedHistorySource:
@@ -734,7 +735,11 @@ class TestStoredMessages:
     """The index derives each stored message once, and rebuilds runs' records from the store's references."""
 
     async def test_compaction_edits_match_the_scan(self, tmp_path: Path) -> None:
-        await _parity(tmp_path, _seed_edits, ('mango', 'papaya', 'kiwi', 'opening', 'next'))
+        store = await _parity(tmp_path, _seed_edits, ('mango', 'papaya', 'kiwi', 'opening', 'next'))
+        # Rebuild from persisted keys without any decoded layouts in the new source.
+        expected = await _search(_toolset(store), 'mango')
+        await _write(tmp_path / 'sessions.db', "UPDATE conversation_search_runs SET format_version = 'old'")
+        assert await _search(_toolset(store), 'mango') == expected
 
     async def test_a_first_index_derives_the_store_front_to_back(self, tmp_path: Path) -> None:
         sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
@@ -771,7 +776,9 @@ class TestStoredMessages:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
         await _seed_run(store, 'missing', [_user('a missing EEL')], minute=1)
-        await _seed_run(store, 'broken', [_user('a broken EEL'), _user('another broken EEL')], minute=2)
+        broken: list[ModelMessage] = [_user('a broken EEL'), _user('another broken EEL')]
+        await _seed_run(store, 'broken', broken, minute=2)
+        await _seed_run(store, 'shared', broken, minute=5)
         await _seed_run(store, 'fine', [_user('a fine EEL')], minute=3)
         await _seed_run(store, 'short', [_user('a short EEL'), _user('and more')], minute=4)
         await _write(
@@ -798,6 +805,7 @@ class TestStoredMessages:
         assert 'missing' not in rendered and 'broken' not in rendered and 'short' not in rendered
         assert 'Skipping unparsable snapshot row for run missing' in caplog.text
         assert 'Skipping unparsable snapshot row for run broken' in caplog.text
+        assert 'Skipping unparsable snapshot row for run shared' in caplog.text
 
     async def test_a_snapshot_written_inline_is_searched(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -898,12 +906,12 @@ class TestStoredMessages:
         dump = ModelMessagesTypeAdapter.dump_json
         seen: dict[str, set[str]] = {'request': set(), 'response': set()}
 
-        def observe(messages: list[ModelMessage], **kwargs: Any) -> bytes:
+        def observe(messages: list[ModelMessage]) -> bytes:
             for message in messages:
                 union = ModelRequestPart if isinstance(message, ModelRequest) else ModelResponsePart
                 discriminator = get_args(union)[1].discriminator
                 seen[message.kind].update(discriminator(part) for part in message.parts)
-            return dump(messages, **kwargs)
+            return dump(messages)
 
         monkeypatch.setattr(ModelMessagesTypeAdapter, 'dump_json', observe)
         SqliteIndexedHistorySource(SqliteStepStore(database=tmp_path / 'sessions.db'))
@@ -939,8 +947,8 @@ class TestStoredMessages:
         previous = _rows(database, format_sql)
         dump = ModelMessagesTypeAdapter.dump_json
 
-        def later_release(messages: list[ModelMessage], **kwargs: Any) -> bytes:
-            return dump(messages, **kwargs) + b' '
+        def later_release(messages: list[ModelMessage]) -> bytes:
+            return dump(messages) + b' '
 
         monkeypatch.setattr(ModelMessagesTypeAdapter, 'dump_json', later_release)
         await _seed_run(
