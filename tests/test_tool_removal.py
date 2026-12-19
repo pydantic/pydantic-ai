@@ -784,3 +784,28 @@ async def test_restart_from_every_cut_reproduces_the_tool_world_of_a_base_tool()
         return restarted
 
     await assert_restart_reproduces_tool_world_at_every_cut(history, without_base)
+
+
+async def test_a_retried_call_to_an_unknown_tool_whose_id_a_later_call_reuses_records_no_withdrawal():
+    """A return answers the latest call with its id, so a retried `ghost` call isn't credited with `real`'s result.
+
+    Some providers reuse tool call ids across responses. Crediting the earlier call would take `ghost`, which the model
+    was never given, for a tool it had, and record its removal in the system voice.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        ModelResponse(parts=[ToolCallPart('ghost', {}, tool_call_id='c1')]),
+        ModelRequest(
+            parts=[ToolReturnPart('ghost', "Unknown tool name: 'ghost'.", tool_call_id='c1', outcome='retried')]
+        ),
+        ModelResponse(parts=[ToolCallPart('real', {}, tool_call_id='c1')]),
+        ModelRequest(parts=[ToolReturnPart('real', 'done', tool_call_id='c1')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    script = Script([], skip=3)
+    agent = Agent(FunctionModel(script), deps_type=type(None))
+    agent.tool_plain(name='real')(lambda: 'done')
+
+    result = await agent.run('again', message_history=history)
+
+    assert _deltas(result.new_messages()) == []

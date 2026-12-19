@@ -8207,21 +8207,37 @@ def _used_tool_names(messages: Sequence[_messages.ModelMessage]) -> set[str]:
     interrupted never reached a tool. An output tool's call isn't a function tool's. A call in client-held history
     counts too: the client holds the whole conversation, so it could as well have told the model the tool is gone.
     """
-    window = _messages.post_compaction_window(messages)
-    answered = {
-        part.tool_call_id
-        for message in window
-        if isinstance(message, _messages.ModelRequest)
-        for part in message.parts
-        if isinstance(part, _messages.ToolReturnPart) and part.outcome in ('success', 'failed', 'denied')
-    }
+    used: set[str] = set()
+    # Each return answers the latest call with its id in an earlier response, so an id a later call reuses doesn't
+    # credit an earlier call to another tool with the later one's result.
+    calls: dict[str, _messages.ToolCallPart] = {}
+    for message in _messages.post_compaction_window(messages):
+        if isinstance(message, _messages.ModelResponse):
+            calls.update(_function_tool_calls(message))
+        else:
+            used.update(_answered_tool_names(message, calls))
+    return used
+
+
+def _function_tool_calls(response: _messages.ModelResponse) -> dict[str, _messages.ToolCallPart]:
+    """The function tool calls in `response`, by `tool_call_id`."""
     return {
-        part.tool_name
-        for message in window
-        if isinstance(message, _messages.ModelResponse)
-        for part in message.parts
-        if isinstance(part, _messages.ToolCallPart) and part.tool_call_id in answered and not is_output_tool_part(part)
+        part.tool_call_id: part
+        for part in response.parts
+        if isinstance(part, _messages.ToolCallPart) and not is_output_tool_part(part)
     }
+
+
+def _answered_tool_names(request: _messages.ModelRequest, calls: dict[str, _messages.ToolCallPart]) -> set[str]:
+    """The tools of the `calls` that `request` returns a result for that ran, failed or was denied, popped from `calls`."""
+    names: set[str] = set()
+    for part in request.parts:
+        if not isinstance(part, _messages.ToolReturnPart) or part.outcome not in ('success', 'failed', 'denied'):
+            continue
+        call = calls.pop(part.tool_call_id, None)
+        if call is not None and call.tool_name == part.tool_name:
+            names.add(call.tool_name)
+    return names
 
 
 def _established_tool_names(
