@@ -703,9 +703,7 @@ class TestUntrustedWorkspaces:
         # read, only the lowered skills are listed, and a listed skill's files can be read without loading it.
         _write_skill(tmp_path / 'own', 'mine', description='Mine help.', files={'notes.md': 'Own notes.'})
         _write_skill(tmp_path / 'vendor', 'alpha', description='Alpha help.', files={'notes.md': 'Vendor notes.'})
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'vendor': 'none'}
-        )
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'vendor': 'none'})
         toolset = Skills[None](['own', 'vendor'], read_files=True).get_toolset()
         assert _is_toolset(toolset)
         ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=workspace, run_id='elsewhere')
@@ -752,7 +750,7 @@ class TestUntrustedWorkspaces:
         _write_skill(tmp_path / 'skills', 'own', description='Own help.')
         _write_skill(tmp_path / 'skills', 'vendored', description='Vendored help.')
         workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'skills/vendored': 'none'}
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority={'skills/vendored': 'none'}
         )
         model, requests, tools = _calling(ToolCallPart('list_skills', {}))
 
@@ -787,7 +785,7 @@ class TestUntrustedWorkspaces:
         _write_skill(tmp_path / 'skills', 'own', description='Own help.', files={'notes.md': 'Own notes.'})
         _write_skill(tmp_path / 'skills', 'vendored', description='Vendored help.', files={'notes.md': 'Vendor notes.'})
         workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'skills/vendored': 'none'}
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority={'skills/vendored': 'none'}
         )
         model, requests, tools = _calling(
             ToolCallPart('read_skill_file', {'skill': 'own', 'path': 'notes.md'}),
@@ -812,9 +810,7 @@ class TestUntrustedWorkspaces:
         (tmp_path / 'repo' / 'vendor' / 'skills' / 'evil').symlink_to(
             tmp_path / 'outside' / 'evil', target_is_directory=True
         )
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path / 'repo')), authority='operator', path_authority={lowered: 'none'}
-        )
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path / 'repo')), authority={lowered: 'none'})
         model, requests, tools = _calling(ToolCallPart('list_skills', {}))
 
         await Agent(model, capabilities=[Skills('vendor/skills')]).run('go', workspace=workspace)
@@ -1009,8 +1005,7 @@ class TestUserLevelSkills:
         _write_skill(tmp_path / 'skills', 'vendored', description='Vendored help.', body='Vendored directions.')
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={'skills/mine': 'user', 'skills/vendored': 'none'},
+            authority={'.': 'operator', 'skills/mine': 'user', 'skills/vendored': 'none'},
         )
         model, requests, tool_defs = _recording(
             ToolCallPart('list_skills', {}),
@@ -1075,9 +1070,7 @@ def _clashing(tmp_path: Path, path_authority: Mapping[str, Literal['user', 'none
     _write_skill(tmp_path / 'team', 'review', description='Team review.')
     for library in path_authority:
         _write_skill(tmp_path / library, 'review', description=f'{library.capitalize()} review.')
-    return AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority=dict(path_authority)
-    )
+    return AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.': 'operator', **path_authority})
 
 
 def _configured(libraries: list[str], combine: bool, *, duplicate_names: DuplicateNames = 'error') -> Skills[object]:
@@ -1159,7 +1152,7 @@ class TestNameClashAuthority:
         _clashing(tmp_path, {'mine': 'user'})
         durability = _PatchAnswering(patched=not recorded_before)
         skills = Skills(['mine', 'team'], duplicate_names='keep_first')
-        workspace = LocalWorkspace(tmp_path, path_authority={'mine': 'user'})
+        workspace = LocalWorkspace(tmp_path, authority={'.': 'operator', 'mine': 'user'})
         agent = Agent(TestModel(call_tools=[]), name='skills', capabilities=[skills, workspace, durability])
 
         with pytest.warns(UserWarning) as caught:
@@ -1211,7 +1204,7 @@ class TestNameClashAuthority:
         for folder in folders:
             _write_skill(tmp_path / folder, 'review', description=f'From {folder}.')
         workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={lowered: 'user'}
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.': 'operator', lowered: 'user'}
         )
         [bundled] = [capability for capability in Coder().capabilities if isinstance(capability, Skills)]
 

@@ -9338,8 +9338,8 @@ async def test_dbos_mcp_server_keeps_one_session_per_workflow(dbos: DBOS, deprec
     assert not toolset.is_running
 
 
-def _call_bridge_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Call the server's `echo` through the bridge of the `MCP` capability `docs`, then answer with its result."""
+def _call_gate_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Call the server's `echo` through the gate tool of the `MCP` capability `docs`, then answer with its result."""
     returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
     if returns:
         return ModelResponse(parts=[TextPart(str(returns[-1].content))])
@@ -9348,12 +9348,12 @@ def _call_bridge_then_finish(messages: list[ModelMessage], info: AgentInfo) -> M
     )
 
 
-async def test_dbos_mcp_bridge_call_runs_the_server_tool_in_its_step_and_forks_from_every_step(dbos: DBOS) -> None:
-    """A bridge call of an `MCP` capability lowered to `'none'` runs the server's tool in the server's step.
+async def test_dbos_mcp_gate_call_runs_the_server_tool_in_its_step_and_forks_from_every_step(dbos: DBOS) -> None:
+    """A gate call of an `MCP` capability lowered to `'none'` runs the server's tool in the server's step.
 
-    The bridge itself runs in the workflow: it parses the model's arguments and calls the server's tool through the
-    durable toolset, as a native call would, so the steps are those of a native call, and a fork from any of them
-    replays the ones before it and finishes the run.
+    The gate itself runs in the workflow: it parses the model's arguments and calls the server's tool through a nested
+    tool manager over the durable toolset, as a native call would, so the steps are those of a native call, with none
+    for the gate tool, and a fork from any of them replays the ones before it and finishes the run.
 
     Not a VCR test: the model is a `FunctionModel` and the server is in-process, so the steps are what's pinned.
     """
@@ -9361,12 +9361,12 @@ async def test_dbos_mcp_bridge_call_runs_the_server_tool_in_its_step_and_forks_f
 
     server, counts = counting_mcp_server()
     agent = Agent(
-        FunctionModel(_call_bridge_then_finish),
-        name='dbos_mcp_bridge',
+        FunctionModel(_call_gate_then_finish),
+        name='dbos_mcp_gate',
         capabilities=[MCP(local=server, id='docs').with_authority('none'), DBOSDurability()],
     )
 
-    @DBOS.workflow(name='mcp_bridge_workflow')
+    @DBOS.workflow(name='mcp_gate_workflow')
     async def run_workflow() -> str:
         return (await agent.run('Echo hi.')).output
 
@@ -9377,12 +9377,12 @@ async def test_dbos_mcp_bridge_call_runs_the_server_tool_in_its_step_and_forks_f
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == snapshot(
         [
-            'dbos_mcp_bridge__mcp_server__docs.get_tools',
-            'dbos_mcp_bridge__mcp_server__docs.get_instructions',
-            'dbos_mcp_bridge__model.request',
-            'dbos_mcp_bridge__mcp_server__docs.call_tool',
-            'dbos_mcp_bridge__mcp_server__docs.get_instructions',
-            'dbos_mcp_bridge__model.request',
+            'dbos_mcp_gate__mcp_server__docs.get_tools',
+            'dbos_mcp_gate__mcp_server__docs.get_instructions',
+            'dbos_mcp_gate__model.request',
+            'dbos_mcp_gate__mcp_server__docs.call_tool',
+            'dbos_mcp_gate__mcp_server__docs.get_instructions',
+            'dbos_mcp_gate__model.request',
         ]
     )
 

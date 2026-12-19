@@ -263,9 +263,7 @@ class TestDiskLoading:
         # `.agents/` comes first, but its file is below operator, so `.claude/`'s definition of the name loads.
         _write_agent(tmp_path / '.agents' / 'agents', 'reviewer.md', '---\ndescription: Planted.\n---\nPlanted.')
         _write_agent(tmp_path / '.claude' / 'agents', 'reviewer.md', '---\ndescription: Reviews code.\n---\nReview it.')
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'.agents': 'none'}
-        )
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.agents': 'none'})
 
         with pytest.warns(UserWarning, match="at `'none'` authority") as record:
             listing = await _listing(SubAgents(agent_folders='agents'), workspace)
@@ -981,8 +979,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         _write_agent(folder / 'vendor', 'planted.md', '---\nname: planted\n---\nPlanted.')
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={'.agents/agents/mine': 'user', '.agents/agents/vendor': 'none'},
+            authority={'.': 'operator', '.agents/agents/mine': 'user', '.agents/agents/vendor': 'none'},
         )
         seen = _Seen()
         parent, _ = _delegating(seen, None)
@@ -1018,8 +1015,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         _write_agent(folder / 'team', 'researcher.md', _RESEARCHER)
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={'.agents/agents/mine': 'user'},
+            authority={'.': 'operator', '.agents/agents/mine': 'user'},
         )
         seen = _Seen()
         parent, _ = _delegating(seen, None)
