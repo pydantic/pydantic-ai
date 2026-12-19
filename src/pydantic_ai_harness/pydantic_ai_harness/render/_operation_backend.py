@@ -20,6 +20,8 @@ from pydantic_ai.durable_exec import (
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai_harness._model_errors import ModelErrorCrossing, fails_every_attempt, model_error_in
+from pydantic_ai_harness._retry_after import MODEL_OPERATION_IDS
 from pydantic_ai_harness._typeguards import is_object_dict
 
 from ._compat import (
@@ -38,6 +40,7 @@ from ._protocol import (
     apply_effects,
     control_flow_error,
     make_request,
+    model_error_result,
     non_retryable_error,
     permanent_error,
     read_outcome,
@@ -97,6 +100,15 @@ def _completed_tool_result(operation_id: object, payload: object) -> bool:
     }
 
 
+def _recorded_failure(error: Exception, crossing: ModelErrorCrossing | None) -> OperationResult | None:
+    """The result a task run finishes with instead of failing with an `error` a retry can't fix, if it is one."""
+    if crossing is not None and fails_every_attempt(error):
+        return model_error_result(crossing.record)
+    if is_non_retryable(error):
+        return non_retryable_error(error)
+    return None
+
+
 class RenderBoundOperation(
     BoundDurableOperation[ParamsT, WireT, ResultT],
     Generic[ParamsT, WireT, ResultT, RuntimeDepsT],
@@ -129,7 +141,16 @@ class RenderBoundOperation(
         self._check_static_config(config, registered.options)
         wire_params = dump_operation_params(self._operation, params)
         request = make_request(registered.name, wire_params)
-        result = await context.run(registered.task, request)
+        try:
+            result = await context.run(registered.task, request)
+        except Exception as error:
+            # A failed model task's message holds the `ModelErrorCrossing` it raised.
+            if (
+                isinstance(self._operation.operation_id, MODEL_OPERATION_IDS)
+                and (model_error := model_error_in(error)) is not None
+            ):
+                raise model_error from error
+            raise
         outcome = read_outcome(result)
         caller_ctx = operation_run_context(params)
         if outcome.effects is not None:
@@ -237,9 +258,13 @@ class RenderOperationBackend(RegisteredOperationBackend[Options | None], Generic
                     return permanent_error('invalid-result', encoding_error)
                 if expected_error is not None:
                     return expected_error
-                if is_non_retryable(exc):
-                    return non_retryable_error(exc)
-                raise
+                crossing = ModelErrorCrossing.from_unit(operation.operation_id, exc)
+                if (recorded := _recorded_failure(exc, crossing)) is not None:
+                    return recorded
+                if crossing is None:
+                    raise
+                # Render retries the task, and reports its last failure to the caller with the encoded error.
+                raise crossing from exc
 
             try:
                 payload = operation.result_codec.dump(value)

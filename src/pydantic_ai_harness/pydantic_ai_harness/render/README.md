@@ -208,6 +208,11 @@ it subclasses, with its message. A `FallbackExceptionGroup` whose every error is
 `UnsupportedSettingWarning` raised for a `fallback_on` that names it, a `PydanticUserError` or a
 `WorkspaceOutputLimitError` comes back as a `UserError` that names it, and other attributes of the error are dropped.
 
+A model task's model error, such as a `ModelHTTPError`, reaches the calling task run as itself, with its fields, so
+`ModelFallback` and `on_model_request_error` hooks see it. A request the provider rejected
+(`ModelRequestRejectedError`, such as a 400) isn't retried. Any other model error fails the task run, which
+`model_options` retries, and the calling task run raises the model error from Render's final `TaskRunError`.
+
 Any other failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
 `agent.run(...)`, so model and tool calls that already finished may run again. The Render SDK also does not let this
 integration assign stable idempotency keys to chained calls.

@@ -161,7 +161,7 @@ completed results from history. This shapes how you write agents for it:
 - **Instrumented runs repeat spans.** Pydantic AI spans created in orchestrator code are emitted again
   on every replay, so one run shows its agent run and model request spans several times.
 - **Activity errors change type.** An exception raised in a model request or tool reaches the
-  orchestrator as `durabletask.task.TaskFailedError`. `UserError` keeps its type.
+  orchestrator as `durabletask.task.TaskFailedError`. `UserError` and a model request's model errors keep their type.
 - **Activities on a worker share one event loop.** A blocking call in an async tool or event handler
   stalls every other activity on that worker.
 - **In-flight work restarts each dispatch.** Work started with `ctx.in_flight` in orchestrator code
@@ -427,15 +427,18 @@ with its message. A `FallbackExceptionGroup` whose every error is one of these, 
 `WorkspaceOutputLimitError` comes back as a `UserError` that names it, and other attributes of the
 error are dropped.
 
+A model activity's model error, such as a `ModelHTTPError`, reaches the orchestration as itself, with its fields, so
+`ModelFallback` and `on_model_request_error` hooks see it. A request the provider rejected
+(`ModelRequestRejectedError`, such as a 400) isn't retried. Any other model error fails the activity, which
+`model_options` retries, and the orchestration raises the model error from the final `TaskFailedError`.
+
 When `model_options` allows retries (`max_number_of_attempts > 1`) and a model error includes a
 `retry_after` delay (such as from a provider's `Retry-After` header), the orchestration waits on a
 durable timer for that duration instead of using the policy's backoff. The wait is capped at
 `max_retry_interval` (or, if unset, the greater of the policy's backoff for that attempt and one
 minute). Once the policy allows no more attempts (by count or `retry_timeout`), the orchestration
-raises `TaskFailedError` with the model error's type, message, and cause. Because the activity
-completes with the wait, orchestration history shows a completed activity (and a timer for waited
-retries) rather than a failed attempt, and the final `TaskFailedError` does not include properties
-from a worker's `exception_properties_provider`. Set `model_settings={'max_retries': 0}` on the
+raises the model error. Because the activity completes with the wait, orchestration history shows a
+completed activity (and a timer for waited retries) rather than a failed attempt. Set `model_settings={'max_retries': 0}` on the
 agent so the provider SDK does not also retry inside the activity.
 
 `resolve_tool_options(operation_id, tool, tool_name)` sets a policy per tool: return a `RetryPolicy`,

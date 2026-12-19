@@ -1446,8 +1446,10 @@ class TestAzureDurableTaskDurability:
             async def body() -> str:
                 try:
                     return (await agent.run('Hi')).output
-                except task.TaskFailedError as error:
-                    assert error.details.is_caused_by(ModelHTTPError)
+                except ModelHTTPError as error:
+                    # Rebuilt from the activity's failure, with its own class.
+                    assert error.status_code == 429
+                    assert isinstance(error.__cause__, task.TaskFailedError)
                     return 'failed'
 
             return (yield from run_durable(context, body))

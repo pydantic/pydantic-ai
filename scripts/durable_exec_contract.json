@@ -5068,6 +5068,7 @@
     },
     "ModelAPIError": {
       "engines": [
+        "aws_lambda",
         "durable_exec",
         "hatchet",
         "temporal"
@@ -5083,7 +5084,8 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_operation_backend.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_operation_backend.py::<module>",
+        "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_operation_backend.py::<module>"
       ]
     },
     "ModelAPIError.__reduce__": {
