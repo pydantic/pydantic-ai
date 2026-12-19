@@ -4440,12 +4440,22 @@ UNRECOGNIZED_BYTES = b'opaque'
     ('url', 'content_type', 'content', 'media_type'),
     [
         pytest.param(
-            'https://93.184.215.14/photo.jpg', 'image/png', PNG_BYTES, 'image/png', id='server-type-wins-over-extension'
+            'https://93.184.215.14/photo.jpg',
+            'image/png',
+            UNRECOGNIZED_BYTES,
+            'image/png',
+            id='server-type-wins-over-extension',
         ),
         pytest.param(
-            'https://93.184.215.14/photo.jpg', 'image/webp; charset=binary', WEBP_BYTES, 'image/webp', id='parameters'
+            'https://93.184.215.14/photo.jpg',
+            'image/webp; charset=binary',
+            UNRECOGNIZED_BYTES,
+            'image/webp',
+            id='parameters',
         ),
-        pytest.param('https://93.184.215.14/render?id=42', 'image/png', PNG_BYTES, 'image/png', id='no-extension'),
+        pytest.param(
+            'https://93.184.215.14/render?id=42', 'image/png', UNRECOGNIZED_BYTES, 'image/png', id='no-extension'
+        ),
         pytest.param(
             'https://93.184.215.14/photo.jpg',
             'application/octet-stream',
@@ -4464,6 +4474,7 @@ UNRECOGNIZED_BYTES = b'opaque'
             id='unregistered-image-type',
         ),
         pytest.param('https://93.184.215.14/photo.jpg', 'image/gif', GIF_BYTES, 'image/gif', id='gif-server-type'),
+        pytest.param('https://93.184.215.14/photo.jpg', 'image/png', WEBP_BYTES, 'image/webp', id='webp-bytes'),
         pytest.param(
             'https://93.184.215.14/logo.png', 'image/webp', PNG_BYTES, 'image/png', id='server-type-contradicts-bytes'
         ),
