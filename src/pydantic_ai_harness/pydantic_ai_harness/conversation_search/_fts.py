@@ -287,7 +287,7 @@ _PREPARE_BATCH = 200
 """How many stored messages one write of a first index derives, so each write transaction stays short."""
 
 _PREPARE_FROM_RUNS = 50
-"""How many stale runs make a refresh derive every stored message front to back first, instead of run by run."""
+"""How many stale runs make a refresh of every run derive every stored message front to back first, not run by run."""
 
 _MEDIA_MARKER = '"__harness_external'
 """Text every externalized-media marker holds, so a message without it skips the media walk."""
@@ -569,17 +569,24 @@ class _StoredRecords:
         snapshots: list[list[_Item]] = []
         for seq, messages in rows:
             try:
-                if isinstance(messages, str) and messages.startswith('{'):
-                    shas = references.get(seq, [])
-                    if len(shas) != json.loads(messages)['stored_messages']:
-                        raise _Undecodable(f'snapshot {seq} is missing stored messages')
-                    keys = self.derive(conn, shas)
-                    snapshots.append([_Item(keys=keys[sha256], sha256=sha256) for sha256 in shas])
-                else:
-                    snapshots.append(self._inline(messages, full=full))
+                snapshots.append(self._snapshot(conn, seq, messages, references.get(seq, []), full=full))
+            except sqlite3.Error:
+                # Not the snapshot's fault: indexing the run without it would hide its messages until it changes.
+                raise
             except Exception:
                 _logger.warning('Skipping unparsable snapshot row for run %s', run_id, exc_info=True)
         return snapshots
+
+    def _snapshot(
+        self, conn: sqlite3.Connection, seq: int, messages: object, shas: list[str], *, full: bool
+    ) -> list[_Item]:
+        """One snapshot's items: from its references to stored messages, or decoded whole when inline."""
+        if isinstance(messages, str) and messages.startswith('{'):
+            if len(shas) != json.loads(messages)['stored_messages']:
+                raise _Undecodable(f'snapshot {seq} is missing stored messages')
+            keys = self.derive(conn, shas)
+            return [_Item(keys=keys[sha256], sha256=sha256) for sha256 in shas]
+        return self._inline(messages, full=full)
 
     def _inline(self, messages: object, *, full: bool) -> list[_Item]:
         """A snapshot written before messages were stored once, decoded whole."""
@@ -600,7 +607,8 @@ class _StoredRecords:
         return items
 
     def _remember(self, sha256: str, keys: _Keys) -> _Keys:
-        if len(self._keys) >= _MAX_REMEMBERED_KEYS:  # pragma: no cover - production cache limit
+        # A production cache limit.
+        if len(self._keys) >= _MAX_REMEMBERED_KEYS:  # pragma: no cover
             self._keys.clear()
         self._keys[sha256] = keys
         return keys
@@ -705,7 +713,8 @@ class _StoredRecords:
             # Found one at a time, so only the snapshots holding it are skipped.
             for sha256 in wanted:
                 self.messages(conn, [sha256], full=full)
-            raise  # pragma: no cover -- one of them raised above
+            # One of them raised above.
+            raise  # pragma: no cover
         if not full:
             for sha256, message in zip(wanted, decoded):
                 self._record(sha256, message)
@@ -739,7 +748,8 @@ class _StoredRecords:
         """Keep the keys and words `_assemble` found for `message`, stored as `sha256`."""
         self.fresh_keys[sha256], self.fresh_words[sha256], shell, keys = self._assembled.pop(id(message))
         self._layouts[sha256] = (shell, keys)
-        while len(self._layouts) > _MAX_LAYOUTS:  # pragma: no cover - production cache limit
+        # A production cache limit.
+        while len(self._layouts) > _MAX_LAYOUTS:  # pragma: no cover
             self._layouts.popitem(last=False)
 
     def _reassembled(self, sha256: str) -> ModelMessage | None:
@@ -747,7 +757,8 @@ class _StoredRecords:
         if (layout := self._layouts.get(sha256)) is None:
             return None
         shell, keys = layout
-        if any(key not in self._parts for key in keys):  # pragma: no cover - production cache limit
+        # Only after more than `_MAX_PARTS` parts were decoded since; the caller then decodes the message again.
+        if any(key not in self._parts for key in keys):  # pragma: no cover
             return None
         return replace(shell, parts=[self._parts[key].part for key in keys])
 
@@ -776,7 +787,8 @@ class _StoredRecords:
             words.extend(part_words)
             if part_hash is not None:
                 hashes.append(part_hash)
-        while len(self._parts) > _MAX_PARTS:  # pragma: no cover - production cache limit
+        # A production cache limit.
+        while len(self._parts) > _MAX_PARTS:  # pragma: no cover
             self._parts.popitem(last=False)
         self._assembled[id(message)] = (_keys(message, hashes or None), words, replace(shell, parts=[]), keys)
         return message
@@ -970,21 +982,23 @@ class _SqliteSearchIndex:
         row = conn.execute("SELECT value FROM conversation_search_meta WHERE key = 'format'").fetchone()
         return None if row is None else row[0]
 
-    async def refresh(self, run_ids: Sequence[str]) -> None:
+    async def refresh(self, run_ids: Sequence[str], *, every_run: bool) -> None:
         """Re-index each of `run_ids` whose registration or `complete` snapshots changed since it was indexed.
 
         Each run is written in its own short transaction, so indexing a large database does not hold the write
         lock other processes' snapshot saves wait on, and indexing cut short resumes where it stopped.
+        `every_run` says `run_ids` are all the store's runs, so reading the whole store first pays off.
         """
         async with self._busy:
-            await self._refresh(run_ids)
+            await self._refresh(run_ids, every_run=every_run)
 
-    async def _refresh(self, run_ids: Sequence[str]) -> None:
+    async def _refresh(self, run_ids: Sequence[str], *, every_run: bool) -> None:
         stale = await anyio.to_thread.run_sync(self._sync_stale, list(run_ids))
         # Documents a format change re-rendered in this refresh, so each is rendered once, not once per run holding it.
         self._rendered = set[tuple[str, str]]()
         try:
-            if len(stale) >= _PREPARE_FROM_RUNS:
+            # A search of one conversation would otherwise derive every other conversation's messages first.
+            if every_run and len(stale) >= _PREPARE_FROM_RUNS:
                 await self._prepare()
             for run_id, (state, rerender) in stale.items():
                 loaded = await self._load(run_id, rerender)
@@ -1265,7 +1279,7 @@ class SqliteIndexedHistorySource:
         terms = list(dict.fromkeys(tokenize(query)))
         if not terms:
             return []
-        await self._index.refresh([run.run_id for run in runs])
+        await self._index.refresh([run.run_id for run in runs], every_run=conversation_id is None and run_id is None)
         windows = await self._index.read(lambda reader: _matches(reader, runs, terms, limit, context_lines))
         return await self._reload(windows)
 

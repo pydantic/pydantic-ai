@@ -236,7 +236,7 @@ def _interleave(monkeypatch: pytest.MonkeyPatch, statement: str, action: Callabl
             fired = True
             try:
                 anyio.from_thread.run(run_action)
-            except BaseException:  # pragma: no cover - only a failing race action reaches it
+            except BaseException:
                 # SQLite ignores errors raised here; interrupting fails the statement instead.
                 conn.interrupt()
 
@@ -788,6 +788,34 @@ class TestStoredMessages:
         await _write(tmp_path / 'sessions.db', 'UPDATE snapshot_messages SET message = \'{"kind": "request"}\'')
         await _write(tmp_path / 'sessions.db', "UPDATE conversation_search_runs SET format_version = 'other'")
         assert 'No matches' in await _search(_toolset(sqlite), 'mango')
+
+    async def test_a_conversation_search_derives_only_its_own_messages(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        for i in range(50):
+            await _seed_run(store, str(i), [_user(f'kiwi {i}')], conversation_id='c1', minute=i)
+        await _seed_run(store, 'other', [_user('another conversation')], conversation_id='c2', minute=50)
+
+        assert 'kiwi' in await _search(_toolset(store, scope='conversation'), 'kiwi', conversation_id='c1')
+        # The store is not read front to back first, which would derive the other conversation's message too.
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_stored') == [(50,)]
+
+    async def test_a_sqlite_error_while_loading_a_run_propagates(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the IBEX note')], minute=1)
+
+        async def fail() -> None:
+            raise RuntimeError('the read is interrupted')
+
+        _interleave(monkeypatch, 'FROM conversation_search_stored WHERE sha256 IN', fail)
+
+        with pytest.raises(sqlite3.OperationalError, match='interrupted'):
+            await _search(_toolset(store), 'ibex')
+        # The run was not indexed without its message, so the next search finds it.
+        assert 'the IBEX note' in await _search(_toolset(store), 'ibex')
 
     async def test_keys_outlive_a_process_but_not_the_stored_message(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
