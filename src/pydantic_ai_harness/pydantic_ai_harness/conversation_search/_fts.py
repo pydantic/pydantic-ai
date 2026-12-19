@@ -86,8 +86,10 @@ from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
     delta_keys,
     inherited_count,
+    is_bookkeeping,
     kept_tail,
     message_hash,
+    part_hash,
     part_hashes,
     without_compaction_artifacts,
 )
@@ -341,7 +343,7 @@ class _Keys:
 
 def _consumed(message: ModelMessage) -> int:
     if isinstance(message, ModelRequest):
-        return sum(not isinstance(part, InstructionDeltaPart | InstructionBaselinePart) for part in message.parts)
+        return sum(not is_bookkeeping(part) for part in message.parts)
     return len(message.parts)
 
 
@@ -425,16 +427,12 @@ def _without_held(
     return out
 
 
-def _is_bookkeeping(part: ModelRequestPart) -> bool:
-    return isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
-
-
 def _kept_parts(message: ModelMessage, new: list[bool]) -> _Item | None:
     """An edited copy of `message` with the parts `new` marks, or `None` when nothing but bookkeeping is left."""
     verdicts = iter(new)
     if isinstance(message, ModelRequest):
-        kept = [part for part in message.parts if _is_bookkeeping(part) or next(verdicts)]
-        return None if all(_is_bookkeeping(part) for part in kept) else _edited(replace(message, parts=kept))
+        kept = [part for part in message.parts if is_bookkeeping(part) or next(verdicts)]
+        return None if all(is_bookkeeping(part) for part in kept) else _edited(replace(message, parts=kept))
     kept_parts = [part for part in message.parts if next(verdicts)]
     return _edited(replace(message, parts=kept_parts)) if kept_parts else None
 
@@ -460,6 +458,11 @@ class _Record:
     """A run's durable record, built from its `complete` snapshots as `SnapshotHistorySource.run_history` builds it.
 
     The same steps over each message's derived keys, so a message is decoded only where compaction edited it.
+
+    The scan keeps its own copy of these steps, in `run_history` and `_without_held_parts`, on purpose. It works on
+    decoded messages for every other store and hashes parts only where compaction held or replaced messages, while
+    this works on keys derived ahead of time so stored messages need not be decoded. A change to either copy must be
+    made to the other: `test_finds_what_the_scan_finds` and the compaction parity tests compare the two.
     """
 
     def __init__(self, materialize: Callable[[_Item], ModelMessage]) -> None:
@@ -782,19 +785,14 @@ class _StoredRecords:
         `cached` is that part's cache entry, which keeps them for a request's part.
         """
         if not isinstance(message, ModelRequest):
-            # A response's part is hashed with the rest of its response.
-            single = replace(message, parts=[message.parts[index]])
             if cached.words is None:
-                cached.words = _words(single)
-            return message_hash(single), cached.words
-        part = message.parts[index]
-        single = ModelRequest(parts=[part])
+                cached.words = _words(replace(message, parts=[message.parts[index]]))
+            # A response's part is hashed with the rest of its response, so its hash is not kept.
+            return part_hash(message, index), cached.words
         if cached.words is None:
-            cached.words = _words(single)
-        if _is_bookkeeping(part):
-            return None, cached.words
+            cached.words = _words(ModelRequest(parts=[message.parts[index]]))
         if cached.hash is None:
-            cached.hash = message_hash(single)
+            cached.hash = part_hash(message, index)
         return cached.hash, cached.words
 
     def materializer(self, conn: sqlite3.Connection, *, full: bool) -> Callable[[_Item], ModelMessage]:

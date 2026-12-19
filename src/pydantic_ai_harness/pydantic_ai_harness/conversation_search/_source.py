@@ -185,7 +185,7 @@ def _canonical_message(message: ModelMessage) -> ModelMessage:
             if isinstance(part, SystemPromptPart) and part.dynamic_ref
             else part
             for part in message.parts
-            if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
+            if not is_bookkeeping(part)
         ]
         return replace(message, parts=parts, timestamp=None, run_id=None, conversation_id=None, instructions=None)
     # `ModelMessage` is exactly the `ModelRequest | ModelResponse` union, so any
@@ -244,15 +244,25 @@ def part_hashes(message: ModelMessage) -> list[str]:
     the same text apart. A request's part is hashed alone, since compaction can move it to another request. The parts
     `message_hash` leaves out have no hash here either, and a message with no others has its own `message_hash`.
     """
-    if isinstance(message, ModelRequest):
-        hashes = [
-            message_hash(ModelRequest(parts=[part]))
-            for part in message.parts
-            if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
-        ]
-    else:
-        hashes = [message_hash(replace(message, parts=[part])) for part in message.parts]
+    hashes = [hash_ for index in range(len(message.parts)) if (hash_ := part_hash(message, index)) is not None]
     return hashes or [message_hash(message)]
+
+
+def part_hash(message: ModelMessage, index: int) -> str | None:
+    """The `part_hashes` entry of `message`'s part `index`, or `None` for instruction bookkeeping.
+
+    `SqliteIndexedHistorySource` hashes the parts of stored messages one at a time through this, so its keys match
+    the ones `part_hashes` gives the same message.
+    """
+    if isinstance(message, ModelRequest):
+        part = message.parts[index]
+        return None if is_bookkeeping(part) else message_hash(ModelRequest(parts=[part]))
+    return message_hash(replace(message, parts=[message.parts[index]]))
+
+
+def is_bookkeeping(part: object) -> bool:
+    """Whether `part` is instruction bookkeeping, which message and part hashes leave out."""
+    return isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
 
 
 def delta_keys(message: ModelMessage) -> list[str]:
@@ -300,12 +310,8 @@ def _without_held_parts(messages: Sequence[ModelMessage], held: Counter[str]) ->
         # `part_hashes` skips the instruction bookkeeping, so its hashes line up with the other parts.
         keys = iter(part_hashes(message))
         if isinstance(message, ModelRequest):
-            kept = [
-                part
-                for part in message.parts
-                if isinstance(part, InstructionDeltaPart | InstructionBaselinePart) or is_new(next(keys))
-            ]
-            if not all(isinstance(part, InstructionDeltaPart | InstructionBaselinePart) for part in kept):
+            kept = [part for part in message.parts if is_bookkeeping(part) or is_new(next(keys))]
+            if not all(is_bookkeeping(part) for part in kept):
                 out.append(replace(message, parts=kept))
         elif kept := [part for part in message.parts if is_new(next(keys))]:
             out.append(replace(message, parts=kept))
