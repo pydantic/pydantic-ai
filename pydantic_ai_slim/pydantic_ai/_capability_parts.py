@@ -274,6 +274,9 @@ def _framed(
     text = note_for(open_tag if isinstance(part, StatePart) else _note_frame(tag, attrs, open_tag))
     note = None if text is None else SystemPromptPart(text, timestamp=part.timestamp)
     parts: list[SystemPromptPart | UserPromptPart] = [body] if note is None else [note, body]
+    if note is not None and isinstance(part, _ConversationSummaryPart):
+        # Behind its body, where `prepare_messages` places it too (`_rendered_capability_part`).
+        parts.reverse()
     return RenderedCapabilityPart(parts=parts, body=body, note=note, lookalikes=lookalikes, naming=naming)
 
 
