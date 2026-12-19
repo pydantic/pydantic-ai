@@ -1,0 +1,377 @@
+"""`coder` and `compaction` recall over the step store's search index, and the scan they fall back to until it is built.
+
+Not VCR tests: the behavior is local SQLite index upkeep and which saved sessions a search reaches.
+"""
+
+from __future__ import annotations
+
+import fcntl
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
+
+import anyio
+import pytest
+
+from pydantic_ai import Agent
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.conversation_search import HistoryMatch, SnapshotHistorySource
+from pydantic_ai_harness.step_persistence import InMemoryStepStore
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
+from pydantic_ai_pax.builtin_plugins import coder_recall
+from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
+from pydantic_ai_pax.builtin_plugins.coder_recall import (
+    IndexedHistorySource,
+    SearchIndex,
+    conversation_source,
+    search_index,
+)
+from pydantic_ai_pax.plugins import SessionEnd, SessionStart
+from pydantic_ai_pax.runtime.session import SessionStepStore, step_store
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_coder_recall import (
+    _coder_host,  # pyright: ignore[reportPrivateUsage]
+    _exchange,  # pyright: ignore[reportPrivateUsage]
+    _init_repo,  # pyright: ignore[reportPrivateUsage]
+    _record_step_run,  # pyright: ignore[reportPrivateUsage]
+    _run_search,  # pyright: ignore[reportPrivateUsage]
+    _StoreCatalog,  # pyright: ignore[reportPrivateUsage]
+)
+
+_OWNER = object()
+"""The session a test starts and stops a `SearchIndex` for."""
+
+
+async def _built(index: SearchIndex) -> None:
+    index.start(_OWNER)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await index.wait()
+    assert index.ready
+
+
+async def _save(
+    store: SqliteSessionStore,
+    steps: SessionStepStore,
+    conversation_id: str,
+    workspace: Path,
+    *,
+    model: str | None = None,
+) -> None:
+    messages = _exchange(f'garnet-{conversation_id}', 'ok')
+    await store.save(
+        summary=ConversationSummary(id=conversation_id, workspace=str(workspace), model=model), messages=messages
+    )
+    await _record_step_run(steps, run_id=f'run-{conversation_id}', conversation_id=conversation_id, messages=messages)
+
+
+async def test_recall_reaches_every_saved_session_once_the_index_is_built(tmp_path: Path) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    catalog = _StoreCatalog(store)
+    repo, other = _init_repo(tmp_path / 'repo'), _init_repo(tmp_path / 'other')
+    await _save(store, steps, 'here', repo)
+    await _save(store, steps, 'elsewhere', other)
+    await _save(store, steps, 'archived', other)
+    await catalog.archive('archived')
+    await _save(store, steps, 'other-model', other, model='openai:gpt-5')
+    host = _coder_host(workspace=repo, conversation_id='current', steps=steps, sessions=catalog)
+
+    # Until the index is built, recall scans this repository's sessions.
+    scanned, instructions = await _run_search(host=host, query='garnet')
+    assert 'garnet-here' in scanned
+    assert 'garnet-elsewhere' not in scanned
+    assert coder_recall.REPO_RECALL_INSTRUCTIONS in instructions
+
+    index = search_index(steps)
+    assert index is not None and index is search_index(steps)
+    await _built(index)
+
+    indexed, _ = await _run_search(host=host, query='garnet')
+    assert 'garnet-here' in indexed
+    assert 'garnet-elsewhere' in indexed
+    # Archived sessions and sessions held with another model stay out, as in the scan.
+    assert 'garnet-archived' not in indexed
+    assert 'garnet-other-model' not in indexed
+
+    opted_in = _coder_host(
+        workspace=repo,
+        conversation_id='current',
+        steps=steps,
+        sessions=catalog,
+        extra_settings={'session_recall': True},
+    )
+    assert 'garnet-other-model' in (await _run_search(host=opted_in, query='garnet'))[0]
+
+
+async def test_the_index_is_left_to_the_process_holding_its_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(coder_recall, '_INDEX_RETRY_SECONDS', 0)
+    database = tmp_path / 'sessions.db'
+    store = SqliteSessionStore(database=database)
+    steps = step_store(store)
+    await _save(store, steps, 'here', tmp_path)
+    index = SearchIndex(database)
+    turned_away = anyio.Event()
+    build_lock = coder_recall._build_lock  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def watched(database: Path) -> Generator[bool]:
+        with build_lock(database) as held:
+            if not held:
+                turned_away.set()
+            yield held
+
+    monkeypatch.setattr(coder_recall, '_build_lock', watched)
+
+    with (tmp_path / 'sessions.db.search-index.lock').open('a') as other_process:
+        fcntl.flock(other_process, fcntl.LOCK_EX)
+        index.start(_OWNER)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await turned_away.wait()
+        assert not index.ready
+        fcntl.flock(other_process, fcntl.LOCK_UN)
+    await _built(index)
+    # Starting a built index does nothing.
+    index.start(_OWNER)
+    await index.stop(_OWNER)
+
+
+async def test_a_failed_build_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(coder_recall, '_INDEX_RETRY_SECONDS', 0.01)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    await _save(store, steps, 'here', tmp_path)
+    index = SearchIndex(tmp_path / 'sessions.db')
+    search = index.source.search
+    failures: list[str] = []
+
+    async def fail_once(query: str, **kwargs: object) -> object:
+        if not failures:
+            failures.append(query)
+            raise OSError('disk I/O error')
+        return await search(query, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(index.source, 'search', fail_once)
+
+    await _built(index)
+    assert failures == ['index']
+
+
+async def test_stopping_cancels_a_build_in_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    index = SearchIndex(tmp_path / 'sessions.db')
+    started = anyio.Event()
+
+    async def never(query: str, **kwargs: object) -> object:
+        started.set()
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(index.source, 'search', never)
+    await index.wait()  # Nothing started yet.
+    index.start(_OWNER)
+    index.start(_OWNER)
+    await started.wait()
+
+    await index.stop(_OWNER)
+    assert not index.ready
+    await index.stop(_OWNER)
+
+
+async def test_a_cancelled_build_resumes_when_started_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    await _save(store, steps, 'here', tmp_path)
+    index = SearchIndex(tmp_path / 'sessions.db')
+    search = index.source.search
+    started = anyio.Event()
+
+    async def hang(query: str, **kwargs: object) -> object:
+        started.set()
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(index.source, 'search', hang)
+    index.start(_OWNER)
+    await started.wait()
+    await index.stop(_OWNER)
+    assert not index.ready
+
+    # The lock file was let go, so the next start (the next session) takes it and finishes the build.
+    monkeypatch.setattr(index.source, 'search', search)
+    await _built(index)
+    matches = await index.source.search('garnet', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert [match.conversation_id for match in matches] == ['here']
+
+
+async def test_coder_builds_the_index_while_the_session_runs(tmp_path: Path) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    host = _coder_host(workspace=tmp_path, conversation_id='current', steps=steps, sessions=_StoreCatalog(store))
+    plugin = CoderPlugin[None].from_host(host)
+    index = search_index(steps)
+    assert index is not None
+
+    await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await index.wait()
+    assert index.ready
+    await plugin.on_session_end(SessionEnd(reason='exit'))
+
+    off = _coder_host(
+        workspace=tmp_path,
+        conversation_id='current',
+        steps=InMemoryStepStore(),
+        sessions=None,
+        extra_settings={'session_recall': False},
+    )
+    await CoderPlugin[None].from_host(off).on_session_start(SessionStart(agent=Agent(TestModel())))
+
+
+async def test_ending_one_session_leaves_the_build_to_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    await _save(store, steps, 'here', tmp_path)
+    first, second = (
+        CoderPlugin[None].from_host(
+            _coder_host(workspace=tmp_path, conversation_id=conversation_id, steps=steps, sessions=_StoreCatalog(store))
+        )
+        for conversation_id in ('first', 'second')
+    )
+    index = search_index(steps)
+    assert index is not None
+    search = index.source.search
+    started, release = anyio.Event(), anyio.Event()
+
+    async def gated(query: str, **kwargs: object) -> object:
+        started.set()
+        await release.wait()
+        return await search(query, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(index.source, 'search', gated)
+    await first.on_session_start(SessionStart(agent=Agent(TestModel())))
+    await second.on_session_start(SessionStart(agent=Agent(TestModel())))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await started.wait()
+
+    # The second session still uses the index, so the first ending does not cancel the build.
+    await first.on_session_end(SessionEnd(reason='exit'))
+    release.set()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await index.wait()
+    assert index.ready
+    await second.on_session_end(SessionEnd(reason='exit'))
+
+
+async def test_the_last_owner_ending_cancels_the_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    index = SearchIndex(tmp_path / 'sessions.db')
+    started, cancelled = anyio.Event(), anyio.Event()
+
+    async def hang(query: str, **kwargs: object) -> object:
+        started.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(index.source, 'search', hang)
+    first, second = object(), object()
+    index.start(first)
+    index.start(second)
+    await started.wait()
+
+    await index.stop(first)
+    # Stopping for a session that never started the build changes nothing either.
+    await index.stop(object())
+    assert not cancelled.is_set()
+    await index.stop(second)
+    assert cancelled.is_set()
+    assert not index.ready
+
+
+async def test_filtered_recall_asks_the_index_for_more_until_enough_are_allowed(tmp_path: Path) -> None:
+    index = SearchIndex(tmp_path / 'sessions.db')
+    index.ready = True
+    # More disallowed matches rank ahead of the allowed one than the first, overfetched, request returns.
+    ranked = [
+        *(HistoryMatch(messages=[], conversation_id=f'hidden-{n}', run_id=f'run-hidden-{n}') for n in range(10)),
+        HistoryMatch(messages=[], conversation_id='shown', run_id='run-shown'),
+    ]
+    asked: list[int] = []
+
+    async def ranked_search(
+        query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+    ) -> list[HistoryMatch]:
+        asked.append(limit)
+        return ranked[:limit]
+
+    index.source.search = ranked_search
+    allowed: set[str] = {'shown'}
+
+    async def allowed_conversations() -> set[str]:
+        return allowed
+
+    source = IndexedHistorySource(index, SnapshotHistorySource(InMemoryStepStore()), allowed=allowed_conversations)
+
+    async def found(limit: int) -> list[str | None]:
+        asked.clear()
+        matches = await source.search('garnet', conversation_id=None, run_id=None, limit=limit, context_lines=0)
+        return [match.conversation_id for match in matches]
+
+    assert await found(1) == ['shown']
+    assert asked == [3, 9, 27]
+    # The index running out of matches ends the search with what was allowed.
+    assert await found(2) == ['shown']
+    assert asked == [6, 18]
+    allowed = {'absent'}
+    assert await found(1) == []
+    assert asked == [3, 9, 27]
+    # However many disallowed matches rank first, the index is asked at most four times.
+    allowed = {'shown'}
+    ranked = [
+        *(HistoryMatch(messages=[], conversation_id=f'hidden-{n}', run_id=f'run-hidden-{n}') for n in range(200)),
+        HistoryMatch(messages=[], conversation_id='shown', run_id='run-shown'),
+    ]
+    assert await found(1) == []
+    assert asked == [3, 9, 27, 81]
+
+
+async def test_recall_scans_when_sqlite_lacks_fts5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._FTS5_AVAILABLE', False)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    repo = _init_repo(tmp_path / 'repo')
+    await _save(store, steps, 'here', repo)
+    assert search_index(steps) is None
+    assert isinstance(conversation_source(steps), SnapshotHistorySource)
+
+    host = _coder_host(workspace=repo, conversation_id='current', steps=steps, sessions=_StoreCatalog(store))
+    plugin = CoderPlugin[None].from_host(host)
+    await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+    scanned, _ = await _run_search(host=host, query='garnet')
+    assert 'garnet-here' in scanned
+    await plugin.on_session_end(SessionEnd(reason='exit'))
+
+
+async def test_conversation_scope_uses_the_index_once_built(tmp_path: Path) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    await _save(store, steps, 'here', tmp_path)
+    await _save(store, steps, 'there', tmp_path)
+    memory = InMemoryStepStore()
+    assert isinstance(conversation_source(memory), SnapshotHistorySource)
+    assert search_index(memory) is None
+    assert search_index(SessionStepStore(database=tmp_path / 'sessions.db')) is None
+
+    source = conversation_source(steps)
+    assert isinstance(source, IndexedHistorySource)
+    for built in (False, True):
+        if built:
+            index = search_index(steps)
+            assert index is not None
+            await _built(index)
+        matches = await source.search('garnet', conversation_id='here', run_id=None, limit=10, context_lines=0)
+        assert [match.conversation_id for match in matches] == ['here'], built
+        assert (
+            await source.search('garnet', conversation_id='here', run_id='run-there', limit=10, context_lines=0) == []
+        )

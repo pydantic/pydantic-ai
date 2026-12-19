@@ -273,6 +273,9 @@ class SessionStepStore(SqliteStepStore):
     and dropped rather than failing the tool call or the turn. Resume then uses an earlier checkpoint.
     """
 
+    search_database: Path | None = None
+    """The `sessions.db` that conversation search indexes, through a plain `SqliteStepStore`; set by `step_store`."""
+
     async def register_run(self, record: RunRecord) -> None:
         await _unless_locked('run', super().register_run(record))
 
@@ -300,7 +303,9 @@ async def _unless_locked(
 
 def step_store(conversations: SqliteSessionStore) -> SessionStepStore:
     """Where runs over `conversations`, delegated tasks' included, capture their steps."""
-    return SessionStepStore(database=conversations.database, max_snapshots_per_run=8)
+    store = SessionStepStore(database=conversations.database, max_snapshots_per_run=8)
+    store.search_database = conversations.database
+    return store
 
 
 FamilyDefaults = Callable[[str], ModelSettings | None]

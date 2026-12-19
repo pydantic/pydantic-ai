@@ -47,7 +47,7 @@ from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, Tas
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
 from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
-from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
+from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities, search_index
 from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.commands import Command
@@ -59,6 +59,7 @@ from pydantic_ai_pax.plugins import (
     DepsT,
     Plugin,
     PluginHost,
+    SessionEnd,
     SessionStart,
     TaskProgress,
     TurnEnd,
@@ -763,6 +764,14 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     async def on_session_start(self, event: SessionStart) -> None:
         for notice in self._skill_notices:
             self.host.warn(terminal_text(notice))
+        if self.settings.conversation_search and (index := search_index(self.host.conversation.step_store)) is not None:
+            # Searches scan this repository's sessions until the index of every session is built.
+            # Sessions in this process share the build; it is cancelled only once the last of them ends.
+            index.start(self)
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        if (index := search_index(self.host.conversation.step_store)) is not None:
+            await index.stop(self)
 
     async def on_turn_start(self, event: TurnStart) -> None:
         if not event.automated:
