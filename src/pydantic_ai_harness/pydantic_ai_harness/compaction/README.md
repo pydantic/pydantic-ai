@@ -686,7 +686,9 @@ flight); their tokens are the compaction's usage, added to run usage and checked
 cost limits. Like `SummarizingCompaction`, it declines an automatic compaction (any reason but
 `'manual'` or `'context_overflow'`) whose judge or summary request would leave no request after the
 one it precedes under `request_limit`, recording
-`compaction.skipped='request_limit'`. A long history's first compaction sends many judge requests,
+`compaction.skipped='request_limit'`; that is checked when the compaction starts, so a sharing run that
+reserves requests during the judges can still make the summary request after them raise
+`UsageLimitExceeded`. A long history's first compaction sends many judge requests,
 so with a slow judge model it can take minutes.
 
 Its failures follow `SummarizingCompaction`'s: a judge or summary error on a `'manual'` compaction
@@ -1306,7 +1308,9 @@ reserved separately, so sharing runs can still send past `request_limit` while a
 in flight. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`), a summary
 that would leave no request after the one it precedes under `request_limit` isn't written: running
 out of requests means wrapping up, not summarizing. The strategy then leaves the request to the next
-capability and records `compaction.skipped='request_limit'` on a `compact_messages` span. It is filed
+capability and records `compaction.skipped='request_limit'` on a `compact_messages` span. That is checked
+when the compaction starts: a sharing run that reserves requests during a chunked summary can still make a
+later chunk raise `UsageLimitExceeded`. It is filed
 under the parent run's `conversation_id`, so its requests, spans, and cost group with that
 conversation.
 

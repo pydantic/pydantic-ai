@@ -57,6 +57,8 @@ def leaves_a_turn_after_nested_request(ctx: RunContext[object]) -> bool:
     limits = limits_before_parent_request(ctx.usage_limits)
     if limits is None or limits.request_limit is None:
         return True
+    # `_reserve_request` runs at the start of the request step, before the compaction hooks, so the step's own
+    # request is already in the ledger.
     others = max(reserved_requests(ctx.usage) - 1, 0)
     return ctx.usage.requests + others + 2 <= limits.request_limit
 
