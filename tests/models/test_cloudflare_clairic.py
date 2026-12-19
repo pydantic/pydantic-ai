@@ -546,13 +546,22 @@ async def test_images_inline_and_url_download():
         return_value={'data': b'image', 'data_type': 'image/png'},
     ) as download:
         result = await Agent(captured.model, output_type=Output).run(
-            ['Read the invoice.', BinaryContent(data=b'image', media_type='image/jpeg'), image_url]
+            [
+                'Read the invoice.',
+                BinaryContent(data=b'image', media_type='image/jpeg'),
+                BinaryContent(data=b'image', media_type='image/webp'),
+                image_url,
+            ]
         )
     assert result.output.text == 'Invoice'
     download.assert_awaited_once_with(image_url, data_format='bytes', max_bytes=4 * 1024 * 1024)
     body = json.loads(captured.requests[0].content)
-    assert body['images'] == ['data:image/jpeg;base64,aW1hZ2U=', 'data:image/png;base64,aW1hZ2U=']
-    assert json.loads(body['state'])[-1] == {'role': 'user', 'content': '<image 2>'}
+    assert body['images'] == [
+        'data:image/jpeg;base64,aW1hZ2U=',
+        'data:image/webp;base64,aW1hZ2U=',
+        'data:image/png;base64,aW1hZ2U=',
+    ]
+    assert json.loads(body['state'])[-1] == {'role': 'user', 'content': '<image 3>'}
 
 
 @pytest.mark.parametrize(
@@ -832,7 +841,7 @@ async def test_settings_and_absent_state_text():
     assert response.provider_details['truncated'] is True
 
 
-@pytest.mark.parametrize('key', ['model', 'state', 'fields', 'images', 'options'])
+@pytest.mark.parametrize('key', ['model', 'state', 'fields', 'images', 'documents', 'options'])
 async def test_extra_body_cannot_bypass_schema_or_state(key: str):
     captured = mock_model({})
     with pytest.raises(UserError, match='cannot override'):
