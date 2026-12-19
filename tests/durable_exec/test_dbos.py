@@ -3741,7 +3741,7 @@ async def test_dbos_durability_simple_agent(dbos: DBOS) -> None:
 
 
 async def test_dbos_hook_free_agent_execute_tool_span_has_the_models_arguments_at_start(dbos: DBOS) -> None:
-    """A real engine adds no hook that can change the arguments, so the pending span carries them, as on main.
+    """A real engine adds no hook that can change the arguments, so the pending span carries the model's arguments, as it does for an agent without a durability capability.
 
     Not a VCR test: the span's start attributes are what a span processor sees in-process, with no provider
     exchange to record.

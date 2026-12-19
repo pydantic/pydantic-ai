@@ -48,10 +48,10 @@ __all__ = (
     'bind_run_span',
     'bind_tool_call_span',
     'core_span_records_content',
+    'traces_core_spans',
     'current_run_span',
     'open_core_span',
     'run_span_not_recording',
-    'traces_core_spans',
 )
 
 # Raised to defer, skip, retry or replace a call, not because it failed.

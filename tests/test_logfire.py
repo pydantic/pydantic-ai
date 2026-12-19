@@ -4820,7 +4820,7 @@ def test_a_wrapper_ordered_outside_instrumentation_that_changes_an_argument_show
 def test_an_execute_hook_that_changes_nothing_leaves_a_converted_value_as_the_model_sent_it(
     capfire: CaptureLogfire,
 ) -> None:
-    """A number the model sends as a string is an int to the tool: the span still shows the string, as on main.
+    """A number the model sends as a string is an int to the tool: the span still shows the string the model sent.
 
     Harness capabilities such as `Permissions` and `ToolBudgets` override an execute hook without changing any
     argument, so marking every converted value would change what their users' spans show.
@@ -5456,7 +5456,7 @@ def test_a_call_whose_validation_fails_after_a_hook_changed_an_argument_shows_th
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_a_pending_span_has_the_models_arguments_only_when_no_hook_can_change_them() -> None:
-    """The model's own JSON at start, as on main, for an agent with no hook that can change the arguments."""
+    """The model's own JSON at start for an agent with no hook that can change the arguments."""
     hooks = Hooks()
 
     @hooks.on.run

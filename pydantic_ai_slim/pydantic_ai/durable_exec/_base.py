@@ -2156,7 +2156,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     @property
     def _can_change_executed_args(self) -> bool:
-        # Its own `wrap_tool_execute` hands the arguments to the handler unchanged on every exit.
+        # Its own `wrap_tool_execute` hands the arguments to the handler unchanged on every path.
         return _overrides_any(self, BaseDurabilityCapability, _EXECUTED_ARGS_HOOKS)
 
     async def wrap_tool_execute(
