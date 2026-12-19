@@ -1,6 +1,6 @@
 --- expected
 +++ actual
-@@ -36,15 +35,0 @@
+@@ -36,16 +35,0 @@
 -    },
 -    {
 -     "kind": "pydantic_ai.capability_instruction",
@@ -12,11 +12,12 @@
 -      "voice": "instruction",
 -      "tag": null,
 -      "note": null,
+-      "attribution_only": false,
 -      "attributes": []
 -     },
 -     "content": "The job runs in the background.",
 -     "forwarded": false
-@@ -143,15 +127,0 @@
+@@ -144,16 +127,0 @@
 -    },
 -    {
 -     "kind": "pydantic_ai.capability_instruction",
@@ -28,6 +29,7 @@
 -      "voice": "instruction",
 -      "tag": null,
 -      "note": null,
+-      "attribution_only": false,
 -      "attributes": []
 -     },
 -     "content": "The job runs in the background.",
