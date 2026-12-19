@@ -98,10 +98,7 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
         # Asked once per run: a workspace that goes away partway through mustn't rewrite the prompt's prefix.
         if not self._asked:
             self._asked = True
-            if (
-                self._effective_authority == 'operator'  # pyright: ignore[reportPrivateUsage]
-                and ctx.workspace.authority != 'operator'
-            ):
+            if self._effective_authority == 'operator' and ctx.workspace.authority != 'operator':
                 # The run's workspace was selected after `for_run` and is below `'operator'`, so this copy wasn't
                 # lowered for it: leave the path out rather than state it in the application's voice.
                 self._line = None
