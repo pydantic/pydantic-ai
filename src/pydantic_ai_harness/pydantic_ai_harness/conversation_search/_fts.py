@@ -989,7 +989,7 @@ class _SqliteSearchIndex:
             for run_id, (state, rerender) in stale.items():
                 loaded = await self._load(run_id, rerender)
                 try:
-                    await anyio.to_thread.run_sync(self._sync_replace, run_id, state, loaded)
+                    await anyio.to_thread.run_sync(self._sync_replace, run_id, state, loaded, rerender)
                 except _MissingDocument:
                     _logger.debug('Run %s left stale: a document it needs was dropped meanwhile', run_id)
                     continue
@@ -1060,8 +1060,6 @@ class _SqliteSearchIndex:
             # A document held elsewhere is not dropped by replacing this run's rows; a format change renders all again.
             words = self._document_words(conn, record, rows, set(self._rendered) if rerender else held)
         records.fresh_words.clear()
-        if rerender:
-            self._rendered.update(words)
         referenced = {item.sha256 for snapshot in snapshots for item in snapshot}
         stored = [(sha256, *derived) for sha256, derived in records.unsaved.items() if sha256 in referenced]
         messages = [
@@ -1094,7 +1092,7 @@ class _SqliteSearchIndex:
             words[stored[sha256]] = found
         return words
 
-    def _sync_replace(self, run_id: str, state: _State, loaded: _Loaded) -> None:
+    def _sync_replace(self, run_id: str, state: _State, loaded: _Loaded, rerender: bool) -> None:
         with self._connect() as conn, _transaction(conn, 'BEGIN IMMEDIATE'):
             # Another process may have indexed this state, or a newer one that is now current,
             # while the run loaded; or deleted the run, whose text must not come back, even
@@ -1140,6 +1138,9 @@ class _SqliteSearchIndex:
                 '(run_id, registration, snapshot_seq, snapshot_count, format_version) VALUES (?, ?, ?, ?, ?)',
                 (run_id, *state, self._run_format),
             )
+        # A skipped or rolled-back write leaves shared documents for the next run to refresh.
+        if rerender:
+            self._rendered.update((m.hash, m.deltas) for m in loaded.messages if m.words is not None)
 
     async def read(self, query: Callable[[_IndexReader], T]) -> T:
         """Run `query` against the index in one read transaction, on a worker thread."""
