@@ -197,7 +197,7 @@ def _canonical_message(message: ModelMessage) -> ModelMessage:
             run_id=None,
             conversation_id=None,
             instructions=None,
-            metadata=_without_screening_record(message.metadata),
+            metadata=_canonical_metadata(message.metadata),
         )
     # `ModelMessage` is exactly the `ModelRequest | ModelResponse` union, so any
     # other message is a `ModelResponse`.
@@ -209,15 +209,29 @@ _SCREENING_RECORD_KEY = 'input_guardrail'
 """Where `InputGuardrail` records the lowered system prompts it screened, under the reserved framework key."""
 
 
-def _without_screening_record(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-    """`metadata` without `InputGuardrail`'s screening record, and without the reserved key if nothing else is in it."""
+def _canonical_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A request's `metadata` for its dedup key: without `InputGuardrail`'s screening record, in a canonical form.
+
+    The key hashes serialized bytes, so mappings are sorted by key at every level and an empty one is `None`: writing
+    the record back can reorder the metadata and leave an empty mapping behind, which says nothing different.
+    """
     framework = (metadata or {}).get(_FRAMEWORK_METADATA_KEY)
-    if not is_str_dict(framework) or _SCREENING_RECORD_KEY not in framework:
-        return metadata
-    assert metadata is not None
-    rest = {key: value for key, value in framework.items() if key != _SCREENING_RECORD_KEY}
-    others = {key: value for key, value in metadata.items() if key != _FRAMEWORK_METADATA_KEY}
-    return {**others, _FRAMEWORK_METADATA_KEY: rest} if rest else others or None
+    if is_str_dict(framework) and _SCREENING_RECORD_KEY in framework:
+        assert metadata is not None
+        rest = {key: value for key, value in framework.items() if key != _SCREENING_RECORD_KEY}
+        metadata = {key: value for key, value in metadata.items() if key != _FRAMEWORK_METADATA_KEY}
+        if rest:
+            metadata[_FRAMEWORK_METADATA_KEY] = rest
+    return _sorted_mapping(metadata) or None
+
+
+def _sorted_mapping(value: Any) -> Any:
+    """`value` with every mapping in it sorted by key, so its serialized form doesn't depend on insertion order."""
+    if is_str_dict(value):
+        return {key: _sorted_mapping(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_sorted_mapping(item) for item in value]
+    return value
 
 
 def message_hash(message: ModelMessage) -> str:

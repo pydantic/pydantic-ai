@@ -726,6 +726,17 @@ class TestSnapshotHistorySource:
         assert message_hash(with_app) != message_hash(replace(plain, metadata={'app': 2}))
         assert message_hash(other_framework) != message_hash(plain)
 
+        # Writing the record back can reorder the metadata, and leave an empty mapping where there was none.
+        framework_first = replace(plain, metadata={'__pydantic_ai__': {'other': True}, 'app': 1})
+        recorded_last = replace(plain, metadata={'app': 1, '__pydantic_ai__': {'other': True, **record}})
+        assert message_hash(framework_first) == message_hash(recorded_last)
+        assert message_hash(replace(plain, metadata={})) == message_hash(plain)
+        assert message_hash(replace(plain, metadata={'app': {'b': 1, 'a': [{'y': 2, 'x': 1}]}})) == message_hash(
+            replace(plain, metadata={'app': {'a': [{'x': 1, 'y': 2}], 'b': 1}})
+        )
+        # The stored message keeps its metadata as it was.
+        assert framework_first.metadata == {'__pydantic_ai__': {'other': True}, 'app': 1}
+
     async def test_a_request_an_input_guardrail_screens_after_a_frontier_snapshot_does_not_duplicate_the_run(
         self,
     ) -> None:
