@@ -3,9 +3,11 @@
 A pull request carries `area-review:<id>` for every area whose owner should sign off on it. The labeler adds the
 labels, and nothing removes them. The path floor below is the part of the claim that needs no model.
 
-One rule shapes every floor: an area owns its source, its own `docs/<area>/` subtree and its own `tests/<area>/`
+One rule shapes every path floor: an area owns its source, its own `docs/<area>/` subtree and its own `tests/<area>/`
 subtrees, so a change to any of them puts the pull request in the area. Only directories that exist are listed. Where an
 area's tests sit flat in `tests/` (MCP, UI adapters, Temporal helpers), the floor names those files.
+`security-boundary` has no path floor: whether a change widens a boundary depends on what it does, not which
+file it touches.
 """
 
 from __future__ import annotations
@@ -210,6 +212,20 @@ AREAS: tuple[Area, ...] = (
         floor=_floor(
             r'\.github/.*|scripts/.*|THREAT_MODEL\.md|AGENTS\.md|CLAUDE\.md|Makefile|\.pre-commit-config\.yaml'
         ),
+    ),
+    Area(
+        id='security-boundary',
+        scope=(
+            'Security boundaries, across every package: a change that widens what a run, capability, tool, sandbox, '
+            'workspace or model may reach or do (files, the host, the network, credentials, processes, another '
+            "tenant's state, or a higher authority for content), or that sets a new default that does, such as a "
+            'capability that now touches the host unless told otherwise. Claim it only for a change that widens or '
+            'sets such a default: a change that only narrows access, adds a check or fixes a bypass is not in this '
+            'area, even when unsure.'
+        ),
+        doc='THREAT_MODEL.md',
+        # No path floor: whether a change widens a boundary depends on what it does, not which file it touches.
+        floor=_floor(r'(?!)'),
     ),
 )
 
