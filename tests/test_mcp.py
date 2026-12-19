@@ -452,11 +452,11 @@ class TestMCPToolsetConstruction:
             return httpx_module.Response(
                 401,
                 request=request,
+                stream=httpx_module.ByteStream(b'permission denied'),
                 headers={
                     'WWW-Authenticate': 'Bearer realm="mcp"',
                     'Location': f'https://user:pass@example.com:8443{path}?api_key=SECRET',
                 },
-                content=b'permission denied',
             )
 
         client = httpx_module.AsyncClient(
@@ -472,10 +472,10 @@ class TestMCPToolsetConstruction:
         assert error.request.method == method
         assert 'SECRET' not in str(error.request.headers)
         assert str(error.response.request.url) == 'https://example.com:8443'
-        # The response keeps its other headers and its body, but not the one that can carry the full URL.
+        assert str(error.response.url) == 'https://example.com:8443'
+        # The unread streamed response passes through with its headers intact.
         assert error.response.headers['www-authenticate'] == 'Bearer realm="mcp"'
-        assert 'location' not in error.response.headers
-        assert error.response.content == b'permission denied'
+        assert error.response.headers['location'] == f'https://user:pass@example.com:8443{path}?api_key=SECRET'
         # No link in the cause chain carries the rest of the URL either.
         chained: list[BaseException | None] = [error, error.__cause__, error.__context__]
         for link in chained:

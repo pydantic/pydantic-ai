@@ -143,6 +143,12 @@ async def test_naming_measures_the_conversation_without_rendering_it_whole(
     assert await SessionNamer(store=store).name(conversation_id=summary.id, client=NamingClient(generate=generate))
     assert caps and all(cap is not None for cap in caps)
     assert 'Conversation start:' in prompts[0]
+    # The measure itself agrees with the render it replaces, on a transcript past the digest's length.
+    saved = await store.get(conversation_id=summary.id)
+    digest = render(saved.messages, max_chars=2400)
+    exceeds = session_naming._naming_transcript_exceeds  # pyright: ignore[reportPrivateUsage]
+    assert exceeds(saved.messages, limit=len(digest))
+    assert not exceeds(saved.messages, limit=len(render(saved.messages)))
 
 
 async def test_one_long_reply_does_not_leave_the_naming_tail_mostly_empty(tmp_path: Path) -> None:

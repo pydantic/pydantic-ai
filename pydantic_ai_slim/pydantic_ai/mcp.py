@@ -113,27 +113,20 @@ def _status_error_at_origin(
     """A copy of an HTTP status error that exposes only its status and the URL's origin.
 
     The text of such an error carries the server's full URL, path and query included, and the request it
-    carries can hold credentials in its URL and headers, so both are rebuilt: the request keeps only its
-    method and the origin. The response keeps its status code, headers and content, bound to that request,
-    because a caller may still read a header such as `Retry-After` or the error body from it: neither reaches
-    the error's text, and the one header that can carry the full URL, `Location`, is left out. `type(error)`
-    is one of two HTTPX families' errors, and pyright can't pair it with its own `request` and `response`, so
-    it flags the arguments below as the other family's.
+    carries can hold credentials in its URL and headers, so the request is rebuilt with only its method and
+    the origin. The response itself is kept and its request rebound to that copy, so its headers and its
+    body, read or still streaming, pass through exactly as they arrived: only the URL it reports changes.
+    `type(error)` is one of two HTTPX families' errors, and pyright can't pair it with its own `request` and
+    `response`, so it flags the arguments below as the other family's.
     """
     parsed = urlsplit(str(error.request.url))
     origin = f'{parsed.scheme}://{parsed.netloc.rpartition("@")[2]}'
     request = type(error.request)(error.request.method, origin)
-    headers = [(name, value) for name, value in error.response.headers.multi_items() if name.lower() != 'location']
-    response = type(error.response)(
-        error.response.status_code,
-        headers=headers,
-        content=error.response.content,
-        request=request,  # pyright: ignore[reportArgumentType]
-    )
+    error.response.request = request  # pyright: ignore[reportAttributeAccessIssue]
     return type(error)(
         f'HTTP status {error.response.status_code} from {origin}',
         request=request,  # pyright: ignore[reportArgumentType]
-        response=response,  # pyright: ignore[reportArgumentType]
+        response=error.response,  # pyright: ignore[reportArgumentType]
     )
 
 

@@ -162,7 +162,8 @@ class DiskDefinition:
 
 _MAX_USER_DEFINITION_BYTES = 1024 * 1024
 """The largest definition file read at `'user'` authority: the per-file limit `Coder`'s bundled `Skills` discovery
-applies to a `SKILL.md`, so a definition someone else planted in a workspace costs at most that much to read."""
+applies to a `SKILL.md`. A file known to be over it is skipped unread; a backend that reports no size is read in
+full and checked against it afterwards, as `Skills`' `_read_skill` does."""
 
 _USER_DEFINITION_LABEL = 'agent definition'
 """How a note names a definition file at `'user'` authority: not by its path, whose stem is usually the agent's name,
