@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import codecs
 import logging
-import posixpath
 import re
 import sys
 import warnings
@@ -61,7 +60,13 @@ from pydantic_ai_harness.tool_output_limits._payload import (
     to_text,
     truncate_text,
 )
-from pydantic_ai_harness.tool_output_limits._store import SPILL_DIR, OverflowStore, WorkspaceOverflowStore, iter_payload
+from pydantic_ai_harness.tool_output_limits._store import (
+    SPILL_DIR,
+    OverflowStore,
+    WorkspaceOverflowStore,
+    is_inside_dir,
+    iter_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -878,10 +883,13 @@ async def _reads_a_spill(ctx: RunContext[Any], tool_def: ToolDefinition, args: d
         return False
     # Ordinary reads are told apart without asking the workspace for its working directory.
     workspace = ctx.workspace
-    if f'{METADATA_DIR}/{SPILL_DIR}/' not in posixpath.normpath(path) or not workspace.attached:
+    paths = workspace.paths
+    sep = paths.sep
+    spill_marker = f'{METADATA_DIR}{sep}{SPILL_DIR}{sep}'
+    if spill_marker not in paths.normcase(paths.normpath(path)) or not workspace.attached:
         return False
-    spill_dir = posixpath.join(await workspace.working_dir(), METADATA_DIR, SPILL_DIR)
-    return (await workspace.resolve(path)).startswith(spill_dir + '/')
+    spill_dir = paths.join(await workspace.working_dir(), METADATA_DIR, SPILL_DIR)
+    return is_inside_dir(await workspace.resolve(path), spill_dir, workspace)
 
 
 def _text_and_handle(reduction: _Reduction | None) -> tuple[str | None, str | None]:

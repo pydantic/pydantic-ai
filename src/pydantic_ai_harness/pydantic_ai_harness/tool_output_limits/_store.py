@@ -10,7 +10,6 @@ under a key, read it back by handle. `LocalFileOverflowStore` implements it on t
 from __future__ import annotations
 
 import os
-import posixpath
 import re
 import tempfile
 import threading
@@ -135,7 +134,7 @@ class WorkspaceOverflowStore:
         `workspace` is the run's; the store's own `workspace`, when set, is used instead.
         """
         workspace = self._target(workspace)
-        path = posixpath.join(await metadata_dir(workspace, SPILL_DIR), *_segments(key))
+        path = workspace.paths.join(await metadata_dir(workspace, SPILL_DIR), *_segments(key))
         target = await _confine(workspace, path, key)
         await restrict_metadata_dir(workspace, file=(SPILL_DIR, *_segments(key)))
         await workspace.write_bytes(target, data)
@@ -144,9 +143,10 @@ class WorkspaceOverflowStore:
     async def read(self, workspace: Workspace, handle: str) -> bytes:
         """Read a payload back; a handle outside the store directory raises `PermissionError`."""
         workspace = self._target(workspace)
+        paths = workspace.paths
         directory = await metadata_dir(workspace, SPILL_DIR)
-        path = posixpath.normpath(posixpath.join(directory, handle))
-        if not path.startswith(directory.rstrip('/') + '/'):
+        path = paths.normpath(paths.join(directory, handle))
+        if not is_inside_dir(path, directory, workspace):
             raise PermissionError(f'Handle {handle!r} is outside the store directory.')
         target = await _confine(workspace, path, handle)
         await restrict_metadata_dir(workspace)
@@ -165,6 +165,15 @@ class _BoundWorkspaceStore:
         return await self.store.read(self.workspace, handle)
 
 
+def is_inside_dir(path: str, directory: str, workspace: Workspace) -> bool:
+    """Whether `path` is strictly inside `directory` under `workspace.paths` semantics."""
+    paths = workspace.paths
+    sep = paths.sep
+    norm_path = paths.normcase(paths.normpath(path))
+    norm_dir = paths.normcase(paths.normpath(directory)).rstrip(sep)
+    return norm_path.startswith(norm_dir + sep)
+
+
 async def _confine(workspace: Workspace, path: str, name: str) -> str:
     """Return `path` with symlinks resolved, refusing one that leaves the store directory.
 
@@ -172,9 +181,9 @@ async def _confine(workspace: Workspace, path: str, name: str) -> str:
     directory itself (or of `.pydantic-ai-harness`) is refused too, not only one inside it.
     """
     real_working_dir = await workspace.realpath(await workspace.working_dir())
-    real_directory = posixpath.join(real_working_dir, METADATA_DIR, SPILL_DIR)
+    real_directory = workspace.paths.join(real_working_dir, METADATA_DIR, SPILL_DIR)
     real_path = await workspace.realpath(path)
-    if not real_path.startswith(real_directory + '/'):
+    if not is_inside_dir(real_path, real_directory, workspace):
         raise PermissionError(f'Handle {name!r} is outside the store directory.')
     return real_path
 
