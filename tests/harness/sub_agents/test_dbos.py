@@ -8,13 +8,16 @@ from pathlib import Path
 
 import pytest
 
-from pydantic_ai import Agent, Tool
+from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.capabilities import (
+    AbstractCapability,
     DynamicCapability,
+    LocalWorkspace,
     PrefixTools,
     SetToolMetadata,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
+from pydantic_ai.durable_exec import WorkspaceCall, WorkspaceCallResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -27,12 +30,13 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import DynamicToolset
+from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE
 from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Permissions
+from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, SubAgentToolset, TaskControl
 from tests.conftest import try_import
 from tests.harness._deferred_tools import QUESTION, call_then_echo
@@ -312,6 +316,123 @@ async def test_delegation_to_self_alongside_other_agents_survives_recovery(dbos:
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
     assert await handle.get_result(polling_interval_sec=0.01) == 'lead got: from the worker, from the child'
     assert calls == [], 'recovery ran the delegated agents again'
+
+
+async def test_user_disk_agent_is_refused_before_the_workflow_records_anything(dbos: DBOS, tmp_path: Path) -> None:
+    """`agent_folders` adds the delegate toolset at run time, which DBOS refuses as the run is prepared.
+
+    So a definition file at `'user'` authority is never read in a workflow and no step is recorded: a workflow can't
+    be recorded with or without such a read, and has nothing to replay.
+    """
+    folder = tmp_path / '.agents' / 'agents'
+    folder.mkdir(parents=True)
+    (folder / 'researcher.md').write_text(
+        '---\nname: researcher\ndescription: Researches topics.\n---\nYou research.', encoding='utf-8'
+    )
+    calls: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('model')  # pragma: no cover
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(model),
+        name='subagents_user_disk',
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(tmp_path, authority='user'),
+            SubAgents[None](agent_folders='agents'),
+            # A run with a workspace is sequential on DBOS; saying so keeps it from warning.
+            DBOSDurability[None](parallel_execution_mode='sequential'),
+        ],
+    )
+
+    @DBOS.workflow(name='subagents_user_disk')
+    async def workflow() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = str(uuid.uuid4())
+    with (
+        SetWorkflowID(workflow_id),
+        pytest.raises(UserError, match='DynamicToolset cannot be added at runtime with DBOS'),
+    ):
+        await workflow()
+    assert await dbos.list_workflow_steps_async(workflow_id) == []
+    assert calls == []
+
+
+async def test_disk_refusal_keeps_only_the_skills_discovery_prefix(
+    dbos: DBOS, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skills can journal discovery before DBOS refuses the delegate toolset, but agent discovery never starts."""
+    calls: list[str] = []
+
+    operations: list[tuple[str, str]] = []
+    execute = WorkspaceCall.execute
+
+    async def record(call: WorkspaceCall, workspace: Workspace) -> WorkspaceCallResult:
+        operations.append((call.method, call.path))
+        return await execute(call, workspace)
+
+    monkeypatch.setattr(WorkspaceCall, 'execute', record)
+
+    class DiskAgents(SubAgents[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            calls.append('agent folders')  # pragma: no cover
+            await super().before_run(ctx)  # pragma: no cover
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('model')
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def run(name: str, capabilities: list[AbstractCapability[None]]) -> list[str]:
+        agent = Agent(
+            FunctionModel(model),
+            name=name,
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path, authority='user'),
+                *capabilities,
+                DBOSDurability[None](parallel_execution_mode='sequential'),
+            ],
+        )
+
+        @DBOS.workflow(name=name)
+        async def workflow() -> str:
+            return (await agent.run('go')).output
+
+        workflow_id = str(uuid.uuid4())
+        with SetWorkflowID(workflow_id):
+            if name == 'skills_only':
+                assert await workflow() == 'done'
+            else:
+                with pytest.raises(UserError, match='DynamicToolset cannot be added at runtime with DBOS'):
+                    await workflow()
+        return [
+            step['function_name'].removeprefix(f'{name}__')
+            for step in await dbos.list_workflow_steps_async(workflow_id)
+        ]
+
+    control = await run('skills_only', [Skills[None]('skills')])
+    assert calls == ['model']
+    calls.clear()
+    # Bound discovery from the control alone, before DBOS prepares the model request.
+    setup = control[: control.index('DBOS.patch-pydantic_ai:concurrent_units')]
+    assert setup == [
+        'DBOS.patch-pydantic_ai_harness.skills.operator_wins_name_clash',
+        'capability__workspace.call',
+        'capability__workspace.call',
+    ]
+    discovery = operations.copy()
+    assert discovery == [('ensure', ''), ('stat', str(tmp_path / 'skills'))]
+    for name in ('skills_first', 'disk_first'):
+        operations.clear()
+        skills = Skills[None]('skills')
+        disk = DiskAgents(agent_folders='agents')
+        steps = await run(name, [skills, disk] if name == 'skills_first' else [disk, skills])
+        assert calls == []
+        assert steps == setup
+        assert operations == discovery  # No extra reads or substitutions of an agent folder.
 
 
 async def test_plain_delegation_survives_recovery(dbos: DBOS) -> None:

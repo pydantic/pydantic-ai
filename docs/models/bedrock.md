@@ -114,6 +114,8 @@ agent = Agent(model=model, model_settings=bedrock_model_settings)
 
 When `trace` is set to `'enabled'` in the guardrail configuration (as in the example above), the guardrail assessment returned by Bedrock is stored verbatim under the `'trace'` key of [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details], e.g. `result.all_messages()[-1].provider_details['trace']`.
 
+Fields requested with [`bedrock_additional_model_response_fields_paths`][pydantic_ai.models.bedrock.BedrockModelSettings.bedrock_additional_model_response_fields_paths] are stored the same way, as received, under `'additional_model_response_fields'` — for example, requesting `/stop_sequence` makes the stop sequence that fired available as `provider_details['additional_model_response_fields']['stop_sequence']` on both streamed and non-streamed runs. The Pydantic AI Gateway's own cost blocks in that dict are not included.
+
 ### Video input
 
 The Converse API takes video only on Amazon Nova. On every other family, including models that read video on other platforms (Qwen3-VL, Kimi and Nemotron Nano VL reject it on Bedrock, as do Claude, Llama 4 and Pixtral), video in the prompt raises an error, and video a tool returns is replaced by a note saying the model can't read it. A model ID the provider doesn't recognize keeps the default and is sent video.
