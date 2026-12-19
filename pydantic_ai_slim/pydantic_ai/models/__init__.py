@@ -4349,6 +4349,7 @@ def infer_model_profile(model: str) -> ModelProfile:
     provider, model_name = parse_model_id(model)
     if provider is None:
         return DEFAULT_PROFILE
+    provider_class_name = provider
     if provider.startswith('gateway/'):
         # Resolve the gateway prefix once, here: `infer_provider_class` would do it for the class lookup,
         # but genai-prices needs the upstream name too, and `gateway/chat` doesn't contain one.
@@ -4357,7 +4358,9 @@ def infer_model_profile(model: str) -> ModelProfile:
         provider = normalize_gateway_provider(provider)
 
     try:
-        provider_class = infer_provider_class(provider)
+        # Look the class up under the name as written: `gateway/doubleword` normalizes to `openai-chat`,
+        # which would resolve `OpenAIProvider` instead of the route's own provider class.
+        provider_class = infer_provider_class(provider_class_name)
     except ValueError:
         return DEFAULT_PROFILE
 
