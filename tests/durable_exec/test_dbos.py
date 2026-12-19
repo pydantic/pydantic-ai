@@ -26,7 +26,6 @@ import httpx2
 import pytest
 from httpx import AsyncClient
 from opentelemetry.context import Context
-from opentelemetry.sdk.trace import Span, SpanProcessor, TracerProvider
 from pydantic import BaseModel
 
 from pydantic_ai import (
@@ -189,6 +188,7 @@ from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 try:
     import logfire
     from logfire.testing import CaptureLogfire
+    from opentelemetry.sdk.trace import Span, SpanProcessor, TracerProvider
 except ImportError:  # pragma: lax no cover
     pytest.skip('logfire not installed', allow_module_level=True)
 
