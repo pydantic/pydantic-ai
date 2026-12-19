@@ -84,10 +84,25 @@ def worktree_roots(identity: ProjectIdentity) -> list[str]:
             encoding='utf-8' if sys.platform == 'win32' else None,
             timeout=2,
         ).stdout
+    except subprocess.CalledProcessError:
+        try:
+            listing = subprocess.run(
+                [git_executable(), '-C', identity.root, 'worktree', 'list', '--porcelain'],
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding='utf-8' if sys.platform == 'win32' else None,
+                timeout=2,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        # Empty lines delimit the newline-separated checkout records.
+        records = [record.splitlines() for record in listing.split('\n\n') if record]
     except (OSError, subprocess.SubprocessError):
         return []
-    # Each checkout is a run of fields, the first `worktree PATH`, ended by an empty field.
-    records = [record.split('\0') for record in listing.split('\0\0') if record]
+    else:
+        # Each checkout is a run of fields, the first `worktree PATH`, ended by an empty field.
+        records = [record.split('\0') for record in listing.split('\0\0') if record]
     return [
         fields[0].removeprefix('worktree ')
         for fields in records
