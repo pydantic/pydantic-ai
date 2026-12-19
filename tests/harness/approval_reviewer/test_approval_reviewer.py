@@ -1245,7 +1245,7 @@ class TestCheapModelDefault:
         ('reviewer_settings', 'expected'),
         [
             pytest.param(ModelSettings(thinking=False), [False], id='thinking-off'),
-            pytest.param(None, [None], id='default-keeps-run-setting'),
+            pytest.param(None, [None], id='default-leaves-the-reviewer-setting'),
         ],
     )
     async def test_the_review_leaves_thinking_to_the_reviewer_settings(
