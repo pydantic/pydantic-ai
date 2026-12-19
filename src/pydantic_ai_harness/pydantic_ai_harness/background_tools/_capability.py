@@ -16,6 +16,7 @@ import pydantic_core
 from pydantic import ValidationError
 
 from pydantic_ai._instrumentation import exception_type_name, record_exception, set_error_status
+from pydantic_ai._usage_attribution import record_tool_call
 from pydantic_ai._utils import ScopedTask, cancel_and_drain, in_cancelled_anyio_scope
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -1177,8 +1178,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 result = await execute()
             except SkipToolExecution as exc:
                 # A hook skipped the call, so its body never ran for core to count it. Count it here, as core
-                # does for a skip; `_run`'s finally still releases the reservation, leaving one count.
-                ctx.usage.tool_calls += 1
+                # does for a skip; the run's finally still releases the reservation, leaving one count.
+                record_tool_call(ctx.usage)
                 completion = _Completion(
                     tool_name,
                     ctx.max_retries,
@@ -1192,23 +1193,26 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 assert ctx.tool_manager is not None  # Set for every tool call.
                 ctx.tool_manager.failed_tools.discard(tool_name)
                 completion = failure(exc, retry=exc)
-            except (*_RETRIED_ERRORS, *_FAILED_ERRORS) as exc:
+            except (ModelRetry, ValidationError) as exc:
                 # Raised by an execute hook such as `before_tool_execute`. Core counts it outside
                 # `wrap_tool_execute`, so `_settle` does.
-                completion = failure(exc, retry=exc if isinstance(exc, _RETRIED_ERRORS) else None)
+                completion = failure(exc, retry=exc)
+            except _FAILED_ERRORS as exc:
+                completion = failure(exc)
             except anyio.get_cancelled_exc_class():
-                if adopted is None or not adopted.host_cancelled:
+                if adopted is not None and adopted.host_cancelled:
+                    completion = _Completion(
+                        tool_name,
+                        ctx.max_retries,
+                        _format_background_cancelled(tool_name, task_id, adopted.cancel_reason),
+                        dispatched,
+                    )
+                else:
                     # If no cancellation was requested from outside, the tool raised this itself, which a task can't
                     # report as a failure: it cancels the run, like `ctx.cancel()`.
                     await _propagate_requested_cancellation()
                     ctx.cancel()
                     return
-                completion = _Completion(
-                    tool_name,
-                    ctx.max_retries,
-                    _format_background_cancelled(tool_name, task_id, adopted.cancel_reason),
-                    dispatched,
-                )
             else:
                 completion = _Completion(
                     tool_name,
@@ -1219,23 +1223,30 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 )
             self._completed.append(completion)
 
-        async def _run() -> None:
-            # Any other error is the work's own failure, which ends the run as it would for a sequential tool: the
-            # registry raises it. It's raised from outside the group, which would wrap it in an `ExceptionGroup`.
-            errors: list[BaseException] = []
+        return partial(self._run_background_call, ctx, _call, work_id, tool_name)
 
-            try:
-                await _run_call(ctx, partial(_collect_failure, _call, errors))
-            finally:
-                # Core counts a successful call when the tool body returns, replacing this reservation.
-                self._release(ctx, work_id)
-                # Checked here, so a failure the call raised still ends the run if the task is cancelled before the
-                # group exits, as a pending model response cancels the calls still live.
-                if errors:
-                    self._failed = True
-                    _raise_failure(tool_name, errors[0])
+    async def _run_background_call(
+        self,
+        ctx: RunContext[AgentDepsT],
+        call: Callable[[], Awaitable[None]],
+        work_id: str,
+        tool_name: str,
+    ) -> None:
+        """Run one background call, releasing its reservation and re-raising a run-ending failure after it."""
+        # Any other error is the work's own failure, which ends the run as it would for a sequential tool: the
+        # registry raises it. It's raised from outside the group, which would wrap it in an `ExceptionGroup`.
+        errors: list[BaseException] = []
 
-        return _run
+        try:
+            await _run_call(ctx, partial(_collect_failure, call, errors))
+        finally:
+            # Core counts a successful call when the tool body returns, replacing this reservation.
+            self._release(ctx, work_id)
+            # Checked here, so a failure the call raised still ends the run if the task is cancelled before the
+            # group exits, as a pending model response cancels the calls still live.
+            if errors:
+                self._failed = True
+                _raise_failure(tool_name, errors[0])
 
     async def after_node_run(
         self,

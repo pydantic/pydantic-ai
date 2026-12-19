@@ -744,7 +744,11 @@ The user wants you to delete X.\
 
         result = await agent.run('go')
 
-        assert _follow_up_seen(result.all_messages(), 'denied')
+        assert _follow_up_seen(
+            result.all_messages(), 'A permission rule denied this command, so it did not run. Do not retry it.'
+        )
+        # The denied `git push` never reached `Shell`: in this non-repository directory it would have failed there.
+        assert not any('not a git repository' in text for text in _prompt_texts(result.all_messages()))
         assert result.output == 'done'
         assert result.usage.tool_calls == 1
 
