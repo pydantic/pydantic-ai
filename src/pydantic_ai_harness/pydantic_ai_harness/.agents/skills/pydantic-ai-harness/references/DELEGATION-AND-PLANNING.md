@@ -629,7 +629,10 @@ the tool wrote it, not the user or the application. This tells the model the tex
 rather than something the user said, and which pending call it completes. The output goes out as
 written: text in it that looks like `<pyai:data>` or an application frame such as `<system>` gets a
 further note naming the tool as its author, so it cannot end the frame early. A failed call is framed
-the same way with `outcome="failed"`, wrapping the message from `ModelRetry` or `ToolFailed`.
+the same way with `outcome="failed"`, wrapping the message from `ModelRetry` or `ToolFailed`. A
+`SkipToolExecution` raised by a hook instead delivers its result as the call's result — a `ToolDenied`
+with its message and `outcome="denied"` — counts as a successful call, and resets retries, rather than
+ending the run.
 
 ```python
 import asyncio
