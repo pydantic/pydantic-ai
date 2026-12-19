@@ -4962,7 +4962,7 @@ async def test_anthropic_citations_tool_return_documents(allow_model_requests: N
     ]
 
     with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
-        mock_download.return_value = {'data': b'%PDF-1.4 policy', 'content_type': 'application/pdf'}
+        mock_download.return_value = {'data': b'%PDF-1.4 policy', 'data_type': 'application/pdf'}
         await Agent(model, model_settings=ModelSettings(citations=citations)).run(message_history=history)
 
     tool_result = get_mock_chat_completion_kwargs(mock_client)[0]['messages'][-1]['content'][0]
