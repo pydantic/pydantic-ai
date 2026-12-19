@@ -3508,8 +3508,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
         stateless = _without_parts(messages, _renders_state)
         wrapped = wrap(stateless)
-        needed = needed or wrapped is not stateless or (
-            framing_announcement == 'when_needed' and self._adds_system_block(messages)
+        needed = (
+            needed
+            or wrapped is not stateless
+            or (framing_announcement == 'when_needed' and self._adds_system_block(messages))
         )
         if stateless is not messages:
             if needed:
