@@ -1131,11 +1131,10 @@ class ToolManager(Generic[AgentDepsT]):
 
     def _relocates_tools(self) -> bool:
         """Whether the run's capabilities move its tools behind their own: see `relocates_tools`."""
-        assert self.ctx is not None
         # Imported here: `capabilities.abstract` imports this module.
         from .capabilities.abstract import relocates_tools
 
-        root = self.ctx.root_capability
+        root = self.root_capability
         return root is not None and relocates_tools(root)
 
     def _withdrawn(self) -> frozenset[str]:
