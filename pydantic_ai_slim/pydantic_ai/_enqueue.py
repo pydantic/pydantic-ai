@@ -1427,9 +1427,10 @@ class _Added:
         received = self._snapshot.acted_on.get(id(part))
         if received is not None:
             return not _says_the_same_acted_on(acted_on, received)
-        received_for_call = self._snapshot.acted_on_by_call.get(part.tool_call_id, [])
-        if not received_for_call:
-            return bool(acted_on.entries)
+        # A call no received return answered had none of these entries.
+        received_for_call = self._snapshot.acted_on_by_call.get(part.tool_call_id) or [
+            _ActedOn(part.tool_call_id, part.tool_name, {})
+        ]
         return not any(_says_the_same_acted_on(acted_on, old) for old in received_for_call)
 
     def _received_original(self, part: ToolReturnPart[Any, Any]) -> ToolReturnPart[Any, Any] | None:
