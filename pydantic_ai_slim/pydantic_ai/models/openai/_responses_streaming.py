@@ -831,13 +831,11 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
         )
 
     def _map_partial_image(self, chunk: responses.ResponseImageGenCallPartialImageEvent) -> ModelResponseStreamEvent:
-        # Not present on the type, but present on the actual object.
-        # See https://github.com/openai/openai-python/issues/2649
         image_data = base64.b64decode(chunk.partial_image_b64)
         file_part = FilePart(
             content=BinaryImage(
                 data=image_data,
-                media_type=image_generation_media_type(getattr(chunk, 'output_format', None), image_data),
+                media_type=image_generation_media_type(chunk.output_format, image_data),
             ),
             id=chunk.item_id,
         )

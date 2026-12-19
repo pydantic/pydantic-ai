@@ -325,7 +325,8 @@ def map_file_search_tool_call(
 def image_generation_media_type(output_format: str | None, image_data: bytes) -> str:
     """Media type of a generated image: the reported `output_format`, else the one sniffed from the bytes.
 
-    `output_format` is optional and nullable in the API, so `getattr(item, 'output_format', 'png')` still returns `None`.
+    The API may omit `output_format` or send `null`. Bytes that match no known signature fall back to
+    `image/png` rather than raising, so a response that succeeded before this fallback existed still does.
     """
     if output_format:
         return f'image/{output_format}'
@@ -356,7 +357,7 @@ def map_image_generation_tool_call(
         file_part = FilePart(
             content=BinaryImage(
                 data=image_data,
-                media_type=image_generation_media_type(getattr(item, 'output_format', None), image_data),
+                media_type=image_generation_media_type(item.output_format, image_data),
             ),
             id=item.id,
         )
