@@ -101,6 +101,10 @@ from ._tool_choice import ResolvedToolChoice, resolve_tool_choice
 from ._transport_errors import transport_error_message
 
 try:
+    from google.auth.exceptions import (
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
     from google.genai import Client, errors
     from google.genai.types import (
         Blob,
@@ -441,8 +445,38 @@ def _resolve_google_cloud_service_tier(model_settings: GoogleModelSettings) -> G
     return 'pt_then_on_demand'
 
 
+_MAPPED_API_ERRORS = (
+    errors.APIError,
+    httpx2.TransportError,
+    httpx2.HTTPStatusError,
+    GoogleAuthTransportError,
+    GoogleAuthRefreshError,
+)
+"""The errors `_map_api_error` maps, caught at every `GoogleModel` call site."""
+
+
+def _map_google_credential_error(
+    model_name: str, e: GoogleAuthTransportError | GoogleAuthRefreshError
+) -> ModelAPIError:
+    """Map a failed credential refresh, which `google.genai` surfaces as google-auth's own error (#17379).
+
+    See `google_credential_error` for the transient/permanent split.
+    """
+    return _model_errors.google_credential_error(
+        model_name,
+        e,
+        permanent=isinstance(e, GoogleAuthRefreshError)
+        and not e.retryable  # pyright: ignore[reportUnknownMemberType]
+        and not isinstance(e.__cause__, GoogleAuthTransportError),
+    )
+
+
 def _map_api_error(
-    e: errors.APIError | httpx2.TransportError | httpx2.HTTPStatusError,
+    e: errors.APIError
+    | httpx2.TransportError
+    | httpx2.HTTPStatusError
+    | GoogleAuthTransportError
+    | GoogleAuthRefreshError,
     model_name: str,
     model_id_namespace: str = 'google',
 ) -> ModelAPIError:
@@ -463,6 +497,8 @@ def _map_api_error(
         # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
         timeout = isinstance(e, httpx2.TimeoutException)
         return _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout)
+    if isinstance(e, (GoogleAuthTransportError, GoogleAuthRefreshError)):
+        return _map_google_credential_error(model_name, e)
     if (status_code := e.code) >= 400:
         headers = dict(e.response.headers) if e.response is not None else None  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
         # An error chunk inside a stream comes with the stream's own 200 response; its `code` is the error's status.
@@ -522,7 +558,7 @@ def _http_error(
 def _map_api_errors(model_name: str, model_id_namespace: str) -> Generator[None]:
     try:
         yield
-    except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+    except _MAPPED_API_ERRORS as e:
         raise _map_api_error(e, model_name, model_id_namespace) from e
 
 
@@ -1014,7 +1050,7 @@ class GoogleModel(Model[Client]):
                     contents=contents,
                     config=config,
                 )
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _MAPPED_API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._provider.model_id_namespace) from e
         if response.total_tokens is None:
             raise UnexpectedModelBehavior(  # pragma: no cover
@@ -1249,7 +1285,7 @@ class GoogleModel(Model[Client]):
         try:
             with map_decode_errors(self._model_name, errors.UnknownApiResponseError):
                 return await func(model=self._model_name, contents=contents, config=config)  # pyright: ignore[reportReturnType]
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _MAPPED_API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._provider.model_id_namespace) from e
 
     def _settings_overriding_thinking(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
@@ -1468,7 +1504,7 @@ class GoogleModel(Model[Client]):
         try:
             with map_decode_errors(self._model_name, errors.UnknownApiResponseError):
                 first_chunk = await peekable_response.peek()
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _MAPPED_API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._provider.model_id_namespace) from e
         if isinstance(first_chunk, _utils.Unset):
             raise ModelEmptyResponseError(self.model_name, 'Streamed response ended without content or tool calls')
@@ -1847,7 +1883,7 @@ class GeminiStreamedResponse(StreamedResponse):
             # Same fallback and exclusion as in `GoogleModel._process_response`.
             if self._grounding_metadata is None and not self._web_search_billed_per_prompt:
                 _set_web_search_usage(self._usage, self._stream_search_queries, False, billed_per_prompt=False)
-        except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
+        except _MAPPED_API_ERRORS as e:
             raise _map_api_error(e, self._model_name, self._model_id_namespace) from e
 
     def _map_chunk(self, chunk: GenerateContentResponse) -> Iterator[ModelResponseStreamEvent]:
