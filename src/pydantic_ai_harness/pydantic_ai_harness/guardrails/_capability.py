@@ -616,32 +616,44 @@ def _record_screened(ctx: RunContext[Any], owner: str | None, screened: set[_Scr
     for index, message in enumerate(history):
         if not isinstance(message, ModelRequest):
             continue
-        current = [_screening_key(part) for part in message.parts if _is_lowered_part(part)]
-        existing = _own_record(message)
-        records = {guard: [key for key in _recorded_keys(message, guard) if key in current] for guard in existing}
-        if owner is not None:
-            recorded_keys = records.get(owner, [])
-            new = [key for key in current if key in screened and key not in recorded_keys]
-            records[owner] = [*recorded_keys, *new]
-        # Stored as lists, the form a key takes in JSON, so a history read back compares equal.
-        kept: dict[str, Any] = {guard: [list(key) for key in keys] for guard, keys in records.items() if keys}
-        if kept == existing:
+        kept = _kept_records(message, owner, screened)
+        if kept == _own_record(message):
             continue
-        metadata = message.metadata or {}
-        framework = metadata.get(_FRAMEWORK_METADATA_KEY)
-        framework = {
-            key: value for key, value in (framework if is_str_dict(framework) else {}).items() if key != _NAMESPACE_KEY
-        }
-        if kept:
-            framework[_NAMESPACE_KEY] = kept
-        others = {key: value for key, value in metadata.items() if key != _FRAMEWORK_METADATA_KEY}
-        new_metadata = {**others, _FRAMEWORK_METADATA_KEY: framework} if framework else others or None
         # A new message rather than a changed one, since the caller's `message_history` may hold this object.
-        recorded = replace(message, metadata=new_metadata)
+        recorded = replace(message, metadata=_metadata_with_records(message, kept))
         history[index] = recorded
         # And in the run's record of its history, which `result.conversation` is built from, so a conversation saved
         # and continued doesn't screen the prompt again.
         ctx._appended_messages.replace(message, recorded)  # pyright: ignore[reportPrivateUsage]
+
+
+def _kept_records(message: ModelRequest, owner: str | None, screened: set[_ScreeningKey]) -> dict[str, Any]:
+    """The guards' records `message` should hold: each guard's keys for its lowered prompts as they stand now.
+
+    `owner`'s adds the keys of those prompts it has screened since.
+    """
+    current = [_screening_key(part) for part in message.parts if _is_lowered_part(part)]
+    records = {
+        guard: [key for key in _recorded_keys(message, guard) if key in current] for guard in _own_record(message)
+    }
+    if owner is not None:
+        recorded = records.get(owner, [])
+        records[owner] = [*recorded, *(key for key in current if key in screened and key not in recorded)]
+    # Stored as lists, the form a key takes in JSON, so a history read back compares equal.
+    return {guard: [list(key) for key in keys] for guard, keys in records.items() if keys}
+
+
+def _metadata_with_records(message: ModelRequest, records: dict[str, Any]) -> dict[str, Any] | None:
+    """`message`'s metadata with `records` as the guards' records, and without the namespace when there are none."""
+    metadata = message.metadata or {}
+    framework = metadata.get(_FRAMEWORK_METADATA_KEY)
+    framework = {
+        key: value for key, value in (framework if is_str_dict(framework) else {}).items() if key != _NAMESPACE_KEY
+    }
+    if records:
+        framework[_NAMESPACE_KEY] = records
+    others = {key: value for key, value in metadata.items() if key != _FRAMEWORK_METADATA_KEY}
+    return {**others, _FRAMEWORK_METADATA_KEY: framework} if framework else others or None
 
 
 def _own_record(message: ModelRequest) -> dict[str, Any]:
