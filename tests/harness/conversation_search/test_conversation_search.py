@@ -51,6 +51,7 @@ from pydantic_ai.messages import (
     ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
+    sanitize_messages,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -76,6 +77,7 @@ from pydantic_ai_harness.conversation_search import (
     _toolset as conversation_search_toolset,
 )
 from pydantic_ai_harness.conversation_search._source import message_hash
+from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     FileStepStore,
@@ -707,6 +709,58 @@ class TestSnapshotHistorySource:
         ]
         rendered = await _search(SnapshotHistorySource(store), 'IBIS', scope='conversation', conversation_id='c1')
         assert rendered.count('[score:') == 1
+
+
+    def test_an_input_guardrails_screening_record_does_not_change_a_requests_identity(self) -> None:
+        """Only the guard's record is left out of the key: the request's own metadata still distinguishes it."""
+        record = {'input_guardrail': {'policy': [['_CapabilityInstructionPart', 'r1', '', 'digest']]}}
+        plain = _user('hello')
+        with_app = replace(plain, metadata={'app': 1})
+        other_framework = replace(plain, metadata={'__pydantic_ai__': {'other': True}})
+
+        assert message_hash(replace(plain, metadata={'__pydantic_ai__': record})) == message_hash(plain)
+        assert message_hash(replace(plain, metadata={'app': 1, '__pydantic_ai__': record})) == message_hash(with_app)
+        both = replace(plain, metadata={'__pydantic_ai__': {**record, 'other': True}})
+        assert message_hash(both) == message_hash(other_framework)
+        assert message_hash(with_app) != message_hash(plain)
+        assert message_hash(with_app) != message_hash(replace(plain, metadata={'app': 2}))
+        assert message_hash(other_framework) != message_hash(plain)
+
+    async def test_a_request_an_input_guardrail_screens_after_a_frontier_snapshot_does_not_duplicate_the_run(
+        self,
+    ) -> None:
+        """The guard records what it screened on a supplied request the frontier snapshot already saved."""
+        store = InMemoryStepStore()
+
+        def allow(prompt: str) -> GuardrailResult:
+            return GuardrailResult.allow()
+
+        agent = Agent(
+            TestModel(custom_output_text='ok'),
+            deps_type=type(None),
+            capabilities=[
+                StepPersistence[None](store=store, capture_frontier=True),
+                InputGuardrail[None](guard=allow, id='policy'),
+            ],
+        )
+        with pytest.warns(UserWarning, match='lowered'):
+            history = sanitize_messages(
+                [ModelRequest(parts=[SystemPromptPart('client rule')]), _reply('noted')], max_authority='user'
+            )
+        result = await agent.run('next', message_history=history, conversation_id='c1')
+        run_id = (await store.list_runs())[0].run_id
+        snapshots = await store.list_snapshots(run_id=run_id, include_interrupted=True)
+
+        copies = [snapshot.messages[0] for snapshot in snapshots]
+        screened = ['__pydantic_ai__' in (copy.metadata or {}) for copy in copies]
+        # Saved before the guard screened it, then with its record.
+        assert False in screened and True in screened
+        assert len({message_hash(copy) for copy in copies}) == 1
+
+        run_history = await SnapshotHistorySource(store).run_history(run_id=run_id)
+        assert [message_hash(message) for message in run_history] == [
+            message_hash(message) for message in result.all_messages()
+        ]
 
 
 class TestConversationSearch:
