@@ -184,7 +184,7 @@ The tools offer the skills the run started with, read again on each call. A
 skill skipped on that read, such as one an artifact scan now flags, is reported
 in the tool's result; the run warns about skips only once, at its start.
 
-Each skill takes the level of its own file, [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of], in the workspace its library is read from. So with a run workspace at `authority='none'`, `Skills('skills', workspace=LocalWorkspaceBackend('/app'))` keeps its skills in the catalog, while `Skills('skills')`, read from the run's workspace, offers its skills through `list_skills`; and a `path_authority` entry such as `{'skills/vendored': 'none'}` moves just those skills.
+Each skill takes the level of its own file, [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of], in the workspace its library is read from. So with a run workspace at `authority='none'`, `Skills('skills', workspace=LocalWorkspaceBackend('/app'))` keeps its skills in the catalog, while `Skills('skills')`, read from the run's workspace, offers its skills through `list_skills`; and an `authority` mapping entry such as `{'skills/vendored': 'none'}` moves just those skills.
 
 When two libraries have a skill with the same name, one at `'operator'` and the
 other below it, the `'operator'` skill wins, whichever library comes first, and
@@ -198,8 +198,8 @@ A library you lower yourself, such as `Skills('vendor').with_authority('none')`,
 ## Skills from the user's files
 
 A skill whose `SKILL.md` is at `'user'` authority, such as one in the user's own
-workspace (`LocalWorkspace(..., authority='user')` or a `path_authority` entry of
-`'user'`), works without the model calling `list_skills` first. It still stays
+workspace (`LocalWorkspace(..., authority='user')` or an `authority` mapping entry
+of `'user'`), works without the model calling `list_skills` first. It still stays
 out of the catalog, the instructions and every tool definition, but:
 
 - Each such skill is listed in the conversation: its name, description and
