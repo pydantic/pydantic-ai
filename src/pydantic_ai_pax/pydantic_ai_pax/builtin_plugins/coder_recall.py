@@ -69,13 +69,6 @@ _StepRunSpec = tuple[bool, _ConvCacheKey | None]
 _INDEX_RETRY_SECONDS = 60.0
 """How long a process waits before building the search index again after a failure, or while another builds it."""
 
-_INDEX_OVERFETCH = 3
-"""How many times `limit` matches to ask the index for when some conversations are filtered out after ranking,
-and how many times more to ask for again while too few of them are allowed."""
-
-_INDEX_FETCH_ROUNDS = 4
-"""Most requests one filtered search makes to the index before returning the allowed matches it has."""
-
 _WARMUP_QUERY = 'index'
 """Any word: a search with `limit=0` only brings the index up to date."""
 
@@ -464,9 +457,9 @@ def _build_lock(database: Path) -> Generator[bool]:
 class IndexedHistorySource:
     """A `SearchableHistorySource` over a `SearchIndex`, scanning `fallback` until the index is built.
 
-    `allowed` returns the conversations a match may come from, or `None` for any; the index ranks every
-    conversation, so matches outside it are dropped after ranking, and the index is asked for more until
-    `limit` allowed matches are found, it has no more, or `_INDEX_FETCH_ROUNDS` requests were made.
+    `allowed` returns the conversations a match may come from, or `None` for any. The index searches only those,
+    leaving the others out before it ranks and dedups history inherited across runs, so an allowed fork of a
+    conversation left out keeps the history the two share.
     """
 
     def __init__(
@@ -499,23 +492,14 @@ class IndexedHistorySource:
                 limit=limit,
                 context_lines=context_lines,
             )
-        allowed = None if self._allowed is None else await self._allowed()
-        if allowed is None:
-            return await self._index.source.search(
-                query, conversation_id=conversation_id, run_id=run_id, limit=limit, context_lines=context_lines
-            )
-        fetch = limit * _INDEX_OVERFETCH
-        kept: list[HistoryMatch] = []
-        for _ in range(_INDEX_FETCH_ROUNDS):
-            matches = await self._index.source.search(
-                query, conversation_id=conversation_id, run_id=run_id, limit=fetch, context_lines=context_lines
-            )
-            kept = [match for match in matches if match.conversation_id in allowed]
-            # Fewer matches than asked for means the index has no more.
-            if len(kept) >= limit or len(matches) < fetch:
-                break
-            fetch *= _INDEX_OVERFETCH
-        return kept[:limit]
+        return await self._index.source.search(
+            query,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            limit=limit,
+            context_lines=context_lines,
+            conversation_ids=None if self._allowed is None else await self._allowed(),
+        )
 
 
 async def _scan(

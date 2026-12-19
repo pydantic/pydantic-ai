@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.conversation_search import HistoryMatch, SnapshotHistorySource
+from pydantic_ai_harness.conversation_search import SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax.builtin_plugins import coder_recall
@@ -301,51 +302,35 @@ async def test_the_last_owner_ending_cancels_the_build(tmp_path: Path, monkeypat
     assert not index.ready
 
 
-async def test_filtered_recall_asks_the_index_for_more_until_enough_are_allowed(tmp_path: Path) -> None:
-    index = SearchIndex(tmp_path / 'sessions.db')
-    index.ready = True
-    # More disallowed matches rank ahead of the allowed one than the first, overfetched, request returns.
-    ranked = [
-        *(HistoryMatch(messages=[], conversation_id=f'hidden-{n}', run_id=f'run-hidden-{n}') for n in range(10)),
-        HistoryMatch(messages=[], conversation_id='shown', run_id='run-shown'),
-    ]
-    asked: list[int] = []
+async def test_an_allowed_fork_keeps_the_history_it_shares_with_an_archived_source(tmp_path: Path) -> None:
+    """The index leaves out the archived source before it dedups inherited history, so the fork's copy is found."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = step_store(store)
+    shared = _exchange('the shared heron question', 'an answer')
+    forked = [*shared, *_exchange('a follow-up', 'done')]
+    started = datetime.now(UTC)
+    for conversation_id, messages, minute in (('source', shared, 0), ('fork', forked, 1)):
+        await _record_step_run(
+            steps,
+            run_id=f'run-{conversation_id}',
+            conversation_id=conversation_id,
+            messages=messages,
+            started_at=started + timedelta(minutes=minute),
+        )
+    index = search_index(steps)
+    assert index is not None
+    await _built(index)
 
-    async def ranked_search(
-        query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
-    ) -> list[HistoryMatch]:
-        asked.append(limit)
-        return ranked[:limit]
+    async def allowed() -> set[str]:
+        # The source is archived, so recall leaves it out.
+        return {'fork', 'current'}
 
-    index.source.search = ranked_search
-    allowed: set[str] = {'shown'}
-
-    async def allowed_conversations() -> set[str]:
-        return allowed
-
-    source = IndexedHistorySource(index, SnapshotHistorySource(InMemoryStepStore()), allowed=allowed_conversations)
-
-    async def found(limit: int) -> list[str | None]:
-        asked.clear()
-        matches = await source.search('garnet', conversation_id=None, run_id=None, limit=limit, context_lines=0)
-        return [match.conversation_id for match in matches]
-
-    assert await found(1) == ['shown']
-    assert asked == [3, 9, 27]
-    # The index running out of matches ends the search with what was allowed.
-    assert await found(2) == ['shown']
-    assert asked == [6, 18]
-    allowed = {'absent'}
-    assert await found(1) == []
-    assert asked == [3, 9, 27]
-    # However many disallowed matches rank first, the index is asked at most four times.
-    allowed = {'shown'}
-    ranked = [
-        *(HistoryMatch(messages=[], conversation_id=f'hidden-{n}', run_id=f'run-hidden-{n}') for n in range(200)),
-        HistoryMatch(messages=[], conversation_id='shown', run_id='run-shown'),
-    ]
-    assert await found(1) == []
-    assert asked == [3, 9, 27, 81]
+    source = IndexedHistorySource(index, SnapshotHistorySource(InMemoryStepStore()), allowed=allowed)
+    matches = await source.search('heron', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert [(match.conversation_id, match.run_id) for match in matches] == [('fork', 'run-fork')]
+    # Across every conversation, the shared history belongs to the source's earlier run.
+    everything = await index.source.search('heron', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert [match.run_id for match in everything] == ['run-source']
 
 
 async def test_recall_scans_when_sqlite_lacks_fts5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
