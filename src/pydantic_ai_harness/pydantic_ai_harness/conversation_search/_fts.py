@@ -24,7 +24,7 @@ import json
 import logging
 import sqlite3
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -1270,18 +1270,29 @@ class SqliteIndexedHistorySource:
         run_id: str | None,
         limit: int,
         context_lines: int,
+        conversation_ids: Collection[str] | None = None,
     ) -> list[HistoryMatch]:
-        """Return up to `limit` BM25-ranked matches for `query`, indexing runs that changed first."""
+        """Return up to `limit` BM25-ranked matches for `query`, indexing runs that changed first.
+
+        `conversation_ids`, when given, limits the search to the runs of those conversations before history they
+        share is told apart, so a fork is not hidden behind history it shares with a conversation left out, as it
+        would be if the matches were filtered afterwards. It is not part of `SearchableHistorySource`, so
+        `ConversationSearch` never passes it.
+        """
         runs = await self._store.list_runs(conversation_id=conversation_id)
         if run_id is not None:
             runs = [run for run in runs if run.run_id == run_id]
+        if conversation_ids is not None:
+            allowed = set(conversation_ids)
+            runs = [run for run in runs if run.conversation_id in allowed]
         # SQLite before 3.42 cuts a JSON string at a NUL, which would let one run id select another's rows.
         if any('\x00' in run.run_id for run in runs):
             raise ValueError('`SqliteIndexedHistorySource` cannot search a run id holding a NUL character.')
         terms = list(dict.fromkeys(tokenize(query)))
         if not terms:
             return []
-        await self._index.refresh([run.run_id for run in runs], every_run=conversation_id is None and run_id is None)
+        every_run = conversation_id is None and run_id is None and conversation_ids is None
+        await self._index.refresh([run.run_id for run in runs], every_run=every_run)
         windows = await self._index.read(lambda reader: _matches(reader, runs, terms, limit, context_lines))
         return await self._reload(windows)
 
