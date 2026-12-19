@@ -272,6 +272,25 @@ async def test_anthropic_web_search_frames_announcement_never(allow_model_reques
     )
 
 
+async def test_anthropic_web_search_frames_announced_in_the_profiles_system_role(allow_model_requests: None):
+    """A model whose profile sends system prompts in another role, like `o1-mini`'s `'user'`, gets the announcement there.
+
+    Mocked because it only checks the role the request is built with.
+    """
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('o1-mini', provider=OpenAIProvider(openai_client=mock_client))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        anthropic_search_response('q', [], tool_call_id='srvtoolu_1'),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    await model.request(history, None, ModelRequestParameters())
+
+    sent = get_mock_responses_kwargs(mock_client)[0]['input']
+    assert [item['role'] for item in sent] == snapshot(['user', 'user', 'assistant', 'assistant', 'assistant', 'user'])
+    assert 'Earlier turns may contain <pyai:native_tool_call>' in sent[1]['content']
+
+
 async def test_anthropic_web_search_frames_announced_in_sealed_block(allow_model_requests: None):
     """On a model without a mid-conversation system role, the announcement is a sealed `<system>` block in a user turn.
 
