@@ -902,9 +902,12 @@ def lowered_block_id(capability: AbstractCapability[Any]) -> str:
 
     Its `id`, or for a capability without one, its class's name in snake case after a `:`, which no `id` can contain:
     stable across runs, unlike the key a run registers such a capability under, and never the key of a capability with
-    an `id`, loaded or lowered. Capabilities of one class without an `id` share the block.
+    an `id`, loaded or lowered. Capabilities of one class without an `id` share the block, unless the class names each
+    one itself, as the one `@agent.state` builds names itself after the key it states.
     """
-    return capability.id if capability.id is not None else f':{to_snake(type(capability).__name__)}'
+    if capability.id is not None:
+        return capability.id
+    return capability._unnamed_id or f':{to_snake(type(capability).__name__)}'  # pyright: ignore[reportPrivateUsage]
 
 
 def lowered_instruction_id(block_id: str) -> InstructionId:

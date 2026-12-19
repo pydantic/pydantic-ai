@@ -73,10 +73,17 @@ ROLE_SITES: dict[Site, str] = {
         "checked in this function); below it the content is framed user text, and the note is the framework's fixed "
         'wording about the frame (`_note`), naming the author by an id the operator configured'
     ),
-    (CORE + '_capability_parts.py', 'render_capability_part#2', SYSTEM_PART): (
-        "the note (`_note`) before a capability part rendered below 'operator': fixed framework sentences, the "
-        "part class's own `note`, and the author named from its source; it qualifies the content and never vouches "
-        'for it, and the content itself stays in the framed user body'
+    (CORE + '_capability_parts.py', '_framed', SYSTEM_PART): (
+        "the note before a capability part rendered below 'operator', written by `_note` or, for a `StatePart`, "
+        "`_state_note`: fixed framework sentences, the part class's own `note`, the state key and the author named "
+        'from its source; it qualifies the content and never vouches for it, and the content itself stays in the '
+        'framed user body'
+    ),
+    (CORE + '_capability_parts.py', '_render_state_part', SYSTEM_PART): (
+        "a `StatePart` with `effective_authority(part) == 'operator'` (checked in this function), as a system "
+        'message like an instruction change: the operator-authored value or change inside a `<pyai:context>` or '
+        "`<pyai:context_diff>` element, and the framework's fixed supersession and withdrawal sentences; below it the "
+        'statement is framed user text via `_framed`'
     ),
     (CORE + '_capability_parts.py', 'lowered_instruction_statement', SYSTEM_PART): (
         "the framework's fixed 'no longer applies' note naming the capability by its configured id; the lowered "
@@ -117,6 +124,18 @@ ROLE_SITES: dict[Site, str] = {
         'the same fixed no-output feedback, `<system>`-tagged user text in the standing run '
         '(`_retry_feedback_speaks_for_the_harness`)'
     ),
+    (CORE + 'models/__init__.py', 'Model._insert_inline_announcement#2', SYSTEM_PART): (
+        "the framework's own announcement (`lookalike_note_announcement`) next to the first statement of state, where "
+        'the system prompt would otherwise have it; a fixed line that quotes no one'
+    ),
+    (CORE + 'models/__init__.py', '_state_statements', SYSTEM_PART): (
+        "marks the system parts an 'operator' statement of state rendered (`_render_state_part`) as state's, with the "
+        'same text; never raised'
+    ),
+    (CORE + 'models/__init__.py', '_with_plain_state_statements', SYSTEM_PART): (
+        "the same text an 'operator' statement of state rendered in system voice (`_render_state_part`), returned "
+        'as the public part type once `prepare_messages` no longer needs its private mark; never raised'
+    ),
     (CORE + 'models/__init__.py', '_wrapped_system_prompt', SYSTEM_FRAME): (
         'degrades a mid-conversation `SystemPromptPart` to `<system>`-tagged user text on a model without inline '
         'system messages; same text and authority as the part, never raised'
@@ -137,6 +156,13 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + '_framing.py', '_system_lookalike_note', SYSTEM_FRAME): (
         "the framework's fixed note about a lookalike block; it names the sealed tag and the author it derived, "
         'never the lookalike text'
+    ),
+    # Handing a conversation to another model as data.
+    (CORE + '_history_data.py', '_finished', ROLE_LITERAL): (
+        'the `role` attribute of an escaped data element in a history handed to another model, not a role on the '
+        "wire; it is `'system'` only for a system prompt, or an instruction or capability part at 'operator', and only "
+        "when the caller passes `include_system`, and a `describe` relabeling can't give it (`_relabeled` refuses any "
+        'role outside `PartRole`)'
     ),
     # Sampling for an MCP server.
     (CORE + '_mcp.py', 'map_from_mcp_params', SYSTEM_PART): (
@@ -272,7 +298,7 @@ ROLE_SITES: dict[Site, str] = {
         "the framework's note about a lookalike (`lookalike_frame_note`): it names the source, tool or capability, and "
         "doesn't carry the lookalike's text"
     ),
-    (CORE + 'models/__init__.py', 'Model._note_lookalike_frames', SYSTEM_PART): (
+    (CORE + 'models/__init__.py', 'Model._insert_inline_announcement', SYSTEM_PART): (
         "the framework's own announcement (`lookalike_note_announcement`), a fixed line that quotes no one"
     ),
     (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._responses_text_config', ROLE_LITERAL): (

@@ -3,9 +3,10 @@ from __future__ import annotations
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import anyio
@@ -31,7 +32,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
-from pydantic_ai._utils import aclose_all, gather, replace_no_init
+from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, SkipModelRequest, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -40,6 +41,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
     ToolCallPart,
+    _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
@@ -71,7 +73,10 @@ from .abstract import (
     _process_history_held,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
+    _state_context,  # pyright: ignore[reportPrivateUsage]
+    _StateSource,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
+    merged_state,
 )
 from .wrapper import WrapperCapability
 
@@ -79,8 +84,14 @@ if TYPE_CHECKING:
     from pydantic_ai import _agent_graph
     from pydantic_ai.agent.abstract import AbstractAgent
     from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
-    from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, ModelResolutionContext
-    from pydantic_ai.output import OutputContext
+    from pydantic_ai.models import (
+        InstructionVisibility,
+        KnownModelName,
+        Model,
+        ModelRequestContext,
+        ModelResolutionContext,
+    )
+    from pydantic_ai.output import OutputContext, OutputMode, OutputObjectDefinition
     from pydantic_ai.result import FinalResult
     from pydantic_ai.run import AgentRunResult
     from pydantic_graph import End
@@ -108,8 +119,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     """
 
     capabilities: Sequence[AbstractCapability[AgentDepsT]]
-    # Combined capabilities are flattened for hook/tool ordering, but public instruction overrides
-    # belong to the container itself and therefore need a composition view that retains it.
+    # Combined capabilities are flattened for hook/tool ordering, but public instruction and state
+    # overrides belong to the container itself and therefore need a composition view that retains it.
     _instruction_sources: Sequence[AbstractCapability[AgentDepsT]] = field(init=False, repr=False)
     # The hook dispatch order. `capabilities` is the tree (plain groupings merged in, each deferred
     # group kept as one object) that walking and rebuilding use; here a deferred group's children
@@ -135,6 +146,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 isinstance(capability, CombinedCapability)
                 and not is_deferred_group(capability)
                 and type(capability).get_instructions is CombinedCapability.get_instructions
+                and type(capability).get_state is CombinedCapability.get_state
             ):
                 # Its own view, not its `capabilities`: those have already been flattened, so any
                 # container *it* retained would be splatted back out and its override lost. Every
@@ -464,6 +476,39 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             sourced.instruction for sourced in self._collect_child_instructions()
         ]
         return instructions or None
+
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
+        # The composition view, as `_collect_state` walks, so a nested container that took `get_state` over is asked.
+        return merged_state(
+            [
+                partial(capability.get_state, _state_context(ctx, capability))
+                for capability in self._ordered_instruction_sources()
+                if capability._states_now(ctx)
+            ]
+        )
+
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        if not self._states_now(ctx):
+            return []
+        if type(self).get_state is not CombinedCapability.get_state:
+            # A subclass that overrides `get_state` decides what this container says, as one that overrides
+            # `get_instructions` does. What it says can be its children's state, so it's stated at no more authority
+            # than any child has, as a wrapper's is.
+            state = await await_maybe(self.get_state(_state_context(ctx, self)))
+            return [_StateSource(self, state or {}, self._state_authority)]
+        # The composition view, which keeps a nested container that took `get_state` over.
+        return [
+            source
+            for capability in self._ordered_instruction_sources()
+            for source in await capability._collect_state(ctx)
+        ]
+
+    @property
+    def _state_authority(self) -> Authority:
+        authority = self._effective_authority
+        for capability in self._dispatch:
+            authority = _lower_authority(authority, capability._state_authority)
+        return authority
 
     def _ordered_instruction_sources(self) -> list[AbstractCapability[AgentDepsT]]:
         """The composition view, in the order the ordering pass settled the leaves into.
@@ -1486,7 +1531,7 @@ class _HeldHandler:
         self._held = held
         self._inner = inner
         self._snapshot = snapshot_messages(request_context.messages)
-        self._instructions = copy_said(request_context.model_request_parameters.instruction_parts or [])
+        self._instructions = _InstructionsSaid.of(request_context)
         # Each response with a copy of it, so a change made to it in place isn't taken for the handler's.
         self.returned: list[tuple[ModelResponse, ModelResponse]] = []
         # Each error with what it told the model when raised, so one changed before it's re-raised isn't handed on.
@@ -1967,7 +2012,7 @@ async def _request_hook_held(
         return await run_hook(cap_ctx, request_context)
     snapshot = snapshot_messages(request_context.messages)
     mirrored = _MirroredHistory.of(request_context.messages)
-    instructions = copy_said(request_context.model_request_parameters.instruction_parts or [])
+    instructions = _InstructionsSaid.of(request_context)
 
     def hold_added() -> None:
         hold_added_messages(request_context.messages, snapshot, *held)
@@ -1994,16 +2039,54 @@ async def _request_hook_held(
     return request_context
 
 
+@dataclass
+class _InstructionsSaid:
+    """What decides the request's instructions before a hook ran, for `_check_instructions_unchanged`."""
+
+    # Each instruction part, with whether it goes to the system prompt or to the history.
+    parts: list[tuple[InstructionPart, InstructionVisibility]]
+    # The template the output schema's instructions are rendered with.
+    prompted_output_template: str | Literal[False] | None
+    # The output schema those instructions describe, with its name and descriptions, and the mode that decides whether
+    # they're rendered at all.
+    output_object: OutputObjectDefinition | None
+    output_mode: OutputMode
+
+    @classmethod
+    def of(cls, request_context: ModelRequestContext) -> _InstructionsSaid:
+        params = request_context.model_request_parameters
+        parts = params.instruction_parts or []
+        return cls(
+            parts=list(zip(copy_said(parts), [params.instruction_visibility_of(part) for part in parts])),
+            prompted_output_template=params.prompted_output_template,
+            # Copied, as a hook can edit its JSON schema in place.
+            output_object=deepcopy(params.output_object),
+            output_mode=params.output_mode,
+        )
+
+
 def _check_instructions_unchanged(
-    held: tuple[str, Authority], instructions: Sequence[InstructionPart], request_context: ModelRequestContext
+    held: tuple[str, Authority], instructions: _InstructionsSaid, request_context: ModelRequestContext
 ) -> None:
     """Raise if a capability below `'operator'` added to or changed the request's instructions.
 
     The model reads them as the operator's, so there's no lower authority to hold them to. Removing them adds nothing.
+    Where each one goes, and the output instructions `Model.prepare_request` renders from the output mode, template
+    and schema, decide what the system prompt says too, so a part that moves between the system prompt and the
+    history, or a change to any of those, is refused.
     """
-    if any(
-        not any(says_the_same(part, old) for old in instructions)
-        for part in request_context.model_request_parameters.instruction_parts or ()
+    params = request_context.model_request_parameters
+    if (
+        any(
+            not any(
+                says_the_same(part, old) and params.instruction_visibility_of(part) == visibility
+                for old, visibility in instructions.parts
+            )
+            for part in params.instruction_parts or ()
+        )
+        or params.prompted_output_template != instructions.prompted_output_template
+        or params.output_object != instructions.output_object
+        or params.output_mode != instructions.output_mode
     ):
         capability_id, ceiling = held
         raise UserError(

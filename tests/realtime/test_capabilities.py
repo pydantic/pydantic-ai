@@ -3017,6 +3017,47 @@ async def test_capability_with_uncalled_hook_warns() -> None:
     ]
 
 
+async def test_state_warns_that_a_session_does_not_collect_it() -> None:
+    """A session doesn't collect state yet, so `get_state` and the state decorators warn, and nothing else does.
+
+    A `Capability` with no state functions doesn't warn, and a state function below `'operator'` doesn't set off the
+    warning about lowered instructions: it has none.
+    """
+
+    class _Stated(AbstractCapability[None]):
+        def get_state(self, ctx: RunContext[None]) -> dict[str, str]:
+            return {'doc': 'The document.'}  # pragma: no cover
+
+    class Overriding(Capability[None]):
+        def get_state(self, ctx: RunContext[None]) -> dict[str, str]:
+            return {'doc': 'The document.'}  # pragma: no cover
+
+    shop = Capability[None](id='shop')
+
+    @shop.state(authority='user')
+    def cart() -> str:
+        return 'milk'  # pragma: no cover
+
+    agent = Agent[None, str](
+        capabilities=[_Stated(), Overriding(id='doc'), shop, Capability(id='plain')], deps_type=type(None)
+    )
+
+    @agent.state(authority='user')
+    def page() -> str:
+        return 'checkout'  # pragma: no cover
+
+    with pytest.warns(UserWarning) as record:
+        await _drain(agent, _RecordingModel())
+    assert sorted(str(warning.message) for warning in record) == sorted(
+        [
+            _uncalled_hooks_warning('`_Stated`', '`get_state`'),
+            _uncalled_hooks_warning("`Overriding` (id='doc')", '`get_state`'),
+            _uncalled_hooks_warning("`Capability` (id='shop')", '`get_state`'),
+            _uncalled_hooks_warning("`@agent.state` function for 'page'", '`get_state`'),
+        ]
+    )
+
+
 async def test_prepare_model_request_hook_warns() -> None:
     """A session makes no model request attempts, so a `prepare_model_request` hook never runs."""
 

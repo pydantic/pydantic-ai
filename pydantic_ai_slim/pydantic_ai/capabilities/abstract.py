@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import warnings
 from abc import ABC
 from collections import Counter
@@ -178,6 +179,8 @@ _REALTIME_UNCALLED_HOOKS: tuple[str, ...] = (
     'after_output_process',
     'wrap_output_process',
     'on_output_process_error',
+    # A session doesn't collect state yet: https://github.com/pydantic/pydantic-ai/issues/18593
+    'get_state',
 )
 """Hooks a realtime session never calls: it has no graph nodes, no per-request boundary, and no output stage.
 
@@ -284,6 +287,67 @@ class _LoweredInstructionSource(Generic[AgentDepsT]):
     replaces; its toolsets' instructions are always included."""
     gate: AbstractCapability[AgentDepsT] | None = None
     """The deferred group holding the block back: it is stated only once that group is loaded."""
+
+
+@dataclass(frozen=True)
+class _StateSource(Generic[AgentDepsT]):
+    """The state one capability states this request, with the authority it states it at."""
+
+    capability: AbstractCapability[AgentDepsT]
+    state: Mapping[str, Any]
+    authority: Authority
+    on_change: Literal['append', 'rewrite'] | None = None
+    """How the history keeps a changed value, when it isn't the capability's own `_state_on_change`, as for a
+    `@capability.state` function's."""
+
+
+def merged_state(
+    getters: Sequence[Callable[[], Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]]],
+) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
+    """What `getters` return, merged in order, later keys winning: sync if every one is, otherwise an awaitable.
+
+    So a container or a `Capability` relaying sync state stays sync for an override that calls `super().get_state()`.
+    Each getter is called only once the ones before it are done, so an error or a cancellation never leaves a later
+    getter's coroutine unawaited.
+    """
+    resolved: list[Mapping[str, Any] | None] = []
+    for index, get in enumerate(getters):
+        state = get()
+        if inspect.isawaitable(state):
+            return _merged_later(resolved, state, getters[index + 1 :])
+        resolved.append(state)
+    return _merge(resolved)
+
+
+async def _merged_later(
+    resolved: list[Mapping[str, Any] | None],
+    pending: Awaitable[Mapping[str, Any] | None],
+    getters: Sequence[Callable[[], Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]]],
+) -> Mapping[str, Any] | None:
+    resolved = [*resolved, await pending]
+    for get in getters:
+        resolved.append(await _utils.await_maybe(get()))
+    return _merge(resolved)
+
+
+def _merge(states: Sequence[Mapping[str, Any] | None]) -> Mapping[str, Any] | None:
+    merged: dict[str, Any] = {}
+    for state in states:
+        merged.update(state or {})
+    return merged or None
+
+
+def _state_context(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> RunContext[AgentDepsT]:
+    """`ctx` for `capability`'s `get_state`: attributed to it, unless `ctx` is a capability's with less authority.
+
+    A wrapper hands its context to the tree it wraps, so what that tree's `get_state` enqueues is held to the wrapper's
+    authority, as what its hooks enqueue is: attributing the context to a capability inside never raises it.
+    """
+    owner = ctx._capability  # pyright: ignore[reportPrivateUsage]
+    authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+    if owner is not None and _lower_authority(owner._effective_authority, authority) != authority:  # pyright: ignore[reportPrivateUsage]
+        return ctx
+    return ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
 
 
 _ModelRequestHook: TypeAlias = Literal[
@@ -810,6 +874,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return self._realtime_uncalled_hooks_overriding(AbstractCapability)
 
+    @property
+    def _realtime_name(self) -> str:
+        """How a realtime session's warning about this capability names it."""
+        return f'`{type(self).__name__}`' + (f' (id={self.id!r})' if self.id else '')
+
     def _realtime_uncalled_hooks_overriding(self, base: type[AbstractCapability[Any]]) -> tuple[str, ...]:
         """The realtime-uncalled hooks this capability's class overrides relative to `base`."""
         return tuple(hook for hook in _REALTIME_UNCALLED_HOOKS if getattr(type(self), hook) is not getattr(base, hook))
@@ -1079,6 +1148,90 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return None
 
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
+        """Generate the current value of each piece of state the model should see, by key, or None.
+
+        This state is generated: computed from the run context when each model request is made, such as by looking
+        something up, reading a cache or reading `deps`. It's what the model is shown, not the capability's own stored
+        state: a capability's own run state, the working state it keeps for itself while a run lasts, is never sent to
+        the model. `get_state()` can read such state and return the part the model should see.
+
+        Called before each model request, like the instructions are resolved, with the keys this capability states and
+        their values: text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent], or any value Pydantic can
+        serialize to JSON, which is sent as compact JSON. The framework records what changed in history as
+        [`StatePart`][pydantic_ai.messages.StatePart]s, so there's nothing to emit: it leaves out a key whose value didn't
+        change, sends a change to a JSON value as a JSON Patch and one to text as a diff when that's shorter, states the
+        full value again now and then and after a compaction, and withdraws a key this capability stated before and now
+        leaves out of the mapping, or returns with the value `None`, and every key it stated once the agent no longer has
+        it.
+
+        State reaches the model with the capability's authority (the `authority` class attribute or
+        [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority]): at `'operator'` in the
+        application's voice, as an instruction change is (a mid-conversation system message where the model supports
+        one, and a `<system>` block in the user turn where it doesn't), and below it as framed data on the user
+        channel, with a note saying where it came from. Anything the user wrote or controls, such as their name or a UI's state, belongs in a capability at
+        `'user'`; state a tool or server reports in one at `'none'`. Use [`@agent.state`][pydantic_ai.agent.Agent.state] or
+        [`@capability.state`][pydantic_ai.capabilities.Capability.state] to state state from a function of the run
+        context without writing a capability class.
+
+        Keep it quick and free of side effects: it runs on the agent's event loop before every request. Under
+        [durable execution](../durable_execution/overview.md) it runs in workflow code, and again on every replay, so it
+        must be deterministic: read values from the run's `deps`, or fetch them through a
+        [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do
+        I/O directly. A capability that
+        [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading] states its state once it's loaded.
+        Capabilities are asked first to last, so when two state the same key, the later one's value is the one
+        recorded.
+
+        It may be `async def`, for state it has to await, such as from a durable operation. An override that relays
+        `super().get_state(ctx)` then gets an awaitable whenever what it relays is async (a `Capability` with an async
+        `@capability.state` function, say), so it should be `async def` too and await the result when it's awaitable.
+        """
+        return None
+
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        """The state each capability in this tree states, with the authority it states it at, in composition order.
+
+        A capability that defers loading isn't asked until it's loaded: its `get_state` may need what loading sets up.
+        Async so that an `@agent.state` or `@capability.state` function may be async.
+        """
+        if type(self).get_state is AbstractCapability.get_state or not self._states_now(ctx):
+            return []
+        state = await _utils.await_maybe(self.get_state(_state_context(ctx, self)))
+        return [_StateSource(self, state or {}, self._effective_authority)]
+
+    def _states_now(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether this capability's tree may state its state this request: it doesn't defer loading, or it's loaded.
+
+        The gate every other hook of a deferred capability has, so a deferred group's members wait for the group.
+        """
+        return self.defer_loading is not True or (
+            self.id is not None and ctx._is_deferred_capability_dispatch_active(self.id)  # pyright: ignore[reportPrivateUsage]
+        )
+
+    @property
+    def _state_on_change(self) -> Literal['append', 'rewrite']:
+        """How the history keeps a changed value of this capability's state: see `StatePart.on_change`."""
+        return 'append'
+
+    @property
+    def _unnamed_id(self) -> str | None:
+        """What names this capability in history when it has no `id`, starting with a `:`, or `None` for its class's name.
+
+        See `lowered_block_id`. A capability that has no `id` but states something only it states, such as the one
+        `@agent.state` builds, names itself after that, so its statements name what they're from.
+        """
+        return None
+
+    @property
+    def _state_authority(self) -> Authority:
+        """The lowest authority any state this capability's `get_state` can return is stated at.
+
+        What a wrapper or container that overrides `get_state` says can be this capability's state, so it's stated at
+        no more than this.
+        """
+        return self._effective_authority
+
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         """Return this capability's instructions, each paired with the id to address it by.
 
@@ -1257,11 +1410,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         native compaction's request don't get the settings yet
         ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)).
 
-        Any agent run started inside the run, such as a capability's summary or review, or a run a history processor
-        or output validator starts, is asked about too, after the capabilities of the runs it was started in, so check
-        `model` before adding a credential that only one provider should see. A run a tool or an output function
-        starts, such as a sub-agent it delegates or hands off to, isn't asked about by the enclosing run's
-        capabilities, whichever toolset runs it: it may send its requests to another model or provider, so a
+        Any agent run started by the run's own steps and hooks, such as a capability's summary or review, or a run a
+        history processor or output validator starts, is asked about too, after the capabilities of the runs it was
+        started in, so check `model` before adding a credential that only one provider should see. A run a tool or an
+        output function starts, such as a sub-agent it delegates or hands off to, isn't asked about by the enclosing
+        run's capabilities, whichever toolset runs it, and neither is a run the application starts in its own code
+        around the run: inside an open `agent.iter()` or `agent.run_stream()` block, in a task created there, or
+        after the run (code a hook runs around a run it started is the hook's, so a run started there is asked
+        about by the hook's run). Such a run may send its requests to another model or provider, so a
         sub-agent that should get the same settings is passed them explicitly, with its own capability or
         `model_settings`. `model` is the model the request is handed to: a
         [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent
