@@ -17,6 +17,9 @@ Explore and plan with read-only tools and bundled `Planning` until a person appr
 - **Cache-safe instructions**: states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only dynamic `InstructionPart` (`on_change='append'`) and withdraws them cleanly when plan mode exits, leaving the earlier prompt-cache prefix intact.
 - **In-run approval**: registers `exit_plan_mode(summary='')` (`sequential=True`), which raises `ApprovalRequired`. Approving it leaves plan mode, so the same run continues immediately under normal permissions. For static `PlanMode()`, approval holds for the rest of the conversation and is recorded in history metadata for follow-up turns and durable replay (see [Dynamic toggling and `Permissions`](#dynamic-toggling-and-permissions) for dynamic `active=` callbacks). Declining stays in plan mode and forwards optional feedback so the model can revise.
 
+> [!WARNING]
+> **Best effort, not a security boundary.** `PlanMode` denies the tool kinds and commands listed above while it's active, by what each call declares. It keeps an agent that's planning from changing things by accident, but it doesn't stop one that works around it, for example through a tool it doesn't classify. For work you don't trust, run the agent in a [sandboxed workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#your-machine-or-a-sandbox).
+
 ## Quick start
 
 ```python
