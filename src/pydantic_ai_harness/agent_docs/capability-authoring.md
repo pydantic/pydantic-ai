@@ -209,6 +209,28 @@ This is the same boundary as `core-boundary.md`, one level down: there, harness
 does not reimplement core semantics; here, a capability does not reimplement its
 dependency's operational policy.
 
+## Lazy Setup
+
+A capability may be deferred (`defer_loading=True`), so it can be loaded mid-run or never. Start its resources at activation:
+
+- Put resources in a toolset the capability owns, whose `__aenter__`/`__aexit__` the framework times by activation, or start them on first use and release them in `on_deactivate` or the owned toolset's `__aexit__`. Don't start them in `__init__`, `for_run`, `before_run` or `wrap_run`. A failure to enter an owned toolset when the model loads the capability becomes a readable load failure.
+- `before_run` is a check, not setup. It never runs for a capability loaded mid-run, so whatever the tools need must also work without it. Setup and teardown that must work then go in `on_activate`/`on_deactivate`.
+- Instructions that need I/O go in the capability's own instructions; a deferred capability's are resolved at the load.
+- Don't wait inside a hook for the capability to be loaded: a deferred capability's per-step hooks are skipped until it's active. In a toolset's `prepare` callback or another capability's hooks, check the deferred capability's ID, for example `'ledger' in ctx.active_capability_ids`.
+- Per-run state lives on the run, not the shared capability instance.
+
+| Hook | Runs | Use it for |
+|---|---|---|
+| `for_run` | Once per run, before any run hook | A fresh instance for per-run state; no resources |
+| `before_run` | Once, as the run starts, for capabilities active then | Run-wide checks, not setup |
+| `wrap_run` | Once, around the whole run, for capabilities active when it starts | Wrapping the run (tracing, timing), not setup a mid-run load needs |
+| `on_activate` | Each activation, including a mid-run load | Setup that isn't a toolset |
+| `on_deactivate` | Run end, also on failure or cancellation, or when a per-step `DynamicCapability` drops it | Releasing what `on_activate` set up |
+| `after_run` | After the run produces a result | Changing the result, not cleanup |
+| Owned toolset `__aenter__`/`__aexit__` | Before `on_activate` / after `on_deactivate` | Connections and processes the tools use. Overlapping runs can enter the same toolset. For shared resources, lock the entry count and resource changes, open on first entry and close on last exit. |
+
+The core docs have the details: [Setting up lazily](../../../docs/capabilities/custom.md#lazy-setup).
+
 ## Composition Checks
 
 Before treating a capability as done, check how it composes with:

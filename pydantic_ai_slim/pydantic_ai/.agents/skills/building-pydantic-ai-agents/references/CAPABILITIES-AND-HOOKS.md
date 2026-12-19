@@ -307,6 +307,26 @@ Under durable execution, override `durable_traits()` to return a `DurableTraits`
 - Both run in workflow code on durable engines, with `before_run`'s I/O rules: I/O goes through `@durable_operation`s. Whether they fire is decided from message history, so a replay fires them at the same points. An engine that suspends a run by ending it (AWS Lambda, Absurd, pgtask) doesn't fire `on_deactivate` at the suspension, nor roll back a load it interrupts: it fires once, at the end of the resumed run, on the resumed run's own copies. So on an engine whose worker keeps running (Absurd, pgtask), what `on_activate` set up in memory before the suspension isn't released: don't hold process resources that need an explicit release there. Toolsets still exit at the suspension. A realtime session is a run and fires them too.
 - `Hooks` registers them as `hooks.on.activate` and `hooks.on.deactivate`.
 
+### Set Up Lazily
+
+A deferred capability may be loaded mid-run or never, so start resources when it becomes active:
+
+1. Put resources in a toolset the capability owns (`get_toolset()`), or start them on first use. Owned toolsets are entered at activation, and a failure to enter one when the model loads the capability is a readable load failure. A resource started on first use must still be released in `on_deactivate` or the owned toolset's `__aexit__`. Never start resources in `__init__`, `for_run`, `before_run` or `wrap_run`.
+2. `before_run` is a check, not setup: it never runs for a capability loaded mid-run. Other setup goes in `on_activate`/`on_deactivate` (above).
+3. Instructions that need I/O belong in the capability's own instructions; a deferred capability's are resolved at the load.
+4. Don't wait inside a hook for the capability to be loaded: a deferred capability's per-step hooks are skipped until it's active. In a toolset's `prepare` callback or another capability's hooks, check the deferred capability's ID, for example `'ledger' in ctx.active_capability_ids`.
+5. Per-run state lives on the run, not the shared capability instance (see the next section).
+
+| Hook | Runs | Use it for |
+|---|---|---|
+| `for_run` | Once per run, before any run hook | A fresh instance for per-run state; no resources |
+| `before_run` | Once, as the run starts, for capabilities active then | Run-wide checks, not setup |
+| `wrap_run` | Once, around the whole run, for capabilities active when it starts | Wrapping the run (tracing, timing), not setup a mid-run load needs |
+| `on_activate` | Each activation, including a mid-run load | Setup that isn't a toolset |
+| `on_deactivate` | Run end, also on failure or cancellation, or when a per-step `DynamicCapability` drops it | Releasing what `on_activate` set up |
+| `after_run` | After the run produces a result | Changing the result, not cleanup |
+| Owned toolset `__aenter__`/`__aexit__` | Before `on_activate` / after `on_deactivate` | Connections and processes the tools use. Overlapping runs can enter the same toolset. For shared resources, lock the entry count and resource changes, open on first entry and close on last exit. |
+
 ### Isolate Mutable State Per Run
 
 Assume a capability instance may outlive and be reused across runs, including concurrent ones. Mutating its fields from hooks, tools, dynamic callables, or other code executed during a run will therefore share state across sequential and concurrent runs.
