@@ -6,7 +6,7 @@ from pydantic_ai_pax.__main__ import main as pax_main
 
 DEPRECATION = (
     '`clai2` is now `pax`: install it with `uv tool install pydantic-ai-pax`. '
-    'The `clai2` and `pydantic-clai2` commands will be removed in a future release.'
+    'The `clai2` and `pydantic-clai2` commands will be removed with the Pydantic AI Harness 1.0 release.'
 )
 
 
