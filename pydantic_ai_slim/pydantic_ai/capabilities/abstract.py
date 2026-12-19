@@ -1223,7 +1223,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         output function starts, such as a sub-agent it delegates or hands off to, isn't asked about by the enclosing
         run's capabilities, whichever toolset runs it, and neither is a run the application starts in its own code
         around the run: inside an open `agent.iter()` or `agent.run_stream()` block, in a task created there, or
-        after the run. Such a run may send its requests to another model or provider, so a
+        after the run (code a hook runs around a run it started is the hook's, so a run started there is asked
+        about by the hook's run). Such a run may send its requests to another model or provider, so a
         sub-agent that should get the same settings is passed them explicitly, with its own capability or
         `model_settings`. `model` is the model the request is handed to: a
         [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent

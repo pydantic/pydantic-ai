@@ -2107,8 +2107,8 @@ def current_enclosing_runs() -> tuple[RunContext[Any], ...]:
     A run started by a run's own steps and hooks is started in it. A run a tool function starts, such as a
     sub-agent it delegates to, is started in none of them, and neither is one the application starts in the caller's
     block of an `iter()` or `run_stream()`, in a task created there, or after that run (it is started only in the runs
-    that run was started in): it may send its requests to another model or provider, which a credential the
-    enclosing runs' capabilities add must not reach.
+    that run was started in, so a hook's own nested run keeps its hook's run): it may send its requests to
+    another model or provider, which a credential the enclosing runs' capabilities add must not reach.
     """
     current = _CURRENT_RUN_CONTEXT.get()
     if current is None or _in_tool_function(current, _TOOL_FUNCTION_RUN_CONTEXT.get()):
