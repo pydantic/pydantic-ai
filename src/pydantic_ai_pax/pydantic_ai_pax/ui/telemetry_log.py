@@ -102,10 +102,12 @@ def _writes(
 
 
 def _shown(logger: logging.Logger | None) -> bool:
-    """Whether the logger, or an ancestor its records propagate to, writes records out to an application handler."""
+    """Whether `logger` already has a writing handler, or an ancestor it propagates to has an application handler."""
+    include_log_files = True
     while logger is not None:
-        if _writes(logger, include_log_files=False):
+        if _writes(logger, include_log_files=include_log_files):
             return True
+        include_log_files = False
         logger = logger.parent if logger.propagate else None
     return False
 
@@ -148,7 +150,9 @@ def unhandled_log(
     for logger in loggers:
         logger.addHandler(handler)
     previous_last_resort = logging.lastResort
-    replace_last_resort = catch_last_resort and previous_last_resort is not None
+    replace_last_resort = (
+        catch_last_resort and previous_last_resort is not None and not isinstance(previous_last_resort, _LogFile)
+    )
     if replace_last_resort:
         logging.lastResort = handler
     try:

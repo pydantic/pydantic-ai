@@ -480,6 +480,9 @@ def test_runtime_log_detaches_and_restores_fastmcp_stderr_handlers(
             with runtime_log(tmp_path / 'inner.log', console=Console(file=io.StringIO())):
                 detach_fastmcp_logger()
                 assert fastmcp_logger.handlers == []
+                # Nested `runtime_log` reuses the outer handler rather than mutually suppressing records.
+                logging.getLogger('fastmcp.client').warning('FastMCP warning inside nested')
+                assert capsys.readouterr().err == ''
             # Exiting the nested `runtime_log` keeps handlers detached until the outermost session ends.
             assert fastmcp_logger.handlers == []
             logging.getLogger('fastmcp.client').warning('FastMCP warning while active')
@@ -490,7 +493,10 @@ def test_runtime_log_detaches_and_restores_fastmcp_stderr_handlers(
     finally:
         fastmcp_logger.handlers, fastmcp_logger.propagate = before
 
-    assert 'WARNING fastmcp.client: FastMCP warning while active' in log.read_text(encoding='utf-8')
+    pax_text = log.read_text(encoding='utf-8')
+    assert 'WARNING fastmcp.client: FastMCP warning inside nested' in pax_text
+    assert 'WARNING fastmcp.client: FastMCP warning while active' in pax_text
+    assert not (tmp_path / 'inner.log').exists()
 
 
 def test_runtime_log_respects_fastmcp_env_absent_module_and_custom_handlers(
