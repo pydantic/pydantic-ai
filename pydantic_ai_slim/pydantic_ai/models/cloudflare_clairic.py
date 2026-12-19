@@ -14,7 +14,6 @@ from pydantic import BaseModel, ConfigDict, GetJsonSchemaHandler, JsonValue, Typ
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
 
-from .._http import to_httpx2_timeout
 from .._json_schema import InlineDefsJsonSchemaTransformer
 from .._run_context import RunContext
 from .._ssrf import DownloadTooLargeError
@@ -55,7 +54,7 @@ from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, ModelProfileSpec
 from ..profiles.cloudflare import cloudflare_clairic_model_profile
 from ..providers import Provider
-from ..providers._cloudflare_http import send_request
+from ..providers._cloudflare_http import IMAGE_MEDIA_TYPES, build_request, model_selector, send_request
 from ..providers.cloudflare import CloudflareProvider
 from ..settings import ModelSettings
 from ..usage import RequestUsage
@@ -365,20 +364,7 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
         yield CompletedStreamedResponse(response, model_request_parameters=model_request_parameters, replay_events=True)
 
     def _build_request(self, body: dict[str, object], settings: CloudflareClairicModelSettings) -> httpx2.Request:
-        timeout = settings.get('timeout')
-        try:
-            headers = httpx2.Headers(settings.get('extra_headers') or {})
-            if 'Authorization' not in headers:
-                headers['Authorization'] = f'Bearer {self._api_key}'
-            http_request = self.client.build_request(
-                'POST',
-                f'{self.base_url}/ai/run/{self._model_name}',
-                json=body,
-                headers=headers,
-                timeout=httpx2.USE_CLIENT_DEFAULT if timeout is None else to_httpx2_timeout(timeout),
-            )
-        except (TypeError, ValueError) as e:
-            raise UserError(f'Could not send this request to Cloudflare Workers AI: {e}') from e
+        http_request = build_request(self.client, self.base_url, self._api_key, self._model_name, body, settings)
         if len(http_request.content) > _MAX_REQUEST_BODY_BYTES:
             # An endpoint limit, not a mistake in the caller's code, so a `FallbackModel` can hand the request on.
             raise ModelRequestRejectedError(
@@ -438,7 +424,7 @@ def _request_body(
     body: dict[str, object] = {
         # `model` is required by the input schema (https://developers.cloudflare.com/workers-ai/models/clairic/schema-input.json),
         # which names the selector `clairic`; `clairic-flash` is not in its pattern but was accepted live on 2026-12-14.
-        'model': model_name.rsplit('/', 1)[-1],
+        'model': model_selector(model_name),
         'state': state,
         'fields': fields,
         'options': {
@@ -527,8 +513,7 @@ _extra_body_adapter = TypeAdapter(dict[str, object])
 # Per the same schema: at most 32 images and rendered PDF pages combined, and 4 MiB per image or PDF.
 _MAX_MEDIA_BYTES = 4 * 1024 * 1024
 _MAX_MEDIA_COUNT = 32
-# `images` takes PNG, JPEG or WebP data URLs; `documents` takes `application/pdf` data URLs.
-_IMAGE_MEDIA_TYPES = ('image/png', 'image/jpeg', 'image/webp')
+# `documents` takes `application/pdf` data URLs.
 _PDF_MEDIA_TYPE = 'application/pdf'
 
 
@@ -564,7 +549,7 @@ async def _clairic_media(
                 model_name, _media_limit_message(per_body=body_cap < _MAX_MEDIA_BYTES)
             ) from e
         media = BinaryContent(data=downloaded['data'], media_type=downloaded['data_type'])
-    if media.media_type not in (*_IMAGE_MEDIA_TYPES, _PDF_MEDIA_TYPE):
+    if media.media_type not in (*IMAGE_MEDIA_TYPES, _PDF_MEDIA_TYPE):
         raise UserError('Cloudflare Clairic supports only PNG, JPEG, and WebP images and PDF documents.')
     if len(media.data) > _MAX_MEDIA_BYTES:
         raise ModelRequestRejectedError(model_name, _media_limit_message(per_body=False))

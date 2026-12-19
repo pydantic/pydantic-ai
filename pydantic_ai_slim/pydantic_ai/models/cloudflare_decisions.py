@@ -8,12 +8,11 @@ from typing import ClassVar, Literal
 import httpx2
 from pydantic import TypeAdapter, ValidationError
 
-from .._http import to_httpx2_timeout
 from ..exceptions import UnexpectedModelBehavior, UserError
 from ..profiles import ModelProfile, ModelProfileSpec
 from ..profiles.cloudflare import cloudflare_decisions_model_profile
 from ..providers import Provider
-from ..providers._cloudflare_http import send_request
+from ..providers._cloudflare_http import IMAGE_MEDIA_TYPES, build_request, model_selector, send_request
 from ..providers.cloudflare import CloudflareProvider
 from ..settings import ModelSettings
 from ..usage import RequestUsage
@@ -121,7 +120,7 @@ class CloudflareDecisionsModel(DecisionModel[httpx2.AsyncClient]):
             question_names = {f'q{index}': name for index, name in enumerate(questions)}
             questions = {wire_name: questions[name] for wire_name, name in question_names.items()}
             body['questions'] = {name: _wire(question) for name, question in questions.items()}
-        http_request = self._build_request(body, model_settings)
+        http_request = build_request(self.client, self.base_url, self._api_key, self._model_name, body, model_settings)
         response = await send_request(self.client, http_request, model_name=self._model_name)
         try:
             parsed = _response_adapter.validate_json(response.content)
@@ -134,12 +133,12 @@ class CloudflareDecisionsModel(DecisionModel[httpx2.AsyncClient]):
     ) -> tuple[dict[str, object], dict[str, DecisionQuestion]]:
         """The JSON body to send, and the questions it asks, which an `extra_body` can override."""
         body: dict[str, object] = {
-            'model': self._model_name.rsplit('/', 1)[-1],
+            'model': model_selector(self._model_name),
             'state': request.state,
             'questions': {name: _wire(question) for name, question in request.questions.items()},
         }
         for image in request.images:
-            if image.media_type not in ('image/png', 'image/jpeg', 'image/webp'):
+            if image.media_type not in IMAGE_MEDIA_TYPES:
                 raise UserError(f'Cloudflare Clef supports PNG, JPEG, and WebP images; got {image.media_type!r}.')
         if request.images:
             body['images'] = [image.data_uri for image in request.images]
@@ -158,22 +157,6 @@ class CloudflareDecisionsModel(DecisionModel[httpx2.AsyncClient]):
                 raise UserError(f'Cannot validate the Cloudflare `extra_body` override: {e}') from e
         self._check_request_limits(image_count=image_count, question_count=len(questions))
         return body, questions
-
-    def _build_request(self, body: dict[str, object], model_settings: DecisionModelSettings) -> httpx2.Request:
-        timeout = model_settings.get('timeout')
-        try:
-            headers = httpx2.Headers(model_settings.get('extra_headers') or {})
-            if 'Authorization' not in headers:
-                headers['Authorization'] = f'Bearer {self._api_key}'
-            return self.client.build_request(
-                'POST',
-                f'{self.base_url}/ai/run/{self._model_name}',
-                json=body,
-                headers=headers,
-                timeout=httpx2.USE_CLIENT_DEFAULT if timeout is None else to_httpx2_timeout(timeout),
-            )
-        except (TypeError, ValueError) as e:
-            raise UserError(f'Could not send this request to Cloudflare Workers AI: {e}') from e
 
 
 def _decision_response(
