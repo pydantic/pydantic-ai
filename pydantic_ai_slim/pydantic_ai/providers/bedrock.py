@@ -222,6 +222,9 @@ class BedrockModelProfile(ModelProfile, total=False):
     """Default: `False`."""
     bedrock_supports_tool_caching: bool
     """Default: `False`."""
+    bedrock_supports_instruction_caching: bool
+    """Whether the model accepts `cachePoint` blocks on system prompts / instruction parts, independent of
+    message-turn checkpoints. Default: follows `bedrock_supports_prompt_caching`."""
     bedrock_supported_media_kinds_in_tool_returns: frozenset[Literal['image', 'document', 'video']]
     """Default: `frozenset({'image'})`."""
     bedrock_tool_result_colocatable_content: frozenset[Literal['text', 'image', 'document', 'video']]
@@ -442,8 +445,14 @@ def bedrock_amazon_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for an Amazon model used via Bedrock."""
     profile = _strip_builtin_tools(amazon_model_profile(model_name))
     if model_name == 'ergo-1.0':
-        # Ergo accepts numeric and array bounds in native output schemas on Converse.
-        return merge_profile(profile, ModelProfile(supports_json_schema_output=True))
+        # Ergo accepts numeric and array bounds in native output schemas on Converse, and documented
+        # prompt caching of system prompts (instructions) and tool definitions. Message checkpoints,
+        # user-placed `CachePoint` markers, and explicit TTLs stay disabled pending live AWS probes.
+        return merge_profile(
+            profile,
+            ModelProfile(supports_json_schema_output=True, supports_cache=True),
+            BedrockModelProfile(bedrock_supports_tool_caching=True, bedrock_supports_instruction_caching=True),
+        )
 
     if 'nova' in model_name:
         # Bedrock-specific overrides apply on top of the upstream Amazon profile.
