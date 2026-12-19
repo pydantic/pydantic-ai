@@ -257,7 +257,8 @@ async def probe_record(transport: _Transport, record_name: str) -> HelloReply | 
     )
 
 
-_TRAVERSE = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_TRAVERSE = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+"""The flags are missing on Windows, where the module still has to import."""
 _SEARCH_ONLY = getattr(os, 'O_PATH', 0)
 """Linux opens a directory it can search but not read with `O_PATH`; macOS has no such flag."""
 
