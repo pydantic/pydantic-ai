@@ -42,10 +42,11 @@ classifiers = [
     "Typing :: Typed",
 ]
 
-# `anyio>=4.14.0`: `peers` wraps its pre-bound Unix socket with `SocketListener.from_socket` (added in 4.10.0;
-# before 4.14.0 it returned a TCP listener for `AF_UNIX`).
+# `anyio>=4.15.0`: `peers` wraps its pre-bound Unix socket with `SocketListener.from_socket` (added in 4.10.0;
+# before 4.14.0 it returned a TCP listener for `AF_UNIX`), and before 4.15.0 anyio's pytest plugin crashes
+# on pytest 9.2.
 [tool.hatch.metadata.hooks.uv-dynamic-versioning]
-dependencies = ["anyio>=4.14.0", "genai-prices>=0.0.71", "httpx2>=2.7", "pydantic-ai-slim=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
+dependencies = ["anyio>=4.15.0", "genai-prices>=0.0.71", "httpx2>=2.7", "pydantic-ai-slim=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 
 [tool.hatch.metadata.hooks.uv-dynamic-versioning.optional-dependencies]
 anthropic = ["pydantic-ai-slim[anthropic]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
