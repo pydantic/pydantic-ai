@@ -5799,13 +5799,13 @@ class CompactionSurvival:
 
     ```python {test="skip" lint="skip"}
     @dataclass(kw_only=True)
-    class ReviewFeedbackPart(
+    class HandoffNotePart(
         DataCapabilityPart[str],
-        namespace='review',
-        tag='review_feedback',
-        compaction_survival=CompactionSurvival(keep_latest_by=('reviewer',)),
+        namespace='handoff',
+        tag='handoff_note',
+        compaction_survival=CompactionSurvival(keep_latest_by=('agent_id',)),
     ):
-        reviewer: str
+        agent_id: str
     ```
 
     A part gets its class's policy when code creates it, and keeps the one it was stored with when it's loaded, so a
