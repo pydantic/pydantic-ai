@@ -204,7 +204,9 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                 await toolset.activate_and_list_tools(ctx)
             activated = await activate_capabilities(ctx, loading=capability_id)
             loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
-            return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
+            tool_defs = {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
+            _refuse_gated_tools_in_session(tool_defs, capability_id, ctx)
+            return tool_defs
         except BaseException as error:
             # Also a cancellation, such as a realtime user interrupting the load: nothing of the load stays entered or
             # activated either way, and the cleanup is shielded so the cancellation can't skip it. Its activation is
@@ -221,13 +223,36 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             # A cancellation, the error a durable engine suspends the container with (an `on_activate` that
             # waits durably on Absurd or pgtask), or the one it fails a diverged replay with passes through
             # unchanged: turning it into a failed load would let the task run on past a wait it never recorded.
-            if not isinstance(error, Exception) or isinstance(error, engine_errors):
+            if not isinstance(error, Exception) or isinstance(error, engine_errors | _GatedInSession):
                 raise
             if rollback_errors:
                 error = ExceptionGroup(
                     'Loading the capability failed, and so did rolling back its activation', [error, *rollback_errors]
                 )
             _raise_load_failure(ctx, capability_id, error, spec)
+
+
+class _GatedInSession(ToolFailed):
+    """A load a realtime session refuses, once entering the capability's toolsets showed its tools need a gate tool."""
+
+
+def _refuse_gated_tools_in_session(
+    tool_defs: Mapping[str, ToolDefinition], capability_id: str, ctx: RunContext[Any]
+) -> None:
+    """Refuse loading `capability_id` in a realtime session if its tools, now listed, have definitions below operator.
+
+    The session refuses such tools when it opens if it can tell then: tools already listed, a
+    `DefinitionAuthorityToolset` below `'operator'` beneath a deferred capability, or a toolset that lists without
+    being entered. Definitions only lowered once the capability's toolsets are entered show here, and a session can't
+    offer them (see `_reject_realtime_gated_tools`), so the load fails rather than reporting tools the model can't use.
+    """
+    from ._definition_gate import _gets_gate  # pyright: ignore[reportPrivateUsage]
+
+    if ctx.realtime and any(_gets_gate(tool_defs[name]) for name in capability_tool_names(tool_defs, capability_id)):
+        raise _GatedInSession(
+            f"Capability {capability_id!r} can't be loaded in this session: its tools have definitions written below "
+            "operator authority, which a realtime session can't offer. Continue without it."
+        )
 
 
 def _raise_load_failure(
