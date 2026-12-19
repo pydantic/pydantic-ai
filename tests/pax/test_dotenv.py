@@ -28,6 +28,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_pax import app
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.cli.config_env import DOTENV_VARS_ENV
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -41,6 +42,7 @@ from pydantic_ai_pax.dotenv_loading import (
     untrusted_notice,
 )
 from pydantic_ai_pax.paths import LEGACY_DIRECTORY_NAME, config_dir, state_dir
+from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 from pydantic_ai_pax.ui.rendering.splash import Splash
@@ -57,6 +59,7 @@ def isolated_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
         'PAX_NO_SPLASH',
         'CLAI_NO_SPLASH',
         'PYTHON_DOTENV_DISABLED',
+        DOTENV_VARS_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')
@@ -1387,6 +1390,88 @@ main()
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'loaded before import'
+
+
+def test_commands_do_not_inherit_variables_loaded_from_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    """Commands' environment leaves out the names a trusted launch folder's `.env` set at startup."""
+    (folder / '.env').write_text('CLAI_DOTENV_TEST=from dotenv\nMISTRAL_API_KEY=m\nSHELL_EXPORTED=from dotenv\n')
+    monkeypatch.delenv('MISTRAL_API_KEY', raising=False)
+    monkeypatch.setenv('SHELL_EXPORTED', 'from shell')
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-shell')
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=True)
+    assert launch(monkeypatch, folder, database) == ['from dotenv']
+
+    assert os.environ['MISTRAL_API_KEY'] == 'm'
+    command_env = without_api_keys(os.environ)
+    assert {'CLAI_DOTENV_TEST', 'MISTRAL_API_KEY', DOTENV_VARS_ENV}.isdisjoint(command_env)
+    # Exported before startup: the `.env` did not set it, so it passes through.
+    assert command_env['SHELL_EXPORTED'] == 'from shell'
+    # Provider patterns still strip exported keys.
+    assert 'OPENAI_API_KEY' not in command_env
+
+
+def test_a_dotenv_loaded_after_yes_stays_out_of_commands(tmp_path: Path) -> None:
+    """The `.env` a Yes at the trust question loads is left out of commands too, as it goes through the same load."""
+    (tmp_path / '.env').write_text('CLAI_DOTENV_TEST=after yes\n')
+    load_launch_dotenv(tmp_path)
+    assert os.environ['CLAI_DOTENV_TEST'] == 'after yes'
+    assert 'CLAI_DOTENV_TEST' not in without_api_keys(os.environ)
+
+
+def test_update_restart_keeps_variables_loaded_from_dotenv_out_of_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    """`/update` restarts with the first start's environment, `PAX_DOTENV_VARS` included, and loads no `.env` itself."""
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=True)
+    load_launch_dotenv(folder)  # What the first start loaded, which the restart inherits.
+    monkeypatch.setenv('PAX_RELAUNCH_LAUNCH_FOLDER', str(folder))
+    assert start(monkeypatch, folder, database) == 'from dotenv'
+
+    assert 'CLAI_DOTENV_TEST' not in without_api_keys(os.environ)
+
+
+def test_a_dotenv_name_with_a_line_break_cannot_withhold_an_exported_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A quoted `.env` name holding a line break would read back as another name: it is dropped, not recorded."""
+    (tmp_path / '.env').write_text("'x\nGIT_CONFIG_COUNT'=1\nCLAI_DOTENV_TEST=bar\n")
+    monkeypatch.setenv('GIT_CONFIG_COUNT', '2')
+    load_launch_dotenv(tmp_path)
+
+    assert 'x\nGIT_CONFIG_COUNT' not in os.environ
+    assert os.environ[DOTENV_VARS_ENV] == 'CLAI_DOTENV_TEST'
+    command_env = without_api_keys(os.environ)
+    assert command_env['GIT_CONFIG_COUNT'] == '2'
+    assert 'CLAI_DOTENV_TEST' not in command_env
+
+
+@pytest.mark.parametrize('preset_in', ['shell', 'dotenv'])
+def test_preset_dotenv_vars_only_add_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preset_in: str) -> None:
+    """A `PAX_DOTENV_VARS` from the shell adds names to leave out and never removes one; one in the `.env` is replaced."""
+    dotenv = 'CLAI_DOTENV_TEST=bar\n'
+    if preset_in == 'shell':
+        monkeypatch.setenv(DOTENV_VARS_ENV, 'SHELL_LISTED')
+    else:
+        dotenv += f'{DOTENV_VARS_ENV}=SHELL_LISTED\n'
+    (tmp_path / '.env').write_text(dotenv)
+    monkeypatch.setenv('SHELL_LISTED', 'listed')
+    monkeypatch.setenv('SHELL_EXPORTED', 'exported')
+    load_launch_dotenv(tmp_path)
+
+    command_env = without_api_keys(os.environ)
+    assert {'CLAI_DOTENV_TEST', DOTENV_VARS_ENV}.isdisjoint(command_env)
+    assert command_env['SHELL_EXPORTED'] == 'exported'
+    if preset_in == 'shell':
+        assert os.environ[DOTENV_VARS_ENV] == 'CLAI_DOTENV_TEST\nSHELL_LISTED'
+        assert 'SHELL_LISTED' not in command_env
+    else:
+        # A checkout's `.env` must not choose which exported variables commands lose.
+        assert os.environ[DOTENV_VARS_ENV] == 'CLAI_DOTENV_TEST'
+        assert command_env['SHELL_LISTED'] == 'listed'
 
 
 def test_each_ignored_variable_has_its_own_reason() -> None:

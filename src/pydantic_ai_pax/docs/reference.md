@@ -159,7 +159,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 
 | Variable | What it does |
 |---|---|
-| Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Shell commands the agent runs do not see them. |
+| Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Commands the model starts, such as the agent's shell commands, do not inherit them when they come from a `.env`, or are for a provider whose key Pax withholds; see [Environment variables](#environment-variables). |
 | `PAX_MODEL` | The model for every turn, above saved and project settings, below `-m` (falls back to `CLAI_MODEL`) |
 | `PAX_NO_SPLASH` | Any non-empty value, even `0`, skips the animated startup splash (falls back to `CLAI_NO_SPLASH`); set it in your environment, as the splash starts before a `.env` loads |
 | `NO_COLOR` | Also skips the splash |
@@ -247,7 +247,8 @@ commands start there; an agent you pass with `--agent` uses only the workspace
 it brings (see [Your own agent](#your-own-agent)). A plugin or agent capability
 that supplies its own workspace, such as a sandbox, takes the launch directory's
 place; a capability function that supplies none leaves the launch directory in
-use. Commands get Pax's environment minus LLM provider API keys. To keep the
+use. Commands get Pax's environment minus LLM provider API keys and the variables
+Pax loaded from a `.env` (see [Environment variables](#environment-variables)). To keep the
 file tools inside the launch directory, set **Unrestricted filesystem** to
 `false` in `/plugins configure coder`. Shell commands are not restricted either
 way. `R` on a row of that menu restores the launch's built-in value (here `true`), not the
@@ -656,6 +657,8 @@ and `OTEL_EXPORTER_OTLP_ENDPOINT`) are ignored, with a notice on stderr. Set the
 Existing environment variables take precedence, including empty values, and
 `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out
 of version control.
+
+Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to the Git and `gh` commands behind `/diffs`, `/commit`, `/push`, and `/pr`, with the repository hooks they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
 
 For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher, even when the launch directory is trusted. Names match in any case. When a trusted `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
 

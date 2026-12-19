@@ -1050,10 +1050,10 @@ def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapabi
 
 
 def command_env() -> dict[str, str]:
-    """The environment Pax's commands get: this process's, minus LLM API keys.
+    """The environment Pax's commands get: this process's, minus LLM API keys and variables a `.env` set.
 
     Pax is a local coding CLI, so the model's commands see the user's shell environment the way
-    the user's own commands would; only provider credentials are held back.
+    the user's own commands would; only provider credentials and Pax's own `.env` configuration are held back.
     """
     return without_api_keys(os.environ)
 

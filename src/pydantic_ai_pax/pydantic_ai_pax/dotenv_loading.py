@@ -20,6 +20,7 @@ import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -246,14 +247,19 @@ def load_launch_dotenv(folder: Path) -> None:
     """Load `folder`'s own `.env`, keeping what your environment sets.
 
     Values for `IGNORED_VARIABLES` and the telemetry variables (`TELEMETRY_PREFIXES`) are ignored, with a notice: Pax's
-    own folders, its browser and its telemetry export are set from your environment, not by a project's `.env`.
+    own folders, its browser and its telemetry export are set from your environment, not by a project's `.env`. The
+    names it sets are recorded in `PAX_DOTENV_VARS` (`cli.config_env.load_dotenv_vars`), so the commands Pax starts
+    leave them out.
     """
+    # `cli.config_env` imports this module's `TELEMETRY_PREFIXES`, so it is imported here rather than at the top.
+    from pydantic_ai_pax.cli.config_env import load_dotenv_vars
+
     path: str | None = None
     try:
         path = _launch_dotenv(folder)
         if path is not None:
             before = set(os.environ)
-            load_dotenv(path)
+            load_dotenv_vars(partial(load_dotenv, path))
             # `load_dotenv` keeps what the environment already sets, so only a variable that was unset can change.
             added = [name for name in os.environ if name not in before and _is_ignored(name)]
             ignored = [name for name in IGNORED_VARIABLES if name in added]
