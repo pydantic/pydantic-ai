@@ -29,7 +29,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_pax import Session
-from pydantic_ai_pax.runtime.session import UNKNOWN_OUTCOME_TOOL_RETURN, ClampOversizedParts
+from pydantic_ai_pax.runtime.session import UNKNOWN_OUTCOME_TOOL_RETURN, ClampOversizedParts, stopped_tool_calls
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 
 
@@ -233,6 +233,18 @@ async def test_a_cancelled_turn_marks_the_tool_it_left_running_unknown_and_never
     assert result.output == 'done'
     assert calls == ['push', 'send']
     assert seen == [[('push', 'pushed', 'success'), ('send', UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted')]]
+
+
+def test_a_result_answers_only_one_of_the_calls_sharing_its_id() -> None:
+    """A model that repeats a call ID leaves the second call unanswered when only the first returned."""
+    first = ToolCallPart('send', {}, tool_call_id='same')
+    second = ToolCallPart('send', {'again': True}, tool_call_id='same')
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('send twice')]),
+        ModelResponse(parts=[first, second]),
+        ModelRequest(parts=[ToolReturnPart('send', 'sent', tool_call_id='same')], state='interrupted'),
+    ]
+    assert stopped_tool_calls(messages, response_ran=False) == [second]
 
 
 DepsT = TypeVar('DepsT')

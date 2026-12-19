@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import weakref
+from collections import Counter
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import (
     AbstractAsyncContextManager,
@@ -1454,14 +1455,25 @@ def stopped_tool_calls(messages: Sequence[ModelMessage], *, response_ran: bool) 
             continue
         if not (tail[-1].state == 'interrupted' if tail else response_ran):
             return []
-        answered = {
-            part.tool_call_id
-            for message in tail
-            for part in message.parts
-            if isinstance(part, ToolReturnPart | RetryPromptPart)
-        }
-        return [call for call in response.tool_calls if call.tool_call_id not in answered]
+        return _unanswered_calls(response, tail)
     return []
+
+
+def _unanswered_calls(response: ModelResponse, requests: Sequence[ModelRequest]) -> list[ToolCallPart]:
+    """`response`'s calls that none of `requests` answered; a result answers one of the calls sharing its ID."""
+    answered = Counter(
+        part.tool_call_id
+        for request in requests
+        for part in request.parts
+        if isinstance(part, ToolReturnPart | RetryPromptPart)
+    )
+    unanswered: list[ToolCallPart] = []
+    for call in response.tool_calls:
+        if answered[call.tool_call_id]:
+            answered[call.tool_call_id] -= 1
+        else:
+            unanswered.append(call)
+    return unanswered
 
 
 def close_stopped_tool_calls(
