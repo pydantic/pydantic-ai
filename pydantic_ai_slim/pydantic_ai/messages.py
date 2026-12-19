@@ -6349,6 +6349,19 @@ class _StateContentPart(CapabilityPart, _register=False):
         self._lower_to_text_origin(self.content)
 
 
+PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
+"""Where a pending message lands when it's delivered into the request being prepared.
+
+- `'append'`: after what the history already holds: as its own messages, or, for content enqueued during a tool
+    call, right after that call's [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart].
+- `'before_prompt'`: inside the request being sent, right before its
+    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], so context the model should read first comes before the
+    user's question. When that request holds no user prompt, it lands as `'append'` would put it. Only for
+    [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] kinds, and a
+    [`StatePart`][pydantic_ai.messages.StatePart], which is placed by its own `placement` whatever it's enqueued with.
+"""
+
+
 @dataclass(repr=False, kw_only=True)
 class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='state'):
     """The current value of one piece of state the model sees, such as the state of the UI the user is looking at.
@@ -6468,12 +6481,12 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     itself would mislead the model or leak something.
     """
 
-    placement: Literal['before_prompt', 'append'] = 'before_prompt'
+    placement: PendingMessagePlacement = 'before_prompt'
     """Where in its request the statement is recorded, when the request has a user prompt.
 
     `'before_prompt'` records it right before the user's prompt, after the instructions and system prompt the request
     opens with, so the model reads what's current before the question it answers. `'append'` records it at the end of
-    the request, after the prompt. The values are those of [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue]'s
+    the request, after the prompt: the values of [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue]'s
     `placement`, but a statement enqueued with `ctx.enqueue` is placed by this field, whatever `placement` it was
     enqueued with: it's recorded with the request's other statements. A request without a user prompt, such as one
     carrying tool results, gets it at its end either way. Where it's recorded is where it stays in history, so either

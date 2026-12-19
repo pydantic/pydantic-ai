@@ -44,6 +44,7 @@ from .messages import (
     ModelSettingsDeltaPart,
     OperatorSource,
     OperatorText,
+    PendingMessagePlacement,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
@@ -77,17 +78,6 @@ PendingMessagePriority: TypeAlias = Literal['asap', 'when_idle']
     more request.
 - `'when_idle'`: Delivered only when the agent would otherwise terminate, after
     any `'asap'` messages. Doesn't interrupt in-flight work.
-"""
-
-PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
-"""Where a pending message lands when it's delivered into the request being prepared.
-
-- `'append'`: after what the history already holds: as its own messages, or, for content enqueued during a tool
-    call, right after that call's [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart].
-- `'before_prompt'`: inside the request being sent, right before its
-    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], so context the model should read first comes before the
-    user's question. When that request holds no user prompt, it lands as `'append'` would put it. Only for
-    [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] kinds.
 """
 
 QueueChangeMethod: TypeAlias = Literal['dequeue', 'set_enqueue_priority']
