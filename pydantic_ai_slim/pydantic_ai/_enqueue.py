@@ -1416,9 +1416,7 @@ class _Added:
         if type(part) is ToolReturnPart:
             # Tool output whoever writes it.
             return True
-        if part.tool_kind is None:
-            return False
-        kind = _TOOL_KINDS.get(part.tool_kind)
+        kind = None if part.tool_kind is None else _TOOL_KINDS.get(part.tool_kind)
         original = self._received_original(part)
         if kind is None or original is None:
             return False
