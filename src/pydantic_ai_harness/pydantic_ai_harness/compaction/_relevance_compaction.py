@@ -462,7 +462,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         if len(whole := format_transcript(messages, tool_return_max_chars=None)) <= max_chars:
             return whole
         fitting = bisect_left(
-            range(1, len(whole) + 1),
+            # A cap above `max_chars` can never fit, so probing past it only re-renders the whole step.
+            range(1, min(len(whole), max_chars) + 1),
             True,
             key=lambda cap: len(format_transcript(messages, tool_return_max_chars=cap)) > max_chars,
         )
